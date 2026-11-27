@@ -17,10 +17,14 @@ For an npm installation, use:
 npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 ```
 
-If `pi` is not on the server's `PATH`, set Pi's binary path to the executable. Provider environment
-variables and launch arguments are also available for installations that need a custom agent
-directory, endpoint, or model configuration. `--provider` must be paired with `--model`. T3 Code
-rejects launch arguments that change Pi's execution mode or select a session because T3 owns those
+If `pi` is not on the server's `PATH`, set Pi's binary path to the executable.
+In **Settings > Providers**, use **Config folder** to give a Pi instance its own
+`models.json`, sign-in, and sessions on the selected server. Leave the field
+blank to use the existing configuration.
+
+Provider environment variables and launch arguments are also available.
+`--provider` must be paired with `--model`. T3 Code rejects launch arguments
+that change Pi's execution mode or select a session because T3 owns those
 parts of the process lifecycle.
 
 On a remote or headless server, connect to that machine over SSH and run `pi`, then `/login`.
@@ -86,7 +90,8 @@ threads.
 - If Pi skips project settings, extensions, skills, prompts, MCP servers, or system prompt files
   because the folder is not trusted, the thread shows a notice on the first turn of the Pi session.
   Run the configured Pi binary in that folder on the server machine, using the same provider
-  environment, including `PI_CODING_AGENT_DIR` if set. Trust the folder or its parent with `/trust`,
+  environment. If the instance sets **Config folder**, use its path for
+  `PI_CODING_AGENT_DIR`. Trust the folder or its parent with `/trust`,
   then start a new thread using that same worktree. Launch arguments with `--no-approve` keep
   project files off without the notice.
 - To see context usage on web and desktop, turn on **Context window** in **Settings → Appearance →

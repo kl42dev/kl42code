@@ -1,10 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
+import { wsConnectOriginAtom } from "@t3tools/client-runtime/relay";
 import {
   createTeamHostAdminController,
   createTeamHostAdminEnvironmentAccess,
   createTeamHostRelayAdmin,
   createTeamHostTrustedAdmin,
-  teamHostAdminSessionAtom,
+  teamHostScopeSessionAtom,
 } from "@t3tools/client-runtime/relay/team-host-admin";
 import { EnvironmentId } from "@t3tools/contracts";
 import type { WsConnectAdminUser } from "@t3tools/contracts/wsConnectAuth";
@@ -15,42 +16,41 @@ import { connectionAtomRuntime } from "../../../connection/runtime";
 import { runtime } from "../../../lib/runtime";
 import { useEnvironments } from "../../../state/environments";
 import { environmentSession } from "../../../state/session";
-import { resolveCloudPublicConfig } from "../../cloud/publicConfig";
 import { fetchWsConnect } from "../../cloud/wsConnectFetch";
 import { TeamHostAdminPanel } from "./TeamHostAdminPanel";
 
-const relayOrigin = resolveCloudPublicConfig().wsConnect?.url;
-const access = createTeamHostAdminEnvironmentAccess(
-  connectionAtomRuntime,
-  environmentSession,
-  relayOrigin ?? "",
-);
-const accessByHosts = Atom.family((key: string) =>
-  Atom.make((get) =>
-    key === "" ? [] : key.split("\n").map((id) => get(access(EnvironmentId.make(id)))),
-  ),
-);
-const relay = relayOrigin
-  ? createTeamHostRelayAdmin(relayOrigin, fetchWsConnect, (effect) => runtime.runPromise(effect))
-  : null;
-
 const controllerAtom = Atom.make((get) => {
-  const session = get(teamHostAdminSessionAtom);
-  return session && relay
-    ? createTeamHostAdminController({
-        registry: get.registry,
-        session,
-        relay,
-        host: (environmentId) =>
-          createTeamHostTrustedAdmin({
-            runtime: connectionAtomRuntime,
-            registry: get.registry,
-            environmentId,
-            access,
-            fetch: fetchWsConnect,
-          }),
-      })
-    : null;
+  const origin = get(wsConnectOriginAtom);
+  const session = get(teamHostScopeSessionAtom);
+  if (!origin?.startsWith("https:") || session?.registryOrigin !== origin) return null;
+  const relay = createTeamHostRelayAdmin(origin, fetchWsConnect, (effect) =>
+    runtime.runPromise(effect),
+  );
+  const access = createTeamHostAdminEnvironmentAccess(
+    connectionAtomRuntime,
+    environmentSession,
+    origin,
+  );
+  return {
+    accessByHosts: Atom.family((key: string) =>
+      Atom.make((get) =>
+        key === "" ? [] : key.split("\n").map((id) => get(access(EnvironmentId.make(id)))),
+      ),
+    ),
+    controller: createTeamHostAdminController({
+      registry: get.registry,
+      session,
+      relay,
+      host: (environmentId) =>
+        createTeamHostTrustedAdmin({
+          runtime: connectionAtomRuntime,
+          registry: get.registry,
+          environmentId,
+          access,
+          fetch: fetchWsConnect,
+        }),
+    }),
+  };
 }).pipe(Atom.keepAlive);
 
 export function TeamHostManagement({
@@ -60,15 +60,18 @@ export function TeamHostManagement({
   readonly users: ReadonlyArray<WsConnectAdminUser> | null;
   readonly onLoadUsers: () => void;
 }) {
-  const controller = useAtomValue(controllerAtom);
-  return controller ? (
-    <ConnectedHostManagement controller={controller} users={users} onLoadUsers={onLoadUsers} />
+  const management = useAtomValue(controllerAtom);
+  return management ? (
+    <ConnectedHostManagement {...management} users={users} onLoadUsers={onLoadUsers} />
   ) : null;
 }
 
-function ConnectedHostManagement(
-  props: Pick<ComponentProps<typeof TeamHostAdminPanel>, "controller" | "users" | "onLoadUsers">,
-) {
+function ConnectedHostManagement({
+  controller,
+  accessByHosts,
+  ...props
+}: Pick<ComponentProps<typeof TeamHostAdminPanel>, "users" | "onLoadUsers"> &
+  NonNullable<Atom.Type<typeof controllerAtom>>) {
   const { environments } = useEnvironments();
   const states = useAtomValue(
     accessByHosts(environments.map(({ environmentId }) => environmentId).join("\n")),
@@ -79,5 +82,5 @@ function ConnectedHostManagement(
       return permissions ? [[environmentId, { label, ...permissions }] as const] : [];
     }),
   );
-  return <TeamHostAdminPanel {...props} hosts={hosts} />;
+  return <TeamHostAdminPanel {...props} controller={controller} hosts={hosts} />;
 }

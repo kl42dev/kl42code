@@ -1,5 +1,73 @@
 # WS changelog
 
+## 0.1.12-nightly.20261121.ws-900011.2
+
+Second WS release on the same upstream baseline `v0.1.12-nightly.20261121.5064`, compared with
+the `0.1.12-nightly.20261121.ws-900011.1` source (`60dc5d7e97`).
+[T3 PR #70](https://github.com/klukacin/t3code-ws/pull/70)
+
+- **Agent panel** on web, desktop and mobile shows **Session** details, **Context** usage with
+  **Compact now**, and **Stats** for thread and last-turn totals (**At least** when turns have
+  unknown cost). Its read-only **Tools** section (collapsed, no switch) shows which T3 tool groups
+  the agent gets and why, plus observed provider tools on direct full-access threads. Its read-only
+  **Tasks** section lists running and waiting work (current turn, approvals, queued and held
+  messages, scheduled runs, delegated tasks, pull request watches) with no Stop, Stop all or
+  recent-stops history—use existing thread controls (exact server-side stops are off by default).
+- **Context policy** (Agent panel and **Settings → Projects** / mobile **Settings → Threads**) is
+  stored choice, status and display only: no provider applies custom thresholds in this build,
+  **Off** does not stop Claude's idle compaction, T3 boundary compaction and rescue are not
+  included, Team Host has no policy surface, and linked previews show status unknown.
+- **Chat mode** adds a **Code / Chat** sidebar switch on web, desktop and mobile (plus command
+  palette and optional keybinding) for date-grouped project-less threads across eligible
+  environments, with **Primary chat environment** and **Offer Chat** in **Settings → Chat**.
+- **Follow-up behavior** adds **Interrupt and send** alongside **Queue** and **Steer** on web,
+  desktop and mobile. On web and desktop, **Stop** stays beside Send with a per-thread delivery
+  menu (plus command palette and optional shortcut); mobile long-press chooses per message. Pending
+  approvals own the send control until cleared.
+- **Active prompts** (Labs, off by default) lists skills across all enabled providers, delivers
+  readable copies (**Delivered by T3**, preferring personal copies) to providers without them,
+  handles duplicate names, refuses stale edits or deletes, and adds a read-only **T3** section for
+  built-in session instructions. On mobile, filtered skills stay reachable above the keyboard.
+- **WS Connect** auto-loads the Connect registry after sign-in, remembers desktop sign-in in OS
+  secure storage (session-only when unavailable), and lets you change or clear the relay address in
+  **Settings → Connections → WS Connect** on web, desktop and mobile (switching signs you out and
+  disconnects Team servers).
+- **WS Connect teams and accounts** add multiple teams, per-team Libraries with publisher names,
+  multi-team Team Host sharing (host-owner approval and signed cross-device handoffs), 48-hour
+  invitations, password resets, action records, closed Private Library inspection and transfer,
+  account display names, sign-out-everywhere session views, and a searchable member picker that
+  never silently changes an existing member's role.
+- **Provider endpoints and gateway presets** in **Settings → Providers** add custom API
+  **Endpoint** URLs, server-stored keys or bearer tokens, and **Ignore the machine's provider
+  variables** for Claude and Codex; **Config folder** isolation for OMP and Pi; and Kimi/GLM
+  coding-plan **Gateway presets** (none configured by default) for Codex and Claude Code text and
+  tools, recording observed preset tokens without per-turn pricing (images and app-generated text
+  are unavailable; gateway image translation and the managed OMP gateway process are off by
+  default).
+- **Pi Durable** (durable starts, protected steers and recovery presentation) is off by default
+  behind its product gate, with nothing visible while closed.
+- Encrypted **backup and restore** ships with a [backup and restore runbook](backup-restore.md):
+  `t3 backup create|verify|restore` (`--replace` rollback, `--new-identity` clones clearing Team
+  Host approvals, `--no-attachments`), `age`-encrypted relay backup scripts verifying PostgreSQL
+  versions and legacy teams, and a relay administrator password recovery command.
+- **Session, approval and access fixes:** Force stop with a waiting follow-up no longer starts a
+  new provider session; background commands, subagents and monitors wake their starting provider
+  instance and are no longer dropped while it is edited in Settings; provider switches keep another
+  active session's T3 tool access; replacing a Claude session no longer replays old background
+  tasks. Pi and OMP approvals no longer carry across replacement, mismatch or stricter modes; ACP
+  isolates permission modes and wake routing per native session, and refused user turns no longer
+  cancel parked approvals. Outside MCP clients and linked environments gain issue tracker access
+  (**Read only** to read; **Supervised**–**Full access** to write and link), tool search omits
+  hidden or ungranted browser/device tools, ACP sends browser instructions only with **Agent
+  browser access** on, and `fx` skill discovery no longer walks past home or into symlinked files.
+- **Image and media fixes:** Refused image attachments explain why before sending (rejecting
+  Antigravity GIFs; requiring a T3-started OpenCode 2 server). Inline image data is stripped from
+  new tool activity and provider errors in thread history (keeping chat attachments and previews),
+  and new diagnostic logs omit recognized image data.
+- Upgrading from `900011.1` applies eight SQLite migrations (`113`, `114`, `115`, `116`, `118`,
+  `119`, `123`, `125`) and, for self-hosted relays, eight PostgreSQL migrations. Back up before
+  upgrading; to return to `900011.1`, stop the server and restore that backup first.
+
 ## 0.1.12-nightly.20261121.ws-900011.1
 
 First WS release candidate on `v0.1.12-nightly.20261121.5064`

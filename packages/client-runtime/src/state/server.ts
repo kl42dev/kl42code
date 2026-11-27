@@ -4,11 +4,14 @@ import {
   markedTextEnglish,
   resolveMarkedText,
   thrownErrorMessage,
+  translatableMessage,
   withI18nMessage,
 } from "../errors/translatable.ts";
+import { gatewayUnsupportedMessage, modelGatewaySettingsAccess } from "../modelGatewaySettings.ts";
 import {
   type DesktopUpdateChannel,
   type EnvironmentId,
+  GatewayConfigurationError,
   type ProviderInstanceId,
   type ProjectId,
   type ProviderCapabilityInventory,
@@ -56,6 +59,7 @@ import * as Persistence from "../platform/persistence.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
 import {
   currentSession,
+  EnvironmentRpcUnavailableError,
   isRpcClientError,
   request,
   requestGuarded,
@@ -1533,6 +1537,30 @@ export function createServerEnvironmentAtoms<R, E>(
 
   return {
     configValueAtom,
+    configureModelGateway: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:configure-model-gateway",
+      tag: WS_METHODS.serverConfigureModelGateway,
+      execute: Effect.fnUntraced(function* (input, _registry, environmentId) {
+        const session = yield* currentSession();
+        const config = yield* session.initialConfig.pipe(
+          Effect.mapError(() => new GatewayConfigurationError({ reason: "settings-unavailable" })),
+        );
+        if (modelGatewaySettingsAccess(config.environment.capabilities, true) === "unsupported") {
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId,
+            ...translatableMessage(gatewayUnsupportedMessage),
+          });
+        }
+        if ("key" in input && input.key !== undefined && session.secureOrLoopback !== true) {
+          return yield* new GatewayConfigurationError({ reason: "insecure-transport" });
+        }
+        if (input.operation === "createPreset" && "key" in input && input.key === undefined) {
+          const { key: _key, ...keyless } = input;
+          return yield* requestInSession(session, WS_METHODS.serverConfigureModelGateway, keyless);
+        }
+        return yield* requestInSession(session, WS_METHODS.serverConfigureModelGateway, input);
+      }),
+    }),
     runStorageCleanup: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:run-storage-cleanup",
       tag: WS_METHODS.serverRunStorageCleanup,
@@ -1849,6 +1877,30 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:update-provider",
       tag: WS_METHODS.serverUpdateProvider,
     }),
+    stopProviderHost: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:stop-provider-host",
+      tag: WS_METHODS.serverStopProviderHost,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.instanceId, input.expectedEpoch]),
+      },
+    }),
+    retryProviderHostRecovery: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:retry-provider-host-recovery",
+      tag: WS_METHODS.serverRetryProviderHostRecovery,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([
+            environmentId,
+            input.instanceId,
+            input.threadId,
+            input.runId,
+            input.attemptId,
+          ]),
+      },
+    }),
     updateServer,
     stageServerUpdate: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:stage-update",
@@ -2067,6 +2119,29 @@ export function createServerEnvironmentAtoms<R, E>(
         mode: "singleFlight",
         key: ({ environmentId }) => environmentId,
       },
+    }),
+    listActivePromptSkills: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:active-prompts:list-skills",
+      tag: WS_METHODS.activePromptsListSkills,
+      concurrency: {
+        mode: "singleFlight",
+        // A refresh rereads the lists, so it never joins a plain read already running.
+        key: ({ environmentId, input }) =>
+          JSON.stringify([
+            environmentId,
+            input.cwd,
+            input.refresh === true,
+            input.waitForPending === true,
+          ]),
+      },
+    }),
+    readThreadInstructions: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:thread:read-instructions",
+      tag: WS_METHODS.threadInstructionsRead,
+    }),
+    listThreadContextFiles: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:thread:list-context-files",
+      tag: WS_METHODS.threadContextFilesList,
     }),
     readActivePromptSkill: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:active-prompts:read-skill",

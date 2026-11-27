@@ -96,6 +96,47 @@ Read ports from the `[dev-runner]` output. Worktrees derive stable preferences f
 but occupied ports can shift them. `T3CODE_PORT_OFFSET` or `T3CODE_DEV_INSTANCE` can select a
 different preference when needed.
 
+### Pi Durable development
+
+Pi Durable is reserved for development until the server can adopt running work and enforce
+supervised tools. To expose it on a supported development server, set
+`T3CODE_DEV_ENABLE_PI_DURABLE=true` for that server start. The option requires a development
+web URL and is off by default. Run the offline companion builder from the checkout with its
+frozen dependencies available. Use the standalone Node binary and license for the version in
+[`runtime/pin.json`](../../packages/provider-pi-durable/runtime/pin.json), verified as described
+in the [runtime build instructions](ws-development.md#pi-durable-host-runtime).
+
+```sh
+# macOS arm64, using an already verified Node distribution.
+target=darwin-arm64
+node_dist=/absolute/path/to/node-v26.12.1-darwin-arm64
+node_sha="$(shasum -a 256 "$node_dist/bin/node" | awk '{print $1}')"
+pi_dev_dir="$(mktemp -d /tmp/t3-pi.XXXXXX)"
+runtime_dir="$pi_dev_dir/companion"
+mkdir -m 700 "$pi_dev_dir/home"
+node scripts/build-pi-durable-runtime.ts --target "$target" \
+  --node-binary "$node_dist/bin/node" --node-sha256 "$node_sha" \
+  --node-license "$node_dist/LICENSE" --output-dir "$runtime_dir"
+```
+
+On Linux x64, use `target=linux-x64` and the matching Node distribution. Add
+`--linux-libatomic-dir "$libatomic_dir"` to the builder command with the
+[prepared Linux libatomic directory](ws-development.md#pi-durable-host-runtime) and have
+`patchelf` on PATH.
+
+```sh
+T3CODE_DEV_ENABLE_PI_DURABLE=true \
+  T3CODE_DEV_PI_DURABLE_RUNTIME_DIR="$runtime_dir" \
+  T3CODE_DEV_PI_DURABLE_MANIFEST_SHA256="$(shasum -a 256 "$runtime_dir/manifest.json" | awk '{print $1}')" \
+  vp run dev --no-seed --home-dir "$pi_dev_dir/home"
+```
+
+The source server takes the directory and recorded digest together. It verifies and stages the
+companion when an enabled instance needs it, then uses the staged entry to list models and launch
+the host. Packaged servers take their manifest digest from the build. A short private home keeps
+the host's Unix socket path within the platform limit. Use isolated fixtures for model calls and
+stop any remaining host before discarding the development home.
+
 ### Replay provider
 
 `vp run dev` registers `Replay (dev)`, a local ACP agent at

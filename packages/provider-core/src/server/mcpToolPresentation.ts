@@ -1,5 +1,6 @@
 import type { ToolActivityIcon, ToolActivitySource } from "@t3tools/contracts";
 import { resolveT3McpToolDefinition } from "@t3tools/shared/t3McpToolPresentation";
+import { stripProviderMediaText } from "./providerMediaText.ts";
 
 export function normalizeMcpText(value: unknown, maxLength = 160): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -43,11 +44,10 @@ export function mcpToolPresentation(input: {
     normalizeMcpText(input.title) ??
     (server && tool ? normalizeMcpText(tool.replace(/[_-]+/gu, " ")) : undefined);
   if (!server) return title ? { title } : {};
-  const name =
+  const displayName =
     normalizeMcpText(input.serverDisplayName) ??
-    normalizeMcpText(source && Reflect.get(source, "name")) ??
-    normalizeMcpText(server.replace(/[_-]+/gu, " ")) ??
-    server;
+    normalizeMcpText(source && Reflect.get(source, "name"));
+  const name = stripProviderMediaText(displayName ?? server);
   const logoUrl =
     normalizeMcpHttpUrl(input.iconUrl) ??
     normalizeMcpHttpUrl(source && Reflect.get(source, "logoUrl"));
@@ -62,7 +62,8 @@ export function mcpToolPresentation(input: {
     ...(icon ? { toolIcon: icon } : {}),
     toolSource: {
       key: `mcp:${server.toLowerCase()}`,
-      name,
+      name:
+        displayName === undefined ? (normalizeMcpText(name.replace(/[_-]+/gu, " ")) ?? name) : name,
       kind: "integration",
       ...(icon ? { icon } : {}),
     },

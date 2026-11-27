@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Pure synchronous hashing keeps page matching bounded without a runtime dependency.
 import * as NodeCrypto from "node:crypto";
-import type { ThreadId } from "@t3tools/contracts";
+import type { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -26,14 +26,22 @@ interface KeptHtmlRender {
   readonly reference: HtmlRenderReference;
 }
 
+type CredentialIdentity = Pick<
+  McpProviderSessionConfig,
+  "providerInstanceId" | "providerSessionId"
+>;
+
 const hashHtml = (html: string) => NodeCrypto.createHash("sha256").update(html).digest("hex");
 
 export class McpProviderSessions extends Context.Service<
   McpProviderSessions,
   {
     readonly set: (config: McpProviderSessionConfig) => Effect.Effect<void>;
-    readonly read: (threadId: ThreadId) => Effect.Effect<McpProviderSessionConfig | undefined>;
-    readonly clear: (threadId: ThreadId) => Effect.Effect<void>;
+    readonly read: (
+      threadId: ThreadId,
+      providerInstanceId: ProviderInstanceId,
+    ) => Effect.Effect<McpProviderSessionConfig | undefined>;
+    readonly clear: (threadId: ThreadId, credential?: CredentialIdentity) => Effect.Effect<void>;
     readonly recordHtmlRender: (
       threadId: ThreadId,
       input: {
@@ -104,37 +112,53 @@ const matchingPageIndex = (kept: ReadonlyArray<KeptHtmlRender>, input: PageInput
 };
 
 const make = Effect.gen(function* () {
-  const sessions = yield* Ref.make(new Map<ThreadId, McpProviderSessionConfig>());
+  const sessions = yield* Ref.make(
+    new Map<ThreadId, ReadonlyMap<ProviderInstanceId, McpProviderSessionConfig>>(),
+  );
   const htmlRenders = yield* Ref.make(new Map<ThreadId, ReadonlyArray<KeptHtmlRender>>());
+  const clearHtmlRenders = (threadId: ThreadId) =>
+    Ref.update(htmlRenders, (current) => {
+      const next = new Map(current);
+      next.delete(threadId);
+      return next;
+    });
   return McpProviderSessions.of({
     set: Effect.fn("McpProviderSessions.set")(function* (config) {
-      const current = yield* Ref.get(sessions);
-      if (current.get(config.threadId)?.providerSessionId !== config.providerSessionId) {
-        yield* Ref.update(htmlRenders, (kept) => {
-          const next = new Map(kept);
-          next.delete(config.threadId);
-          return next;
-        });
-      }
-      yield* Ref.update(sessions, (current) => new Map(current).set(config.threadId, config));
+      const changed = yield* Ref.modify(sessions, (current) => {
+        const byInstance = new Map(current.get(config.threadId));
+        const changed =
+          byInstance.get(config.providerInstanceId)?.providerSessionId !== config.providerSessionId;
+        byInstance.set(config.providerInstanceId, config);
+        return [changed, new Map(current).set(config.threadId, byInstance)];
+      });
+      if (changed) yield* clearHtmlRenders(config.threadId);
     }),
-    read: Effect.fn("McpProviderSessions.read")(function (threadId) {
-      return Ref.get(sessions).pipe(Effect.map((current) => current.get(threadId)));
-    }),
-    clear: Effect.fn("McpProviderSessions.clear")(function (threadId) {
-      return Ref.update(sessions, (current) => {
-        const next = new Map(current);
-        next.delete(threadId);
-        return next;
-      }).pipe(
-        Effect.andThen(
-          Ref.update(htmlRenders, (current) => {
-            const next = new Map(current);
-            next.delete(threadId);
-            return next;
-          }),
-        ),
+    read: Effect.fn("McpProviderSessions.read")(function (threadId, providerInstanceId) {
+      return Ref.get(sessions).pipe(
+        Effect.map((current) => current.get(threadId)?.get(providerInstanceId)),
       );
+    }),
+    clear: Effect.fn("McpProviderSessions.clear")(function* (threadId, credential) {
+      const clearedThread = yield* Ref.modify(sessions, (current) => {
+        const byInstance = current.get(threadId);
+        if (
+          credential !== undefined &&
+          byInstance?.get(credential.providerInstanceId)?.providerSessionId !==
+            credential.providerSessionId
+        ) {
+          return [false, current];
+        }
+        const next = new Map(current);
+        if (credential !== undefined && byInstance !== undefined && byInstance.size > 1) {
+          const remaining = new Map(byInstance);
+          remaining.delete(credential.providerInstanceId);
+          next.set(threadId, remaining);
+          return [false, next];
+        }
+        next.delete(threadId);
+        return [true, next];
+      });
+      if (clearedThread) yield* clearHtmlRenders(threadId);
     }),
     recordHtmlRender: Effect.fn("McpProviderSessions.recordHtmlRender")(
       function (threadId, input, reference) {

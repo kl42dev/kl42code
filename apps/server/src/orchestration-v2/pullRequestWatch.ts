@@ -266,6 +266,7 @@ export function evaluatePullRequestWatch(
     changes,
     next: {
       startedAt: watch.startedAt,
+      ...(watch.watchGeneration !== undefined && { watchGeneration: watch.watchGeneration }),
       headSha,
       failedChecks,
       passed,

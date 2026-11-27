@@ -1,8 +1,13 @@
+import {
+  agentPanelCompactionBlocked,
+  agentPanelMatchesSelection,
+} from "@t3tools/client-runtime/state/threads";
+import { getSidebarMode } from "../hooks/useChatMode";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
-import { workspaceAreaProps } from "../lib/workspaceFocus";
+import { isWorkspaceElementVisible, workspaceAreaProps } from "../lib/workspaceFocus";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
@@ -53,6 +58,12 @@ import { useStableCallback } from "../hooks/useStableCallback";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
 import { RightPanelSurfaceContent } from "./chat/RightPanelSurfaceContent";
 import { usePendingThreadRequests } from "./chat/usePendingThreadRequests";
+import { userInputDraftKey } from "@t3tools/client-runtime/state/thread-requests";
+import { derivePendingUserInputProgress } from "../pendingUserInput";
+import {
+  usePendingUserInputAnswers,
+  usePendingUserInputQuestionIndex,
+} from "../questionAttachments";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { resolveWorktreeRepositorySelection } from "@t3tools/client-runtime/state/thread-repositories";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
@@ -84,9 +95,10 @@ import {
   ProviderInteractionMode,
   resolveIdleCompaction,
   RuntimeMode,
+  type RuntimeRequestId,
 } from "@t3tools/contracts";
 import {
-  canResumeThread,
+  managedThreadRecovery,
   deriveProviderSubagentStatus,
   deriveProviderExtensionStatuses,
   deriveReportedModelSelection,
@@ -97,17 +109,22 @@ import {
   deriveLatestThreadRun,
   deriveThreadStructureRuntime,
   limitRecoveryOwnsSnooze,
+  selectThreadResumeActionState,
 } from "@t3tools/client-runtime/state/thread-execution";
 import {
   resolveWorkflowOpening,
   workflowOpeningParentThreadId,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
+  findHeldManagedHost,
   getUserQueuedThreadRuns,
   threadSteersDuringCompaction,
   threadSupportsProviderHandoff,
 } from "@t3tools/client-runtime/state/thread-workflows";
-import { compactionBlocksSteering } from "@t3tools/client-runtime/state/composer-dispatch";
+import {
+  compactionBlocksSteering,
+  resolveComposerDeliveryRun,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import { resolvePendingHandoff } from "@t3tools/client-runtime/handoff";
 import { HandoffRow } from "./chat/V2LifecycleRow";
 import {
@@ -233,7 +250,7 @@ import {
 } from "../hooks/useSettings";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { usePanelAnimationSettings, usePanelPresence } from "../panelAnimations";
-import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { useStartThread } from "../hooks/useHandleNewThread";
 import { useWorktreeRepositoryChoices } from "../hooks/useWorktreeRepositoryChoices";
 import { useRememberedWorktreeRepositories } from "../worktreeRepositoryChoiceStore";
 import { useOpenPanelPullRequestUrl } from "../hooks/useOpenPanelPullRequestUrl";
@@ -378,7 +395,6 @@ import {
   resolveComposerProviderSelection,
   resolveThreadMetadataUpdateForNextTurn,
   resolveSendEnvMode,
-  startNewThreadForProject,
   codexArtifactTemplatePromptToAppend,
   shouldRefocusComposerOnWindowFocus,
   hasCompactableConversation,
@@ -397,7 +413,11 @@ import { ThreadVisitWatermark } from "./chat/ThreadVisitWatermark";
 import { ChatTerminalDrawers } from "./chat/ChatTerminalDrawers";
 import { ChatRightPanel } from "./chat/ChatRightPanel";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
-import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
+import {
+  branchMismatchBannerItem,
+  extensionStatusBannerItem,
+  managedHostRecoveryBannerItem,
+} from "./chat/ThreadActivityBanners";
 import { ThreadNow } from "./chat/ThreadNow";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { useDelayedStatus } from "../hooks/useDelayedStatus";
@@ -473,7 +493,7 @@ export default function ChatView(props: ChatViewProps) {
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const draftId = routeKind === "draft" ? props.draftId : null;
-  const handleNewThread = useNewThreadHandler();
+  const startThread = useStartThread();
   const routeThreadRef = scopeThreadRef(environmentId, threadId);
   const routeThreadKey = scopedThreadKey(routeThreadRef);
   const currentRouteThreadKeyRef = useRef<string | null>(routeThreadKey);
@@ -881,18 +901,31 @@ export default function ChatView(props: ChatViewProps) {
   const supportsProviderSwitchingViaHandoff = threadSupportsProviderHandoff(serverProjection);
   const activeLatestRun = isServerThread ? serverLatestRun : (activeThread?.latestRun ?? null);
   const activeActivityRun = isServerThread ? serverActivityRun : (activeThread?.latestRun ?? null);
+  const composerDeliveryRun = resolveComposerDeliveryRun(serverProjection);
   const activeRuntime = isServerThread ? serverRuntime : (activeThread?.runtime ?? null);
   const hasHeldQueuedRuns =
     isServerThread &&
     serverProjection?.runs.some((run) => run.status === "queued" && run.queueHeld === true) ===
       true;
+  const heldManagedHost =
+    hasHeldQueuedRuns && serverProjection !== null
+      ? findHeldManagedHost(serverProjection, providersByEnvironment.get(environmentId))
+      : null;
   const resumableRunId =
     !isServerThread || serverProjection === null
       ? null
       : deriveResumableRunId(serverProjection, serverRuntime);
-  const canResume =
-    serverProjection !== null &&
-    canResumeThread(serverProjection, resumableRunId, hasHeldQueuedRuns);
+  const resumeAction =
+    serverProjection === null
+      ? { visible: false, canResume: false, blockedReason: null }
+      : selectThreadResumeActionState(
+          serverProjection,
+          serverRuntime,
+          hasHeldQueuedRuns,
+          messages,
+          heldManagedHost,
+        );
+  const canResume = resumeAction.canResume;
   const parentSubagentThreadId =
     activeThread?.lineage.relationshipToParent === "subagent"
       ? activeThread.lineage.parentThreadId
@@ -1200,10 +1233,12 @@ export default function ChatView(props: ChatViewProps) {
     !isServerThread && draftFallback
       ? draftFallback.selection
       : activeProjectSettings.settings.defaultModelSelection;
-  const handleNewThreadInActiveProject = () => {
-    startNewThreadForProject(activeProjectRef, handleNewThread);
-  };
-  const handleNewThreadInActiveProjectStable = useStableCallback(handleNewThreadInActiveProject);
+  const handleNewThreadInActiveProjectStable = useStableCallback(() => {
+    void startThread({
+      mode: getSidebarMode(),
+      code: activeProjectRef === null ? null : { projectRef: activeProjectRef },
+    });
+  });
   const projectGroupingSettings = selectProjectGroupingSettings(settings);
   const activeDraftLogicalProjectKey =
     !isServerThread && activeProject
@@ -1306,16 +1341,17 @@ export default function ChatView(props: ChatViewProps) {
     usePullRequestDraftThread({
       routeKind,
       draftId,
+      isServerThread,
       settings,
       projectGroupingSettings,
       activeProject,
       activeThreadKey,
-      isServerThread,
       canCheckoutPullRequestIntoThread,
     });
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+  const supportsTasks = serverConfig?.environment.capabilities.threadTasksV1 === true;
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
   const gitCwd = activeProject
@@ -1453,6 +1489,35 @@ export default function ChatView(props: ChatViewProps) {
     setLocalServerErrorsByThreadKey,
     setLocalDraftErrorsByDraftId,
   });
+  const chatColumnRef = useRef<HTMLDivElement>(null);
+  const [focusedPendingRequest, setFocusedPendingRequest] = useState<{
+    readonly threadKey: string;
+    readonly requestId: RuntimeRequestId;
+    readonly kind: "approval" | "question" | "link" | undefined;
+    readonly token: symbol;
+    readonly delivered?: true;
+  } | null>(null);
+  const activeFocusedPendingRequest =
+    focusedPendingRequest?.threadKey === routeThreadKey ? focusedPendingRequest : null;
+  const focusPendingRequest = (
+    requestId: RuntimeRequestId,
+    kind?: "approval" | "question" | "link",
+  ) => {
+    if (!embedded && activeThreadRef !== null) {
+      const panel = useRightPanelStore.getState();
+      panel.setMaximized(activeThreadRef, false);
+      if (prefersPlanSidebarSheet) panel.close(activeThreadRef);
+    }
+    setFocusedPendingRequest({ threadKey: routeThreadKey, requestId, kind, token: Symbol() });
+  };
+  const focusPendingRequestStable = useStableCallback(focusPendingRequest);
+  const markPendingRequestFocusHandled = useStableCallback((token: symbol) => {
+    setFocusedPendingRequest((current) =>
+      current?.token === token && current.delivered !== true
+        ? { ...current, delivered: true }
+        : current,
+    );
+  });
   const {
     pendingApprovals,
     pendingUserInputs,
@@ -1477,6 +1542,7 @@ export default function ChatView(props: ChatViewProps) {
     promptRef,
     composerRef,
     setThreadError,
+    focusedRequestId: activeFocusedPendingRequest?.requestId ?? null,
   });
   const [heldApprovalRequestIds, setHeldApprovalRequestIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -1955,7 +2021,7 @@ export default function ChatView(props: ChatViewProps) {
       !activeThread ||
       !readEnvironmentScope(activeThread.environmentId, AuthOrchestrationOperateScope)
     )
-      return;
+      return false;
     const result = await interruptThreadTurn({
       environmentId,
       input: { threadId: activeThread.id },
@@ -1967,6 +2033,7 @@ export default function ChatView(props: ChatViewProps) {
         thrownErrorMessage(error, m) ?? gt("Failed to interrupt the current turn."),
       );
     }
+    return result._tag === "Success";
   };
   const onInterruptStable = useStableCallback(onInterrupt);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window listener for the desktop snapshot event that focuses the composer
@@ -2483,6 +2550,8 @@ export default function ChatView(props: ChatViewProps) {
     : null;
   const {
     activateRightPanelSurfaceStable,
+    agentPanelAvailable,
+    addAgentSurfaceStable,
     addDeviceSurfaceStable,
     addDiffSurfaceStable,
     addFilesSurfaceStable,
@@ -2522,6 +2591,7 @@ export default function ChatView(props: ChatViewProps) {
     canMaximizeRightPanel,
     rightPanelMaximized,
     supportsPullRequests,
+    supportsTasks,
     pullRequestsSurfaceAvailable: linkedItemsSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
@@ -2583,6 +2653,7 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     persistThreadSettingsForNextTurn,
     releaseSentInteractionMode: releaseComposerInteractionMode,
+    onOpenTasks: agentPanelAvailable ? addAgentSurfaceStable : undefined,
   });
   const activeThreadHasCompactableConversation = hasCompactableConversation({
     visibleTurnItems: serverVisibleTurnItems,
@@ -2603,26 +2674,47 @@ export default function ChatView(props: ChatViewProps) {
     pendingHandoffSelectionUsable ? pendingHandoffSelection : null,
     providerStatuses,
   );
-  const compactThreadUnavailable =
+  const compactSendUnavailable =
     !canOperateThread ||
     !activeThread ||
     !activeThreadHasCompactableConversation ||
     !activeProject ||
     !isServerThread ||
-    !manualCompactionProviderAvailable ||
-    isWorking ||
     isRevertingCheckpoint ||
     threadDetailLoading ||
     isPreparingWorktree ||
     activeEnvironmentUnavailable ||
-    feedbackUploading ||
-    pendingApprovals.length > 0 ||
-    pendingUserInputs.length > 0;
-  const compactDisabled = compactThreadUnavailable;
+    feedbackUploading;
+  const compactAwaitingInput = pendingApprovals.length > 0 || pendingUserInputs.length > 0;
+  const compactDisabled =
+    compactSendUnavailable ||
+    !manualCompactionProviderAvailable ||
+    isWorking ||
+    compactAwaitingInput;
   const freshSessionAvailable =
     activeMessageCount > 0 && serverConfig?.environment.capabilities.freshContext === true;
   const freshSessionArmed = useFreshSessionArmed(routeThreadKey);
   const freshSessionPending = freshSessionAvailable && freshSessionArmed;
+  const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
+  const managedRecovery = serverProjection ? managedThreadRecovery(serverProjection) : null;
+  const agentCompactDisabled = agentPanelCompactionBlocked({
+    sendUnavailable:
+      compactSendUnavailable ||
+      !clientSettingsHydrated ||
+      isProviderSubagent ||
+      activeThread?.archivedAt != null ||
+      !pendingHandoffSelectionUsable ||
+      pendingHandoff !== null,
+    runActive: isWorking,
+    awaitingInput:
+      compactAwaitingInput ||
+      serverThread?.hasPendingApprovals === true ||
+      serverThread?.hasPendingUserInput === true,
+    freshSessionPending,
+    queueHeld: hasHeldQueuedRuns,
+    hasQueuedRuns: queuedRunCount > 0,
+    recoveryBlocked: managedRecovery !== null,
+  });
   // The context window is the current conversation's, so neither a handoff destination nor
   // the fresh session armed by /clear inherits it.
   const resumeCompactionTokens =
@@ -2767,6 +2859,11 @@ export default function ChatView(props: ChatViewProps) {
       deriveProviderExtensionStatuses(serverProjection),
     );
     const extensionStatusItems = extensionStatusBanner === null ? [] : [extensionStatusBanner];
+    const hostRecoveryBanner =
+      activeEnvironment?.connection.phase === "connected"
+        ? managedHostRecoveryBannerItem(environmentId, managedRecovery, messages)
+        : null;
+    const hostRecoveryItems = hostRecoveryBanner === null ? [] : [hostRecoveryBanner];
     const usageLimitsItems = usageLimitsBanner === null ? [] : [usageLimitsBanner];
     const projectCloneItems = projectCloneBannerItem === null ? [] : [projectCloneBannerItem];
     // An approval's feedback goes to that approval; the armed session waits for the next message.
@@ -2780,6 +2877,7 @@ export default function ChatView(props: ChatViewProps) {
         ...fallbackItems,
         ...limitRecoveryItems,
         ...extensionStatusItems,
+        ...hostRecoveryItems,
         ...usageLimitsItems,
         ...projectCloneItems,
         ...freshSessionItems,
@@ -2791,6 +2889,7 @@ export default function ChatView(props: ChatViewProps) {
       ...fallbackItems,
       ...limitRecoveryItems,
       ...extensionStatusItems,
+      ...hostRecoveryItems,
       ...usageLimitsItems,
       ...projectCloneItems,
       ...freshSessionItems,
@@ -2905,7 +3004,9 @@ export default function ChatView(props: ChatViewProps) {
         queuedRunsControlRef.current?.editLatest(event.repeat) === true,
       "thread.stop": ({ event }) => {
         if (!canInterruptRunningThread) return false;
-        if (!event.repeat) void onInterruptStable();
+        if (event.repeat) return;
+        if (composerRef.current) composerRef.current.requestStop();
+        else void onInterruptStable();
       },
     },
     fallback: (command) => {
@@ -2928,10 +3029,12 @@ export default function ChatView(props: ChatViewProps) {
       if (action === "rightPanel.toggle") toggleRightPanelStable();
       else if (action === "rightPanel.toggleMaximized") toggleRightPanelMaximizedStable();
       else if (action === "rightPanel.close") closeActiveRightPanelSurfaceStable();
+      else if (action === "rightPanel.openAgent") addAgentSurfaceStable();
     });
   }, [
     embedded,
     backgroundThread,
+    addAgentSurfaceStable,
     toggleRightPanelStable,
     toggleRightPanelMaximizedStable,
     closeActiveRightPanelSurfaceStable,
@@ -3013,6 +3116,19 @@ export default function ChatView(props: ChatViewProps) {
     void sendStandaloneCommand("/compact", gt("Failed to compact context."));
   };
 
+  const onAgentCompactContext = useStableCallback((selection: ModelSelection) => {
+    if (
+      agentCompactDisabled ||
+      !agentPanelMatchesSelection(
+        selection,
+        composerRef.current?.getSendContext().selectedModelSelection,
+      )
+    ) {
+      return;
+    }
+    void sendStandaloneCommand("/compact", gt("Failed to compact context."));
+  });
+
   const {
     getModelDisabledReason,
     handleInteractionModeChangeStable,
@@ -3040,6 +3156,7 @@ export default function ChatView(props: ChatViewProps) {
     interactionMode,
     interactionModeEnabled,
     isLocalDraftThread,
+    isScratchProject: activeProjectIsScratch,
     canOverrideServerThreadEnvMode,
     setPendingServerThreadEnvModeEntry,
     setPendingServerThreadStartFromOriginByThreadId,
@@ -3141,7 +3258,6 @@ export default function ChatView(props: ChatViewProps) {
     acknowledgeActiveThreadWoke,
     onSideChat: sideChat.available ? sendSideChatStable : undefined,
     sideChatDisabledReason,
-    handleNewThreadInActiveProject,
     persistThreadSettingsForNextTurn,
     linkCheckoutPullRequest,
     releaseSentInteractionMode: releaseComposerInteractionMode,
@@ -3161,7 +3277,7 @@ export default function ChatView(props: ChatViewProps) {
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => {
-    void onSend(undefined, "auto", "foreground", { annotation, image });
+    void onSend(undefined, undefined, "foreground", { annotation, image });
   };
   const sendPreviewAnnotationStable = useStableCallback(sendPreviewAnnotation);
   const onComposerResumeStable = useStableCallback(onResume);
@@ -3271,7 +3387,6 @@ export default function ChatView(props: ChatViewProps) {
   const shownThreadSyncPhase = activeEnvironmentUnavailable ? null : delayedThreadSyncPhase;
   const hasThreadNow =
     attentionNow !== null || workNow !== null || goalNow !== null || shownThreadSyncPhase !== null;
-  const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
   // The queue control is mounted for every server thread but joins the footer only while it shows
   // something, by its own rule: an optimistic message stops counting once the server has it.
   const hasQueuedTurns =
@@ -3379,6 +3494,128 @@ export default function ChatView(props: ChatViewProps) {
     runShellCommand: runSideChatShellCommandStable,
   };
 
+  const focusRequestStatus =
+    activeFocusedPendingRequest === null
+      ? undefined
+      : serverProjection?.runtimeRequests.find(
+          (request) => request.id === activeFocusedPendingRequest.requestId,
+        )?.status;
+  const focusRequestEnded =
+    focusedPendingRequest !== null &&
+    (activeFocusedPendingRequest === null ||
+      (focusRequestStatus !== undefined && focusRequestStatus !== "pending"));
+  if (focusRequestEnded) {
+    setFocusedPendingRequest(null);
+  }
+  const pendingFocusRequest =
+    !focusRequestEnded &&
+    activeThread &&
+    !rightPanelMaximized &&
+    !(prefersPlanSidebarSheet && rightPanelPresent) &&
+    activeFocusedPendingRequest?.delivered !== true
+      ? activeFocusedPendingRequest
+      : null;
+  const pendingFocusTargetKind = (() => {
+    if (pendingFocusRequest === null) return null;
+    if (pendingFocusRequest.kind !== undefined) return pendingFocusRequest.kind;
+    if (pendingUserInputs.some((q) => q.requestId === pendingFocusRequest.requestId)) {
+      return "question" as const;
+    }
+    if (pendingApprovals.some((a) => a.requestId === pendingFocusRequest.requestId)) {
+      return "approval" as const;
+    }
+    return "link" as const;
+  })();
+  const focusedApprovalRequest =
+    pendingFocusRequest !== null &&
+    pendingFocusTargetKind === "approval" &&
+    pendingApprovals.some((approval) => approval.requestId === pendingFocusRequest.requestId)
+      ? { requestId: pendingFocusRequest.requestId, token: pendingFocusRequest.token }
+      : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- waits for the promoted question's actionable control inside this pane and consumes the request only after focus lands
+  useEffect(() => {
+    if (pendingFocusRequest === null || pendingFocusTargetKind === "approval") return;
+    const chatColumn = chatColumnRef.current;
+    if (chatColumn === null) return;
+    const { requestId, token } = pendingFocusRequest;
+    const tryFocus = () => {
+      const question =
+        pendingFocusTargetKind === "question"
+          ? pendingUserInputs.find((input) => input.requestId === requestId)
+          : undefined;
+      if (pendingFocusTargetKind === "question" && question === undefined) return false;
+      if (question !== undefined) {
+        const panel = chatColumn.querySelector<HTMLElement>(
+          `[data-pending-user-input-request-id="${CSS.escape(requestId)}"]`,
+        );
+        if (panel === null) return false;
+        const draftKey = userInputDraftKey(environmentId, activeThreadId, requestId);
+        const questionIndex = draftKey
+          ? (usePendingUserInputQuestionIndex.getState()[draftKey] ?? 0)
+          : 0;
+        const draftAnswers = draftKey
+          ? (usePendingUserInputAnswers.getState()[draftKey] ?? {})
+          : {};
+        const currentStep = derivePendingUserInputProgress(
+          question.questions,
+          draftAnswers,
+          questionIndex,
+        ).activeQuestion;
+        if (currentStep?.allowCustomAnswer === false) {
+          const action =
+            panel.querySelector<HTMLElement>(
+              'button[data-pending-user-input-toggle="collapsed"]:not(:disabled)',
+            ) ??
+            panel.querySelector<HTMLElement>(
+              "button:not(:disabled):not([aria-disabled='true']):not([data-pending-user-input-toggle]):not([data-pending-user-input-dismiss])",
+            );
+          if (action === null || !isWorkspaceElementVisible(action)) return false;
+          action.scrollIntoView({ block: "nearest" });
+          action.focus({ preventScroll: true });
+          return action.ownerDocument.activeElement === action;
+        }
+      }
+      const editor = chatColumn.querySelector<HTMLElement>(
+        '[data-composer-delivery-key] [contenteditable="true"]:not([aria-disabled="true"])',
+      );
+      if (editor === null || !isWorkspaceElementVisible(editor)) return false;
+      focusComposerStable();
+      return editor.ownerDocument.activeElement === editor;
+    };
+    if (tryFocus()) {
+      markPendingRequestFocusHandled(token);
+      return;
+    }
+    const observer = new MutationObserver(() => {
+      if (!tryFocus()) return;
+      observer.disconnect();
+      markPendingRequestFocusHandled(token);
+    });
+    observer.observe(chatColumn, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: [
+        "disabled",
+        "aria-disabled",
+        "aria-hidden",
+        "hidden",
+        "inert",
+        "contenteditable",
+      ],
+    });
+    return () => observer.disconnect();
+  }, [
+    activeThreadId,
+    environmentId,
+    focusComposerStable,
+    markPendingRequestFocusHandled,
+    pendingFocusRequest,
+    pendingFocusTargetKind,
+    pendingUserInputs,
+  ]);
+
   if (!activeThread) {
     return embedded ? null : <NoActiveThreadState />;
   }
@@ -3399,6 +3636,23 @@ export default function ChatView(props: ChatViewProps) {
       onSendAnnotation={sendPreviewAnnotationStable}
       onCloseSurface={closeRightPanelSurface}
       sideChatParentPanel={sideChatParentPanel}
+      agent={{
+        config:
+          serverConfig === null
+            ? null
+            : {
+                environment: serverConfig.environment,
+                providers: providerStatuses,
+                settings: serverConfig.settings,
+              },
+        projectPath: activeProject?.workspaceRoot ?? null,
+        environmentLabel: activeEnvironment?.label ?? activeThread.environmentId,
+        compactDisabled: agentCompactDisabled,
+        compactTarget: pendingHandoffSelection,
+        onCompact: onAgentCompactContext,
+        onOpenThread: onOpenRelatedThreadStable,
+        onFocusRequest: focusPendingRequestStable,
+      }}
       terminal={{
         launchContext: activeTerminalLaunchContext ?? null,
         keybindings,
@@ -3490,6 +3744,7 @@ export default function ChatView(props: ChatViewProps) {
       )}
       {rightPanelControlsAtRoot && !embedded ? panelLayoutControls : null}
       <div
+        ref={chatColumnRef}
         className={cn(
           "flex min-h-0 min-w-0 flex-col overflow-x-hidden",
           rightPanelMaximized ? "w-0 flex-none" : "flex-1",
@@ -3539,6 +3794,9 @@ export default function ChatView(props: ChatViewProps) {
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              {...(agentPanelAvailable && supportsTasks
+                ? { onOpenTasks: addAgentSurfaceStable }
+                : {})}
             />
           </header>
         )}
@@ -3625,6 +3883,8 @@ export default function ChatView(props: ChatViewProps) {
                   awaitingRequestId={
                     activePendingApproval?.requestId ?? activePendingUserInput?.requestId ?? null
                   }
+                  focusedApprovalRequest={focusedApprovalRequest}
+                  onFocusedApprovalHandled={markPendingRequestFocusHandled}
                   activeTurnStartedAt={activeWorkStartedAt}
                   providerStartingLabel={
                     activeActivityRun?.providerStartingLabelMsg
@@ -3808,6 +4068,7 @@ export default function ChatView(props: ChatViewProps) {
                                 routeKind={routeKind}
                                 routeThreadRef={routeThreadRef}
                                 draftId={draftId}
+                                isScratchProject={activeProjectIsScratch}
                                 activeThreadId={activeThreadId}
                                 activeThread={activeThread}
                                 activeThreadRuns={serverProjection?.runs ?? EMPTY_RUNS}
@@ -3820,6 +4081,7 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 phase={phase}
                                 canSteer={!compactionBlocksSteer}
+                                deliveryRun={composerDeliveryRun}
                                 canInterrupt={canInterruptRunningThread}
                                 isSendBusy={
                                   (isSendBusy && !sendQueuesBehindSetup) ||
@@ -3829,6 +4091,7 @@ export default function ChatView(props: ChatViewProps) {
                                   isResuming
                                 }
                                 canResume={canResume}
+                                resumeBlockedReason={resumeAction.blockedReason}
                                 isRevertingCheckpoint={isRevertingCheckpoint}
                                 sendDisabledReason={
                                   !canOperateThread
@@ -3885,7 +4148,7 @@ export default function ChatView(props: ChatViewProps) {
                                 activeThreadModelSelection={activeThread?.modelSelection}
                                 activeProjectId={activeProject?.id ?? null}
                                 projectName={activeProject?.title}
-                                compactThreadUnavailable={compactThreadUnavailable}
+                                compactThreadUnavailable={compactDisabled}
                                 compactDisabled={compactDisabled}
                                 resolvedTheme={resolvedTheme}
                                 settings={settings}
@@ -3982,6 +4245,9 @@ export default function ChatView(props: ChatViewProps) {
                                     : {})}
                                   envLocked={envLocked}
                                   onComposerFocusRequest={scheduleComposerFocusStable}
+                                  {...(agentPanelAvailable
+                                    ? { onOpenAgent: addAgentSurfaceStable }
+                                    : {})}
                                   {...(canCheckoutPullRequestIntoThread
                                     ? { onCheckoutPullRequestRequest: openPullRequestDialogStable }
                                     : {})}
@@ -4113,6 +4379,7 @@ export default function ChatView(props: ChatViewProps) {
                     ? { onCheckoutPullRequestRequest: openPullRequestDialogStable }
                     : {})}
                   onComposerFocusRequest={scheduleComposerFocusStable}
+                  {...(agentPanelAvailable ? { onOpenAgent: addAgentSurfaceStable } : {})}
                   {...(isServerThread && isGitRepo
                     ? { onOpenChanges: openChangesFromThreadPanelStable }
                     : {})}
@@ -4204,6 +4471,7 @@ export default function ChatView(props: ChatViewProps) {
           onDuplicateBrowser={duplicateBrowserSurfaceStable}
           onAddTerminal={addTerminalSurfaceStable}
           onAddDiff={addDiffSurfaceStable}
+          onAddAgent={agentPanelAvailable ? addAgentSurfaceStable : undefined}
           onAddFiles={addFilesSurfaceStable}
           onAddPullRequest={addPullRequestSurfaceStable}
           onAddPullRequests={addPullRequestsSurfaceStable}

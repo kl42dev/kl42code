@@ -5,7 +5,10 @@ import type {
 } from "@t3tools/contracts";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 
-import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
+import {
+  applyEffectiveContextPolicyUpdate,
+  applyOrchestrationV2ProjectionEvent,
+} from "./orchestrationV2Projection.ts";
 import {
   mergeOlderHistoryIntoProjection,
   mergeOlderSubagentsIntoProjection,
@@ -52,13 +55,22 @@ export function applyThreadStreamItem(
       historyCursor: item.hasMoreHistory === true ? (item.historyCursor ?? null) : null,
     };
   }
-  if (item.kind === "synchronized" || item.sequence <= state.sequence) return state;
+  if (item.kind === "synchronized") {
+    if (state.projection === null) return state;
+    const projection = applyEffectiveContextPolicyUpdate(
+      state.projection,
+      item.contextPolicyUpdate,
+    );
+    return projection === state.projection ? state : { ...state, projection };
+  }
+  if (item.sequence <= state.sequence) return state;
   if (item.kind === "unknown-event") return { ...state, sequence: item.sequence };
   const projection =
     applyOrchestrationV2ProjectionEvent(
       state.projection,
       item.event,
       state.partial === null ? undefined : { partialTimeline: true, ...state.partial },
+      item.effectiveContextPolicy,
     ) ?? state.projection;
   const turnItem = item.event.type === "turn-item.updated" ? item.event.payload : null;
   const watermark = state.partial?.latestLocalTurnOrdinal ?? null;

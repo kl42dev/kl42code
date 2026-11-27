@@ -35,6 +35,7 @@ const harness = vi.hoisted(() => {
     reset: () => undefined,
     checkout: vi.fn(),
     draftProjectRefs: [] as unknown[],
+    draftFocusRequestIds: [] as Array<string | undefined>,
     // Hook results stay stable across renders, as the real hooks' are. Only
     // main's screen reads these (see the main-comparison mocks below).
     layout: { deferThreadSelectionUntil: () => undefined },
@@ -62,8 +63,12 @@ vi.mock("./ThreadScreenHost", () => ({
   ThreadScreenFallback: ({ children }: { children: ReactNode }) => <>{children}</>,
 }));
 vi.mock("./NewTaskDraftScreen", () => ({
-  NewTaskDraftScreen: (props: { initialProjectRef: { branch?: string | null } }) => {
+  NewTaskDraftScreen: (props: {
+    initialProjectRef: { branch?: string | null };
+    focusComposerRequestId?: string;
+  }) => {
     harness.draftProjectRefs.push(props.initialProjectRef);
+    harness.draftFocusRequestIds.push(props.focusComposerRequestId);
     return <p>draft on {props.initialProjectRef.branch}</p>;
   },
 }));
@@ -98,6 +103,7 @@ vi.mock("@react-navigation/native", () => ({
 }));
 
 import { NewTaskDraftRouteScreen } from "./NewTaskDraftRouteScreen";
+import { consumeComposerFocusRequest } from "./thread-route-state";
 
 const project = { environmentId: "env-1", id: "project-1", workspaceRoot: "/repo" };
 const connected: Snapshot["catalog"] = {
@@ -191,4 +197,48 @@ it("hands the draft screen the same project ref across re-renders", async () => 
   // A stable ref lets the compiled screen skip re-rendering the draft screen at all; an unstable
   // one re-renders it with a second ref.
   expect(new Set(harness.draftProjectRefs).size).toBe(1);
+});
+
+it("forwards a one-time composer focus request only when focusComposer is set", () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  harness.draftFocusRequestIds.length = 0;
+  harness.set({ projects: [project], catalog: connected });
+
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+
+  const chatDraft = {
+    requestId: "chat-focus-1",
+    environmentId: "env-1",
+    projectId: "project-1",
+    focusComposer: true,
+  };
+  harness.route = { key: "chat-focus-route", name: "Thread", params: { draft: chatDraft } };
+  act(() =>
+    root.render(
+      <NewTaskDraftRouteScreen
+        route={{ key: "chat-focus-route", name: "Thread", params: chatDraft } as never}
+      />,
+    ),
+  );
+  expect(harness.draftFocusRequestIds.at(-1)).toBe("chat-focus-1");
+  expect(consumeComposerFocusRequest("chat-focus-1")).toBe(true);
+  expect(consumeComposerFocusRequest("chat-focus-1")).toBe(false);
+  expect(consumeComposerFocusRequest(undefined)).toBe(false);
+
+  const regularDraft = {
+    requestId: "code-draft-1",
+    environmentId: "env-1",
+    projectId: "project-1",
+  };
+  harness.route = { key: "code-route", name: "Thread", params: { draft: regularDraft } };
+  act(() =>
+    root.render(
+      <NewTaskDraftRouteScreen
+        route={{ key: "code-route", name: "Thread", params: regularDraft } as never}
+      />,
+    ),
+  );
+  expect(harness.draftFocusRequestIds.at(-1)).toBeUndefined();
 });

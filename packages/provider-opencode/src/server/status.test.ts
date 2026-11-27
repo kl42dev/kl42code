@@ -1298,6 +1298,22 @@ it.effect("reads an already loaded OpenCode 2 directory once without waiting for
   }),
 );
 
+it.effect("does not complete an OpenCode 2 skill read with only its early list", () =>
+  Effect.gen(function* () {
+    const first = { commands: builtinCommands, skills: builtinSkills };
+    const load = yield* Effect.forkChild(
+      loadOpenCode2Workspace(
+        Effect.succeed(first),
+        Effect.never,
+        Effect.succeed(false),
+        Effect.succeed(false),
+      ),
+    );
+    yield* TestClock.adjust("10 seconds");
+    NodeAssert.deepEqual(yield* Fiber.join(load), { ...first, skillsUnread: true });
+  }),
+);
+
 it.effect("lists a catalog whose cold server start outlasts the settle budget", () =>
   Effect.gen(function* () {
     const catalog: ReadonlyArray<OpenCode2Model> = [

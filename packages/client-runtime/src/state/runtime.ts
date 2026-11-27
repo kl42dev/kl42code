@@ -4,10 +4,13 @@ import type { QueryPersistence } from "./queryPersistence.ts";
 import { createCommandPermissions } from "./commandPermissions.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
+import { sessionDeniesScope } from "./session.ts";
 export { runStreamInEnvironment, followStreamInEnvironment } from "./environmentStreams.ts";
 import {
+  type AuthSessionState,
   type ClientGuardedRpcTag,
   EnvironmentId,
+  ORCHESTRATION_V2_WS_METHODS,
   type EnvironmentId as EnvironmentIdType,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -35,7 +38,9 @@ import {
   EnvironmentRpcUnavailableError,
   request,
   requestGuarded,
+  requiredRpcScopesForMethod,
   RpcPermissionGuard,
+  scopeRequiredError,
   subscribe,
 } from "../rpc/client.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -1190,4 +1195,64 @@ export function createEnvironmentRpcCommand<
     requiredScopes: permissions.requiredScopes,
     permissionAtom: permissions.permissionAtom,
   };
+}
+
+/** @public Shared command for the panel and retained exact Tasks controls. */
+export function createThreadTaskActionCommand<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
+) {
+  return createEnvironmentRpcCommand(runtime, {
+    label: "threadTasks.applyAction",
+    tag: ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction,
+  });
+}
+
+/**
+ * Installs a session-backed `RpcPermissionGuard` for direct read queries that
+ * do not go through `createEnvironmentRpcCommand`.
+ */
+export function provideSessionRpcPermissionGuard(
+  registry: AtomRegistry.AtomRegistry,
+  sessionStateAtom: (
+    environmentId: EnvironmentIdType,
+  ) => Atom.Atom<AsyncResult.AsyncResult<AuthSessionState, unknown>>,
+) {
+  const authorize = Effect.fn("EnvironmentRpc.authorizeSession")(function* (
+    environmentId: EnvironmentIdType,
+    method: string,
+    payload: unknown,
+  ) {
+    const scopes = requiredRpcScopesForMethod(method, payload);
+    if (scopes.length === 0) return;
+    const sessionAtom = sessionStateAtom(environmentId);
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* AtomRegistry.mount(registry, sessionAtom);
+        const settled = yield* AtomRegistry.toStream(registry, sessionAtom).pipe(
+          Stream.filter((result) => result._tag !== "Initial" && !result.waiting),
+          Stream.runHead,
+          Effect.timeoutOption(6_000),
+        );
+        if (Option.isNone(settled) || Option.isNone(settled.value)) {
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId,
+            reason: "permission_check_failed",
+            message: "Could not verify session permissions before sending the request.",
+          });
+        }
+        const sessionResult = settled.value.value;
+        const denied = scopes.find((scope) => sessionDeniesScope(sessionResult, scope));
+        if (denied !== undefined) return yield* scopeRequiredError(denied);
+        if (sessionResult._tag !== "Success") {
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId,
+            reason: "permission_check_failed",
+            message: "Could not verify session permissions before sending the request.",
+          });
+        }
+      }),
+    );
+  });
+  return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.provideService(effect, RpcPermissionGuard, { authorize });
 }

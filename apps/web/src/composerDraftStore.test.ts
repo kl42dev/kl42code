@@ -699,6 +699,25 @@ describe("composerDraftStore context persistence", () => {
 
   beforeEach(resetComposerDraftStore);
 
+  it("restores an empty delivery override after clearing the content and switching threads", () => {
+    const other = scopeThreadRef(OTHER_TEST_ENVIRONMENT_ID, threadRef.threadId);
+    const store = useComposerDraftStore.getState();
+    store.setDeliveryMode(threadRef, "restart");
+    store.setPrompt(threadRef, "an unsent follow-up");
+    store.clearComposerContent(threadRef);
+    store.setPrompt(other, "a different draft");
+    expect(store.getComposerDraft(threadRef)?.deliveryMode).toBe("restart");
+    expect(store.getComposerDraft(other)?.deliveryMode).toBeNull();
+
+    const persisted = partializeComposerDraftStoreState(useComposerDraftStore.getState());
+    const reloaded = useComposerDraftStore.persist.getOptions().merge!(
+      JSON.parse(JSON.stringify(persisted)),
+      useComposerDraftStore.getInitialState(),
+    );
+    expect(reloaded.draftsByThreadKey[scopedThreadKey(threadRef)]?.deliveryMode).toBe("restart");
+    expect(reloaded.draftsByThreadKey[scopedThreadKey(other)]?.deliveryMode).toBeNull();
+  });
+
   it("preserves snapshots and inline positions through repeated persistence and hydration", () => {
     const terminal = {
       ...makeTerminalContext({ id: "checkout-console" }),
@@ -3021,5 +3040,58 @@ describe("composerDraftStore checkout pull request", () => {
       vi.useRealTimers();
       resetComposerDraftStore();
     }
+  });
+
+  it("keeps Chat per-model options separate from Code sticky model options", () => {
+    resetComposerDraftStore();
+    const store = useComposerDraftStore.getState();
+    const codeDraftId = DraftId.make("draft-code-opt");
+    const chatDraftId = DraftId.make("draft-chat-opt");
+    const envId = EnvironmentId.make("local");
+    store.setProjectDraftThreadId(
+      { environmentId: envId, projectId: ProjectId.make("code") },
+      codeDraftId,
+    );
+    store.setProjectDraftThreadId(
+      { environmentId: envId, projectId: ProjectId.make("scratch") },
+      chatDraftId,
+    );
+
+    const codexDriver = ProviderDriverKind.make("codex");
+    const codexInstanceId = ProviderInstanceId.make("codex");
+
+    store.setProviderModelOptions(
+      codeDraftId,
+      codexDriver,
+      [{ id: "reasoningEffort", value: "medium" }],
+      {
+        instanceId: codexInstanceId,
+        model: "gpt-5.4",
+        persistSticky: true,
+      },
+    );
+    store.setProviderModelOptions(
+      chatDraftId,
+      codexDriver,
+      [{ id: "reasoningEffort", value: "high" }],
+      {
+        instanceId: codexInstanceId,
+        model: "gpt-5.4",
+        persistSticky: false,
+        optionScope: "chat",
+      },
+    );
+
+    const next = useComposerDraftStore.getState();
+    expect(next.stickyModelSelectionByProvider[codexInstanceId]?.options).toEqual([
+      { id: "reasoningEffort", value: "medium" },
+    ]);
+    expect(next.stickyOptionsByModelByProvider[codexInstanceId]?.["gpt-5.4"]).toEqual([
+      { id: "reasoningEffort", value: "medium" },
+    ]);
+    expect(next.chatOptionsByModelByProvider[codexInstanceId]?.["gpt-5.4"]).toEqual([
+      { id: "reasoningEffort", value: "high" },
+    ]);
+    resetComposerDraftStore();
   });
 });

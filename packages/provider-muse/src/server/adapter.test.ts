@@ -1,3 +1,4 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Mock native realpath to exercise macOS case correction on every platform.
 import * as NodeFSP from "node:fs/promises";
 import { vi } from "vite-plus/test";
@@ -5,9 +6,13 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { MspError } from "@muse-code/sdk";
 import {
+  ChatAttachmentId,
+  CommandId,
+  type ContextPolicySnapshot,
   MUSE_DEFAULT_MODEL,
   EnvironmentId,
   MessageId,
+  type ModelSelection,
   NodeId,
   ProjectId,
   ProviderInstanceId,
@@ -30,6 +35,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -42,9 +48,11 @@ import type { MuseItem, MuseSubscriptionUsage } from "./protocol.ts";
 import type { MuseSdkHost, MuseSdkHostOptions } from "./sdk.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import type { ProviderUsageLimitsReport } from "@t3tools/provider-core/server/snapshot";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import { makeMuseAdapterV2, type MuseAdapterV2Options } from "./adapter.ts";
+import { makeMuseAdapterV2, museStaticCapabilities, type MuseAdapterV2Options } from "./adapter.ts";
 
 const testLayer = Layer.mergeAll(
   NodeServices.layer,
@@ -471,12 +479,16 @@ describe("MuseAdapterV2", () => {
           environment: { PATH: "/fake/bin" },
           createHost: async () => fake.host,
         });
+        const toolObservations: Array<ProviderAdapter.ProviderThreadToolsObservation> = [];
         const runtime = yield* adapter.openSession({
           threadId: THREAD_ID,
           providerSessionId: ProviderSessionId.make(`missing-${kind}`),
           modelSelection: modelSelection(),
           runtimePolicy,
           initialNativeThreadId: "missing-session",
+          observeThreadTools: (sample) => {
+            toolObservations.push(sample);
+          },
         });
         fake.queueResponse(
           "session/resume",
@@ -508,6 +520,13 @@ describe("MuseAdapterV2", () => {
         assert.strictEqual(fresh.id, allocated.id);
         assert.notStrictEqual(fresh.nativeThreadRef?.nativeId, "missing-session");
         assert.strictEqual(fake.closeCount(), 0);
+        assert.deepEqual(toolObservations, [
+          {
+            threadId: THREAD_ID,
+            cwd: runtimePolicy.cwd,
+            facts: { attachment: "unattached" },
+          },
+        ]);
         yield* runtime.startTurn(yield* turnInput(fresh));
         const admitted = yield* fake.takeCall("turn/start");
         assert.strictEqual(admitted.params.reasoningEffort, "max");
@@ -776,6 +795,34 @@ describe("MuseAdapterV2", () => {
       const fake = yield* makeFakeMuse();
       const harness = yield* makeHarness(fake);
       const { nativeId } = yield* startConversation(harness, fake);
+      yield* fake.emit("session/contextUsage", { usedTokens: 1000, windowTokens: 100_000 });
+      const context = yield* harness.takeEvent(
+        "provider_thread.updated",
+        (event) => event.providerThread.contextUsage?.usedTokens === 1000,
+      );
+      assert.equal(
+        museStaticCapabilities.context?.usageReporting,
+        context.providerThread.contextUsage ? "live" : undefined,
+      );
+      yield* fake.emit("session/tokenUsage", {
+        turnId: nativeId,
+        promptTokens: 10,
+        usage: {
+          inputTokens: 10,
+          outputTokens: 3,
+          cachedTokens: 1,
+          cacheWriteTokens: 1,
+          reasoningTokens: 1,
+        },
+      });
+      const billed = yield* harness.takeEvent(
+        "provider_turn.updated",
+        (event) => event.providerTurn.turnTokenUsage !== undefined,
+      );
+      assert.deepEqual(
+        museStaticCapabilities.usage?.tokens,
+        observedTurnTokenFields(billed.providerTurn.turnTokenUsage),
+      );
       yield* fake.emit("item/started", {
         turnId: nativeId,
         item: {
@@ -1438,6 +1485,78 @@ describe("MuseAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect.each(["native", "start", "steer"] as const)(
+    "prepares Muse image input before the native request (%s)",
+    (delivery) =>
+      Effect.gen(function* () {
+        const host = yield* ProviderHost.ProviderHost;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        const input = yield* turnInput(harness.providerThread);
+        const png = {
+          type: "file" as const,
+          id: ChatAttachmentId.make("muse-image"),
+          name: "diagram.png",
+          mimeType: "IMAGE/PNG",
+          sizeBytes: 3,
+        };
+        const unsupported = {
+          ...png,
+          type: "image" as const,
+          id: ChatAttachmentId.make("muse-image-svg"),
+          name: "diagram.svg",
+          mimeType: "image/svg+xml",
+        };
+        const path = host.resolveAttachmentPath(png)!;
+        yield* fileSystem.writeFile(path, Uint8Array.from([1, 2, 3]));
+        const message = { ...input.message, attachments: [png] };
+        const rejected = { ...message, attachments: [png, unsupported] };
+        if (delivery === "start") {
+          const refusal = yield* harness.runtime
+            .startTurn({ ...input, message: rejected })
+            .pipe(Effect.result);
+          assert.isFalse(fake.calls.some((call) => call.method === "turn/start"));
+          assert.match(
+            knownProviderFailureMessage(refusal._tag === "Failure" ? refusal.failure : undefined) ??
+              "",
+            /image format/i,
+          );
+        }
+        yield* harness.runtime.startTurn({ ...input, message });
+        const sent = yield* fake.takeCall("turn/start");
+        const active = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (event) => event.providerTurn.status === "running",
+        );
+        const steer = { ...input, providerTurnId: active.providerTurn.id, message };
+        if (delivery === "steer") {
+          const refusal = yield* harness.runtime
+            .steerTurn({ ...steer, message: rejected })
+            .pipe(Effect.result);
+          assert.isFalse(fake.calls.some((call) => call.method === "turn/steer"));
+          assert.match(
+            knownProviderFailureMessage(refusal._tag === "Failure" ? refusal.failure : undefined) ??
+              "",
+            /image format/i,
+          );
+        }
+        yield* harness.runtime.steerTurn(steer);
+        const steered = yield* fake.takeCall("turn/steer");
+        const expected = [
+          {
+            type: "text",
+            text: `Hello Muse\n\n[Attached file "diagram.png" is saved at: ${path}]`,
+          },
+          { type: "image", base64Data: "AQID", mediaType: "image/png" },
+        ];
+        assert.isArray(sent.params.input);
+        if (Array.isArray(sent.params.input))
+          assert.deepEqual(sent.params.input.slice(-2), expected);
+        assert.deepEqual(steered.params.input, expected);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("steers only the active native turn and waits for confirmed interruption", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeMuse();
@@ -1626,6 +1745,14 @@ describe("MuseAdapterV2", () => {
       const fake = yield* makeFakeMuse();
       const recovery = yield* makeFakeMuse("replacement");
       const harness = yield* makeHarness(fake, INSTANCE_ID, undefined, recovery);
+      assert.equal(
+        museStaticCapabilities.context?.manualCompaction,
+        harness.runtime.compactThread !== undefined,
+      );
+      assert.equal(
+        museStaticCapabilities.tools?.introspection,
+        harness.runtime.mcpApps?.listTools ? "mcp" : "none",
+      );
       yield* harness.runtime.compactThread!(yield* turnInput(harness.providerThread));
       const running = yield* harness.takeEvent("provider_turn.updated");
       yield* harness.runtime.interruptTurn({
@@ -2165,5 +2292,197 @@ describe("MuseAdapterV2", () => {
       assert.strictEqual(child.subagent.status, "failed");
       assert.strictEqual(child.subagent.result, "budget_exhausted");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each(["absent", "unsupportedThreshold", "pendingUnknownWindow"] as const)(
+    "keeps Muse legacy display pressure and manual compaction when contextPolicy is %s",
+    (policyMode) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        let providerThread = harness.providerThread;
+        const attachment = {
+          providerSessionId: ProviderSessionId.make(`session-${INSTANCE_ID}`),
+          providerThreadId: providerThread.id,
+          nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+          generation: "gen-muse-display-only",
+        };
+        const sourceRange = (runId: string, sequence: number) => ({
+          stream: { kind: "run" as const, id: runId },
+          first: { id: `${runId}-ev-${sequence}`, sequence },
+          last: { id: `${runId}-ev-${sequence}`, sequence },
+        });
+        const policyFor = (selection: ModelSelection): ContextPolicySnapshot | undefined =>
+          policyMode === "absent"
+            ? undefined
+            : policyMode === "unsupportedThreshold"
+              ? {
+                  key: { source: "thread", revision: CommandId.make("cmd-muse-unsupported") },
+                  policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+                  basis: { modelSelection: selection },
+                  resolution: { status: "parked", reason: "unsupportedThreshold" },
+                }
+              : {
+                  key: { source: "thread", revision: CommandId.make("cmd-muse-pending") },
+                  policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+                  basis: { modelSelection: selection },
+                  resolution: { status: "pending", reason: "unknownWindow" },
+                };
+
+        // 1. Ordinary turn with matched sourceRange/modelId stays display-only without lowerBound or sessionScoped updates.
+        const base1 = yield* turnInput(providerThread, 1, harness.policy);
+        const policy1 = policyFor(base1.modelSelection);
+        yield* harness.runtime.startTurn({
+          ...base1,
+          ...(policy1 === undefined ? {} : { contextPolicy: policy1 }),
+          contextPolicyAttachment: attachment,
+        });
+        const started1 = yield* fake.takeCall("turn/start");
+        const nativeId1 = started1.commandId!;
+        yield* fake.emit("session/tokenUsage", {
+          turnId: nativeId1,
+          modelId: base1.modelSelection.model,
+          promptTokens: 89_000,
+          usage: { inputTokens: 89_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(nativeId1, 10),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 90_000,
+          windowTokens: 200_000,
+          viewCursor: "cur-1",
+          sourceRange: sourceRange(nativeId1, 10),
+        });
+        yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 90_000,
+        );
+        yield* fake.emit("turn/completed", { turnId: nativeId1, terminal: "completed" });
+        const turn1Done = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (e) => e.providerTurn.completedAt !== null,
+        );
+        const thread1Done = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        yield* harness.takeEvent("turn.terminal");
+        assert.equal(turn1Done.providerTurn.tokenUsage?.usedTokens, 90_000);
+        assert.isUndefined(turn1Done.providerTurn.tokenUsage?.policyMeasurement);
+        assert.equal(thread1Done.providerThread.contextUsage?.usedTokens, 90_000);
+        assert.isUndefined(thread1Done.providerThread.contextUsage?.policyMeasurement);
+
+        // Idle session/modelChanged must NOT mutate session.model or trigger an extra session/setModel RPC.
+        yield* fake.emit("session/modelChanged", { modelId: "muse-other-model" });
+
+        // Late idle usage stays display-only and non-sessionScoped, including older replays and unrecognized fields.
+        yield* fake.emit("session/tokenUsage", {
+          turnId: nativeId1,
+          modelId: base1.modelSelection.model,
+          promptTokens: 95_000,
+          usage: { inputTokens: 95_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(nativeId1, 11),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 96_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(nativeId1, 11),
+        });
+        const lateThread = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 96_000,
+        );
+        assert.isUndefined(lateThread.providerThread.contextUsage?.policyMeasurement);
+        assert.isUndefined(lateThread.sessionScoped);
+
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 90_000,
+          windowTokens: 200_000,
+          viewCursor: "",
+          sourceRange: sourceRange(nativeId1, 10),
+        });
+        const replayedThread = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 90_000,
+        );
+        assert.isUndefined(replayedThread.providerThread.contextUsage?.policyMeasurement);
+        assert.isUndefined(replayedThread.sessionScoped);
+
+        // 2. Compaction preserves legacy tool_call node kind, omits counts, and keeps display contextUsage for every policy state.
+        providerThread = replayedThread.providerThread;
+        const base2 = yield* turnInput(providerThread, 2, harness.policy);
+        const policy2 = policyFor(base2.modelSelection);
+        yield* harness.runtime.startTurn({
+          ...base2,
+          ...(policy2 === undefined ? {} : { contextPolicy: policy2 }),
+          contextPolicyAttachment: attachment,
+        });
+        const started2 = yield* fake.takeCall("turn/start");
+        const nativeId2 = started2.commandId!;
+        assert.deepEqual(
+          fake.calls.map((c) => c.method).filter((m) => m === "session/setModel"),
+          [],
+        );
+        yield* fake.emit("item/completed", {
+          item: {
+            itemId: "cmp-pl-1",
+            turnId: nativeId2,
+            kind: "compaction",
+            status: "completed",
+            revision: 1,
+            outcome: "compacted",
+            summary: ["Compacted"],
+            tokensBefore: 120_000,
+            tokensAfter: 20_000,
+          },
+          sourceRange: sourceRange(nativeId2, 20),
+        });
+        const cmpNode = yield* harness.takeEvent(
+          "node.updated",
+          (e) => e.node.nativeItemRef?.nativeId?.includes("cmp-pl-1") === true,
+        );
+        const cmpItem = yield* harness.takeEvent(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "compaction",
+        );
+        assert.equal(cmpNode.node.kind, "tool_call");
+        assert(cmpItem.turnItem.type === "compaction");
+        assert.isUndefined(cmpItem.turnItem.beforeTokenCount);
+        assert.isUndefined(cmpItem.turnItem.afterTokenCount);
+        yield* fake.emit("turn/completed", { turnId: nativeId2, terminal: "completed" });
+        const thread2Done = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        yield* harness.takeEvent("turn.terminal");
+        assert.equal(thread2Done.providerThread.contextUsage?.usedTokens, 90_000);
+        assert.isUndefined(thread2Done.providerThread.contextUsage?.policyMeasurement);
+
+        // 3. Manual compaction preserves legacy noop failure and completed outcome unchanged.
+        providerThread = thread2Done.providerThread;
+        const base3 = yield* turnInput(providerThread, 3, harness.policy);
+        const policy3 = policyFor(base3.modelSelection);
+        yield* harness.runtime.compactThread!({
+          ...base3,
+          ...(policy3 === undefined ? {} : { contextPolicy: policy3 }),
+          contextPolicyAttachment: attachment,
+        });
+        const compactCall = yield* fake.takeCall("session/compact");
+        const compactNativeId = compactCall.commandId!;
+        yield* fake.emit("item/completed", {
+          turnId: compactNativeId,
+          item: {
+            itemId: "cmp-noop-1",
+            kind: "compaction",
+            revision: 1,
+            status: "completed",
+            outcome: "noop",
+            reason: "below_minimum",
+            turnId: compactNativeId,
+            trigger: "manual",
+          },
+        });
+        const noopTerminal = yield* harness.takeEvent("turn.terminal");
+        assert.equal(noopTerminal.status, "failed");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });

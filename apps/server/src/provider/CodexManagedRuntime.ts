@@ -1,5 +1,10 @@
 import { resolveManagedCodexHomeLayout } from "./CodexManagedHome.ts";
-import { CodexSettings, ProviderSetupError, type ProviderInstanceId } from "@t3tools/contracts";
+import {
+  CodexSettings,
+  ProviderSetupError,
+  type ProviderInstanceId,
+  type ProviderInstanceEnvironment,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -11,12 +16,18 @@ import { resolveSelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeR
 import * as CodexInstallation from "./CodexInstallation.ts";
 import { makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
 import { COMMAND_TIMEOUT_MS } from "./CodexManagedTokenProtocol.ts";
+import { mergeProviderProcessEnvironment } from "./providerProcessEnvironment.ts";
 import { materializeCodexShadowHome } from "./Drivers/CodexHomeLayout.ts";
+import { resolveCodexInstanceEndpoint } from "./codexLaunchArgs.ts";
 
 export interface CodexEffectiveRuntime {
   readonly config: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
   readonly revision: string;
+  readonly gatewayGrant?: {
+    readonly revoked: Effect.Effect<void>;
+    readonly release: Effect.Effect<void>;
+  };
 }
 const decodeSettings = Schema.decodeSync(CodexSettings);
 const managedCodexLaunchArgs = (command: string, args: ReadonlyArray<string>) =>
@@ -34,7 +45,8 @@ const managedCodexLaunchArgs = (command: string, args: ReadonlyArray<string>) =>
 export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(function* (options: {
   readonly instanceId: ProviderInstanceId;
   readonly enabled: boolean;
-  readonly environment: NodeJS.ProcessEnv;
+  readonly instanceEnvironment?: ProviderInstanceEnvironment | undefined;
+  readonly environment?: NodeJS.ProcessEnv;
   readonly config: CodexSettings;
 }) {
   const installation = yield* CodexInstallation.CodexInstallation;
@@ -58,39 +70,13 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
     options.config,
   );
   const homePath = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
-  const resolve = Effect.gen(function* () {
-    // Establish renewal availability before auth.access can consume a refresh token.
-    const endpoint = yield* broker.endpoint.pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderSetupError({
-            instanceId: options.instanceId,
-            operation: "runtime",
-            detail:
-              "Could not prepare the private managed Codex token listener. Restart T3 and retry.",
-            cause,
-          }),
-      ),
-    );
-    const executable = yield* installation.acquire().pipe(
-      Effect.mapError(
-        () =>
-          new ProviderSetupError({
-            instanceId: options.instanceId,
-            operation: "install",
-            detail: "Set up managed Codex before starting a session.",
-          }),
-      ),
-    );
-    const credentials = yield* auth.access;
-    const profileKey = yield* auth.profileKey(credentials);
-    const authArgs = selfInvocationArgs(invocation, [
-      "__managed-chatgpt-token",
-      endpoint,
-      options.instanceId,
-      environmentId,
-      profileKey,
-    ]);
+  const processEnvironment = yield* mergeProviderProcessEnvironment(
+    "codex",
+    { ...options.config, setupMode: "managed" },
+    options.instanceEnvironment,
+    options.environment,
+  );
+  const prepareHome = Effect.gen(function* () {
     yield* materializeCodexShadowHome(homeLayout).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
@@ -113,15 +99,58 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
           }),
       ),
     );
-    // Ambient CLI overrides cannot redirect a T3-owned token to a different provider.
-    const environment: NodeJS.ProcessEnv = {
-      ...options.environment,
-      CODEX_HOME: homePath,
-    };
-    delete environment.ACCESS_TOKEN;
-    delete environment.T3CODE_CODEX_LAUNCH_ARGS;
-    delete environment.OPENAI_API_KEY;
-    delete environment.OPENAI_BASE_URL;
+  });
+  const customEndpoint = resolveCodexInstanceEndpoint(options.config);
+  const resolve = Effect.gen(function* () {
+    const executable = yield* installation.acquire().pipe(
+      Effect.mapError(
+        () =>
+          new ProviderSetupError({
+            instanceId: options.instanceId,
+            operation: "install",
+            detail: "Set up managed Codex before starting a session.",
+          }),
+      ),
+    );
+    const environment: NodeJS.ProcessEnv = { ...processEnvironment, CODEX_HOME: homePath };
+    if (customEndpoint) {
+      yield* prepareHome;
+      return {
+        config: {
+          ...options.config,
+          enabled: options.enabled,
+          setupMode: "managed",
+          binaryPath: executable.executablePath,
+          homePath,
+          launchArgs: "",
+        },
+        environment,
+        revision: "endpoint",
+      } satisfies CodexEffectiveRuntime;
+    }
+    // Establish renewal availability before auth.access can consume a refresh token.
+    const endpoint = yield* broker.endpoint.pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderSetupError({
+            instanceId: options.instanceId,
+            operation: "runtime",
+            detail:
+              "Could not prepare the private managed Codex token listener. Restart T3 and retry.",
+            cause,
+          }),
+      ),
+    );
+    const credentials = yield* auth.access;
+    const profileKey = yield* auth.profileKey(credentials);
+    const authArgs = selfInvocationArgs(invocation, [
+      "__managed-chatgpt-token",
+      endpoint,
+      options.instanceId,
+      environmentId,
+      profileKey,
+    ]);
+    yield* prepareHome;
     return {
       config: decodeSettings({
         enabled: options.enabled,
@@ -134,5 +163,5 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
       revision: profileKey,
     } satisfies CodexEffectiveRuntime;
   });
-  return { auth, resolve, installation, homePath, homeLayout };
+  return { auth, resolve, installation, homePath, homeLayout, customEndpoint };
 });

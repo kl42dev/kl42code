@@ -2,7 +2,13 @@ import { describe, expect, it } from "vite-plus/test";
 import { ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { isJsonToolText, turnItemOutputImages, turnItemOutputText } from "./itemDetail.ts";
+import {
+  isJsonToolText,
+  turnItemHasDetail,
+  turnItemImageStagingFailures,
+  turnItemOutputImages,
+  turnItemOutputText,
+} from "./itemDetail.ts";
 
 describe("isJsonToolText", () => {
   it.each([
@@ -47,6 +53,22 @@ function toolItem(output: unknown): OrchestrationV2TurnItem {
 }
 
 describe("tool image output parsing", () => {
+  it("presents image failures without adding their codes to the output", () => {
+    const item = toolItem({
+      text: "Two image results",
+      imageStagingFailures: [
+        { imageIndex: 0, code: "attachment-too-large" },
+        { imageIndex: 3, code: "future-code" },
+        { imageIndex: -1, code: "attachment-missing" },
+      ],
+    });
+    expect(turnItemHasDetail(item)).toBe(true);
+    expect(turnItemOutputText(item)).toBe("Two image results");
+    expect(turnItemImageStagingFailures(item)).toEqual([
+      { imageIndex: 0, message: "The tool's image exceeded the size limit." },
+      { imageIndex: 3, message: "The tool's image could not be saved." },
+    ]);
+  });
   it.each(["image-only", "summary", "json"] as const)(
     "keeps structured fields beside %s content",
     (shape) => {

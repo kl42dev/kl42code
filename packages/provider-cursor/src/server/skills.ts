@@ -255,6 +255,15 @@ export const cursorPersonalSkillRoots = (environment: NodeJS.ProcessEnv = proces
     ),
   );
 
+export const cursorManagedSkillRoots = (environment: NodeJS.ProcessEnv) =>
+  cursorSkillRoots(undefined, environment).pipe(
+    Effect.map((roots) =>
+      roots.flatMap((root) =>
+        root.scope === "system" ? [{ directory: root.directory, kind: "builtIn" as const }] : [],
+      ),
+    ),
+  );
+
 const inspectCursorSkills = Effect.fn("inspectCursorSkills")(function* (
   cwd?: string,
   environment: NodeJS.ProcessEnv = process.env,

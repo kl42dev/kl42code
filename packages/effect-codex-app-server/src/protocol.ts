@@ -41,6 +41,7 @@ export interface CodexAppServerIncomingRequest {
 
 export interface CodexAppServerPatchedProtocolOptions {
   readonly stdio: Stdio.Stdio;
+  readonly redactDiagnostics?: <A>(value: A) => A;
   readonly terminationError?: Effect.Effect<CodexError.CodexAppServerError>;
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
@@ -158,6 +159,53 @@ const toProtocolMessage = (
   ...(fields.error !== undefined ? { error: fields.error } : {}),
 });
 
+const PROTOCOL_MESSAGE_FIELDS = ["id", "method", "params", "result", "error"] as const;
+
+function structuralDebugMethod(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return value.length <= 128 && /^[A-Za-z][A-Za-z0-9._:/-]*$/.test(value) ? value : "unknown";
+}
+
+function summarizeProtocolDebugEvent(
+  event: CodexAppServerProtocolLogEvent,
+): Readonly<Record<string, unknown>> {
+  const base: Record<string, unknown> = {
+    direction: event.direction,
+    stage: event.stage,
+  };
+  const payload = event.payload;
+  if (typeof payload === "string") {
+    return { ...base, payloadKind: "string", payloadBytes: Buffer.byteLength(payload, "utf8") };
+  }
+  if (Array.isArray(payload)) {
+    return { ...base, payloadKind: "array", itemCount: payload.length };
+  }
+  if (!isObject(payload)) {
+    return { ...base, payloadKind: payload === null ? "null" : typeof payload };
+  }
+  const method = structuralDebugMethod(payload.method);
+  const presentFields = PROTOCOL_MESSAGE_FIELDS.filter((field) => field in payload);
+  return {
+    ...base,
+    payloadKind: "object",
+    ...(method !== undefined ? { method } : {}),
+    ...(typeof payload.id === "number" ? { requestId: String(payload.id) } : {}),
+    ...(presentFields.length > 0 ? { presentFields } : {}),
+    ...(event.stage === "decode_failed" && typeof payload.operation === "string"
+      ? { operation: payload.operation }
+      : {}),
+    ...(event.stage === "decode_failed" && typeof payload.issueCount === "number"
+      ? { issueCount: payload.issueCount }
+      : {}),
+    ...(event.stage === "decode_failed" && Array.isArray(payload.issueKinds)
+      ? { issueKinds: payload.issueKinds }
+      : {}),
+    ...(event.stage === "decode_failed" && typeof payload.maximumPathDepth === "number"
+      ? { maximumPathDepth: payload.maximumPathDepth }
+      : {}),
+  };
+}
+
 export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPatchedProtocol")(
   function* (
     options: CodexAppServerPatchedProtocolOptions,
@@ -189,9 +237,12 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       if (event.direction === "outgoing" && !options.logOutgoing) {
         return Effect.void;
       }
+      const diagnostic = options.redactDiagnostics?.(event) ?? event;
       return (
-        options.logger?.(event) ??
-        Effect.logDebug("Codex App Server protocol event").pipe(Effect.annotateLogs({ event }))
+        options.logger?.(diagnostic) ??
+        Effect.logDebug("Codex App Server protocol event").pipe(
+          Effect.annotateLogs(summarizeProtocolDebugEvent(diagnostic)),
+        )
       );
     };
 
@@ -316,7 +367,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
           Deferred.fail(
             deferred,
             CodexError.CodexAppServerRequestError.fromProtocolError(
-              protocolError,
+              options.redactDiagnostics?.(protocolError) ?? protocolError,
               method,
               requestId,
             ),
@@ -399,12 +450,17 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         ? FiberMap.remove(requestHandlers, notification.params.requestId)
         : Effect.void;
 
-    const handleNotification = (notification: CodexAppServerIncomingNotification) =>
-      releaseResolvedRequest(notification).pipe(
+    const handleNotification = (received: CodexAppServerIncomingNotification) => {
+      const notification =
+        received.method === "error" || received.method === "turn/completed"
+          ? (options.redactDiagnostics?.(received) ?? received)
+          : received;
+      return releaseResolvedRequest(notification).pipe(
         Effect.andThen(Queue.offer(incomingNotifications, notification)),
         Effect.andThen(options.onNotification ? options.onNotification(notification) : Effect.void),
         Effect.asVoid,
       );
+    };
 
     const routeMessage = Effect.fnUntraced(function* (message: unknown) {
       if (Option.isSome(yield* Ref.get(terminationFailure))) return;

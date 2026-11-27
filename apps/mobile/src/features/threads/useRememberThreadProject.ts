@@ -20,14 +20,15 @@ export function useRememberThreadProject(project: EnvironmentProject | null) {
 
   useFocusEffect(
     useCallback(() => {
-      if (!remember || !environmentId || !projectId) return;
       const preferences = appAtomRegistry.get(mobilePreferencesAtom);
-      if (!AsyncResult.isSuccess(preferences)) return;
-      const last = preferences.value.lastThreadProject;
-      if (last?.environmentId === environmentId && last.projectId === projectId) return;
-      void runAtomCommand(appAtomRegistry, saveMobilePreferences, {
-        lastThreadProject: { environmentId, projectId },
-      });
+      if (AsyncResult.isSuccess(preferences) && remember && environmentId && projectId) {
+        const last = preferences.value.lastThreadProject;
+        if (last?.environmentId !== environmentId || last?.projectId !== projectId) {
+          void runAtomCommand(appAtomRegistry, saveMobilePreferences, {
+            lastThreadProject: { environmentId, projectId },
+          });
+        }
+      }
     }, [environmentId, projectId, remember]),
   );
 }

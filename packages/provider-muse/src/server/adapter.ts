@@ -1,7 +1,6 @@
 import { MspError, type ProcessExit, type SendUserTurnOptions } from "@muse-code/sdk";
 import {
   MUSE_DEFAULT_MODEL,
-  ProviderDriverKind,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
@@ -42,7 +41,11 @@ import * as Stream from "effect/Stream";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  T3_INSTRUCTION_DRIVERS,
+  t3InstructionSections,
+  t3RuntimePrompt,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { museModelCapabilities, resolveMuseReasoningEffort } from "./modelCatalog.ts";
 import {
   MuseApproval,
@@ -82,7 +85,7 @@ import type * as ProviderEventLoggers from "@t3tools/provider-core/server/Provid
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import {
   providerMessageTextWithAttachmentPaths,
-  isProviderNativeImageAttachment,
+  readProviderImageAttachments,
 } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -103,7 +106,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { museItemStatus, museToolPresentation } from "./itemPresentation.ts";
 
-const MUSE_PROVIDER = ProviderDriverKind.make("muse");
+const MUSE_PROVIDER = T3_INSTRUCTION_DRIVERS.muse;
 const isOpenSessionError = Schema.is(ProviderAdapter.ProviderAdapterOpenSessionError);
 const isProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 
@@ -200,6 +203,18 @@ const MuseProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+export const museStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
+  MuseProviderCapabilitiesV2,
+  {
+    context: { usageReporting: "live", manualCompaction: true },
+    usage: {
+      tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
+      costSource: "none",
+    },
+    instructions: { channel: "prompt-prefix" },
+  },
+);
+
 export interface MuseAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: MuseSettings;
@@ -289,6 +304,14 @@ const TOOLS_WITH_NATIVE_ROWS = new Set(["write_todos", "request_user_input", "wo
 const MODEL_OUTPUT_KINDS = new Set(["agentMessage", "reasoning", "toolCall"]);
 const responseAnswerSchema = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
 
+export function buildMuseRuntimePrompt(input: {
+  readonly model: string | undefined;
+  readonly reasoningEffort: string | undefined;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+}): string {
+  return t3RuntimePrompt(t3InstructionSections({ driver: MUSE_PROVIDER, ...input }));
+}
+
 export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
   options: MuseAdapterV2Options,
 ) {
@@ -304,9 +327,34 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       detail,
       ...(payload === undefined ? {} : { payload }),
     });
+  // The turn or instruction read already supplies a span for these catalog lookups.
+  const resolveModel = Effect.fnUntraced(function* (selection: ModelSelection) {
+    if (selection.model !== MUSE_DEFAULT_MODEL) return selection.model;
+    const catalog = options.modelCatalog ? yield* options.modelCatalog : [];
+    return catalog.find((model) => model.isDefault && !model.isCustom)?.slug;
+  });
+  const selectionEffort = Effect.fnUntraced(function* (selection: ModelSelection) {
+    const catalog = options.modelCatalog ? yield* options.modelCatalog : [];
+    const model = yield* resolveModel(selection);
+    const selected = getModelSelectionStringOptionValue(selection, "reasoningEffort");
+    return resolveMuseReasoningEffort(
+      catalog.find((entry) => entry.slug === model)?.capabilities ?? museModelCapabilities(),
+      selected,
+    );
+  });
+  const readInstructionOverrides = Effect.fn("MuseAdapter.readInstructionOverrides")(function* (
+    selection: ModelSelection,
+  ) {
+    return {
+      model: yield* resolveModel(selection),
+      reasoningEffort: yield* selectionEffort(selection),
+    };
+  });
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: MUSE_PROVIDER,
+    readInstructionOverrides,
+    publishedBackgroundWait: false,
     getCapabilities: Effect.fn("MuseAdapter.getCapabilities")(function () {
       return Effect.succeed(MuseProviderCapabilitiesV2);
     }),
@@ -358,15 +406,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       let relaunchable = false;
       let nativeSessionId: string | undefined;
       let thread: OrchestrationV2ProviderThread | undefined;
+      let lastModelSelection = input.modelSelection;
       let active: ActiveTurn | undefined;
       let lastProviderTurn: OrchestrationV2ProviderTurn | undefined;
       let latestSubscriptionUsage: MuseSubscriptionUsage | undefined;
       const agentEndedAt = new Map<string, DateTime.Utc>();
-      const resolveModel = Effect.fnUntraced(function* (selection: ModelSelection) {
-        if (selection.model !== MUSE_DEFAULT_MODEL) return selection.model;
-        const catalog = options.modelCatalog ? yield* options.modelCatalog : [];
-        return catalog.find((model) => model.isDefault && !model.isCustom)?.slug;
-      });
       const pending = new Map<RuntimeRequestId, PendingRequest>();
       const seenTerminals = new Set<string>();
       const observedChildren = new Map<string, ActiveTurn>();
@@ -1451,6 +1495,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               yield* options.continuationRequests.offer({
                 threadId: thread.appThreadId,
                 providerThreadId: thread.id,
+                nativeThreadId: thread.nativeThreadRef?.nativeId ?? null,
+                providerSession: session,
+                sessionGeneration: input.continuationGeneration,
+                modelSelection: lastModelSelection,
                 driver: MUSE_PROVIDER,
                 detail: null,
                 ...(notification ? { notification } : {}),
@@ -1777,7 +1825,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       );
       const launchHost = Effect.fnUntraced(function* () {
         const epoch = ++hostEpoch;
-        const mcpSession = yield* mcpSessions.read(input.threadId);
+        const mcpSession = yield* mcpSessions.read(input.threadId, options.instanceId);
         const environment = McpProviderSession.withAgentDeviceEnvironment(
           options.environment,
           mcpSession,
@@ -1933,7 +1981,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         let missingNativeSession = false;
         return yield* Effect.gen(function* () {
           nativeSessionId = requestedId ?? host.connection.mintCommandId();
-          const mcpSession = yield* mcpSessions.read(args.threadId);
+          const mcpSession = yield* mcpSessions.read(args.threadId, options.instanceId);
           if (mcpSession && !host.initializeResult.grantedCapabilities.includes("sessionMcp"))
             return yield* protocolError(
               "Update Muse Code to a version that supports session MCP servers",
@@ -2015,6 +2063,14 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 createdAt,
                 updatedAt: createdAt,
               };
+          input.observeThreadTools?.({
+            threadId: args.threadId,
+            cwd: args.runtimePolicy.cwd,
+            facts:
+              config === undefined
+                ? { attachment: "unattached" }
+                : { attachment: "unknown", delivery: "muse_config" },
+          });
           session = {
             ...session,
             model: result.session.modelId ?? args.modelSelection.model,
@@ -2035,6 +2091,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         message: ProviderAdapter.ProviderAdapterV2TurnMessage,
       ) {
         const parts: SendUserTurnOptions<unknown>["input"] = [];
+        const images = yield* readProviderImageAttachments({
+          driver: MUSE_PROVIDER,
+          attachments: message.attachments,
+          resolveAttachmentPath: providerHost.resolveAttachmentPath,
+          fileSystem,
+        });
         const text = yield* providerMessageTextWithAttachmentPaths({
           text: message.text,
           attachments: message.attachments,
@@ -2042,19 +2104,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           resolveExtractedTextPath: providerHost.resolveExtractedTextPath,
         });
         if (text) parts.push({ type: "text", text });
-        for (const attachment of message.attachments)
-          if (isProviderNativeImageAttachment(attachment)) {
-            const path = providerHost.resolveAttachmentPath(attachment);
-            if (!path) return yield* protocolError("Muse image attachment is missing");
-            const bytes = yield* fileSystem
-              .readFile(path)
-              .pipe(Effect.mapError((cause) => protocolError("Cannot read Muse image", cause)));
-            parts.push({
-              type: "image",
-              base64Data: Buffer.from(bytes).toString("base64"),
-              mediaType: attachment.mimeType,
-            });
-          }
+        for (const { mimeType, data } of images) {
+          parts.push({ type: "image", base64Data: data, mediaType: mimeType });
+        }
         if (!parts.length) return yield* protocolError("Muse needs text or an image");
         return parts;
       });
@@ -2064,17 +2116,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         candidate.providerInstanceId === options.instanceId &&
         candidate.appThreadId === thread.appThreadId &&
         candidate.nativeThreadRef?.nativeId === nativeSessionId;
-      const selectionEffort = Effect.fnUntraced(function* (selection: ModelSelection) {
-        if (selection.instanceId !== options.instanceId)
-          return yield* protocolError("Model selection belongs to another Muse instance");
-        const catalog = options.modelCatalog ? yield* options.modelCatalog : [];
-        const model = yield* resolveModel(selection);
-        const selected = getModelSelectionStringOptionValue(selection, "reasoningEffort");
-        return resolveMuseReasoningEffort(
-          catalog.find((entry) => entry.slug === model)?.capabilities ?? museModelCapabilities(),
-          selected,
-        );
-      });
       const start = Effect.fnUntraced(function* (
         turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
         compact = false,
@@ -2095,6 +2136,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           turnInput.message.createdBy === "agent" &&
           turnInput.message.creationSource === "provider";
         const adopted = continuation ? wake : undefined;
+        if (!continuation && turnInput.modelSelection.instanceId !== options.instanceId)
+          return yield* protocolError("Model selection belongs to another Muse instance");
         const effort = continuation ? undefined : yield* selectionEffort(turnInput.modelSelection);
         const parts = compact || continuation ? [] : yield* prompt(turnInput.message);
         const targetModel = continuation
@@ -2106,6 +2149,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           });
           session = { ...session, model: targetModel };
         }
+        if (!continuation) lastModelSelection = turnInput.modelSelection;
         const nativeId = adopted?.nativeId ?? host.connection.mintCommandId();
         const startedAt = yield* DateTime.now;
         const providerTurn: OrchestrationV2ProviderTurn = {
@@ -2195,8 +2239,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 input: [
                   {
                     type: "text",
-                    text: buildRuntimeInstructions({
-                      harness: "Muse Code",
+                    text: buildMuseRuntimePrompt({
                       model: session.model ?? undefined,
                       reasoningEffort: effort,
                       runtimePolicy: turnInput.runtimePolicy,
@@ -2286,6 +2329,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         driver: MUSE_PROVIDER,
         providerSessionId: input.providerSessionId,
         providerSession: session,
+        readInstructionOverrides: (selection) =>
+          readInstructionOverrides(selection).pipe(
+            Effect.map((overrides) => ({
+              ...overrides,
+              model: overrides.model ?? session.model ?? undefined,
+            })),
+          ),
         events: Stream.fromQueue(events),
         backgroundTasksEndWithProcess: true,
         // A running workflow or a held Muse turn keeps the host: idle release must wait.

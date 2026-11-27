@@ -43,10 +43,15 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.projectSetupPreview]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupApply]: AuthFilesystemWriteScope,
   [WS_METHODS.projectSetupAdvise]: AuthSettingsWriteScope,
+  // Lists what `server.refreshProviders` already shows per provider, for every provider at once.
+  [WS_METHODS.activePromptsListSkills]: AuthOrchestrationReadScope,
   [WS_METHODS.activePromptsReadSkill]: AuthFilesystemReadScope,
   [WS_METHODS.activePromptsWriteSkill]: AuthFilesystemWriteScope,
   [WS_METHODS.activePromptsCreateSkill]: AuthFilesystemWriteScope,
   [WS_METHODS.activePromptsDeleteSkill]: AuthFilesystemWriteScope,
+  [ORCHESTRATION_V2_WS_METHODS.readThreadTools]: AuthOrchestrationReadScope,
+  [WS_METHODS.threadInstructionsRead]: AuthOrchestrationReadScope,
+  [WS_METHODS.threadContextFilesList]: AuthOrchestrationReadScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
   // An MCP sign-in stores a credential for the agent, as an account sign-in does.
   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
@@ -61,8 +66,11 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.serverCheckSecretSource]: AuthSettingsWriteScope,
   // Listing models spends the stored API key, so only those who can choose a model may.
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
+  [WS_METHODS.serverConfigureModelGateway]: AuthProvidersManageScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
   [WS_METHODS.serverReadProviderInventory]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverStopProviderHost]: AuthProvidersManageScope,
+  [WS_METHODS.serverRetryProviderHostRecovery]: AuthProvidersManageScope,
   // OMP settings include provider endpoints and stored-credential markers.
   [WS_METHODS.serverGetOmpSettings]: AuthProvidersManageScope,
   [WS_METHODS.serverSetOmpSetting]: AuthProvidersManageScope,
@@ -118,6 +126,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.scheduledTasksRunNow]: AuthOrchestrationOperateScope,
   [WS_METHODS.scheduledTasksRotateWebhookToken]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: AuthOrchestrationOperateScope,
+  [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: AuthOrchestrationOperateScope,
   // Force stop kills agent processes, as Stop on a terminal does.
   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.steerNativeChild]: AuthOrchestrationOperateScope,
@@ -141,6 +150,21 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  if (method === WS_METHODS.serverConfigureModelGateway)
+    return [AuthProvidersManageScope, AuthSettingsWriteScope];
+  if (
+    method === WS_METHODS.serverStopProviderHost ||
+    method === WS_METHODS.serverRetryProviderHostRecovery
+  )
+    return [AuthProvidersManageScope, AuthOrchestrationOperateScope];
+  if (
+    method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand &&
+    typeof input === "object" &&
+    input !== null &&
+    "type" in input &&
+    input.type === "thread.context-policy.set"
+  )
+    return [AuthOrchestrationOperateScope];
   if (method === WS_METHODS.peerLinksExportTransfer) return AuthStandardClientScopes;
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {
     const payload = decodePrepareThread(input);

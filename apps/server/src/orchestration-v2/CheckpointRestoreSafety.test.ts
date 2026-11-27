@@ -141,6 +141,7 @@ it.effect.each([
                       ] as never)
                     : [],
               }),
+            getRollbackToolImageAttachmentIds: () => Effect.succeed([]),
           }),
           Layer.mock(CheckpointServiceV2)({
             discardRepositorySnapshots: () => Effect.void,

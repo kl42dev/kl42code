@@ -58,6 +58,7 @@ export function useSideChat(input: {
   };
   const start = async (threadRef: ScopedThreadRef, message: SideChatMessage | undefined) => {
     const { runtimeMode, modelSelection } = input.readSettings();
+    // A side chat inherits its parent thread and environment.
     const targetThreadId = newThreadId();
     const fork = await forkSideChat({
       environmentId: threadRef.environmentId,

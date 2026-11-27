@@ -1,14 +1,32 @@
+import { ThreadToolsReadError } from "./threadTools.ts";
+import {
+  ThreadContextFilesListError,
+  ThreadContextFilesListInput,
+  ThreadContextFilesListResult,
+} from "./threadContextFiles.ts";
+import {
+  ThreadInstructionsReadInput,
+  ThreadInstructionsReadResult,
+  ThreadInstructionsReadError,
+} from "./threadInstructions.ts";
 import {
   ActivePromptCreateSkillInput,
   ActivePromptCreateSkillResult,
   ActivePromptDeleteSkillInput,
   ActivePromptDeleteSkillResult,
+  ActivePromptListSkillsInput,
+  ActivePromptListSkillsResult,
   ActivePromptReadSkillInput,
   ActivePromptReadSkillResult,
   ActivePromptSkillError,
   ActivePromptWriteSkillInput,
   ActivePromptWriteSkillResult,
 } from "./activePrompts.ts";
+import {
+  GatewayConfigurationError,
+  GatewayMutation,
+  GatewayMutationResult,
+} from "./modelGateway.ts";
 import { LibraryPortableRevision } from "./libraryPortable.ts";
 import * as LibraryRpc from "./libraryRpc.ts";
 import * as LibrarySource from "./librarySource.ts";
@@ -62,7 +80,17 @@ import {
   PeerLinkThreadInput,
   PeerLinkThreadItemInput,
   PeerLinkThreadReadError,
+  PeerLinkThreadSubscribeInput,
 } from "./peerLink.ts";
+import {
+  ApplyThreadTaskActionInputV1,
+  ApplyThreadTaskActionResultV1,
+  GetThreadTaskStopInputV1,
+  SubscribeThreadTasksInputV1,
+  ThreadTasksError,
+  ThreadTasksFrameV1,
+  ThreadTaskStopPageV1,
+} from "./threadTasks.ts";
 import {
   ChatGptReconnectProfileInput,
   ChatGptReconnectProfile,
@@ -71,6 +99,13 @@ import {
   ChatGptHandoffState,
 } from "./providerSetup.ts";
 import * as Schema from "effect/Schema";
+import {
+  RetryProviderHostRecoveryError,
+  RetryProviderHostRecoveryInput,
+  StopProviderHostError,
+  StopProviderHostInput,
+  StopProviderHostResult,
+} from "./managedProviderHost.ts";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
@@ -528,10 +563,13 @@ export const WS_METHODS = {
   projectSetupPreview: "projectSetup.preview",
   projectSetupApply: "projectSetup.apply",
   projectSetupAdvise: "projectSetup.advise",
+  activePromptsListSkills: "activePrompts.listSkills",
   activePromptsReadSkill: "activePrompts.readSkill",
   activePromptsWriteSkill: "activePrompts.writeSkill",
   activePromptsCreateSkill: "activePrompts.createSkill",
   activePromptsDeleteSkill: "activePrompts.deleteSkill",
+  threadInstructionsRead: "thread.instructions.read",
+  threadContextFilesList: "thread.contextFiles.list",
   projectsListEntries: "projects.listEntries",
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
   projectsReadFile: "projects.readFile",
@@ -634,6 +672,8 @@ export const WS_METHODS = {
   serverRefreshProviders: "server.refreshProviders",
   serverReadProviderInventory: "server.readProviderInventory",
   serverUpdateProvider: "server.updateProvider",
+  serverStopProviderHost: "server.stopProviderHost",
+  serverRetryProviderHostRecovery: "server.retryProviderHostRecovery",
   serverUpdateServer: "server.updateServer",
   serverUpdateServerWithProgress: "server.updateServerWithProgress",
   serverCommitDesktopUpdate: "server.commitDesktopUpdate",
@@ -650,12 +690,14 @@ export const WS_METHODS = {
   peerLinksUnlink: "peerLinks.unlink",
   peerLinksAnswerRequest: "peerLinks.answerRequest",
   peerLinksSubscribeThread: "peerLinks.subscribeThread",
+  peerLinksSubscribeThreadTasks: "peerLinks.subscribeThreadTasks",
   peerLinksThreadHistoryPage: "peerLinks.threadHistoryPage",
   peerLinksThreadItem: "peerLinks.threadItem",
   peerLinksPairClient: "peerLinks.pairClient",
   peerLinksPairLink: "peerLinks.pairLink",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
+  serverConfigureModelGateway: "server.configureModelGateway",
   serverDiscoverSourceControl: "server.discoverSourceControl",
   serverCheckSecretSource: "server.checkSecretSource",
   serverSearchAcpRegistry: "server.searchAcpRegistry",
@@ -863,6 +905,18 @@ const WsServerUpdateProviderRpc = Rpc.make(WS_METHODS.serverUpdateProvider, {
   error: Schema.Union([ServerProviderUpdateError, EnvironmentAuthorizationError]),
 });
 
+const WsServerStopProviderHostRpc = Rpc.make(WS_METHODS.serverStopProviderHost, {
+  payload: StopProviderHostInput,
+  success: StopProviderHostResult,
+  error: StopProviderHostError,
+});
+
+const WsServerRetryProviderHostRecoveryRpc = Rpc.make(WS_METHODS.serverRetryProviderHostRecovery, {
+  payload: RetryProviderHostRecoveryInput,
+  success: Schema.Void,
+  error: Schema.Union([RetryProviderHostRecoveryError, EnvironmentAuthorizationError]),
+});
+
 const ProviderSetupRpcError = Schema.Union([ProviderSetupError, EnvironmentAuthorizationError]);
 
 const WsProviderConsumeResetCreditRpc = Rpc.make(WS_METHODS.providerConsumeResetCredit, {
@@ -1038,9 +1092,16 @@ const WsPeerLinksUnlinkRpc = Rpc.make(WS_METHODS.peerLinksUnlink, {
 
 /** A linked environment's thread, as its own thread subscription streams it. */
 const WsPeerLinksSubscribeThreadRpc = Rpc.make(WS_METHODS.peerLinksSubscribeThread, {
-  payload: PeerLinkThreadInput,
+  payload: PeerLinkThreadSubscribeInput,
   success: OrchestrationV2RpcSchemas.subscribeThread.output,
   error: Schema.Union([PeerLinkThreadReadError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsPeerLinksSubscribeThreadTasksRpc = Rpc.make(WS_METHODS.peerLinksSubscribeThreadTasks, {
+  payload: PeerLinkThreadInput,
+  success: ThreadTasksFrameV1,
+  error: Schema.Union([ThreadTasksError, PeerLinkThreadReadError, EnvironmentAuthorizationError]),
   stream: true,
 });
 
@@ -1087,6 +1148,12 @@ const WsServerUpdateSettingsRpc = Rpc.make(WS_METHODS.serverUpdateSettings, {
   }),
   success: ServerSettings,
   error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
+const WsServerConfigureModelGatewayRpc = Rpc.make(WS_METHODS.serverConfigureModelGateway, {
+  payload: GatewayMutation,
+  success: GatewayMutationResult,
+  error: Schema.Union([GatewayConfigurationError, EnvironmentAuthorizationError]),
 });
 
 const WsServerDiscoverSourceControlRpc = Rpc.make(WS_METHODS.serverDiscoverSourceControl, {
@@ -1736,6 +1803,24 @@ const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
   payload: ProjectReadFileInput,
   success: ProjectReadFileResult,
   error: Schema.Union([ProjectReadFileError, EnvironmentAuthorizationError]),
+});
+
+const WsActivePromptsListSkillsRpc = Rpc.make(WS_METHODS.activePromptsListSkills, {
+  payload: ActivePromptListSkillsInput,
+  success: ActivePromptListSkillsResult,
+  error: Schema.Union([ActivePromptSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsThreadInstructionsReadRpc = Rpc.make(WS_METHODS.threadInstructionsRead, {
+  payload: ThreadInstructionsReadInput,
+  success: ThreadInstructionsReadResult,
+  error: Schema.Union([ThreadInstructionsReadError, EnvironmentAuthorizationError]),
+});
+
+const WsThreadContextFilesListRpc = Rpc.make(WS_METHODS.threadContextFilesList, {
+  payload: ThreadContextFilesListInput,
+  success: ThreadContextFilesListResult,
+  error: Schema.Union([ThreadContextFilesListError, EnvironmentAuthorizationError]),
 });
 
 const WsActivePromptsReadSkillRpc = Rpc.make(WS_METHODS.activePromptsReadSkill, {
@@ -2412,6 +2497,12 @@ const WsOrchestrationV2GetThreadProjectionRpc = Rpc.make(
   },
 );
 
+const WsOrchestrationV2ReadThreadToolsRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.readThreadTools, {
+  payload: OrchestrationV2RpcSchemas.readThreadTools.input,
+  success: OrchestrationV2RpcSchemas.readThreadTools.output,
+  error: Schema.Union([ThreadToolsReadError, EnvironmentAuthorizationError]),
+});
+
 const WsOrchestrationV2StopWorkflowRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.stopWorkflow, {
   payload: OrchestrationV2RpcSchemas.stopWorkflow.input,
   success: OrchestrationV2RpcSchemas.stopWorkflow.output,
@@ -2475,6 +2566,25 @@ const WsOrchestrationV2SubscribeThreadRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS
   success: OrchestrationV2RpcSchemas.subscribeThread.output,
   error: Schema.Union([OrchestrationV2GetThreadProjectionError, EnvironmentAuthorizationError]),
   stream: true,
+});
+
+const WsSubscribeThreadTasksRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, {
+  payload: SubscribeThreadTasksInputV1,
+  success: ThreadTasksFrameV1,
+  error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsApplyThreadTaskActionRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction, {
+  payload: ApplyThreadTaskActionInputV1,
+  success: ApplyThreadTaskActionResultV1,
+  error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
+});
+
+const WsGetThreadTaskStopRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop, {
+  payload: GetThreadTaskStopInputV1,
+  success: ThreadTaskStopPageV1,
+  error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
 });
 
 const WsOrchestrationV2SubscribeCommandOutputRpc = Rpc.make(
@@ -2644,6 +2754,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerRefreshProvidersRpc,
   WsServerReadProviderInventoryRpc,
   WsServerUpdateProviderRpc,
+  WsServerStopProviderHostRpc,
+  WsServerRetryProviderHostRecoveryRpc,
   WsProviderConsumeResetCreditRpc,
   WsProviderAuthStartRpc,
   WsProviderAuthCompleteRpc,
@@ -2671,6 +2783,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerGetSettingsRpc,
   WsServerReclaimDatabaseSpaceRpc,
   WsServerUpdateSettingsRpc,
+  WsServerConfigureModelGatewayRpc,
   WsPeerLinksListRpc,
   WsPeerLinksExportTransferRpc,
   WsPeerLinksNamesRpc,
@@ -2678,6 +2791,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksUnlinkRpc,
   WsPeerLinksAnswerRequestRpc,
   WsPeerLinksSubscribeThreadRpc,
+  WsPeerLinksSubscribeThreadTasksRpc,
   WsPeerLinksThreadHistoryPageRpc,
   WsPeerLinksThreadItemRpc,
   WsPeerLinksPairClientRpc,
@@ -2797,10 +2911,13 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectSetupPreviewRpc,
   WsProjectSetupApplyRpc,
   WsProjectSetupAdviseRpc,
+  WsActivePromptsListSkillsRpc,
   WsActivePromptsReadSkillRpc,
   WsActivePromptsWriteSkillRpc,
   WsActivePromptsCreateSkillRpc,
   WsActivePromptsDeleteSkillRpc,
+  WsThreadInstructionsReadRpc,
+  WsThreadContextFilesListRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,
   WsProjectsWriteFileRpc,
@@ -2897,9 +3014,13 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetWorktreeThreadIdsRpc,
   WsOrchestrationV2GetOlderSettledThreadsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,
+  WsOrchestrationV2ReadThreadToolsRpc,
   WsOrchestrationV2LaunchThreadRpc,
   WsOrchestrationV2SubscribeShellRpc,
   WsOrchestrationV2SubscribeThreadRpc,
+  WsSubscribeThreadTasksRpc,
+  WsApplyThreadTaskActionRpc,
+  WsGetThreadTaskStopRpc,
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
 ).middleware(RpcScopeAuthorization);

@@ -386,10 +386,13 @@ const fixture = Effect.fn("fixture")(function* (
       ServerSettings.ServerSettingsService,
       ServerSettings.ServerSettingsService.of({
         updateProviderInstance: () => Effect.die("Unexpected provider mutation"),
+        updateGatewayPreset: () => Effect.die("Unexpected gateway mutation"),
         withSettingsSnapshot: (use) => Effect.flatMap(Ref.get(settings), use),
         start: Effect.void,
         ready: Effect.void,
+        getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
         getSettings: Ref.get(settings),
+        peekAgentToolSettings: () => Effect.undefined,
         updateSettings: (patch) =>
           Ref.updateAndGet(settings, (current) => ({
             ...current,
@@ -401,6 +404,7 @@ const fixture = Effect.fn("fixture")(function* (
           })),
         streamChanges: Stream.empty,
         subscribeChanges: Effect.succeed(Stream.empty),
+        subscribeProjectContextPolicies: Effect.die("Unexpected thread policy subscription"),
       }),
     ),
   );

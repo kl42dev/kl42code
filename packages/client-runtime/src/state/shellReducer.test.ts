@@ -3,11 +3,13 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { v2Project, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
+  advanceShellThreadSequences,
   applyShellStreamEvent,
   applyShellStreamEvents,
   type ShellStreamEvent,
   mergeShellSnapshotProjects,
   reuseUnchangedThreadShells,
+  shellThreadSequencesFromSnapshot,
 } from "./shellReducer.ts";
 
 const repositoryIdentity = {
@@ -428,5 +430,37 @@ describe("applyShellStreamEvents", () => {
     expect(applyShellStreamEvents(v2ShellSnapshot, events)).toEqual(
       events.reduce(applyShellStreamEvent, v2ShellSnapshot),
     );
+  });
+
+  it("tracks per-thread shell observation positions without advancing untouched threads", () => {
+    const seed = {
+      ...v2ShellSnapshot,
+      snapshotSequence: 10,
+      threads: [a, b],
+      archivedThreads: [archived],
+    };
+    const initial = shellThreadSequencesFromSnapshot(seed);
+    expect(initial.get(a.id)).toBe(10);
+    expect(initial.get(b.id)).toBe(10);
+    expect(initial.get(archived.id)).toBe(10);
+
+    // Unrelated thread and project deltas must leave `a` at 10.
+    const afterUnrelated = advanceShellThreadSequences(initial, 10, [
+      update(21, { ...b, title: "Other changed" }),
+      { kind: "project.updated", sequence: 22, project: { ...v2Project, title: "Project" } },
+    ]);
+    expect(afterUnrelated.get(a.id)).toBe(10);
+    expect(afterUnrelated.get(b.id)).toBe(21);
+    expect(afterUnrelated.get(archived.id)).toBe(10);
+
+    // A delta targeting `a` advances `a`, and removal/archival drops its position.
+    const afterTarget = advanceShellThreadSequences(afterUnrelated, 22, [
+      update(25, { ...a, title: "Target changed" }),
+      remove(26, b),
+      update(27, archived, "archive"),
+    ]);
+    expect(afterTarget.get(a.id)).toBe(25);
+    expect(afterTarget.has(b.id)).toBe(false);
+    expect(afterTarget.has(archived.id)).toBe(false);
   });
 });

@@ -32,7 +32,7 @@ import { useProjects } from "~/state/entities";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 
 import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
-import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
+import { useStartThread } from "~/hooks/useHandleNewThread";
 import { usePreparePullRequestThreadAction } from "~/state/sourceControlActions";
 import type { ReviewCommentContext } from "~/reviewCommentContext";
 import { pullRequestEnvironment } from "~/state/pullRequests";
@@ -342,7 +342,7 @@ export function usePullRequestHandoffs({
   environmentId: EnvironmentId;
   detail: PullRequestHandoffDetail | null;
 }) {
-  const newThread = useNewThreadHandler();
+  const startThread = useStartThread();
   const prepareThread = usePreparePullRequestThreadAction({
     environmentId,
     cwd: detail?.workspaceRoot ?? null,
@@ -363,7 +363,7 @@ export function usePullRequestHandoffs({
   ): Promise<{ draftId: DraftId } | null> => {
     const session =
       opened ??
-      (await newThread(projectRef).then(
+      (await startThread({ mode: "code", code: { projectRef } }).then(
         (result) => result,
         () => null,
       ));
@@ -430,7 +430,7 @@ export function usePullRequestHandoffs({
     });
     const projectRef = scopeProjectRef(environmentId, detail.projectId);
     // Checkout setup requires the thread to exist first.
-    const opened = await newThread(projectRef).then(
+    const opened = await startThread({ mode: "code", code: { projectRef } }).then(
       (session) => session,
       () => null,
     );
@@ -472,10 +472,16 @@ export function usePullRequestHandoffs({
       });
       return;
     }
-    const pointed = await newThread(projectRef, {
-      branch: prepared.value.branch,
-      worktreePath: prepared.value.worktreePath,
-      envMode: prepared.value.worktreePath === null ? "local" : "worktree",
+    const pointed = await startThread({
+      mode: "code",
+      code: {
+        projectRef: projectRef,
+        options: {
+          branch: prepared.value.branch,
+          worktreePath: prepared.value.worktreePath,
+          envMode: prepared.value.worktreePath === null ? "local" : "worktree",
+        },
+      },
     }).then(
       (session) => session,
       () => null,

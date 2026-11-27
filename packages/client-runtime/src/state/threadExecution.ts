@@ -11,6 +11,10 @@ import {
   isProviderNativeSubagentThread,
   latestProviderTurnForAttempt,
   PROVIDER_DISPLAY_NAMES,
+  recoverySuspendsLiveWork,
+  type ManagedProviderHost,
+  type ManagedProviderRecoveryBlocker,
+  type ManagedProviderRunRecovery,
   type ModelSelection,
   type OrchestrationV2NotificationSource,
   type OrchestrationV2PendingBackgroundTask,
@@ -51,6 +55,11 @@ import {
   type ThreadStructureTurnItem,
 } from "./models.ts";
 import { commandDisplayText } from "../work-log/commandLabel.ts";
+import {
+  isManagedHostHoldUnresolved,
+  managedHostUnresolvedHoldDetail,
+  managedRecoveryPresentation,
+} from "../managedProviderHost.ts";
 import { formatSubagentDisplayTitle } from "./subagentDisplay.ts";
 import { mFallback, msg } from "gt-i18n";
 import { markedTextEnglish } from "../errors/translatable.ts";
@@ -184,8 +193,12 @@ export function deriveLatestThreadRun(projection: ThreadStructure): ThreadRunSum
 
 export function deriveThreadActivityRun(projection: ThreadStructure): ThreadRunSummary | null {
   const run =
-    latestMatchingRun(projection, (candidate) => ACTIVITY_RUN_STATUSES.has(candidate.status)) ??
-    presentedLatestRun(projection);
+    latestMatchingRun(
+      projection,
+      (candidate) =>
+        ACTIVITY_RUN_STATUSES.has(candidate.status) &&
+        !recoverySuspendsLiveWork(candidate.managedHostRecovery),
+    ) ?? presentedLatestRun(projection);
   return run === null ? null : summarizeThreadRun(projection, run);
 }
 
@@ -344,8 +357,7 @@ export function formatProviderSubagentStatus(
     : resolve(msg("{label} in {elapsed}", { label, elapsed }));
 }
 
-/** The run a manual continuation resumes; the server holds the queue until it does. */
-export function deriveResumableRunId(
+function deriveOtherwiseResumableRunId(
   projection: Pick<
     ThreadStructure,
     "runs" | "turnItems" | "attempts" | "providerTurns" | "providerThreads" | "providerSessions"
@@ -369,6 +381,19 @@ export function deriveResumableRunId(
   return run.id;
 }
 
+/** The run a manual continuation resumes; the server holds the queue until it does. */
+export function deriveResumableRunId(
+  projection: Pick<
+    ThreadStructure,
+    "runs" | "turnItems" | "attempts" | "providerTurns" | "providerThreads" | "providerSessions"
+  >,
+  runtime: Pick<ThreadStructureRuntime, "lastErrorClass"> | null,
+): RunId | null {
+  const run = latestExecutedRun(projection.runs);
+  if (run?.managedHostRecovery !== undefined) return null;
+  return deriveOtherwiseResumableRunId(projection, runtime);
+}
+
 function runProviderSession(
   projection: Pick<ThreadStructure, "providerThreads" | "providerSessions">,
   run: ThreadStructure["runs"][number],
@@ -388,12 +413,199 @@ function runProviderSession(
  * continuation while any request is pending, so the queue must not be released in its place.
  */
 export function canResumeThread(
-  projection: Pick<ThreadStructure, "runtimeRequests">,
+  projection: Pick<ThreadStructure, "runtimeRequests"> & Partial<Pick<ThreadStructure, "runs">>,
   resumableRunId: RunId | null,
   queueHeld: boolean,
+  heldManagedHost?: ManagedProviderHost | null,
 ): boolean {
+  if (
+    projection.runs !== undefined &&
+    !selectThreadQueueActionAvailability({ runs: projection.runs }, heldManagedHost).allowed
+  ) {
+    return false;
+  }
   if (resumableRunId === null) return queueHeld;
   return !projection.runtimeRequests.some((request) => request.status === "pending");
+}
+
+export interface ThreadResumeActionState {
+  readonly visible: boolean;
+  readonly canResume: boolean;
+  readonly blockedReason: string | null;
+}
+
+/**
+ * Keeps the composer's Resume affordance visible and disabled with its localized reason when
+ * unresolved managed-host recovery alone blocks an otherwise resumable run or held queue.
+ */
+export function selectThreadResumeActionState(
+  projection: Pick<
+    ThreadStructure,
+    | "runs"
+    | "turnItems"
+    | "attempts"
+    | "providerTurns"
+    | "providerThreads"
+    | "providerSessions"
+    | "runtimeRequests"
+  >,
+  runtime: Pick<ThreadStructureRuntime, "lastErrorClass"> | null,
+  queueHeld: boolean,
+  resolve: MFunctionType = mFallback,
+  heldManagedHost?: ManagedProviderHost | null,
+): ThreadResumeActionState {
+  const resumableRunId = deriveResumableRunId(projection, runtime);
+  const canResume = canResumeThread(projection, resumableRunId, queueHeld, heldManagedHost);
+  if (canResume) return { visible: true, canResume: true, blockedReason: null };
+  const availability = selectThreadQueueActionAvailability(projection, heldManagedHost);
+  if (availability.allowed) return { visible: false, canResume: false, blockedReason: null };
+  const hasPendingRequest = projection.runtimeRequests.some(
+    (request) => request.status === "pending",
+  );
+  const otherwiseResumableRunId = deriveOtherwiseResumableRunId(projection, runtime);
+  const otherwiseResumable = otherwiseResumableRunId !== null ? !hasPendingRequest : queueHeld;
+  if (!otherwiseResumable) return { visible: false, canResume: false, blockedReason: null };
+  return {
+    visible: true,
+    canResume: false,
+    blockedReason: threadQueueActionBlockedReason(
+      availability.recovery,
+      resolve,
+      availability.host,
+    ),
+  };
+}
+
+const managedHostRecoveryRuns = new WeakMap<
+  ThreadStructure["runs"],
+  ThreadStructure["runs"][number] | null
+>();
+
+const RECONCILED_FAILURE_HOLD_BLOCKERS = new Set<ManagedProviderRecoveryBlocker>([
+  "repeated-failure",
+  "predecessor-failed",
+  "model-error",
+  "quota-or-rate-limit",
+  "context-overflow",
+  "restart-limit",
+  "usage-limit",
+  "nothing-to-answer",
+  "credential-refused",
+]);
+
+function recoveryBlocksQueuedRun(recovery: ManagedProviderRunRecovery): boolean {
+  return !(
+    recovery.state === "blocked" &&
+    recovery.retryable !== true &&
+    recovery.blocker !== undefined &&
+    RECONCILED_FAILURE_HOLD_BLOCKERS.has(recovery.blocker)
+  );
+}
+
+export type ThreadQueueActionAvailability =
+  | { readonly allowed: true; readonly recovery: null; readonly host: null }
+  | { readonly allowed: false; readonly recovery: ManagedProviderRunRecovery; readonly host: null }
+  | {
+      readonly allowed: false;
+      readonly recovery: ManagedProviderRunRecovery | null;
+      readonly host: ManagedProviderHost;
+    };
+
+const threadRunQueueActionAvailabilities = new WeakMap<
+  ThreadStructure["runs"],
+  ThreadQueueActionAvailability
+>();
+
+function selectRunQueueActionAvailability(
+  runs: ThreadStructure["runs"],
+): ThreadQueueActionAvailability {
+  const cached = threadRunQueueActionAvailabilities.get(runs);
+  if (cached !== undefined) return cached;
+  const latest = latestExecutedRun(runs);
+  let result: ThreadQueueActionAvailability = { allowed: true, recovery: null, host: null };
+  if (latest?.managedHostRecovery !== undefined) {
+    result = { allowed: false, recovery: latest.managedHostRecovery, host: null };
+  } else {
+    const blockingQueued = runs.find(
+      (run) =>
+        run.status === "queued" &&
+        run.managedHostRecovery !== undefined &&
+        recoveryBlocksQueuedRun(run.managedHostRecovery),
+    );
+    if (blockingQueued?.managedHostRecovery !== undefined) {
+      result = { allowed: false, recovery: blockingQueued.managedHostRecovery, host: null };
+    }
+  }
+  threadRunQueueActionAvailabilities.set(runs, result);
+  return result;
+}
+
+/**
+ * Shared guard answering whether a thread's queue may be dispatched, steered, or resumed now.
+ * Unresolved recovery on an executed run, any non-reconciled recovery on a queued run, or an
+ * applicable unresolved managed-host hold blocks queue and composer release until reconciled.
+ */
+export function selectThreadQueueActionAvailability(
+  projection: Pick<ThreadStructure, "runs">,
+  heldManagedHost?: ManagedProviderHost | null,
+): ThreadQueueActionAvailability {
+  const runOnly = selectRunQueueActionAvailability(projection.runs);
+  if (!runOnly.allowed) return runOnly;
+  if (
+    isManagedHostHoldUnresolved(heldManagedHost) &&
+    projection.runs.some((run) => run.status === "queued" && run.queueHeld === true)
+  ) {
+    return {
+      allowed: false,
+      recovery: heldManagedHost.recovery ?? null,
+      host: heldManagedHost,
+    };
+  }
+  return runOnly;
+}
+
+export function threadQueueActionBlockedReason(
+  recovery: ManagedProviderRunRecovery | null | undefined,
+  resolve: MFunctionType = mFallback,
+  heldManagedHost?: ManagedProviderHost | null,
+): string | null {
+  if (recovery != null) {
+    const presentation = managedRecoveryPresentation(recovery, resolve);
+    return presentation.reason ?? presentation.status;
+  }
+  return managedHostUnresolvedHoldDetail(heldManagedHost, resolve)?.reason ?? null;
+}
+
+function findManagedHostRecoveryRun(runs: ThreadStructure["runs"]) {
+  const cached = managedHostRecoveryRuns.get(runs);
+  if (cached !== undefined) return cached;
+  const latest = latestExecutedRun(runs);
+  const run =
+    latest?.managedHostRecovery !== undefined
+      ? latest
+      : (runs.find((run) => run.status === "queued" && run.managedHostRecovery !== undefined) ??
+        null);
+  managedHostRecoveryRuns.set(runs, run);
+  return run;
+}
+
+export function managedThreadRecovery(projection: Pick<ThreadStructure, "runs" | "thread">) {
+  const run = findManagedHostRecoveryRun(projection.runs);
+  if (run?.managedHostRecovery === undefined || run.threadId !== projection.thread.id) return null;
+  const recovery = run.managedHostRecovery;
+  const retryTarget =
+    recovery.state === "blocked" &&
+    recovery.retryable === true &&
+    run.queueHeld !== true &&
+    run.activeAttemptId !== null
+      ? {
+          instanceId: run.providerInstanceId,
+          threadId: run.threadId,
+          runId: run.id,
+          attemptId: run.activeAttemptId,
+        }
+      : undefined;
+  return { recovery, retryTarget };
 }
 
 export function deriveThreadRuntime(
@@ -416,9 +628,21 @@ export function deriveThreadStructureRuntime(
   const usageLimitedRun = presentedUsageLimitRun(projection);
   const latestRunProjection = presentedLatestRun(projection);
   const activityRun = deriveThreadActivityRun(projection);
-  const liveActivityRun = latestMatchingRun(projection, (run) =>
-    ACTIVITY_RUN_STATUSES.has(run.status),
+  const liveActivityRun = latestMatchingRun(
+    projection,
+    (run) =>
+      ACTIVITY_RUN_STATUSES.has(run.status) && !recoverySuspendsLiveWork(run.managedHostRecovery),
   );
+  // Live presentation follows the genuinely live run; queued recovery never suspends another live turn.
+  const managedHostRecovery =
+    liveActivityRun !== null
+      ? liveActivityRun.managedHostRecovery
+      : (
+          latestMatchingRun(
+            projection,
+            (run) => ACTIVITY_RUN_STATUSES.has(run.status) && run.managedHostRecovery !== undefined,
+          ) ?? findManagedHostRecoveryRun(projection.runs)
+        )?.managedHostRecovery;
   const backgroundWorkHoldsRun = backgroundWorkHoldsCompletion(
     derivePendingBackgroundWork({
       latestRun: latestRunProjection,
@@ -430,7 +654,9 @@ export function deriveThreadStructureRuntime(
     }),
   );
   // A pull request watch can hold a thread that never ran.
-  if (latestRun === null && !backgroundWorkHoldsRun) return null;
+  if (latestRun === null && !backgroundWorkHoldsRun && managedHostRecovery === undefined) {
+    return null;
+  }
   const activeRunId =
     latestMatchingRun(projection, (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status))?.id ?? null;
   const failureItem = latestRootProviderFailureItem(latestRunProjection, projection.turnItems);
@@ -446,6 +672,7 @@ export function deriveThreadStructureRuntime(
       liveActivityRun === null
         ? null
         : DateTime.formatIso(orchestrationV2RunWorkStartedAt(liveActivityRun)),
+    ...(managedHostRecovery === undefined ? {} : { managedHostRecovery }),
     providerInstanceId: projection.thread.providerInstanceId,
     providerName: providerSession?.driver ?? null,
     ...threadErrorSummary(failureItem?.failure ?? null, sessionError),
@@ -586,7 +813,7 @@ export function threadRuntimeHasInterruptibleRun(
   runtime: ThreadStructureRuntime | null | undefined,
 ): boolean {
   return (
-    threadRuntimeIsActive(runtime) &&
+    (threadRuntimeIsActive(runtime) || recoverySuspendsLiveWork(runtime?.managedHostRecovery)) &&
     runtime?.activeRunId !== null &&
     runtime?.activeRunId !== undefined
   );

@@ -427,7 +427,9 @@ undoes it. Click the issue badge in the thread sidebar to see its issues and pul
 **Linked items**. Select an issue there to open it beside the thread. Agents link the issues they
 work on with the `link_issue` tool.
 
-Writing to a tracker over a remote connection requires the `source-control:write` scope.
+Writing to a tracker from a remote T3 Code client requires the `source-control:write` scope.
+Approved outside MCP clients can read issues with **Read only** access and write or link issues
+with **Supervised** through **Full access** grants.
 
 ## GitHub stacks
 

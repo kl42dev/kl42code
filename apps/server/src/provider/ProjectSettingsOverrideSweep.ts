@@ -13,6 +13,8 @@ export function deletedProjectOverridePatch(entry: ProjectSettingsOverrides | un
     : null;
 }
 
+export const deletedProjectContextDefaults = { contextPolicy: null, contextRescueOrder: null };
+
 export const sweep = Effect.gen(function* () {
   const serverSettings = yield* Settings.ServerSettingsService;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
@@ -34,9 +36,16 @@ export const sweep = Effect.gen(function* () {
   );
   if (overrides.length === 0) return;
 
-  yield* serverSettings.updateSettings({
-    projectSettingsOverrides: Object.fromEntries(overrides),
-  });
+  yield* serverSettings.updateSettings(
+    {
+      projectSettingsOverrides: Object.fromEntries(overrides),
+      projectContextDefaults: Object.fromEntries(
+        overrides.map(([projectId]) => [projectId, deletedProjectContextDefaults]),
+      ),
+    },
+    undefined,
+    { clearDeletedProjectContextDefaults: true },
+  );
 }).pipe(
   Effect.asVoid,
   Effect.catchCause((cause) =>

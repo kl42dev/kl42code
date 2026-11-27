@@ -1223,15 +1223,28 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(forgeFailure));
         // Like a push, a rerun makes a watch's finished checks stale, so the thread keeps working
         // until a read sees them run. The rerun already happened, so a failed reopen only logs.
-        if (
-          checks.some((check) => check.rerun) &&
-          threadPullRequestsOf(thread).some((link) => link.watch?.checksPending !== undefined)
-        ) {
+        const reopenWatches = threadPullRequestsOf(thread).flatMap((link) =>
+          link.watch?.checksPending === undefined
+            ? []
+            : [
+                {
+                  host: link.host,
+                  repository: link.repository,
+                  number: link.number,
+                  startedAt: link.watch.startedAt,
+                  ...(link.watch.watchGeneration === undefined
+                    ? {}
+                    : { watchGeneration: link.watch.watchGeneration }),
+                },
+              ],
+        );
+        if (checks.some((check) => check.rerun) && reopenWatches.length > 0) {
           yield* engine
             .dispatch({
               type: "thread.pull-request-watch.checks-reopen",
               commandId: yield* commandId("mcp-ci-rerun-checks", thread.id),
               threadId: thread.id,
+              watches: reopenWatches,
             })
             .pipe(
               Effect.catchCause((cause) =>

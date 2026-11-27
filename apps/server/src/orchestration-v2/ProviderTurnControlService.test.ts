@@ -132,9 +132,13 @@ function layerProjectionStore(
   return Layer.succeed(
     ProjectionStore.ProjectionStoreV2,
     ProjectionStore.ProjectionStoreV2.of({
+      findThreadToolsContext: () => Effect.die("Unexpected Tools read"),
       apply: () => Effect.void,
       getLimitRecoveryCandidates: () => Effect.die("unused getLimitRecoveryCandidates"),
       getLimitRecoveryWakeAt: () => Effect.die("unused getLimitRecoveryWakeAt"),
+      getProviderQueueThreadIds: () => Effect.die("unused getProviderQueueThreadIds"),
+      getProviderHostQueueHold: () => Effect.die("unused getProviderHostQueueHold"),
+      applyProviderHostQueueHold: () => Effect.die("unused applyProviderHostQueueHold"),
       getOpenRemoteDelegatedTasks: Effect.die("unused getOpenRemoteDelegatedTasks"),
       getAgentAwarenessSnapshot: () => Effect.die("unused awareness snapshot"),
       getShellSnapshot: () => Effect.die("unused getShellSnapshot"),
@@ -157,12 +161,19 @@ function layerProjectionStore(
       getTurnStartContext: () => Effect.die("unused"),
       getTurnStartHistory: () => Effect.die("unused"),
       getRuntimeRecoveryProjection: () => Effect.die("unused getRuntimeRecoveryProjection"),
+      getThreadActiveWork: () => Effect.die("unused getThreadActiveWork"),
+      getDelegatedChildActiveStatus: () => Effect.die("unused getDelegatedChildActiveStatus"),
+      setProviderLiveness: () => Effect.succeed(false),
+      clearProviderLiveness: () => Effect.succeed(false),
+      markProviderLivenessUnknownForProcessLoss: Effect.succeed([]),
       getPlan: () => Effect.die("unused"),
       hasUnpairedRunInterruptRequest: () => Effect.die("unused interrupt read"),
       hasRunInterruptRequest: () => Effect.die("unused stop read"),
       getRunProviderRecords: () => Effect.die("unused run provider read"),
       getRunCardRecords: () => Effect.die("unused run card read"),
+      getProtectedAttachmentIds: () => Effect.succeed([]),
       getThreadAttachmentIds: () => Effect.die("Unused attachment lookup"),
+      getRollbackToolImageAttachmentIds: () => Effect.die("Unused rollback attachment lookup"),
       searchThread: () => Effect.die("unused"),
       searchThreadStream: () => Stream.empty,
       getThreadHistoryPage: () => Effect.die("unused"),
@@ -191,7 +202,9 @@ function layerProjectionStore(
       getRun: () => Effect.die("not used"),
       isNodeStored: () => Effect.die("not used"),
       canStartQueuedRun: () => Effect.die("not used"),
+      hasProviderThreadForDriver: () => Effect.die("not used"),
       getHeldQueuedRuns: () => Effect.die("not used"),
+      hasFailedWorktreeSetup: () => Effect.die("not used"),
       getRecoveryThreadIds: () => Effect.die("unused getRecoveryThreadIds"),
       getUnreadableThreadIds: () => Effect.die("unused getUnreadableThreadIds"),
       getThreadSnapshot: () => Effect.die("unused getThreadSnapshot"),
@@ -208,10 +221,15 @@ function layerSessions(
   return Layer.succeed(
     ProviderSessionManager.ProviderSessionManagerV2,
     ProviderSessionManager.ProviderSessionManagerV2.of({
+      peekThreadToolsAttachment: () => Effect.undefined,
+      readInstructionSessionContext: () => Effect.die("Unexpected instruction session read"),
       shutdown: Effect.void,
       open: () => Effect.die("unused open"),
       get: (providerSessionId) =>
         Effect.succeed(providerSessionId === liveSessionId ? Option.some(runtime) : Option.none()),
+      peek: (providerSessionId) =>
+        Effect.succeed(providerSessionId === liveSessionId ? Option.some(runtime) : Option.none()),
+      sessionChanges: Stream.empty,
       isLive: (providerSessionId) => Effect.succeed(providerSessionId === liveSessionId),
       close: () => Effect.void,
       closeInstance: () => Effect.void,
@@ -463,5 +481,62 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
     assert.deepEqual("appContext" in steered[0]! ? steered[0].appContext : undefined, [
       { key: "mcp_app_turn-item_call-1", text: "Pressed: blue" },
     ]);
+  }),
+);
+
+it.effect("resolves a protected target without a projected provider turn or live session", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("protected-control-thread");
+    const runId = RunId.make("protected-control-run");
+    const attemptId = RunAttemptId.make("protected-control-attempt");
+    const effectId = "effect:protected-control";
+    const binding = { storageId: "00000000-0000-4000-8000-000000000001", conversationId: 1 };
+    const layer = ProviderTurnControlService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          McpAppModelContext.layerEmpty,
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+          Layer.mock(EventSink.EventSinkV2)({
+            getPiDurableDelivery: (id) =>
+              Effect.succeed(
+                id === effectId
+                  ? {
+                      effectId,
+                      operation: "start",
+                      threadId,
+                      instanceId: ProviderInstanceId.make("piDurable"),
+                      runId,
+                      attemptId,
+                      messageId: null,
+                      binding,
+                      phase: "may-have-sent",
+                      fence: "recovery",
+                      creation: undefined,
+                      owner: undefined,
+                      envelope: undefined,
+                      proof: undefined,
+                    }
+                  : undefined,
+              ),
+          }),
+        ),
+      ),
+    );
+    const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2.pipe(
+      Effect.provide(layer),
+    );
+    assert.deepEqual(
+      (yield* control.resolvePiDurableTarget({ effectId, threadId, runId, attemptId }))?.binding,
+      binding,
+    );
+    assert.isUndefined(
+      yield* control.resolvePiDurableTarget({
+        effectId,
+        threadId,
+        runId,
+        attemptId: "later-attempt",
+      }),
+    );
   }),
 );

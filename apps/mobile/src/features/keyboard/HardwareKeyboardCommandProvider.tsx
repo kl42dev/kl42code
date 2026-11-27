@@ -1,3 +1,5 @@
+import { startMobileThread } from "../threads/startMobileThread";
+import { getMobileSidebarMode } from "../home/useChatMode";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { msg, useMessages } from "gt-react-native";
 import { Platform } from "react-native";
@@ -161,7 +163,9 @@ export function HardwareKeyboardCommandProvider({
       }
 
       if (command === "newTask") {
-        navigation.dispatch(selectWorkspaceDetail({ name: "Thread", params: { draft: {} } }));
+        const openThread = (params: ReactNavigation.RootParamList["Thread"]) =>
+          navigation.dispatch(selectWorkspaceDetail({ name: "Thread", params }));
+        startMobileThread({ mode: getMobileSidebarMode(), openThreadRoute: openThread });
         return;
       }
       if (command === "back") {

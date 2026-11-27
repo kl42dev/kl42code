@@ -1,5 +1,6 @@
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
+  EventId,
   MessageId,
   type ModelSelection,
   type NodeId,
@@ -10,7 +11,7 @@ import {
   ThreadId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,11 +19,18 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import {
+  PI_DURABLE_DRIVER,
+  protectedSteerFingerprint,
+  nativeBindingId,
+} from "@t3tools/provider-pi-durable/server";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import type { PiDurableClaim } from "./PiDurableDeliveryStore.ts";
 
 const yieldToRuntime = Effect.yieldNow.pipe(
   Effect.andThen(
@@ -50,8 +58,39 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
 ) {}
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlError);
+const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
+const isProviderAdapterSteerRunError = Schema.is(ProviderAdapter.ProviderAdapterSteerRunError);
+
+function imageSteerRefusalReason(cause: unknown) {
+  const refusal = isProviderAdapterSteerRunError(cause) ? cause.cause : cause;
+  return isProviderAdapterProtocolError(refusal) &&
+    ProviderAdapter.isImageAttachmentFailureReason(refusal.reason)
+    ? refusal.reason
+    : undefined;
+}
+
+export function isPermanentImageSteerRefusal(error: ProviderTurnControlError): boolean {
+  const reason = imageSteerRefusalReason(error.cause);
+  return (
+    reason === "image_attachment_unsupported_format" ||
+    reason === "image_attachment_unsupported_mode" ||
+    reason === "image_attachment_external_server"
+  );
+}
 
 export interface ProviderTurnControlServiceV2Shape {
+  readonly steerProtected: (input: {
+    readonly threadId: ThreadId;
+    readonly providerThreadId: ProviderThreadId;
+    readonly claim: PiDurableClaim;
+    readonly commit: ProviderAdapter.ProviderAdapterV2PiDurableSteerDelivery["commit"];
+  }) => Effect.Effect<void, unknown>;
+  readonly resolvePiDurableTarget: (input: {
+    readonly effectId: string;
+    readonly threadId: ThreadId;
+    readonly runId: string;
+    readonly attemptId: string;
+  }) => ReturnType<EventSink.EventSinkV2Shape["getPiDurableDelivery"]>;
   readonly interrupt: (input: {
     readonly subagent?: {
       readonly id: NodeId;
@@ -72,6 +111,7 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
     readonly messageId: MessageId;
+    readonly deliveryRequestId?: string;
     readonly modelSelection?: ModelSelection;
   }) => Effect.Effect<void, ProviderTurnControlError>;
   /** Best effort: a turn that ended or moved sessions picks the selection up when it next starts. */
@@ -173,6 +213,7 @@ export const layer: Layer.Layer<
             operation: "steer",
             providerTurnId: input.providerTurnId,
             turnCompleted: providerTurn.status === "completed",
+            ...(providerThread.driver === PI_DURABLE_DRIVER ? { steerDeclined: true } : {}),
             cause: "The provider turn ended before the steering message was delivered.",
           });
         }
@@ -185,6 +226,14 @@ export const layer: Layer.Layer<
       }
       const session = yield* sessions.get(input.providerSessionId);
       if (Option.isNone(session)) {
+        if (providerThread.driver === PI_DURABLE_DRIVER && input.operation !== "steer") {
+          return yield* new ProviderTurnControlError({
+            threadId: input.threadId,
+            operation: input.operation,
+            providerTurnId: input.providerTurnId,
+            unresponsive: true,
+          });
+        }
         // Interrupt/restart against a already-released session must not fail
         // the durable effect (and retry 5x). The turn may still look running
         // in projection until recovery/finalization; there is no live adapter
@@ -243,6 +292,16 @@ export const layer: Layer.Layer<
     });
 
     return ProviderTurnControlServiceV2.of({
+      resolvePiDurableTarget: Effect.fn("ProviderTurnControlService.resolvePiDurableTarget")(
+        function* ({ effectId, threadId, runId, attemptId }) {
+          const delivery = yield* eventSink.getPiDurableDelivery(effectId);
+          return delivery?.threadId === threadId &&
+            delivery.runId === runId &&
+            delivery.attemptId === attemptId
+            ? delivery
+            : undefined;
+        },
+      ),
       applyModelSelection: Effect.fn("ProviderTurnControlService.applyModelSelection")(
         function* (input) {
           const { providerThread, providerTurn } = yield* projections.getRunningTurnContext(
@@ -377,6 +436,21 @@ export const layer: Layer.Layer<
             providerTurnId: loaded.providerTurn.id,
           });
 
+          if (loaded.providerThread.driver === PI_DURABLE_DRIVER) {
+            const settled = yield* awaitSettled(input.threadId, {
+              providerThreadId: input.providerThreadId,
+              providerTurnId: input.providerTurnId,
+              attemptId: input.interruptedAttemptId,
+            }).pipe(Effect.timeoutOption("2 seconds"));
+            if (Option.isSome(settled)) return;
+            return yield* new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "restart",
+              providerTurnId: input.providerTurnId,
+              unresponsive: true,
+            });
+          }
+
           for (let remaining = 1_000; remaining > 0; remaining -= 1) {
             const { providerTurn, attempt } = yield* projections.getProviderControlContext(
               input.threadId,
@@ -418,6 +492,49 @@ export const layer: Layer.Layer<
             ),
           ),
       ),
+      steerProtected: Effect.fn("ProviderTurnControlService.steerProtected")(function* (input) {
+        const state = yield* eventSink.getPiDurableProtectedSteer(input.claim.effectId);
+        if (state === undefined || state.delivery.threadId !== input.threadId) return;
+        const [providerThread] = (yield* projections.getThreadRecords(
+          input.threadId,
+          ["providerThreads"],
+          {
+            providerThreadIds: [input.providerThreadId],
+          },
+        )).providerThreads;
+        if (
+          providerThread?.providerSessionId == null ||
+          providerThread.driver !== PI_DURABLE_DRIVER ||
+          providerThread.nativeThreadRef?.nativeId !== nativeBindingId(state.delivery.binding) ||
+          providerThread.providerInstanceId !== state.delivery.instanceId
+        )
+          return;
+        const session = Option.getOrUndefined(
+          yield* sessions.get(providerThread.providerSessionId),
+        );
+        if (session?.steerProtectedTurn === undefined) return;
+        yield* session.steerProtectedTurn({
+          providerThread,
+          binding: state.delivery.binding,
+          steer: state.request,
+          fingerprint:
+            state.delivery.envelope?.fingerprint ??
+            protectedSteerFingerprint(
+              state.delivery.instanceId,
+              state.delivery.binding,
+              state.request,
+            ),
+          previouslyAuthorized: state.delivery.phase !== "reserved",
+          authorize: (owner) =>
+            eventSink.authorizePiDurableProtectedSteer(input.claim, owner).pipe(
+              Effect.tapError((error) =>
+                Effect.logWarning("Could not authorize protected steering", error),
+              ),
+              Effect.orElseSucceed(() => false),
+            ),
+          commit: input.commit,
+        });
+      }),
       steer: Effect.fn("ProviderTurnControlService.steer")(
         function* (input) {
           const context = yield* projections.getProviderControlContext(input.threadId, input);
@@ -458,6 +575,9 @@ export const layer: Layer.Layer<
               runId: run.id,
               providerThread: loaded.providerThread,
               providerTurnId: loaded.providerTurn.id,
+              ...(input.deliveryRequestId === undefined
+                ? {}
+                : { deliveryRequestId: input.deliveryRequestId }),
               ...(input.modelSelection === undefined
                 ? {}
                 : { modelSelection: input.modelSelection }),
@@ -483,6 +603,54 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
+              Effect.tapError((cause) =>
+                Effect.gen(function* () {
+                  const reason = imageSteerRefusalReason(cause);
+                  if (reason === undefined) return;
+                  const id = IdAllocator.derive.runSignalTurnItem({
+                    runId: run.id,
+                    signal: `image-steer-refused:${message.id}`,
+                  });
+                  if (
+                    (yield* projections.getTurnItem({ threadId: input.threadId, itemId: id })) !==
+                    null
+                  )
+                    return;
+                  const now = yield* DateTime.now;
+                  yield* eventSink.write({
+                    events: [
+                      {
+                        id: EventId.make(`event:${id}`),
+                        type: "turn-item.updated",
+                        threadId: input.threadId,
+                        runId: run.id,
+                        nodeId: loaded.providerTurn.nodeId,
+                        providerInstanceId: run.providerInstanceId,
+                        occurredAt: now,
+                        payload: {
+                          id,
+                          threadId: input.threadId,
+                          runId: run.id,
+                          nodeId: loaded.providerTurn.nodeId,
+                          providerThreadId: input.providerThreadId,
+                          providerTurnId: input.providerTurnId,
+                          nativeItemRef: null,
+                          parentItemId: null,
+                          ordinal: run.ordinal * 100,
+                          type: "system_notice",
+                          status: "completed",
+                          level: "warning",
+                          title: "Steer could not be sent",
+                          message: ProviderAdapter.imageAttachmentFailureMessage(reason),
+                          startedAt: now,
+                          completedAt: now,
+                          updatedAt: now,
+                        },
+                      },
+                    ],
+                  });
+                }).pipe(Effect.ignore({ log: true })),
+              ),
               Effect.catchTags({
                 ProviderAdapterSteerDeclinedError: (cause) =>
                   Effect.fail(
@@ -498,6 +666,14 @@ export const layer: Layer.Layer<
               Effect.catch((cause) =>
                 Effect.gen(function* () {
                   if (isProviderTurnControlError(cause)) return yield* cause;
+                  if (cause._tag === "ProviderAdapterDeliveryUnknownError") {
+                    return yield* new ProviderTurnControlError({
+                      threadId: input.threadId,
+                      operation: "steer",
+                      providerTurnId: input.providerTurnId,
+                      cause,
+                    });
+                  }
                   const current = yield* projections.getProviderControlContext(
                     input.threadId,
                     input,

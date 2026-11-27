@@ -1,10 +1,19 @@
 import { msg } from "gt-react-native";
-import { Alert } from "react-native";
+import { ActionSheetIOS, Alert } from "react-native";
 
 import { m } from "../../i18n/messages";
-import type { ConfirmDialogRequest, TextInputDialogRequest } from "./Dialog.types";
+import type {
+  ChoiceDialogRequest,
+  ConfirmDialogRequest,
+  TextInputDialogRequest,
+} from "./Dialog.types";
 
-export type { ConfirmDialogRequest, TextInputDialogRequest } from "./Dialog.types";
+export type {
+  ChoiceDialogOption,
+  ChoiceDialogRequest,
+  ConfirmDialogRequest,
+  TextInputDialogRequest,
+} from "./Dialog.types";
 
 export function alert(...args: Parameters<typeof Alert.alert>): void {
   Alert.alert(...args);
@@ -31,6 +40,26 @@ export function prompt(request: TextInputDialogRequest): void {
     ],
     "plain-text",
     request.initialValue,
+  );
+}
+
+export function choose(request: ChoiceDialogRequest): void {
+  const cancelLabel = request.cancelText ?? m(msg("Cancel"));
+  const cancelButtonIndex = request.options.length;
+  ActionSheetIOS.showActionSheetWithOptions(
+    {
+      title: request.title,
+      ...(request.message ? { message: request.message } : {}),
+      options: [...request.options.map((option) => option.label), cancelLabel],
+      cancelButtonIndex,
+    },
+    (buttonIndex) => {
+      if (buttonIndex === cancelButtonIndex) {
+        request.onCancel?.();
+        return;
+      }
+      request.options[buttonIndex]?.onSelect();
+    },
   );
 }
 

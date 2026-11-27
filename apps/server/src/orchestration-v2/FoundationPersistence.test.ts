@@ -7,6 +7,7 @@ import {
   CheckpointScopeId,
   CommandId,
   ContextTransferId,
+  EnvironmentId,
   EventId,
   MessageId,
   type ModelSelection,
@@ -23,9 +24,11 @@ import {
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import { piDurableDecision, piDurableWaitId } from "@t3tools/provider-pi-durable/server";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -2975,6 +2978,14 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       yield* insert("pending:", 1, "pending", null);
       yield* insert("running:", 1, "running", null);
 
+      yield* insert("protected-old:", 1, "succeeded", old);
+      yield* sql`
+        INSERT INTO orchestration_v2_pi_durable_deliveries
+          (effect_id, operation, thread_id, instance_id, run_id, attempt_id, storage_id, conversation_id, phase)
+        VALUES ('protected-old:1', 'start', 'thread:prune', 'piDurable', 'original-run', 'original-attempt',
+          '00000000-0000-4000-8000-000000000001', 1, 'terminal')
+      `;
+
       assert.equal(yield* outbox.pruneSettled, 1_203);
 
       const remaining = yield* sql<{ readonly effect_id: string }>`
@@ -2982,7 +2993,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       `;
       assert.deepEqual(
         remaining.map((row) => row.effect_id),
-        ["failed-old:1", "pending:1", "running:1", "succeeded-recent:1"],
+        ["failed-old:1", "pending:1", "protected-old:1", "running:1", "succeeded-recent:1"],
       );
       assert.equal(yield* outbox.pruneSettled, 0);
     }).pipe(Effect.provide(layerIsolatedOutbox)),
@@ -3835,6 +3846,233 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           yield* outbox.succeed({ effectId: reclaimed.value.id, workerId: "recovery-worker" });
         }
       }),
+  );
+
+  it.effect("keeps a protected claim and lets only checked work pass its parked FIFO chain", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:durable-claim");
+      const commandId = CommandId.make("command:durable-claim");
+      const runId = RunId.make("run:durable-claim");
+      const effectId = "effect:durable-claim:a-start";
+      const workerId = "worker:before-cut";
+      yield* outbox.enqueue([
+        { id: effectId, commandId, threadId, request: { type: "provider-turn.start", runId } },
+      ]);
+      yield* sql`
+        INSERT INTO orchestration_v2_pi_durable_deliveries
+          (effect_id, operation, thread_id, instance_id, run_id, attempt_id, storage_id, conversation_id, phase)
+        VALUES (${effectId}, 'start', ${threadId}, 'private-pi-instance', ${runId}, 'attempt:durable-claim',
+          '00000000-0000-4000-8000-000000000001', 1, 'may-have-sent')
+      `;
+      const original = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+      assert.equal(original.id, effectId);
+      assert.isFalse(yield* outbox.succeed({ effectId, workerId }));
+      const fenceStatements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+      const observeFence: Statement.Transformer = (statement) => {
+        const compiled = statement.compile();
+        if (compiled[0].includes("UPDATE orchestration_v2_pi_durable_deliveries")) {
+          fenceStatements.push(compiled);
+        }
+        return Effect.succeed(statement);
+      };
+      assert.deepEqual(
+        yield* outbox.reconcileAfterProcessLoss.pipe(
+          Effect.provideService(Statement.CurrentTransformer, observeFence),
+        ),
+        { requeued: 1, cancelled: 0 },
+      );
+      assert.lengthOf(fenceStatements, 1);
+      const [query, params] = fenceStatements[0]!;
+      const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
+      assert.isTrue(
+        plan.some(({ detail }) => /^SEARCH orchestration_v2_pi_durable_deliveries\b/.test(detail)),
+        plan.map(({ detail }) => detail).join("\n"),
+      );
+      const pending = Option.getOrThrow(yield* outbox.get(effectId));
+      assert.equal(pending.status, "pending");
+      assert.isNull(pending.leaseOwner);
+      assert.equal(pending.attemptCount, original.attemptCount);
+      assert.deepEqual(
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "Generic run settlement",
+        }),
+        [],
+      );
+      const parkedId = "effect:durable-claim:b-start";
+      const rollbackId = "effect:durable-claim:c-rollback";
+      const cleanupId = "effect:durable-claim:d-cleanup";
+      yield* outbox.enqueue([
+        {
+          id: parkedId,
+          commandId,
+          threadId,
+          request: { type: "provider-turn.start", runId: RunId.make("run:parked") },
+        },
+        {
+          id: rollbackId,
+          commandId,
+          threadId,
+          request: {
+            type: "provider-thread.rollback",
+            providerThreadId: ProviderThreadId.make("provider-thread:durable-claim"),
+            checkpointId: CheckpointId.make("checkpoint:durable-claim"),
+            scopeId: CheckpointScopeId.make("scope:durable-claim"),
+          },
+        },
+        { id: cleanupId, commandId, threadId, request: { type: "terminal.cleanup" } },
+      ]);
+      assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId })));
+      assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt()));
+      yield* outbox.cancelUnsettled({
+        threadId,
+        effectTypes: ["provider-thread.rollback"],
+        reason: "Test cleanup",
+      });
+      assert.isTrue(Option.isSome(yield* outbox.nextClaimableAt()));
+      assert.equal(Option.getOrThrow(yield* outbox.claimNext({ workerId })).id, cleanupId);
+      yield* outbox.succeed({ effectId: cleanupId, workerId });
+      assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt()));
+      assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId })));
+    }).pipe(Effect.provide(layerIsolatedOutbox)),
+  );
+
+  it.effect.each(["delegated child", "recorded wait"] as const)(
+    "lets only the checked %s effect pass the protected FIFO chain",
+    (target) =>
+      Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const sql = yield* SqlClient.SqlClient;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:fence-exception");
+        const commandId = CommandId.make("command:fence-exception");
+        const instanceId = ProviderInstanceId.make("private-pi");
+        const effectId = "effect:checked-exception";
+        const fenceEffectId = "effect:protected-start";
+        const rollbackId = "effect:prior-rollback";
+        const runId = RunId.make("waiting-run");
+        const attemptId = RunAttemptId.make("original-attempt");
+        const requestId = RuntimeRequestId.make("original-request");
+        const binding = { storageId: "01000000-0000-4000-8000-000000000001", conversationId: 1 };
+        const epoch = "02000000-0000-4000-8000-000000000001";
+        yield* sink.write({
+          events: [
+            threadCreatedEvent({
+              id: "create-live-thread",
+              thread: makeThread(threadId, now),
+              now,
+            }),
+          ],
+        });
+        yield* outbox.enqueue([
+          {
+            id: fenceEffectId,
+            commandId,
+            threadId,
+            request: { type: "provider-turn.start", runId: RunId.make("fenced") },
+          },
+          {
+            id: "effect:parked-later-start",
+            commandId,
+            threadId,
+            request: { type: "provider-turn.start", runId: RunId.make("parked") },
+          },
+          {
+            id: rollbackId,
+            commandId,
+            threadId,
+            request: {
+              type: "provider-thread.rollback",
+              providerThreadId: ProviderThreadId.make("original-provider"),
+              checkpointId: CheckpointId.make("original-checkpoint"),
+              scopeId: CheckpointScopeId.make("original-scope"),
+            },
+          },
+          {
+            id: effectId,
+            commandId,
+            threadId,
+            request:
+              target === "delegated child"
+                ? { type: "delegated-tasks.stop" }
+                : {
+                    type: "runtime-request.respond",
+                    requestId,
+                    providerSessionId: ProviderSessionId.make("original-session"),
+                    decision: "accept",
+                  },
+          },
+        ]);
+        yield* sql`
+          INSERT INTO orchestration_v2_pi_durable_deliveries
+            (effect_id, operation, thread_id, instance_id, run_id, attempt_id, storage_id, conversation_id, phase, fence)
+          VALUES (${fenceEffectId}, 'start', ${threadId}, ${instanceId}, 'fenced', 'another-attempt',
+            ${binding.storageId}, 2, 'may-have-sent', 'recovery')
+        `;
+        if (target === "delegated child") {
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_subagents
+              (subagent_id, thread_id, run_id, parent_node_id, provider, driver, provider_instance_id,
+                child_thread_id, origin, status, updated_at, payload_json)
+            VALUES ('recorded-child', ${threadId}, ${runId}, 'original-parent', ${instanceId},
+              'piDurable', ${instanceId}, 'child-thread', 'provider_native', 'running', ${DateTime.formatIso(now)}, '{}')
+          `;
+        } else {
+          const waitIdentity = {
+            environmentId: EnvironmentId.make("fixture-environment"),
+            instanceId,
+            runId,
+            attemptId,
+            binding,
+            taskId: 5,
+            signal: "approve",
+          };
+          const waitId = piDurableWaitId(waitIdentity);
+          const wait = {
+            ...waitIdentity,
+            version: 1,
+            requestId,
+            waitId,
+            permissionRevision: epoch,
+            subject: "fixture-subject",
+            actionFingerprint: "1".repeat(64),
+          };
+          const decision = piDurableDecision(waitId, effectId, "approve");
+          yield* sql`
+            INSERT INTO orchestration_v2_pi_durable_deliveries
+              (effect_id, operation, thread_id, instance_id, run_id, attempt_id, storage_id, conversation_id, phase, owner_epoch, controller_generation)
+            VALUES ('effect:wait-parent', 'start', ${threadId}, ${instanceId}, ${runId}, ${attemptId},
+                ${binding.storageId}, 1, 'admitted', ${epoch}, 2),
+              (${effectId}, 'decision', ${threadId}, ${instanceId}, ${runId}, ${attemptId},
+                ${binding.storageId}, 1, 'reserved', ${epoch}, 1)
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_pi_durable_waits
+              (wait_id, request_id, run_effect_id, wait_json, response_effect_id, decision_json)
+            VALUES (${waitId}, ${requestId}, 'effect:wait-parent', ${JSON.stringify(wait)}, ${effectId}, ${JSON.stringify(decision)})
+          `;
+        }
+        const workerId = "exception-worker";
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-thread.rollback"],
+          reason: "Finish the preceding rollback",
+        });
+        assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt()));
+        assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId })));
+        if (target === "delegated child") {
+          yield* sql`UPDATE orchestration_v2_projection_subagents SET origin = 'app_owned' WHERE subagent_id = 'recorded-child'`;
+        } else {
+          yield* sql`UPDATE orchestration_v2_pi_durable_deliveries SET controller_generation = 2 WHERE effect_id = ${effectId}`;
+        }
+        assert.isTrue(Option.isSome(yield* outbox.nextClaimableAt()));
+        assert.equal(Option.getOrThrow(yield* outbox.claimNext({ workerId })).id, effectId);
+        assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt()));
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
   it.effect("atomically cancels stale runs and their process-bound effects", () =>

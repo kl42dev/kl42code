@@ -520,6 +520,10 @@ function makeLocalCommandHarness(input: {
     readonly switchedProvider?: boolean;
     readonly threadRuntimeMode?: OrchestrationV2ThreadProjection["thread"]["runtimeMode"];
   };
+  readonly providerSessionOverrides?: {
+    readonly lastError?: string | null;
+    readonly extensionStatuses?: ReadonlyArray<{ readonly key: string; readonly text: string }>;
+  };
 }) {
   const settledRuns: Array<string> = [];
   const now = DateTime.makeUnsafe("2026-09-04T12:00:00Z");
@@ -1141,7 +1145,10 @@ function makeLocalCommandHarness(input: {
     },
     createdAt: now,
     updatedAt: now,
-    lastError: null,
+    lastError: input.providerSessionOverrides?.lastError ?? null,
+    ...(input.providerSessionOverrides?.extensionStatuses === undefined
+      ? {}
+      : { extensionStatuses: [...input.providerSessionOverrides.extensionStatuses] }),
   };
   const resumeFallbackSession = {
     driver: providerThread.driver,
@@ -3420,4 +3427,75 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
     ]);
     expect(harness.projection().messages[0]?.text).toBe(text);
   }),
+);
+
+effectIt.effect(
+  "scrubs inline image data URLs from start failures, native fork fallback notices, and persisted provider sessions",
+  () =>
+    Effect.gen(function* () {
+      const localDetail = 'Local startup check quoted "data:image/png;base64,TE9DQUw="';
+      const localFailureHarness = makeLocalCommandHarness({
+        text: "hello",
+        openFailure: new Error(localDetail),
+      });
+      yield* localFailureHarness.start;
+      expect(localFailureHarness.projection().turnItems).toMatchObject([
+        { type: "error", failure: { message: localDetail } },
+      ]);
+
+      const openFailureHarness = makeLocalCommandHarness({
+        text: "hello",
+        openFailure: new ProviderAdapter.ProviderAdapterProtocolError({
+          driver: ProviderDriverKind.make("codex"),
+          detail: "Open failed: data:image/png;base64,T1BFTkZBSUw=",
+        }),
+      });
+      yield* openFailureHarness.start;
+      expect(openFailureHarness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          failure: { message: "codex provider protocol error: Open failed: [image omitted]." },
+        },
+      ]);
+
+      const forkHarness = makeLocalCommandHarness({
+        text: "hello",
+        sideChat: { contextRun: "current", nativeForkFrom: "idle" },
+        providerSessionOverrides: {
+          lastError: "Session err data:image/png;base64,U0VTU0lPTkVSUg==",
+          extensionStatuses: [{ key: "ext:1", text: "Ext data:image/png;base64,RVhUU1RBVFVT" }],
+        },
+      });
+      forkHarness.forkThread.mockImplementation(() =>
+        Effect.fail(
+          new ProviderAdapter.ProviderAdapterForkThreadError({
+            driver: ProviderDriverKind.make("codex"),
+            providerThreadId: ProviderThreadId.make("side-chat-parent-provider-thread"),
+            cause: new Error("Fork err data:image/png;base64,Rk9SS0ZBSUw="),
+          }),
+        ),
+      );
+      yield* forkHarness.start;
+
+      const notice = forkHarness
+        .projection()
+        .turnItems.find((item) => item.type === "system_notice");
+      expect(notice?.type === "system_notice" ? notice.message : "").toContain(
+        "Fork err [image omitted]",
+      );
+      expect(JSON.stringify(forkHarness.events)).not.toMatch(
+        /T1BFTkZBSUw=|Rk9SS0ZBSUw=|U0VTU0lPTkVSUg==|RVhUU1RBVFVT/,
+      );
+      const sessionEvent = forkHarness.events.find(
+        (event) => event.type === "provider-session.updated",
+      );
+      expect(
+        sessionEvent?.type === "provider-session.updated" ? sessionEvent.payload.lastError : null,
+      ).toBe("Session err [image omitted]");
+      expect(
+        sessionEvent?.type === "provider-session.updated"
+          ? sessionEvent.payload.extensionStatuses
+          : null,
+      ).toEqual([{ key: "ext:1", text: "Ext [image omitted]" }]);
+    }),
 );

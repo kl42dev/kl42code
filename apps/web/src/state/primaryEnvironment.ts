@@ -1,6 +1,8 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
+import { isHostedStaticApp } from "../hostedPairing";
+import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { environmentCatalog } from "../connection/catalog";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 
@@ -46,6 +48,17 @@ export const hostEnvironmentIdSettledAtom = Atom.make(false).pipe(
   Atom.keepAlive,
   Atom.withLabel("web-host-environment-id-settled"),
 );
+
+export const localEnvironmentRegistrationPendingAtom = Atom.make((get) => {
+  if (get(localEnvironmentIdAtom) !== null) return false;
+  // The served origin or desktop backend is expected even before discovery registers its ID.
+  if (!isHostedStaticApp() && !isLocalEnvironmentDisabled()) return true;
+  return (
+    typeof window !== "undefined" &&
+    window.desktopBridge?.getHostEnvironmentId !== undefined &&
+    !get(hostEnvironmentIdSettledAtom)
+  );
+}).pipe(Atom.withLabel("web-local-environment-registration-pending"));
 
 export function startHostEnvironmentLookup(): void {
   const lookup = window.desktopBridge?.getHostEnvironmentId?.();

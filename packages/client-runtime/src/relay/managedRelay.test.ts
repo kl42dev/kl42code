@@ -45,14 +45,15 @@ describe("ManagedRelayClient", () => {
     () => {
       const requests: Array<{ url: string; auth: string | null; init?: RequestInit }> = [];
       const fetchFn: typeof globalThis.fetch = async (input, init) => {
+        const url = String(input);
         requests.push({
-          url: String(input),
+          url,
           auth: new Headers(init?.headers).get("authorization"),
           ...(init ? { init } : {}),
         });
         return Response.json({ packages: [], nextCursor: null });
       };
-      const relay = ManagedRelay.layerRegistryOnly("https://connect.example.test").pipe(
+      const relay = ManagedRelay.layerRegistryOnly(() => "https://connect.example.test").pipe(
         Layer.provide(RpcHttp.layerRemoteHttpClient(fetchFn)),
       );
       return Effect.gen(function* () {
@@ -63,7 +64,6 @@ describe("ManagedRelayClient", () => {
           headers: { authorization: "Bearer ws-fixture" },
           query: {},
         });
-
         expect(requests).toMatchObject([
           {
             url: "https://connect.example.test/v1/registry/packages",

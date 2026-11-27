@@ -2,6 +2,7 @@ import type { ThreadStructureRuntime } from "@t3tools/client-runtime/state/shell
 import { msg } from "gt-react";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import {
+  recoverySuspendsLiveWork,
   type AssetResource,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2ThreadProjection,
@@ -220,9 +221,13 @@ export function deriveActiveWorkStartedAt(
     ThreadRunSummary,
     "runId" | "startedAt" | "requestedAt" | "completedAt" | "status"
   > | null,
-  runtime: Pick<ThreadRuntimeSummary, "status" | "activeRunId" | "activityStartedAt"> | null,
+  runtime: Pick<
+    ThreadRuntimeSummary,
+    "status" | "activeRunId" | "activityStartedAt" | "managedHostRecovery"
+  > | null,
   sendStartedAt: string | null,
 ): string | null {
+  if (recoverySuspendsLiveWork(runtime?.managedHostRecovery)) return null;
   const startedAt = resolveThreadWorkingStartedAt({ latestRun, runtime });
   return startedAt ?? (runtime?.activeRunId == null ? sendStartedAt : null);
 }
@@ -1181,6 +1186,7 @@ export function findRevertCheckpoint(
 
 export function derivePhase(runtime: ThreadStructureRuntime | null): SessionPhase {
   if (runtime === null) return "disconnected";
+  if (recoverySuspendsLiveWork(runtime.managedHostRecovery)) return "ready";
   if (
     runtime.status === "preparing" ||
     runtime.status === "starting" ||

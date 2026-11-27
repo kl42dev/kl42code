@@ -1,4 +1,8 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import {
+  serverConfigOffersChat,
+  serverSupportsOfferChatSetting,
+} from "@t3tools/client-runtime/state/chat-mode";
 import { serverUpdateFailureText } from "@t3tools/client-runtime/state/server";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
@@ -7,6 +11,7 @@ import { useNavigation, type StaticScreenProps } from "@react-navigation/native"
 import {
   AuthProvidersManageScope,
   AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
   type EnvironmentId,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -37,6 +42,7 @@ import { OutdatedServerUpdateSection } from "./OutdatedServerUpdateSection";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
+import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import {
   canMaintainEnvironment,
   canUpdateEnvironmentProvider,
@@ -77,6 +83,9 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const updateServer = useAtomCommand(serverEnvironment.updateServer);
   const updateProvider = useAtomCommand(serverEnvironment.updateProvider);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders);
+  const updateServerSettings = useAtomCommand(serverEnvironment.updateSettings, {
+    reportFailure: false,
+  });
   const [connectionExpanded, setConnectionExpanded] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
   const pendingRef = useRef(false);
@@ -99,6 +108,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
     ) ?? false;
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const canWriteSettings = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   const busy = !connected || pending !== null || running || providerBusy;
   const disabled = !allowed || busy;
   const version = config?.environment.serverVersion;
@@ -256,6 +266,35 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
             {notice ? <Text className="px-2 text-sm text-foreground-muted">{notice}</Text> : null}
             {config && !outdated ? (
               <>
+                <SettingsSection title={gt("Chat")}>
+                  <SettingsSwitchRow
+                    label={gt("Offer Chat on this environment")}
+                    subtitle={
+                      !serverSupportsOfferChatSetting(config)
+                        ? gt("Update this environment to change its Chat setting.")
+                        : !canWriteSettings
+                          ? gt(
+                              "This connection does not have permission to change server settings.",
+                            )
+                          : gt(
+                              "Show threads without a project in Chat and allow new chats to start here.",
+                            )
+                    }
+                    value={serverConfigOffersChat(config)}
+                    disabled={busy || !canWriteSettings || !serverSupportsOfferChatSetting(config)}
+                    onValueChange={(nextValue) => {
+                      if (busy || !canWriteSettings || !serverSupportsOfferChatSetting(config))
+                        return;
+                      void run("offerChat", async () => {
+                        const result = await updateServerSettings({
+                          environmentId,
+                          input: { patch: { offerChat: nextValue } },
+                        });
+                        if (AsyncResult.isFailure(result)) throw squashAtomCommandFailure(result);
+                      });
+                    }}
+                  />
+                </SettingsSection>
                 <SettingsSection title="T3 Code">
                   <View className="gap-1 p-4">
                     <Text className="text-base text-foreground">

@@ -1,0 +1,314 @@
+{
+  "pin": {
+    "cli": "2.1.330",
+    "agentSdk": "0.3.321",
+    "anthropicVersion": "2023-06-01"
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/messages?beta=true",
+    "headerNames": ["authorization", "content-type", "anthropic-version"]
+  },
+  "nativeRequests": {
+    "text": {
+      "model": "glm-5.3",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            { "type": "text", "text": "<fixture context>" },
+            { "type": "text", "text": "<fixture context>" },
+            {
+              "type": "text",
+              "text": "<fixture prompt>",
+              "cache_control": { "type": "ephemeral" }
+            }
+          ]
+        },
+        { "role": "system", "content": "<fixture mid-conversation instructions>" }
+      ],
+      "system": [
+        { "type": "text", "text": "<fixture instructions>" },
+        {
+          "type": "text",
+          "text": "<fixture instructions>",
+          "cache_control": { "type": "ephemeral" }
+        },
+        {
+          "type": "text",
+          "text": "<fixture instructions>",
+          "cache_control": { "type": "ephemeral" }
+        }
+      ],
+      "metadata": { "user_id": "<fixture>" },
+      "max_tokens": 32000,
+      "output_config": { "effort": "high" },
+      "stream": true,
+      "tools": [
+        {
+          "name": "Bash",
+          "description": "<fixture tool description>",
+          "input_schema": {
+            "$schema": "<fixture>",
+            "type": "object",
+            "properties": {
+              "command": { "type": "string", "description": "<fixture>" },
+              "timeout": { "type": "number", "description": "<fixture>" },
+              "description": { "type": "string", "description": "<fixture>" },
+              "run_in_background": { "type": "boolean", "description": "<fixture>" },
+              "dangerouslyDisableSandbox": { "type": "boolean", "description": "<fixture>" }
+            },
+            "required": ["command"],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    "toolHistory": [
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "call_fixture",
+            "name": "Bash",
+            "input": { "command": "printf fixture-result-42", "description": "<fixture>" }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "call_fixture",
+            "content": "fixture-result-42",
+            "is_error": false,
+            "cache_control": { "type": "ephemeral" }
+          }
+        ]
+      }
+    ],
+    "resumedHistory": [
+      {
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "Fixture result is 42." }]
+      },
+      {
+        "role": "user",
+        "content": [
+          { "type": "text", "text": "<fixture prompt>", "cache_control": { "type": "ephemeral" } }
+        ]
+      }
+    ]
+  },
+  "exchanges": [
+    {
+      "body": {
+        "model": "glm-5.3",
+        "max_tokens": 128,
+        "stream": true,
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Request a fixture value."
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "fixture_echo",
+            "description": "Return a fixture value.",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": ["value"],
+              "additionalProperties": false
+            }
+          }
+        ]
+      },
+      "events": [
+        {
+          "type": "message_start",
+          "message": {
+            "id": "msg_fixture_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "glm-5.3",
+            "content": [],
+            "stop_reason": null,
+            "stop_sequence": null,
+            "usage": {
+              "input_tokens": 10,
+              "cache_creation_input_tokens": 1,
+              "cache_read_input_tokens": 2,
+              "output_tokens": 0
+            }
+          }
+        },
+        {
+          "type": "content_block_start",
+          "index": 0,
+          "content_block": {
+            "type": "tool_use",
+            "id": "call_fixture",
+            "name": "fixture_echo",
+            "input": {}
+          }
+        },
+        {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "{\"value\":"
+          }
+        },
+        {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "\"seed\"}"
+          }
+        },
+        {
+          "type": "content_block_stop",
+          "index": 0
+        },
+        {
+          "type": "message_delta",
+          "delta": {
+            "stop_reason": "tool_use",
+            "stop_sequence": null
+          },
+          "usage": {
+            "output_tokens": 5
+          }
+        },
+        {
+          "type": "message_stop"
+        }
+      ]
+    },
+    {
+      "body": {
+        "model": "glm-5.3",
+        "max_tokens": 128,
+        "stream": true,
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Request a fixture value."
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "call_fixture",
+                "name": "fixture_echo",
+                "input": {
+                  "value": "seed"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "call_fixture",
+                "content": "fixture-result-42"
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "fixture_echo",
+            "description": "Return a fixture value.",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": ["value"],
+              "additionalProperties": false
+            }
+          }
+        ]
+      },
+      "events": [
+        {
+          "type": "message_start",
+          "message": {
+            "id": "msg_fixture_2",
+            "type": "message",
+            "role": "assistant",
+            "model": "glm-5.3",
+            "content": [],
+            "stop_reason": null,
+            "stop_sequence": null,
+            "usage": {
+              "input_tokens": 14,
+              "cache_creation_input_tokens": 1,
+              "cache_read_input_tokens": 2,
+              "output_tokens": 0
+            }
+          }
+        },
+        {
+          "type": "content_block_start",
+          "index": 0,
+          "content_block": {
+            "type": "text",
+            "text": ""
+          }
+        },
+        {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "text_delta",
+            "text": "Fixture result is 42."
+          }
+        },
+        {
+          "type": "content_block_stop",
+          "index": 0
+        },
+        {
+          "type": "message_delta",
+          "delta": {
+            "stop_reason": "end_turn",
+            "stop_sequence": null
+          },
+          "usage": {
+            "output_tokens": 4
+          }
+        },
+        {
+          "type": "message_stop"
+        }
+      ]
+    }
+  ]
+}

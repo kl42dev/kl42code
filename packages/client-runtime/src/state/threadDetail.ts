@@ -2,6 +2,7 @@ import {
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2TurnItem,
+  ToolkitPolicySummary,
   type OrchestrationV2ThreadProjection,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
@@ -34,7 +35,11 @@ import type {
   ThreadStructureTurnItem,
   ThreadStructureVisibleTurnItem,
 } from "./models.ts";
-import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./threadState.ts";
+import {
+  EMPTY_ENVIRONMENT_THREAD_STATE,
+  isEnvironmentThreadSynchronized,
+  type EnvironmentThreadState,
+} from "./threadState.ts";
 import {
   createQuestionHistoryProjector,
   derivePendingThreadRequests,
@@ -99,9 +104,14 @@ function queueWorkflowStatesEqual(
   return (
     left.activeRun === right.activeRun &&
     left.isHeld === right.isHeld &&
+    left.canResumeQueue === right.canResumeQueue &&
     left.canSendNow === right.canSendNow &&
     left.canPromoteToSteer === right.canPromoteToSteer &&
     left.promoteSkipsCompaction === right.promoteSkipsCompaction &&
+    left.queueActionBlockedRecovery?.state === right.queueActionBlockedRecovery?.state &&
+    left.queueActionBlockedRecovery?.blocker === right.queueActionBlockedRecovery?.blocker &&
+    left.queueActionBlockedRecovery?.retryable === right.queueActionBlockedRecovery?.retryable &&
+    left.queueActionBlockedHost === right.queueActionBlockedHost &&
     left.queuedRuns.length === right.queuedRuns.length &&
     left.queuedRuns.every(
       (queued, index) =>
@@ -161,6 +171,9 @@ function toThreadStructure(projection: OrchestrationV2ThreadProjection): ThreadS
 const sameTurnItem = Schema.toEquivalence(OrchestrationV2TurnItem);
 const sameAppThread = Schema.toEquivalence(OrchestrationV2AppThread);
 const sameMessage = Schema.toEquivalence(OrchestrationV2ConversationMessage);
+const sameOptionalToolkitPolicySummary = Schema.toEquivalence(
+  Schema.UndefinedOr(ToolkitPolicySummary),
+);
 
 // Overlays previous's structure on next, so the fields the strip functions
 // remove are exactly the ones ignored here.
@@ -250,6 +263,7 @@ export function sameThreadStructure(
   next: OrchestrationV2ThreadProjection,
 ): boolean {
   if (previous === next) return true;
+  if (previous.usageTotals !== next.usageTotals) return false;
   for (const key of Object.keys(next) as Array<keyof OrchestrationV2ThreadProjection>) {
     if (
       key === "thread" ||
@@ -262,16 +276,24 @@ export function sameThreadStructure(
     }
     if (previous[key] !== next[key]) return false;
   }
-  if (
-    previous.thread !== next.thread &&
-    !sameApartFromStripped(
-      sameAppThread,
-      previous.thread,
-      toThreadStructureThread(previous.thread),
-      next.thread,
-    )
-  ) {
-    return false;
+  if (previous.thread !== next.thread) {
+    const prevSummary = (
+      previous.thread as { readonly toolkitPolicySummary?: ToolkitPolicySummary }
+    ).toolkitPolicySummary;
+    const nextSummary = (next.thread as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
+      .toolkitPolicySummary;
+    if (
+      (prevSummary !== nextSummary &&
+        !sameOptionalToolkitPolicySummary(prevSummary, nextSummary)) ||
+      !sameApartFromStripped(
+        sameAppThread,
+        previous.thread,
+        toThreadStructureThread(previous.thread),
+        next.thread,
+      )
+    ) {
+      return false;
+    }
   }
   return (
     sameProjectionArray(previous.messages, next.messages, sameMessageStructure) &&
@@ -284,11 +306,21 @@ export function sameThreadStructure(
   );
 }
 
+const COLD_WARM_THREAD_STATE_ATOM = Atom.make<EnvironmentThreadState | null>(null).pipe(
+  Atom.withLabel("environment-thread-warm-state:cold"),
+);
+
 export function createEnvironmentThreadDetailAtoms<E>(
   threadStateAtom: (
     environmentId: ScopedThreadRef["environmentId"],
     threadId: ScopedThreadRef["threadId"],
   ) => Atom.Atom<AsyncResult.AsyncResult<EnvironmentThreadState, E>>,
+  options?: {
+    readonly warmStateAtom?: (
+      environmentId: ScopedThreadRef["environmentId"],
+      threadId: ScopedThreadRef["threadId"],
+    ) => Atom.Atom<EnvironmentThreadState | null>;
+  },
 ) {
   const threadStateValueAtomFamily = Atom.family((key: string) => {
     const ref = parseThreadKey(key);
@@ -595,12 +627,74 @@ export function createEnvironmentThreadDetailAtoms<E>(
       Atom.withLabel(`environment-thread-status:${key}`),
     ),
   );
+  const synchronizedAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) => isEnvironmentThreadSynchronized(get(threadStateValueAtomFamily(key)))).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`environment-thread-synchronized:${key}`),
+    ),
+  );
   const sequenceAtomFamily = Atom.family((key: string) =>
     Atom.make((get) => get(threadStateValueAtomFamily(key)).sequence).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`environment-thread-sequence:${key}`),
     ),
   );
+  const threadRowSequenceAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) => {
+      const state = get(threadStateValueAtomFamily(key));
+      return state.threadRowSequence ?? state.sequence;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-row-sequence:${key}`)),
+  );
+  const warmQuietThreadAtomFamily = Atom.family((key: string) => {
+    const ref = parseThreadKey(key);
+    const warmAtom =
+      options?.warmStateAtom === undefined
+        ? COLD_WARM_THREAD_STATE_ATOM
+        : options.warmStateAtom(ref.environmentId, ref.threadId);
+    let previousProjection: OrchestrationV2ThreadProjection | null = null;
+    let previous: EnvironmentThreadStructure | null = null;
+    return Atom.make((get): EnvironmentThreadStructure | null => {
+      const state = get(warmAtom);
+      const next =
+        state === null || state.status === "deleted" ? null : Option.getOrNull(state.data);
+      if (next === null || next.thread.deletedAt !== null) {
+        previousProjection = null;
+        previous = null;
+      } else if (previousProjection === null || !sameThreadStructure(previousProjection, next)) {
+        previous = {
+          environmentId: ref.environmentId,
+          projection: toThreadStructure(next),
+        };
+      }
+      previousProjection = next !== null && next.thread.deletedAt === null ? next : null;
+      return previous;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-warm-quiet-thread:${key}`));
+  });
+  const warmDeletedAtomFamily = Atom.family((key: string) => {
+    const ref = parseThreadKey(key);
+    const warmAtom =
+      options?.warmStateAtom === undefined
+        ? COLD_WARM_THREAD_STATE_ATOM
+        : options.warmStateAtom(ref.environmentId, ref.threadId);
+    return Atom.make((get): boolean => {
+      const state = get(warmAtom);
+      if (state === null) return false;
+      if (state.status === "deleted") return true;
+      return Option.exists(state.data, (projection) => projection.thread.deletedAt !== null);
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-warm-thread-deleted:${key}`));
+  });
+  const warmThreadRowSequenceAtomFamily = Atom.family((key: string) => {
+    const ref = parseThreadKey(key);
+    const warmAtom =
+      options?.warmStateAtom === undefined
+        ? COLD_WARM_THREAD_STATE_ATOM
+        : options.warmStateAtom(ref.environmentId, ref.threadId);
+    return Atom.make((get): number | undefined => {
+      const state = get(warmAtom);
+      if (state === null) return undefined;
+      return state.threadRowSequence ?? state.sequence;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-warm-thread-row-sequence:${key}`));
+  });
   const errorAtomFamily = Atom.family((key: string) =>
     Atom.make((get) => Option.getOrNull(get(threadStateValueAtomFamily(key)).error)).pipe(
       Atom.setIdleTTL(0),
@@ -639,6 +733,8 @@ export function createEnvironmentThreadDetailAtoms<E>(
     stateAtom: (ref: ScopedThreadRef) => threadStateValueAtomFamily(threadKey(ref)),
     threadAtom: (ref: ScopedThreadRef) => threadAtomFamily(threadKey(ref)),
     quietThreadAtom: (ref: ScopedThreadRef) => quietThreadAtomFamily(threadKey(ref)),
+    warmQuietThreadAtom: (ref: ScopedThreadRef) => warmQuietThreadAtomFamily(threadKey(ref)),
+    warmDeletedAtom: (ref: ScopedThreadRef) => warmDeletedAtomFamily(threadKey(ref)),
     visibleTurnItemsAtom: (ref: ScopedThreadRef) => visibleTurnItemsAtomFamily(threadKey(ref)),
     quietVisibleTurnItemsAtom: (ref: ScopedThreadRef) =>
       quietVisibleTurnItemsAtomFamily(threadKey(ref)),
@@ -647,7 +743,11 @@ export function createEnvironmentThreadDetailAtoms<E>(
     assistantMessageTextAtom: (ref: ScopedThreadRef, itemId: string) =>
       assistantMessageTextAtomFamily(`${threadKey(ref)}\u0000${itemId}`),
     statusAtom: (ref: ScopedThreadRef) => statusAtomFamily(threadKey(ref)),
+    synchronizedAtom: (ref: ScopedThreadRef) => synchronizedAtomFamily(threadKey(ref)),
     sequenceAtom: (ref: ScopedThreadRef) => sequenceAtomFamily(threadKey(ref)),
+    threadRowSequenceAtom: (ref: ScopedThreadRef) => threadRowSequenceAtomFamily(threadKey(ref)),
+    warmThreadRowSequenceAtom: (ref: ScopedThreadRef) =>
+      warmThreadRowSequenceAtomFamily(threadKey(ref)),
     errorAtom: (ref: ScopedThreadRef) => errorAtomFamily(threadKey(ref)),
     historyAtom: (ref: ScopedThreadRef) => historyAtomFamily(threadKey(ref)),
   };

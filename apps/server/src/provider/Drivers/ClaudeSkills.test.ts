@@ -8,6 +8,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   discoverClaudeSkills as discoverSkills,
   discoverClaudeCapabilityInventory,
+  readClaudeSettingsEnv,
 } from "./ClaudeSkills.ts";
 import { planClaudeSkillDispatch } from "./ClaudeSkillDispatch.ts";
 
@@ -32,6 +33,31 @@ const writeSkill = Effect.fn(function* (
 });
 
 it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
+  it.effect("ignores hidden managed settings drop-ins when resolving an endpoint", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const programFiles = yield* fs.makeTempDirectoryScoped();
+      const dropIns = path.join(programFiles, "ClaudeCode", "managed-settings.d");
+      yield* fs.makeDirectory(dropIns, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(dropIns, ".draft.json"),
+        '{"env":{"ANTHROPIC_BASE_URL":"https://draft.example"}}',
+      );
+      yield* fs.writeFileString(
+        path.join(dropIns, "active.json"),
+        '{"env":{"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY":"1"}}',
+      );
+      const settings = yield* readClaudeSettingsEnv(
+        { homePath: programFiles },
+        undefined,
+        { ProgramFiles: programFiles },
+        "managed",
+      );
+      assert.deepEqual(settings, { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1" });
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
+
   it.effect(
     "isolates named metadata by instance config directory and exact project without reading account credentials",
     () =>
@@ -137,12 +163,14 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
           path: path.join(plugin, "skills", "plain", "SKILL.md"),
           enabled: true,
           scope: "user",
+          managed: "plugin",
         },
         {
           name: "manifest-plugin:review-alias",
           path: path.join(plugin, "engineering", "review", "SKILL.md"),
           enabled: true,
           scope: "user",
+          managed: "plugin",
           description: "Review changes.",
           userInvocationOnly: true,
           userInvocable: false,
@@ -985,6 +1013,7 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
           enabled: true,
           scope: "user",
           description: "Managed deploy.",
+          managed: "builtIn",
         },
       ]);
       assert.deepEqual(

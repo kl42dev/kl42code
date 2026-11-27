@@ -1,5 +1,7 @@
 // Context tags are runtime singletons; drivers need multiple instances.
 import type {
+  ActivePromptManagedSkillKind,
+  ContextPolicyCapability,
   ProviderConsumeResetCreditOutcome,
   AcpRegistryListSessionsResult,
   AcpRegistryListProvidersResult,
@@ -14,6 +16,7 @@ import type {
   ResolvedProviderInstanceEnvironment,
   ProviderInstanceId,
   ServerProvider,
+  ServerProviderCapabilities,
   ServerProviderWorkspaceSnapshot,
   ProviderCapabilityInventory,
 } from "@t3tools/contracts";
@@ -24,8 +27,12 @@ import type * as Stream from "effect/Stream";
 
 import type * as ProviderAdapter from "./ProviderAdapter.ts";
 import type { ProviderAuthController } from "./auth.ts";
+import type {
+  DriverContextFilesDeclaration,
+  ProviderContextFilesInstanceConfig,
+} from "./contextFiles.ts";
 import type { ProviderDriverError } from "./errors.ts";
-import type { ManagedServerProvider } from "./snapshot.ts";
+import type { ManagedServerProvider, ProviderSnapshot } from "./snapshot.ts";
 import type { ProviderTextGeneration } from "./textGeneration.ts";
 import type { ProviderUsageReader } from "./usage.ts";
 
@@ -42,7 +49,16 @@ export type ProviderWorkspaceSnapshot = ServerProvider &
     readonly workspaceModels?: ServerProviderWorkspaceSnapshot["models"];
     /** The directory's catalog could not be read, so keep the models found before. */
     readonly workspaceModelsPending?: boolean;
+    /** A skill list was available, but there was no confirmation that discovery completed. */
+    readonly workspaceSkillsUnread?: true;
+    /** When a discovery process that can initially return a partial skill list started. */
+    readonly workspaceSkillDiscoveryStartedAt?: number;
   };
+
+export interface ProviderManagedSkillRoot {
+  readonly directory: string;
+  readonly kind: ActivePromptManagedSkillKind;
+}
 
 export interface ProviderInstance {
   readonly instanceId: ProviderInstanceId;
@@ -55,12 +71,22 @@ export interface ProviderInstance {
   readonly snapshotForCwd?: (
     cwd: string,
   ) => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>;
+  /** Use a dedicated machine read when the health snapshot cannot supply a personal skill list. */
+  readonly machineSkillDiscovery?:
+    | "neutral-directory"
+    | (() => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>);
+  /** A machine-only status read can report an authoritative empty skill list. */
+  readonly machineSkillsFromStatus?: true;
   readonly capabilityInventoryForCwd?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
+  readonly contextFiles?: DriverContextFilesDeclaration;
+  readonly contextFilesConfig?: ProviderContextFilesInstanceConfig;
   /**
    * Cwds whose workspace skills may have changed. The registry rescans only cwds already
    * requested. The stream must end when the instance is torn down.
    */
   readonly workspaceRescans?: Stream.Stream<string>;
+  /** Native invalidation for the instance's skill lists, without an associated cwd. */
+  readonly workspaceSkillChanges?: Stream.Stream<void>;
   readonly refreshModels?: () => Effect.Effect<void, ProviderDriverError>;
   readonly invalidateCaches?: Effect.Effect<void>;
   /**
@@ -68,6 +94,10 @@ export interface ProviderInstance {
    * T3 changes in one of them invalidates this instance's folder catalogs.
    */
   readonly personalSkillRoots?: Effect.Effect<ReadonlyArray<string>>;
+  /** Provider-owned plugin or built-in folders, including those reached through another driver. */
+  readonly managedSkillRoots?: (
+    cwd: string | null,
+  ) => Effect.Effect<ReadonlyArray<ProviderManagedSkillRoot>>;
   /** Moves a long-lived service onto a newly updated binary before its version is read back. */
   readonly afterUpdate?: Effect.Effect<void, ProviderDriverError>;
   readonly consumeResetCredit?: (
@@ -150,9 +180,17 @@ export interface ProviderDriverCreateInput<Config> {
 export interface ProviderDriver<Config, R = never, UsageR = never> {
   readonly driverKind: ProviderDriverKind;
   readonly metadata: ProviderDriverMetadata;
+  readonly contextFiles?: DriverContextFilesDeclaration;
   // Codec keeps DecodingServices = never; Schema would widen it through AnyProviderDriver.
   readonly configSchema: Schema.Codec<Config, unknown>;
   readonly defaultConfig: () => Config;
+  /** Static declarations only. Config is absent when the registry cannot resolve it. */
+  readonly getStaticCapabilities?: (config: Config | undefined) => ServerProviderCapabilities;
+  /** Qualifies or narrows a version-gated thread policy using cached instance evidence. */
+  readonly assessNativeThreadContextPolicy?: (input: {
+    readonly snapshot: ProviderSnapshot;
+    readonly declaration: Exclude<ContextPolicyCapability, { mode: "none" }>;
+  }) => typeof input.declaration | undefined;
   /** Failures become unavailable snapshots; never throw defects. */
   readonly create: (
     input: ProviderDriverCreateInput<Config>,

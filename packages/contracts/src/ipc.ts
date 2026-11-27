@@ -15,6 +15,12 @@ import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import { type ClientSettings, type QuitConfirmationMode, SnapShotShortcut } from "./settings.ts";
 import type { EditorId } from "./editor.ts";
 import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
+import type {
+  DesktopWsConnectUrlSettings,
+  WsConnectSessionLoadResult,
+  WsConnectSessionSaveResult,
+  WsConnectSessionStorageUpdate,
+} from "./wsConnectAuth.ts";
 
 import type {
   DesktopAppActivationRequest,
@@ -1157,6 +1163,14 @@ export interface DesktopBridge {
   setClientSettings: (settings: ClientSettings) => Promise<void>;
   getConnectionCatalog: () => Promise<string | null>;
   setConnectionCatalog: (catalog: string) => Promise<boolean>;
+  getWsConnectUrl?: () => DesktopWsConnectUrlSettings | undefined;
+  setWsConnectUrl?: (url: string | null) => Promise<boolean>;
+  onWsConnectUrlChanged?: (listener: () => void) => () => void;
+  forgetWsConnectSession?: () => Promise<WsConnectSessionSaveResult>;
+  getWsConnectSession?: (origin: string) => Promise<WsConnectSessionLoadResult>;
+  setWsConnectSession?: (
+    input: WsConnectSessionStorageUpdate,
+  ) => Promise<WsConnectSessionSaveResult>;
   discoverSshHosts: () => Promise<readonly DesktopDiscoveredSshHost[]>;
   resolveSshHost: (alias: string) => Promise<DesktopSshEnvironmentTarget>;
   requestSnapShotPermissions: (includeAccessibility: boolean) => Promise<void>;

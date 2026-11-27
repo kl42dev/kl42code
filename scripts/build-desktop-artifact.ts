@@ -20,6 +20,21 @@ import {
   type DirectoryRecord,
 } from "@electron/asar";
 
+import {
+  RESOURCE_DIRECTORY,
+  runtimeTarget,
+} from "../packages/provider-pi-durable/runtime/format.ts";
+import {
+  assertCompiledPiDurablePin,
+  checkPiDurableBuildResource,
+  copyPiDurableBuildInput,
+  type PiDurableBuildInput,
+  PI_DURABLE_RUNTIME_DIR_ENV,
+  PI_DURABLE_RUNTIME_TARGET_ENV,
+  readPiDurableBuildInput,
+  smokePackagedPiDurableRuntime,
+} from "./pi-durable/build-input.ts";
+import { verifyMacPiDurableRuntimeSignatures } from "./pi-durable/macos-sign.ts";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
@@ -997,6 +1012,8 @@ interface StagePackageJson {
 
 export const STAGE_INSTALL_ARGS = ["install", "--prod"] as const;
 export const DESKTOP_ELECTRON_LANGUAGES = ["en-US"] as const;
+const DESKTOP_PROD_RESOURCES = "apps/desktop/prod-resources";
+const PI_DURABLE_DESKTOP_SOURCE = `${DESKTOP_PROD_RESOURCES}/${RESOURCE_DIRECTORY}`;
 export const DESKTOP_FILE_EXCLUSIONS = [
   // Cursor walks from argv[1] to platform assets; helpers and native addons need real paths outside ASAR.
   "!**/node_modules/@cursor/sdk-*/**/*",
@@ -1014,6 +1031,8 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/prod-resources/apple-speech/**/*",
   "!apps/desktop/prod-resources/windows-server",
   "!apps/desktop/prod-resources/windows-server/**/*",
+  `!${PI_DURABLE_DESKTOP_SOURCE}`,
+  `!${PI_DURABLE_DESKTOP_SOURCE}/**/*`,
   "!apps/desktop/prod-resources/wsl-runtime.tar.gz",
   "!apps/desktop/prod-resources/wsl-runtime.tar.gz.sha256",
   "!apps/desktop/gnome-extension",
@@ -1865,6 +1884,7 @@ const buildDesktopBundlesUnlocked = Effect.fn("buildDesktopBundlesUnlocked")(fun
   repoRoot: string,
   appVersion: string,
   verbose: boolean,
+  piDurable?: PiDurableBuildInput,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1890,7 +1910,11 @@ const buildDesktopBundlesUnlocked = Effect.fn("buildDesktopBundlesUnlocked")(fun
           ChildProcess.make(spawnCommand.command, spawnCommand.args, {
             cwd: repoRoot,
             shell: spawnCommand.shell,
-            env: { APP_VERSION: appVersion },
+            env: {
+              APP_VERSION: appVersion,
+              [PI_DURABLE_RUNTIME_DIR_ENV]: piDurable?.directory ?? "",
+              [PI_DURABLE_RUNTIME_TARGET_ENV]: piDurable?.target ?? "",
+            },
             extendEnv: true,
           }),
           { label: "vp run build:desktop", verbose },
@@ -2877,6 +2901,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     | undefined,
   wslRuntimeBundled = false,
   arch?: typeof BuildArch.Type,
+  piDurableBundled = false,
 ) {
   const buildConfig: Record<string, unknown> = {
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
@@ -2901,6 +2926,10 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       : { asarUnpack: ["**/node_modules/@transcribe-cpp/**/*.{dylib,so,so.*}"] }),
     extraResources: [
       ...DESKTOP_EXTRA_RESOURCES,
+      // Electron-builder excludes node_modules at the root of an extraResources file set.
+      ...(piDurableBundled
+        ? [{ from: DESKTOP_PROD_RESOURCES, to: ".", filter: [`${RESOURCE_DIRECTORY}/**/*`] }]
+        : []),
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
       ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
@@ -2974,6 +3003,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
         },
       ],
       ...(signed ? { sign: path.join(repoRoot, "scripts/sign-macos.ts") } : {}),
+      ...(piDurableBundled ? { signIgnore: [`/Contents/Resources/${RESOURCE_DIRECTORY}/`] } : {}),
       ...(macPasskeySigning
         ? {
             entitlements: macPasskeySigning.entitlementsPath,
@@ -3662,8 +3692,25 @@ export class MacPackagedAppMissingError extends Schema.TaggedError<MacPackagedAp
   }
 }
 
+const verifyPackagedPiDurable = Effect.fn("desktopArtifact.verifyPackagedPiDurable")(function* (
+  asarPath: string,
+  input: PiDurableBuildInput,
+) {
+  const path = yield* Path.Path;
+  const directory = path.join(path.dirname(asarPath), RESOURCE_DIRECTORY);
+  yield* checkPiDurableBuildResource(directory, input.target, input.digest);
+  const host = runtimeTarget(yield* HostProcess.Platform, yield* HostProcess.Architecture);
+  if (host === input.target) {
+    yield* smokePackagedPiDurableRuntime({ directory, target: input.target, digest: input.digest });
+  }
+});
+
 export const validateMacPackagedPayload = Effect.fn("desktopArtifact.validateMacPackagedPayload")(
-  function* (input: { readonly stageDistDir: string; readonly verbose?: boolean }) {
+  function* (input: {
+    readonly stageDistDir: string;
+    readonly verbose?: boolean;
+    readonly piDurable?: PiDurableBuildInput;
+  }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const asarPaths: string[] = [];
@@ -3682,6 +3729,9 @@ export const validateMacPackagedPayload = Effect.fn("desktopArtifact.validateMac
     }
     for (const asarPath of asarPaths) {
       yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose ?? false });
+      if (input.piDurable !== undefined) {
+        yield* verifyPackagedPiDurable(asarPath, input.piDurable);
+      }
     }
     yield* Effect.log(
       `[desktop-artifact] Validated macOS payload (${String(asarPaths.length)} app bundle(s)).`,
@@ -3700,7 +3750,11 @@ export class LinuxPackagedAppMissingError extends Schema.TaggedError<LinuxPackag
 
 export const validateLinuxPackagedPayload = Effect.fn(
   "desktopArtifact.validateLinuxPackagedPayload",
-)(function* (input: { readonly stageDistDir: string; readonly verbose?: boolean }) {
+)(function* (input: {
+  readonly stageDistDir: string;
+  readonly verbose?: boolean;
+  readonly piDurable?: PiDurableBuildInput;
+}) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const asarPaths = (yield* fs.readDirectory(input.stageDistDir))
@@ -3711,6 +3765,9 @@ export const validateLinuxPackagedPayload = Effect.fn(
   }
   for (const asarPath of asarPaths) {
     yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose ?? false });
+    if (input.piDurable !== undefined) {
+      yield* verifyPackagedPiDurable(asarPath, input.piDurable);
+    }
   }
   yield* Effect.log(
     `[desktop-artifact] Validated Linux payload (${String(asarPaths.length)} app bundle(s)).`,
@@ -3795,6 +3852,12 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
 
   const appVersion =
     options.version ?? resolveTaggedSourceVersion(repoRoot, serverPackageJson.version);
+  const piDurable = yield* readPiDurableBuildInput(
+    runtimeTarget(options.platform === "mac" ? "darwin" : options.platform, options.arch),
+  );
+  if (piDurable?.target === "darwin-arm64" && hostPlatform === "darwin") {
+    yield* verifyMacPiDurableRuntimeSignatures(piDurable.directory, piDurable.manifest);
+  }
   const iconAssets = resolveDesktopBuildIconAssets(appVersion);
   const commitHash = yield* resolveGitCommitHash(repoRoot);
   const mkdir = options.keepStage ? fs.makeTempDirectory : fs.makeTempDirectoryScoped;
@@ -3813,7 +3876,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
 
   if (!options.skipBuild) {
     yield* Effect.log("[desktop-artifact] Building desktop/server/web artifacts...");
-    yield* buildDesktopBundlesUnlocked(repoRoot, appVersion, options.verbose);
+    yield* buildDesktopBundlesUnlocked(repoRoot, appVersion, options.verbose, piDurable);
   }
 
   const requiredBuildInputs = [
@@ -3828,6 +3891,13 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         buildCommand: "vp run build:desktop",
       });
     }
+  }
+
+  if (piDurable !== undefined) {
+    const bundles = (yield* fs.readDirectory(distDirs.serverDist))
+      .filter((entry) => entry.endsWith(".mjs"))
+      .map((entry) => path.join(distDirs.serverDist, entry));
+    yield* assertCompiledPiDurablePin(bundles, piDurable.digest);
   }
 
   // Inlined native loaders resolve relative to the bundle and can silently fall back to slower JS; reject them.
@@ -3913,7 +3983,12 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     );
   }
   if (options.platform !== "win") {
-    yield* fs.copy(distDirs.serverDist, path.join(stageAppDir, "apps/server/dist"));
+    const destination = path.join(stageAppDir, "apps/server/dist");
+    yield* fs.makeDirectory(destination);
+    for (const entry of yield* fs.readDirectory(distDirs.serverDist)) {
+      if (entry === RESOURCE_DIRECTORY) continue;
+      yield* fs.copy(path.join(distDirs.serverDist, entry), path.join(destination, entry));
+    }
   }
   yield* stageResourceMonitor({
     repoRoot,
@@ -3970,8 +4045,11 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   }
 
   // electron-builder is filtering out stageResourcesDir directory in the AppImage for production
-  const stageProdResourcesDir = path.join(stageAppDir, "apps/desktop/prod-resources");
+  const stageProdResourcesDir = path.join(stageAppDir, DESKTOP_PROD_RESOURCES);
   yield* fs.copy(stageResourcesDir, stageProdResourcesDir);
+  if (piDurable !== undefined) {
+    yield* copyPiDurableBuildInput(piDurable, path.join(stageAppDir, PI_DURABLE_DESKTOP_SOURCE));
+  }
 
   const configuredMacPasskeySigning =
     options.platform === "mac" && options.signed
@@ -4060,6 +4138,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         : undefined,
       bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime }),
       options.arch,
+      piDurable !== undefined,
     ),
     dependencies: stageDependencies,
     devDependencies: {
@@ -4237,11 +4316,19 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     hostPlatform === "linux" &&
     options.arch === (yield* HostProcess.Architecture)
   ) {
-    yield* validateLinuxPackagedPayload({ stageDistDir, verbose: options.verbose });
+    yield* validateLinuxPackagedPayload({
+      stageDistDir,
+      verbose: options.verbose,
+      ...(piDurable === undefined ? {} : { piDurable }),
+    });
   }
   // x64 builds on arm64 runners; the arm64 check covers the shared JS bundle.
   if (options.platform === "mac" && options.arch === "arm64" && hostPlatform === "darwin") {
-    yield* validateMacPackagedPayload({ stageDistDir, verbose: options.verbose });
+    yield* validateMacPackagedPayload({
+      stageDistDir,
+      verbose: options.verbose,
+      ...(piDurable === undefined ? {} : { piDurable }),
+    });
   }
 
   const copiedArtifacts = yield* copyDesktopBuildArtifacts(

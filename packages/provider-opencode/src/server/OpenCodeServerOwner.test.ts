@@ -85,11 +85,11 @@ it.effect("shares concurrent borrowers and closes after the idle TTL", () =>
   }).pipe(Effect.provide(TestClock.layer())),
 );
 
-it.effect("retries a failed start and closes on owner scope shutdown", () =>
+it.effect("retries a failed start and refuses new borrows after owner scope shutdown", () =>
   Effect.gen(function* () {
     const testRuntime = yield* makeRuntime;
     yield* Ref.set(testRuntime.failNextStart, true);
-    yield* Effect.scoped(
+    const owner = yield* Effect.scoped(
       Effect.gen(function* () {
         const owner = yield* OpenCodeServerOwner.make({
           binaryPath: "opencode",
@@ -101,8 +101,14 @@ it.effect("retries a failed start and closes on owner scope shutdown", () =>
         expect(yield* owner.withServer((server) => Effect.succeed(server.url))).toBe(
           "http://127.0.0.1:1",
         );
+        return owner;
       }),
     ).pipe(Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, testRuntime.runtime));
+    const borrow = yield* Effect.result(owner.withServer((server) => Effect.succeed(server.url)));
+    expect(borrow).toMatchObject({
+      _tag: "Failure",
+      failure: { _tag: "OpenCodeRuntimeError", operation: "acquireServer" },
+    });
     expect(yield* Ref.get(testRuntime.starts)).toBe(1);
     expect(yield* Ref.get(testRuntime.closes)).toBe(1);
   }),

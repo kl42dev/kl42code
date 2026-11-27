@@ -21,6 +21,7 @@ import type { ThreadPanelPresentation } from "./rightPanelLayout";
 import type { ChatFileAttachment } from "./types";
 
 const RIGHT_PANEL_KINDS = [
+  "agent",
   "diff",
   "files",
   "file",
@@ -57,6 +58,7 @@ export type RightPanelSurface =
       splitDirection?: "horizontal" | "vertical";
     }
   | { id: "diff"; kind: "diff" }
+  | { id: "agent"; kind: "agent" }
   | {
       id: "files";
       kind: "files";
@@ -130,7 +132,7 @@ export function decodeThreadSurface(surface: object): ThreadSurface | null {
 }
 
 const RIGHT_PANEL_STORAGE_KEY = "t3code:right-panel-state:v2";
-const RIGHT_PANEL_STORAGE_VERSION = 16;
+const RIGHT_PANEL_STORAGE_VERSION = 17;
 
 export const PULL_REQUESTS_PANEL_REF = scopeThreadRef(
   EnvironmentId.make("pull-requests-panel"),
@@ -164,11 +166,25 @@ export interface ThreadPanelVisibility {
   popoverOpen: boolean;
 }
 
+export function agentTasksHeadingSelector(ref: ScopedThreadRef): string {
+  return `[data-agent-tasks-heading="${CSS.escape(scopedThreadKey(rightPanelHostRef(ref)))}"]`;
+}
+
+export interface AgentSectionTarget {
+  readonly section: "tasks";
+  readonly requestId: number;
+}
+
+let nextAgentSectionRequestId = 0;
+
 interface RightPanelStoreState {
   byThreadKey: Record<string, ThreadRightPanelState>;
   pendingMaximizeThreadKey: string | null;
   requestMaximize: (ref: ScopedThreadRef) => void;
   consumeMaximizeRequest: (ref: ScopedThreadRef) => boolean;
+  agentSectionTargetByThreadKey: Record<string, AgentSectionTarget | undefined>;
+  openAgentSection: (ref: ScopedThreadRef, section: "tasks") => number;
+  consumeAgentSectionTarget: (ref: ScopedThreadRef, requestId: number) => void;
   threadPanelVisibilityByThreadKey: Record<string, ThreadPanelVisibility>;
   userActionRevisionByThreadKey: Record<string, number>;
   closeRevisionByThreadKey: Record<string, number>;
@@ -291,6 +307,8 @@ const singletonSurface = (
   >,
 ): RightPanelSurface => {
   switch (kind) {
+    case "agent":
+      return { id: "agent", kind };
     case "diff":
       return { id: "diff", kind };
     case "files":
@@ -616,6 +634,9 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                     }
                     // Also drops kinds this build does not know, such as one a newer build saved.
                     if (!(RIGHT_PANEL_KINDS as ReadonlyArray<unknown>).includes(kind)) return [];
+                    if (surface.kind === "agent") {
+                      return surface.id === "agent" ? [singletonSurface("agent")] : [];
+                    }
                     if (surface.kind === "linked-thread") {
                       const decoded = decodeLinkedThreadSurface(surface);
                       return decoded === null ? [] : [decoded];
@@ -784,6 +805,29 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         set({ pendingMaximizeThreadKey: null });
         return true;
       },
+      agentSectionTargetByThreadKey: {},
+      openAgentSection: (ref, section) => {
+        const requestId = ++nextAgentSectionRequestId;
+        const hostKey = scopedThreadKey(rightPanelHostRef(ref));
+        set((state) => ({
+          ...userAction(state, scopedThreadKey(ref), (current) =>
+            upsertSurface(current, singletonSurface("agent")),
+          ),
+          agentSectionTargetByThreadKey: {
+            ...state.agentSectionTargetByThreadKey,
+            [hostKey]: { section, requestId },
+          },
+        }));
+        return requestId;
+      },
+      consumeAgentSectionTarget: (ref, requestId) =>
+        set((state) => {
+          const hostKey = scopedThreadKey(rightPanelHostRef(ref));
+          const current = state.agentSectionTargetByThreadKey[hostKey];
+          if (current?.requestId !== requestId) return state;
+          const { [hostKey]: _consumed, ...rest } = state.agentSectionTargetByThreadKey;
+          return { agentSectionTargetByThreadKey: rest };
+        }),
       threadPanelVisibilityByThreadKey: {},
       userActionRevisionByThreadKey: {},
       closeRevisionByThreadKey: {},
@@ -1359,7 +1403,8 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             !(threadKey in state.byThreadKey) &&
             !(threadKey in state.threadPanelVisibilityByThreadKey) &&
             !(threadKey in state.userActionRevisionByThreadKey) &&
-            !(threadKey in state.closeRevisionByThreadKey)
+            !(threadKey in state.closeRevisionByThreadKey) &&
+            !(threadKey in state.agentSectionTargetByThreadKey)
           ) {
             return state;
           }
@@ -1370,11 +1415,14 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             state.userActionRevisionByThreadKey;
           const { [threadKey]: _closeRevision, ...closeRevisionByThreadKey } =
             state.closeRevisionByThreadKey;
+          const { [threadKey]: _agentSection, ...agentSectionTargetByThreadKey } =
+            state.agentSectionTargetByThreadKey;
           return {
             byThreadKey,
             threadPanelVisibilityByThreadKey,
             userActionRevisionByThreadKey,
             closeRevisionByThreadKey,
+            agentSectionTargetByThreadKey,
           };
         }),
     }),

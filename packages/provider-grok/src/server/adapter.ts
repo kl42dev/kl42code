@@ -1,3 +1,4 @@
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
   XAiPromptFailureText,
@@ -9,7 +10,6 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import {
   defaultInstanceIdForDriver,
-  ProviderDriverKind,
   type OrchestrationV2ProviderCapabilities,
   type RuntimeMode,
 } from "@t3tools/contracts";
@@ -77,6 +77,7 @@ import {
 import {
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
+  makeAcpStaticProviderCapabilities,
   type AcpAdapterV2ExtensionContext,
   type AcpAdapterV2Flavor,
   type AcpAdapterV2RuntimeInput,
@@ -84,7 +85,7 @@ import {
 
 const isXAiPromptFailureText = Schema.is(XAiPromptFailureText);
 
-export const GROK_PROVIDER = ProviderDriverKind.make("grok");
+export const GROK_PROVIDER = T3_INSTRUCTION_DRIVERS.grok;
 const GROK_DRIVER_KIND = GROK_PROVIDER;
 export const GROK_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(GROK_DRIVER_KIND);
 const DEFAULT_GROK_SETTINGS = Schema.decodeSync(GrokSettings)({});
@@ -109,10 +110,6 @@ const GrokProviderCapabilitiesV2 = {
     exposesSubagentThreadIds: true,
     emitsSubagentLifecycle: true,
   },
-  tools: {
-    ...AcpProviderCapabilitiesV2.tools,
-    supportsMcpTools: true,
-  },
   checkpointing: {
     ...AcpProviderCapabilitiesV2.checkpointing,
     providerCanReadConversationSnapshot: true,
@@ -126,6 +123,20 @@ const GrokProviderCapabilitiesV2 = {
     supportsSteeringByInterruptRestart: false,
   },
 } satisfies OrchestrationV2ProviderCapabilities;
+
+export const grokStaticCapabilities = makeAcpStaticProviderCapabilities(
+  GrokProviderCapabilitiesV2,
+  {
+    // Keep autoCompaction.threadPolicy omitted until an isolated Grok binary confirms `/compact`
+    // compacts session context rather than replying as ordinary chat.
+    context: { manualCompaction: true },
+    skills: {
+      builtInRecognition: "source.type: bundled",
+      pluginRecognition: "source.type: plugin",
+      nameRules: "flat names, plugin skills have no prefix",
+    },
+  },
+);
 
 const XAI_INTERJECT_METHOD = "_x.ai/interject";
 const isXAiInterjectQueued = Schema.is(
@@ -237,6 +248,7 @@ const registerGrokAskUserQuestionExtensions = ({
           {
             nativeItemId: `${identity.sessionId}:xai-question:${identity.toolCallId}`,
             nativeRequestId: identity.toolCallId,
+            nativeSessionId: identity.sessionId,
             questions,
           },
           requestContext,

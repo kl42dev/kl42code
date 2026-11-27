@@ -23,6 +23,10 @@ import {
   codexMcpListLaunchArgs,
   resolveCodexLaunchArgs,
 } from "../provider/codexLaunchArgs.ts";
+import {
+  CODEX_ENDPOINT_CREDENTIAL_VARIABLE,
+  redactEndpointCredential,
+} from "../provider/providerProcessEnvironment.ts";
 import { codexAppServerEnvironment } from "../provider/CodexProvider.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import {
@@ -280,7 +284,11 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         requestedModel;
       // The selection's options were chosen for the requested model and may not fit a fallback.
       const fellBack = matchedModel === undefined && model !== requestedModel;
-      const launchArgs = resolveCodexLaunchArgs(effectiveConfig.launchArgs, effectiveEnvironment);
+      const launchArgs = resolveCodexLaunchArgs(
+        effectiveConfig.launchArgs,
+        effectiveEnvironment,
+        effectiveConfig,
+      );
       const reasoningEffort =
         (fellBack
           ? undefined
@@ -379,7 +387,10 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       if (exitCode !== 0) {
         const stderrDetail = stderr.trim();
         const stdoutDetail = stdout.trim();
-        const detail = stderrDetail.length > 0 ? stderrDetail : stdoutDetail;
+        const detail = redactEndpointCredential(
+          stderrDetail.length > 0 ? stderrDetail : stdoutDetail,
+          effectiveEnvironment?.[CODEX_ENDPOINT_CREDENTIAL_VARIABLE],
+        );
         return yield* new TextGenerationError({
           operation,
           detail:

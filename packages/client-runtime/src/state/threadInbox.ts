@@ -1,4 +1,5 @@
 // @effect-diagnostics globalTimers:off - Shelf placement timers run in web and native clients, outside an Effect runtime.
+import { recoverySuspendsLiveWork } from "@t3tools/contracts";
 import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./models.ts";
 import { toSortableTimestamp } from "./threadSort.ts";
 import { effectiveSnoozed } from "./threadSettled.ts";
@@ -17,6 +18,7 @@ type WorkingThreadInput = Pick<
 export function isThreadWorking(thread: WorkingThreadInput): boolean {
   if (thread.hasPendingApprovals || thread.hasPendingUserInput) return false;
   if (thread.pendingSubagentRequest != null) return false;
+  if (recoverySuspendsLiveWork(thread.runtime?.managedHostRecovery)) return false;
   if (!threadRuntimeIsActive(thread.runtime) && thread.runtime?.status !== "idle") return false;
   const run = thread.latestRun;
   const runSettled =
@@ -231,6 +233,7 @@ export function createInboxReturnTracker() {
           thread.pendingSubagentRequest != null ||
           (thread.pendingGuestMessageCount ?? 0) > 0 ||
           (thread.interactionMode === "plan" && thread.hasActionableProposedPlan) ||
+          recoverySuspendsLiveWork(thread.runtime?.managedHostRecovery) ||
           thread.runtime?.lastError != null ||
           thread.latestRun?.status === "failed";
         const moved = previous !== undefined && previous.placement !== placement;

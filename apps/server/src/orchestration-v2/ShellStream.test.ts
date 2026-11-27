@@ -684,6 +684,28 @@ describe("skipUnchangedThreadShells", () => {
       Effect.map((items) => Array.from(items, (item) => ("sequence" in item ? item.sequence : -1))),
     );
 
+  it.effect("emits inherited-only revisions and removal of the optional toolkit summary", () =>
+    Effect.gen(function* () {
+      const summary = {
+        version: 1,
+        revision: 1,
+        off: [],
+        unknownOffCount: 0,
+        restrictedWork: "active",
+      } as const;
+      const restricted = shell("a", { toolkitPolicySummary: summary });
+      expect(
+        yield* run([
+          updated(1, shell("a")),
+          updated(2, restricted),
+          updated(3, restricted),
+          updated(4, shell("a", { toolkitPolicySummary: { ...summary, revision: 2 } })),
+          updated(5, shell("a")),
+        ]),
+      ).toEqual([1, 2, 4, 5]);
+    }),
+  );
+
   it.effect("sends the next update after a removal", () =>
     Effect.gen(function* () {
       const sent = yield* run([

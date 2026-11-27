@@ -10,6 +10,8 @@ import {
   type LinkedThreadFailure,
   type LinkedThreadTarget,
 } from "@t3tools/client-runtime/linked-thread";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
+import { managedThreadRecovery } from "@t3tools/client-runtime/state/thread-execution";
 import {
   toolCallLines,
   turnItemDetailRevision,
@@ -39,6 +41,7 @@ import { useConnectLinkedEnvironment, useLinkedThreadView } from "../../state/li
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { useEnvironmentQuery } from "../../state/query";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
+import { LinkedAgentInspector } from "./AgentInspector";
 import type { LinkedThreadRouteParams } from "./linkedThreadRoute";
 import { ReadOnlyComposerBar } from "./ReadOnlyComposerBar";
 import { ThreadInspectorHeader, type ThreadInspectorPresentation } from "./thread-inspector-header";
@@ -270,11 +273,12 @@ export function LinkedThreadView(props: {
   const appActive = useSyncExternalStore(subscribeAppState, appIsActive);
   const { view, error, retry } = useLinkedThreadView(target, focused && appActive);
   const projection = view?.thread.projection ?? null;
+  const [showAgent, setShowAgent] = useState(false);
   const label = target.label;
   const failure = error === null ? null : linkedThreadFailure(error, { via, label }, m);
   const [feedCache] = useState(() => createThreadFeedCache());
   const feed =
-    projection === null
+    showAgent || projection === null
       ? []
       : buildThreadFeed(projection.visibleTurnItems, {
           attempts: projection.attempts,
@@ -287,6 +291,9 @@ export function LinkedThreadView(props: {
   // Follows new items only while the reader is already at the end.
   const atEnd = useRef(true);
   const working = projection !== null && isLinkedThreadWorking(projection);
+  const recovery =
+    projection === null ? null : (managedThreadRecovery(projection)?.recovery ?? null);
+  const recoveryDisplay = recovery === null ? null : managedRecoveryPresentation(recovery, m);
   const connection = useConnectLinkedEnvironment(target);
   const connectState = connection.state;
   const openThread = useOpenLinkedThread();
@@ -313,6 +320,13 @@ export function LinkedThreadView(props: {
       navigation.dispatch(StackActions.replace("ConnectionsNew", { linked: target.environmentId }));
     }
   };
+  const agentVisible = showAgent && focused && appActive;
+  const agentPanel = agentVisible ? (
+    <LinkedAgentInspector
+      key={`${target.viaEnvironmentId}:${target.environmentId}:${target.threadId}`}
+      target={target}
+    />
+  ) : null;
   return (
     <View collapsable={false} className={inInspector ? "flex-1 bg-screen" : "flex-1 bg-sheet"}>
       <ThreadInspectorHeader
@@ -320,64 +334,91 @@ export function LinkedThreadView(props: {
         title={projection?.thread.title || target.title || gt("Thread on {label}", { label })}
       />
       <ScreenContent>
-        <ScrollView
-          ref={scroll}
-          nestedScrollEnabled
-          className="flex-1"
-          contentInsetAdjustmentBehavior="automatic"
-          contentContainerClassName="gap-3 px-5 pb-3 pt-3"
-          // An earlier page lands above what is being read without moving it.
-          maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-          scrollEventThrottle={64}
-          onScroll={({ nativeEvent }) => {
-            const { contentOffset, contentSize, layoutMeasurement } = nativeEvent;
-            atEnd.current = contentSize.height - layoutMeasurement.height - contentOffset.y < 80;
-          }}
-          onContentSizeChange={() => {
-            if (atEnd.current) scroll.current?.scrollToEnd({ animated: false });
-          }}
-        >
-          {view === null || projection === null ? (
-            failure === null ? (
-              <View className="flex-row items-center gap-2 pt-6">
-                <AppActivityIndicator size="small" />
-                <Text className="text-sm text-foreground-muted">
-                  {gt("Reading from {label}…", { label })}
-                </Text>
-              </View>
-            ) : (
-              <FailureCard failure={failure} stale={false} onRetry={retry} />
-            )
-          ) : (
-            <>
-              {view.thread.historyCursor !== null ? (
-                <View className="self-center">
-                  <Button
-                    size="compact"
-                    tone="text"
-                    label={gt("Load earlier")}
-                    loading={view.history.loading}
-                    disabled={view.history.loading}
-                    onPress={view.loadEarlier}
-                  />
+        <View className="flex-row justify-end px-3">
+          <Button
+            tone="text"
+            size="compact"
+            icon="info.circle"
+            label={showAgent ? gt("Close agent panel") : gt("Agent")}
+            accessibilityLabel={showAgent ? gt("Close agent panel") : gt("Open agent panel")}
+            onPress={() => setShowAgent((open) => !open)}
+          />
+        </View>
+        {showAgent ? (
+          (agentPanel ?? <View className="flex-1 bg-screen" />)
+        ) : (
+          <ScrollView
+            ref={scroll}
+            nestedScrollEnabled
+            className="flex-1"
+            contentInsetAdjustmentBehavior="automatic"
+            contentContainerClassName="gap-3 px-5 pb-3 pt-3"
+            // An earlier page lands above what is being read without moving it.
+            maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+            scrollEventThrottle={64}
+            onScroll={({ nativeEvent }) => {
+              const { contentOffset, contentSize, layoutMeasurement } = nativeEvent;
+              atEnd.current = contentSize.height - layoutMeasurement.height - contentOffset.y < 80;
+            }}
+            onContentSizeChange={() => {
+              if (atEnd.current) scroll.current?.scrollToEnd({ animated: false });
+            }}
+          >
+            {view === null || projection === null ? (
+              failure === null ? (
+                <View className="flex-row items-center gap-2 pt-6">
+                  <AppActivityIndicator size="small" />
+                  <Text className="text-sm text-foreground-muted">
+                    {gt("Reading from {label}…", { label })}
+                  </Text>
                 </View>
-              ) : null}
-              {feed.length === 0 ? (
-                <Text className="text-sm text-foreground-muted">
-                  <T>Nothing in this thread yet.</T>
-                </Text>
-              ) : null}
-              {feed.map((entry) => (
-                <LinkedThreadEntry key={entry.id} entry={entry} target={target} />
-              ))}
-              {failure === null ? null : <FailureCard failure={failure} stale onRetry={retry} />}
-            </>
-          )}
-        </ScrollView>
+              ) : (
+                <FailureCard failure={failure} stale={false} onRetry={retry} />
+              )
+            ) : (
+              <>
+                {view.thread.historyCursor !== null ? (
+                  <View className="self-center">
+                    <Button
+                      size="compact"
+                      tone="text"
+                      label={gt("Load earlier")}
+                      loading={view.history.loading}
+                      disabled={view.history.loading}
+                      onPress={view.loadEarlier}
+                    />
+                  </View>
+                ) : null}
+                {feed.length === 0 ? (
+                  <Text className="text-sm text-foreground-muted">
+                    <T>Nothing in this thread yet.</T>
+                  </Text>
+                ) : null}
+                {feed.map((entry) => (
+                  <LinkedThreadEntry key={entry.id} entry={entry} target={target} />
+                ))}
+                {failure === null ? null : <FailureCard failure={failure} stale onRetry={retry} />}
+              </>
+            )}
+          </ScrollView>
+        )}
         <View
           className="gap-2 px-3 pt-1.5"
           style={{ paddingBottom: Math.max(insets.bottom, 10) + 6 }}
         >
+          {agentPanel && failure ? (
+            <FailureCard failure={failure} stale={projection !== null} onRetry={retry} />
+          ) : null}
+          {recoveryDisplay !== null ? (
+            <View className="gap-1 rounded-xl border border-border-subtle bg-subtle px-3 py-2">
+              <Text accessibilityLiveRegion="polite" className="text-sm text-foreground">
+                {recoveryDisplay.status}
+              </Text>
+              {recoveryDisplay.reason ? (
+                <Text className="text-sm text-foreground-muted">{recoveryDisplay.reason}</Text>
+              ) : null}
+            </View>
+          ) : null}
           <LinkedThreadComposer
             label={label}
             via={via}

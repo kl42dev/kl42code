@@ -298,6 +298,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                   return;
                 }
                 restoreFailedDraft();
+                // Existing draft: restore the failed send to its original composer.
                 void navigate({ to: "/draft/$draftId", params: { draftId } });
                 toastManager.close(recoveryToastId);
               },

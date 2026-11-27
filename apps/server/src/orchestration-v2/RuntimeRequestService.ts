@@ -11,6 +11,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as EventSink from "./EventSink.ts";
+import type { PiDurableClaim } from "./PiDurableDeliveryStore.ts";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
@@ -54,6 +57,7 @@ export interface RuntimeRequestServiceV2Shape {
     readonly providerSessionId: ProviderSessionId;
     readonly requestId: RuntimeRequestId;
     readonly decision?: ProviderApprovalDecision;
+    readonly piDurableClaim?: PiDurableClaim;
     readonly feedback?: string;
     readonly answers?: ProviderUserInputAnswers;
   }) => Effect.Effect<void, RuntimeRequestResponseExecutionError>;
@@ -67,16 +71,62 @@ export class RuntimeRequestServiceV2 extends Context.Service<
 export const layer: Layer.Layer<
   RuntimeRequestServiceV2,
   never,
-  ProjectionStore.ProjectionStoreV2 | ProviderSessionManager.ProviderSessionManagerV2
+  | ProjectionStore.ProjectionStoreV2
+  | ProviderSessionManager.ProviderSessionManagerV2
+  | EventSink.EventSinkV2
 > = Layer.effect(
   RuntimeRequestServiceV2,
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const sink = yield* EventSink.EventSinkV2;
 
     return RuntimeRequestServiceV2.of({
       respond: Effect.fn("RuntimeRequestService.respond")(
         function* (input) {
+          if (input.piDurableClaim !== undefined) {
+            const claim = input.piDurableClaim;
+            const stored = yield* sink.getPiDurableWait(input.threadId, input.requestId);
+            const unavailable = new RuntimeRequestResponseExecutionError({
+              reason: "provider-session-not-active",
+              threadId: input.threadId,
+              providerSessionId: input.providerSessionId,
+              requestId: input.requestId,
+            });
+            if (stored?.decision?.responseEffectId !== claim.effectId) return yield* unavailable;
+            if (stored.outcome !== undefined) return;
+            const session = yield* sessions.get(input.providerSessionId);
+            if (
+              Option.isNone(session) ||
+              session.value.driver !== "piDurable" ||
+              session.value.instanceId !== stored.wait.instanceId ||
+              session.value.deliverPiDurableDecision === undefined
+            )
+              return yield* unavailable;
+            const { owner, outcome } = yield* session.value.deliverPiDurableDecision({
+              wait: stored.wait,
+              decision: stored.decision,
+              authorize: (owner) =>
+                sink.authorizePiDurableDecision(claim, owner).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+                        driver: session.value.driver,
+                        requestId: input.requestId,
+                        cause,
+                      }),
+                  ),
+                ),
+            });
+            if (
+              outcome.kind !== "receipt" &&
+              outcome.kind !== "closed" &&
+              outcome.kind !== "revoked"
+            )
+              return yield* unavailable;
+            yield* sink.settlePiDurableDecision({ owner, decision: stored.decision, outcome });
+            return;
+          }
           const request = yield* projections.getRuntimeRequest(input.threadId, input.requestId);
           if (request === undefined) {
             return yield* new RuntimeRequestResponseExecutionError({

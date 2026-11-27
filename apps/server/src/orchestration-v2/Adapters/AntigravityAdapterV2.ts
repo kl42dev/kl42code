@@ -1,6 +1,6 @@
+import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
-  ProviderDriverKind,
   ProviderInstanceId,
   type OrchestrationV2ProviderCapabilities,
   type ProviderSetupError,
@@ -16,10 +16,10 @@ import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
+  ANTIGRAVITY_PROVIDER,
   antigravityAppendsSystemPrompt,
   antigravityPermissionDisposition,
   antigravityPermissionMode,
@@ -50,13 +50,16 @@ import {
 } from "../../provider/acp/AntigravityProtocol.ts";
 import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
 import {
+  ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
+  makeAcpStaticProviderCapabilities,
   type AcpAdapterV2Flavor,
   type AcpAdapterV2RuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
 
-const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
+const ANTIGRAVITY_REPORTS_PER_TURN_USAGE = true;
+export const ANTIGRAVITY_SESSION_SYSTEM_PROMPT_APPEND = PULL_REQUEST_LINKING_INSTRUCTIONS;
 
 const AntigravityProviderCapabilitiesV2 = {
   ...AcpProviderCapabilitiesV2,
@@ -65,15 +68,37 @@ const AntigravityProviderCapabilitiesV2 = {
     supportsModelSwitchInSession: true,
     supportsRuntimeModeSwitchInSession: true,
   },
-  tools: {
-    ...AcpProviderCapabilitiesV2.tools,
-    supportsMcpTools: true,
-  },
   subagents: {
     ...AcpProviderCapabilitiesV2.subagents,
     supportsSubagents: true,
   },
 } satisfies OrchestrationV2ProviderCapabilities;
+
+export const antigravityStaticCapabilities = makeAcpStaticProviderCapabilities(
+  AntigravityProviderCapabilitiesV2,
+  {
+    // Native steering and manual compaction are negotiated when agy opens an ACP session.
+    context: {
+      autoCompaction: { threadPolicy: ACP_NEGOTIATED_THREAD_CONTEXT_POLICY },
+    },
+    delivery: {
+      restart: AntigravityProviderCapabilitiesV2.turns.supportsSteeringByInterruptRestart,
+      queue: AntigravityProviderCapabilitiesV2.turns.supportsQueuedMessages,
+    },
+    reportsPerTurnPromptUsage: ANTIGRAVITY_REPORTS_PER_TURN_USAGE,
+    skills: {
+      projectRoots: [".agents/skills", ".agent/skills", ".gemini/skills"],
+      personalRoots: ["~/.gemini/config/skills", "~/.gemini/antigravity-cli/skills"],
+      extraRoots: [
+        { mechanism: "skills.json entries[].path", scope: "configuration" },
+        { mechanism: "GEMINI_HOME", scope: "instance" },
+      ],
+      nativeDisable: "skills.json exclude or include_only",
+      pluginRecognition: "reported as user scope without a prefix",
+      nameRules: "flat frontmatter name, one level per root",
+    },
+  },
+);
 
 /** Thread variables reach the driver here; `makeAntigravityAcpRuntime` never reads them. */
 export type AntigravityAdapterV2RuntimeInput = Omit<
@@ -157,7 +182,7 @@ export function makeAntigravityAcpAdapterFlavor(
           options.makeRuntime({
             ...input,
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend: ANTIGRAVITY_SESSION_SYSTEM_PROMPT_APPEND,
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));
@@ -226,12 +251,12 @@ export function makeAntigravityAcpAdapterFlavor(
     makeRuntime,
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
-        input: text,
+        input: text ?? "",
         attachments,
         resolveAttachmentPath,
         promptCapabilities,
       }).pipe(
-        Effect.map((blocks) => (text.trim() ? blocks.slice(1) : blocks)),
+        Effect.map((blocks) => (text?.trim() ? blocks.slice(1) : blocks)),
         Effect.provideService(FileSystem.FileSystem, options.fileSystem),
         Effect.provideService(Path.Path, options.path),
       ),
@@ -292,7 +317,7 @@ export function makeAntigravityAcpAdapterFlavor(
     checksVersionAtHandshake: true,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
-    reportsPerTurnPromptUsage: true,
+    reportsPerTurnPromptUsage: ANTIGRAVITY_REPORTS_PER_TURN_USAGE,
     geminiPromptUsage: true,
     ...(profileDirectory === undefined
       ? {}

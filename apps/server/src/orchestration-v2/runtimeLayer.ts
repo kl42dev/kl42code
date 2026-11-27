@@ -8,8 +8,10 @@ import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as Layer from "effect/Layer";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
+import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
@@ -62,7 +64,11 @@ import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
+import * as ThreadContextFiles from "./ThreadContextFiles.ts";
+import * as ThreadInstructions from "./ThreadInstructions.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
+import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -172,18 +178,23 @@ const layerProviderAuthServiceProvided = ProviderAuthService.layer.pipe(
   Layer.provide(Layer.merge(ProjectionStore.layer, layerProviderSessionManagerProvided)),
 );
 
+// Shared by turns (RunExecutionService), WebSocket RPCs, and the extension pull route.
+// Optional ProjectService and KnownWorkspaces are read from the enclosing layer context.
+export const layerActivePrompts = ActivePrompts.layer.pipe(
+  Layer.provide(Layer.merge(ProjectionStore.layer, ProjectStore.layer)),
+);
+
 const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       McpAppModelContext.layer,
-      ActivePrompts.layer.pipe(
-        Layer.provide(Layer.merge(ProjectionStore.layer, ProjectStore.layer)),
-      ),
+      layerActivePrompts,
       PreviewAgentActivity.layer,
       layerCheckpointServiceProvided,
       layerEventSink,
       IdAllocator.layer,
       layerProviderEventIngestorProvided,
+      ProjectionStore.layer,
       TurnItemPositionStore.layer,
       ThreadCommandExecutor.layer,
     ),
@@ -217,7 +228,9 @@ const layerProviderTurnControlServiceProvided = ProviderTurnControlService.layer
   ),
 );
 const layerRuntimeRequestServiceProvided = RuntimeRequestService.layer.pipe(
-  Layer.provide(Layer.merge(ProjectionStore.layer, layerProviderSessionManagerProvided)),
+  Layer.provide(
+    Layer.mergeAll(ProjectionStore.layer, layerProviderSessionManagerProvided, layerEventSink),
+  ),
 );
 const layerCheckpointRollbackServiceProvided = CheckpointRollbackService.layer.pipe(
   Layer.provide(
@@ -377,8 +390,41 @@ const layerEffectExecutorProvided = EffectWorker.layerExecutor.pipe(
     ),
   ),
 );
+const layerThreadTaskStopWorkerProvided = ThreadTaskStopService.layerWorker.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerOrchestratorProvided,
+      ThreadTaskStopStore.layer,
+      AuthSessions.layer,
+      TeamHostEnrollments.layer,
+    ),
+  ),
+);
+const layerThreadTaskStopServiceBase = ThreadTaskStopService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerOrchestratorProvided,
+      ThreadTaskStopStore.layer,
+      AuthSessions.layer,
+      TeamHostEnrollments.layer,
+    ),
+  ),
+);
+const layerThreadTaskStopServiceProvided = Layer.fresh(ThreadTaskStopService.layer).pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerOrchestratorProvided,
+      ThreadTaskStopStore.layer,
+      AuthSessions.layer,
+      TeamHostEnrollments.layer,
+      layerScheduledTaskProvided,
+    ),
+  ),
+);
 const layerEffectWorkerProvided = EffectWorker.layer.pipe(
-  Layer.provide(Layer.merge(layerStores, layerEffectExecutorProvided)),
+  Layer.provide(
+    Layer.mergeAll(layerStores, layerEffectExecutorProvided, layerThreadTaskStopWorkerProvided),
+  ),
 );
 const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.layer.pipe(
   Layer.provide(
@@ -388,6 +434,7 @@ const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.laye
       layerEventSink,
       IdAllocator.layer,
       ProjectionStore.layer,
+      ThreadTaskStopStore.layer,
     ),
   ),
 );
@@ -413,15 +460,36 @@ export const layer = Layer.mergeAll(
   layerMcpAppRequestsProvided,
   layerMcpSignInProvided,
   layerThreadManagementProvided,
+  AuthSessions.layer,
+  TeamHostEnrollments.layer,
+  ThreadTaskStopStore.layer,
+  layerThreadTaskStopWorkerProvided,
+  layerThreadTaskStopServiceBase,
   layerEffectWorkerProvided,
   layerProviderSessionManagerProvided,
   layerProviderAuthServiceProvided,
   layerProviderRuntimeRecoveryProvided,
   layerProjectionMaintenanceProvided,
   layerLegacyV1ThreadImporterProvided,
+  layerEventSink,
+  EffectOutbox.layer,
+  ProjectionStore.layer,
 );
 
 export const layerProduction = Layer.mergeAll(
+  ThreadContextFiles.layer.pipe(
+    Layer.provide(Layer.merge(ProjectionStore.layer, ProjectStore.layer)),
+  ),
+  ThreadInstructions.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ProjectionStore.layer,
+        ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
+        layerProviderSessionManagerProvided,
+        layerRuntimePolicyProvided,
+      ),
+    ),
+  ),
   ProjectSetupService.layer.pipe(
     Layer.provide(layerProjectService),
     Layer.provide(TextGeneration.layer),
@@ -433,6 +501,7 @@ export const layerProduction = Layer.mergeAll(
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerScheduledTaskProvided,
+  layerThreadTaskStopServiceProvided,
   layerScratchThreadPromotionProvided,
   layerSecretRequestsProvided,
   GuestShareService.layer.pipe(
@@ -453,6 +522,7 @@ export const layerProduction = Layer.mergeAll(
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
   Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),
+  Layer.provideMerge(layerActivePrompts),
   Layer.provideMerge(layerProjectService),
   Layer.provide(Scheduler.layer),
   Layer.provideMerge(layerEventInfrastructure),

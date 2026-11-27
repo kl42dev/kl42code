@@ -1,10 +1,7 @@
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
-import {
-  type ModelSelection,
-  ProviderDriverKind,
-  type OrchestrationV2ProviderCapabilities,
-} from "@t3tools/contracts";
+import { type ModelSelection, type OrchestrationV2ProviderCapabilities } from "@t3tools/contracts";
 import { KiroSettings } from "../settings.ts";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
@@ -21,8 +18,10 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
+  ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
+  makeAcpStaticProviderCapabilities,
   type AcpAdapterV2Flavor,
   type AcpAdapterV2RuntimeInput,
   type AcpAdapterV2SubagentUpdate,
@@ -51,7 +50,7 @@ import {
   makeKiroAcpRuntime,
 } from "./acpSupport.ts";
 
-export const KIRO_PROVIDER = ProviderDriverKind.make("kiro");
+export const KIRO_PROVIDER = T3_INSTRUCTION_DRIVERS.kiro;
 /** T3's slug for "Kiro default", and Kiro's documented default model id. */
 const KIRO_DEFAULT_MODEL = "default";
 const KIRO_COMPACT_METHOD = "_kiro/session/compact";
@@ -79,16 +78,21 @@ const KiroProviderCapabilitiesV2 = {
     // `_session/steer` takes a string, so a message with images restarts the turn.
     activeSteeringAcceptsAttachments: false,
   },
-  tools: {
-    ...AcpProviderCapabilitiesV2.tools,
-    supportsMcpTools: true,
-  },
   subagents: {
     ...AcpProviderCapabilitiesV2.subagents,
     supportsSubagents: true,
     emitsSubagentLifecycle: true,
   },
 } satisfies OrchestrationV2ProviderCapabilities;
+
+export const kiroStaticCapabilities = makeAcpStaticProviderCapabilities(
+  KiroProviderCapabilitiesV2,
+  {
+    context: {
+      autoCompaction: { threadPolicy: ACP_NEGOTIATED_THREAD_CONTEXT_POLICY },
+    },
+  },
+);
 
 const KiroCompactResult = Schema.Struct({ success: Schema.Boolean });
 const decodeKiroCompactResult = Schema.decodeUnknownOption(KiroCompactResult);

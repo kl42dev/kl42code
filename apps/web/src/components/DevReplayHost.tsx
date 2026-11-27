@@ -56,6 +56,7 @@ export function DevReplayHost() {
     if (!scenarios.some((candidate) => candidate.slug === model)) {
       throw new Error(gt('Unknown replay scenario "{model}".', { model }));
     }
+    // Replay bootstraps a fixture on the development environment.
     const threadId = newThreadId();
     const modelSelection = { instanceId: DEV_REPLAY_INSTANCE_ID, model };
     const title = `Replay: ${model}`;

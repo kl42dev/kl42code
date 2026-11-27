@@ -1,5 +1,14 @@
-import { discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
-import { ClaudeSettings, ProviderDriverKind } from "@t3tools/contracts";
+import {
+  CLAUDE_FIRST_PARTY_ENDPOINT,
+  isClaudeContextPolicyRouteQualified,
+  isolatesClaudeHomeAccount,
+  readClaudeEndpointStatus,
+  resolveClaudeEndpointFlags,
+} from "../providerEndpointStatus.ts";
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { claudeManagedSkillRoots, discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
+import { ClaudeSettings } from "@t3tools/contracts";
+import type { ProviderSnapshot } from "@t3tools/provider-core/server/snapshot";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -23,6 +32,10 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import {
   createClaudeAdapterV2,
+  claudeStaticCapabilities,
+  claudeThreadContextPolicyCapabilityFor,
+  type ClaudeContextPolicyQualification,
+  readClaudeLaunchArgSettings,
   type ClaudeAdapterV2DriverEnv,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -52,6 +65,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import type { DriverContextFilesDeclaration } from "@t3tools/provider-core/server/contextFiles";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { enrichProviderSnapshotWithVersionAdvisory } from "@t3tools/provider-core/server/maintenanceResolver";
 import {
@@ -69,7 +83,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
-const DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
+const DRIVER_KIND = T3_INSTRUCTION_DRIVERS.claudeAgent;
 const CAPABILITIES_PROBE_TTL = Duration.minutes(5);
 
 const withoutUsage = (capabilities: ClaudeCapabilitiesProbe): ClaudeCapabilitiesProbe => {
@@ -92,14 +106,93 @@ export type ClaudeDriverEnv =
   | ProviderEventLoggers.ProviderEventLoggers
   | ServerConfig.ServerConfig;
 
+export const CLAUDE_CONTEXT_FILES: DriverContextFilesDeclaration = {
+  // SDK memory exclusions and per-turn attachment policy can affect every candidate.
+  status: "partial",
+  defaultUserConfigDir: ".claude",
+  rules: [
+    {
+      scope: "user",
+      base: "config-dir",
+      pattern: { kind: "file", relativePath: "CLAUDE.md" },
+      applicability: "conditional",
+    },
+    {
+      scope: "ancestors",
+      pattern: { kind: "file", relativePath: "CLAUDE.md" },
+      applicability: "conditional",
+    },
+    {
+      scope: "ancestors",
+      pattern: {
+        kind: "directory-glob",
+        directory: ".claude/rules",
+        extensions: [".md"],
+        recursive: true,
+      },
+      applicability: "conditional",
+    },
+  ],
+  precedence: "unknown",
+  sizeLimit: { kind: "unknown" },
+};
+
+// Populate only after the installed-version gate proves the actual trigger, reserve, and reset.
+const verifiedClaudeContextPolicies: ReadonlyMap<
+  string,
+  Omit<ClaudeContextPolicyQualification, "cliVersion" | "endpoint">
+> = new Map();
+
+export function qualifyClaudeContextPolicy(
+  snapshot: ProviderSnapshot,
+  verified: ReadonlyMap<
+    string,
+    Omit<ClaudeContextPolicyQualification, "cliVersion" | "endpoint">
+  > = verifiedClaudeContextPolicies,
+): ClaudeContextPolicyQualification | undefined {
+  const endpoint = CLAUDE_FIRST_PARTY_ENDPOINT;
+  const cliVersion = snapshot.version;
+  if (
+    !snapshot.enabled ||
+    !snapshot.installed ||
+    snapshot.status !== "ready" ||
+    cliVersion === null ||
+    !isClaudeContextPolicyRouteQualified({
+      route: snapshot.contextPolicyRoute,
+      expectedEndpoint: endpoint,
+      requireFirstPartyApiProvider: true,
+    })
+  )
+    return undefined;
+  const match = verified.get(cliVersion);
+  return match === undefined
+    ? undefined
+    : {
+        cliVersion,
+        endpoint,
+        ...(snapshot.contextPolicyRoute === undefined
+          ? {}
+          : { route: snapshot.contextPolicyRoute }),
+        ...match,
+      };
+}
+
 export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.Path> = {
   driverKind: DRIVER_KIND,
   metadata: {
     displayName: "Claude",
     supportsMultipleInstances: true,
   },
+  contextFiles: CLAUDE_CONTEXT_FILES,
   configSchema: ClaudeSettings,
   defaultConfig: (): ClaudeSettings => decodeClaudeSettings({}),
+  getStaticCapabilities: () => claudeStaticCapabilities,
+  assessNativeThreadContextPolicy: ({ snapshot }) => {
+    const qualification = qualifyClaudeContextPolicy(snapshot);
+    return qualification === undefined
+      ? undefined
+      : claudeThreadContextPolicyCapabilityFor(qualification);
+  },
   usage: claudeUsageReader,
   create: Effect.fn("ClaudeDriver.create")(function* ({
     instanceId,
@@ -122,7 +215,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const modelCatalog = catalogService
       .current(DRIVER_KIND)
       .pipe(Effect.map(resolveClaudeModelCatalog));
-    const processEnv = yield* mergeClaudeProcessEnvironment(config, environment, process.env);
+    const processEnv = yield* mergeClaudeProcessEnvironment(
+      config,
+      environment,
+      yield* HostProcess.Environment,
+    );
     const fallbackContinuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -200,6 +297,27 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         libraryCliVersion: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map((provider) => provider.version),
         ),
+        contextPolicyQualification: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map(qualifyClaudeContextPolicy),
+        ),
+        recheckContextPolicyApiProvider: (cwd, launch) =>
+          probeClaudeCapabilities(
+            effectiveConfig,
+            launch?.environment ?? processEnv,
+            cwd ?? undefined,
+            false,
+            launch === undefined
+              ? undefined
+              : {
+                  launchSettings: launch.launchSettings,
+                  providerFlagSettings: launch.providerFlagSettings,
+                },
+          ).pipe(
+            Effect.map((capabilities) => capabilities.apiProvider),
+            Effect.orElseSucceed(() => undefined),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          ),
       },
     ).pipe(
       Effect.mapError(
@@ -227,7 +345,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       () =>
         probeClaudeCapabilities(effectiveConfig, processEnv, stateDir).pipe(
           Effect.flatMap((capabilities) =>
-            ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath).pipe(
+            (capabilities.isolatesHomeAccount
+              ? Effect.undefined
+              : ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath)
+            ).pipe(
               Effect.map((workspaceId) => ({
                 _tag: "fresh" as const,
                 capabilities:
@@ -236,26 +357,24 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             ),
           ),
           Effect.tap(({ capabilities }) =>
-            Ref.set(lastGoodCapabilities, capabilities).pipe(
-              Effect.andThen(modelRoutes.record(capabilities.models ?? [])),
-            ),
+            Ref.set(
+              lastGoodCapabilities,
+              capabilities.isolatesHomeAccount ? undefined : capabilities,
+            ).pipe(Effect.andThen(modelRoutes.record(capabilities.models ?? []))),
           ),
           Effect.ensuring(modelRoutes.settle),
           Effect.catch((error) =>
             Ref.getAndSet(lastGoodCapabilities, undefined).pipe(
               Effect.flatMap((capabilities) =>
-                capabilities === undefined
-                  ? Effect.fail(error)
-                  : ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath).pipe(
-                      Effect.flatMap((workspaceId) =>
-                        workspaceId === capabilities.workspaceId
-                          ? Effect.succeed({
-                              _tag: "fallback" as const,
-                              capabilities: withoutUsage(capabilities),
-                            })
-                          : Effect.fail(error),
-                      ),
-                    ),
+                Effect.gen(function* () {
+                  if (!capabilities) return yield* error;
+                  const endpoint = yield* resolveClaudeEndpointFlags(effectiveConfig, processEnv);
+                  if (isolatesClaudeHomeAccount(endpoint)) return yield* error;
+                  const workspaceId =
+                    yield* ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath);
+                  if (workspaceId !== capabilities.workspaceId) return yield* error;
+                  return { _tag: "fallback" as const, capabilities: withoutUsage(capabilities) };
+                }),
               ),
             ),
           ),
@@ -282,6 +401,29 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       Effect.map((result) => result.capabilities),
     );
 
+    const endpointStatus = Effect.gen(function* () {
+      const launchSettings = yield* readClaudeLaunchArgSettings({
+        settings: effectiveConfig,
+        cwd: stateDir,
+        fileSystem,
+        path,
+      }).pipe(Effect.orElseSucceed(() => undefined));
+      return yield* readClaudeEndpointStatus(
+        effectiveConfig,
+        processEnv,
+        environment,
+        launchSettings?.env?.ANTHROPIC_BASE_URL,
+        stateDir,
+      );
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    const stampEndpoint = (draft: Parameters<typeof stampIdentity>[0]) =>
+      endpointStatus.pipe(
+        Effect.map((status) => stampIdentity({ ...draft, endpointStatus: status })),
+      );
+
     const checkProvider = catalogService.refreshInBackground.pipe(
       Effect.andThen(
         modelCatalog.pipe(
@@ -306,7 +448,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               ? Cache.invalidateAll(capabilitiesProbeCache)
               : Effect.void,
           ),
-          Effect.map(stampIdentity),
+          Effect.flatMap(stampEndpoint),
         ),
       ),
       // Disabled, failed version checks and interruption never reach the probe.
@@ -324,8 +466,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         modelCatalog.pipe(
-          Effect.flatMap((catalog) => makePendingClaudeProvider(settings.provider, catalog)),
-          Effect.map(stampIdentity),
+          Effect.flatMap((catalog) =>
+            makePendingClaudeProvider(settings.provider, catalog, processEnv),
+          ),
+          Effect.flatMap(stampEndpoint),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
         ),
       checkProvider,
       invalidateUsageCache: Cache.invalidateAll(capabilitiesProbeCache),
@@ -439,6 +585,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       snapshot,
       invalidateCaches: Cache.invalidateAll(capabilitiesProbeCache),
       workspaceRescans: Stream.fromQueue(workspaceRescans),
+      managedSkillRoots: (cwd) =>
+        claudeManagedSkillRoots(effectiveConfig, cwd, processEnv).pipe(
+          Effect.provideService(Path.Path, path),
+        ),
       snapshotForCwd: (cwd: string) =>
         snapshot.getSnapshot.pipe(
           Effect.flatMap((machineSnapshot) =>
@@ -460,6 +610,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             ),
           ),
         ),
+      contextFilesConfig: { userConfigDir: configDir },
       orchestrationAdapter,
       textGeneration,
       consumeResetCredit,

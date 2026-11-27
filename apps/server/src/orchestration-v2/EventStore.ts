@@ -55,6 +55,11 @@ export interface EventStoreV2Shape {
   readonly appendProjectEvent: (
     event: OrchestrationEventStore.UnsequencedProjectEvent,
   ) => Effect.Effect<ApplicationProjectEvent, EventStoreV2Error>;
+  readonly appendProviderHostQueueHold: (
+    input: Parameters<
+      OrchestrationEventStore.OrchestrationEventStore["Service"]["appendProviderHostQueueHold"]
+    >[0],
+  ) => Effect.Effect<number, EventStoreV2Error>;
   readonly read: (input?: {
     readonly afterSequence?: number;
     readonly throughSequence?: number;
@@ -125,6 +130,10 @@ const layerBase: Layer.Layer<EventStoreV2, never, OrchestrationEventStore.Orches
               Effect.mapError((cause) => new EventStoreAppendEventsError({ eventCount: 1, cause })),
             );
         }),
+        appendProviderHostQueueHold: Effect.fn("EventStoreV2.appendProviderHostQueueHold")(
+          (input) => applicationEvents.appendProviderHostQueueHold(input),
+          Effect.mapError((cause) => new EventStoreAppendEventsError({ eventCount: 1, cause })),
+        ),
         read,
         readByCommandId: ({ commandId }) =>
           applicationEvents

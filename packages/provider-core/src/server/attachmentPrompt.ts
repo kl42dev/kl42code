@@ -3,11 +3,14 @@ import {
   type ChatImageAttachment,
   isProviderSendTurnSupportedImageMimeType,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  type ProviderDriverKind,
   type SnapShotAccessibility,
   type SnapShotAccessibilityNode,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
+import { ProviderAdapterProtocolError } from "./ProviderAdapter.ts";
 
 const encodePromptJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -156,6 +159,69 @@ export function isProviderNativeImageAttachment(attachment: ChatAttachment): boo
     attachment.type === "image" && isProviderSendTurnSupportedImageMimeType(attachment.mimeType)
   );
 }
+
+export function isImageAttachment(attachment: ChatAttachment): boolean {
+  return (
+    attachment.type === "image" ||
+    (attachment.type === "file" && /^image\//i.test(attachment.mimeType))
+  );
+}
+
+interface ImageAttachmentInput {
+  readonly driver: ProviderDriverKind;
+  readonly attachment: ChatAttachment;
+  readonly resolveAttachmentPath: (attachment: ChatAttachment) => string | null;
+}
+
+export const resolveProviderImageAttachmentPath = Effect.fn("resolveProviderImageAttachmentPath")(
+  function* ({ driver, attachment, resolveAttachmentPath }: ImageAttachmentInput) {
+    const path = resolveAttachmentPath(attachment);
+    if (path === null) {
+      return yield* ProviderAdapterProtocolError.imageAttachment(
+        driver,
+        "image_attachment_unreadable",
+      );
+    }
+    return path;
+  },
+);
+
+export const readProviderImageAttachment = Effect.fn("readProviderImageAttachment")(function* (
+  input: ImageAttachmentInput & { readonly fileSystem: FileSystem.FileSystem },
+) {
+  const path = yield* resolveProviderImageAttachmentPath(input);
+  return yield* input.fileSystem
+    .readFile(path)
+    .pipe(
+      Effect.mapError(() =>
+        ProviderAdapterProtocolError.imageAttachment(input.driver, "image_attachment_unreadable"),
+      ),
+    );
+});
+
+export const readProviderImageAttachments = Effect.fn("readProviderImageAttachments")(
+  function* (input: {
+    readonly driver: ProviderDriverKind;
+    readonly attachments: ReadonlyArray<ChatAttachment>;
+    readonly resolveAttachmentPath: ImageAttachmentInput["resolveAttachmentPath"];
+    readonly fileSystem: FileSystem.FileSystem;
+  }) {
+    const images: Array<{ mimeType: string; data: string }> = [];
+    for (const attachment of input.attachments) {
+      if (!isImageAttachment(attachment)) continue;
+      const mimeType = attachment.mimeType.toLowerCase();
+      if (!isProviderSendTurnSupportedImageMimeType(mimeType)) {
+        return yield* ProviderAdapterProtocolError.imageAttachment(
+          input.driver,
+          "image_attachment_unsupported_format",
+        );
+      }
+      const bytes = yield* readProviderImageAttachment({ ...input, attachment });
+      images.push({ mimeType, data: Buffer.from(bytes).toString("base64") });
+    }
+    return images;
+  },
+);
 
 export const providerMessageTextWithAttachmentPaths = Effect.fn(
   "providerMessageTextWithAttachmentPaths",

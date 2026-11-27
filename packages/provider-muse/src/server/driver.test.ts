@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ThreadId,
@@ -213,4 +214,81 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
         expect(refreshed.auth.label).toBe("tier-2");
       }),
   );
+
+  it("withholds Muse runtime thread context policy and keeps manual compaction without static autoCompaction", () => {
+    const capabilities = MuseDriver.getStaticCapabilities!(MuseDriver.defaultConfig());
+    const expected = {
+      mode: "t3",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "thread",
+      applies: "turnBoundary",
+      nativeMayCompactEarlier: true,
+    } as const;
+    expect(capabilities.context?.manualCompaction).toBe(true);
+    expect(capabilities.context?.autoCompaction).toBeUndefined();
+    const assess = MuseDriver.assessNativeThreadContextPolicy;
+    expect(assess).toBeDefined();
+    const makeSnapshot = (status: "ready" | "warning" | "error", version: string | null) =>
+      ({
+        instanceId: ProviderInstanceId.make("muse-policy"),
+        driver: ProviderDriverKind.make("muse"),
+        provider: "muse",
+        displayName: "Muse Code",
+        continuationGroupKey: "muse:muse-policy",
+        enabled: true,
+        installed: true,
+        version,
+        status,
+        auth: { status: "authenticated" },
+        checkedAt: "2026-01-01T00:00:00.000Z",
+        models: [],
+        slashCommands: [],
+        skills: [],
+        supportsConversationRollback: false,
+      }) as const;
+
+    // Muse session context usage is display-only; automatic policy stays withheld for every version.
+    expect(
+      assess!({ snapshot: makeSnapshot("ready", "1.4.4-R2198.1"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({ snapshot: makeSnapshot("ready", "1.4.6-R5500.1"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({ snapshot: makeSnapshot("ready", "1.0.3-R2198.1"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({ snapshot: makeSnapshot("ready", "1.4.3-R5018.1"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({ snapshot: makeSnapshot("ready", "2.0.0-R3000.1"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({ snapshot: makeSnapshot("warning", "1.4.4-R2198.1"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({
+        snapshot: {
+          ...makeSnapshot("ready", "1.4.4-R2198.1"),
+          compatibilityAdvisory: {
+            status: "broken",
+            message: "Broken Muse release",
+            recommendedVersion: null,
+            recommendedRange: null,
+          },
+        },
+        declaration: expected,
+      }),
+    ).toBeUndefined();
+    expect(
+      assess!({ snapshot: makeSnapshot("error", "1.4.4-R2198.1"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({ snapshot: makeSnapshot("ready", "unparseable"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({ snapshot: makeSnapshot("ready", null), declaration: expected }),
+    ).toBeUndefined();
+  });
 });

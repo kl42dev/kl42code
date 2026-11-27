@@ -672,16 +672,20 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
   const serverSettings = ServerSettings.ServerSettingsService.of({
     start: Effect.void,
     ready: Effect.void,
+    getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
     getSettings: Ref.update(settingsReadCount, (count) => count + 1).pipe(
       Effect.andThen(Ref.get(settings)),
     ),
+    peekAgentToolSettings: () => Effect.undefined,
     updateSettings,
     updateProviderInstance: () => Effect.die("Unexpected provider mutation"),
+    updateGatewayPreset: () => Effect.die("Unexpected gateway mutation"),
     withSettingsSnapshot: (use) => Ref.get(settings).pipe(Effect.flatMap(use)),
     streamChanges: Stream.fromPubSub(settingsChanges),
     subscribeChanges: PubSub.subscribe(settingsChanges).pipe(
       Effect.map((subscription) => Stream.fromSubscription(subscription)),
     ),
+    subscribeProjectContextPolicies: Effect.die("Unexpected thread policy subscription"),
   });
 
   const layerDependencies = Layer.mergeAll(

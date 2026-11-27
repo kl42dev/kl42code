@@ -31,6 +31,7 @@ export function usePendingTaskListActions(
               threadId: String(pendingTask.message.threadId),
             }
           : {
+              // Existing draft: select the stored pending composer.
               draft: {
                 environmentId: String(pendingTask.environmentId),
                 projectId: String(pendingTask.projectId),

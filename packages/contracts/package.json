@@ -15,6 +15,10 @@
       "types": "./src/settings.ts",
       "import": "./src/settings.ts"
     },
+    "./wsConnectAudit": {
+      "types": "./src/wsConnectAudit.ts",
+      "import": "./src/wsConnectAudit.ts"
+    },
     "./wsConnectAuth": {
       "types": "./src/wsConnectAuth.ts",
       "import": "./src/wsConnectAuth.ts"
@@ -50,6 +54,10 @@
     "./teamHostAccess": {
       "types": "./src/teamHostAccess.ts",
       "import": "./src/teamHostAccess.ts"
+    },
+    "./piDurableHost": {
+      "types": "./src/piDurableHost.ts",
+      "import": "./src/piDurableHost.ts"
     }
   },
   "scripts": {

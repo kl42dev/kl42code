@@ -1,5 +1,8 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
+import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 import { pipe } from "effect/Function";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -9,11 +12,13 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as RcMap from "effect/RcMap";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as Types from "effect/Types";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -39,7 +44,16 @@ import {
   formatCodexModelName,
 } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
-import { codexAppServerArgs, resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
+import {
+  CODEX_ENDPOINT_CREDENTIAL_VARIABLE,
+  endpointCredentialValue,
+  endpointDiagnosticRedactor,
+} from "./providerProcessEnvironment.ts";
+import {
+  codexAppServerArgs,
+  resolveCodexInstanceEndpoint,
+  resolveCodexLaunchArgs,
+} from "./codexLaunchArgs.ts";
 import {
   buildServerProvider,
   COMPACT_SLASH_COMMAND,
@@ -151,7 +165,6 @@ const CODEX_CLI_VERSION_PATTERN = /(?:^|\s)v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)
 const CODEX_PRESENTATION = {
   displayName: "Codex",
   showInteractionModeToggle: true,
-  reportsContextWindow: true,
 } as const;
 
 export interface CodexAppServerProviderSnapshot {
@@ -504,6 +517,9 @@ function parseCodexSkillsListResponse(
     if (skill.scope) {
       parsedSkill.scope = skill.scope;
     }
+    if (skill.pluginId) {
+      parsedSkill.managed = "plugin";
+    }
     if (skill.interface?.displayName) {
       parsedSkill.displayName = skill.interface.displayName;
     }
@@ -605,7 +621,7 @@ const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(functio
 
 /** Set originator at spawn; the pre-initialize refresh otherwise overwrites shared cache with plain-CLI models. */
 export const codexAppServerEnvironment = (
-  environment: NodeJS.ProcessEnv | undefined,
+  environment: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv => ({
   CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_CLIENT_NAME,
   ...environment,
@@ -632,10 +648,11 @@ const codexProcessEnvironment = Effect.fn("codexProcessEnvironment")(function* (
   const resolvedHomePath = input.homePath
     ? expandHomePath(input.homePath, yield* HostProcess.HomeDirectory)
     : undefined;
-  return {
+  const environment: NodeJS.ProcessEnv = {
     ...codexAppServerEnvironment(input.environment),
     ...(resolvedHomePath ? { CODEX_HOME: resolvedHomePath } : {}),
   };
+  return environment;
 });
 
 export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(function* (input: {
@@ -644,20 +661,21 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
   readonly launchArgs?: string | undefined;
   readonly cwd: string;
   readonly environment?: NodeJS.ProcessEnv | undefined;
+  readonly onSkillsChanged?: Effect.Effect<void>;
 }) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const environment = yield* codexProcessEnvironment(input);
   const spawnCommand = yield* resolveSpawnCommand(
     input.binaryPath,
     codexAppServerArgs(input.launchArgs),
-    { env: environment, extendEnv: true },
+    { env: environment, extendEnv: false },
   );
   const child = yield* spawner
     .spawn(
       ChildProcess.make(spawnCommand.command, spawnCommand.args, {
         cwd: input.cwd,
         env: environment,
-        extendEnv: true,
+        extendEnv: false,
         forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
         shell: spawnCommand.shell,
       }),
@@ -671,10 +689,22 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
           }),
       ),
     );
-  const clientContext = yield* Layer.build(CodexClient.layerChildProcess(child));
+  const redactDiagnostics = endpointDiagnosticRedactor(
+    environment[CODEX_ENDPOINT_CREDENTIAL_VARIABLE],
+  );
+  const clientContext = yield* Layer.build(
+    CodexClient.layerChildProcess(
+      child,
+      redactDiagnostics === undefined ? {} : { redactDiagnostics },
+    ),
+  );
   const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
     Effect.provide(clientContext),
   );
+  if (input.onSkillsChanged !== undefined) {
+    const onSkillsChanged = input.onSkillsChanged;
+    yield* client.handleServerNotification("skills/changed", () => onSkillsChanged);
+  }
   const initialize = yield* client.request("initialize", buildCodexInitializeParams());
   yield* client.notify("initialized", undefined);
   return { client, initialize, pid: child.pid };
@@ -695,9 +725,13 @@ const codexProcessGroupIsBusy = Effect.fn("codexProcessGroupIsBusy")(
   Effect.orElseSucceed(() => false),
 );
 
-const stopCodexAfterStartupWork = (pid: number, processScope: Scope.Closeable) =>
+const waitForCodexStartupWork = (pid: number) =>
   codexProcessGroupIsBusy(pid).pipe(
     Effect.repeat({ schedule: Schedule.spaced("500 millis"), while: (busy) => busy }),
+  );
+
+const stopCodexAfterStartupWork = (pid: number, processScope: Scope.Closeable) =>
+  waitForCodexStartupWork(pid).pipe(
     Effect.timeoutOption(CODEX_STARTUP_WORK_GRACE),
     Effect.ensuring(Scope.close(processScope, Exit.void)),
   );
@@ -734,6 +768,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   readonly cwd: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly skipNativeUsage?: boolean;
+  readonly instanceEndpoint?: boolean;
 }) {
   const spawnedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -756,7 +791,9 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   const versionMatch = initialize.userAgent.match(/\/([^\s]+)/);
   const version = versionMatch ? versionMatch[1] : undefined;
 
-  const accountResponse = yield* client.request("account/read", {});
+  const accountResponse = input.instanceEndpoint
+    ? { account: null, requiresOpenaiAuth: false }
+    : yield* client.request("account/read", {});
   if (!accountResponse.account && accountResponse.requiresOpenaiAuth) {
     return {
       account: accountResponse,
@@ -835,16 +872,17 @@ const probeCodexCliVersion = Effect.fn("probeCodexCliVersion")(
     readonly environment?: NodeJS.ProcessEnv | undefined;
   }) {
     const environment = yield* codexProcessEnvironment(input);
+    environment[CODEX_ENDPOINT_CREDENTIAL_VARIABLE] = undefined;
     const spawnCommand = yield* resolveSpawnCommand(input.binaryPath, ["--version"], {
       env: environment,
-      extendEnv: true,
+      extendEnv: false,
     });
     const result = yield* spawnAndCollect(
       input.binaryPath,
       ChildProcess.make(spawnCommand.command, spawnCommand.args, {
         cwd: input.cwd,
         env: environment,
-        extendEnv: true,
+        extendEnv: false,
         forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
         shell: spawnCommand.shell,
       }),
@@ -864,40 +902,39 @@ const probeCodexCliVersion = Effect.fn("probeCodexCliVersion")(
   ),
 );
 
-export const probeCodexSkillsForCwd = Effect.fn("probeCodexSkillsForCwd")(function* (input: {
-  readonly binaryPath: string;
-  readonly homePath?: string;
-  readonly launchArgs?: string;
-  readonly cwd: string;
-  readonly environment?: NodeJS.ProcessEnv;
-}) {
-  const { client } = yield* withCodexAppServerClient({
-    ...input,
-    environment: providerProbeEnvironment(input.environment ?? process.env),
-  });
-  const skillsResponse = yield* client.request("skills/list", { cwds: [input.cwd] });
-  return parseCodexSkillsListResponse(skillsResponse, input.cwd);
-});
-
 // Long enough for a burst of workspace switches; short because the helper holds the user's
 // binary open, and Windows refuses to overwrite or delete a running executable.
 const CODEX_SKILLS_HELPER_IDLE_TTL = "30 seconds";
 
 /** Reuses one app-server per launch identity; each read passes its cwd and rescans from disk. */
-export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* () {
+export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* (
+  withAccess?: ProviderAuthController["withAccess"],
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const changes = yield* Queue.sliding<void, Cause.Done>(1);
+  yield* Effect.addFinalizer(() => Queue.end(changes));
   const helpers = yield* RcMap.make({
-    lookup: (launch: {
+    lookup: Effect.fn("CodexSkillsProbe.start")(function* (launch: {
       readonly binaryPath: string;
       readonly homePath?: string;
       readonly launchArgs?: string;
       readonly environment: NodeJS.ProcessEnv;
-    }) =>
-      withCodexAppServerClient({ ...launch, cwd: process.cwd() }).pipe(
-        Effect.map(({ client }) => client),
-      ),
+    }) {
+      const startedAt = yield* Clock.currentTimeMillis;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-codex-skill-probe-" });
+      const open = withCodexAppServerClient({
+        ...launch,
+        cwd,
+        onSkillsChanged: Queue.offer(changes, undefined).pipe(Effect.asVoid),
+      });
+      const { client, pid } = yield* withAccess ? withAccess(open) : open;
+      // Keep the helper alive when native startup outlasts the first catalog request.
+      yield* waitForCodexStartupWork(pid).pipe(Effect.timeoutOption("2 seconds"));
+      return { client, startedAt };
+    }),
     idleTimeToLive: CODEX_SKILLS_HELPER_IDLE_TTL,
   });
-  return Effect.fn("CodexSkillsProbe.probe")(function* (input: {
+  const read = Effect.fn("CodexSkillsProbe.read")(function* (input: {
     readonly binaryPath: string;
     readonly homePath?: string;
     readonly launchArgs?: string;
@@ -914,19 +951,38 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
       (key) => !Equal.equals(key, launch),
     );
     yield* Effect.forEach(stale, (key) => RcMap.invalidate(helpers, key), { discard: true });
-    const skillsResponse = yield* RcMap.get(helpers, launch).pipe(
-      Effect.flatMap((client) => client.request("skills/list", { cwds: [cwd], forceReload: true })),
+    return yield* RcMap.get(helpers, launch).pipe(
+      Effect.flatMap(({ client, startedAt }) =>
+        client.request("skills/list", { cwds: [cwd], forceReload: true }).pipe(
+          Effect.map((response) => ({
+            skills: parseCodexSkillsListResponse(response, cwd),
+            startedAt,
+          })),
+        ),
+      ),
       Effect.scoped,
       // RcMap keeps a failed spawn, and a dead helper keeps failing; drop it so the retry respawns.
       Effect.onError(() => RcMap.invalidate(helpers, launch)),
       Effect.retry({ times: 1 }),
     );
-    return parseCodexSkillsListResponse(skillsResponse, cwd);
   });
+  return { read, changes: Stream.fromQueue(changes) };
 });
 
 const emptyCodexModelsFromSettings = (codexSettings: CodexSettings): ServerProvider["models"] =>
   appendCustomCodexModels([], codexSettings.customModels);
+
+function codexInstanceEndpointAuth(config: CodexSettings): ServerProvider["auth"] | undefined {
+  const endpoint = resolveCodexInstanceEndpoint(config);
+  if (!endpoint) return undefined;
+  const hasCredential = endpointCredentialValue(config.endpointCredential) !== undefined;
+  return {
+    status: "unknown",
+    type: hasCredential ? "instanceEndpoint" : "customEndpoint",
+    label: hasCredential ? "Uses the instance's credential" : "Custom API endpoint",
+    endpoint: new URL(endpoint.baseUrl).origin,
+  };
+}
 
 const makePendingCodexProvider = Effect.fn("CodexProvider.makePendingCodexProvider")(function* (
   codexSettings: CodexSettings,
@@ -961,7 +1017,7 @@ const makePendingCodexProvider = Effect.fn("CodexProvider.makePendingCodexProvid
       installed: false,
       version: null,
       status: "warning",
-      auth: { status: "unknown" },
+      auth: codexInstanceEndpointAuth(codexSettings) ?? { status: "unknown" },
       message: "Codex provider status has not been checked in this session yet.",
     },
   });
@@ -1019,6 +1075,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     readonly cwd: string;
     readonly environment?: NodeJS.ProcessEnv;
     readonly skipNativeUsage?: boolean;
+    readonly instanceEndpoint?: boolean;
   }) => Effect.Effect<
     CodexAppServerProviderSnapshot,
     CodexErrors.CodexAppServerError,
@@ -1052,6 +1109,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     });
   }
 
+  const instanceEndpointAuth = codexInstanceEndpointAuth(codexSettings);
   const probeTimeoutMs = resolveProviderProbeTimeoutMs(
     "codex",
     CODEX_AUTH_PROBE_TIMEOUT_MS,
@@ -1061,10 +1119,15 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     probeTimeoutMs,
     binaryPath: codexSettings.binaryPath,
     homePath: codexSettings.homePath,
-    launchArgs: resolveCodexLaunchArgs(codexSettings.launchArgs, resolvedEnvironment),
+    launchArgs: resolveCodexLaunchArgs(
+      codexSettings.launchArgs,
+      resolvedEnvironment,
+      codexSettings,
+    ),
     cwd: process.cwd(),
     environment: resolvedEnvironment,
     ...(managedAuth ? { skipNativeUsage: true } : {}),
+    ...(instanceEndpointAuth ? { instanceEndpoint: true } : {}),
   }).pipe(
     // Process teardown can outlast the work budget without discarding a completed snapshot.
     Effect.timeoutOption(Duration.millis(probeTimeoutMs)),
@@ -1093,7 +1156,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         installed,
         version,
         status: "error",
-        auth: { status: "unknown" },
+        auth: instanceEndpointAuth ?? { status: "unknown" },
         message: installed
           ? `Codex app-server provider probe failed: ${error.message}.`
           : `Could not start Codex CLI (\`${codexSettings.binaryPath}\`). Check Settings → Providers → Codex → Binary path on the server.` +
@@ -1115,15 +1178,16 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         installed: true,
         version: null,
         status: "error",
-        auth: { status: "unknown" },
+        auth: instanceEndpointAuth ?? { status: "unknown" },
         message: "Timed out while checking Codex app-server provider status.",
       },
     });
   }
 
   const snapshot = probeResult.success.value;
-  const accountStatus = managedAuth
-    ? { status: "ready" as const, auth: managedAuth, message: undefined }
+  const scopedAuth = instanceEndpointAuth ?? managedAuth;
+  const accountStatus = scopedAuth
+    ? { status: "ready" as const, auth: scopedAuth, message: undefined }
     : accountProbeStatus(
         snapshot,
         codexSettings.homePath
@@ -1132,7 +1196,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       );
   // Sign-in guidance still applies when Codex itself says it needs an OpenAI login.
   const usageLimits =
-    !snapshot.nativeUsage && !accountStatus.message
+    instanceEndpointAuth || (!snapshot.nativeUsage && !accountStatus.message)
       ? makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" })
       : snapshot.rateLimits === undefined || "failure" in snapshot.rateLimits
         ? makeUnavailableUsageLimits({
@@ -1176,9 +1240,10 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       installed: true,
       version: snapshot.version ?? null,
       status: snapshot.models === undefined ? "warning" : accountStatus.status,
-      auth: snapshot.endpoint
-        ? { ...accountStatus.auth, endpoint: snapshot.endpoint }
-        : accountStatus.auth,
+      auth:
+        !instanceEndpointAuth && snapshot.endpoint
+          ? { ...accountStatus.auth, endpoint: snapshot.endpoint }
+          : accountStatus.auth,
       ...(accountStatus.message
         ? { message: accountStatus.message }
         : snapshot.models === undefined

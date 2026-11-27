@@ -64,6 +64,7 @@ import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { toastManager } from "../ui/toast";
+import { promotePendingRequest } from "./agentTasks.logic";
 
 import type { ChatComposerHandle } from "./ChatComposer";
 
@@ -284,6 +285,7 @@ export function usePendingThreadRequests(input: {
   readonly promptRef: { current: string };
   readonly composerRef: RefObject<ChatComposerHandle | null>;
   readonly setThreadError: (threadId: ThreadId, error: string | null) => void;
+  readonly focusedRequestId?: RuntimeRequestId | null | undefined;
 }) {
   const {
     environmentId,
@@ -295,6 +297,7 @@ export function usePendingThreadRequests(input: {
     promptRef,
     composerRef,
     setThreadError,
+    focusedRequestId = null,
   } = input;
   const respondToThreadApproval = useOrchestrationCommand(threadEnvironment.respondToApproval, {
     reportFailure: false,
@@ -330,11 +333,14 @@ export function usePendingThreadRequests(input: {
   const pendingApprovals =
     pendingRequests.approvals.length === 0
       ? NO_PENDING_APPROVALS
-      : derivePendingApprovals(pendingRequests.approvals);
+      : promotePendingRequest(derivePendingApprovals(pendingRequests.approvals), focusedRequestId);
   const pendingUserInputs =
     pendingRequests.userInputs.length === 0
       ? NO_PENDING_USER_INPUTS
-      : derivePendingUserInputs(pendingRequests.userInputs);
+      : promotePendingRequest(
+          derivePendingUserInputs(pendingRequests.userInputs),
+          focusedRequestId,
+        );
   const activePendingUserInput = pendingUserInputs[0] ?? null;
   const activePendingRequestKey = userInputDraftKey(
     environmentId,

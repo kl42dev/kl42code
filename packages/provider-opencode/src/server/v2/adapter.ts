@@ -22,6 +22,7 @@ import {
   isOrchestrationV2WorkActive,
   parseGoalCommand,
   type ChatAttachment,
+  isProviderSendTurnSupportedImageMimeType,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
@@ -67,8 +68,11 @@ import * as OpenCode2Server from "./OpenCode2Server.ts";
 import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
 import { readableProviderErrorMessage } from "../providerErrorMessage.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
-import { t3OrchestrationSystemPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  t3InstructionSections,
+  t3OrchestrationSystemPrompt,
+  t3RuntimePrompt,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
@@ -78,8 +82,9 @@ import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { causeErrorTag } from "@t3tools/shared/observability";
 
 import {
-  isProviderNativeImageAttachment,
+  isImageAttachment,
   providerMessageTextWithAttachmentPaths,
+  resolveProviderImageAttachmentPath,
 } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
@@ -97,6 +102,7 @@ import {
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { providerReportedTurnCost } from "@t3tools/provider-core/server/usage";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { OPENCODE_PROVIDER, openCodePermissionRequestKind } from "../adapter.ts";
 import {
@@ -165,7 +171,7 @@ const OpenCode2ProviderCapabilities = {
     emitsToolStarted: true,
     emitsToolCompleted: true,
     emitsToolOutput: true,
-    supportsMcpTools: false,
+    supportsMcpTools: true,
     supportsDynamicToolCallbacks: false,
     supportsBackgroundWait: true,
   },
@@ -251,11 +257,13 @@ interface ActiveTurn {
     output: number;
     reasoning: number;
   };
-  // Steps OpenCode started; a step that ends without tokens leaves the total partial.
-  startedSteps: number;
+  readonly openStepsByMessage: Map<string, number>;
+  missingStepStart: boolean;
+  missingStepTokens: boolean;
   // A reconnect dropped events, so steps may have ended unseen.
   missedEvents: boolean;
   steps: number;
+  costUsd: number | null | undefined;
   readonly models: Set<string>;
   lastStep: Tokens | undefined;
   before: string | null | undefined;
@@ -352,6 +360,7 @@ interface ThreadState {
   readonly providerTurns: Map<string, OrchestrationV2ProviderTurn>;
   active: ActiveTurn | undefined;
   model: ModelRef | undefined;
+  lastModelSelection?: ModelSelection;
   /** Locally ended but possibly live; consume its next execution end without settling a new turn. */
   unsettled: boolean;
   /** A late first start belongs to the failed prompt; only a subsequent start proves a lost end. */
@@ -391,6 +400,7 @@ interface ThreadState {
   mcp:
     | { readonly name: string; readonly directory: string; readonly credential: string }
     | undefined;
+  mcpRegistrationFailed: boolean;
   instructions: string | undefined;
 }
 
@@ -700,6 +710,30 @@ const CLEAR_PROMPT_REJECTIONS: ReadonlySet<string> = new Set([
   "SkillNotFoundError",
 ]);
 
+export function buildOpenCode2Instructions(input: {
+  readonly hasT3Mcp: boolean;
+  readonly device: boolean;
+  readonly linkedEnvironmentsEnabled: boolean | undefined;
+  readonly model: string;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly activePrompts: string | undefined;
+}): string {
+  const { activePrompts, ...context } = input;
+  const sections = t3InstructionSections({
+    driver: OPENCODE_PROVIDER,
+    openCodeGeneration: "v2",
+    ...context,
+  });
+  return [
+    t3RuntimePrompt(sections),
+    t3OrchestrationSystemPrompt(sections),
+    sections.find(({ id }) => id === "opencode.background-wait")?.text,
+    activePrompts,
+  ]
+    .filter((part) => part !== undefined && part.length > 0)
+    .join("\n\n");
+}
+
 export const OPENCODE_2_STILL_STOPPING =
   "OpenCode is still stopping the previous turn. Send the message again in a moment.";
 const REQUEST_REPLY_TIMEOUT = "10 seconds";
@@ -757,6 +791,16 @@ const boundaryAfter = (
 
 const isProviderAdapterError = Schema.is(ProviderAdapter.ProviderAdapterV2Error);
 
+function stripPolicyMeasurement(
+  contextUsage: OrchestrationV2ProviderThread["contextUsage"],
+): OrchestrationV2ProviderThread["contextUsage"] {
+  if (contextUsage?.policyMeasurement === undefined) {
+    return contextUsage;
+  }
+  const { policyMeasurement: _discarded, ...displayUsage } = contextUsage;
+  return displayUsage;
+}
+
 // A saved or inherited variant the catalog model does not list makes OpenCode reject the turn.
 const modelRef = (
   selection: ProviderAdapter.ProviderAdapterV2TurnInput["modelSelection"],
@@ -798,7 +842,7 @@ const skillMentions = (text: string) => [
 const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["status"]) => {
   // A step whose start was missed, in a reconnect gap or as an unreadable event, ran on an unreported model.
   const models =
-    turn.models.size === 0 || turn.missedEvents || turn.steps > turn.startedSteps
+    turn.models.size === 0 || turn.missedEvents || turn.missingStepStart
       ? {}
       : { models: [...turn.models] };
   return turn.steps === 0
@@ -812,7 +856,10 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
         ...models,
         usageScope: "main_agent" as const,
         usageStatus:
-          status === "completed" && !turn.missedEvents && turn.steps >= turn.startedSteps
+          status === "completed" &&
+          !turn.missedEvents &&
+          !turn.missingStepTokens &&
+          turn.openStepsByMessage.size === 0
             ? ("complete" as const)
             : ("partial" as const),
         inputTokens: turn.usage.input,
@@ -953,6 +1000,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       stoppedChildren: new Set(),
       strandedSteers: new Set(),
       externalPrompts: new Map(),
+      mcpRegistrationFailed: false,
       mcp: undefined,
       instructions: undefined,
     });
@@ -1665,9 +1713,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       ordinals: new Map(),
       nextOrdinal: providerTurn.ordinal * 100 + 1,
       usage: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0 },
-      startedSteps: 0,
+      openStepsByMessage: new Map(),
+      missingStepStart: false,
+      missingStepTokens: false,
       missedEvents: false,
       steps: 0,
+      costUsd: undefined,
       models: new Set(),
       lastStep: undefined,
       before: undefined,
@@ -2323,12 +2374,20 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       yield* continuationRequests.offer({
         threadId: route,
         providerThreadId: state.providerThread.id,
+        nativeThreadId: state.sessionId,
+        providerSession: session,
+        sessionGeneration: input.continuationGeneration,
+        ...(state.lastModelSelection === undefined
+          ? {}
+          : { modelSelection: state.lastModelSelection }),
         driver,
         detail: wake.detail,
         messageId: wake.messageId,
         ...(notification === null ? {} : { notification }),
         dispatchIfCurrent: (dispatch) =>
           wake.dropped ? Effect.succeedNone : Effect.asSome(dispatch),
+        clearIfCurrent: () => clearWake(state, wake),
+        onRunEndedWithoutStarting: () => clearWake(state, wake),
       });
     });
 
@@ -2401,11 +2460,17 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
       const window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
       const lastStep = turn.lastStep;
+      const cost =
+        turn.missedEvents || turn.openStepsByMessage.size > 0
+          ? undefined
+          : providerReportedTurnCost(turn.costUsd);
+      // OpenCode 2.x step events carry no parent prompt ID, so step usage remains display-only.
       yield* emitProviderTurn(state, turn, {
         ...turn.providerTurn,
         status: terminal.status,
         completedAt,
         turnTokenUsage: turnTokenUsage(turn, terminal.status),
+        ...(cost === undefined ? {} : { cost }),
         ...(lastStep === undefined
           ? {}
           : {
@@ -2981,14 +3046,28 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           return yield* emitCompaction(state, turn, "completed", event.data.text);
         case "session.compaction.failed":
           return yield* emitCompaction(state, turn, "failed");
-        case "session.step.started":
-          turn.startedSteps += 1;
+        case "session.step.started": {
+          const messageId = event.data.assistantMessageID;
+          turn.openStepsByMessage.set(messageId, (turn.openStepsByMessage.get(messageId) ?? 0) + 1);
           turn.models.add(`${event.data.model.providerID}/${event.data.model.id}`);
           return;
+        }
         case "session.step.ended":
         case "session.step.failed": {
+          const messageId = event.data.assistantMessageID;
+          const openSteps = turn.openStepsByMessage.get(messageId);
+          if (openSteps === undefined) turn.missingStepStart = true;
+          else if (openSteps === 1) turn.openStepsByMessage.delete(messageId);
+          else turn.openStepsByMessage.set(messageId, openSteps - 1);
+
+          const cost = providerReportedTurnCost(event.data.cost);
+          turn.costUsd =
+            turn.costUsd === null || cost === undefined ? null : (turn.costUsd ?? 0) + cost.amount;
           const tokens = event.data.tokens;
-          if (tokens === undefined) return;
+          if (tokens === undefined) {
+            turn.missingStepTokens = true;
+            return;
+          }
           turn.steps += 1;
           turn.lastStep = tokens;
           turn.usage.input += tokens.input + tokens.cache.read + tokens.cache.write;
@@ -4145,9 +4224,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       directory: string,
     ) => {
       providerThread = withReportedModel(providerThread, native.model);
+      // OpenCode 1.x and 2.x share the opencode driver, so a thread stamped by a qualified 1.x runtime could be resumed by 2.x.
+      const clearedRegisteredUsage = stripPolicyMeasurement(providerThread.contextUsage);
+      const sanitizedProviderThread =
+        clearedRegisteredUsage === providerThread.contextUsage
+          ? providerThread
+          : { ...providerThread, contextUsage: clearedRegisteredUsage };
       const existing = threads.get(native.id);
       if (existing !== undefined) {
-        existing.providerThread = providerThread;
+        existing.providerThread = sanitizedProviderThread;
         existing.model = native.model;
         existing.directory = directory;
         existing.agent = native.agent ?? existing.agent;
@@ -4155,7 +4240,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         existing.rules = native.permissions;
         return existing;
       }
-      const state = newThreadState(native.id, providerThread, directory, undefined);
+      const state = newThreadState(native.id, sanitizedProviderThread, directory, undefined);
       state.model = native.model;
       state.agent = native.agent ?? state.agent;
       state.title = native.title;
@@ -4322,9 +4407,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       });
       const lastUser = history.findLast((message) => message.type === "user")?.id;
       const state = threads.get(sessionId);
+      // OpenCode 1.x and 2.x share the opencode driver, so a thread stamped by a qualified 1.x runtime could be snapshotted by 2.x.
+      const displayContextUsage = stripPolicyMeasurement(providerThread.contextUsage);
       return {
         providerThread: {
           ...providerThread,
+          ...(displayContextUsage === providerThread.contextUsage
+            ? {}
+            : { contextUsage: displayContextUsage }),
           providerSessionId: input.providerSessionId,
           nativeConversationHeadRef: lastUser === undefined ? null : ref(lastUser, "weak"),
           status: "idle" as const,
@@ -4349,15 +4439,34 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
 
     const promptFiles = Effect.fnUntraced(function* (attachments: ReadonlyArray<ChatAttachment>) {
       const files: Array<{ uri: string; name: string }> = [];
-      // An external server may not share T3's attachment directory.
-      if (connection.external) return files;
       for (const attachment of attachments) {
-        if (!isProviderNativeImageAttachment(attachment)) continue;
-        const path = host.resolveAttachmentPath(attachment);
-        if (path === null) continue;
-        // OpenCode rejects the whole prompt if an attached file is missing.
-        const exists = yield* fileSystem.exists(path).pipe(Effect.orElseSucceed(() => false));
-        if (exists) files.push({ uri: NodeURL.pathToFileURL(path).href, name: attachment.name });
+        if (!isImageAttachment(attachment)) continue;
+        if (connection.external) {
+          return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+            driver,
+            "image_attachment_external_server",
+          );
+        }
+        if (!isProviderSendTurnSupportedImageMimeType(attachment.mimeType)) {
+          return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+            driver,
+            "image_attachment_unsupported_format",
+          );
+        }
+        const path = yield* resolveProviderImageAttachmentPath({
+          driver,
+          attachment,
+          resolveAttachmentPath: host.resolveAttachmentPath,
+        });
+        const unreadable = () =>
+          ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+            driver,
+            "image_attachment_unreadable",
+          );
+        const info = yield* fileSystem.stat(path).pipe(Effect.mapError(unreadable));
+        if (info.type !== "File") return yield* unreadable();
+        yield* fileSystem.access(path, { readable: true }).pipe(Effect.mapError(unreadable));
+        files.push({ uri: NodeURL.pathToFileURL(path).href, name: attachment.name });
       }
       return files;
     });
@@ -4380,7 +4489,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       state: ThreadState,
       turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
     ) {
-      const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+      const mcpSession = yield* mcpSessions.read(turnInput.threadId, instanceId);
       const directory = turnInput.runtimePolicy.cwd ?? host.paths.cwd;
       const name = yield* mcpServerNameFor(turnInput.threadId);
       // An external server may not reach T3's MCP endpoint, as with 1.x.
@@ -4428,24 +4537,24 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           yield* Effect.sleep(MCP_TOOL_RELOAD_SETTLE);
         }
       }
-      const instructions = [
-        buildRuntimeInstructions({
-          harness: "OpenCode",
-          model: turnInput.modelSelection.model,
-          runtimePolicy: turnInput.runtimePolicy,
-        }),
-        t3OrchestrationSystemPrompt(
-          mcpAvailable,
-          mcpSession?.capabilities?.has("device") === true,
-          mcpSession?.linkedEnvironmentsEnabled ?? false,
-        ),
-        mcpAvailable
-          ? "To wait for a background shell you started (tests, a build), call `t3_background_wait` with its shell ID before you end your turn. Do not mark work you leave running, or PRs."
-          : undefined,
-        turnInput.activePrompts,
-      ]
-        .filter((part) => part !== undefined && part.length > 0)
-        .join("\n\n");
+      input.observeThreadTools?.({
+        threadId: turnInput.threadId,
+        providerThreadId: turnInput.providerThread.id,
+        cwd: turnInput.runtimePolicy.cwd,
+        facts:
+          wanted === undefined
+            ? { attachment: "unattached" }
+            : { attachment: mcpAvailable ? "attached" : "unknown", delivery: "opencode_managed" },
+      });
+      state.mcpRegistrationFailed = wanted !== undefined && !mcpAvailable;
+      const instructions = buildOpenCode2Instructions({
+        hasT3Mcp: mcpAvailable,
+        device: mcpSession?.capabilities?.has("device") === true,
+        linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled,
+        model: turnInput.modelSelection.model,
+        runtimePolicy: turnInput.runtimePolicy,
+        activePrompts: turnInput.activePrompts,
+      });
       if (instructions !== state.instructions) {
         yield* client.session.instructions.entry.put({
           sessionID: Session.ID.make(sessionId),
@@ -4498,6 +4607,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       yield* emitProviderTurn(state, turn, providerTurn);
       state.providerThread = {
         ...state.providerThread,
+        id: turnInput.providerThread.id,
         status: "active",
         firstRunOrdinal: state.providerThread.firstRunOrdinal ?? turnInput.runOrdinal,
         lastRunOrdinal: turnInput.runOrdinal,
@@ -4555,6 +4665,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           ),
         { discard: true },
       );
+
+    const clearWake = Effect.fn("OpenCode2Adapter.clearWake")(
+      function* (state: ThreadState, wake: Wake) {
+        const index = state.wakes.indexOf(wake);
+        if (index < 0) return;
+        discardWakes(state, state.wakes.splice(index, 1));
+        if (wake.running) markUnsettled(state);
+        yield* syncRosterAncestors(state);
+        yield* Effect.forkIn(stopStrays(rootOf(state)), sessionScope);
+      },
+      (effect, state) => exclusive(state.providerThread)(lock.withPermit(effect)),
+    );
 
     // User prompts join running autonomous executions, taking ownership and replacing their continuation.
     const takeRunningWake = Effect.fnUntraced(function* (state: ThreadState) {
@@ -4695,6 +4817,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
       state: ThreadState,
       turn: ActiveTurn,
+      files: Effect.Success<ReturnType<typeof promptFiles>>,
     ) {
       const sessionID = Session.ID.make(sessionId);
       const sending = () => {
@@ -4749,7 +4872,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       }
       const mentions = skillMentions(text);
       const skills = mentions.length === 0 ? [] : yield* skillsMentioned(location, mentions);
-      const files = yield* promptFiles(turnInput.message.attachments);
       const messageText = turnInput.resume ? "" : yield* promptText(turnInput);
       if (!sending()) return;
       return yield* client.session
@@ -4769,6 +4891,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       instanceId,
       driver,
       providerSessionId: input.providerSessionId,
+      readInstructionOverrides: (_selection, threadId) =>
+        Effect.sync(() => {
+          const state = [...threads.values()].find(
+            ({ providerThread }) => providerThread.appThreadId === threadId,
+          );
+          return {
+            openCodeGeneration: "v2",
+            mcpUnavailable: connection.external || state?.mcpRegistrationFailed === true,
+          };
+        }),
       get providerSession() {
         return session;
       },
@@ -4948,6 +5080,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                 });
               }
               if (isContinuation(turnInput)) return yield* runWake(state, turnInput);
+              const files = yield* promptFiles(turnInput.message.attachments);
               const afterUnsettled = state.unsettled;
               let stillStopping = false;
               if (state.unsettled) {
@@ -5016,14 +5149,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               if (stagedReverts.has(sessionId)) yield* clearRevert(sessionId);
               yield* prepareTurn(sessionId, state, turnInput);
               const turn = yield* begin;
+              state.lastModelSelection = turnInput.modelSelection;
               turn.unsent = true;
               yield* lock.withPermit(takeRunningWake(state));
-              return { state, sessionId, turn };
+              return { state, sessionId, turn, files };
             }),
           );
           if (started === undefined) return;
-          const { state, sessionId, turn } = started;
-          yield* submit(sessionId, turnInput, state, turn).pipe(
+          const { state, sessionId, turn, files } = started;
+          yield* submit(sessionId, turnInput, state, turn, files).pipe(
             // Forget externally deleted sessions so the next turn recreates them with handoff.
             Effect.catchTags({
               SessionNotFoundError: () =>
@@ -5098,7 +5232,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             })).trim();
             return { files, messageText };
           }).pipe(
-            Effect.onInterrupt(() =>
+            Effect.onError(() =>
               lock.withPermit(
                 Effect.gen(function* () {
                   turn.steers.delete(inboxID);
@@ -5488,7 +5622,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           });
           const createdAt = yield* DateTime.now;
           const providerThread: OrchestrationV2ProviderThread = {
-            id: idAllocator.derive.providerThread({ driver, nativeThreadId: forked.id }),
+            id:
+              forkInput.targetProviderThreadId ??
+              idAllocator.derive.providerThread({ driver, nativeThreadId: forked.id }),
             driver,
             providerInstanceId: instanceId,
             providerSessionId: input.providerSessionId,
@@ -5542,6 +5678,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId,
     driver,
+    publishedBackgroundWait: OpenCode2ProviderCapabilities.tools.supportsBackgroundWait === true,
     getCapabilities: Effect.fn("OpencodeAdapter.getCapabilities")(function () {
       return Effect.succeed({
         ...OpenCode2ProviderCapabilities,

@@ -198,6 +198,7 @@ vi.mock("../composerDraftStore", () => {
     getState: () => testState.draftStore,
   });
   return {
+    DraftId: { make: (id: string) => id },
     composerDraftHasUserContent: (draft: { readonly draftId?: string } | null | undefined) =>
       testState.hasUserText(draft),
     markPromotedDraftThreadByRef: vi.fn(),
@@ -214,7 +215,7 @@ vi.mock("../lib/t3ProjectFileDefaults", () => ({
   readT3ProjectFile: () => testState.projectFileRead,
 }));
 vi.mock("../lib/utils", () => ({
-  newDraftId: () => "draft-delayed",
+  randomUUID: () => "draft-delayed",
   newThreadId: () => "thread-delayed",
 }));
 vi.mock("@t3tools/client-runtime/state/project-grouping", () => ({
@@ -257,7 +258,12 @@ vi.mock("../uiStateStore", () => ({
 }));
 vi.mock("./useSettings", () => ({ getClientSettings: () => ({}) }));
 
-import { resolveDefaultProjectRef, useNewThreadHandler } from "./useHandleNewThread";
+vi.mock("./useScratchProject", () => ({ createScratchProjectActions: () => ({}) }));
+vi.mock("./useChatMode", () => ({}));
+vi.mock("../state/environments", () => ({ readEnvironments: () => [] }));
+vi.mock("../state/primaryEnvironment", () => ({}));
+
+import { resolveDefaultProjectRef, useStartThread } from "./useHandleNewThread";
 
 describe.each([
   ["new", null],
@@ -270,14 +276,16 @@ describe.each([
       threadId: "thread-existing",
     },
   ],
-])("useNewThreadHandler with a %s draft", (_, draft) => {
+])("useStartThread with a %s draft", (_, draft) => {
   it("abandons a delayed draft open when the user navigates elsewhere", async () => {
     testState.reset(draft);
-    const openThread = useNewThreadHandler();
-    const pendingOpen = openThread(
-      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
-      { replace: true },
-    );
+    const pendingOpen = useStartThread()({
+      mode: "code",
+      code: {
+        projectRef: { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+        options: { replace: true },
+      },
+    });
 
     testState.router.state.location.href = "/usage";
     testState.completeProjectFileRead(null);
@@ -290,10 +298,13 @@ describe.each([
 
   it("resolves to the draft another opener showed for the same project meanwhile", async () => {
     testState.reset(draft);
-    const pendingOpen = useNewThreadHandler()(
-      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
-      { replace: true },
-    );
+    const pendingOpen = useStartThread()({
+      mode: "code",
+      code: {
+        projectRef: { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+        options: { replace: true },
+      },
+    });
 
     // The location moves before the route matches do.
     testState.registerDraft({
@@ -315,10 +326,13 @@ describe.each([
 
   it("sets the prompt before the draft shows", async () => {
     testState.reset(draft);
-    const pendingOpen = useNewThreadHandler()(
-      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
-      { prompt: "Read the playbook. " },
-    );
+    const pendingOpen = useStartThread()({
+      mode: "code",
+      code: {
+        projectRef: { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+        options: { prompt: "Read the playbook. " },
+      },
+    });
 
     testState.completeProjectFileRead(null);
     const opened = await pendingOpen;
@@ -334,10 +348,13 @@ describe.each([
 
   it("abandons a delayed draft open when the project is removed meanwhile", async () => {
     testState.reset(draft);
-    const pendingOpen = useNewThreadHandler()(
-      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
-      { replace: true },
-    );
+    const pendingOpen = useStartThread()({
+      mode: "code",
+      code: {
+        projectRef: { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+        options: { replace: true },
+      },
+    });
 
     testState.removeProject();
     testState.completeProjectFileRead(null);
@@ -348,7 +365,7 @@ describe.each([
   });
 });
 
-describe("useNewThreadHandler", () => {
+describe("useStartThread", () => {
   it("keeps the text of a draft that gained some while it waited", async () => {
     testState.reset(null);
     const raced = {
@@ -362,10 +379,13 @@ describe("useNewThreadHandler", () => {
       .mockReturnValueOnce(raced as never);
     testState.giveUserText("draft-raced");
 
-    const opened = await useNewThreadHandler()(
-      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
-      { prompt: "Read the playbook. " },
-    );
+    const opened = await useStartThread()({
+      mode: "code",
+      code: {
+        projectRef: { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+        options: { prompt: "Read the playbook. " },
+      },
+    });
 
     expect(opened?.draftId).toBe("draft-raced");
     expect(testState.draftStore.setPrompt).not.toHaveBeenCalled();
@@ -375,10 +395,13 @@ describe("useNewThreadHandler", () => {
     testState.reset(null);
     testState.openEmptyDraft("draft-open");
 
-    const opened = await useNewThreadHandler()(
-      { environmentId: "environment-ssh", projectId: "project-remote" } as never,
-      { prompt: "Read the playbook. " },
-    );
+    const opened = await useStartThread()({
+      mode: "code",
+      code: {
+        projectRef: { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+        options: { prompt: "Read the playbook. " },
+      },
+    });
 
     expect(opened?.draftId).toBe("draft-open");
     expect(testState.draftStore.setPrompt).toHaveBeenCalledWith(
@@ -391,10 +414,12 @@ describe("useNewThreadHandler", () => {
     testState.reset(null, { envMode: null, startFromOrigin: false });
     testState.disconnect("environment-ssh");
 
-    const opened = await useNewThreadHandler()({
-      environmentId: "environment-ssh",
-      projectId: "project-remote",
-    } as never);
+    const opened = await useStartThread()({
+      mode: "code",
+      code: {
+        projectRef: { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+      },
+    });
 
     expect(opened).toEqual({ draftId: "draft-delayed", threadId: "thread-delayed" });
     expect(testState.router.navigate).toHaveBeenCalledOnce();

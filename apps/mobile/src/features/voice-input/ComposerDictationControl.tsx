@@ -122,6 +122,7 @@ export function ComposerDictationToolbar(props: {
   readonly children: ReactNode;
   readonly showsDictation: boolean;
   readonly visible?: boolean;
+  readonly height?: number;
 }) {
   // Android can drop the reduced-motion flip's final frame, leaving the toolbar invisible.
   const reducedMotion = useReducedMotion();
@@ -129,7 +130,10 @@ export function ComposerDictationToolbar(props: {
   const exiting = props.showsDictation ? DICTATION_TOOLBAR_EXITING : DRAFT_TOOLBAR_EXITING;
 
   return (
-    <View className="relative h-[44px] overflow-hidden">
+    <View
+      className="relative h-[44px] overflow-hidden"
+      style={props.height === undefined ? undefined : { height: props.height }}
+    >
       {props.visible !== false ? (
         <Animated.View
           key={props.showsDictation ? "dictation" : "draft"}

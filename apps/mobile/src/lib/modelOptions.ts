@@ -4,6 +4,12 @@ import {
   shouldShowInstanceBadge,
 } from "@t3tools/client-runtime/state/provider-instance-display";
 import { msg } from "gt-react-native";
+import {
+  gatewayImagesUnavailableMessage,
+  gatewayPresetRemovedMessage,
+  gatewayUnavailableMessage,
+  isGatewayProvider,
+} from "@t3tools/client-runtime/model-gateway-settings";
 import { m } from "../i18n/messages";
 
 import type {
@@ -15,6 +21,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   isManagedDriverAllowed,
+  isModelGatewayInstanceId,
   isProviderDriverKind,
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
@@ -206,6 +213,12 @@ export function isModelSelectionUnavailable(
   if (isDriverDisallowed(config, driver)) {
     return true;
   }
+  if (isModelGatewayInstanceId(selection.instanceId) || provider?.gatewayStatus !== undefined) {
+    return (
+      provider?.gatewayStatus?.readiness !== "ready" ||
+      !provider.models.some((model) => model.slug === selection.model)
+    );
+  }
   return (
     driver === "antigravity" &&
     (!provider ||
@@ -225,7 +238,19 @@ export function describeUnavailableModelSelection(
     (candidate) => candidate.instanceId === selection.instanceId,
   );
   const driver = selectionDriver(config, selection.instanceId);
-  if (isDriverDisallowed(config, driver)) {
+  const gateway =
+    isModelGatewayInstanceId(selection.instanceId) || provider?.gatewayStatus !== undefined;
+  const disallowed = isDriverDisallowed(config, driver);
+  if (
+    (gateway || !disallowed) &&
+    isDisabledForProject(config, provider, selection.instanceId, projectId)
+  ) {
+    return {
+      title: m(msg("Model turned off for this project")),
+      detail: m(msg("Turn it back on from web or desktop, or choose another model.")),
+    };
+  }
+  if (disallowed) {
     const label = providerDisplayLabel({
       driver: driver ?? selection.instanceId,
       displayName:
@@ -242,19 +267,30 @@ export function describeUnavailableModelSelection(
       ),
     };
   }
-  return isDisabledForProject(config, provider, selection.instanceId, projectId)
-    ? {
-        title: m(msg("Model turned off for this project")),
-        detail: m(msg("Turn it back on from web or desktop, or choose another model.")),
-      }
-    : {
-        title: m(msg("{provider} model unavailable", { provider: "Antigravity" })),
-        detail: m(
-          msg("Set up {provider} on web or desktop, or choose another model.", {
-            provider: "Antigravity",
-          }),
-        ),
-      };
+  if (gateway) {
+    const removed =
+      !provider &&
+      config?.settings !== undefined &&
+      !Object.hasOwn(config.settings.providerInstances, selection.instanceId);
+    return {
+      title: m(msg("Gateway preset unavailable")),
+      detail: m(
+        removed
+          ? gatewayPresetRemovedMessage
+          : provider?.gatewayStatus?.readiness === "ready"
+            ? msg("Choose a model that is available on this preset.")
+            : gatewayUnavailableMessage(provider?.gatewayStatus, driver),
+      ),
+    };
+  }
+  return {
+    title: m(msg("{provider} model unavailable", { provider: "Antigravity" })),
+    detail: m(
+      msg("Set up {provider} on web or desktop, or choose another model.", {
+        provider: "Antigravity",
+      }),
+    ),
+  };
 }
 
 export function resolveSelectableModelSelection(
@@ -270,6 +306,9 @@ export function resolveSelectableModelSelection(
   );
   const driver =
     provider?.driver ?? config.settings?.providerInstances[selection.instanceId]?.driver;
+  if (isModelGatewayInstanceId(selection.instanceId) || provider?.gatewayStatus !== undefined) {
+    return isModelSelectionUnavailable(config, selection, projectId) ? null : selection;
+  }
   if (driver === "antigravity") {
     return isProjectDisabledOverride(config, selection.instanceId, projectId) ? null : selection;
   }
@@ -388,12 +427,13 @@ export function buildModelOptions(
   };
 
   for (const provider of config?.providers ?? []) {
+    const gateway = isGatewayProvider(provider);
+    const gatewayUnavailable = gateway && provider.gatewayStatus?.readiness !== "ready";
     if (
       !matchesLockedProvider(provider) ||
       isDriverDisallowed(config, provider.driver) ||
       !isProviderEnabledForProject(config, provider, projectId) ||
-      !provider.installed ||
-      provider.auth.status === "unauthenticated" ||
+      (!gateway && (!provider.installed || provider.auth.status === "unauthenticated")) ||
       (provider.driver === "antigravity" && provider.availability === "unavailable")
     ) {
       continue;
@@ -423,7 +463,13 @@ export function buildModelOptions(
         key,
         label: model.name,
         ...(shortName ? { shortName } : {}),
-        subtitle: model.subProvider ?? "",
+        subtitle: gateway
+          ? m(
+              gatewayUnavailable
+                ? gatewayUnavailableMessage(provider.gatewayStatus, provider.driver)
+                : gatewayImagesUnavailableMessage,
+            )
+          : (model.subProvider ?? ""),
         providerKey: provider.instanceId,
         providerLabel,
         providerDriver: provider.driver,
@@ -436,6 +482,7 @@ export function buildModelOptions(
         canHide: !model.isCustom,
         isDefault: model.isDefault === true,
         isLegacy: model.isLegacy === true,
+        ...(gatewayUnavailable ? { isUnavailable: true } : {}),
         ...(updateRequired ? { providerUpdateRequired: updateRequired } : {}),
         ...(provider.subProviders?.length ? { providerSubProviders: provider.subProviders } : {}),
         capabilities: model.capabilities,
@@ -489,18 +536,26 @@ export function buildModelOptions(
       const shortName = model
         ? resolveModelShortName(model, isProviderDriverKind(providerDriver) ? providerDriver : null)
         : undefined;
+      const gateway =
+        isModelGatewayInstanceId(fallbackModelSelection.instanceId) ||
+        provider?.gatewayStatus !== undefined;
+      const unavailable = isModelSelectionUnavailable(config, fallbackModelSelection, projectId);
       options.set(key, {
         key,
         label: model?.name ?? fallbackModelSelection.model,
         ...(shortName ? { shortName } : {}),
-        subtitle: model?.subProvider ?? "",
+        subtitle: gateway
+          ? unavailable
+            ? describeUnavailableModelSelection(config, fallbackModelSelection, projectId).detail
+            : m(gatewayImagesUnavailableMessage)
+          : (model?.subProvider ?? ""),
         providerKey: fallbackModelSelection.instanceId,
         providerLabel,
         providerDriver,
         providerBadge: providerBadgeFor(fallbackModelSelection.instanceId),
         isDefault: false,
         isLegacy: model?.isLegacy === true,
-        ...(isModelSelectionUnavailable(config, fallbackModelSelection, projectId) ||
+        ...(unavailable ||
         (provider !== undefined && !isProviderEnabledForProject(config, provider, projectId)) ||
         provider?.updateRequiredModels?.some((gated) => gated.slug === fallbackModelSelection.model)
           ? { isUnavailable: true }

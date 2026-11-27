@@ -1,6 +1,15 @@
 import { OrchestrationV2UserInputQuestion } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
-import { buildOmpRpcLaunch, resolveOmpLaunchArgs } from "./mcpInjection.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import {
+  buildOmpRpcLaunch,
+  materializeOmpContextPolicy,
+  resolveOmpLaunchArgs,
+} from "./mcpInjection.ts";
 
 it.each([
   "--restore",
@@ -78,3 +87,105 @@ it("scopes verified Library roots to each launch and keeps native inputs and res
   );
   expect(buildOmpRpcLaunch(base).args).not.toContain("/verified/r1");
 });
+
+it.effect("removes the private read-only policy overlay when launch fails", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const platform = yield* HostProcess.Platform;
+    const path = yield* Path.Path;
+    const scratch = yield* fs.makeTempDirectoryScoped();
+    const launchFailure = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const overlay = yield* materializeOmpContextPolicy(path.join(scratch, "policy"), {
+          thresholdTokens: 40_000,
+        });
+        if (platform !== "win32") expect((yield* fs.stat(overlay)).mode & 0o777).toBe(0o400);
+        return yield* Effect.fail(overlay);
+      }),
+    ).pipe(Effect.flip);
+    if (typeof launchFailure !== "string") return yield* launchFailure;
+    expect(yield* fs.exists(launchFailure)).toBe(false);
+    expect(yield* fs.readDirectory(scratch)).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "avoids setting the read-only mode bit on win32 so scoped cleanup can delete overlays",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const scratch = yield* fs.makeTempDirectoryScoped();
+      const overlay = yield* materializeOmpContextPolicy(path.join(scratch, "policy"), {
+        thresholdTokens: 40_000,
+      }).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+      expect((yield* fs.stat(overlay)).mode & 0o200).toBe(0o200);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["symlinked parent", "existing directory"] as const)(
+  "refuses to create an OMP policy overlay (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const existing = path.join(stateDir, "existing");
+      yield* fs.makeDirectory(existing);
+      const existingFile = path.join(existing, "config.yml");
+      yield* fs.writeFileString(existingFile, "leave this file");
+
+      let directory = existing;
+      if (scenario === "symlinked parent") {
+        const link = path.join(stateDir, "linked-state");
+        yield* fs.symlink(existing, link);
+        directory = path.join(link, "new-policy");
+      }
+
+      const result = yield* materializeOmpContextPolicy(directory, {
+        thresholdTokens: 40_000,
+      }).pipe(Effect.result);
+      expect(result._tag).toBe("Failure");
+      expect(yield* fs.readDirectory(existing)).toEqual(["config.yml"]);
+      expect(yield* fs.readFileString(existingFile)).toBe("leave this file");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["extra file", "replacement config", "replacement directory"] as const)(
+  "limits OMP policy overlay teardown (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped();
+      const directory = path.join(stateDir, "policy");
+      const { overlayPath, keptPath } = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const overlayPath = yield* materializeOmpContextPolicy(directory, {
+            thresholdTokens: 40_000,
+          });
+          const createdDirectory = path.dirname(overlayPath);
+          if (scenario === "replacement directory") {
+            yield* fs.rename(createdDirectory, path.join(stateDir, "original-policy"));
+            yield* fs.makeDirectory(createdDirectory);
+            return { overlayPath, keptPath: createdDirectory };
+          }
+          if (scenario === "replacement config") {
+            yield* fs.rename(overlayPath, path.join(stateDir, "original.yml"));
+          }
+          const keptPath =
+            scenario === "extra file" ? path.join(createdDirectory, "keep.txt") : overlayPath;
+          yield* fs.writeFileString(keptPath, "leave this file");
+          return { overlayPath, keptPath };
+        }),
+      );
+
+      expect(yield* fs.exists(keptPath)).toBe(true);
+      if (scenario === "replacement directory") {
+        expect(yield* fs.readDirectory(keptPath)).toEqual([]);
+      } else {
+        expect(yield* fs.readFileString(keptPath)).toBe("leave this file");
+      }
+      expect(yield* fs.exists(overlayPath)).toBe(scenario === "replacement config");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

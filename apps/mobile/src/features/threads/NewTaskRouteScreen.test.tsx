@@ -45,6 +45,12 @@ const harness = vi.hoisted(() => ({
   },
 }));
 
+vi.mock("../home/useChatMode", () => ({
+  requestMobileChatDraft: () => {
+    throw new Error("Expected a Code draft");
+  },
+}));
+
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,

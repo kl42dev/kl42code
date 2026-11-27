@@ -1,11 +1,17 @@
-import type { TeamHostDirectoryView } from "@t3tools/client-runtime/relay/team-host-settings";
-import { useGT } from "gt-react";
+import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
+import {
+  groupTeamHostRows,
+  teamHostPhaseText,
+  type TeamHostDirectoryView,
+} from "@t3tools/client-runtime/relay/team-host-settings";
+import { useGT, useMessages } from "gt-react";
 
 import { Button } from "../ui/button";
 
 export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView }) {
   const gt = useGT();
-  const { rows, status } = view;
+  const { rows, status, multiTeam } = view;
+  const groups = multiTeam ? groupTeamHostRows(rows) : null;
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -31,10 +37,25 @@ export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView })
             : gt("Team server access is unavailable on this relay.")}
         </p>
       ) : null}
-      {rows.length > 0 ? (
+      {groups ? (
+        <div className="space-y-3">
+          {groups.map((group) => (
+            <div key={group[0].teamId} className="space-y-1">
+              <h4 className="break-all text-xs font-medium text-muted-foreground">
+                <WsConnectTeamIdentity {...group[0].teamLabel} />
+              </h4>
+              <ul className="divide-y divide-border">
+                {group.map((row) => (
+                  <TeamHostRow key={row.key} row={row} view={view} />
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      ) : rows.length > 0 ? (
         <ul className="divide-y divide-border">
           {rows.map((row) => (
-            <TeamHostRow key={row.enrollmentId} row={row} view={view} />
+            <TeamHostRow key={row.key} row={row} view={view} />
           ))}
         </ul>
       ) : null}
@@ -50,16 +71,8 @@ function TeamHostRow({
   readonly view: TeamHostDirectoryView;
 }) {
   const gt = useGT();
-  const { phase, activeProfile, assignedProfile, enrollmentId } = row;
-  const states = {
-    available: gt("Disconnected"),
-    connecting: gt("Connecting…"),
-    connected: gt("Connected"),
-    offline: gt("This device is offline."),
-    retrying: gt("Cannot reach the host. Check your LAN or NetBird connection."),
-    denied: gt("Team access was denied. Refresh your grants or contact an administrator."),
-    unavailable: gt("The host could not be verified or reached. Check the approved HTTPS route."),
-  };
+  const { phase, activeProfile, assignedProfile, key } = row;
+  const m = useMessages();
   const profile = activeProfile ?? assignedProfile;
   const label = profile === "viewer" ? gt("Viewer · Read only") : gt("Trusted Operator");
   const canAttempt = phase !== "connected" && phase !== "connecting" && phase !== "offline";
@@ -71,22 +84,23 @@ function TeamHostRow({
           {row.origin ?? row.origins.join(" · ")}
         </p>
         <p role="status" className="text-xs text-muted-foreground">
-          {activeProfile ? label : gt("Assigned {profile}", { profile: label })} · {states[phase]}
+          {activeProfile ? label : gt("Assigned {profile}", { profile: label })} ·{" "}
+          {teamHostPhaseText(phase, m)}
         </p>
       </div>
       <div className="flex flex-wrap gap-2">
         {phase === "connected" && activeProfile ? (
-          <Button size="sm" onClick={() => view.open(enrollmentId)}>
+          <Button size="sm" onClick={() => view.open(key)}>
             {gt("Open workspace")}
           </Button>
         ) : null}
         {row.open ? (
-          <Button size="sm" variant="outline" onClick={() => view.disconnect(enrollmentId)}>
+          <Button size="sm" variant="outline" onClick={() => view.disconnect(key)}>
             {gt("Disconnect")}
           </Button>
         ) : null}
         {canAttempt ? (
-          <Button size="sm" variant="outline" onClick={() => view.connect(enrollmentId)}>
+          <Button size="sm" variant="outline" onClick={() => view.connect(key)}>
             {phase === "available" ? gt("Connect") : gt("Try again")}
           </Button>
         ) : null}

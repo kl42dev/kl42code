@@ -398,6 +398,24 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
     }),
   );
 
+  it.effect("reports the full ID for a fenced thread update", () =>
+    Effect.gen(function* () {
+      const ownLaunch = yield* launch(laptop, "The laptop's");
+      assert.equal(ownLaunch.startsWith("mcp:"), true);
+      const shortId = ownLaunch.slice("mcp:".length);
+      const result = yield* call(laptop, "t3_thread_update", {
+        threadId: shortId,
+        action: "rename",
+        title: "Renamed with short id",
+      });
+      assert.equal(failureCode(result), "thread_not_found");
+      const content = result.content[0];
+      if (content?.type !== "text") throw new Error("Expected a text error response.");
+      const { message } = JSON.parse(content.text) as { message: string };
+      assert.equal(message, `Thread ${shortId} was not found. Did you mean \`${ownLaunch}\`?`);
+    }),
+  );
+
   it.effect("is not fenced when the link has full access, but still says where it came from", () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;

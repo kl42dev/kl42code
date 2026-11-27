@@ -3,14 +3,19 @@ import type {
   MessageId,
   NodeId,
   OrchestrationV2Checkpoint,
-  OrchestrationV2DomainEvent,
+  ToolkitPolicySummary,
   OrchestrationV2ContextHandoff,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
   OrchestrationV2StoredEvent,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import { OrchestrationV2AppThread } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import {
   dedupeSubagentBodies,
   dedupeTurnItemBodies,
@@ -301,6 +306,142 @@ export function projectContextHandoffForWire(
   return { ...projected, summaryText: "" };
 }
 
+function projectRunForWire(run: OrchestrationV2Run): OrchestrationV2Run {
+  if (run.providerContinuation === undefined) return run;
+  const { providerContinuation: _, ...publicRun } = run;
+  return publicRun;
+}
+
+export function projectToolkitSummary(
+  summary: ToolkitPolicySummary | undefined,
+): Pick<OrchestrationV2AppThread, "toolkitPolicySummary"> {
+  if (
+    summary === undefined ||
+    (summary.off.length === 0 &&
+      summary.unknownOffCount === 0 &&
+      summary.restrictedWork === "inactive")
+  ) {
+    return {};
+  }
+  const { version, revision, off, unknownOffCount, restrictedWork } = summary;
+  return { toolkitPolicySummary: { version, revision, off, unknownOffCount, restrictedWork } };
+}
+
+function projectThreadForWire(thread: OrchestrationV2AppThread): OrchestrationV2AppThread {
+  if (thread.toolkitPolicySummary === undefined) return thread;
+  const { toolkitPolicySummary, ...publicThread } = thread;
+  return { ...publicThread, ...projectToolkitSummary(toolkitPolicySummary) };
+}
+
+const selectGuestThread = Schema.decodeUnknownSync(
+  Schema.toType(
+    OrchestrationV2AppThread.mapFields(
+      Struct.pick([
+        "createdBy",
+        "creationSource",
+        "id",
+        "projectId",
+        "title",
+        "providerInstanceId",
+        "modelSelection",
+        "runtimeMode",
+        "runtimeModeChange",
+        "interactionMode",
+        "branch",
+        "worktreePath",
+        "linkedPullRequest",
+        "pullRequests",
+        "branchPullRequest",
+        "issues",
+        "activeProviderThreadId",
+        "historyOrigin",
+        "linkOrigin",
+        "delegatedFrom",
+        "lineage",
+        "forkedFrom",
+        "createdAt",
+        "updatedAt",
+        "archivedAt",
+        "settledOverride",
+        "settledAt",
+        "unsettledAt",
+        "snoozedUntil",
+        "snoozedAt",
+        "lastSnoozeWakeAt",
+        "limitRecovery",
+        "guestShare",
+        "pinnedAt",
+        "autoSettleDisabledAt",
+        "pinOrderKey",
+        "activeOrderKey",
+        "tags",
+        "activePromptSkills",
+        "activePromptsReset",
+        "lastVisitedAt",
+        "opens",
+        "titleRegeneration",
+        "lastTitleRegeneration",
+        "titleRenamed",
+        "rollbackRequestId",
+        "rollbackFailure",
+        "rollbackUnrestored",
+        "deletedAt",
+      ]),
+    ),
+  ),
+);
+
+export function projectGuestThreadForWire(
+  thread: OrchestrationV2AppThread,
+): OrchestrationV2AppThread {
+  return selectGuestThread(thread);
+}
+
+type AppThreadEvent = Extract<
+  OrchestrationV2DomainEvent,
+  { readonly payload: OrchestrationV2AppThread }
+>;
+
+const appThreadEventTypes = {
+  "thread.created": true,
+  "thread.archived": true,
+  "thread.unarchived": true,
+  "thread.deleted": true,
+  "thread.settled": true,
+  "thread.unsettled": true,
+  "thread.snoozed": true,
+  "thread.unsnoozed": true,
+  "thread.pinned": true,
+  "thread.auto-settle-set": true,
+  "thread.unpinned": true,
+  "thread.pin-reordered": true,
+  "thread.active-reordered": true,
+  "thread.tags-updated": true,
+  "thread.active-prompts-updated": true,
+  "thread.visited": true,
+  "thread.marked-unread": true,
+  "thread.metadata-updated": true,
+  "thread.pull-request-synced": true,
+  "thread.issue-synced": true,
+  "thread.runtime-mode-updated": true,
+  "thread.interaction-mode-updated": true,
+  "thread.model-selection-updated": true,
+  "thread.provider-switched": true,
+  "thread.guest-share-updated": true,
+} satisfies Record<AppThreadEvent["type"], true>;
+
+const isAppThreadEvent = (event: OrchestrationV2DomainEvent): event is AppThreadEvent =>
+  Object.hasOwn(appThreadEventTypes, event.type);
+
+export function mapAppThreadEvent(
+  event: OrchestrationV2DomainEvent,
+  project: (thread: OrchestrationV2AppThread) => OrchestrationV2AppThread,
+): OrchestrationV2DomainEvent {
+  if (!isAppThreadEvent(event)) return event;
+  const payload = project(event.payload);
+  return payload === event.payload ? event : { ...event, payload };
+}
+
 export function projectThreadProjectionForWire(
   projection: OrchestrationV2ThreadProjection,
 ): OrchestrationV2ThreadProjection {
@@ -315,8 +456,10 @@ export function projectThreadProjectionForWire(
   };
   return {
     ...projection,
+    thread: projectThreadForWire(projection.thread),
     checkpoints: projection.checkpoints.map(capCheckpointFiles),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
+    runs: projection.runs.map(projectRunForWire),
     turnItems: projection.turnItems.map(project),
     visibleTurnItems: projection.visibleTurnItems.map((row) => ({
       ...row,
@@ -328,13 +471,21 @@ export function projectThreadProjectionForWire(
 export function projectDomainEventForWire(
   event: OrchestrationV2DomainEvent,
 ): OrchestrationV2DomainEvent {
+  if (event.type === "run.created" || event.type === "run.updated") {
+    const payload = projectRunForWire(event.payload);
+    return payload === event.payload ? event : { ...event, payload };
+  }
+  if (event.type === "provider-thread.updated" && event.contextPolicyBindingEpoch !== undefined) {
+    const { contextPolicyBindingEpoch: _internal, ...wireEvent } = event;
+    return wireEvent;
+  }
   return event.type === "turn-item.updated"
     ? { ...event, payload: projectTurnItemForWire(event.payload) }
     : event.type === "context-handoff.updated"
       ? { ...event, payload: projectContextHandoffForWire(event.payload) }
       : event.type === "checkpoint.captured"
         ? { ...event, payload: capCheckpointFiles(event.payload) }
-        : event;
+        : mapAppThreadEvent(event, projectThreadForWire);
 }
 
 // Keyed on the stored event PubSub hands every subscriber, so all of them share one projection

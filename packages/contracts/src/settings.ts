@@ -1,4 +1,5 @@
 import { ActivePromptSkillNames, StoredActivePromptSkills } from "./activePrompts.ts";
+import { ManagedProviderHostReason } from "./managedProviderHost.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
   AuthOrchestrationOperateScope,
@@ -7,6 +8,7 @@ import {
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
 } from "./auth.ts";
+import { isModelGatewayInstanceId, MODEL_GATEWAY_DRIVER } from "./modelGateway.ts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Duration from "effect/Duration";
@@ -23,6 +25,7 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import { ContextPolicy, ContextRescueOrder } from "./contextPolicy.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 import { UsageModelFilter } from "./usage.ts";
 import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
@@ -51,6 +54,7 @@ import {
 } from "./preview.ts";
 import {
   ProviderInstanceConfig,
+  ProviderEndpointCredentialKind,
   ProviderInstanceId,
   ProviderDriverKind,
 } from "./providerInstance.ts";
@@ -64,6 +68,49 @@ import {
   SpeechModelUnloadTimeout,
   SpeechPostProcessingPromptSettings,
 } from "./speech.ts";
+
+export const FollowUpBehavior = Schema.Literals(["queue", "steer", "restart"]);
+export type FollowUpBehavior = typeof FollowUpBehavior.Type;
+const DEFAULT_FOLLOW_UP_BEHAVIOR: FollowUpBehavior = "steer";
+
+const decodeFollowUpBehaviorOption = Schema.decodeUnknownOption(FollowUpBehavior);
+
+export function decodePersistedFollowUpBehavior(
+  followUpBehavior: unknown,
+  followUpBehaviorOverride: unknown,
+): FollowUpBehavior | undefined {
+  return followUpBehavior === "queue" && followUpBehaviorOverride === "restart"
+    ? "restart"
+    : Option.getOrUndefined(decodeFollowUpBehaviorOption(followUpBehavior));
+}
+
+export function encodePersistedFollowUpBehavior(followUpBehavior: FollowUpBehavior) {
+  // Older clients read Queue, which cannot interrupt work.
+  return followUpBehavior === "restart"
+    ? ({ followUpBehavior: "queue", followUpBehaviorOverride: "restart" } as const)
+    : { followUpBehavior };
+}
+
+const ForwardCompatibleFollowUpBehavior = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    FollowUpBehavior,
+    SchemaTransformation.transform<FollowUpBehavior, unknown>({
+      decode: (raw) =>
+        Option.getOrElse(decodeFollowUpBehaviorOption(raw), () => DEFAULT_FOLLOW_UP_BEHAVIOR),
+      encode: (value) => value,
+    }),
+  ),
+  Schema.withDecodingDefault(Effect.succeed(DEFAULT_FOLLOW_UP_BEHAVIOR)),
+);
+const ForwardCompatibleOptionalFollowUpBehavior = Schema.optionalKey(Schema.Unknown).pipe(
+  Schema.decodeTo(
+    Schema.optionalKey(FollowUpBehavior),
+    SchemaTransformation.transformOptional<FollowUpBehavior, unknown>({
+      decode: (raw) => Option.flatMap(raw, decodeFollowUpBehaviorOption),
+      encode: (value) => value,
+    }),
+  ),
+);
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
@@ -80,6 +127,10 @@ export const DEFAULT_SIDEBAR_PROJECT_SORT_ORDER: SidebarProjectSortOrder = "upda
 export const SidebarThreadSortOrder = Schema.Literals(["updated_at", "created_at"]);
 export type SidebarThreadSortOrder = typeof SidebarThreadSortOrder.Type;
 const DEFAULT_SIDEBAR_THREAD_SORT_ORDER: SidebarThreadSortOrder = "updated_at";
+
+export const SidebarMode = Schema.Literals(["code", "chat"]);
+export type SidebarMode = typeof SidebarMode.Type;
+const DEFAULT_SIDEBAR_MODE: SidebarMode = "code";
 
 export const SidebarProjectGroupingMode = Schema.Literals([
   "repository",
@@ -417,7 +468,7 @@ export const VoiceTranscriptionDestination = Schema.Union([
 ]);
 export type VoiceTranscriptionDestination = typeof VoiceTranscriptionDestination.Type;
 
-export const ClientSettingsSchema = Schema.Struct({
+const ClientSettingsRecord = Schema.Struct({
   notificationMode: NotificationMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("off" as const)),
   ),
@@ -537,9 +588,7 @@ export const ClientSettingsSchema = Schema.Struct({
   sendShortcut: Schema.Literals(["enter", "mod-enter-multiline", "mod-enter"]).pipe(
     Schema.withDecodingDefault(Effect.succeed("enter")),
   ),
-  followUpBehavior: Schema.Literals(["queue", "steer"]).pipe(
-    Schema.withDecodingDefault(Effect.succeed("steer")),
-  ),
+  followUpBehavior: ForwardCompatibleFollowUpBehavior,
   sideThreadOpenTarget: SideThreadOpenTarget.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDE_THREAD_OPEN_TARGET)),
   ),
@@ -583,6 +632,13 @@ export const ClientSettingsSchema = Schema.Struct({
   sidebarThreadSortOrder: SidebarThreadSortOrder.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_THREAD_SORT_ORDER)),
   ),
+  sidebarMode: SidebarMode.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_MODE))),
+  primaryChatEnvironmentId: Schema.NullOr(EnvironmentId).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  chatDefaultModelSelection: Schema.NullOr(ModelSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
   timestampFormat: TimestampFormat.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_TIMESTAMP_FORMAT)),
   ),
@@ -625,6 +681,27 @@ export const ClientSettingsSchema = Schema.Struct({
   // KaTeX out of the render path entirely.
   mathRenderingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
+
+export const ClientSettingsSchema = ClientSettingsRecord.mapFields((fields) => ({
+  ...fields,
+  followUpBehaviorOverride: Schema.optionalKey(Schema.Unknown),
+})).pipe(
+  Schema.decodeTo(
+    Schema.toType(ClientSettingsRecord),
+    SchemaTransformation.transform({
+      decode: ({ followUpBehavior, followUpBehaviorOverride, ...settings }) => ({
+        ...settings,
+        followUpBehavior:
+          decodePersistedFollowUpBehavior(followUpBehavior, followUpBehaviorOverride) ??
+          DEFAULT_FOLLOW_UP_BEHAVIOR,
+      }),
+      encode: ({ followUpBehavior, ...settings }) => ({
+        ...settings,
+        ...encodePersistedFollowUpBehavior(followUpBehavior),
+      }),
+    }),
+  ),
+);
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 
 export const DEFAULT_CLIENT_SETTINGS: ClientSettings = Schema.decodeSync(ClientSettingsSchema)({});
@@ -728,8 +805,24 @@ export function makeProviderSettingsSchema<const Fields extends Schema.Struct.Fi
   );
 }
 
+const providerEndpointFields = {
+  endpointUrl: Schema.optionalKey(Schema.String).annotateKey({
+    providerSettingsForm: { hidden: true },
+  }),
+  endpointCredentialKind: Schema.optionalKey(ProviderEndpointCredentialKind).annotateKey({
+    providerSettingsForm: { hidden: true },
+  }),
+  endpointCredential: secretSetting(
+    Schema.optionalKey(Schema.RedactedFromValue(Schema.String)),
+  ).annotateKey({ providerSettingsForm: { hidden: true } }),
+  ignoreMachineProviderVariables: Schema.optionalKey(Schema.Boolean).annotateKey({
+    providerSettingsForm: { hidden: true },
+  }),
+};
+
 export const CodexSettings = makeProviderSettingsSchema(
   {
+    ...providerEndpointFields,
     setupMode: Schema.optionalKey(Schema.Literals(["managed", "existing"])).pipe(
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
@@ -809,6 +902,7 @@ const InstanceIdleCompaction = Schema.Literals(
 
 export const ClaudeSettings = makeProviderSettingsSchema(
   {
+    ...providerEndpointFields,
     enabled: Schema.Boolean.pipe(
       Schema.withDecodingDefault(Effect.succeed(true)),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
@@ -1300,9 +1394,17 @@ export const ProjectProviderInstanceOverride = Schema.Struct({
 });
 export type ProjectProviderInstanceOverride = typeof ProjectProviderInstanceOverride.Type;
 
+export const ProjectContextDefaults = Schema.Struct({
+  contextPolicy: Schema.optionalKey(ContextPolicy),
+  contextPolicyRevision: Schema.optionalKey(TrimmedNonEmptyString),
+  contextRescueOrder: Schema.optionalKey(ContextRescueOrder),
+  contextRescueOrderRevision: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
 /** Absent keys inherit; null is a value for nullable settings.
  * providerInstances overrides fields per instance; other keys replace the whole setting. */
 export const ProjectSettingsOverrides = Schema.Struct({
+  ...ProjectContextDefaults.fields,
   worktreeCleanup: Schema.optionalKey(WorktreeCleanup),
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
@@ -1334,7 +1436,10 @@ export const ProjectSettingsOverrides = Schema.Struct({
   providerInstances: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, ProjectProviderInstanceOverride),
   ),
-} satisfies Record<ProjectScopedServerSettingKey | "providerInstances", unknown>);
+} satisfies Record<
+  ProjectScopedServerSettingKey | keyof typeof ProjectContextDefaults.fields | "providerInstances",
+  unknown
+>);
 export type ProjectSettingsOverrides = typeof ProjectSettingsOverrides.Type;
 
 // Whole-entry writers must round-trip unknown keys; keep the type closed to catch misspellings.
@@ -1473,6 +1578,7 @@ export const WsurfPreviewHostSettings = Schema.Struct({
 export type WsurfPreviewHostSettings = typeof WsurfPreviewHostSettings.Type;
 
 export const ServerSettings = Schema.Struct({
+  wsConnectUrl: ForwardCompatibleOptional(Schema.NullOr(Schema.String)),
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   providerModelPreferences: Schema.NullOr(ProviderModelPreferences).pipe(
@@ -1734,6 +1840,9 @@ export const ServerSettings = Schema.Struct({
 
   /** Sent by the Usage tab with each summary request to this environment; edit in settings.json. Invalid values are ignored. */
   usageModelFilter: ForwardCompatibleOptional(UsageModelFilter),
+
+  /** Whether this environment appears in Chat mode and accepts new chats. Default on for existing users and older servers. */
+  offerChat: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -1749,9 +1858,19 @@ export const providerInstanceConfigEnabledFlag = (config: unknown): boolean | un
 
 // Must match each driver's enabled decoding default.
 const DEFAULT_DISABLED_PROVIDER_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set(
-  ["cursor", "grok", "fx", "kiro", "muse", "pi", "omp", "opencode", "antigravity", "omlx"].map(
-    (driver) => ProviderDriverKind.make(driver),
-  ),
+  [
+    "cursor",
+    "grok",
+    "fx",
+    "kiro",
+    "muse",
+    "pi",
+    "piDurable",
+    "omp",
+    "opencode",
+    "antigravity",
+    "omlx",
+  ].map((driver) => ProviderDriverKind.make(driver)),
 );
 
 const DEFAULT_ENABLED_DEFAULT_INSTANCES: ReadonlySet<ProviderInstanceId> = new Set(
@@ -1783,10 +1902,20 @@ export const resolveProjectProviderInstanceEnabled = (
     projectId === null
       ? undefined
       : settings.projectSettingsOverrides[projectId]?.providerInstances?.[instanceId]?.enabled;
-  if (override !== undefined) return override;
   const instanceConfig = Object.hasOwn(settings.providerInstances, instanceId)
     ? settings.providerInstances[instanceId]
     : undefined;
+  if (
+    isModelGatewayInstanceId(instanceId) &&
+    (instanceConfig?.driver !== MODEL_GATEWAY_DRIVER ||
+      !resolveProviderInstanceEnabled(instanceConfig))
+  )
+    return false;
+  if (override !== undefined) {
+    return instanceConfig?.driver === "piDurable"
+      ? override && resolveProviderInstanceEnabled(instanceConfig)
+      : override;
+  }
   return instanceConfig !== undefined
     ? resolveProviderInstanceEnabled(instanceConfig)
     : isUnconfiguredDefaultInstanceEnabled(instanceId);
@@ -1866,9 +1995,14 @@ export const ServerSettingsOperation = Schema.Literals([
   "normalize",
   "check-exists",
   "create-provider-instance",
+  "write-provider-endpoint",
+  "write-gateway-provider",
+  "gateway-preset-not-found",
+  "gateway-key-already-configured",
   "read-file",
   "read-provider-history",
   "read-project-settings",
+  "write-project-context-defaults",
   "read-secret",
   "remove-secret",
   "remove-stale-secret",
@@ -1891,16 +2025,33 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
     settingsPath: Schema.String,
     operation: ServerSettingsOperation,
     providerInstanceId: Schema.optional(Schema.String),
+    projectId: Schema.optional(ProjectId),
     environmentVariable: Schema.optional(Schema.String),
     /** For `write-managed-setting`: the locked dot path and who manages it. */
     managedSetting: Schema.optional(Schema.String),
     managedBy: Schema.optional(Schema.String),
     /** For `use-disallowed-provider`: the provider's name as users know it. */
     providerLabel: Schema.optional(Schema.String),
+    managedHostReason: ForwardCompatibleOptional(ManagedProviderHostReason),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
+    if (this.operation === "write-provider-endpoint") {
+      return "Set an HTTP or HTTPS base URL without credentials, a query, or a fragment, and enter a valid endpoint credential if one is needed.";
+    }
+    if (this.managedHostReason === "development-disabled") {
+      return "Pi Durable is unavailable on this server.";
+    }
+    if (this.managedHostReason === "unsupported-platform") {
+      return "Pi Durable is unavailable on this platform.";
+    }
+    if (this.managedHostReason === "instance-host-must-stop") {
+      return "Stop the Pi Durable host before removing its provider instance.";
+    }
+    if (this.managedHostReason === "instance-recovery-required") {
+      return "Resolve the agent's recovery before removing this provider.";
+    }
     if (this.operation === "write-managed-setting") {
       return `${this.managedSetting ?? "This setting"} is managed by ${this.managedBy ?? "your organization"} and cannot be changed.`;
     }
@@ -1909,6 +2060,9 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
         this.managedBy,
         this.providerLabel ?? this.providerInstanceId ?? "this",
       );
+    }
+    if (this.operation === "write-project-context-defaults") {
+      return `Project ${this.projectId} was not found.`;
     }
     const provider =
       this.providerInstanceId === undefined ? "" : ` for provider ${this.providerInstanceId}`;
@@ -1930,6 +2084,11 @@ const ModelSelectionPatch = Schema.Struct({
   instanceId: Schema.optionalKey(ProviderInstanceId),
   model: Schema.optionalKey(TrimmedNonEmptyString),
   options: Schema.optionalKey(ProviderOptionSelections),
+});
+
+const ProjectContextDefaultsPatch = Schema.Struct({
+  contextPolicy: Schema.optionalKey(Schema.NullOr(ContextPolicy)),
+  contextRescueOrder: Schema.optionalKey(Schema.NullOr(ContextRescueOrder)),
 });
 
 export const ServerSettingsPatch = Schema.Struct({
@@ -2031,7 +2190,10 @@ export const ServerSettingsPatch = Schema.Struct({
       Schema.NullOr(
         keepUnknownOverrideKeys(
           Schema.Struct({
-            ...ProjectSettingsOverrides.fields,
+            ...Struct.omit(
+              ProjectSettingsOverrides.fields,
+              Struct.keys(ProjectContextDefaults.fields),
+            ),
             sourceControlWritingStyle: Schema.optionalKey(SourceControlWritingStyleSettings),
             // Stored lists decode leniently; a write is held to the same rules as the environment's.
             defaultActivePromptSkills: Schema.optionalKey(ActivePromptSkillNames),
@@ -2040,6 +2202,8 @@ export const ServerSettingsPatch = Schema.Struct({
       ),
     ),
   ),
+  /** Patches project defaults independently. Null clears a choice, including its revision. */
+  projectContextDefaults: Schema.optionalKey(Schema.Record(ProjectId, ProjectContextDefaultsPatch)),
   enableAgentDeviceAccess: Schema.optionalKey(Schema.Boolean),
   enableDeviceSupport: Schema.optionalKey(Schema.Boolean),
   deviceOnboardingCompleted: Schema.optionalKey(Schema.Boolean),
@@ -2134,6 +2298,8 @@ export const ServerSettingsPatch = Schema.Struct({
   usageModelAliases: Schema.optionalKey(
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(TrimmedNonEmptyString)),
   ),
+
+  offerChat: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
@@ -2241,7 +2407,7 @@ export const ClientSettingsPatch = Schema.Struct({
   pullRequestLinksOpenInApp: Schema.optionalKey(Schema.Boolean),
   composerRichTextEnabled: Schema.optionalKey(Schema.Boolean),
   sendShortcut: Schema.optionalKey(Schema.Literals(["enter", "mod-enter-multiline", "mod-enter"])),
-  followUpBehavior: Schema.optionalKey(Schema.Literals(["queue", "steer"])),
+  followUpBehavior: ForwardCompatibleOptionalFollowUpBehavior,
   sideThreadOpenTarget: Schema.optionalKey(SideThreadOpenTarget),
   proactivePanelsEnabled: Schema.optionalKey(Schema.Boolean),
   showSkillsInSlashMenu: Schema.optionalKey(Schema.Boolean),
@@ -2262,6 +2428,9 @@ export const ClientSettingsPatch = Schema.Struct({
   ),
   sidebarProjectSortOrder: Schema.optionalKey(SidebarProjectSortOrder),
   sidebarThreadSortOrder: Schema.optionalKey(SidebarThreadSortOrder),
+  sidebarMode: Schema.optionalKey(SidebarMode),
+  primaryChatEnvironmentId: Schema.optionalKey(Schema.NullOr(EnvironmentId)),
+  chatDefaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   timestampFormat: Schema.optionalKey(TimestampFormat),
   voiceMicrophone: Schema.optionalKey(Schema.String),
   voiceMicrophones: Schema.optionalKey(Schema.Array(VoiceMicrophoneEntry)),

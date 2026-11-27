@@ -1,3 +1,7 @@
+import {
+  managedHostPresentation,
+  showsPiDurableInstance,
+} from "@t3tools/client-runtime/managed-provider-host";
 import type {
   ServerProvider,
   ServerProviderVersionAdvisory,
@@ -27,12 +31,14 @@ export const PROVIDER_STATUS_STYLES = {
 
 export type ProviderStatusKey = keyof typeof PROVIDER_STATUS_STYLES;
 
-/** The server names a custom endpoint in English; other auth labels are product or plan names. */
 export function providerAuthLabel(
   auth: Pick<ServerProvider["auth"], "label" | "type">,
   resolve: MessageResolver = m,
 ): string | undefined {
   if (auth.type === "customEndpoint") return resolve(msg("Custom API endpoint"));
+  if (auth.type === "instanceEndpoint") return resolve(msg("Uses the instance's credential"));
+  if (auth.type === "endpointHomeSignIn")
+    return resolve(msg("Uses sign-in from the Claude config folder"));
   return auth.label ?? auth.type;
 }
 
@@ -50,8 +56,28 @@ function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
   );
 }
 
+function managedHostStatusKey(host: NonNullable<ServerProvider["managedHost"]>): ProviderStatusKey {
+  if (
+    host.recovery?.state === "blocked" ||
+    host.phase === "recovery-required" ||
+    host.phase === "unavailable"
+  ) {
+    return "error";
+  }
+  return "warning";
+}
+
 export function getProviderStatusKey(provider: ServerProvider | undefined): ProviderStatusKey {
-  if (provider && !provider.enabled) return "disabled";
+  if (provider && !provider.enabled) {
+    return showsPiDurableInstance(false, provider) && provider.managedHost !== undefined
+      ? managedHostStatusKey(provider.managedHost)
+      : "disabled";
+  }
+  if (provider?.status === "ready" && provider.startAvailability === "unavailable") {
+    return provider.managedHost !== undefined
+      ? managedHostStatusKey(provider.managedHost)
+      : "warning";
+  }
   if (provider && isAntigravitySignInUnchecked(provider)) return "neutral";
   return provider?.status ?? "warning";
 }
@@ -69,11 +95,38 @@ export function getProviderSummary(
     };
   }
   if (!provider.enabled || provider.status === "disabled") {
+    if (showsPiDurableInstance(false, provider) && provider.managedHost !== undefined) {
+      const host = managedHostPresentation(provider.managedHost, provider.enabled, resolve);
+      return {
+        headline: host.status,
+        detail: host.reason ?? host.queue ?? provider.message ?? null,
+      };
+    }
     return {
       headline: resolve(msg("Disabled", { $context: "provider status" })),
       detail:
         provider.message ??
         resolve(msg("This provider is installed but disabled for new sessions in T3 Code.")),
+    };
+  }
+  if (
+    provider.status === "ready" &&
+    provider.startAvailability === "unavailable" &&
+    provider.managedHost !== undefined
+  ) {
+    const host = managedHostPresentation(provider.managedHost, provider.enabled, resolve);
+    return { headline: host.status, detail: host.reason ?? host.queue };
+  }
+  // A managed host has no CLI to find; it says itself why it cannot run.
+  if (!provider.installed && provider.managedHost !== undefined) {
+    const host = managedHostPresentation(provider.managedHost, provider.enabled, resolve);
+    const preferHostDetail =
+      provider.managedHost.recovery !== undefined || provider.managedHost.queueHeld === true;
+    return {
+      headline: host.status,
+      detail: preferHostDetail
+        ? (host.reason ?? host.queue ?? provider.message ?? null)
+        : (provider.message ?? host.reason ?? host.queue),
     };
   }
   if (!provider.installed) {
@@ -120,8 +173,12 @@ export function getProviderSummary(
       detail: provider.message ?? null,
     };
   }
+  const endpointAuth =
+    provider.auth.type === "instanceEndpoint" || provider.auth.type === "endpointHomeSignIn";
   return {
-    headline: resolve(msg("Available", { $context: "provider status" })),
+    headline:
+      (endpointAuth ? providerAuthLabel(provider.auth, resolve) : undefined) ??
+      resolve(msg("Available", { $context: "provider status" })),
     detail: provider.message ?? null,
   };
 }

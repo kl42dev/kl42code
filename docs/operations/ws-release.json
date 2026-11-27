@@ -15,8 +15,8 @@
     "baseVersion": "0.1.12",
     "baselineDate": "20261121",
     "series": 900011,
-    "nextRevision": 1,
-    "nextVersion": "0.1.12-nightly.20261121.ws-900011.1"
+    "nextRevision": 2,
+    "nextVersion": "0.1.12-nightly.20261121.ws-900011.2"
   },
   "legacyRelease": "0.1.8-nightly.20261109.900002",
   "automaticFeedEnabled": false,

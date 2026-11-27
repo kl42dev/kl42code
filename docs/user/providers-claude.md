@@ -37,9 +37,6 @@ threads can switch only between Claude instances with the same config directory.
 Separate account directories stay isolated, including their local conversation
 state. Claude does not have Codex's shared-home and shadow-home arrangement.
 
-For presets that differ only in API keys or endpoints, use the instance's
-**Environment variables**. Variable assignments do not belong in **Launch arguments**.
-
 File paths in the `--settings` and `--append-system-prompt-file` launch arguments
 can start with `~` for the home directory of the machine running T3 Code. Any
 other relative path is read from the thread's project folder, or its worktree.
@@ -47,6 +44,37 @@ other relative path is read from the thread's project folder, or its worktree.
 Claude Code's verbose mode can stay enabled when you use Claude for text generation, including
 thread titles, branch names, commit messages, and pull request descriptions. On a remote connection,
 T3 Code uses the Claude configuration on the connected server.
+
+## Use a custom API endpoint
+
+Open a Claude instance in **Settings > Providers**, then edit its **Endpoint**.
+Enter an Anthropic-compatible base URL and choose the credential the endpoint
+expects, an API key or a bearer token. T3 Code stores the credential on the
+selected server. The effective endpoint line shows the hostname and which
+settings supplied it.
+
+Enable **Ignore the machine's provider variables** if the server starts T3 Code
+with Anthropic or router variables that this instance should skip. The Claude
+config folder and variables you set on the instance still apply. The endpoint
+shows a warning if a wider setting takes precedence.
+
+The next Claude session uses the saved settings. **Clear credential** keeps the
+URL. **Clear endpoint** removes the URL and its credential so Claude uses its
+usual routing with the current isolation setting.
+
+## Use Kimi or GLM with Claude Code
+
+In **Settings > Providers**, choose the environment that runs Claude Code and
+select **Add gateway preset**. Choose Claude Code and Kimi or GLM. Enter the
+vendor's coding plan key if needed, then add the preset and select it in the
+model picker. The preset uses text and tools with the vendor's default
+reasoning. Images and app-generated text such as review guides are unavailable.
+
+T3 Code stores one key per vendor on the selected environment. An agent with
+full access on that machine can reach the keys. Clearing a vendor's key stops
+all of its presets there. Removing a preset keeps its thread history and the
+shared key. After removing the vendor's last preset, you can still choose
+**Clear key** under that vendor in **Gateway presets**.
 
 ## Compact long conversations
 
@@ -143,18 +171,9 @@ doesn't support it in WSL.
 ## OpenRouter
 
 Create a Claude instance with its own config directory, such as
-`~/.claude_openrouter`, and keep **Binary path** set to `claude`. In that instance's
-**Environment variables**, use:
-
-| Variable               | Value                                     |
-| ---------------------- | ----------------------------------------- |
-| `ANTHROPIC_BASE_URL`   | `https://openrouter.ai/api`               |
-| `ANTHROPIC_AUTH_TOKEN` | Your OpenRouter API key, marked Sensitive |
-| `ANTHROPIC_API_KEY`    | An explicitly empty value                 |
-
-If that Claude config directory has a cached Anthropic login, run `/logout` in a
-Claude Code session using that directory before starting the router setup. Cached
-login credentials can conflict with the router token.
+`~/.claude_openrouter`, and keep **Binary path** set to `claude`. In **Endpoint**,
+use `https://openrouter.ai/api` as the base URL and save your OpenRouter API key
+as a **Bearer token**.
 
 Select the model you want in T3 Code. For an OpenRouter model outside the built-in
 list, open that Claude instance in **Settings > Providers** and add its full model
@@ -170,7 +189,7 @@ requirements, use the
 ## Other routers
 
 A local router uses an ordinary Claude provider instance. Give it a separate
-config directory and put the router's endpoint and credential variables in that
-instance's **Environment variables**. The router must run where the environment
+config directory and set the router's URL and credential in the instance's
+**Endpoint** settings. The router must run where the environment
 can reach it. Follow the [Claude Code Router instructions](https://github.com/musistudio/claude-code-router)
 for its installation and routing configuration.

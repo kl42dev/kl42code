@@ -1,5 +1,8 @@
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  knownProviderFailureMessage,
+  makeProviderFailure,
+} from "@t3tools/provider-core/server/failure";
 import {
   makeProviderTextDeltaCoalescer,
   type ProviderTextDeltaUpdate,
@@ -7,16 +10,25 @@ import {
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ChatAttachmentId,
   CommandId,
   CheckpointId,
+  CheckpointScopeId,
   CodexSettings,
+  type ContextPolicyCapability,
+  type ContextPolicySnapshot,
   EnvironmentId,
   MessageId,
   type ModelSelection,
   NodeId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2CheckpointScope,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
+  type OrchestrationV2Run,
+  type OrchestrationV2RunAttempt,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
@@ -27,11 +39,13 @@ import {
   ProviderSetupError,
   ProviderThreadId,
   ProviderTurnId,
+  resolveContextPolicy,
   RunAttemptId,
   RunId,
   ThreadId,
   TurnItemId,
   type ServerProviderModel,
+  type ThreadContextPolicy,
 } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as CodexClient from "effect-codex-app-server/client";
@@ -46,7 +60,8 @@ import * as Predicate from "effect/Predicate";
 import * as FileSystem from "effect/FileSystem";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
-import { resolveAttachmentPathById } from "../../attachmentStore.ts";
+import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
+import { codexAppServerArgs, resolveCodexLaunchArgs } from "../../provider/codexLaunchArgs.ts";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
@@ -54,6 +69,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as Sink from "effect/Sink";
 import * as Stdio from "effect/Stdio";
@@ -69,9 +85,21 @@ import packageJson from "../../../package.json" with { type: "json" };
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ActivePrompts from "../../provider/ActivePrompts.ts";
+import * as McpAppModelContext from "../../mcpApps/McpAppModelContext.ts";
+import * as PreviewAgentActivity from "../../preview/PreviewAgentActivity.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as CheckpointService from "../CheckpointService.ts";
 import * as EffectWorker from "../EffectWorker.ts";
+import * as EventSink from "../EventSink.ts";
 import * as Orchestrator from "../Orchestrator.ts";
+import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
+import * as RunExecutionService from "../RunExecutionService.ts";
+import * as RunFinalizationService from "../RunFinalizationService.ts";
+import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
+import * as TurnItemPositionStore from "../TurnItemPositionStore.ts";
 import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
@@ -368,6 +396,7 @@ describe("CodexAdapterV2 Library projection", () => {
   const makeLibraryAdapter = (
     configuredAt: (cwd: unknown) => ReadonlyArray<string> = () => [],
     inventoryIdentity: Effect.Effect<string> = Effect.succeed(""),
+    settings = DEFAULT_CODEX_SETTINGS,
   ) =>
     Effect.gen(function* () {
       const requests: Array<{ server: number; method: string; params: unknown }> = [];
@@ -448,7 +477,7 @@ describe("CodexAdapterV2 Library projection", () => {
       };
       const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
         instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
-        settings: DEFAULT_CODEX_SETTINGS,
+        settings,
         environment: {},
         clientFactory: {
           open: () =>
@@ -496,6 +525,51 @@ describe("CodexAdapterV2 Library projection", () => {
       return { adapter, requests, closed };
     });
 
+  it.effect.each([
+    { endpointUrl: "https://gateway.example/v1", modelProvider: "t3_instance_endpoint" },
+    { endpointUrl: "https://gateway.example/v1?query=yes", modelProvider: undefined },
+  ])(
+    "uses the same endpoint for Codex launch and thread creation ($endpointUrl)",
+    ({ endpointUrl, modelProvider }) =>
+      Effect.gen(function* () {
+        const settings = { ...DEFAULT_CODEX_SETTINGS, endpointUrl };
+        const { adapter, requests } = yield* makeLibraryAdapter(undefined, undefined, settings);
+        const threadId = ThreadId.make("thread-endpoint");
+        const policy = {
+          threadId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        };
+        const runtime = yield* adapter.openSession({
+          ...policy,
+          providerSessionId: ProviderSessionId.make("provider-session-endpoint"),
+        });
+        yield* runtime.ensureThread(policy);
+        const request = requests.find(({ method }) => method === "thread/start");
+        assert.isDefined(request);
+        const params = request?.params;
+        const actual = Predicate.hasProperty(params, "modelProvider")
+          ? params.modelProvider
+          : undefined;
+        const argv = codexAppServerArgs(resolveCodexLaunchArgs("", {}, settings));
+        assert.equal(
+          argv.includes('model_provider="t3_instance_endpoint"'),
+          modelProvider !== undefined,
+        );
+        assert.equal(actual, modelProvider);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("applies each projection on its own app-server without touching native config", () =>
     Effect.gen(function* () {
       let account = "account-a";
@@ -512,6 +586,10 @@ describe("CodexAdapterV2 Library projection", () => {
         providerSessionId: ProviderSessionId.make("provider-session-library"),
         modelSelection: CODEX_TEST_MODEL_SELECTION,
         runtimePolicy: libraryPolicy("k1"),
+        observeConfiguredThreadTools:
+          ({ facts }) =>
+          () =>
+            facts,
       });
       yield* runtime.ensureThread({
         threadId: libraryThread,
@@ -533,7 +611,13 @@ describe("CodexAdapterV2 Library projection", () => {
         (yield* adapter.readCapabilityInventory!("/another-cwd")).mcp.coverage,
         "unknown",
       );
+      const cwd = CODEX_TEST_RUNTIME_POLICY.cwd!;
+      assert.deepEqual((yield* adapter.peekThreadToolsConfigured!(cwd))?.mcp?.servers, [
+        { ordinal: 1, state: "configured", source: "unknown", name: "user-server" },
+      ]);
+      assert.isUndefined(yield* adapter.peekThreadToolsConfigured!("/another-cwd"));
       account = "account-b";
+      assert.isUndefined(yield* adapter.peekThreadToolsConfigured!(cwd));
       assert.equal(
         (yield* adapter.readCapabilityInventory!(CODEX_TEST_RUNTIME_POLICY.cwd!)).mcp.coverage,
         "unknown",
@@ -818,6 +902,12 @@ describe("CodexAdapterV2 native protocol logging", () => {
         ["thread-1", "thread-1", "thread-2", "thread-2", "thread-2", "thread-2", null],
       );
 
+      const imageUrlBytes = Buffer.from("codex-url-canary-bytes");
+      const imageUrlCanary = imageUrlBytes.toString("base64");
+      const nestedImageBytes = Buffer.from("codex-nested-canary-bytes");
+      const nestedImageCanary = nestedImageBytes.toString("base64");
+      const generatedImageBytes = Buffer.from("codex-generated-canary-bytes");
+      const generatedImageCanary = generatedImageBytes.toString("base64");
       yield* protocolLogger({
         direction: "incoming",
         stage: "decoded",
@@ -828,6 +918,30 @@ describe("CodexAdapterV2 native protocol logging", () => {
             id: "evt-1",
             http_headers: { Authorization: "Bearer secret-codex-token" },
             usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+            input: [{ type: "image", url: `data:image/png;base64,${imageUrlCanary}` }],
+            nestedJson: JSON.stringify({
+              Authorization: "Bearer secret-nested-token",
+              image: { type: "image", mimeType: "image/png", data: nestedImageCanary },
+            }),
+          },
+        },
+      });
+      yield* protocolLogger({
+        direction: "incoming",
+        stage: "decoded",
+        payload: {
+          method: "item/completed",
+          params: {
+            threadId: "native-1",
+            turnId: "turn-1",
+            item: {
+              type: "imageGeneration",
+              id: "img-gen-1",
+              status: "completed",
+              result: generatedImageCanary,
+              revisedPrompt: "A synthetic generated image",
+              savedPath: "/tmp/img-gen-1.png",
+            },
           },
         },
       });
@@ -838,8 +952,15 @@ describe("CodexAdapterV2 native protocol logging", () => {
           '{"method":"thread/event","params":{"http_headers":{"Authorization":"Bearer secret-codex-token"}}}\n',
       });
 
-      assert.equal(writes.length, 1);
+      assert.equal(writes.length, 2);
       assert.equal(writes[0]?.threadId, threadId);
+      assert.equal(writes[1]?.threadId, threadId);
+      const serializedWrites = JSON.stringify(writes);
+      assert.notInclude(serializedWrites, "secret-codex-token");
+      assert.notInclude(serializedWrites, "secret-nested-token");
+      assert.notInclude(serializedWrites, imageUrlCanary);
+      assert.notInclude(serializedWrites, nestedImageCanary);
+      assert.notInclude(serializedWrites, generatedImageCanary);
       assert.deepEqual(writes[0]?.event, {
         provider: "codex",
         protocol: "codex.app-server",
@@ -855,6 +976,51 @@ describe("CodexAdapterV2 native protocol logging", () => {
               id: "evt-1",
               http_headers: { Authorization: "[REDACTED]" },
               usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+              input: [
+                {
+                  type: "image",
+                  url: {
+                    omittedMedia: true,
+                    mimeType: "image/png",
+                    approxBytes: imageUrlBytes.byteLength,
+                  },
+                },
+              ],
+              nestedJson: JSON.stringify({
+                Authorization: "[REDACTED]",
+                image: {
+                  type: "image",
+                  mimeType: "image/png",
+                  omittedMedia: true,
+                  approxBytes: nestedImageBytes.byteLength,
+                },
+              }),
+            },
+          },
+        },
+      });
+      assert.deepEqual(writes[1]?.event, {
+        provider: "codex",
+        protocol: "codex.app-server",
+        kind: "protocol",
+        providerSessionId,
+        event: {
+          direction: "incoming",
+          stage: "decoded",
+          payload: {
+            method: "item/completed",
+            params: {
+              threadId: "native-1",
+              turnId: "turn-1",
+              item: {
+                type: "imageGeneration",
+                id: "img-gen-1",
+                status: "completed",
+                revisedPrompt: "A synthetic generated image",
+                savedPath: "/tmp/img-gen-1.png",
+                omittedMedia: true,
+                approxBytes: generatedImageBytes.byteLength,
+              },
             },
           },
         },
@@ -1114,11 +1280,74 @@ function makeCodexReplayTurn(input: {
   };
 }
 
+function codexUsageUpdate(
+  threadId: string,
+  turnId: string,
+  requests: number,
+): CodexReplay.CodexAppServerReplayEntry {
+  const last = {
+    totalTokens: 15,
+    inputTokens: 10,
+    cachedInputTokens: 2,
+    outputTokens: 5,
+    reasoningOutputTokens: 1,
+  };
+  return {
+    type: "emit_inbound",
+    frame: {
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId,
+        turnId,
+        tokenUsage: {
+          total: {
+            totalTokens: last.totalTokens * requests,
+            inputTokens: last.inputTokens * requests,
+            cachedInputTokens: last.cachedInputTokens * requests,
+            outputTokens: last.outputTokens * requests,
+            reasoningOutputTokens: last.reasoningOutputTokens * requests,
+          },
+          last,
+          modelContextWindow: 200_000,
+        },
+      },
+    },
+  };
+}
+
+function codexSettingsUpdate(
+  threadId: string,
+  model: string,
+  serviceTier: string,
+): CodexReplay.CodexAppServerReplayEntry {
+  return {
+    type: "emit_inbound",
+    frame: {
+      method: "thread/settings/updated",
+      params: {
+        threadId,
+        threadSettings: {
+          model,
+          effort: "low",
+          serviceTier,
+          modelProvider: "openai",
+          cwd: "/workspace",
+          approvalPolicy: "never",
+          approvalsReviewer: "auto_review",
+          collaborationMode: { mode: "default", settings: { model } },
+          sandboxPolicy: { type: "dangerFullAccess" },
+        },
+      },
+    },
+  };
+}
+
 function codexReplayPreamble(input: {
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
   readonly prompt: string;
   readonly sentPrompt?: string;
+  readonly sentInput?: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>;
   readonly effort?: string;
   readonly turnPolicy?: Pick<
     typeof CodexClient.V2TurnStartParams.Type,
@@ -1215,7 +1444,7 @@ function codexReplayPreamble(input: {
         method: "turn/start",
         params: {
           threadId: input.nativeThreadId,
-          input: [{ type: "text", text: input.sentPrompt ?? input.prompt }],
+          input: input.sentInput ?? [{ type: "text", text: input.sentPrompt ?? input.prompt }],
           cwd: "/workspace",
           model: "gpt-5.4",
           approvalPolicy: "never",
@@ -1375,6 +1604,1542 @@ function withReplayRequestId(
     ? { ...entry, frame: { ...entry.frame, id } }
     : entry;
 }
+
+describe("CodexAdapterV2 native thread context policy", () => {
+  const capability = {
+    mode: "native",
+    thresholds: 1,
+    canDisableRoutine: false,
+    scope: "thread",
+    applies: "nextSession",
+  } as const satisfies ContextPolicyCapability;
+  const generation = "context-policy-generation";
+  const fixtureVersion = "0.999.1";
+  const testLayer = Layer.mergeAll(
+    IdAllocator.layer,
+    McpProviderSessions.layer,
+    NodeServices.layer,
+    NodeCrypto.layer,
+  );
+  const threshold = (value: number): ThreadContextPolicy => ({
+    mode: "threshold",
+    at: { unit: "tokens", value },
+  });
+  const halfWindow = {
+    mode: "threshold",
+    at: { unit: "windowShare", basisPoints: 5_000 },
+  } as const;
+  const admitted = (
+    revision: string,
+    policy: ThreadContextPolicy | undefined,
+    windowTokens?: number,
+    modelSelection: ModelSelection = CODEX_TEST_MODEL_SELECTION,
+  ): ContextPolicySnapshot => ({
+    key:
+      policy === undefined
+        ? { source: "baseline" }
+        : { source: "thread", revision: CommandId.make(revision) },
+    threadRevision: CommandId.make(revision),
+    basis: { modelSelection, ...(windowTokens === undefined ? {} : { windowTokens }) },
+    ...(policy === undefined ? {} : { policy }),
+    capability,
+    resolution: resolveContextPolicy({ policy, capability, windowTokens, sessionQualified: true }),
+  });
+
+  const openFixture = Effect.fn("CodexContextPolicyTest.openFixture")(function* (
+    version = fixtureVersion,
+  ) {
+    const inbound = yield* Queue.unbounded<Uint8Array>();
+    const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+    const baseLimit = 99_000;
+    const nativeThreads = new Map<string, { readonly config: Record<string, unknown> }>();
+    const requests: Array<{ readonly method: string; readonly params: Record<string, unknown> }> =
+      [];
+    let nextThread = 0;
+    let nextTurn = 0;
+    let busy = false;
+    let wrongResumeId = false;
+    let failResume = false;
+    let resumeModelOverride: string | undefined;
+    let failUnsubscribe = false;
+    let heldUnsubscribe: Deferred.Deferred<string> | undefined;
+    let heldClose: Deferred.Deferred<string> | undefined;
+    let heldResourceRead: Deferred.Deferred<number> | undefined;
+    let heldResourceNotFound:
+      | Deferred.Deferred<{ readonly id: number; readonly threadId: string }>
+      | undefined;
+    const emit = (frame: unknown) =>
+      Queue.offer(inbound, new TextEncoder().encode(JSON.stringify(frame) + "\n"));
+    const client = yield* CodexClient.make(
+      Stdio.make({
+        args: Effect.succeed([]),
+        stdin: Stream.fromQueue(inbound),
+        stdout: () =>
+          Sink.forEach((chunk: string | Uint8Array) =>
+            Effect.gen(function* () {
+              const { id, method, params } = JSON.parse(
+                typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
+              ) as { id?: number; method: string; params: Record<string, unknown> };
+              if (id === undefined) return;
+              requests.push({ method, params });
+              const threadId = String(params.threadId);
+              switch (method) {
+                case "initialize":
+                  yield* emit({
+                    id,
+                    result: {
+                      userAgent: `fixture/${version}`,
+                      codexHome: "/tmp/fake-codex",
+                      platformFamily: "unix",
+                      platformOs: "macos",
+                    },
+                  });
+                  return;
+                case "config/read":
+                  yield* emit({
+                    id,
+                    result: {
+                      config: {
+                        model_auto_compact_token_limit: baseLimit,
+                        mcp_servers: { example: { command: "fixture-mcp" } },
+                      },
+                      origins: {},
+                    },
+                  });
+                  return;
+                case "thread/read":
+                case "thread/start":
+                case "thread/fork":
+                case "thread/resume": {
+                  if (method === "thread/resume" && failResume) {
+                    failResume = false;
+                    yield* emit({ id, error: { code: -32603, message: "fixture resume failure" } });
+                    return;
+                  }
+                  const current = method === "thread/read" || method === "thread/resume";
+                  const nativeId = current ? threadId : `policy-native-${++nextThread}`;
+                  const loaded = nativeThreads.has(nativeId);
+                  const status = loaded
+                    ? busy
+                      ? { type: "active", activeFlags: [] }
+                      : { type: "idle" }
+                    : { type: "notLoaded" };
+                  if (method !== "thread/read" && !loaded) {
+                    nativeThreads.set(nativeId, {
+                      config: params.config as Record<string, unknown>,
+                    });
+                  }
+                  yield* emit({
+                    id,
+                    result: {
+                      thread: {
+                        id:
+                          method === "thread/resume" && wrongResumeId
+                            ? "different-native-thread"
+                            : nativeId,
+                        sessionId: nativeId,
+                        projectId: null,
+                        forkedFromId: method === "thread/fork" ? threadId : null,
+                        preview: "",
+                        ephemeral: false,
+                        modelProvider: "openai",
+                        createdAt: 1782622440,
+                        updatedAt: 1782622440,
+                        status,
+                        path: `/tmp/${nativeId}.jsonl`,
+                        cwd: "/workspace",
+                        cliVersion: version,
+                        source: "vscode",
+                        threadSource: null,
+                        agentNickname: null,
+                        agentRole: null,
+                        gitInfo: null,
+                        name: null,
+                        turns: [],
+                      },
+                      model:
+                        method === "thread/resume" && resumeModelOverride !== undefined
+                          ? resumeModelOverride
+                          : (params.model ?? "gpt-5.4"),
+                      modelProvider: "openai",
+                      cwd: "/workspace",
+                      approvalPolicy: "never",
+                      approvalsReviewer: "user",
+                      sandbox: { type: "dangerFullAccess" },
+                    },
+                  });
+                  return;
+                }
+                case "thread/unsubscribe":
+                  if (failUnsubscribe) {
+                    failUnsubscribe = false;
+                    yield* emit({
+                      id,
+                      error: { code: -32600, message: `unsubscribe rejected: ${threadId}` },
+                    });
+                    return;
+                  }
+                  if (heldUnsubscribe !== undefined) {
+                    yield* Deferred.succeed(heldUnsubscribe, threadId);
+                    heldUnsubscribe = undefined;
+                    return;
+                  }
+                  nativeThreads.delete(threadId);
+                  yield* emit({ id, result: { status: "unsubscribed" } });
+                  if (heldClose === undefined) {
+                    yield* emit({ method: "thread/closed", params: { threadId } });
+                  } else {
+                    yield* Deferred.succeed(heldClose, threadId);
+                    heldClose = undefined;
+                  }
+                  return;
+                case "mcpServer/resource/read":
+                  if (heldResourceRead !== undefined && nativeThreads.has(threadId)) {
+                    yield* Deferred.succeed(heldResourceRead, id);
+                    heldResourceRead = undefined;
+                    return;
+                  }
+                  if (heldResourceNotFound !== undefined && !nativeThreads.has(threadId)) {
+                    yield* Deferred.succeed(heldResourceNotFound, { id, threadId });
+                    heldResourceNotFound = undefined;
+                    return;
+                  }
+                  yield* emit(
+                    nativeThreads.has(threadId)
+                      ? { id, result: { contents: [] } }
+                      : { id, error: { code: -32600, message: `thread not found: ${threadId}` } },
+                  );
+                  return;
+                case "turn/start":
+                  yield* emit({
+                    id,
+                    result: {
+                      turn: makeCodexReplayTurn({
+                        id: `policy-turn-${++nextTurn}`,
+                        status: "inProgress",
+                      }),
+                    },
+                  });
+                  return;
+                case "thread/name/set":
+                case "thread/compact/start":
+                  yield* emit({ id, result: {} });
+                  return;
+                default:
+                  yield* emit({
+                    id,
+                    error: { code: -32601, message: `Unexpected fixture method: ${method}` },
+                  });
+              }
+            }),
+          ),
+        stderr: () => Sink.drain,
+      }),
+    );
+    const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+      instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+      settings: DEFAULT_CODEX_SETTINGS,
+      environment: {},
+      clientFactory: { open: () => Effect.succeed(client) },
+      digest: yield* Digest.Digest,
+      fileSystem: yield* FileSystem.FileSystem,
+      idAllocator: yield* IdAllocator.IdAllocatorV2,
+      serverConfig: yield* ProviderReplayHarness.makeReplayServerConfig(
+        "codex-context-policy",
+      ).pipe(Effect.orDie),
+      isContextPolicyVersionVerified: (candidate) => candidate === fixtureVersion,
+    });
+    const providerSessionId = ProviderSessionId.make("context-policy-session");
+    const threadId = ThreadId.make("context-policy-first");
+    const runtime = yield* adapter.openSession({
+      threadId,
+      providerSessionId,
+      modelSelection: CODEX_TEST_MODEL_SELECTION,
+      runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      continuationGeneration: generation,
+    });
+    yield* runtime.events.pipe(
+      Stream.runForEach((event) => Queue.offer(events, event)),
+      Effect.forkScoped,
+    );
+    const openThread = (contextPolicy?: ContextPolicySnapshot) =>
+      runtime.ensureThread({
+        threadId,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        ...(contextPolicy === undefined ? {} : { contextPolicy }),
+      });
+    const nativeId = (thread: OrchestrationV2ProviderThread) => {
+      const id = thread.nativeThreadRef?.nativeId;
+      if (id == null) throw new Error("Fixture did not load a native thread");
+      return id;
+    };
+    const nativeConfig = (thread: OrchestrationV2ProviderThread) =>
+      nativeThreads.get(nativeId(thread))?.config;
+    const nativeLimit = (thread: OrchestrationV2ProviderThread) =>
+      nativeConfig(thread)?.model_auto_compact_token_limit ?? baseLimit;
+    const turnInput = Effect.fn("CodexContextPolicyTest.turnInput")(function* (
+      providerThread: OrchestrationV2ProviderThread,
+      contextPolicy?: ContextPolicySnapshot,
+    ) {
+      const threadId = providerThread.appThreadId!;
+      return {
+        ...makeCodexTestTurnInput({
+          threadId,
+          providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(`policy-attempt-${nextTurn + 1}`),
+          text: "fixture",
+        }),
+        modelSelection: contextPolicy?.basis.modelSelection ?? CODEX_TEST_MODEL_SELECTION,
+        ...(contextPolicy === undefined ? {} : { contextPolicy }),
+        contextPolicyAttachment: {
+          providerSessionId,
+          providerThreadId: providerThread.id,
+          nativeThreadId: nativeId(providerThread),
+          generation,
+        },
+      };
+    });
+    const send = Effect.fn("CodexContextPolicyTest.send")(function* (
+      thread: OrchestrationV2ProviderThread,
+      contextPolicy?: ContextPolicySnapshot,
+      windowTokens?: number,
+      reroutedModel?: string,
+    ) {
+      yield* runtime.startTurn(yield* turnInput(thread, contextPolicy));
+      const turnId = `policy-turn-${nextTurn}`;
+      if (reroutedModel !== undefined) {
+        yield* emit({
+          method: "model/rerouted",
+          params: {
+            threadId: nativeId(thread),
+            turnId,
+            fromModel:
+              contextPolicy?.basis.modelSelection.model ?? CODEX_TEST_MODEL_SELECTION.model,
+            toModel: reroutedModel,
+            reason: "highRiskCyberActivity",
+          },
+        });
+      }
+      if (windowTokens !== undefined) {
+        const tokens = {
+          totalTokens: 15,
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          outputTokens: 5,
+          reasoningOutputTokens: 1,
+        };
+        yield* emit({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: nativeId(thread),
+            turnId,
+            tokenUsage: { total: tokens, last: tokens, modelContextWindow: windowTokens },
+          },
+        });
+      }
+      yield* emit({
+        method: "turn/completed",
+        params: {
+          threadId: nativeId(thread),
+          turn: makeCodexReplayTurn({ id: turnId, status: "completed" }),
+        },
+      });
+      const updates: Array<OrchestrationV2ProviderThread> = [];
+      while (true) {
+        const event = yield* Queue.take(events);
+        if (event.type === "provider_thread.updated") updates.push(event.providerThread);
+        if (event.type === "turn.terminal") return updates;
+      }
+    });
+    const compact = Effect.fn("CodexContextPolicyTest.compact")(function* (
+      thread: OrchestrationV2ProviderThread,
+      windowTokens?: number,
+      reroutedModel?: string,
+    ) {
+      const turnId = `policy-compact-${++nextTurn}`;
+      yield* runtime.compactThread!(yield* turnInput(thread, undefined));
+      yield* emit({
+        method: "turn/started",
+        params: {
+          threadId: nativeId(thread),
+          turn: makeCodexReplayTurn({ id: turnId, status: "inProgress" }),
+        },
+      });
+      if (reroutedModel !== undefined) {
+        yield* emit({
+          method: "model/rerouted",
+          params: {
+            threadId: nativeId(thread),
+            turnId,
+            fromModel: CODEX_TEST_MODEL_SELECTION.model,
+            toModel: reroutedModel,
+            reason: "highRiskCyberActivity",
+          },
+        });
+      }
+      if (windowTokens !== undefined) {
+        const tokens = {
+          totalTokens: 15,
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          outputTokens: 5,
+          reasoningOutputTokens: 1,
+        };
+        yield* emit({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: nativeId(thread),
+            turnId,
+            tokenUsage: { total: tokens, last: tokens, modelContextWindow: windowTokens },
+          },
+        });
+      }
+      yield* emit({
+        method: "turn/completed",
+        params: {
+          threadId: nativeId(thread),
+          turn: makeCodexReplayTurn({ id: turnId, status: "completed" }),
+        },
+      });
+      const updates: Array<OrchestrationV2ProviderThread> = [];
+      while (true) {
+        const event = yield* Queue.take(events);
+        if (event.type === "provider_thread.updated") updates.push(event.providerThread);
+        if (event.type === "turn.terminal") return updates;
+      }
+    });
+    return {
+      runtime,
+      openThread,
+      nativeId,
+      nativeConfig,
+      nativeLimit,
+      evictSilently: (thread: OrchestrationV2ProviderThread) => {
+        nativeThreads.delete(nativeId(thread));
+      },
+      requests,
+      send,
+      compact,
+      turnInput,
+      setBusy: (value: boolean) => {
+        busy = value;
+      },
+      mismatchNextResume: (value = true) => {
+        wrongResumeId = value;
+      },
+      failNextResume: () => {
+        failResume = true;
+      },
+      pauseGoal: Effect.fn("CodexContextPolicyTest.pauseGoal")(function* (
+        thread: OrchestrationV2ProviderThread,
+      ) {
+        const threadId = nativeId(thread);
+        yield* emit({
+          method: "thread/goal/updated",
+          params: {
+            threadId,
+            turnId: null,
+            goal: {
+              threadId,
+              objective: "fixture goal",
+              status: "paused",
+              tokenBudget: null,
+              tokensUsed: 0,
+              timeUsedSeconds: 0,
+              createdAt: 1782622440,
+              updatedAt: 1782622450,
+            },
+          },
+        });
+        while (true) {
+          const event = yield* Queue.take(events);
+          if (event.type === "provider_thread.updated" && event.providerThread.goal != null) {
+            return event.providerThread;
+          }
+        }
+      }),
+      setResumeModelOverride: (value: string | undefined) => {
+        resumeModelOverride = value;
+      },
+      failNextUnsubscribe: () => {
+        failUnsubscribe = true;
+      },
+      holdUnsubscribe: Effect.gen(function* () {
+        const requested = yield* Deferred.make<string>();
+        heldUnsubscribe = requested;
+        return { requested: Deferred.await(requested) };
+      }),
+      holdClose: Effect.gen(function* () {
+        const closed = yield* Deferred.make<string>();
+        heldClose = closed;
+        return {
+          unsubscribed: Deferred.await(closed),
+          complete: Deferred.await(closed).pipe(
+            Effect.flatMap((threadId) => emit({ method: "thread/closed", params: { threadId } })),
+          ),
+        };
+      }),
+      holdResourceRead: Effect.gen(function* () {
+        const requested = yield* Deferred.make<number>();
+        heldResourceRead = requested;
+        return {
+          requested: Deferred.await(requested),
+          complete: Deferred.await(requested).pipe(
+            Effect.flatMap((id) => emit({ id, result: { contents: [] } })),
+          ),
+        };
+      }),
+      holdResourceNotFound: Effect.gen(function* () {
+        const requested = yield* Deferred.make<{
+          readonly id: number;
+          readonly threadId: string;
+        }>();
+        heldResourceNotFound = requested;
+        return {
+          requested: Deferred.await(requested),
+          complete: Deferred.await(requested).pipe(
+            Effect.flatMap(({ id, threadId }) =>
+              emit({ id, error: { code: -32600, message: `thread not found: ${threadId}` } }),
+            ),
+          ),
+        };
+      }),
+      takeEvents: Queue.take(events),
+    };
+  });
+
+  it.effect("loads, forks, reloads and clears only the addressed same-cwd native thread", () =>
+    Effect.gen(function* () {
+      const fixture = yield* openFixture();
+      const firstPolicy = admitted("first-count", threshold(30_000), 200_000);
+      const first = yield* fixture.openThread(firstPolicy);
+      assert.equal(fixture.nativeLimit(first), 30_000);
+      assert.equal(fixture.nativeConfig(first)?.model_auto_compact_token_limit_scope, "total");
+      assert.equal(
+        fixture.nativeConfig(first)?.["mcp_servers.example.env.T3CODE_THREAD_ID"],
+        first.appThreadId,
+      );
+      assert.deepInclude(first.contextPolicyBinding, {
+        attachment: {
+          providerSessionId: fixture.runtime.providerSessionId,
+          providerThreadId: first.id,
+          nativeThreadId: fixture.nativeId(first),
+          generation,
+        },
+        result: { status: "applied", target: { mode: "threshold", atTokens: 30_000 } },
+      });
+      const second = yield* fixture.runtime.forkThread({
+        sourceProviderThread: first,
+        targetThreadId: ThreadId.make("context-policy-second"),
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        contextPolicy: admitted("fork-share", halfWindow, 100_000),
+      });
+      assert.equal(fixture.nativeLimit(second), 50_000);
+      assert.equal(fixture.nativeLimit(first), 30_000);
+
+      yield* fixture.runtime.unloadThread!({ providerThread: first });
+      yield* fixture.runtime.mcpApps!.readResource({
+        providerThread: first,
+        server: "example",
+        uri: "fixture:resource",
+      });
+      assert.equal(fixture.nativeLimit(first), 30_000);
+
+      yield* fixture.runtime.unloadThread!({ providerThread: second });
+      const recovered = yield* fixture.runtime.resumeThread({
+        providerThread: second,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        contextPolicy: admitted("fork-recovery", halfWindow, 100_000),
+      });
+      assert.equal(fixture.nativeId(recovered), fixture.nativeId(second));
+      assert.equal(fixture.nativeLimit(recovered), 50_000);
+
+      const noReload = fixture.requests.filter(
+        ({ method }) => method === "thread/unsubscribe",
+      ).length;
+      const revision = admitted("same-amount", threshold(30_000), 200_000);
+      const samePolicy = yield* fixture.send(first, revision);
+      assert.equal(
+        samePolicy.at(-1)?.contextPolicyBinding?.threadRevision,
+        revision.threadRevision,
+      );
+      assert.lengthOf(
+        fixture.requests.filter(({ method }) => method === "thread/unsubscribe"),
+        noReload,
+      );
+
+      const reset = admitted("reset", undefined);
+      const resumeCount = fixture.requests.filter(
+        ({ method }) => method === "thread/resume",
+      ).length;
+      const heldClose = yield* fixture.holdClose;
+      const resetting = yield* fixture
+        .send(first, reset)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      assert.equal(yield* heldClose.unsubscribed, fixture.nativeId(first));
+      assert.lengthOf(
+        fixture.requests.filter(({ method }) => method === "thread/resume"),
+        resumeCount,
+      );
+      yield* heldClose.complete;
+      const updates = yield* Fiber.join(resetting);
+      assert.deepEqual(updates.at(-1)?.contextPolicyBinding?.result, {
+        status: "applied",
+        target: { mode: "defaults" },
+      });
+      assert.equal(updates.at(-1)?.contextPolicyBinding?.threadRevision, reset.threadRevision);
+      assert.equal(fixture.nativeLimit(first), 99_000);
+      assert.notProperty(fixture.nativeConfig(first), "model_auto_compact_token_limit");
+      assert.notProperty(fixture.nativeConfig(first), "model_auto_compact_token_limit_scope");
+      assert.equal(fixture.nativeLimit(second), 50_000);
+      const bypass = admitted("bypass", { mode: "providerDefaults" });
+      const bypassed = yield* fixture.send(second, bypass);
+      assert.deepEqual(bypassed.at(-1)?.contextPolicyBinding?.result, {
+        status: "applied",
+        target: { mode: "defaults" },
+      });
+      assert.equal(fixture.nativeLimit(second), 99_000);
+      assert.lengthOf(
+        fixture.requests.filter(({ method }) => method === "initialize"),
+        1,
+      );
+      assert.isFalse(
+        fixture.requests.some(
+          ({ method }) => method.startsWith("config/") && method !== "config/read",
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each([
+    { choice: "share", policy: halfWindow, first: 100_000, second: 40_000 },
+    { choice: "count", policy: threshold(100_000), first: 100_000, second: 99_000 },
+  ])(
+    "revalidates a $choice against a changed model and observed window",
+    ({ choice, policy, first, second }) =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const pending = admitted("unknown", policy);
+        const thread = yield* fixture.openThread(pending);
+        assert.equal(fixture.nativeLimit(thread), 99_000);
+        assert.deepEqual(thread.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "unknownWindow",
+        });
+        const learned = yield* fixture.send(thread, pending, 200_000);
+        assert.equal(learned.at(-1)?.contextPolicyNegotiation?.basis.windowTokens, 200_000);
+        yield* fixture.send(thread, pending, 80_000);
+        assert.equal(fixture.nativeLimit(thread), first);
+        const changed = yield* fixture.send(thread, pending);
+        assert.equal(fixture.nativeLimit(thread), second);
+        assert.deepEqual(
+          changed.at(-1)?.contextPolicyBinding?.result,
+          choice === "share"
+            ? { status: "applied", target: { mode: "threshold", atTokens: 40_000 } }
+            : { status: "parked", reason: "outOfRange" },
+        );
+
+        const selection = { ...CODEX_TEST_MODEL_SELECTION, model: "another-model" };
+        const newModel = admitted("new-model", policy, undefined, selection);
+        const afterSwitch = yield* fixture.send(thread, newModel, 260_000);
+        assert.equal(fixture.nativeLimit(thread), 99_000);
+        assert.deepEqual(afterSwitch.at(-1)?.contextPolicyNegotiation?.basis, {
+          modelSelection: selection,
+          windowTokens: 260_000,
+        });
+        yield* fixture.send(thread, newModel);
+        assert.equal(fixture.nativeLimit(thread), choice === "share" ? 130_000 : 100_000);
+        const rerouted = yield* fixture.send(thread, newModel, 300_000, "rerouted-model");
+        assert.deepEqual(rerouted.at(-1)?.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "unknownWindow",
+        });
+        assert.isUndefined(rerouted.at(-1)?.contextPolicyNegotiation?.basis.windowTokens);
+        yield* fixture.send(thread, newModel);
+        assert.equal(fixture.nativeLimit(thread), 99_000);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "keeps the confirmed setting while native work blocks a reload and rejects a mismatched reply",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const initial = admitted("start", threshold(30_000), 200_000);
+        const thread = yield* fixture.openThread(initial);
+        const changed = admitted("changed", threshold(60_000), 200_000);
+        fixture.setBusy(true);
+        const pending = yield* fixture.send(thread, changed);
+        assert.deepInclude(pending.at(-1)?.contextPolicyBinding, {
+          result: { status: "pending", reason: "safeSession" },
+          previousApplied: {
+            key: initial.key,
+            threadRevision: initial.threadRevision!,
+            basis: changed.basis,
+            target: { mode: "threshold", atTokens: 30_000 },
+          },
+        });
+        assert.equal(fixture.nativeLimit(thread), 30_000);
+        assert.isFalse(fixture.requests.some(({ method }) => method === "thread/unsubscribe"));
+        fixture.setBusy(false);
+        const heldRead = yield* fixture.holdResourceRead;
+        const reading = yield* fixture.runtime
+          .mcpApps!.readResource({
+            providerThread: thread,
+            server: "example",
+            uri: "fixture:resource",
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* heldRead.requested;
+        const duringRead = yield* fixture.send(thread, changed);
+        assert.deepEqual(duringRead.at(-1)?.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "safeSession",
+        });
+        assert.isFalse(fixture.requests.some(({ method }) => method === "thread/unsubscribe"));
+        yield* heldRead.complete;
+        yield* Fiber.join(reading);
+        fixture.mismatchNextResume();
+        const failed = yield* fixture.runtime
+          .startTurn(yield* fixture.turnInput(thread, changed))
+          .pipe(Effect.flip);
+        assert.instanceOf(failed, ProviderAdapter.ProviderAdapterTurnStartError);
+        assert.lengthOf(
+          fixture.requests.filter(({ method }) => method === "turn/start"),
+          2,
+        );
+        const event = yield* fixture.takeEvents;
+        assert.equal(event.type, "provider_thread.updated");
+        if (event.type === "provider_thread.updated") {
+          assert.deepInclude(event.providerThread.contextPolicyBinding, {
+            threadRevision: changed.threadRevision!,
+            result: { status: "failed", reason: "bindingFailed" },
+          });
+          assert.isUndefined(event.providerThread.contextPolicyBinding?.previousApplied);
+          assert.equal(
+            event.providerThread.contextPolicyBinding?.attachment.nativeThreadId,
+            fixture.nativeId(thread),
+          );
+        }
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("leaves an unqualified runtime and native Off on Codex defaults", () =>
+    Effect.gen(function* () {
+      const unqualified = yield* openFixture("0.159.0");
+      const thread = yield* unqualified.openThread(
+        admitted("unverified", threshold(55_000), 200_000),
+      );
+      assert.equal(unqualified.nativeLimit(thread), 99_000);
+      assert.isUndefined(thread.contextPolicyBinding);
+      const qualified = yield* openFixture();
+      const baseline = yield* qualified.openThread();
+      assert.isUndefined(baseline.contextPolicyBinding);
+      assert.deepEqual(yield* qualified.send(baseline), []);
+      assert.isFalse(
+        qualified.requests.some(
+          ({ method }) =>
+            method === "thread/read" ||
+            method === "thread/unsubscribe" ||
+            method === "thread/resume",
+        ),
+      );
+      const off = admitted("off", { mode: "off" }, 200_000);
+      const ordinary = yield* qualified.openThread(off);
+      assert.deepEqual(ordinary.contextPolicyBinding?.result, {
+        status: "parked",
+        reason: "unsupportedOff",
+      });
+      assert.notProperty(qualified.nativeConfig(ordinary), "model_auto_compact_token_limit");
+      yield* qualified.runtime.compactThread!(yield* qualified.turnInput(ordinary, off));
+      assert.isTrue(qualified.requests.some(({ method }) => method === "thread/compact/start"));
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "does not confirm defaults on resume while the native thread stays loaded after a failed reload",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const thread = yield* fixture.openThread(admitted("start", threshold(30_000), 200_000));
+        assert.equal(fixture.nativeLimit(thread), 30_000);
+
+        fixture.mismatchNextResume(true);
+        const failed = yield* fixture.runtime
+          .startTurn(
+            yield* fixture.turnInput(thread, admitted("changed", threshold(60_000), 200_000)),
+          )
+          .pipe(Effect.flip);
+        assert.instanceOf(failed, ProviderAdapter.ProviderAdapterTurnStartError);
+        assert.equal(fixture.nativeLimit(thread), 60_000);
+        yield* fixture.takeEvents;
+
+        fixture.mismatchNextResume(false);
+        const reset = admitted("reset", undefined);
+        const resumed = yield* fixture.runtime.resumeThread({
+          providerThread: thread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: reset,
+        });
+        assert.deepEqual(resumed.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "safeSession",
+        });
+        assert.isUndefined(resumed.contextPolicyBinding?.previousApplied);
+        assert.equal(fixture.nativeLimit(thread), 60_000);
+
+        const unsubscribesBefore = fixture.requests.filter(
+          ({ method }) => method === "thread/unsubscribe",
+        ).length;
+        const updates = yield* fixture.send(resumed, reset);
+        assert.isAbove(
+          fixture.requests.filter(({ method }) => method === "thread/unsubscribe").length,
+          unsubscribesBefore,
+        );
+        assert.equal(fixture.nativeLimit(thread), 99_000);
+        assert.deepEqual(updates.at(-1)?.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "defaults" },
+        });
+
+        // A rejected model confirmation also leaves the loaded native binding unknown until reloaded.
+        fixture.setResumeModelOverride("unexpected-model");
+        const modelMismatch = yield* fixture.runtime
+          .startTurn(
+            yield* fixture.turnInput(resumed, admitted("bad-model", threshold(45_000), 200_000)),
+          )
+          .pipe(Effect.flip);
+        assert.instanceOf(modelMismatch, ProviderAdapter.ProviderAdapterTurnStartError);
+        assert.equal(fixture.nativeLimit(thread), 45_000);
+        yield* fixture.takeEvents;
+
+        fixture.setResumeModelOverride(undefined);
+        const resetAfterModelMismatch = admitted("reset-2", undefined);
+        const resumedAfterModelMismatch = yield* fixture.runtime.resumeThread({
+          providerThread: resumed,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: resetAfterModelMismatch,
+        });
+        assert.deepEqual(resumedAfterModelMismatch.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "safeSession",
+        });
+        const updatesAfterModelMismatch = yield* fixture.send(
+          resumedAfterModelMismatch,
+          resetAfterModelMismatch,
+        );
+        assert.equal(fixture.nativeLimit(thread), 99_000);
+        assert.deepEqual(updatesAfterModelMismatch.at(-1)?.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "defaults" },
+        });
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "preserves an active context policy binding across manual compact when the window still matches and clears it when invalidated",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const thread = yield* fixture.openThread(admitted("start", threshold(30_000), 200_000));
+        assert.deepEqual(thread.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+
+        const sameWindow = yield* fixture.compact(thread, 200_000);
+        const afterSameWindow = sameWindow.at(-1);
+        assert.isDefined(afterSameWindow);
+        assert.deepEqual(afterSameWindow?.contextPolicyBinding, thread.contextPolicyBinding);
+        assert.equal(afterSameWindow?.contextPolicyNegotiation?.basis.windowTokens, 200_000);
+        assert.equal(fixture.nativeLimit(thread), 30_000);
+
+        const changedWindow = yield* fixture.compact(afterSameWindow!, 80_000);
+        assert.isUndefined(changedWindow.at(-1)?.contextPolicyBinding);
+        assert.equal(changedWindow.at(-1)?.contextPolicyNegotiation?.basis.windowTokens, 80_000);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "adopts existingProviderThread.id in ensureThread only when its native reference is empty",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const now = yield* DateTime.now;
+        const placeholderId = ProviderThreadId.make("provider-thread:codex:pending:run-1");
+        const existingProviderThread: OrchestrationV2ProviderThread = {
+          id: placeholderId,
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          providerSessionId: fixture.runtime.providerSessionId,
+          appThreadId: ThreadId.make("context-policy-first"),
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "not_loaded",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const policy = admitted("start", threshold(30_000), 200_000);
+        const loaded = yield* fixture.runtime.ensureThread({
+          threadId: existingProviderThread.appThreadId!,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: policy,
+          existingProviderThread,
+        });
+        assert.equal(loaded.id, placeholderId);
+        assert.equal(loaded.contextPolicyBinding?.attachment.providerThreadId, placeholderId);
+        assert.deepEqual(loaded.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+
+        const replaced = yield* fixture.runtime.ensureThread({
+          threadId: existingProviderThread.appThreadId!,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: policy,
+          existingProviderThread: { ...loaded, nativeThreadRef: null },
+          forceNewNativeThread: true,
+        });
+        assert.equal(replaced.id, placeholderId);
+        assert.equal(replaced.contextPolicyBinding?.attachment.providerThreadId, placeholderId);
+        assert.notEqual(fixture.nativeId(replaced), fixture.nativeId(loaded));
+
+        // A populated row (e.g. permission-mode change) must start a distinct row so the earlier conversation keeps its ID.
+        const permissionModeReplacement = yield* fixture.runtime.ensureThread({
+          threadId: replaced.appThreadId!,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          existingProviderThread: { ...replaced, forkedFrom: null },
+        });
+        assert.notEqual(fixture.nativeId(permissionModeReplacement), fixture.nativeId(replaced));
+        assert.notEqual(permissionModeReplacement.id, replaced.id);
+
+        const unqualified = yield* openFixture("0.999.2");
+        const original = yield* unqualified.openThread();
+        const unqualifiedReplacement = yield* unqualified.runtime.ensureThread({
+          threadId: original.appThreadId!,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          existingProviderThread: { ...original, forkedFrom: null },
+        });
+        assert.isUndefined(original.contextPolicyBinding);
+        assert.isUndefined(unqualifiedReplacement.contextPolicyBinding);
+        assert.notEqual(
+          unqualified.nativeId(unqualifiedReplacement),
+          unqualified.nativeId(original),
+        );
+        assert.notEqual(unqualifiedReplacement.id, original.id);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "does not leave an unresolved close wait after a failed, interrupted, or timed-out unsubscribe",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const thread = yield* fixture.openThread(admitted("start", threshold(30_000), 200_000));
+
+        const assertResumeDoesNotStall = Effect.fn("assertResumeDoesNotStall")(function* () {
+          const resumed = yield* fixture.runtime.resumeThread({
+            providerThread: thread,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          assert.equal(fixture.nativeId(resumed), fixture.nativeId(thread));
+        });
+
+        fixture.failNextUnsubscribe();
+        const failed = yield* fixture.runtime.unloadThread!({ providerThread: thread }).pipe(
+          Effect.flip,
+        );
+        assert.equal(failed._tag, "ProviderAdapterProtocolError");
+        yield* assertResumeDoesNotStall();
+
+        const heldUnsub = yield* fixture.holdUnsubscribe;
+        const unloading = yield* fixture.runtime.unloadThread!({ providerThread: thread }).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        assert.equal(yield* heldUnsub.requested, fixture.nativeId(thread));
+        yield* Fiber.interrupt(unloading);
+        yield* assertResumeDoesNotStall();
+
+        const heldClose = yield* fixture.holdClose;
+        const rebinding = yield* fixture.runtime
+          .startTurn(
+            yield* fixture.turnInput(thread, admitted("changed", threshold(60_000), 200_000)),
+          )
+          .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        assert.equal(yield* heldClose.unsubscribed, fixture.nativeId(thread));
+        yield* TestClock.adjust("10 seconds");
+        assert.instanceOf(
+          yield* Fiber.join(rebinding),
+          ProviderAdapter.ProviderAdapterTurnStartError,
+        );
+        yield* fixture.takeEvents;
+        yield* assertResumeDoesNotStall();
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "persists bindingFailed under RunExecutionService when rebind fails before turn/start",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const initial = admitted("start", threshold(30_000), 200_000);
+        const thread = yield* fixture.openThread(initial);
+        const learned = yield* fixture.send(thread, initial, 200_000);
+        const activeThread = learned.at(-1)!;
+        assert.deepEqual(activeThread.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+        assert.equal(activeThread.contextPolicyNegotiation?.basis.windowTokens, 200_000);
+
+        const changed = admitted("changed", threshold(60_000), 200_000);
+        const finalEvents = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
+        const subscriptionClosed = yield* Deferred.make<void>();
+        const runExecutionLayer = RunExecutionService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ActivePrompts.layerEmpty,
+              Layer.mock(McpAppModelContext.McpAppModelContext)({
+                forThread: () => Effect.succeed([]),
+              }),
+              Layer.mock(CheckpointService.CheckpointServiceV2)({
+                captureBaseline: () => Effect.void,
+              }),
+              Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+                allocate: () => Effect.succeed(1),
+              }),
+              Layer.mock(EventSink.EventSinkV2)({
+                consumeProviderEvents: (source, process, after) =>
+                  source.pipe(
+                    Stream.mapEffect((event) => process(event).pipe(Effect.andThen(after))),
+                    Stream.takeUntil(Boolean),
+                    Stream.runDrain,
+                  ),
+                write: () => Effect.succeed([]),
+                writeWithEffects: (payload) =>
+                  Ref.update(finalEvents, (current) => [...current, ...payload.events]).pipe(
+                    Effect.as([]),
+                  ),
+                writeIfRunCurrent: (payload) =>
+                  Ref.update(finalEvents, (current) => [...current, ...payload.events]).pipe(
+                    Effect.as({ committed: true, storedEvents: [] }),
+                  ),
+              }),
+              IdAllocator.layer,
+              ThreadCommandExecutor.layer,
+              Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+                ingestNormalized: () => Effect.succeed([]),
+              }),
+              ServerSettings.layerTest(),
+              Layer.succeed(RunFinalizationService.RunFinalizationObserver, {
+                refresh: () => Effect.void,
+                refreshRepositories: () => Effect.void,
+                refreshAfterTurn: () => Effect.void,
+              }),
+            ),
+          ),
+          Layer.provideMerge(PreviewAgentActivity.layer),
+        );
+
+        fixture.mismatchNextResume(true);
+        const runId = RunId.make("run:codex-binding-failed");
+        const attemptId = RunAttemptId.make("attempt:codex-binding-failed");
+        const rootNodeId = NodeId.make("node:codex-binding-failed");
+        const appThreadId = activeThread.appThreadId!;
+        yield* Effect.gen(function* () {
+          const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+          yield* runExecution.startRootRun({
+            commandId: CommandId.make("command:codex-binding-failed"),
+            appThread: {
+              id: appThreadId,
+              title: "Codex policy failure",
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: appThreadId,
+              },
+            } as OrchestrationV2AppThread,
+            providerSessionId: fixture.runtime.providerSessionId,
+            session: {
+              ...fixture.runtime,
+              contextPolicyGeneration: generation,
+              // Model the async session-manager pump not draining before Fiber.interrupt(providerEventFiber).
+              subscribeEvents: Effect.succeed({
+                events: Stream.never,
+                close: Deferred.succeed(subscriptionClosed, undefined).pipe(Effect.asVoid),
+              }),
+            },
+            run: {
+              id: runId,
+              threadId: appThreadId,
+              ordinal: 2,
+              providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            } as OrchestrationV2Run,
+            rootNode: {
+              id: rootNodeId,
+              providerTurnId: null,
+            } as OrchestrationV2ExecutionNode,
+            checkpointScope: {
+              id: CheckpointScopeId.make("checkpoint-scope:codex-binding-failed"),
+            } as OrchestrationV2CheckpointScope,
+            providerThread: { ...activeThread, status: "active" },
+            attempt: {
+              id: attemptId,
+              providerTurnId: null,
+            } as OrchestrationV2RunAttempt,
+            attemptId,
+            providerTurnOrdinal: 2,
+            contextPolicy: changed,
+            shouldFinalizeRun: () => Effect.succeed(true),
+            message: {
+              messageId: MessageId.make("message:codex-binding-failed"),
+              text: "trigger reload failure",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          yield* Deferred.await(subscriptionClosed);
+        }).pipe(Effect.provide(runExecutionLayer));
+
+        const persistedProviderThreads = (yield* Ref.get(finalEvents)).flatMap((event) =>
+          event.type === "provider-thread.updated" ? [event.payload] : [],
+        );
+        const persisted = persistedProviderThreads.at(-1);
+        assert.isDefined(persisted);
+        assert.deepInclude(persisted?.contextPolicyBinding, {
+          threadRevision: changed.threadRevision!,
+          result: { status: "failed", reason: "bindingFailed" },
+        });
+        assert.isUndefined(persisted?.contextPolicyBinding?.previousApplied);
+        assert.isUndefined(persisted?.contextPolicyNegotiation);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "applies context policy on resumeThread and guards reload during MCP reads on a fresh session",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const makeExisting = (
+          providerSessionId: ProviderSessionId,
+          appThreadId: ThreadId,
+          idSuffix: string,
+        ): OrchestrationV2ProviderThread => ({
+          id: ProviderThreadId.make(`provider-thread:codex:${idSuffix}`),
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          providerSessionId,
+          appThreadId,
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+            nativeId: `existing-unloaded-${idSuffix}`,
+            strength: "strong",
+          },
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        // Session 1: resumeThread is the first call on an uninitialized session.
+        const fixture = yield* openFixture();
+        assert.lengthOf(fixture.requests, 0);
+        const existing = makeExisting(
+          fixture.runtime.providerSessionId,
+          ThreadId.make("context-policy-fresh-resume"),
+          "fresh-resume",
+        );
+        const initial = admitted("resume-first", threshold(30_000), 200_000);
+        const resumed = yield* fixture.runtime.resumeThread({
+          providerThread: existing,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: initial,
+        });
+        assert.equal(fixture.requests[0]?.method, "initialize");
+        assert.equal(fixture.nativeLimit(resumed), 30_000);
+        assert.deepEqual(resumed.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+
+        // Session 2: mcpApps.readResource is the first call on a fresh uninitialized session.
+        const mcpFixture = yield* openFixture();
+        assert.lengthOf(mcpFixture.requests, 0);
+        const mcpExisting = makeExisting(
+          mcpFixture.runtime.providerSessionId,
+          ThreadId.make("context-policy-fresh-mcp"),
+          "fresh-mcp",
+        );
+        const heldNotFound = yield* mcpFixture.holdResourceNotFound;
+        const reading = yield* mcpFixture.runtime
+          .mcpApps!.readResource({
+            providerThread: mcpExisting,
+            server: "example",
+            uri: "fixture:resource",
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* heldNotFound.requested;
+        assert.equal(mcpFixture.requests[0]?.method, "initialize");
+
+        const mcpResumed = yield* mcpFixture.runtime.resumeThread({
+          providerThread: mcpExisting,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: initial,
+        });
+        assert.equal(mcpFixture.nativeLimit(mcpResumed), 30_000);
+
+        const duringRead = yield* mcpFixture.send(
+          mcpResumed,
+          admitted("changed-during-read", threshold(60_000), 200_000),
+        );
+        assert.deepEqual(duringRead.at(-1)?.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "safeSession",
+        });
+        assert.equal(mcpFixture.nativeLimit(mcpResumed), 30_000);
+        yield* heldNotFound.complete;
+        yield* Fiber.join(reading);
+        assert.lengthOf(
+          mcpFixture.requests.filter(({ method }) => method === "thread/resume"),
+          1,
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "skips redundant idle MCP resume once already loaded and preserves confirmed defaults binding",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const defaultsPolicy = admitted("defaults", undefined, 200_000);
+        const thread = yield* fixture.openThread(defaultsPolicy);
+        assert.deepEqual(thread.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "defaults" },
+        });
+
+        // Part A: concurrent resumeThread loads the thread before withLoadedThread recovers from thread-not-found.
+        yield* fixture.runtime.unloadThread!({ providerThread: thread });
+        const heldNotFound = yield* fixture.holdResourceNotFound;
+        const reading = yield* fixture.runtime
+          .mcpApps!.readResource({
+            providerThread: thread,
+            server: "example",
+            uri: "fixture:resource",
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* heldNotFound.requested;
+
+        const resumed = yield* fixture.runtime.resumeThread({
+          providerThread: thread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: defaultsPolicy,
+        });
+        assert.deepEqual(resumed.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "defaults" },
+        });
+
+        const resumesBefore = fixture.requests.filter(
+          ({ method }) => method === "thread/resume",
+        ).length;
+        yield* heldNotFound.complete;
+        yield* Fiber.join(reading);
+        assert.lengthOf(
+          fixture.requests.filter(({ method }) => method === "thread/resume"),
+          resumesBefore,
+        );
+
+        fixture.setBusy(true);
+        const pendingAfterRace = yield* fixture.send(
+          resumed,
+          admitted("next-after-race", threshold(30_000), 200_000),
+        );
+        assert.deepEqual(pendingAfterRace.at(-1)?.contextPolicyBinding?.previousApplied, {
+          key: defaultsPolicy.key,
+          threadRevision: defaultsPolicy.threadRevision!,
+          basis: defaultsPolicy.basis,
+          target: { mode: "defaults" },
+        });
+
+        // Part B: direct resumeForIdleRequest on an unloaded thread preserves confirmed defaults.
+        fixture.setBusy(false);
+        yield* fixture.runtime.unloadThread!({ providerThread: resumed });
+        yield* fixture.runtime.mcpApps!.readResource({
+          providerThread: resumed,
+          server: "example",
+          uri: "fixture:resource",
+        });
+        fixture.setBusy(true);
+        const pendingAfterIdleResume = yield* fixture.send(
+          resumed,
+          admitted("next-after-idle", threshold(30_000), 200_000),
+        );
+        assert.deepEqual(pendingAfterIdleResume.at(-1)?.contextPolicyBinding?.previousApplied, {
+          key: defaultsPolicy.key,
+          threadRevision: defaultsPolicy.threadRevision!,
+          basis: defaultsPolicy.basis,
+          target: { mode: "defaults" },
+        });
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "does not republish an invalidated threshold with a goal update after a failed resume",
+    () =>
+      Effect.gen(function* () {
+        for (const failure of ["wrongId", "requestError"] as const) {
+          const fixture = yield* openFixture();
+          const thread = yield* fixture.openThread(
+            admitted(`goal-${failure}`, threshold(30_000), 200_000),
+          );
+          assert.equal(fixture.nativeLimit(thread), 30_000);
+          fixture.evictSilently(thread);
+          if (failure === "wrongId") fixture.mismatchNextResume(true);
+          else fixture.failNextResume();
+
+          const failed = yield* fixture.runtime
+            .resumeThread({
+              providerThread: thread,
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            })
+            .pipe(Effect.flip);
+          assert.instanceOf(failed, ProviderAdapter.ProviderAdapterResumeThreadError);
+
+          const published = yield* fixture.pauseGoal(thread);
+          assert.equal(published.goal?.status, "paused");
+          assert.isUndefined(published.contextPolicyBinding, failure);
+          assert.isUndefined(published.contextPolicyNegotiation, failure);
+        }
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "does not trust a cached loaded flag on maintenance or policy resume after silent eviction or while loaded",
+    () =>
+      Effect.gen(function* () {
+        // Case A: maintenance resume without a policy snapshot after silent eviction must not republish cached applied threshold.
+        const maintenanceFixture = yield* openFixture();
+        const policy = admitted("silent-eviction", threshold(30_000), 200_000);
+        const thread = yield* maintenanceFixture.openThread(policy);
+        assert.equal(maintenanceFixture.nativeLimit(thread), 30_000);
+        maintenanceFixture.evictSilently(thread);
+
+        const maintenanceResumed = yield* maintenanceFixture.runtime.resumeThread({
+          providerThread: thread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        assert.equal(maintenanceFixture.nativeLimit(maintenanceResumed), 99_000);
+        assert.isUndefined(maintenanceResumed.contextPolicyBinding);
+
+        const reloadedAfterMaintenance = yield* maintenanceFixture.send(maintenanceResumed, policy);
+        assert.equal(maintenanceFixture.nativeLimit(maintenanceResumed), 30_000);
+        assert.deepEqual(reloadedAfterMaintenance.at(-1)?.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+
+        // Case B: concurrent policy-bearing resume after silent eviction confirms the override and deduplicates the held MCP retry.
+        const raceFixture = yield* openFixture();
+        const racePolicy = admitted("silent-race", threshold(30_000), 200_000);
+        const raceThread = yield* raceFixture.openThread(racePolicy);
+        raceFixture.evictSilently(raceThread);
+
+        const delayedNotFound = yield* raceFixture.holdResourceNotFound;
+        const reading = yield* raceFixture.runtime
+          .mcpApps!.readResource({
+            providerThread: raceThread,
+            server: "example",
+            uri: "fixture:resource",
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* delayedNotFound.requested;
+
+        const raceResumed = yield* raceFixture.runtime.resumeThread({
+          providerThread: raceThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: racePolicy,
+        });
+        assert.equal(raceFixture.nativeLimit(raceResumed), 30_000);
+        assert.deepEqual(raceResumed.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+
+        yield* delayedNotFound.complete;
+        yield* Fiber.join(reading);
+        assert.equal(raceFixture.nativeLimit(raceResumed), 30_000);
+        assert.lengthOf(
+          raceFixture.requests.filter(({ method }) => method === "thread/resume"),
+          1,
+        );
+        yield* raceFixture.send(raceResumed, racePolicy);
+        assert.equal(raceFixture.nativeLimit(raceResumed), 30_000);
+
+        // Case C: policy-bearing resume while the native thread is still loaded leaves binding unknown until the next safe send reloads it.
+        const loadedFixture = yield* openFixture();
+        const loadedPolicy = admitted("still-loaded", threshold(30_000), 200_000);
+        const loadedThread = yield* loadedFixture.openThread(loadedPolicy);
+        const loadedResumed = yield* loadedFixture.runtime.resumeThread({
+          providerThread: loadedThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: loadedPolicy,
+        });
+        assert.deepEqual(loadedResumed.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "safeSession",
+        });
+        assert.isUndefined(loadedResumed.contextPolicyBinding?.previousApplied);
+
+        const unsubscribesBefore = loadedFixture.requests.filter(
+          ({ method }) => method === "thread/unsubscribe",
+        ).length;
+        const confirmed = yield* loadedFixture.send(loadedResumed, loadedPolicy);
+        assert.isAbove(
+          loadedFixture.requests.filter(({ method }) => method === "thread/unsubscribe").length,
+          unsubscribesBefore,
+        );
+        assert.equal(loadedFixture.nativeLimit(loadedResumed), 30_000);
+        assert.deepEqual(confirmed.at(-1)?.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "preserves policy-free wire parity across normal lifecycle and concurrent idle MCP recovery",
+    () =>
+      Effect.gen(function* () {
+        const recordNormal = Effect.fn("CodexContextPolicyTest.recordNormal")(function* (
+          version: string,
+        ) {
+          const fixture = yield* openFixture(version);
+          const thread = yield* fixture.openThread();
+          yield* fixture.send(thread, undefined, 200_000);
+          yield* fixture.compact(thread, 200_000);
+          yield* fixture.runtime.forkThread({
+            sourceProviderThread: thread,
+            targetThreadId: ThreadId.make("policy-free-fork"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          yield* fixture.runtime.unloadThread!({ providerThread: thread });
+          yield* fixture.runtime.mcpApps!.readResource({
+            providerThread: thread,
+            server: "example",
+            uri: "fixture:resource",
+          });
+          yield* fixture.runtime.resumeThread({
+            providerThread: thread,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          return fixture.requests;
+        });
+
+        const recordConcurrentMcpRecovery = Effect.fn(
+          "CodexContextPolicyTest.recordConcurrentMcpRecovery",
+        )(function* (version: string) {
+          const fixture = yield* openFixture(version);
+          const thread = yield* fixture.openThread();
+          yield* fixture.runtime.unloadThread!({ providerThread: thread });
+          const held = yield* fixture.holdResourceNotFound;
+          const reading = yield* fixture.runtime
+            .mcpApps!.readResource({
+              providerThread: thread,
+              server: "example",
+              uri: "fixture:resource",
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* held.requested;
+          yield* fixture.runtime.resumeThread({
+            providerThread: thread,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          yield* held.complete;
+          yield* Fiber.join(reading);
+          return fixture.requests;
+        });
+
+        const qualifiedNormal = yield* recordNormal(fixtureVersion);
+        const unqualifiedNormal = yield* recordNormal("0.999.2");
+        assert.deepEqual(qualifiedNormal, unqualifiedNormal);
+        assert.deepEqual(
+          qualifiedNormal.map(({ method }) => method),
+          [
+            "initialize",
+            "config/read",
+            "thread/start",
+            "thread/name/set",
+            "config/read",
+            "turn/start",
+            "thread/compact/start",
+            "config/read",
+            "thread/fork",
+            "thread/unsubscribe",
+            "mcpServer/resource/read",
+            "config/read",
+            "thread/resume",
+            "mcpServer/resource/read",
+            "config/read",
+            "thread/resume",
+          ],
+        );
+
+        const qualifiedRace = yield* recordConcurrentMcpRecovery(fixtureVersion);
+        const unqualifiedRace = yield* recordConcurrentMcpRecovery("0.999.2");
+        assert.deepEqual(qualifiedRace, unqualifiedRace);
+        assert.deepEqual(
+          qualifiedRace.map(({ method }) => method),
+          [
+            "initialize",
+            "config/read",
+            "thread/start",
+            "thread/unsubscribe",
+            "mcpServer/resource/read",
+            "config/read",
+            "thread/resume",
+            "config/read",
+            "thread/resume",
+            "mcpServer/resource/read",
+          ],
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+});
 
 describe("CodexAdapterV2 process exit", () => {
   it.effect.each([
@@ -1972,7 +3737,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   });
 
   const makeCodexReplayHarness = (
-    transcript: CodexReplay.CodexAppServerReplayTranscript,
+    fixture:
+      | CodexReplay.CodexAppServerReplayTranscript
+      | {
+          readonly scenario: string;
+          readonly transcript: (
+            attachmentsDir: string,
+          ) => CodexReplay.CodexAppServerReplayTranscript;
+        },
     onEvent: (event: ProviderAdapter.ProviderAdapterV2Event) => Effect.Effect<unknown> = () =>
       Effect.void,
     onRequest: (method: string, params: unknown) => Effect.Effect<void> = () => Effect.void,
@@ -1987,8 +3759,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const serverConfig = yield* ProviderReplayHarness.makeReplayServerConfig(
-        transcript.scenario,
+        fixture.scenario,
       ).pipe(Effect.orDie);
+      const transcript =
+        "transcript" in fixture ? fixture.transcript(serverConfig.attachmentsDir) : fixture;
       const changes = yield* makeChangeSignal;
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
@@ -2062,12 +3836,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }),
       });
       const threadId = ThreadId.make(`thread-${transcript.scenario}`);
+      const toolObservations: Array<ProviderAdapter.ProviderThreadToolsObservation> = [];
       const runtime = yield* adapter.openSession({
         threadId,
         providerSessionId: ProviderSessionId.make(`provider-session-${transcript.scenario}`),
         modelSelection: CODEX_TEST_MODEL_SELECTION,
         runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
         promptSuggestions,
+        observeThreadTools: (sample) => {
+          toolObservations.push(sample);
+        },
       });
       const providerThread = yield* runtime.ensureThread({
         threadId,
@@ -2116,6 +3894,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         runtime,
         providerThread,
         threadId,
+        toolObservations,
         serverConfig,
         events,
         continuationRequests,
@@ -2334,11 +4113,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   );
 
   it.effect.each([
-    { codex: "accepts", reply: { result: {} } },
-    { codex: "rejects", reply: { error: { code: -32601, message: "Method not found" } } },
+    { codex: "accepts", reply: { result: {} }, expectedSpeed: "fast" },
+    {
+      codex: "rejects",
+      reply: { error: { code: -32601, message: "Method not found" } },
+      expectedSpeed: "standard",
+    },
+    { codex: "reports another tier for", reply: { result: {} }, expectedSpeed: "ultrafast" },
+    { codex: "accepts after earlier work for", reply: { result: {} }, expectedSpeed: null },
   ] as const)(
     "a steer that changes the service tier still steers when Codex $codex the settings update",
-    ({ codex, reply }) =>
+    ({ codex, reply, expectedSpeed }) =>
       Effect.gen(function* () {
         const nativeThreadId = `steer-tier-thread-${codex}`;
         const nativeTurnId = `steer-tier-turn-${codex}`;
@@ -2347,6 +4132,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             scenario: `steer-service-tier-${codex}`,
             entries: [
               ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Work." }),
+              ...(expectedSpeed === null
+                ? [codexUsageUpdate(nativeThreadId, nativeTurnId, 1)]
+                : []),
               {
                 type: "expect_outbound",
                 label: "thread/settings/update",
@@ -2356,6 +4144,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   params: { threadId: nativeThreadId, serviceTier: "fast" },
                 },
               },
+              ...(expectedSpeed === "ultrafast"
+                ? [
+                    codexSettingsUpdate(
+                      nativeThreadId,
+                      CODEX_TEST_MODEL_SELECTION.model,
+                      "ultrafast",
+                    ),
+                  ]
+                : []),
               { type: "emit_inbound", frame: { id: 4, ...reply } },
               {
                 type: "expect_outbound",
@@ -2371,6 +4168,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 },
               },
               { type: "emit_inbound", frame: { id: 5, result: { turnId: nativeTurnId } } },
+              codexUsageUpdate(nativeThreadId, nativeTurnId, codex === "accepts" ? 1 : 2),
               {
                 type: "emit_inbound",
                 frame: {
@@ -2415,8 +4213,198 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         });
         yield* harness.firstTerminal;
         assert.equal(harness.terminalEvents()[0]?.status, "completed");
+        const billed = harness.events.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        assert.strictEqual(
+          billed?.type === "provider_turn.updated" ? billed.usageSpeed : undefined,
+          expectedSpeed,
+        );
+        const request = {
+          uncachedInputTokens: 8,
+          cachedInputTokens: 2,
+          cacheCreationTokens: 0,
+          outputTokens: 5,
+          reasoningTokens: 1,
+        };
+        assert.deepEqual(
+          billed?.type === "provider_turn.updated" ? billed.requestTokenUsage : undefined,
+          codex === "accepts" ? [request] : expectedSpeed === null ? [request, request] : undefined,
+        );
       }).pipe(
         Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each(["native", "prepared", "start", "steer"] as const)(
+    "delivers a file-kind image or rejects a mixed image prompt before the Codex request (%s)",
+    (delivery) =>
+      Effect.gen(function* () {
+        const scenario = `codex-image-delivery-${delivery}`;
+        const nativeThreadId = `${scenario}-thread`;
+        const nativeTurnId = `${scenario}-turn`;
+        const image = {
+          type: "file" as const,
+          id: ChatAttachmentId.make("codex-delivery-png"),
+          name: "diagram.png",
+          mimeType: "IMAGE/PNG",
+          sizeBytes: 3,
+        };
+        const unsupported = {
+          type: "image" as const,
+          id: ChatAttachmentId.make("codex-delivery-svg"),
+          name: "drawing.svg",
+          mimeType: "image/svg+xml",
+          sizeBytes: 3,
+        };
+        const path = yield* Path.Path;
+        const attachmentInput = (attachmentsDir: string) => [
+          {
+            type: "text" as const,
+            text: `Inspect.\n\n[Attached file "diagram.png" is saved at: ${path.join(attachmentsDir, "codex-delivery-png.png")}]`,
+          },
+          { type: "image" as const, url: "data:image/png;base64,AQID" },
+        ];
+        const requests: Array<{ method: string; params: unknown }> = [];
+        const settingsRequests: string[] = [];
+        const harness = yield* makeCodexReplayHarness(
+          {
+            scenario,
+            transcript: (attachmentsDir) =>
+              makeCodexReplayTranscript({
+                scenario,
+                entries: [
+                  ...codexReplayPreamble({
+                    nativeThreadId,
+                    nativeTurnId,
+                    prompt: "Inspect.",
+                    ...(delivery === "native" || delivery === "prepared"
+                      ? { sentInput: attachmentInput(attachmentsDir) }
+                      : {}),
+                  }),
+                  {
+                    type: "expect_outbound",
+                    frame: {
+                      id: 4,
+                      method: "turn/steer",
+                      params: {
+                        threadId: nativeThreadId,
+                        expectedTurnId: nativeTurnId,
+                        input: attachmentInput(attachmentsDir),
+                      },
+                    },
+                  },
+                  { type: "emit_inbound", frame: { id: 4, result: { turnId: nativeTurnId } } },
+                ],
+              }),
+          },
+          undefined,
+          (method, params) =>
+            Effect.sync(() => {
+              if (method === "turn/start" || method === "turn/steer")
+                requests.push({ method, params });
+              if (method === "thread/name/set" || method === "thread/settings/update")
+                settingsRequests.push(method);
+            }),
+        );
+        const fileSystem = yield* FileSystem.FileSystem;
+        const attachmentsDir = harness.serverConfig.attachmentsDir;
+        const imagePath = resolveAttachmentPath({ attachmentsDir, attachment: image })!;
+        yield* fileSystem.writeFile(imagePath, new Uint8Array([1, 2, 3]));
+        const input = makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(scenario),
+          text: "Inspect.",
+        });
+        if (delivery === "prepared") {
+          const prepared = yield* harness.runtime.prepareStartTurn!({
+            ...input,
+            message: {
+              ...input.message,
+              text: "Text before choosing a handoff.",
+              attachments: [image],
+            },
+          });
+          yield* fileSystem.remove(imagePath);
+          yield* harness.runtime.startTurn({
+            ...prepared,
+            message: { ...prepared.message, text: input.message.text },
+          });
+          assert.deepInclude(requests[0]?.params, { input: attachmentInput(attachmentsDir) });
+          return;
+        }
+        const rejected = { ...input.message, attachments: [image, unsupported] };
+        if (delivery === "start") {
+          const result = yield* harness.runtime
+            .startTurn({ ...input, message: rejected })
+            .pipe(Effect.result);
+          assert.isEmpty(requests, "a refused send must not publish a turn/start request");
+          assert.isEmpty(settingsRequests, "a refused send must not rename the native thread");
+          assert.match(
+            knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
+              "",
+            /image format/i,
+          );
+        }
+        const started = yield* harness.runtime
+          .startTurn(
+            delivery === "native"
+              ? { ...input, message: { ...input.message, attachments: [image] } }
+              : input,
+          )
+          .pipe(Effect.result);
+        if (delivery === "native") {
+          assert.deepInclude(requests[0]?.params, { input: attachmentInput(attachmentsDir) });
+        }
+        assert.equal(started._tag, "Success");
+        yield* harness.until(() =>
+          harness.events.some((event) => event.type === "provider_turn.updated"),
+        );
+        const providerTurnId = harness.events.flatMap((event) =>
+          event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+        )[0]!;
+        if (delivery === "steer") {
+          const result = yield* harness.runtime
+            .steerTurn({
+              ...input,
+              providerTurnId,
+              message: rejected,
+              modelSelection: {
+                ...input.modelSelection,
+                options: [{ id: "serviceTier", value: "fast" }],
+              },
+            })
+            .pipe(Effect.result);
+          assert.lengthOf(requests, 1, "a refused steer must not publish a turn/steer request");
+          assert.deepEqual(
+            settingsRequests,
+            ["thread/name/set"],
+            "a refused steer must retain the service tier",
+          );
+          assert.match(
+            knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
+              "",
+            /image format/i,
+          );
+        }
+        yield* harness.runtime.steerTurn({
+          ...input,
+          providerTurnId,
+          message: { ...input.message, attachments: [image] },
+        });
+        assert.deepInclude(requests[1]?.params, { input: attachmentInput(attachmentsDir) });
+      }).pipe(
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
@@ -3537,6 +5525,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         totalTokens: 15,
         inputTokens: 10,
         cachedInputTokens: 2,
+        cacheWriteInputTokens: 1,
         outputTokens: 5,
         reasoningOutputTokens: 1,
       };
@@ -3640,6 +5629,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(contextReport.providerTurn.providerThreadId, harness.providerThread.id);
         assert.equal(contextReport.providerTurn.tokenUsage?.usedTokens, 15);
         assert.equal(contextReport.providerTurn.tokenUsage?.maxTokens, 200_000);
+        assert.equal(
+          CodexAdapterV2.codexStaticCapabilities.context?.usageReporting,
+          contextReport.providerTurn.completedAt === null ? "live" : "per-turn",
+        );
       }
       const completed = harness.events.find(
         (event) =>
@@ -3647,15 +5640,32 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       );
       assert.equal(completed?.type, "provider_turn.updated");
       if (completed?.type === "provider_turn.updated") {
+        assert.equal(completed.driver, "codex");
+        assert.equal(completed.usageSpeed, "standard");
+        assert.deepEqual(completed.requestTokenUsage, [
+          {
+            uncachedInputTokens: 7,
+            cachedInputTokens: 2,
+            cacheCreationTokens: 1,
+            outputTokens: 5,
+            reasoningTokens: 1,
+          },
+        ]);
+        assert.isUndefined(completed.providerTurn.cost);
         assert.deepEqual(completed.providerTurn.turnTokenUsage, {
           usageStatus: "complete",
           usageScope: "main_agent",
           hasSubagents: false,
           inputTokens: 10,
           cachedInputTokens: 2,
+          cacheCreationTokens: 1,
           outputTokens: 5,
           reasoningTokens: 1,
         });
+        assert.deepEqual(
+          CodexAdapterV2.codexStaticCapabilities.usage?.tokens,
+          observedTurnTokenFields(completed.providerTurn.turnTokenUsage),
+        );
       }
       assert.isEmpty(assistantMessages(harness.events));
     }).pipe(
@@ -4555,6 +6565,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ],
       });
       const harness = yield* makeCodexReplayHarness(transcript);
+      assert.equal(
+        CodexAdapterV2.codexStaticCapabilities.context?.manualCompaction,
+        harness.runtime.compactThread !== undefined,
+      );
       assert.isDefined(harness.runtime.compactThread);
       yield* harness.runtime.compactThread!(
         makeCodexTestTurnInput({
@@ -4603,6 +6617,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.gen(function* () {
         const nativeThreadId = "unfinished-item-thread";
         const nativeTurnId = "unfinished-item-turn";
+        const imageUrl = "data:image/png;base64,Q09ERVhfUEFHRQ==";
         const error = {
           message: "Remote item stream disconnected",
           codexErrorInfo: "other",
@@ -4629,7 +6644,19 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   item: {
                     type: itemType,
                     id,
-                    ...(itemType === "webSearch" ? { query: "T3 Code", action: null } : {}),
+                    ...(itemType === "webSearch"
+                      ? {
+                          query: "T3 Code",
+                          action:
+                            id === "unfinished-item"
+                              ? { type: "openPage", url: imageUrl }
+                              : {
+                                  type: "findInPage",
+                                  url: "https://acme.test/",
+                                  pattern: `find ${imageUrl}`,
+                                },
+                        }
+                      : {}),
                   },
                   ...timestamps,
                 },
@@ -4716,7 +6743,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(unfinished[0]?.id, unfinished[1]?.id);
         assert.deepEqual(unfinished[1]?.startedAt, DateTime.makeUnsafe(1782622443000));
         if (unfinished[1]?.type === "web_search") {
-          assert.deepEqual(unfinished[1].patterns, ["T3 Code"]);
+          assert.deepEqual(unfinished[1].patterns, ["[image omitted]", "T3 Code"]);
+          assert.deepEqual(
+            completed.filter((item) => item.type === "web_search").map((item) => item.patterns),
+            Array.from({ length: 2 }, () => [
+              "find [image omitted]",
+              "https://acme.test/",
+              "T3 Code",
+            ]),
+          );
           assert.deepEqual(
             harness.events.flatMap((event) =>
               event.type === "node.updated" &&
@@ -4974,6 +7009,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.equal(resumed.status, "idle");
       assert.equal(DateTime.toEpochMillis(resumed.updatedAt), 1782622450000);
       assert.deepEqual(resumeThreadEnvs, [harness.threadId, undefined, explicitThreadId]);
+      assert.deepEqual(
+        harness.toolObservations.map(({ threadId, providerThreadId }) => ({
+          threadId,
+          providerThreadId,
+        })),
+        [
+          { threadId: harness.threadId, providerThreadId: undefined },
+          { threadId: harness.threadId, providerThreadId: undefined },
+          { threadId: explicitThreadId, providerThreadId: undefined },
+        ],
+      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -9436,6 +11482,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }),
         );
         const mcpApps = harness.runtime.mcpApps;
+        assert.equal(
+          CodexAdapterV2.codexStaticCapabilities.tools?.introspection,
+          mcpApps?.listTools ? "mcp" : "none",
+        );
         assert.ok(mcpApps, "Codex runtime should expose MCP apps");
 
         const result = yield* mcpApps.readResource({
@@ -10639,34 +12689,20 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             },
           },
         };
-        const initialSettings: CodexReplay.CodexAppServerReplayEntry = {
-          type: "emit_inbound",
-          frame: {
-            method: "thread/settings/updated",
-            params: {
-              threadId: RESUME_CHILD_THREAD,
-              threadSettings: {
-                model: "gpt-6-astra",
-                effort: "low",
-                serviceTier: "ultrafast",
-                modelProvider: "openai",
-                cwd: "/workspace",
-                approvalPolicy: "never",
-                approvalsReviewer: "auto_review",
-                collaborationMode: { mode: "default", settings: { model: "gpt-6-astra" } },
-                sandboxPolicy: { type: "dangerFullAccess" },
-              },
-            },
-          },
-        };
         const harness = yield* makeCodexReplayHarness(
           {
             ...resumeSubagentTranscript,
-            entries: resumeSubagentTranscript.entries.flatMap((entry) =>
-              entry.type === "emit_inbound" && entry.label === "turn/completed/root"
-                ? [entry, initialSettings, notification]
-                : [entry],
-            ),
+            entries: resumeSubagentTranscript.entries.flatMap((entry) => {
+              if (entry.type !== "emit_inbound") return [entry];
+              if (entry.label === `turn/completed/${RESUME_CHILD_TURN_1}`) {
+                return [
+                  codexSettingsUpdate(RESUME_CHILD_THREAD, "gpt-6-astra", "ultrafast"),
+                  codexUsageUpdate(RESUME_CHILD_THREAD, RESUME_CHILD_TURN_1, 1),
+                  entry,
+                ];
+              }
+              return entry.label === "turn/completed/root" ? [entry, notification] : [entry];
+            }),
           },
           (event) =>
             event.type === "subagent.updated" && event.subagent.model === model
@@ -10697,6 +12733,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           { id: "reasoningEffort", value: "low" },
           { id: "serviceTier", value: "ultrafast" },
         ]);
+        const billed = harness.events.find(
+          (event) =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.nativeTurnRef?.nativeId === RESUME_CHILD_TURN_1 &&
+            event.providerTurn.status === "completed",
+        );
+        assert.strictEqual(
+          billed?.type === "provider_turn.updated" ? billed.usageSpeed : undefined,
+          "ultrafast",
+        );
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -11529,6 +13575,25 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
       assert.equal(forkedProviderThread.nativeThreadRef?.nativeId, forkThreadId);
       assert.equal(forkedProviderThread.forkedFrom?.providerTurnId, firstTurn.id);
+      assert.deepEqual(
+        harness.toolObservations.map(({ threadId, providerThreadId, facts }) => ({
+          threadId,
+          providerThreadId,
+          facts,
+        })),
+        [
+          {
+            threadId: harness.threadId,
+            providerThreadId: undefined,
+            facts: { attachment: "unattached" },
+          },
+          {
+            threadId: ThreadId.make("thread-archived-fork-target"),
+            providerThreadId: undefined,
+            facts: { attachment: "unattached" },
+          },
+        ],
+      );
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -12326,7 +14391,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             }),
           ],
         });
-        const harness = yield* makeCodexReplayHarness(transcript);
+        const renames: unknown[] = [];
+        const harness = yield* makeCodexReplayHarness(transcript, undefined, (method, params) =>
+          Effect.sync(() => {
+            if (method === "thread/name/set") renames.push(params);
+          }),
+        );
         yield* (yield* McpProviderSessions.McpProviderSessions).set({
           environmentId: EnvironmentId.make("test"),
           threadId: harness.threadId,
@@ -12362,6 +14432,31 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
         // Inspecting the goal must not cancel its resume on the wake.
         yield* harness.runtime.startTurn(yield* goalTurnInput(harness, "/goal"));
+        const wake = yield* goalTurnInput(harness, "Child finished");
+        const rejected = yield* harness.runtime
+          .startTurn({
+            ...wake,
+            appThread: { ...wake.appThread, title: "Refused rename" },
+            message: {
+              ...wake.message,
+              attachments: [
+                {
+                  type: "image",
+                  id: ChatAttachmentId.make("goal-wake-svg"),
+                  name: "drawing.svg",
+                  mimeType: "image/svg+xml",
+                  sizeBytes: 3,
+                },
+              ],
+            },
+          })
+          .pipe(Effect.result);
+        assert.match(
+          knownProviderFailureMessage(rejected._tag === "Failure" ? rejected.failure : undefined) ??
+            "",
+          /image format/i,
+        );
+        assert.lengthOf(renames, 1, "a refused goal wake must keep the native name");
         yield* harness.runtime.startTurn(yield* goalTurnInput(harness, "Child finished"));
         yield* harness.until(() => providerGoals(harness.events).at(-1) === "active");
       }).pipe(

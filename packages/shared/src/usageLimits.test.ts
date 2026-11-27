@@ -76,7 +76,19 @@ describe("new thread model fallback", () => {
     providers: [limited, available],
     now,
   };
+  const gateway = {
+    instanceId: ProviderInstanceId.make("model-gateway-fixture"),
+    model: "glm-5.3",
+  };
   it.each([
+    [
+      "exhausted gateway preset",
+      {
+        defaultSelection: gateway,
+        providers: [{ ...limited, instanceId: gateway.instanceId }, available],
+      },
+      gateway,
+    ],
     ["exhausted default", {}, fallback],
     ["explicit selection", { explicitSelection: selection }, selection],
     ["missing default", { defaultSelection: null }, null],

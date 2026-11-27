@@ -39,6 +39,7 @@ import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import { APP_VERSION, HOSTED_APP_CHANNEL, HOSTED_APP_CHANNEL_LABEL } from "../../branding";
 import { AboutVersionTitle } from "./AboutVersionTitle";
+import { ChatModeSettingsSection } from "./ChatModeSettingsSection";
 import { CliCommandSettingsRow } from "./CliCommandSettingsRow";
 import { MobileAppSettingsRow } from "./MobileAppSettingsRow";
 import {
@@ -1232,6 +1233,7 @@ export function ChatSettingsPanel() {
 
   return (
     <SettingsPageContainer>
+      <ChatModeSettingsSection />
       <SettingsSection id="composer" title={gt("Composer")}>
         <SettingsRow
           {...setting("composer-rich-text")}
@@ -1342,16 +1344,16 @@ export function ChatSettingsPanel() {
           description={
             settings.sendShortcut === "mod-enter-multiline"
               ? gt(
-                  "Queue follow-ups while the agent runs or steer the current run. Press {modifier} + Enter for single-line prompts or {modifier} + Shift + Enter for multiline prompts to do the opposite for one message.",
+                  "Queue follow-ups while the agent runs, steer the current run, or interrupt and send immediately. Press {modifier} + Enter for single-line prompts or {modifier} + Shift + Enter for multiline prompts to switch for one message.",
                   { modifier: modifierLabel },
                 )
               : settings.sendShortcut === "mod-enter"
                 ? gt(
-                    "Queue follow-ups while the agent runs or steer the current run. Press {modifier} + Shift + Enter to do the opposite for one message.",
+                    "Queue follow-ups while the agent runs, steer the current run, or interrupt and send immediately. Press {modifier} + Shift + Enter to switch for one message.",
                     { modifier: modifierLabel },
                   )
                 : gt(
-                    "Queue follow-ups while the agent runs or steer the current run. Press {modifier} + Enter to do the opposite for one message.",
+                    "Queue follow-ups while the agent runs, steer the current run, or interrupt and send immediately. Press {modifier} + Enter to switch for one message.",
                     { modifier: modifierLabel },
                   )
           }
@@ -1371,7 +1373,7 @@ export function ChatSettingsPanel() {
             <Select
               value={settings.followUpBehavior}
               onValueChange={(value) => {
-                if (value === "queue" || value === "steer") {
+                if (value === "queue" || value === "steer" || value === "restart") {
                   updateSettings({ followUpBehavior: value });
                 }
               }}
@@ -1382,7 +1384,11 @@ export function ChatSettingsPanel() {
                 aria-label={gt("Follow-up behavior")}
               >
                 <SelectValue>
-                  {settings.followUpBehavior === "queue" ? gt("Queue") : gt("Steer")}
+                  {settings.followUpBehavior === "queue"
+                    ? gt("Queue")
+                    : settings.followUpBehavior === "restart"
+                      ? gt("Interrupt and send")
+                      : gt("Steer")}
                 </SelectValue>
               </SelectTrigger>
               <SelectPopup align="end" alignItemWithTrigger={false}>
@@ -1391,6 +1397,9 @@ export function ChatSettingsPanel() {
                 </SelectItem>
                 <SelectItem value="steer">
                   <T>Steer</T>
+                </SelectItem>
+                <SelectItem value="restart">
+                  <T>Interrupt and send</T>
                 </SelectItem>
               </SelectPopup>
             </Select>

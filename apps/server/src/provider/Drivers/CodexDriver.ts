@@ -1,3 +1,4 @@
+import { readCodexEndpointStatus } from "../providerEndpointStatus.ts";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { CodexSettings, ProviderDriverKind } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
@@ -22,6 +23,9 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import {
   createCodexAdapterV2,
+  codexStaticCapabilities,
+  codexNativeThreadContextPolicy,
+  isCodexContextPolicyVersionVerified,
   type CodexAdapterV2DriverEnv,
 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -32,13 +36,17 @@ import {
   makeCodexSkillsProbe,
   withCodexAppServerClient,
 } from "../CodexProvider.ts";
-import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
+import { resolveCodexInstanceEndpoint, resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import { applyCodexModelCatalog } from "../codexModelCatalog.ts";
 import type { ProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import type { DriverContextFilesDeclaration } from "@t3tools/provider-core/server/contextFiles";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  CODEX_ENDPOINT_CREDENTIAL_VARIABLE,
+  mergeProviderProcessEnvironment,
+} from "../providerProcessEnvironment.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   makeCachedProviderMaintenanceResolution,
@@ -52,10 +60,12 @@ import {
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
 import {
+  codexContextFilesConfig,
   codexContinuationIdentity,
   codexHomeLaunchArgs,
   materializeCodexShadowHome,
   resolveCodexHomeLayout,
+  codexManagedSkillRoots,
 } from "./CodexHomeLayout.ts";
 import { makeManagedCodexProvider } from "./CodexManagedProvider.ts";
 import { codexUsageReader } from "./codexUsage.ts";
@@ -147,6 +157,18 @@ export type CodexDriverEnv =
   | CodexInstallation.CodexInstallation
   | CodexManagedTokenBroker.CodexManagedTokenBroker;
 
+export const CODEX_CONTEXT_FILES: DriverContextFilesDeclaration = {
+  // App-server transcripts confirm $CODEX_HOME/AGENTS.md then ancestor AGENTS.md; limits/fallbacks are unconfirmed here.
+  status: "partial",
+  defaultUserConfigDir: ".codex",
+  rules: [
+    { scope: "user", base: "config-dir", pattern: { kind: "file", relativePath: "AGENTS.md" } },
+    { scope: "ancestors", pattern: { kind: "file", relativePath: "AGENTS.md" } },
+  ],
+  precedence: ["user", "ancestor", "cwd"],
+  sizeLimit: { kind: "unknown" },
+};
+
 export const CodexDriver: ProviderDriver<
   CodexSettings,
   CodexDriverEnv,
@@ -157,8 +179,29 @@ export const CodexDriver: ProviderDriver<
     displayName: "Codex",
     supportsMultipleInstances: true,
   },
+  contextFiles: CODEX_CONTEXT_FILES,
   configSchema: CodexSettings,
   defaultConfig: (): CodexSettings => decodeCodexSettings({}),
+  getStaticCapabilities: (config) =>
+    config === undefined ||
+    config.setupMode === "managed" ||
+    resolveCodexInstanceEndpoint(config) !== undefined
+      ? codexStaticCapabilities
+      : {
+          ...codexStaticCapabilities,
+          context: {
+            ...codexStaticCapabilities.context,
+            autoCompaction: { mode: "native", threadPolicy: codexNativeThreadContextPolicy },
+          },
+        },
+  assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
+    snapshot.enabled &&
+    snapshot.installed &&
+    snapshot.endpointStatus?.source === "vendorDefault" &&
+    snapshot.version !== null &&
+    isCodexContextPolicyVersionVerified(snapshot.version)
+      ? declaration
+      : undefined,
   usage: codexUsageReader,
   create: Effect.fn("CodexDriver.create")(function* ({
     instanceId,
@@ -186,10 +229,7 @@ export const CodexDriver: ProviderDriver<
     const installation = yield* CodexInstallation.CodexInstallation;
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER_KIND);
-    const processEnv = yield* mergeProviderInstanceEnvironment(
-      environment,
-      yield* HostProcess.Environment,
-    );
+    const processEnv = yield* mergeProviderProcessEnvironment("codex", config, environment);
     const environmentHome = processEnv.CODEX_HOME;
     const homeConfig =
       !config.homePath.trim() && environmentHome?.trim()
@@ -227,7 +267,7 @@ export const CodexDriver: ProviderDriver<
         makeCodexMaintenanceResolver(homeLayout.sharedHomePath),
         {
           binaryPath: effectiveConfig.binaryPath,
-          env: processEnv,
+          env: { ...processEnv, [CODEX_ENDPOINT_CREDENTIAL_VARIABLE]: undefined },
         },
       ).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -273,6 +313,28 @@ export const CodexDriver: ProviderDriver<
       ),
     );
 
+    const endpointStatus = readCodexEndpointStatus(
+      effectiveConfig,
+      homeLayout.sharedHomePath,
+      processEnv,
+      environment,
+    ).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, pathService),
+    );
+    const withEndpoint = (draft: Parameters<typeof stampIdentity>[0]) =>
+      endpointStatus.pipe(
+        Effect.map((status) =>
+          stampIdentity({
+            ...draft,
+            endpointStatus:
+              status.source === "vendorDefault" && draft.auth.type === "chatgpt"
+                ? { ...status, hostname: "chatgpt.com" }
+                : status,
+          }),
+        ),
+      );
+
     // Kick the TTL-gated manifest refresh in the background and classify with the in-memory
     // manifest, so a slow or hung fetch never delays the provider check.
     const checkProvider = modelCatalog.refreshInBackground.pipe(
@@ -280,10 +342,11 @@ export const CodexDriver: ProviderDriver<
         Effect.zipWith(
           checkCodexProviderStatus(effectiveConfig, undefined, processEnv),
           currentCatalog,
-          (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
+          applyCodexModelCatalog,
           { concurrent: true },
         ),
       ),
+      Effect.flatMap(withEndpoint),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, pathService),
@@ -298,8 +361,8 @@ export const CodexDriver: ProviderDriver<
         Effect.zipWith(
           makePendingCodexProvider(settings.provider),
           currentCatalog,
-          (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
-        ),
+          applyCodexModelCatalog,
+        ).pipe(Effect.flatMap(withEndpoint)),
       checkProvider,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
@@ -336,15 +399,25 @@ export const CodexDriver: ProviderDriver<
         ? snapshot.getSnapshot
         : Effect.all([
             snapshot.getSnapshot,
-            probeSkills({
-              binaryPath: effectiveConfig.binaryPath,
-              homePath: effectiveConfig.homePath,
-              launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
-              cwd,
-              environment: processEnv,
-            }).pipe(Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv))),
+            probeSkills
+              .read({
+                binaryPath: effectiveConfig.binaryPath,
+                homePath: effectiveConfig.homePath,
+                launchArgs: resolveCodexLaunchArgs(
+                  effectiveConfig.launchArgs,
+                  processEnv,
+                  effectiveConfig,
+                ),
+                cwd,
+                environment: processEnv,
+              })
+              .pipe(Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv))),
           ]).pipe(
-            Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })),
+            Effect.map(([machineSnapshot, { skills, startedAt }]) => ({
+              ...machineSnapshot,
+              skills,
+              workspaceSkillDiscoveryStartedAt: startedAt,
+            })),
             Effect.mapError(
               (cause) =>
                 new ProviderDriverError({
@@ -367,7 +440,11 @@ export const CodexDriver: ProviderDriver<
             const { client } = yield* withCodexAppServerClient({
               binaryPath: effectiveConfig.binaryPath,
               homePath: effectiveConfig.homePath,
-              launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+              launchArgs: resolveCodexLaunchArgs(
+                effectiveConfig.launchArgs,
+                processEnv,
+                effectiveConfig,
+              ),
               cwd: process.cwd(),
               environment: processEnv,
             });
@@ -428,8 +505,12 @@ export const CodexDriver: ProviderDriver<
       enabled,
       snapshot,
       snapshotForCwd,
+      workspaceSkillChanges: probeSkills.changes,
+      machineSkillDiscovery: "neutral-directory",
+      managedSkillRoots: () => Effect.succeed(codexManagedSkillRoots(pathService, homeLayout)),
       consumeResetCredit,
       capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,
+      contextFilesConfig: codexContextFilesConfig(homeLayout),
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

@@ -2,19 +2,31 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
-import { AuthOrchestrationOperateScope, AuthSourceControlWriteScope } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthSourceControlWriteScope,
+  EnvironmentId,
+  ProjectId,
+} from "@t3tools/contracts";
 import { act, render } from "../../test/render";
 import { CommandPalette } from "./CommandPalette";
 import { openCommandPalette } from "../commandPaletteBus";
+import {
+  localEnvironmentIdAtom,
+  localEnvironmentRegistrationPendingAtom,
+} from "../state/primaryEnvironment";
 import { primaryServerKeybindingsAtom } from "../state/server";
+import { __resetWindowSidebarModeForTests, setWindowSidebarMode } from "../hooks/useChatMode";
 
 const scopes = vi.hoisted(() => ({
   denied: undefined as string | undefined,
   sourceControl: undefined as unknown,
+  startCodeThread: undefined as (() => Promise<null>) | undefined,
 }));
 const setup = (deniedScope?: string, sourceControl?: unknown) => {
   scopes.denied = deniedScope;
   scopes.sourceControl = sourceControl;
+  scopes.startCodeThread = undefined;
 };
 const githubAvailable = {
   versionControlSystems: [],
@@ -38,8 +50,19 @@ const githubAvailable = {
 
 vi.mock("@effect/atom-react", async (original) => ({
   ...(await original<typeof import("@effect/atom-react")>()),
-  useAtomValue: (atom: unknown) =>
-    atom === primaryServerKeybindingsAtom ? DEFAULT_RESOLVED_KEYBINDINGS : [],
+  useAtomValue: (atom: unknown) => {
+    if (atom === primaryServerKeybindingsAtom) return DEFAULT_RESOLVED_KEYBINDINGS;
+    if (atom === localEnvironmentIdAtom) return null;
+    if (atom === localEnvironmentRegistrationPendingAtom) return true;
+    if (
+      typeof atom === "object" &&
+      atom !== null &&
+      "label" in atom &&
+      String(atom.label).includes("last-known-offer-chat-by-environment")
+    )
+      return new Map();
+    return [];
+  },
 }));
 vi.mock("../hooks/useTheme", () => ({
   useRenderedAppearance: () => "light",
@@ -53,17 +76,35 @@ vi.mock("../hooks/useSettings", async (original) => ({
   useUpdateEnvironmentSettings: () => () => undefined,
 }));
 vi.mock("../hooks/useScratchProject", () => ({
-  useScratchProject: () => ({ scratchEnvironmentId: () => null }),
+  createScratchProjectActions: () => ({}),
+  reportScratchFailure: () => {},
+  useScratchProject: () => ({
+    scratchEnvironmentId: () => null,
+    scratchWorkspaceRootFor: () => null,
+  }),
 }));
 vi.mock("../hooks/useNewProject", () => ({ useNewProject: () => async () => undefined }));
 vi.mock("../hooks/useHandleNewThread", () => ({
   useHandleNewThread: () => ({
     activeDraftThread: null,
     activeThread: null,
-    defaultProjectRef: null,
-    handleNewThread: async () => undefined,
+    defaultProjectRef: scopes.startCodeThread
+      ? { environmentId: repo.environmentId, projectId: repo.id }
+      : null,
   }),
-  useNewThreadHandler: () => async () => undefined,
+  useStartThread:
+    () =>
+    async (
+      request: Parameters<
+        ReturnType<typeof import("../hooks/useHandleNewThread").createWebThreadStarter>
+      >[0],
+    ) => {
+      if (request.mode === "code") return scopes.startCodeThread?.() ?? null;
+      const { createWebThreadStarter } = await vi.importActual<
+        typeof import("../hooks/useHandleNewThread")
+      >("../hooks/useHandleNewThread");
+      return createWebThreadStarter({} as never)(request);
+    },
 }));
 vi.mock("../hooks/useOpenPanelPullRequestUrl", () => ({ useOpenPanelPullRequestUrl: () => null }));
 vi.mock("../connection/useDesktopLocalBootstraps", () => ({ useDesktopLocalBootstraps: () => [] }));
@@ -75,29 +116,48 @@ vi.mock("../state/use-atom-query-runner", () => ({
   // Doubles as the add-project folder scan, which finds nothing to track.
   useAtomQueryRunner: () => async () => ({ _tag: "Success", value: { folders: [] } }),
 }));
+const repo = {
+  id: ProjectId.make("code-repository"),
+  environmentId: EnvironmentId.make("local"),
+  title: "Code repository",
+  workspaceRoot: "/workspace/code-repository",
+  repositoryIdentity: null,
+  defaultModelSelection: null,
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  scripts: [],
+};
+const offlineHost = {
+  environmentId: EnvironmentId.make("offline"),
+  label: "Offline host",
+  connection: { phase: "offline" },
+  entry: { enabled: true, target: { _tag: "SavedConnectionTarget" } },
+  serverConfig: null,
+};
+const localHost = {
+  environmentId: repo.environmentId,
+  label: "Local",
+  connection: { phase: "connected" },
+  entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget" } },
+  serverConfig: {
+    environment: { platform: { os: "linux" }, capabilities: { projectCloneTracking: true } },
+    settings: { addProjectBaseDirectory: "/workspace/" },
+    newProjectsRoot: "/workspace/",
+    scratchWorkspaceRoot: "/scratch",
+  },
+};
+const paletteEnvironments = () => (scopes.startCodeThread ? [offlineHost, localHost] : [localHost]);
+
 vi.mock("../state/environments", async (original) => ({
   ...(await original<typeof import("../state/environments")>()),
-  useEnvironments: () => ({
-    environments: [
-      {
-        environmentId: "local",
-        label: "Local",
-        connection: { phase: "connected" },
-        entry: { target: { _tag: "PrimaryConnectionTarget" } },
-        serverConfig: {
-          environment: { platform: { os: "linux" }, capabilities: { projectCloneTracking: true } },
-          settings: { addProjectBaseDirectory: "/workspace/" },
-          newProjectsRoot: "/workspace/",
-        },
-      },
-    ],
-  }),
+  useEnvironments: () => ({ environments: paletteEnvironments() }),
+  readEnvironments: () => paletteEnvironments(),
   usePrimaryEnvironmentId: () => "local",
   useEnvironmentProviders: () => new Map(),
 }));
 vi.mock("../state/entities", async (original) => ({
   ...(await original<typeof import("../state/entities")>()),
-  useProjects: () => [],
+  useProjects: () => (scopes.startCodeThread ? [repo] : []),
   useThreadShells: () => [],
   useVisibleThreadShells: () => [],
   useHiddenThreadKeys: () => new Set(),
@@ -243,4 +303,48 @@ it("tells screen readers whether a new project will be published", async () => {
   await expect.element(option).toHaveAttribute("aria-checked", "false");
   await option.click();
   await expect.element(option).toHaveAttribute("aria-checked", "true");
+});
+
+it("uses the Chat destination for New shortcuts even inside a filtered palette", async () => {
+  setup();
+  const startCode = vi.fn(async () => null);
+  scopes.startCodeThread = startCode;
+  setWindowSidebarMode("chat");
+  using _mode = { [Symbol.dispose]: __resetWindowSidebarModeForTests };
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await act(() => openCommandPalette());
+  const input = page.getByRole("combobox");
+  await expect.element(input).toBeVisible();
+  await expect.element(page.getByText(/New thread in/).first()).toBeVisible();
+
+  const mac = /Mac/.test(navigator.platform);
+  const newInProjectShortcut = () =>
+    new KeyboardEvent("keydown", {
+      key: "N",
+      code: "KeyN",
+      shiftKey: true,
+      metaKey: mac,
+      ctrlKey: !mac,
+      bubbles: true,
+      cancelable: true,
+    });
+  await act(() => input.element().dispatchEvent(newInProjectShortcut()));
+  expect(startCode).not.toHaveBeenCalled();
+  await expect
+    .element(page.getByText("Primary chat environment is still connecting"))
+    .toBeVisible();
+  await expect.element(page.getByRole("option", { name: "Local" })).toBeVisible();
+
+  await input.fill("unrelated query");
+  const newShortcut = new KeyboardEvent("keydown", {
+    key: "n",
+    code: "KeyN",
+    metaKey: mac,
+    ctrlKey: !mac,
+    bubbles: true,
+    cancelable: true,
+  });
+  await act(() => input.element().dispatchEvent(newShortcut));
+  expect(newShortcut.defaultPrevented).toBe(true);
+  await expect.element(page.getByRole("option", { name: "Local" })).toBeVisible();
 });

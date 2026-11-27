@@ -48,6 +48,7 @@ it.effect("reports redacted stderr when the overall discovery deadline expires",
     yield* Deferred.await(started);
     yield* TestClock.adjust("30 seconds");
     const status = yield* Fiber.join(probing);
+    assert.propertyVal(status, "skillsUnread", true);
     assert.include(status.message ?? "", "phase: main > createAgentSession");
     assert.notInclude(status.message ?? "", "secret-value");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

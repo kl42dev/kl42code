@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ContextPolicyMeasurement } from "./contextPolicy.ts";
 
 const TrimmedNonEmptyStringSchema = TrimmedNonEmptyString;
 
@@ -44,6 +45,7 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
   durationMs: Schema.optional(NonNegativeInt),
   compactsAutomatically: Schema.optional(Schema.Boolean),
   autoCompactThreshold: Schema.optional(PositiveInt),
+  policyMeasurement: Schema.optionalKey(ContextPolicyMeasurement),
   cost: Schema.optional(
     Schema.Struct({
       amount: Schema.Number.check(Schema.isFinite()),
@@ -84,6 +86,38 @@ export const TurnTokenUsage = Schema.Union([
   }),
 ]);
 export type TurnTokenUsage = typeof TurnTokenUsage.Type;
+
+const usageCostFields = {
+  amount: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0)),
+  currency: TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(32)),
+};
+
+export const TurnCost = Schema.Struct({
+  ...usageCostFields,
+  source: Schema.Literals(["providerReported", "modelPriced"]),
+});
+export type TurnCost = typeof TurnCost.Type;
+
+/** Usage recorded by this thread's own terminal provider turns, including rewound turns. */
+export const ThreadUsageTotals = Schema.Struct({
+  inputTokens: Schema.optionalKey(NonNegativeInt),
+  cachedInputTokens: Schema.optionalKey(NonNegativeInt),
+  cacheCreationTokens: Schema.optionalKey(NonNegativeInt),
+  outputTokens: Schema.optionalKey(NonNegativeInt),
+  reasoningTokens: Schema.optionalKey(NonNegativeInt),
+  /** At least one terminal turn has no attributable cost. Absent on older projections. */
+  hasUnpricedTurns: Schema.optionalKey(Schema.Boolean),
+  /** One sum per currency. Mixed means the currency includes both reported and estimated costs. */
+  costs: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        ...usageCostFields,
+        source: Schema.Literals(["providerReported", "modelPriced", "mixed"]),
+      }),
+    ),
+  ),
+});
+export type ThreadUsageTotals = typeof ThreadUsageTotals.Type;
 
 export const ToolActivitySurface = Schema.Literals(["browser", "computer"]);
 export type ToolActivitySurface = typeof ToolActivitySurface.Type;

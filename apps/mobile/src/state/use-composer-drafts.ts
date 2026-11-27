@@ -541,6 +541,12 @@ const PersistedComposerDraftsSchema = Schema.Struct({
       Schema.Record(Schema.String, Schema.Array(ProviderOptionSelectionSchema)),
     ),
   ),
+  chatModelOptionMemory: Schema.optional(
+    Schema.Record(
+      Schema.String,
+      Schema.Record(Schema.String, Schema.Array(ProviderOptionSelectionSchema)),
+    ),
+  ),
   cloudAccountId: Schema.optional(Schema.String),
   signedOutDrafts: Schema.optional(
     Schema.Record(
@@ -589,6 +595,11 @@ export type ModelOptionMemoryState = Readonly<
 export const modelOptionMemoryAtom = Atom.make<ModelOptionMemoryState>({}).pipe(
   Atom.keepAlive,
   Atom.withLabel("mobile:model-option-memory"),
+);
+
+export const chatModelOptionMemoryAtom = Atom.make<ModelOptionMemoryState>({}).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile:chat-model-option-memory"),
 );
 
 interface SignedOutDrafts {
@@ -765,6 +776,7 @@ export function decodePersistedComposerState(value: unknown): {
   readonly drafts: Record<string, ComposerDraft>;
   readonly stickyModelSelection: ModelSelection | null;
   readonly modelOptionMemory: ModelOptionMemoryState;
+  readonly chatModelOptionMemory: ModelOptionMemoryState;
   readonly cloudDrafts: ComposerCloudDraftState;
 } {
   const parsed = decodePersistedComposerDraftsDocument(value);
@@ -795,6 +807,7 @@ export function decodePersistedComposerState(value: unknown): {
     ),
     stickyModelSelection: parsed.stickyModelSelection ?? null,
     modelOptionMemory: parsed.modelOptionMemory ?? {},
+    chatModelOptionMemory: parsed.chatModelOptionMemory ?? {},
     cloudDrafts: {
       accountId: parsed.cloudAccountId ?? null,
       signedOut: Object.fromEntries(
@@ -836,6 +849,7 @@ async function loadPersistedComposerState(): Promise<
         drafts: {},
         stickyModelSelection: null,
         modelOptionMemory: {},
+        chatModelOptionMemory: {},
         cloudDrafts: { accountId: null, signedOut: {} },
       };
     }
@@ -871,6 +885,9 @@ async function writePersistedComposerState(
       ...(stickyModelSelection ? { stickyModelSelection } : {}),
       ...(Object.keys(appAtomRegistry.get(modelOptionMemoryAtom)).length > 0
         ? { modelOptionMemory: appAtomRegistry.get(modelOptionMemoryAtom) }
+        : {}),
+      ...(Object.keys(appAtomRegistry.get(chatModelOptionMemoryAtom)).length > 0
+        ? { chatModelOptionMemory: appAtomRegistry.get(chatModelOptionMemoryAtom) }
         : {}),
       ...(cloudDrafts.accountId ? { cloudAccountId: cloudDrafts.accountId } : {}),
       ...(Object.keys(cloudDrafts.signedOut).length > 0
@@ -1160,6 +1177,18 @@ export function ensureComposerDraftsLoaded(): void {
           Object.entries(current).map(([instanceId, models]) => [
             instanceId,
             { ...persisted.modelOptionMemory[instanceId], ...models },
+          ]),
+        ),
+      });
+    }
+    if (Object.keys(persisted.chatModelOptionMemory).length > 0) {
+      const current = appAtomRegistry.get(chatModelOptionMemoryAtom);
+      appAtomRegistry.set(chatModelOptionMemoryAtom, {
+        ...persisted.chatModelOptionMemory,
+        ...Object.fromEntries(
+          Object.entries(current).map(([instanceId, models]) => [
+            instanceId,
+            { ...persisted.chatModelOptionMemory[instanceId], ...models },
           ]),
         ),
       });

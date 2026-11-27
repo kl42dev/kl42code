@@ -2,6 +2,8 @@ import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/sna
 import {
   ProviderDriverKind,
   settingsSecretLiteral,
+  type ContextPolicyCapability,
+  type ServerProvider,
   type ServerProviderModel,
 } from "@t3tools/contracts";
 import { OpenCodeSettings } from "../settings.ts";
@@ -12,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -26,7 +29,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { compareSemverVersions } from "@t3tools/shared/semver";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as OpenCodeAdapterV2 from "./adapter.ts";
 import * as OpenCode2AdapterV2 from "./v2/adapter.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -65,6 +68,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import { UNKNOWN_CONTEXT_FILES_DECLARATION } from "@t3tools/provider-core/server/contextFiles";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { providerProbeEnvironment } from "@t3tools/provider-core/server/snapshotProbe";
@@ -164,6 +168,7 @@ function workspaceModelsFor(
 // Hot reads use the last successful probe; session opens await it to select the correct protocol.
 function selectOpenCodeRuntimeAdapter(input: {
   readonly probe: OpenCodeRuntimeProbe;
+  readonly external: boolean;
   readonly resolve: Effect.Effect<ProbedOpenCode, OpenCodeRuntime.OpenCodeRuntimeError>;
   readonly v1: ProviderAdapter.ProviderAdapterV2["Service"];
   readonly v2: ProviderAdapter.ProviderAdapterV2["Service"];
@@ -174,6 +179,11 @@ function selectOpenCodeRuntimeAdapter(input: {
   return {
     instanceId: input.v1.instanceId,
     driver: DRIVER_KIND,
+    readInstructionOverrides: () =>
+      Effect.map(input.probe.lastSuccess, (probe) => ({
+        openCodeGeneration: Option.getOrUndefined(probe)?.generation ?? "v1",
+        mcpUnavailable: input.external,
+      })),
     getCapabilities: Effect.fn("OpenCodeDriver.getCapabilities")(function* () {
       const probed = Option.getOrUndefined(yield* input.probe.lastSuccess);
       const adapter = yield* pick(Effect.succeed(probed));
@@ -246,548 +256,670 @@ export type OpenCodeDriverEnv =
   | OpenCodeRuntime.OpenCodeRuntime
   | Path.Path;
 
-export const OpenCodeDriver: ProviderDriver<
-  OpenCodeSettings,
-  OpenCodeDriverEnv,
-  OpenCodeUsageReaderEnv
-> = {
-  driverKind: DRIVER_KIND,
-  metadata: {
-    displayName: "OpenCode",
-    supportsMultipleInstances: true,
-  },
-  configSchema: OpenCodeSettings,
-  defaultConfig: (): OpenCodeSettings => decodeOpenCodeSettings({}),
-  usage: openCodeUsageReader,
-  create: Effect.fn("OpencodeDriver.create")(function* ({
-    instanceId,
-    displayName,
-    accentColor,
-    environment,
-    enabled,
-    config,
-  }) {
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const fileSystem = yield* FileSystem.FileSystem;
-    const pathService = yield* Path.Path;
-    const openCodeRuntime = yield* OpenCodeRuntime.OpenCodeRuntime;
-    const agentScope = yield* AgentScope;
-    const httpClient = yield* HttpClient.HttpClient;
-    const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
-    const digest = yield* Digest.Digest;
-    const host = yield* ProviderHost.ProviderHost;
-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
-    const continuationIdentity = defaultProviderContinuationIdentity({
-      driverKind: DRIVER_KIND,
-      instanceId,
-    });
-    const stampIdentity = withInstanceIdentity({
-      instanceId,
-      driverKind: DRIVER_KIND,
-      displayName,
-      accentColor,
-      continuationGroupKey: continuationIdentity.continuationKey,
-    });
-    const effectiveConfig = {
-      ...config,
-      enabled,
-      binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
-      // The instance registry has already read a referenced password from its secret provider.
-      serverPassword: settingsSecretLiteral(config.serverPassword),
-    } satisfies OpenCodeSettings;
-    const probeRuntime = (probeEnv: NodeJS.ProcessEnv) =>
-      probeOpenCodeRuntime(effectiveConfig, probeEnv).pipe(
-        Effect.provideService(HttpClient.HttpClient, httpClient),
-        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
-      );
-    const runtimeProbe = yield* makeOpenCodeRuntimeProbe(
-      probeRuntime(providerProbeEnvironment(processEnv)),
-    );
-    // A mise shim cannot install OpenCode offline; a session or text generation the user started
-    // may, so without a cached result it probes once online and caches what mise installed.
-    const resolveRuntime =
-      effectiveConfig.serverUrl.trim().length > 0
-        ? runtimeProbe.get
-        : runtimeProbe.lastSuccess.pipe(
-            Effect.flatMap(
-              Option.match({
-                onSome: Effect.succeed,
-                onNone: () => probeRuntime(processEnv).pipe(Effect.tap(runtimeProbe.record)),
-              }),
-            ),
-          );
-    const noUpdate = makeManualOnlyProviderMaintenanceCapabilities({
-      provider: DRIVER_KIND,
-      packageName: null,
-    });
-    const maintenanceFor = (probed: typeof runtimeProbe.get) =>
-      probed.pipe(
-        Effect.map((result) => result.generation),
-        Effect.option,
-        Effect.flatMap((generation) =>
-          Option.isNone(generation)
-            ? Effect.succeed(noUpdate)
-            : resolveProviderMaintenanceCapabilitiesEffect(openCodeUpdateFor(generation.value), {
-                binaryPath: effectiveConfig.binaryPath,
-                env: processEnv,
-              }),
-        ),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, pathService),
-      );
-    const cachedMaintenance = yield* makeCachedProviderMaintenanceResolution(
-      maintenanceFor(
-        isLocalOpenCodeServerUrl(effectiveConfig.serverUrl)
-          ? probeOpenCodeBinary(
-              effectiveConfig.binaryPath,
-              providerProbeEnvironment(processEnv),
-            ).pipe(
-              Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
-              Effect.catch(() => runtimeProbe.get),
-            )
-          : runtimeProbe.get,
-      ),
-    );
-    const resolveMaintenance = (options?: { readonly fresh?: boolean }) =>
-      !effectiveConfig.enabled
-        ? Effect.succeed(noUpdate)
-        : options?.fresh === true
-          ? runtimeProbe.refresh.pipe(
-              Effect.ignore,
-              Effect.andThen(cachedMaintenance({ fresh: true })),
-            )
-          : cachedMaintenance();
-    const openCodeV1Adapter = yield* OpenCodeAdapterV2.OpenCodeAdapterV2Driver.create({
+const OPENCODE_V1_MIN_POLICY_VERSION = "1.3.15";
+// Production OpenCode 1.x qualification table ships empty until a real-binary qualification
+// verifies step-finish ownership, summarize receipts, and lifecycle invariants for a release.
+const OPENCODE_QUALIFIED_THREAD_POLICY_VERSIONS: ReadonlySet<string> = new Set();
+
+function isQualifiedOpenCodeV1PolicyVersion(
+  version: string,
+  qualifiedVersions: ReadonlySet<string>,
+): boolean {
+  const parsed = parseSemver(version);
+  if (
+    parsed === null ||
+    parsed.major !== 1 ||
+    parsed.prerelease.length > 0 ||
+    compareSemverVersions(version, OPENCODE_V1_MIN_POLICY_VERSION) < 0
+  ) {
+    return false;
+  }
+  const canonical = `${parsed.major}.${parsed.minor}.${parsed.patch}`;
+  if (version.trim().replace(/^v/, "") !== canonical) {
+    return false;
+  }
+  return qualifiedVersions.has(canonical);
+}
+
+function assessOpenCodeThreadContextPolicy<
+  D extends Exclude<ContextPolicyCapability, { mode: "none" }>,
+>(input: {
+  readonly snapshot: ServerProvider;
+  readonly declaration: D;
+  readonly probed?: ProbedOpenCode;
+  readonly requireProbed?: boolean;
+  readonly qualifiedVersions?: ReadonlySet<string>;
+}): D | undefined {
+  const {
+    snapshot,
+    declaration,
+    probed,
+    requireProbed,
+    qualifiedVersions = OPENCODE_QUALIFIED_THREAD_POLICY_VERSIONS,
+  } = input;
+  if (
+    !snapshot.enabled ||
+    !snapshot.installed ||
+    snapshot.status !== "ready" ||
+    snapshot.auth.status !== "authenticated" ||
+    snapshot.compatibilityAdvisory?.status === "broken" ||
+    snapshot.version === null
+  ) {
+    return undefined;
+  }
+  const hasV2Presentation = (snapshot.supportedRuntimeModes?.length ?? 0) > 0;
+  // OpenCode 2.x step readings are display-only; stable probed 1.x >= 1.3.15 is the precondition
+  // for a row in the qualification table (which ships empty in production).
+  if (
+    hasV2Presentation ||
+    !isQualifiedOpenCodeV1PolicyVersion(snapshot.version, qualifiedVersions)
+  ) {
+    return undefined;
+  }
+  if (requireProbed === true && probed === undefined) {
+    return undefined;
+  }
+  if (
+    probed !== undefined &&
+    (probed.generation !== "v1" ||
+      !isQualifiedOpenCodeV1PolicyVersion(probed.version, qualifiedVersions))
+  ) {
+    return undefined;
+  }
+  return declaration;
+}
+
+export function makeOpenCodeDriver(options?: {
+  readonly qualifiedThreadPolicyVersions?: ReadonlySet<string>;
+}): ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv, OpenCodeUsageReaderEnv> {
+  const qualifiedVersions =
+    options?.qualifiedThreadPolicyVersions ?? OPENCODE_QUALIFIED_THREAD_POLICY_VERSIONS;
+  return {
+    driverKind: DRIVER_KIND,
+    metadata: {
+      displayName: "OpenCode",
+      supportsMultipleInstances: true,
+    },
+    contextFiles: UNKNOWN_CONTEXT_FILES_DECLARATION,
+    configSchema: OpenCodeSettings,
+    defaultConfig: (): OpenCodeSettings => decodeOpenCodeSettings({}),
+    getStaticCapabilities: OpenCodeAdapterV2.getOpenCodeStaticCapabilities,
+    assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
+      assessOpenCodeThreadContextPolicy({ snapshot, declaration, qualifiedVersions }),
+    usage: openCodeUsageReader,
+    create: Effect.fn("OpencodeDriver.create")(function* ({
       instanceId,
       displayName,
       accentColor,
       environment,
       enabled,
-      config: effectiveConfig,
-    }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: "Failed to build OpenCode orchestration adapter.",
-            cause,
-          }),
-      ),
-    );
-    const openCode2Server = yield* OpenCode2Server.make({
-      binaryPath: effectiveConfig.binaryPath,
-      serverUrl: effectiveConfig.serverUrl,
-      serverPassword: effectiveConfig.serverPassword,
-      directory: host.paths.cwd,
-      environment: processEnv,
-    }).pipe(
-      Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
-      Effect.provideService(
-        OpenCode2Client.OpenCode2Client,
-        yield* OpenCode2Client.make.pipe(Effect.provideService(HttpClient.HttpClient, httpClient)),
-      ),
-    );
-    const orchestrationAdapter = selectOpenCodeRuntimeAdapter({
-      probe: runtimeProbe,
-      resolve: resolveRuntime,
-      v1: openCodeV1Adapter,
-      v2: yield* OpenCode2AdapterV2.make(instanceId).pipe(
-        Effect.provideService(OpenCode2Server.OpenCode2Server, openCode2Server),
-      ),
-    });
-    const loadOpenCode2Models = yield* makeOpenCode2ModelLoader(
-      // An external server may not have the host's cwd; without a location it uses its own default.
-      openCode2Server.withConnection(({ client, external }) =>
-        loadOpenCode2Catalog(client, external ? undefined : host.paths.cwd),
-      ),
-      processEnv,
-    );
-    const listOpenCode2Workspace = (cwd: string) =>
-      openCode2Server.withConnection(({ client, events }) =>
-        Effect.gen(function* () {
-          // OpenCode names a location by its resolved path (no trailing slash or `..`).
-          const directory = pathService.resolve(cwd);
-          const location = { directory };
-          const scanned = yield* Deferred.make<void>();
-          const pending = new Set(["command.updated", "skill.updated"]);
-          const stream = yield* events.pipe(Effect.option);
-          if (stream._tag === "Some") {
-            yield* stream.value.pipe(
-              Stream.runForEach((event) =>
-                "location" in event &&
-                event.location?.directory === directory &&
-                pending.delete(event.type) &&
-                pending.size === 0
-                  ? Deferred.succeed(scanned, undefined)
-                  : Effect.void,
+      config,
+    }) {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const pathService = yield* Path.Path;
+      const openCodeRuntime = yield* OpenCodeRuntime.OpenCodeRuntime;
+      const agentScope = yield* AgentScope;
+      const httpClient = yield* HttpClient.HttpClient;
+      const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
+      const digest = yield* Digest.Digest;
+      const host = yield* ProviderHost.ProviderHost;
+      const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+      const continuationIdentity = defaultProviderContinuationIdentity({
+        driverKind: DRIVER_KIND,
+        instanceId,
+      });
+      const stampIdentity = withInstanceIdentity({
+        instanceId,
+        driverKind: DRIVER_KIND,
+        displayName,
+        accentColor,
+        continuationGroupKey: continuationIdentity.continuationKey,
+      });
+      const effectiveConfig = {
+        ...config,
+        enabled,
+        binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
+        // The instance registry has already read a referenced password from its secret provider.
+        serverPassword: settingsSecretLiteral(config.serverPassword),
+      } satisfies OpenCodeSettings;
+      const lastProbedRuntime = yield* Ref.make<Option.Option<ProbedOpenCode>>(Option.none());
+      const probeRuntime = (probeEnv: NodeJS.ProcessEnv) =>
+        probeOpenCodeRuntime(effectiveConfig, probeEnv).pipe(
+          Effect.tap((probed) => Ref.set(lastProbedRuntime, Option.some(probed))),
+          Effect.tapError(() => Ref.set(lastProbedRuntime, Option.none())),
+          Effect.provideService(HttpClient.HttpClient, httpClient),
+          Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
+        );
+      const runtimeProbe = yield* makeOpenCodeRuntimeProbe(
+        probeRuntime(providerProbeEnvironment(processEnv)),
+      );
+      // A mise shim cannot install OpenCode offline; a session or text generation the user started
+      // may, so without a cached result it probes once online and caches what mise installed.
+      const resolveRuntime =
+        effectiveConfig.serverUrl.trim().length > 0
+          ? runtimeProbe.get
+          : runtimeProbe.lastSuccess.pipe(
+              Effect.flatMap(
+                Option.match({
+                  onSome: Effect.succeed,
+                  onNone: () => probeRuntime(processEnv).pipe(Effect.tap(runtimeProbe.record)),
+                }),
               ),
-              Effect.ignore,
-              Effect.forkScoped,
             );
-          }
-          return yield* loadOpenCode2Workspace(
-            Effect.all(
-              {
-                skills: client.skill.list({ location }).pipe(Effect.map((list) => list.data)),
-                commands: client.command.list({ location }).pipe(Effect.map((list) => list.data)),
-              },
-              { concurrency: "unbounded" },
-            ),
-            Deferred.await(scanned),
-            // Without events no scan can be awaited, so trust the first read as before.
-            stream._tag === "None"
-              ? Effect.succeed(true)
-              : client.debug.location.list().pipe(
-                  Effect.map((loaded) => loaded.some((entry) => entry.directory === directory)),
-                  Effect.timeout("2 seconds"),
-                  Effect.orElseSucceed(() => true),
-                ),
-            // OpenCode answers provider.list for a location only once its skill scan has ended.
-            client.provider.list({ location }).pipe(Effect.timeout("10 seconds"), Effect.ignore),
-            processEnv,
-          );
-        }).pipe(Effect.scoped),
-      );
-    const serverOwner = yield* OpenCodeServerOwner.make({
-      binaryPath: effectiveConfig.binaryPath,
-      directory: host.paths.cwd,
-      ...(effectiveConfig.serverPassword ? { serverPassword: effectiveConfig.serverPassword } : {}),
-      environment: processEnv,
-    });
-    const textGeneration = selectOpenCodeRuntimeTextGeneration(
-      resolveRuntime,
-      yield* makeOpenCodeTextGeneration(effectiveConfig).pipe(
-        Effect.provideService(OpenCodeServerOwner.OpenCodeServerOwner, serverOwner),
-      ),
-      yield* OpenCode2TextGeneration.make().pipe(
-        Effect.provideService(OpenCode2Server.OpenCode2Server, openCode2Server),
-      ),
-    );
-
-    const legacyUsageLimits = readOpenCodeGoUsageLimits({
-      enabled: effectiveConfig.enabled,
-      serverUrl: effectiveConfig.serverUrl,
-      environment: processEnv,
-    }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, pathService),
-      Effect.provideService(HttpClient.HttpClient, httpClient),
-      Effect.provideService(Digest.Digest, digest),
-    );
-    let unsupportedUsageVersion: string | undefined;
-    const checkUsageLimits = Effect.gen(function* () {
-      if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
-      const runtime = yield* runtimeProbe.get;
-      if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
-        return yield* legacyUsageLimits;
-      const limits = yield* openCode2Server.withConnection((connection) =>
-        connection.usageLimits(host.paths.cwd),
-      );
-      if (limits === undefined) unsupportedUsageVersion = runtime.version;
-      if (limits !== undefined && limits.unavailable?.reason !== "unsupported") return limits;
-      // Without a Console workspace the server reports nothing, but a local Go key still has usage.
-      const legacy = yield* legacyUsageLimits;
-      return limits !== undefined && legacy.unavailable?.reason === "unsupported" ? limits : legacy;
-    }).pipe(
-      Effect.timeout("10 seconds"),
-      Effect.catch(() =>
-        Effect.map(DateTime.now, (now) => ({
-          checkedAt: DateTime.formatIso(now),
-          windows: [],
-          unavailable: {
-            reason: "probeFailed" as const,
-            message: "OpenCode could not read workspace usage.",
-          },
-        })),
-      ),
-    );
-    const checkProvider = Effect.all(
-      {
-        // A configured loopback server reports its running version. Probe the local
-        // CLI separately so a completed npm update is not mistaken for a failure
-        // while that independently managed server still runs the previous binary.
-        installedVersion:
-          effectiveConfig.enabled && isLocalOpenCodeServerUrl(effectiveConfig.serverUrl)
+      const noUpdate = makeManualOnlyProviderMaintenanceCapabilities({
+        provider: DRIVER_KIND,
+        packageName: null,
+      });
+      const maintenanceFor = (probed: typeof runtimeProbe.get) =>
+        probed.pipe(
+          Effect.map((result) => result.generation),
+          Effect.option,
+          Effect.flatMap((generation) =>
+            Option.isNone(generation)
+              ? Effect.succeed(noUpdate)
+              : resolveProviderMaintenanceCapabilitiesEffect(openCodeUpdateFor(generation.value), {
+                  binaryPath: effectiveConfig.binaryPath,
+                  env: processEnv,
+                }),
+          ),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, pathService),
+        );
+      const cachedMaintenance = yield* makeCachedProviderMaintenanceResolution(
+        maintenanceFor(
+          isLocalOpenCodeServerUrl(effectiveConfig.serverUrl)
             ? probeOpenCodeBinary(
                 effectiveConfig.binaryPath,
                 providerProbeEnvironment(processEnv),
               ).pipe(
-                Effect.map((probed) => probed.version),
-                Effect.orElseSucceed(() => undefined),
+                Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
+                Effect.catch(() => runtimeProbe.get),
               )
-            : Effect.void,
-        provider: checkOpenCodeProviderStatus(
-          effectiveConfig,
-          host.paths.cwd,
-          runtimeProbe.refresh,
-          loadOpenCode2Models,
-          processEnv,
-          host.compatibility,
-        ).pipe(
-          Effect.annotateLogs({ providerInstanceId: instanceId }),
-          Effect.annotateSpans({ providerInstanceId: instanceId }),
+            : runtimeProbe.get,
         ),
-        usageLimits: checkUsageLimits,
-      },
-      { concurrency: "unbounded" },
-    ).pipe(
-      Effect.map(({ provider, usageLimits, installedVersion }) => ({
-        ...provider,
-        usageLimits,
-        ...(installedVersion === undefined ? {} : { installedVersion }),
-      })),
-      Effect.map(stampIdentity),
-      Effect.provideService(OpenCodeServerOwner.OpenCodeServerOwner, serverOwner),
-      Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
-    );
-    // The CLI writes its full JSON inventory to stdout, but the Bun-compiled binary does not
-    // flush more than one 64KB pipe buffer to a non-TTY stdout, so the piped output arrives
-    // truncated and unparseable — which degrades to an empty skill list and poisons the workspace
-    // snapshot the `$` picker reads.
-    const loadWorkspaceInventory = (
-      client: Parameters<typeof OpenCodeRuntime.loadOpenCodeCommands>[0],
-    ) =>
-      Effect.all(
-        {
-          skills: openCodeRuntime.loadOpenCodeSkills(client),
-          commandInventory: OpenCodeRuntime.loadOpenCodeCommands(client).pipe(
-            Effect.timeoutOption(resolveProviderProbeTimeoutMs("opencode", 10_000, processEnv)),
-            Effect.map((commands) => ({
-              commands: Option.getOrElse(commands, () => []),
-              slashCommandsPending: Option.isNone(commands),
-            })),
-            // SDK errors leave command discovery to the provider's health.
-            Effect.orElseSucceed(() => ({
-              commands: [],
-              slashCommandsPending: undefined,
-            })),
+      );
+      const resolveMaintenance = (options?: { readonly fresh?: boolean }) =>
+        !effectiveConfig.enabled
+          ? Effect.succeed(noUpdate)
+          : options?.fresh === true
+            ? runtimeProbe.refresh.pipe(
+                Effect.ignore,
+                Effect.andThen(cachedMaintenance({ fresh: true })),
+              )
+            : cachedMaintenance();
+      const openCodeV1Adapter = yield* OpenCodeAdapterV2.OpenCodeAdapterV2Driver.create({
+        instanceId,
+        displayName,
+        accentColor,
+        environment,
+        enabled,
+        config: effectiveConfig,
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderDriverError({
+              driver: DRIVER_KIND,
+              instanceId,
+              detail: "Failed to build OpenCode orchestration adapter.",
+              cause,
+            }),
+        ),
+      );
+      const openCode2Server = yield* OpenCode2Server.make({
+        binaryPath: effectiveConfig.binaryPath,
+        serverUrl: effectiveConfig.serverUrl,
+        serverPassword: effectiveConfig.serverPassword,
+        directory: host.paths.cwd,
+        environment: processEnv,
+      }).pipe(
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
+        Effect.provideService(
+          OpenCode2Client.OpenCode2Client,
+          yield* OpenCode2Client.make.pipe(
+            Effect.provideService(HttpClient.HttpClient, httpClient),
           ),
-          // A project's opencode.jsonc can define its own providers.
-          models: OpenCodeRuntime.loadOpenCodeProviderCatalog(client).pipe(
-            Effect.timeoutOption("10 seconds"),
-            Effect.map(
-              Option.flatMapNullishOr((catalog) =>
-                openCodeProviderModels(effectiveConfig, catalog),
+        ),
+      );
+      const orchestrationAdapter = selectOpenCodeRuntimeAdapter({
+        probe: runtimeProbe,
+        external: effectiveConfig.serverUrl.trim().length > 0,
+        resolve: resolveRuntime,
+        v1: openCodeV1Adapter,
+        v2: yield* OpenCode2AdapterV2.make(instanceId).pipe(
+          Effect.provideService(OpenCode2Server.OpenCode2Server, openCode2Server),
+        ),
+      });
+      const loadOpenCode2Models = yield* makeOpenCode2ModelLoader(
+        // An external server may not have the host's cwd; without a location it uses its own default.
+        openCode2Server.withConnection(({ client, external }) =>
+          loadOpenCode2Catalog(client, external ? undefined : host.paths.cwd),
+        ),
+        processEnv,
+      );
+      const listOpenCode2Workspace = (cwd: string) =>
+        openCode2Server.withConnection(({ client, events }) =>
+          Effect.gen(function* () {
+            // OpenCode names a location by its resolved path (no trailing slash or `..`).
+            const directory = pathService.resolve(cwd);
+            const location = { directory };
+            const scanned = yield* Deferred.make<void>();
+            const pending = new Set(["command.updated", "skill.updated"]);
+            const stream = yield* events.pipe(Effect.option);
+            if (stream._tag === "Some") {
+              yield* stream.value.pipe(
+                Stream.runForEach((event) =>
+                  "location" in event &&
+                  event.location?.directory === directory &&
+                  pending.delete(event.type) &&
+                  pending.size === 0
+                    ? Deferred.succeed(scanned, undefined)
+                    : Effect.void,
+                ),
+                Effect.ignore,
+                Effect.forkScoped,
+              );
+            }
+            return yield* loadOpenCode2Workspace(
+              Effect.all(
+                {
+                  skills: client.skill.list({ location }).pipe(Effect.map((list) => list.data)),
+                  commands: client.command.list({ location }).pipe(Effect.map((list) => list.data)),
+                },
+                { concurrency: "unbounded" },
               ),
-            ),
-            Effect.orElseSucceed(() => Option.none<ReadonlyArray<ServerProviderModel>>()),
+              Deferred.await(scanned),
+              // Without events no scan can be awaited, so trust the first read as before.
+              stream._tag === "None"
+                ? Effect.succeed(true)
+                : client.debug.location.list().pipe(
+                    Effect.map((loaded) => loaded.some((entry) => entry.directory === directory)),
+                    Effect.timeout("2 seconds"),
+                    Effect.orElseSucceed(() => true),
+                  ),
+              // OpenCode answers provider.list for a location only once its skill scan has ended.
+              client.provider.list({ location }).pipe(
+                Effect.as(true),
+                Effect.timeout("10 seconds"),
+                Effect.orElseSucceed(() => false),
+              ),
+              processEnv,
+            );
+          }).pipe(Effect.scoped),
+        );
+      const serverOwner = yield* OpenCodeServerOwner.make({
+        binaryPath: effectiveConfig.binaryPath,
+        directory: host.paths.cwd,
+        ...(effectiveConfig.serverPassword
+          ? { serverPassword: effectiveConfig.serverPassword }
+          : {}),
+        environment: processEnv,
+      });
+      const textGeneration = selectOpenCodeRuntimeTextGeneration(
+        resolveRuntime,
+        yield* makeOpenCodeTextGeneration(effectiveConfig).pipe(
+          Effect.provideService(OpenCodeServerOwner.OpenCodeServerOwner, serverOwner),
+        ),
+        yield* OpenCode2TextGeneration.make().pipe(
+          Effect.provideService(OpenCode2Server.OpenCode2Server, openCode2Server),
+        ),
+      );
+
+      const legacyUsageLimits = readOpenCodeGoUsageLimits({
+        enabled: effectiveConfig.enabled,
+        serverUrl: effectiveConfig.serverUrl,
+        environment: processEnv,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, pathService),
+        Effect.provideService(HttpClient.HttpClient, httpClient),
+        Effect.provideService(Digest.Digest, digest),
+      );
+      let unsupportedUsageVersion: string | undefined;
+      const checkUsageLimits = Effect.gen(function* () {
+        if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
+        const runtime = yield* runtimeProbe.get;
+        if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
+          return yield* legacyUsageLimits;
+        const limits = yield* openCode2Server.withConnection((connection) =>
+          connection.usageLimits(host.paths.cwd),
+        );
+        if (limits === undefined) unsupportedUsageVersion = runtime.version;
+        if (limits !== undefined && limits.unavailable?.reason !== "unsupported") return limits;
+        // Without a Console workspace the server reports nothing, but a local Go key still has usage.
+        const legacy = yield* legacyUsageLimits;
+        return limits !== undefined && legacy.unavailable?.reason === "unsupported"
+          ? limits
+          : legacy;
+      }).pipe(
+        Effect.timeout("10 seconds"),
+        Effect.catch(() =>
+          Effect.map(DateTime.now, (now) => ({
+            checkedAt: DateTime.formatIso(now),
+            windows: [],
+            unavailable: {
+              reason: "probeFailed" as const,
+              message: "OpenCode could not read workspace usage.",
+            },
+          })),
+        ),
+      );
+      const checkProvider = Effect.all(
+        {
+          // A configured loopback server reports its running version. Probe the local
+          // CLI separately so a completed npm update is not mistaken for a failure
+          // while that independently managed server still runs the previous binary.
+          installedVersion:
+            effectiveConfig.enabled && isLocalOpenCodeServerUrl(effectiveConfig.serverUrl)
+              ? probeOpenCodeBinary(
+                  effectiveConfig.binaryPath,
+                  providerProbeEnvironment(processEnv),
+                ).pipe(
+                  Effect.map((probed) => probed.version),
+                  Effect.orElseSucceed(() => undefined),
+                )
+              : Effect.void,
+          provider: checkOpenCodeProviderStatus(
+            effectiveConfig,
+            host.paths.cwd,
+            runtimeProbe.refresh,
+            loadOpenCode2Models,
+            processEnv,
+            host.compatibility,
+          ).pipe(
+            Effect.annotateLogs({ providerInstanceId: instanceId }),
+            Effect.annotateSpans({ providerInstanceId: instanceId }),
           ),
+          usageLimits: checkUsageLimits,
         },
         { concurrency: "unbounded" },
       ).pipe(
-        Effect.map(({ skills, commandInventory, models }) => ({
-          skills,
-          models,
-          ...commandInventory,
+        Effect.map(({ provider, usageLimits, installedVersion }) => ({
+          ...provider,
+          usageLimits,
+          ...(installedVersion === undefined ? {} : { installedVersion }),
         })),
+        Effect.map(stampIdentity),
+        Effect.provideService(OpenCodeServerOwner.OpenCodeServerOwner, serverOwner),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
       );
-    const loadWorkspaceForCwd = (cwd: string) =>
-      effectiveConfig.serverUrl.trim().length > 0
-        ? Effect.scoped(
-            Effect.gen(function* () {
-              const server = yield* openCodeRuntime.connectToOpenCodeServer({
-                binaryPath: effectiveConfig.binaryPath,
-                directory: cwd,
-                serverUrl: effectiveConfig.serverUrl,
-                ...(effectiveConfig.serverPassword
-                  ? { serverPassword: effectiveConfig.serverPassword }
-                  : {}),
-                environment: processEnv,
-              });
-              const client = openCodeRuntime.createOpenCodeSdkClient({
-                baseUrl: server.url,
-                directory: cwd,
-                ...(effectiveConfig.serverPassword
-                  ? { serverPassword: effectiveConfig.serverPassword }
-                  : {}),
-              });
-              return yield* loadWorkspaceInventory(client);
-            }),
-          )
-        : serverOwner.withServer((server) =>
-            loadWorkspaceInventory(
-              openCodeRuntime.createOpenCodeSdkClient({
-                baseUrl: server.url,
-                directory: cwd,
-                ...(server.serverPassword !== undefined
-                  ? { serverPassword: server.serverPassword }
-                  : {}),
+      // The CLI writes its full JSON inventory to stdout, but the Bun-compiled binary does not
+      // flush more than one 64KB pipe buffer to a non-TTY stdout, so the piped output arrives
+      // truncated and unparseable — which degrades to an empty skill list and poisons the workspace
+      // snapshot the `$` picker reads.
+      const loadWorkspaceInventory = (
+        client: Parameters<typeof OpenCodeRuntime.loadOpenCodeCommands>[0],
+      ) =>
+        Effect.all(
+          {
+            skills: openCodeRuntime.loadOpenCodeSkills(client),
+            commandInventory: OpenCodeRuntime.loadOpenCodeCommands(client).pipe(
+              Effect.timeoutOption(resolveProviderProbeTimeoutMs("opencode", 10_000, processEnv)),
+              Effect.map((commands) => ({
+                commands: Option.getOrElse(commands, () => []),
+                slashCommandsPending: Option.isNone(commands),
+              })),
+              // SDK errors leave command discovery to the provider's health.
+              Effect.orElseSucceed(() => ({
+                commands: [],
+                slashCommandsPending: undefined,
+              })),
+            ),
+            // A project's opencode.jsonc can define its own providers.
+            models: OpenCodeRuntime.loadOpenCodeProviderCatalog(client).pipe(
+              Effect.timeoutOption("10 seconds"),
+              Effect.map(
+                Option.flatMapNullishOr((catalog) =>
+                  openCodeProviderModels(effectiveConfig, catalog),
+                ),
+              ),
+              Effect.orElseSucceed(() => Option.none<ReadonlyArray<ServerProviderModel>>()),
+            ),
+          },
+          { concurrency: "unbounded" },
+        ).pipe(
+          Effect.map(({ skills, commandInventory, models }) => ({
+            skills,
+            models,
+            ...commandInventory,
+          })),
+        );
+      const loadWorkspaceForCwd = (cwd: string) =>
+        effectiveConfig.serverUrl.trim().length > 0
+          ? Effect.scoped(
+              Effect.gen(function* () {
+                const server = yield* openCodeRuntime.connectToOpenCodeServer({
+                  binaryPath: effectiveConfig.binaryPath,
+                  directory: cwd,
+                  serverUrl: effectiveConfig.serverUrl,
+                  ...(effectiveConfig.serverPassword
+                    ? { serverPassword: effectiveConfig.serverPassword }
+                    : {}),
+                  environment: processEnv,
+                });
+                const client = openCodeRuntime.createOpenCodeSdkClient({
+                  baseUrl: server.url,
+                  directory: cwd,
+                  ...(effectiveConfig.serverPassword
+                    ? { serverPassword: effectiveConfig.serverPassword }
+                    : {}),
+                });
+                return yield* loadWorkspaceInventory(client);
               }),
-            ),
-          );
-
-    const serverUrl = effectiveConfig.serverUrl.trim();
-    const afterUpdate =
-      serverUrl.length > 0
-        ? replaceOutdatedService({
-            binaryPath: effectiveConfig.binaryPath,
-            serverUrl,
-            environment: processEnv,
-          }).pipe(
-            Effect.ensuring(openCode2Server.forget),
-            Effect.mapError(
-              (cause) =>
-                new ProviderDriverError({
-                  driver: DRIVER_KIND,
-                  instanceId,
-                  detail: "Failed to replace the OpenCode service after an update.",
-                  cause,
+            )
+          : serverOwner.withServer((server) =>
+              loadWorkspaceInventory(
+                openCodeRuntime.createOpenCodeSdkClient({
+                  baseUrl: server.url,
+                  directory: cwd,
+                  ...(server.serverPassword !== undefined
+                    ? { serverPassword: server.serverPassword }
+                    : {}),
                 }),
-            ),
-            Effect.provideService(AgentScope, agentScope),
-            Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-            Effect.provideService(Path.Path, pathService),
-          )
-        : Effect.void;
+              ),
+            );
 
-    const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
-    const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<OpenCodeSettings>>({
-      resolveMaintenance,
-      getSettings: snapshotSettings.getSettings,
-      streamSettings: snapshotSettings.streamSettings,
-      haveSettingsChanged: haveProviderSnapshotSettingsChanged,
-      checkProviderOnSettingsChange: () => false,
-      // A failed or still-loading catalog must recover without a manual
-      // refresh. Healthy instances need no recurring server starts.
-      refreshOnInterval: (snapshot) =>
-        snapshot.enabled &&
-        snapshot.installed &&
-        snapshot.status !== "ready" &&
-        snapshot.auth.status === "unknown",
-      initialSnapshot: (settings) =>
-        makePendingOpenCodeProvider(settings.provider).pipe(Effect.map(stampIdentity)),
-      checkProvider,
-      checkUsageLimits,
-      enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
-        resolveMaintenance().pipe(
-          Effect.flatMap((maintenanceCapabilities) =>
-            enrichProviderSnapshotWithVersionAdvisory(snapshot, maintenanceCapabilities, {
-              enableProviderUpdateChecks: settings.enableProviderUpdateChecks,
-            }),
-          ),
-          Effect.provideService(HttpClient.HttpClient, httpClient),
-          Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, latestVersions),
-          Effect.flatMap((enrichedSnapshot) => publishSnapshot(enrichedSnapshot)),
-        ),
-    }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: `Failed to build OpenCode snapshot: ${cause.message ?? String(cause)}`,
-            cause,
-          }),
-      ),
-    );
-
-    return {
-      instanceId,
-      driverKind: DRIVER_KIND,
-      continuationIdentity,
-      displayName,
-      accentColor,
-      enabled,
-      snapshot,
-      // A scan never installs OpenCode: without an offline probe result it fails and keeps the
-      // last inventory rather than guessing 1.x.
-      snapshotForCwd: (cwd) =>
-        !effectiveConfig.enabled
-          ? snapshot.getSnapshot
-          : runtimeProbe.get.pipe(
+      const serverUrl = effectiveConfig.serverUrl.trim();
+      const afterUpdate =
+        serverUrl.length > 0
+          ? replaceOutdatedService({
+              binaryPath: effectiveConfig.binaryPath,
+              serverUrl,
+              environment: processEnv,
+            }).pipe(
+              Effect.ensuring(openCode2Server.forget),
               Effect.mapError(
                 (cause) =>
                   new ProviderDriverError({
                     driver: DRIVER_KIND,
                     instanceId,
-                    detail: `Failed to probe OpenCode for '${cwd}'`,
+                    detail: "Failed to replace the OpenCode service after an update.",
                     cause,
                   }),
               ),
-              Effect.flatMap((probed) =>
-                byOpenCodeRuntime(Effect.succeed(probed), {
-                  v2: Effect.all(
-                    [
-                      snapshot.getSnapshot,
-                      // A project's opencode.jsonc can define its own providers.
-                      readSettledOpenCode2Catalog(
-                        openCode2Server.withConnection(({ client }) =>
-                          loadOpenCode2DirectoryCatalog(client, cwd),
-                        ),
-                        processEnv,
-                      ).pipe(
-                        Effect.map(
-                          Option.map((catalog) =>
-                            openCode2ProviderModels(effectiveConfig, catalog),
+              Effect.provideService(AgentScope, agentScope),
+              Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, pathService),
+            )
+          : Effect.void;
+
+      const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
+      const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<OpenCodeSettings>>(
+        {
+          resolveMaintenance,
+          getSettings: snapshotSettings.getSettings,
+          streamSettings: snapshotSettings.streamSettings,
+          haveSettingsChanged: haveProviderSnapshotSettingsChanged,
+          checkProviderOnSettingsChange: () => false,
+          // A failed or still-loading catalog must recover without a manual
+          // refresh. Healthy instances need no recurring server starts.
+          refreshOnInterval: (snapshot) =>
+            snapshot.enabled &&
+            snapshot.installed &&
+            snapshot.status !== "ready" &&
+            snapshot.auth.status === "unknown",
+          initialSnapshot: (settings) =>
+            makePendingOpenCodeProvider(settings.provider).pipe(Effect.map(stampIdentity)),
+          checkProvider,
+          checkUsageLimits,
+          enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
+            resolveMaintenance().pipe(
+              Effect.flatMap((maintenanceCapabilities) =>
+                enrichProviderSnapshotWithVersionAdvisory(snapshot, maintenanceCapabilities, {
+                  enableProviderUpdateChecks: settings.enableProviderUpdateChecks,
+                }),
+              ),
+              Effect.provideService(HttpClient.HttpClient, httpClient),
+              Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, latestVersions),
+              Effect.flatMap((enrichedSnapshot) => publishSnapshot(enrichedSnapshot)),
+            ),
+        },
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderDriverError({
+              driver: DRIVER_KIND,
+              instanceId,
+              detail: `Failed to build OpenCode snapshot: ${cause.message ?? String(cause)}`,
+              cause,
+            }),
+        ),
+      );
+
+      return {
+        instanceId,
+        driverKind: DRIVER_KIND,
+        continuationIdentity,
+        displayName,
+        accentColor,
+        enabled,
+        snapshot,
+        machineSkillDiscovery: "neutral-directory",
+        // A scan never installs OpenCode: without an offline probe result it fails and keeps the
+        // last inventory rather than guessing 1.x.
+        snapshotForCwd: (cwd) =>
+          !effectiveConfig.enabled
+            ? snapshot.getSnapshot
+            : runtimeProbe.get.pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderDriverError({
+                      driver: DRIVER_KIND,
+                      instanceId,
+                      detail: `Failed to probe OpenCode for '${cwd}'`,
+                      cause,
+                    }),
+                ),
+                Effect.flatMap((probed) =>
+                  byOpenCodeRuntime(Effect.succeed(probed), {
+                    v2: Effect.all(
+                      [
+                        snapshot.getSnapshot,
+                        // A project's opencode.jsonc can define its own providers.
+                        readSettledOpenCode2Catalog(
+                          openCode2Server.withConnection(({ client }) =>
+                            loadOpenCode2DirectoryCatalog(client, cwd),
+                          ),
+                          processEnv,
+                        ).pipe(
+                          Effect.map(
+                            Option.map((catalog) =>
+                              openCode2ProviderModels(effectiveConfig, catalog),
+                            ),
                           ),
                         ),
+                        listOpenCode2Workspace(cwd).pipe(
+                          // Leaves room for the reads around the scan wait, which uses the same override.
+                          Effect.timeout(
+                            2 * resolveProviderProbeTimeoutMs("opencode", 10_000, processEnv),
+                          ),
+                          Effect.mapError(
+                            (cause) =>
+                              new ProviderDriverError({
+                                driver: DRIVER_KIND,
+                                instanceId,
+                                detail: `Failed to list OpenCode commands and skills for '${cwd}'`,
+                                cause,
+                              }),
+                          ),
+                        ),
+                      ],
+                      { concurrency: "unbounded" },
+                    ).pipe(
+                      Effect.map(
+                        ([machineSnapshot, cwdModels, { skills, commands, skillsUnread }]) => ({
+                          ...machineSnapshot,
+                          ...workspaceModelsFor(machineSnapshot.models, cwdModels),
+                          skills: openCode2SkillsToServerProviderSkills(skills),
+                          ...(skillsUnread ? { workspaceSkillsUnread: true as const } : {}),
+                          slashCommands: openCode2CommandsToServerProviderSlashCommands(commands),
+                          // A finished scan lists at least the built-ins. None means it
+                          // timed out, so the registry decides from the provider's health.
+                          slashCommandsPending: commands.length > 0 ? false : undefined,
+                        }),
                       ),
-                      listOpenCode2Workspace(cwd).pipe(
-                        // Leaves room for the reads around the scan wait, which uses the same override.
+                    ),
+                    v1: Effect.all([
+                      snapshot.getSnapshot,
+                      loadWorkspaceForCwd(cwd).pipe(
+                        // Leaves room for connection setup before the command fallback below.
                         Effect.timeout(
                           2 * resolveProviderProbeTimeoutMs("opencode", 10_000, processEnv),
                         ),
-                        Effect.mapError(
-                          (cause) =>
-                            new ProviderDriverError({
-                              driver: DRIVER_KIND,
-                              instanceId,
-                              detail: `Failed to list OpenCode commands and skills for '${cwd}'`,
-                              cause,
-                            }),
-                        ),
                       ),
-                    ],
-                    { concurrency: "unbounded" },
-                  ).pipe(
-                    Effect.map(([machineSnapshot, cwdModels, { skills, commands }]) => ({
-                      ...machineSnapshot,
-                      ...workspaceModelsFor(machineSnapshot.models, cwdModels),
-                      skills: openCode2SkillsToServerProviderSkills(skills),
-                      slashCommands: openCode2CommandsToServerProviderSlashCommands(commands),
-                      // A finished scan lists at least the built-ins. None means it
-                      // timed out, so the registry decides from the provider's health.
-                      slashCommandsPending: commands.length > 0 ? false : undefined,
-                    })),
-                  ),
-                  v1: Effect.all([
-                    snapshot.getSnapshot,
-                    loadWorkspaceForCwd(cwd).pipe(
-                      // Leaves room for connection setup before the command fallback below.
-                      Effect.timeout(
-                        2 * resolveProviderProbeTimeoutMs("opencode", 10_000, processEnv),
-                      ),
-                    ),
-                  ]).pipe(
-                    Effect.map(
-                      ([machineSnapshot, { skills, models, commands, slashCommandsPending }]) => ({
-                        ...machineSnapshot,
-                        ...workspaceModelsFor(machineSnapshot.models, models),
-                        skills: openCodeSkillsToServerProviderSkills(skills),
-                        slashCommands: openCodeCommandsToServerProviderSlashCommands(commands),
-                        slashCommandsPending,
-                      }),
-                    ),
-                    Effect.mapError(
-                      (cause) =>
-                        new ProviderDriverError({
-                          driver: DRIVER_KIND,
-                          instanceId,
-                          detail: `Failed to probe OpenCode commands and skills for '${cwd}'`,
-                          cause,
+                    ]).pipe(
+                      Effect.map(
+                        ([
+                          machineSnapshot,
+                          { skills, models, commands, slashCommandsPending },
+                        ]) => ({
+                          ...machineSnapshot,
+                          ...workspaceModelsFor(machineSnapshot.models, models),
+                          skills: openCodeSkillsToServerProviderSkills(skills),
+                          slashCommands: openCodeCommandsToServerProviderSlashCommands(commands),
+                          slashCommandsPending,
                         }),
+                      ),
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderDriverError({
+                            driver: DRIVER_KIND,
+                            instanceId,
+                            detail: `Failed to probe OpenCode commands and skills for '${cwd}'`,
+                            cause,
+                          }),
+                      ),
                     ),
-                  ),
-                }),
+                  }),
+                ),
               ),
-            ),
-      invalidateCaches: openCode2Server.forget,
-      afterUpdate,
-      orchestrationAdapter,
-      textGeneration,
-    } satisfies ProviderInstance;
-  }),
-};
+        invalidateCaches: openCode2Server.forget,
+        afterUpdate,
+        orchestrationAdapter: {
+          ...orchestrationAdapter,
+          threadContextPolicy: Effect.all([
+            snapshot.getSnapshot,
+            runtimeProbe.lastSuccess,
+            Ref.get(lastProbedRuntime),
+          ]).pipe(
+            Effect.map(([current, cachedV2, lastProbed]) => {
+              const probed = Option.isSome(cachedV2) ? cachedV2 : lastProbed;
+              return assessOpenCodeThreadContextPolicy({
+                snapshot: current,
+                declaration: OpenCodeAdapterV2.OPENCODE_THREAD_CONTEXT_POLICY,
+                requireProbed: true,
+                qualifiedVersions,
+                ...(Option.isSome(probed) ? { probed: probed.value } : {}),
+              });
+            }),
+          ),
+        },
+        textGeneration,
+      } satisfies ProviderInstance;
+    }),
+  };
+}
+
+export const OpenCodeDriver = makeOpenCodeDriver();

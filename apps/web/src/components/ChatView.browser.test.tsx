@@ -1,15 +1,25 @@
+import { startCounting, stopCounting } from "../../test/renderCounter";
 import { createMemoryHistory } from "@tanstack/react-router";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { userInputDraftKey } from "@t3tools/client-runtime/state/thread-requests";
+import { usePendingUserInputQuestionIndex } from "~/questionAttachments";
 import {
   EnvironmentId,
   IssueTrackerKind,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderSessionId,
   RunId,
   ThreadId,
   WS_METHODS,
   type IssueDetail,
   type IssueRef,
   type ThreadIssueLink,
+  type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import {
@@ -18,14 +28,24 @@ import {
 } from "@t3tools/shared/keybindings";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
 import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
+import { armFreshSession, disarmFreshSession } from "~/components/chat/freshSessionArms";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
-import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import { openCommandPalette } from "~/commandPaletteBus";
+import { dispatchCommandPalette } from "~/commandPaletteStore";
+import { publishComposerDeliveryControl } from "~/components/chat/composerDeliveryControl";
+import {
+  addPreparingComposerImages,
+  cancelPreparingComposerImages,
+  removePreparingComposerImages,
+} from "~/components/chat/preparingComposerImages";
+import { composerTargetKey, DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import stylesheet from "~/index.css?inline";
@@ -35,10 +55,12 @@ import { usePromptStashStore } from "~/promptStashStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { environmentCatalog } from "~/connection/catalog";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "~/state/server";
 import { environmentThreadDetails } from "~/state/threads";
 import {
   ENVIRONMENT_ID,
+  CODEX_PROVIDER,
   PROJECT_ID,
   answerAssetUrls,
   answerRpc,
@@ -47,9 +69,13 @@ import {
   emitThreadEvent,
   hasPendingAssetUrl,
   installFakeEnvironment,
+  projectionOf,
   rejectPendingCommand,
+  resetFakeEnvironmentSession,
+  runningRun,
   threadWithHistory,
   threadWithQuestion,
+  withRunningProviderTurn,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { act, fakeTimers, render } from "../../test/render";
@@ -117,6 +143,8 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   ...(await original()),
   trackRpcRequestSent: () => {},
 }));
+
+vi.mock(import("~/components/chat/composerDeliveryControl"), { spy: true });
 
 it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
   const style = document.createElement("style");
@@ -627,6 +655,277 @@ it("Enter on an empty prompt resumes an interrupted thread", async () => {
   );
 });
 
+it("selects the active composer's delivery mode from the palette and follows draft availability", async () => {
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  const thread = withRunningProviderTurn(threadWithHistory("palette-delivery", 1));
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  await page.viewport(1200, 800);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot brings its own router.
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+  const editor = screen.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await insertText("Send this next");
+  await expect.element(screen.getByRole("button", { name: /^Delivery mode:/ })).toBeVisible();
+
+  const publish = vi.mocked(publishComposerDeliveryControl);
+  publish.mockClear();
+  startCounting();
+  await act(() => insertText("!"));
+  const { components } = stopCounting();
+  expect(editor.element().textContent).toContain("Send this next!");
+  expect(components.ChatComposer).toBeGreaterThan(0);
+  expect({
+    actions: components.ComposerPrimaryActions ?? 0,
+    publications: publish.mock.calls.length,
+  }).toEqual({ actions: 0, publications: 0 });
+
+  await act(() => openCommandPalette({ query: "delivery mode" }));
+  const restart = page.getByText("Delivery mode: Interrupt and send", { exact: true });
+  await expect.element(restart).toBeVisible();
+  await userEvent.click(restart);
+  await expect
+    .element(screen.getByRole("button", { name: "Interrupt and send", exact: true }))
+    .toBeVisible();
+
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
+  await insertText("/compact");
+  await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeVisible();
+  await act(() => openCommandPalette({ query: "delivery mode" }));
+  await expect
+    .element(page.getByPlaceholder("Search commands, projects, and threads..."))
+    .toBeVisible();
+  expect(restart.query()).toBeNull();
+  expect(page.getByText("Delivery mode: Queue", { exact: true }).query()).toBeNull();
+  await userEvent.keyboard("{Escape}");
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
+  await insertText("Replace this run");
+  await userEvent.click(screen.getByRole("button", { name: "Interrupt and send", exact: true }));
+  await vi.waitFor(() =>
+    expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual([
+      expect.objectContaining({
+        text: "Replace this run",
+        dispatchMode: { type: "restart_active", targetRunId: thread.runs[0]!.id },
+      }),
+    ]),
+  );
+});
+
+function withCommandApproval(name: string) {
+  const baseline = withRunningProviderTurn(threadWithQuestion(name, "Allow command?"));
+  return {
+    ...baseline,
+    items: baseline.items.map((item) =>
+      item.type === "user_input_request"
+        ? {
+            ...item,
+            type: "approval_request" as const,
+            status: "waiting" as const,
+            requestKind: "command" as const,
+            prompt: "Run the command?",
+          }
+        : item,
+    ),
+    runtimeRequests:
+      baseline.runtimeRequests?.map((request) => ({
+        ...request,
+        kind: "command" as const,
+        responseCapability: {
+          type: "live" as const,
+          providerSessionId: ProviderSessionId.make("approval-session"),
+        },
+      })) ?? [],
+  };
+}
+
+it("keeps a delivery override and ignores the alternate chord while an approval owns Send", async () => {
+  const thread = withCommandApproval("delivery-approval");
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  const store = useComposerDraftStore.getState();
+  store.setDeliveryMode(ref, "restart");
+  using _draft = { [Symbol.dispose]: () => store.setDeliveryMode(ref, null) };
+  await page.viewport(1200, 800);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot brings its own router.
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(screen.getByText("Run the command?", { exact: true })).toBeVisible();
+  await userEvent.click(screen.getByTestId("composer-editor"));
+  await insertText("Use a read-only command instead");
+  const redirect = screen.getByRole("button", { name: "Decline and redirect", exact: true });
+  await expect.element(redirect).toBeEnabled();
+  expect(screen.getByRole("button", { name: /^Delivery mode:/ }).query()).toBeNull();
+  await userEvent.keyboard("{ControlOrMeta>}{Enter}{/ControlOrMeta}");
+  await userEvent.click(redirect, { modifiers: ["Control"] });
+  expect(dispatchedCommands()).toEqual([]);
+  expect(store.getComposerDraft(ref)?.deliveryMode).toBe("restart");
+  await act(() =>
+    emitThreadEvent(thread.id, {
+      type: "runtime-request.updated",
+      payload: { ...thread.runtimeRequests[0]!, status: "resolved", decision: "accept" },
+    }),
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Delivery mode: Interrupt and send" }))
+    .toBeVisible();
+});
+
+it.each(["visible", "held"] as const)(
+  "keeps the draft when a %s approval arrives during web image preparation",
+  async (visibility) => {
+    const style = document.createElement("style");
+    style.textContent = stylesheet;
+    document.head.append(style);
+    using _style = { [Symbol.dispose]: () => style.remove() };
+    const fixture = withCommandApproval(`image-approval-${visibility}`);
+    const approval = fixture.runtimeRequests[0]!;
+    const thread = {
+      ...fixture,
+      runtimeRequests: [{ ...approval, status: "resolved" as const }],
+    };
+    using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      followUpBehavior: "queue",
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    await page.viewport(1200, 800);
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    // AppRoot brings its own router.
+    await using screen = await render(<AppRoot router={router} />, { router: false });
+    const editor = screen.getByTestId("composer-editor");
+    using _timers = fakeTimers();
+    await userEvent.click(editor);
+    await insertText("Keep this next message");
+    const queue = screen.getByRole("button", { name: "Queue message" });
+    await expect.element(queue).toBeEnabled();
+    const key = composerTargetKey(scopeThreadRef(ENVIRONMENT_ID, thread.id));
+    using _images = { [Symbol.dispose]: () => cancelPreparingComposerImages(key) };
+    await act(() =>
+      addPreparingComposerImages(key, [
+        {
+          id: "preparing",
+          name: "image.png",
+          file: new File([PNG], "image.png", { type: "image/png" }),
+          hidden: true,
+        },
+      ]),
+    );
+    if (visibility === "visible") await userEvent.click(queue);
+    else await userEvent.keyboard("{ControlOrMeta>}{Enter}{/ControlOrMeta}");
+    await act(() =>
+      emitThreadEvent(thread.id, { type: "runtime-request.updated", payload: approval }),
+    );
+    const redirect = screen.getByRole("button", { name: "Decline and redirect" });
+    if (visibility === "visible") {
+      await expect.element(redirect).toBeVisible();
+    } else {
+      await expect
+        .element(screen.getByRole("button", { name: /^Delivery mode:/ }))
+        .not.toBeInTheDocument();
+      expect(redirect.query()).toBeNull();
+    }
+    await act(() => removePreparingComposerImages(key, new Set(["preparing"])));
+
+    expect(editor.element().textContent).toContain("Keep this next message");
+    expect(
+      dispatchedCommands().filter(
+        (command) =>
+          command.type === "message.dispatch" || command.type === "runtime-request.respond",
+      ),
+    ).toEqual([]);
+    expect(
+      page.getByText("The pending approval changed. Your message is still in the draft.").query(),
+    ).not.toBeNull();
+  },
+);
+
+it.each(["button", "shortcut"] as const)(
+  "keeps the draft and recovers from a failed Stop via the %s",
+  async (stop) => {
+    const style = document.createElement("style");
+    style.textContent = stylesheet;
+    document.head.append(style);
+    using _style = { [Symbol.dispose]: () => style.remove() };
+    const thread = withRunningProviderTurn(threadWithHistory(`stop-and-queue-${stop}`, 1));
+    const keybindings = mergeWithDefaultKeybindings(
+      compileResolvedKeybindingsConfig([{ key: "f8", command: "thread.stop" }]),
+    );
+    using _environment = installFakeEnvironment([thread], {
+      acceptCommands: true,
+      holdCommand: (command) => command.type === "run.interrupt" || command.type === "thread.stop",
+      keybindings,
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      followUpBehavior: "restart",
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    await page.viewport(1200, 800);
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    // AppRoot brings its own router.
+    await using screen = await render(<AppRoot router={router} />, { router: false });
+    if (stop === "shortcut") {
+      await act(() =>
+        appAtomRegistry.refresh(
+          serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+        ),
+      );
+      await vi.waitFor(() =>
+        expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
+          expect.objectContaining({ command: "thread.stop" }),
+        ),
+      );
+    }
+    const editor = screen.getByTestId("composer-editor");
+    await userEvent.click(editor);
+    await insertText("Retain this follow-up");
+    if (stop === "button")
+      await userEvent.click(screen.getByRole("button", { name: "Stop generation" }));
+    else await userEvent.keyboard("{F8}");
+    await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeDisabled();
+    await userEvent.click(editor);
+    await userEvent.keyboard("{Enter}");
+    expect(editor.element().textContent).toContain("Retain this follow-up");
+    expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual(
+      [],
+    );
+    await act(() => rejectPendingCommand("Stop was rejected"));
+    await expect.element(screen.getByText("Stop was rejected", { exact: true })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Stopping", exact: true }).query()).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop generation" }).element()).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Interrupt and send", exact: true }).element(),
+    ).toBeEnabled();
+    expect(editor.element().textContent).toContain("Retain this follow-up");
+  },
+);
+
 it("opening a thread or returning to the window on a touch tablet does not focus the composer", async () => {
   const realMatchMedia = window.matchMedia.bind(window);
   using _touch = vi
@@ -722,6 +1021,194 @@ it("a mounted thread view lets go of the thread structures it has replaced", asy
   // The thread keeps its latest structure, and the timeline may remember the one before it.
   const kept = shown.slice(0, -2).flatMap((structure, round) => (structure.deref() ? [round] : []));
   expect(kept).toEqual([]);
+});
+
+it("opens the Agent surface from the panel menu, command palette, and a configured shortcut", async () => {
+  await page.viewport(1280, 800);
+  const thread = threadWithHistory("agent-panel", 1);
+  using _environment = installFakeEnvironment([thread], {
+    keybindings: mergeWithDefaultKeybindings(
+      compileResolvedKeybindingsConfig([{ key: "ctrl+shift+g", command: "rightPanel.openAgent" }]),
+    ),
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+
+  await act(() =>
+    appAtomRegistry.refresh(
+      serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
+      expect.objectContaining({
+        command: "rightPanel.openAgent",
+        shortcut: expect.objectContaining({ ctrlKey: true, shiftKey: true, key: "g" }),
+      }),
+    ),
+  );
+
+  await page.getByRole("button", { name: "Toggle right panel", exact: true }).click();
+  await page.getByRole("button", { name: "Add panel surface" }).click();
+  await page.getByRole("menuitem", { name: "Agent", exact: true }).click();
+
+  const panel = page.getByRole("heading", { name: "Session", exact: true });
+  await expect.element(panel).toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Context", exact: true })).toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Stats", exact: true })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Compact now" })).not.toBeInTheDocument();
+
+  const close = page.getByRole("button", { name: "Close Agent", exact: true });
+  await close.click();
+  await expect.element(panel).not.toBeInTheDocument();
+
+  await act(() => dispatchCommandPalette({ _tag: "SetOpen", open: true }));
+  await page.getByPlaceholder("Search commands, projects, and threads...").fill("Open agent panel");
+  await page.getByText("Open agent panel", { exact: true }).click();
+  await expect.element(panel).toBeVisible();
+  await close.click();
+
+  await page.getByTestId("composer-editor").click();
+  await userEvent.keyboard("{Control>}{Shift>}g{/Shift}{/Control}");
+  await expect.element(panel).toBeVisible();
+});
+
+it("uses the compaction capability when the command catalog is empty", async () => {
+  await page.viewport(1280, 800);
+  const thread = threadWithHistory("agent-compaction", 1);
+  const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  const key = scopedThreadKey(ref);
+  using _environment = installFakeEnvironment([thread], {
+    providers: [
+      {
+        ...CODEX_PROVIDER,
+        capabilities: { context: { manualCompaction: true } },
+        slashCommands: [],
+      },
+    ],
+    acceptCommands: true,
+  });
+  using _freshSession = { [Symbol.dispose]: () => disarmFreshSession(key) };
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  await act(() =>
+    appAtomRegistry.refresh(
+      serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(
+      appAtomRegistry
+        .get(serverEnvironment.configValueAtom(ENVIRONMENT_ID))
+        ?.providers.find(({ instanceId }) => instanceId === CODEX_PROVIDER.instanceId)?.capabilities
+        ?.context?.manualCompaction,
+    ).toBe(true),
+  );
+  await act(() => useRightPanelStore.getState().open(ref, "agent"));
+  const compact = page.getByRole("button", { name: "Compact now" });
+  await expect.element(compact).toBeEnabled();
+
+  await act(() => armFreshSession(key));
+  await expect.element(compact).toBeDisabled();
+  await act(() => disarmFreshSession(key));
+  await expect.element(compact).toBeEnabled();
+
+  const queued = {
+    ...runningRun(thread.id, "agent-compaction-queued", 2, "queued-message"),
+    status: "queued" as const,
+    queueHeld: false,
+  };
+  await act(() => emitThreadEvent(thread.id, { type: "run.created", payload: queued }));
+  await expect.element(compact).toBeDisabled();
+  await act(() =>
+    emitThreadEvent(thread.id, {
+      type: "run.updated",
+      payload: { ...queued, status: "cancelled" },
+    }),
+  );
+  await expect.element(compact).toBeEnabled();
+
+  const editor = page.getByTestId("composer-editor");
+  await editor.click();
+  await userEvent.keyboard("Draft to keep");
+  await compact.click();
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({ threadId: thread.id, type: "message.dispatch", text: "/compact" }),
+    ),
+  );
+  expect(editor.element().textContent).toContain("Draft to keep");
+});
+
+it("opens and closes the read-only Agent view on a linked thread", async () => {
+  await page.viewport(1280, 800);
+  const parent = threadWithHistory("agent-proxy-parent", 1);
+  const linked = threadWithHistory("agent-proxy", 1);
+  using _environment = installFakeEnvironment([parent]);
+  using _proxy = answerRpc(WS_METHODS.peerLinksSubscribeThread, () =>
+    Stream.concat(
+      Stream.make(
+        {
+          kind: "snapshot" as const,
+          snapshotSequence: 1,
+          projection: { ...projectionOf(linked), usageTotals: { inputTokens: 123 } },
+        },
+        { kind: "synchronized" as const },
+      ),
+      Stream.never,
+    ),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${parent.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(page.getByText(`Answer 0 for ${parent.id}.`)).toBeVisible();
+  await act(() =>
+    useRightPanelStore.getState().openLinkedThread(scopeThreadRef(ENVIRONMENT_ID, parent.id), {
+      viaEnvironmentId: ENVIRONMENT_ID,
+      environmentId: EnvironmentId.make("agent-peer"),
+      threadId: linked.id,
+      label: "Linked Studio",
+      title: null,
+    }),
+  );
+  const answer = page.getByText(`Answer 0 for ${linked.id}.`);
+  await expect.element(answer).toBeVisible();
+  await page.getByRole("button", { name: "Open agent panel" }).click();
+  await expect.element(page.getByRole("cell", { name: "123", exact: true })).toBeVisible();
+  await expect.element(page.getByText(/provider account and usage limits/)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Compact now" })).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Close agent panel" }).click();
+  await expect.element(answer).toBeVisible();
 });
 
 it("a shortcut conditioned on rightPanelOpen sees the thread's open right panel", async () => {
@@ -949,4 +1436,468 @@ it("/side sends the draft's attachments and context, and keeps them when it does
       "/side what is this?",
     ]),
   );
+});
+
+it("selects a non-first pending request on Respond and opens linked-only children via authorized peer links from direct and linked Tasks (P2-3)", async () => {
+  await page.viewport(1280, 800);
+  const baseThread = threadWithQuestion("tasks-p23", "First question?");
+  const secondBase = threadWithQuestion("tasks-p23-second", "Second question?");
+  const firstRequest = baseThread.runtimeRequests![0]!;
+  const secondRequest = secondBase.runtimeRequests![0]!;
+  const secondRequestId = secondRequest.id;
+  const firstQuestionItem = baseThread.items.find((item) => item.type === "user_input_request");
+  const secondBaseQuestionItem = secondBase.items.find(
+    (item) => item.type === "user_input_request",
+  );
+  if (
+    !firstQuestionItem ||
+    firstQuestionItem.type !== "user_input_request" ||
+    !secondBaseQuestionItem ||
+    secondBaseQuestionItem.type !== "user_input_request"
+  ) {
+    throw new Error("missing question items");
+  }
+  const secondQuestionItem = {
+    ...secondBaseQuestionItem,
+    threadId: firstQuestionItem.threadId,
+    runId: firstQuestionItem.runId,
+    sequence: 3,
+  };
+  const thread = {
+    ...baseThread,
+    items: [...baseThread.items, secondQuestionItem],
+    runtimeRequests: [firstRequest, secondRequest],
+  };
+  const peerEnv = EnvironmentId.make("linked-only-peer");
+  const linkedChild = threadWithHistory("linked-child-p23", 1);
+  const linkedGrandchild = threadWithHistory("linked-grandchild-p23", 1);
+  const epoch = "e".repeat(64);
+  const directTasksFrames: ReadonlyArray<ThreadTasksFrameV1> = [
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "reset",
+      ownerAvailability: "complete",
+      totalCount: 2,
+    },
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "rows",
+      index: 0,
+      entries: [
+        {
+          kind: "row",
+          row: {
+            key: "1".repeat(64),
+            kind: "request",
+            request: "question",
+            title: "Second question row",
+            control: { kind: "readOnly", reason: "awaiting_input" },
+            navigation: { kind: "request", requestId: secondRequestId },
+          },
+        },
+        {
+          kind: "row",
+          row: {
+            key: "2".repeat(64),
+            kind: "child",
+            status: "active",
+            title: "Linked peer child",
+            control: { kind: "readOnly", reason: "read_only" },
+            navigation: { kind: "thread", environmentId: peerEnv, threadId: linkedChild.id },
+          },
+        },
+      ],
+    },
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "ready",
+      totalCount: 2,
+      finalChunkIndex: 0,
+    },
+  ];
+  const linkedTasksFrames: ReadonlyArray<ThreadTasksFrameV1> = [
+    {
+      version: 1,
+      epoch: "f".repeat(64),
+      revision: 1,
+      kind: "reset",
+      ownerAvailability: "complete",
+      totalCount: 1,
+    },
+    {
+      version: 1,
+      epoch: "f".repeat(64),
+      revision: 1,
+      kind: "rows",
+      index: 0,
+      entries: [
+        {
+          kind: "row",
+          row: {
+            key: "3".repeat(64),
+            kind: "child",
+            status: "active",
+            title: "Linked peer grandchild",
+            control: { kind: "readOnly", reason: "read_only" },
+            navigation: { kind: "thread", environmentId: peerEnv, threadId: linkedGrandchild.id },
+          },
+        },
+      ],
+    },
+    {
+      version: 1,
+      epoch: "f".repeat(64),
+      revision: 1,
+      kind: "ready",
+      totalCount: 1,
+      finalChunkIndex: 0,
+    },
+  ];
+
+  using _environment = installFakeEnvironment([thread], {
+    capabilities: {
+      peerLinks: true,
+      threadTasksV1: true,
+      peerThreadTasksRelayV1: true,
+    },
+  });
+  using _peerNames = answerRpc(WS_METHODS.peerLinksNames, () =>
+    Effect.succeed({
+      links: [{ environmentId: peerEnv, label: "Build Host" }],
+    }),
+  );
+  using _directTasks = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, () =>
+    Stream.concat(Stream.fromIterable(directTasksFrames), Stream.never),
+  );
+  using _linkedThread = answerRpc(
+    WS_METHODS.peerLinksSubscribeThread,
+    (input: { readonly threadId: ThreadId }) => {
+      const target = input.threadId === linkedGrandchild.id ? linkedGrandchild : linkedChild;
+      return Stream.concat(
+        Stream.make(
+          {
+            kind: "snapshot" as const,
+            snapshotSequence: 1,
+            projection: projectionOf(target),
+          },
+          { kind: "synchronized" as const },
+        ),
+        Stream.never,
+      );
+    },
+  );
+  using _linkedTasks = answerRpc(WS_METHODS.peerLinksSubscribeThreadTasks, () =>
+    Stream.concat(Stream.fromIterable(linkedTasksFrames), Stream.never),
+  );
+
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+
+  // Trigger a fresh socket session and config refresh when earlier tests in this file already held a session.
+  await resetFakeEnvironmentSession();
+  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID, {
+    reportFailure: false,
+  });
+  await act(() =>
+    appAtomRegistry.refresh(
+      serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+    ),
+  );
+  await vi.waitFor(() => {
+    const config = appAtomRegistry.get(serverEnvironment.configValueAtom(ENVIRONMENT_ID));
+    expect(config?.environment.capabilities.threadTasksV1).toBe(true);
+    expect(config?.environment.capabilities.peerLinks).toBe(true);
+  });
+
+  // Initially the first pending question is active in the composer.
+  await expect.element(screen.getByText("First question?")).toBeVisible();
+
+  // Open the Agent panel (Tasks) and click Respond on the SECOND pending request.
+  await act(() => {
+    useRightPanelStore
+      .getState()
+      .openAgentSection(scopeThreadRef(ENVIRONMENT_ID, thread.id), "tasks");
+  });
+  await expect.element(screen.getByText("Second question row")).toBeVisible();
+  await screen.getByRole("button", { name: "Respond", exact: true }).click();
+
+  // The second pending request MUST now be active and focused!
+  await expect.element(screen.getByText("Second question?")).toBeVisible();
+  await vi.waitFor(() => {
+    const active = document.activeElement;
+    expect(active).not.toBeNull();
+    expect(
+      active?.closest(`[data-pending-user-input-request-id="${secondRequestId}"]`),
+    ).not.toBeNull();
+  });
+
+  // Clicking Open thread on the linked-only peer child MUST open it via the authorized peer link!
+  await screen.getByRole("button", { name: "Open thread", exact: true }).click();
+  await expect.element(screen.getByText(`Answer 0 for ${linkedChild.id}.`)).toBeVisible();
+
+  // Open the linked thread's Agent panel and open the grandchild from linked Tasks!
+  await screen.getByRole("button", { name: "Open agent panel" }).click();
+  await expect.element(screen.getByText("Linked peer grandchild")).toBeVisible();
+  await screen.getByRole("button", { name: "Open thread", exact: true }).click();
+  await expect.element(screen.getByText(`Answer 0 for ${linkedGrandchild.id}.`)).toBeVisible();
+});
+
+it("scopes Respond focus to the active pane, focuses the current question step control, and scrolls/mounts off-window approvals before focusing (R2-7)", async () => {
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  await page.viewport(1280, 720);
+  const historyThread = threadWithHistory("tasks-r27", 60);
+  const approvalBase = withCommandApproval("tasks-r27-approval");
+  const questionBase = threadWithQuestion("tasks-r27-question", "Step 1 free text?");
+  const approvalRequest = approvalBase.runtimeRequests[0]!;
+  const approvalItemBase = approvalBase.items.find((item) => item.type === "approval_request")!;
+  const questionRequestBase = questionBase.runtimeRequests![0]!;
+  const questionItemBase = questionBase.items.find((item) => item.type === "user_input_request")!;
+  if (
+    approvalItemBase.type !== "approval_request" ||
+    questionItemBase.type !== "user_input_request" ||
+    questionRequestBase.kind !== "user_input"
+  ) {
+    throw new Error("missing approval or question fixture");
+  }
+  const twoStepQuestions = [
+    {
+      ...questionItemBase.questions[0]!,
+      id: "step-1",
+      header: "Step 1",
+      question: "Step 1 free text?",
+      allowCustomAnswer: true,
+    },
+    {
+      id: "step-2",
+      header: "Step 2",
+      question: "Step 2 choice only?",
+      required: true,
+      allowCustomAnswer: false,
+      options: [
+        { label: "Confirm step 2", value: "confirm", description: "Proceed with step 2" },
+        { label: "Skip step 2", value: "skip", description: "Skip step 2" },
+      ],
+    },
+  ];
+  const twoStepQuestionRequest = questionRequestBase;
+  const firstRunId = historyThread.runs[0]!.id;
+  const approvalItem = {
+    ...approvalItemBase,
+    threadId: historyThread.id,
+    runId: firstRunId,
+    sequence: 1,
+    prompt: "Run early approval command?",
+  };
+  const questionItem = {
+    ...questionItemBase,
+    threadId: historyThread.id,
+    runId: historyThread.runs.at(-1)!.id,
+    sequence: 999,
+    questions: twoStepQuestions,
+  };
+  const thread = {
+    ...historyThread,
+    items: [approvalItem, ...historyThread.items, questionItem],
+    runtimeRequests: [approvalRequest, twoStepQuestionRequest],
+  };
+
+  const draftKey = userInputDraftKey(ENVIRONMENT_ID, thread.id, twoStepQuestionRequest.id);
+  if (draftKey) {
+    usePendingUserInputQuestionIndex.setState({ [draftKey]: 1 });
+  }
+  using _resetStep = {
+    [Symbol.dispose]: () => {
+      usePendingUserInputQuestionIndex.setState({});
+    },
+  };
+
+  // Mount a decoy element OUTSIDE [data-chat-column] with the SAME requestId as the question.
+  const decoy = document.createElement("div");
+  decoy.setAttribute("data-pending-request-id", twoStepQuestionRequest.id);
+  const decoyButton = document.createElement("button");
+  decoyButton.type = "button";
+  decoyButton.textContent = "Other pane approval";
+  decoy.append(decoyButton);
+  document.body.prepend(decoy);
+  using _decoy = { [Symbol.dispose]: () => decoy.remove() };
+
+  const epoch = "7".repeat(64);
+  const directTasksFrames: ReadonlyArray<ThreadTasksFrameV1> = [
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "reset",
+      ownerAvailability: "complete",
+      totalCount: 2,
+    },
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "rows",
+      index: 0,
+      entries: [
+        {
+          kind: "row",
+          row: {
+            key: "1".repeat(64),
+            kind: "request",
+            request: "question",
+            title: "Two-step question row",
+            control: { kind: "readOnly", reason: "awaiting_input" },
+            navigation: { kind: "request", requestId: twoStepQuestionRequest.id },
+          },
+        },
+        {
+          kind: "row",
+          row: {
+            key: "2".repeat(64),
+            kind: "request",
+            request: "approval",
+            title: "Early off-window approval row",
+            control: { kind: "readOnly", reason: "awaiting_input" },
+            navigation: { kind: "request", requestId: approvalRequest.id },
+          },
+        },
+      ],
+    },
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "ready",
+      totalCount: 2,
+      finalChunkIndex: 0,
+    },
+  ];
+
+  using _environment = installFakeEnvironment([thread], {
+    capabilities: { threadTasksV1: true },
+  });
+  using _directTasks = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, () =>
+    Stream.concat(Stream.fromIterable(directTasksFrames), Stream.never),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot supplies the router for the full workspace layout.
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+
+  // Wait for initial mount & step 2 of the question before refreshing the session for Tasks capabilities.
+  await expect.element(screen.getByText("Step 2 choice only?")).toBeVisible();
+  if (
+    appAtomRegistry.get(serverEnvironment.configValueAtom(ENVIRONMENT_ID))?.environment.capabilities
+      .threadTasksV1 !== true
+  ) {
+    await resetFakeEnvironmentSession();
+    await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID, {
+      reportFailure: false,
+    });
+    await act(() =>
+      appAtomRegistry.refresh(
+        serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+      ),
+    );
+  }
+  await vi.waitFor(() => {
+    const config = appAtomRegistry.get(serverEnvironment.configValueAtom(ENVIRONMENT_ID));
+    expect(config?.environment.capabilities.threadTasksV1).toBe(true);
+  });
+
+  await act(() => {
+    useRightPanelStore
+      .getState()
+      .openAgentSection(scopeThreadRef(ENVIRONMENT_ID, thread.id), "tasks");
+  });
+  await expect.element(screen.getByText("Two-step question row")).toBeVisible();
+
+  const chatColumn = document.querySelector<HTMLElement>("[data-chat-column]")!;
+  const panelThread = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  await act(() => useRightPanelStore.getState().setMaximized(panelThread, true));
+  expect(chatColumn.inert).toBe(true);
+
+  const respondButtons = screen.getByRole("button", { name: "Respond", exact: true });
+  await respondButtons.nth(0).click();
+  await vi.waitFor(() => {
+    expect(chatColumn.inert).toBe(false);
+    const active = document.activeElement;
+    expect(active).not.toBeNull();
+    expect(active?.textContent).not.toBe("Other pane approval");
+    expect(active?.textContent).toContain("Confirm step 2");
+    expect(
+      active?.closest(`[data-pending-user-input-request-id="${twoStepQuestionRequest.id}"]`),
+    ).not.toBeNull();
+  });
+
+  // 2. Verify the early approval row is genuinely off-window before clicking Respond.
+  expect(chatColumn.querySelector(`[data-pending-request-id="${approvalRequest.id}"]`)).toBeNull();
+
+  // Click Respond on the off-window approval: MUST mount/scroll the approval row and focus its enabled approval button (NOT <code>, NOT composer!).
+  await act(() => useRightPanelStore.getState().setMaximized(panelThread, true));
+  expect(chatColumn.inert).toBe(true);
+  await respondButtons.nth(1).click();
+  await vi.waitFor(() => {
+    expect(chatColumn.inert).toBe(false);
+    const approvalEl = chatColumn.querySelector(
+      `[data-pending-request-id="${approvalRequest.id}"]`,
+    );
+    expect(approvalEl).not.toBeNull();
+    const active = document.activeElement;
+    expect(active).not.toBeNull();
+    expect(approvalEl!.contains(active)).toBe(true);
+    expect(active?.tagName).toBe("BUTTON");
+  });
+
+  // Hold the actual response controls disabled so the request waits for an actionable mount.
+  const approvalSelector = `[data-pending-request-id="${approvalRequest.id}"]`;
+  const approvalViewport = chatColumn.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+  for (const control of approvalViewport.querySelectorAll<HTMLButtonElement>(
+    `${approvalSelector} [data-approval-response-control]`,
+  )) {
+    control.disabled = true;
+  }
+  await respondButtons.nth(1).click();
+  expect(document.activeElement).toBe(respondButtons.nth(1).element());
+
+  await act(() =>
+    emitThreadEvent(thread.id, {
+      type: "runtime-request.updated",
+      payload: { ...approvalRequest, status: "resolved", decision: "accept" },
+    }),
+  );
+  await vi.waitFor(() => expect(approvalViewport.querySelector(approvalSelector)).toBeNull());
+  const laterMount = document.createElement("div");
+  laterMount.dataset.pendingRequestId = approvalRequest.id;
+  const laterResponse = document.createElement("button");
+  laterResponse.dataset.approvalResponseControl = "";
+  laterResponse.textContent = "A later control";
+  laterMount.append(laterResponse);
+  using _laterMount = { [Symbol.dispose]: () => laterMount.remove() };
+  await act(() => approvalViewport.append(laterMount));
+  expect(document.activeElement).toBe(respondButtons.nth(1).element());
 });

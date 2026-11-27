@@ -83,6 +83,10 @@
       "types": "./src/server/mcpSession.ts",
       "import": "./src/server/mcpSession.ts"
     },
+    "./server/providerMediaText": {
+      "types": "./src/server/providerMediaText.ts",
+      "import": "./src/server/providerMediaText.ts"
+    },
     "./server/mcpToolPresentation": {
       "types": "./src/server/mcpToolPresentation.ts",
       "import": "./src/server/mcpToolPresentation.ts"
@@ -143,6 +147,10 @@
       "types": "./src/server/randomUuid.ts",
       "import": "./src/server/randomUuid.ts"
     },
+    "./server/rescueFrames": {
+      "types": "./src/server/rescueFrames/render.ts",
+      "import": "./src/server/rescueFrames/render.ts"
+    },
     "./server/runtimeInstructions": {
       "types": "./src/server/runtimeInstructions.ts",
       "import": "./src/server/runtimeInstructions.ts"
@@ -202,6 +210,10 @@
     "./server/capabilityInventory": {
       "types": "./src/server/capabilityInventory.ts",
       "import": "./src/server/capabilityInventory.ts"
+    },
+    "./server/contextFiles": {
+      "types": "./src/server/contextFiles.ts",
+      "import": "./src/server/contextFiles.ts"
     }
   },
   "scripts": {
@@ -211,12 +223,14 @@
   "dependencies": {
     "@t3tools/contracts": "workspace:*",
     "@t3tools/shared": "workspace:*",
-    "effect": "catalog:"
+    "effect": "catalog:",
+    "pngjs": "7.0.0"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
     "@types/node": "catalog:",
+    "@types/pngjs": "6.0.5",
     "vite-plus": "catalog:"
   }
 }

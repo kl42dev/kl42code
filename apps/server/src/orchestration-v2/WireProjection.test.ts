@@ -2,6 +2,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
+  CommandId,
   MessageId,
   ContextHandoffId,
   ProviderSessionId,
@@ -13,12 +14,15 @@ import {
   ProviderInstanceId,
   ThreadId,
   TurnItemId,
-  type OrchestrationV2DomainEvent,
+  OrchestrationV2AppThread,
+  OrchestrationV2DomainEvent,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
+  OrchestrationV2AppThreadJson,
+  OrchestrationV2RpcSchemas,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -31,7 +35,11 @@ import {
   projectTurnItemForDetail,
   projectDomainEventForWire,
   projectStoredEventForWire,
+  mapAppThreadEvent,
+  projectGuestThreadForWire,
+  threadStreamEventItem,
 } from "./WireProjection.ts";
+import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { threadShellFromProjection } from "./ProjectionStore.ts";
 import { MAX_TOOL_OUTPUT_IMAGES, toolOutputImages } from "@t3tools/shared/toolOutput";
 
@@ -60,6 +68,63 @@ const base = {
 };
 
 describe("orchestration V2 wire projection", () => {
+  it("projects every AppThread event tag without changing the shared event or its nested DTOs", () => {
+    const summary = {
+      version: 1,
+      revision: 3,
+      off: ["browser"],
+      unknownOffCount: 0,
+      restrictedWork: "active",
+    } as const;
+    const thread = idleThreadProjection(liveThreadShell(base.threadId)).thread;
+    const payload = {
+      ...thread,
+      toolkitPolicySummary: { ...summary, savedDisabledIds: ["private-policy"] },
+      providerInventory: ["private-provider"],
+      lineage: { ...thread.lineage, toolkitFloor: ["private-nested"] },
+    };
+    const tags = OrchestrationV2DomainEvent.members.flatMap((member) => {
+      if (member.fields.payload !== OrchestrationV2AppThread) return [];
+      const tag = member.fields.type;
+      return "literal" in tag ? [tag.literal] : tag.literals;
+    });
+    expect(tags).toHaveLength(25);
+    for (const type of tags) {
+      const event = {
+        type,
+        id: EventId.make(type),
+        occurredAt: base.updatedAt,
+        threadId: base.threadId,
+        payload,
+      };
+      const stored = projectStoredEventForWire({
+        commandId: null,
+        sequence: 1,
+        event: event as OrchestrationV2DomainEvent,
+      });
+      const shared = threadStreamEventItem(stored);
+      const guest = mapAppThreadEvent(shared.event, projectGuestThreadForWire);
+      expect(guest).not.toBe(shared.event);
+      expect(guest.payload).not.toBe(shared.event.payload);
+      expect(guest.payload).toMatchObject({ id: thread.id, lineage: thread.lineage });
+      expect(JSON.stringify(guest)).not.toMatch(
+        /toolkitPolicySummary|private-provider|private-nested/,
+      );
+      expect(shared.event.payload).toMatchObject({ toolkitPolicySummary: summary });
+      expect(JSON.stringify(shared.event)).not.toContain("private-policy");
+      expect(threadStreamEventItem(stored)).toBe(shared);
+      expect(payload.toolkitPolicySummary.savedDisabledIds).toEqual(["private-policy"]);
+    }
+    const visit = {
+      type: "thread.visit-recorded" as const,
+      id: EventId.make("visit"),
+      occurredAt: base.updatedAt,
+      threadId: base.threadId,
+      payload: { lastVisitedAt: base.updatedAt },
+    };
+    expect(mapAppThreadEvent(visit, projectGuestThreadForWire)).toBe(visit);
+  });
+
   it("keeps copied handoff transcripts out of activity items and live events", () => {
     const item = {
       ...base,
@@ -115,7 +180,9 @@ describe("orchestration V2 wire projection", () => {
         projectId: ProjectId.make("project-shell-budget"),
         title: "Shell payload budget",
         providerInstanceId: ProviderInstanceId.make("codex"),
-        modelSelection: null,
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fixture" },
+        contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 6425 } },
+        contextPolicyRevision: CommandId.make("set-context"),
         runtimeMode: "full-access",
         interactionMode: "default",
         branch: null,
@@ -132,6 +199,7 @@ describe("orchestration V2 wire projection", () => {
         archivedAt: null,
         settledOverride: null,
         settledAt: null,
+        lastVisitedAt: null,
         deletedAt: null,
       },
       runs: [],
@@ -156,7 +224,52 @@ describe("orchestration V2 wire projection", () => {
     const shell = threadShellFromProjection(projection);
 
     expect(shell.latestVisibleMessage).toBeNull();
+    expect(shell).not.toHaveProperty("contextPolicy");
+    expect(shell).not.toHaveProperty("contextPolicyRevision");
     expect(JSON.stringify(shell).length).toBeLessThan(2_000);
+
+    const codec = OrchestrationV2RpcSchemas.subscribeThread.output;
+    const item = {
+      kind: "event",
+      sequence: 1,
+      event: projectDomainEventForWire({
+        id: EventId.make("set-context-event"),
+        type: "thread.metadata-updated",
+        threadId,
+        occurredAt: now,
+        payload: projection.thread,
+      }),
+    } as const;
+    const encoded = Schema.encodeSync(codec)(item);
+    expect(Schema.decodeSync(codec)(encoded)).toEqual(item);
+    const legacyThread = OrchestrationV2AppThreadJson.mapFields(
+      ({ contextPolicy: _policy, contextPolicyRevision: _revision, ...legacy }) => legacy,
+    );
+    const legacyItem = Schema.Struct({
+      kind: Schema.Literal("event"),
+      sequence: Schema.Number,
+      event: Schema.Struct({
+        type: Schema.Literal("thread.metadata-updated"),
+        payload: legacyThread,
+      }),
+    });
+    const legacy = Schema.decodeUnknownSync(legacyItem)(encoded);
+    expect(legacy.event.payload.id).toBe(threadId);
+    expect(legacy.event.payload).not.toHaveProperty("contextPolicy");
+    const legacyWire = Schema.encodeSync(legacyItem)(legacy);
+    expect(
+      Schema.decodeSync(codec)({
+        kind: item.kind,
+        sequence: item.sequence,
+        event: {
+          id: item.event.id,
+          type: legacyWire.event.type,
+          threadId,
+          occurredAt: DateTime.formatIso(now),
+          payload: legacyWire.event.payload,
+        },
+      }),
+    ).toMatchObject({ event: { type: "thread.metadata-updated" } });
   });
 
   it("omits even small dynamic tool results while retaining input", () => {

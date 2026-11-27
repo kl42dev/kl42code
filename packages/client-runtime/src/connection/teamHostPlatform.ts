@@ -4,69 +4,49 @@ import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { AtomRegistry } from "effect/reactivity";
 import { managedRelaySessionAtom } from "../relay/managedRelayState.ts";
+import type { WsConnectRelayData } from "../relay/wsConnectRelayStore.ts";
+import { wsConnectOriginAtom } from "../relay/wsConnectSession.ts";
 
 export interface TeamHostAccountSession {
   readonly generation: object;
   readonly accountId: string;
   readonly readAccessToken: () => Effect.Effect<string | null>;
+  readonly relayData?: WsConnectRelayData;
   readonly onUnauthorized?: (token: string) => void;
 }
 
 export class TeamHostPlatform extends Context.Reference<{
-  readonly origin: string | null;
+  readonly currentOrigin: () => string | null;
+  readonly originChanges: Stream.Stream<unknown>;
   readonly currentSession: () => TeamHostAccountSession | null;
   readonly sessionChanges: Stream.Stream<unknown>;
   readonly fetch?: typeof globalThis.fetch;
 }>("@t3tools/client-runtime/connection/teamHostPlatform", {
   defaultValue: () => ({
-    origin: null,
+    currentOrigin: () => null,
+    originChanges: Stream.empty,
     currentSession: () => null,
     sessionChanges: Stream.empty,
   }),
 }) {}
 
-function isLocalAccount(session: unknown): session is Omit<TeamHostAccountSession, "generation"> & {
-  readonly kind: "ws-connect";
-} {
-  return (
-    typeof session === "object" &&
-    session !== null &&
-    "kind" in session &&
-    session.kind === "ws-connect" &&
-    "accountId" in session &&
-    typeof session.accountId === "string" &&
-    "readAccessToken" in session &&
-    typeof session.readAccessToken === "function" &&
-    (!("onUnauthorized" in session) || typeof session.onUnauthorized === "function")
-  );
-}
-
 export function teamHostPlatformFromAccount(
-  config: unknown,
   registry: AtomRegistry.AtomRegistry,
   fetch: typeof globalThis.fetch,
 ): typeof TeamHostPlatform.Service {
-  const wsConnect =
-    config !== null && typeof config === "object" && "wsConnect" in config
-      ? config.wsConnect
-      : null;
-  const origin =
-    wsConnect !== null &&
-    typeof wsConnect === "object" &&
-    "url" in wsConnect &&
-    typeof wsConnect.url === "string"
-      ? wsConnect.url
-      : null;
+  const currentOrigin = () => registry.get(wsConnectOriginAtom);
   return {
-    origin,
+    currentOrigin,
+    originChanges: AtomRegistry.toStream(registry, wsConnectOriginAtom),
     currentSession: () => {
-      const session: unknown = registry.get(managedRelaySessionAtom);
-      if (!isLocalAccount(session)) return null;
+      const session = registry.get(managedRelaySessionAtom);
+      if (session?.kind !== "ws-connect" || session.registryOrigin !== currentOrigin()) return null;
       return {
         generation: session,
         accountId: session.accountId,
         readAccessToken: session.readAccessToken,
-        ...(session.onUnauthorized === undefined ? {} : { onUnauthorized: session.onUnauthorized }),
+        ...(session.relayData ? { relayData: session.relayData } : {}),
+        onUnauthorized: session.onUnauthorized,
       };
     },
     sessionChanges: AtomRegistry.toStream(registry, managedRelaySessionAtom),

@@ -28,6 +28,10 @@ const SECTIONS = [
       { id: "SettingsEnvironmentSourceControl", label: "Source control & issues" },
     ],
   },
+  {
+    title: "Behavior",
+    rows: [{ id: "SettingsThreads", label: "Threads" }],
+  },
 ];
 
 function visible(query: string) {
@@ -60,11 +64,21 @@ describe("filterSettingsSections", () => {
       query: "accounts",
       expected: [["Server settings", ["Provider accounts"]]],
     },
-    { query: "usage", expected: [[null, ["Usage"]]] },
+    {
+      query: "usage",
+      expected: [
+        [null, ["Usage"]],
+        ["Behavior", ["Threads"]],
+      ],
+    },
     { query: "team hosts", expected: [["Connections", ["WS Connect"]]] },
     { query: "connect registry", expected: [["Connections", ["Library"]]] },
     { query: "team library", expected: [["Connections", ["Library"]]] },
     { query: "checkout pin", expected: [["Connections", ["Library"]]] },
+    { query: "default compaction policy", expected: [["Behavior", ["Threads"]]] },
+    { query: "context policy", expected: [["Behavior", ["Threads"]]] },
+    { query: "compaction threshold", expected: [["Behavior", ["Threads"]]] },
+    { query: "auto-compact", expected: [["Behavior", ["Threads"]]] },
     { query: "zzzz", expected: [] },
   ])("$query", ({ query, expected }) => {
     expect(visible(query)).toEqual(expected);

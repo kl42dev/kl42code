@@ -1,3 +1,4 @@
+import { ThreadToolsReadCapabilities } from "./threadTools.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -84,7 +85,10 @@ export const ServerSelfUpdateCapability = Schema.Literals([
 export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
 
 export const ExecutionEnvironmentCapabilities = Schema.Struct({
+  piDurableDevelopment: Schema.optionalKey(Schema.Boolean),
+  ...ThreadToolsReadCapabilities.fields,
   teamHostAccess: Schema.optionalKey(Schema.Literal(1)),
+  teamHostLinkApproval: Schema.optionalKey(Schema.Literal(1)),
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   connectionProbe: Schema.optionalKey(Schema.Boolean),
   /** A DPoP session from a pairing link renews at /oauth/token; pair with a bearer where absent. */
@@ -103,6 +107,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   sideChats: Schema.optionalKey(Schema.Boolean),
   /** A dispatch's `interactionMode` reaches its turn. Older servers drop it; set the thread's mode first. */
   messageInteractionMode: Schema.optionalKey(Schema.Boolean),
+  composerDeliveryKeybinding: Schema.optionalKey(Schema.Boolean),
   vcsBranchStatus: Schema.optionalKey(Schema.Boolean),
   /** Every protocol-2 server sends this; older mobile builds still read it. */
   inlineMessageContext: Schema.optionalKey(Schema.Boolean),
@@ -124,6 +129,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   activePrompts: Schema.optionalKey(Schema.Boolean),
   /** Serves `activePrompts.*` skill inspection/edit/create/delete RPCs, project/env defaults, and `null` thread reset. */
   activePromptsManage: Schema.optionalKey(Schema.Boolean),
+  /** Serves `activePrompts.listSkills` and resolves a pin from any provider's copy. */
+  activePromptsCatalog: Schema.optionalKey(Schema.Boolean),
+  /** Serves `thread.instructions.read`. */
+  threadInstructionsRead: Schema.optionalKey(Schema.Boolean),
+  /** Serves `thread.contextFiles.list`. */
+  threadContextFilesList: Schema.optionalKey(Schema.Boolean),
   threadAutoSettlementScope: Schema.optionalKey(Schema.Boolean),
   threadRestartContinuation: Schema.optionalKey(Schema.Boolean),
   projectSettingsOverrides: Schema.optionalKey(Schema.Boolean),
@@ -137,10 +148,14 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   usageLimitSources: Schema.optionalKey(Schema.Boolean),
   /** Honors `workspaceSnapshotsOnDemand`; older servers send every snapshot and drop them in the stream. */
   providerWorkspaceSnapshotsOnDemand: Schema.optionalKey(Schema.Boolean),
+  modelGatewayPresets: Schema.optionalKey(Schema.Boolean),
   /** Honors `modelCatalogOnly`; older servers drop the field and probe every provider. */
   modelCatalogRefresh: Schema.optionalKey(Schema.Boolean),
   usagePriceOverrides: Schema.optionalKey(Schema.Boolean),
   usageModelAliases: Schema.optionalKey(Schema.Boolean),
+  threadUsageTotals: Schema.optionalKey(Schema.Boolean),
+  threadContextPolicy: Schema.optionalKey(Schema.Boolean),
+  projectContextPolicy: Schema.optionalKey(Schema.Boolean),
   threadPinning: Schema.optionalKey(Schema.Boolean),
   threadPinReorder: Schema.optionalKey(Schema.Boolean),
   threadActiveReorder: Schema.optionalKey(Schema.Boolean),
@@ -199,6 +214,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Serves a thread's stream, history pages and item detail to a link's session
       (`PEER_LINK_THREAD_STREAM_ROUTE`), so a client of the linking environment can read it. */
   linkThreadStream: Schema.optionalKey(Schema.Boolean),
+  threadTasksV1: Schema.optionalKey(Schema.Literal(true)),
+  threadTaskActionsV1: Schema.optionalKey(Schema.Literal(true)),
+  peerThreadTasksRelayV1: Schema.optionalKey(Schema.Literal(true)),
+  linkThreadTasksReadV1: Schema.optionalKey(Schema.Literal(true)),
+  linkThreadTaskStopV1: Schema.optionalKey(Schema.Literal(true)),
+  linkDelegatedComposerStopV1: Schema.optionalKey(Schema.Literal(true)),
+  remoteComposerStopReadV1: Schema.optionalKey(Schema.Literal(true)),
   /** A full-access link can ask this server for a one-time pairing credential for a client
       of the linking environment. Absent on servers from before it. */
   linkClientPairing: Schema.optionalKey(Schema.Boolean),
@@ -230,6 +252,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   linkedThreadRefreshes: Schema.optionalKey(Schema.Boolean),
   /** Answers `issues.linkedThreads`, the threads an issue is linked to. */
   issueLinkedThreads: Schema.optionalKey(Schema.Boolean),
+  /** Honors `offerChat` in server settings; older servers ignore the patch and always offer Chat. */
+  offerChatSetting: Schema.optionalKey(Schema.Boolean),
+  /** Accepts `sidebar.switchMode` in keybindings config and upsert/remove RPCs. */
+  sidebarSwitchModeKeybinding: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

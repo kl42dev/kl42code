@@ -5,6 +5,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   RunId,
   ThreadId,
@@ -31,6 +32,9 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 const threadId = ThreadId.make("thread-provider-continuation");
 const providerThreadId = ProviderThreadId.make("provider-thread-continuation");
 const driver = ProviderDriverKind.make("continuation-test");
+const providerSession = {
+  id: ProviderSessionId.make("session-provider-continuation"),
+};
 const parentRunId = RunId.make("run-provider-continuation-parent");
 const delegatedMessageId = MessageId.make("message-provider-continuation-delegated");
 const projection = {
@@ -44,6 +48,8 @@ const request = (
 ): ProviderContinuationRequests.ProviderContinuationRequest => ({
   threadId,
   providerThreadId,
+  nativeThreadId: "native-thread-continuation",
+  providerSession,
   driver,
   detail,
   ...(dispatchIfCurrent === undefined ? {} : { dispatchIfCurrent }),
@@ -98,13 +104,14 @@ function layerTest(input: {
   readonly getThreadRecords: () => Effect.Effect<OrchestrationV2ThreadProjection>;
   readonly beforeDispatch?: (threadId: ThreadId) => Effect.Effect<void>;
 }) {
+  const emptyResult = { sequence: 0, storedEvents: [] };
   const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
     getThreadRecords: input.getThreadRecords,
     dispatch: (command) =>
       (
         ("threadId" in command ? input.beforeDispatch?.(command.threadId) : undefined) ??
         Effect.void
-      ).pipe(Effect.andThen(Queue.offer(input.dispatched, command)), Effect.as({} as never)),
+      ).pipe(Effect.andThen(Queue.offer(input.dispatched, command)), Effect.as(emptyResult)),
   });
   const layerWorker = ProviderContinuationService.layer.pipe(
     Layer.provide(
@@ -167,11 +174,16 @@ describe("ProviderContinuationService", () => {
   it.effect("delivers a message_text wake as a real prompt, not a buffered wake", () => {
     return Effect.gen(function* () {
       const dispatched = yield* Queue.unbounded<unknown>();
+      const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
       yield* Effect.gen(function* () {
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
         yield* requests.offer({
           threadId,
           providerThreadId,
+          nativeThreadId: "native-thread-continuation",
+          providerSession,
+          sessionGeneration: "live-generation",
+          modelSelection,
           driver,
           detail: "Delegated task completed.",
           notification: {
@@ -185,10 +197,17 @@ describe("ProviderContinuationService", () => {
           readonly creationSource: string;
           readonly text: string;
           readonly notification: OrchestrationV2Notification;
+          readonly modelSelection: typeof modelSelection;
+          readonly providerSession: { readonly id: ProviderSessionId; readonly generation: string };
         };
         assert.notEqual(command.creationSource, "provider");
         assert.equal(command.creationSource, "server");
         assert.equal(command.text, "Delegated task completed.");
+        assert.deepEqual(command.modelSelection, modelSelection);
+        assert.deepEqual(command.providerSession, {
+          id: providerSession.id,
+          generation: "live-generation",
+        });
         assert.deepEqual(command.notification, {
           source: { kind: "monitor" },
           outcome: "updated",
@@ -586,7 +605,7 @@ describe("ProviderContinuationService", () => {
     });
   });
 
-  it.effect("does not revive an old request when a later generation is current", () => {
+  it.effect("suppresses a declined provider wake before dispatching the next wake", () => {
     return Effect.gen(function* () {
       const dispatched = yield* Queue.unbounded<unknown>();
       const firstProjectionEntered = yield* Deferred.make<void>();
@@ -603,7 +622,6 @@ describe("ProviderContinuationService", () => {
         yield* Deferred.succeed(releaseFirstProjection, undefined);
         const command = yield* Queue.take(dispatched);
         assert.equal((command as { readonly text?: unknown }).text, "B");
-        yield* Effect.yieldNow;
         assert.isTrue(Option.isNone(yield* Queue.poll(dispatched)));
       }).pipe(
         Effect.provide(

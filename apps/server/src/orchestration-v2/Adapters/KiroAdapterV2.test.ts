@@ -28,6 +28,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -36,6 +37,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { ACP_NEGOTIATED_THREAD_CONTEXT_POLICY } from "@t3tools/provider-acp/server/adapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
@@ -50,6 +52,7 @@ import {
   decodeAcpReplayTranscript,
   makeAcpReplayCompletenessAssertion,
   makeAcpReplayRuntime,
+  makeTurnInput,
 } from "./AcpAdapterV2.testkit.ts";
 import {
   makeProviderReplayGate,
@@ -57,6 +60,7 @@ import {
 } from "@t3tools/provider-testing/replayGate";
 import { readProviderReplayTranscript } from "@t3tools/provider-testing/replayTranscript";
 import { KiroSettings } from "@t3tools/provider-kiro/settings";
+import { KiroDriver } from "@t3tools/provider-kiro/server";
 import {
   KIRO_PROVIDER,
   kiroApprovalOptions,
@@ -502,6 +506,8 @@ describe("KiroAdapterV2", () => {
           assert.equal(terminalStatus(yield* collectTurn(events)), "completed");
           // `_kiro/session/compact` is not advertised, so T3 must not send it.
           const compacted = yield* Effect.exit(compact(2));
+          const capabilities = KiroDriver.getStaticCapabilities?.(KiroDriver.defaultConfig());
+          assert.isUndefined(capabilities?.context?.manualCompaction);
           const error = Exit.isFailure(compacted) ? Cause.squash(compacted.cause) : undefined;
           assert.instanceOf(error, ProviderAdapterTurnStartError);
           assert.instanceOf(
@@ -1467,4 +1473,367 @@ describe("Kiro permission policy", () => {
       ["acceptForSession", "decline", "cancel"],
     );
   });
+});
+
+describe("KiroAdapterV2 context policy", () => {
+  it.effect(
+    "keeps usage display-only, compacts via _kiro/session/compact, and refuses absent extension without prompting",
+    () =>
+      Effect.gen(function* () {
+        const capabilities = KiroDriver.getStaticCapabilities?.(KiroDriver.defaultConfig());
+        assert.deepEqual(
+          capabilities?.context?.autoCompaction?.threadPolicy,
+          ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+        );
+        assert.isUndefined(capabilities?.context?.manualCompaction);
+
+        const instanceId = ProviderInstanceId.make("kiro-context-policy");
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtimePolicy = ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const sessions: Array<{
+          readonly prompts: Array<unknown>;
+          readonly requests: Array<{ readonly method: string; readonly params: unknown }>;
+          sendUpdate: (update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>;
+        }> = [];
+        let runtimeIndex = 0;
+
+        const adapter = yield* makeKiroAdapterV2({
+          instanceId,
+          settings: ENABLED_KIRO_SETTINGS,
+          environment: {},
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: () =>
+            Effect.sync(() => {
+              const index = runtimeIndex++;
+              const sessionId = index === 0 ? "kiro-sess-supported" : "kiro-sess-unsupported";
+              const initializeResult = (index === 0
+                ? KIRO_V3_INITIALIZE
+                : KIRO_V3_INITIALIZE_WITHOUT_EXTENSIONS) as unknown as EffectAcpSchema.InitializeResponse;
+              const prompts: Array<unknown> = [];
+              const requests: Array<{ readonly method: string; readonly params: unknown }> = [];
+              let handler:
+                | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+                | undefined;
+              const sendUpdate = (sessionUpdate: EffectAcpSchema.SessionUpdate) =>
+                handler === undefined ? Effect.void : handler({ sessionId, update: sessionUpdate });
+              sessions.push({ prompts, requests, sendUpdate });
+              return {
+                handleRequestPermission: () => Effect.void,
+                handleElicitation: () => Effect.void,
+                handleMcpConnect: () => Effect.void,
+                handleMcpMessage: () => Effect.void,
+                handleMcpDisconnect: () => Effect.void,
+                handleMcpNotification: () => Effect.void,
+                handleReadTextFile: () => Effect.void,
+                handleWriteTextFile: () => Effect.void,
+                handleCreateTerminal: () => Effect.void,
+                handleTerminalOutput: () => Effect.void,
+                handleTerminalWaitForExit: () => Effect.void,
+                handleTerminalKill: () => Effect.void,
+                handleTerminalRelease: () => Effect.void,
+                handleSessionUpdate: (
+                  nextHandler: (
+                    notification: EffectAcpSchema.SessionNotification,
+                  ) => Effect.Effect<void>,
+                ) =>
+                  Effect.sync(() => {
+                    handler = nextHandler;
+                  }),
+                handleElicitationComplete: () => Effect.void,
+                handleUnknownExtRequest: () => Effect.void,
+                handleUnknownExtNotification: () => Effect.void,
+                handleExtRequest: () => Effect.void,
+                handleExtNotification: () => Effect.void,
+                initialize: () => Effect.succeed(initializeResult),
+                start: () =>
+                  Effect.succeed({
+                    initializeResult,
+                    sessionId,
+                    sessionSetupResult: { sessionId },
+                  }),
+                getEvents: () => Stream.empty,
+                drainEvents: Effect.void,
+                getModeState: Effect.undefined,
+                getConfigOptions: Effect.succeed([
+                  {
+                    type: "select",
+                    id: "model",
+                    name: "Model",
+                    category: "model",
+                    currentValue: "auto",
+                    options: [{ value: "auto", name: "Auto" }],
+                  },
+                ]),
+                configOptionChanges: Stream.empty,
+                loadSession: (targetId: string) =>
+                  Effect.succeed({
+                    initializeResult,
+                    sessionId: targetId,
+                    sessionSetupResult: { sessionId: targetId },
+                  }),
+                resumeSession: (targetId: string) =>
+                  Effect.succeed({
+                    initializeResult,
+                    sessionId: targetId,
+                    sessionSetupResult: { sessionId: targetId },
+                  }),
+                forkSession: () =>
+                  Effect.succeed({
+                    initializeResult,
+                    sessionId: `${sessionId}-fork`,
+                    sessionSetupResult: { sessionId: `${sessionId}-fork` },
+                  }),
+                listSessions: () => Effect.succeed({ sessions: [] }),
+                closeSession: () => Effect.succeed({}),
+                deleteSession: () => Effect.succeed({}),
+                listProviders: Effect.succeed({ providers: [] }),
+                setProvider: () => Effect.succeed({}),
+                disableProvider: () => Effect.succeed({}),
+                logout: Effect.succeed({}),
+                prompt: (payload: {
+                  readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
+                }) =>
+                  Effect.gen(function* () {
+                    prompts.push(payload.prompt);
+                    if (prompts.length === 1) {
+                      yield* sendUpdate({
+                        sessionUpdate: "session_info_update",
+                        _meta: {
+                          kiro: { kind: "user_message_id_assigned", userMessageId: "kiro-msg-1" },
+                        },
+                      } as unknown as EffectAcpSchema.SessionUpdate);
+                      yield* sendUpdate({
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "Kiro reply" },
+                      });
+                      yield* sendUpdate({
+                        sessionUpdate: "usage_update",
+                        used: 40_000,
+                        size: 200_000,
+                      });
+                    } else {
+                      yield* sendUpdate({
+                        sessionUpdate: "session_info_update",
+                        _meta: { kiro: { kind: "turn_start" } },
+                      } as unknown as EffectAcpSchema.SessionUpdate);
+                      yield* sendUpdate({
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "Second reply without fresh usage" },
+                      });
+                      // Late usage from the previous prompt arrives after the next prompt starts.
+                      yield* sendUpdate({
+                        sessionUpdate: "usage_update",
+                        used: 40_000,
+                        size: 200_000,
+                      });
+                    }
+                    return { stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse;
+                  }),
+                cancel: Effect.void,
+                setMode: () => Effect.succeed({}),
+                setSessionModel: () => Effect.succeed({}),
+                setConfigOption: () => Effect.succeed({ configOptions: [] }),
+                setModel: () => Effect.succeed({ configOptions: [] }),
+                request: (method: string, params: unknown) =>
+                  Effect.sync(() => {
+                    requests.push({ method, params });
+                    return method === "_kiro/session/compact" ? { success: true } : {};
+                  }),
+              } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+            }),
+        });
+
+        // Session 1: deployment advertises `_kiro/session/compact`.
+        const thread1 = ThreadId.make("thread-kiro-supported");
+        const session1Id = ProviderSessionId.make("provider-session-kiro-supported");
+        const session1 = yield* adapter.openSession({
+          threadId: thread1,
+          providerSessionId: session1Id,
+          continuationGeneration: "gen-kiro-1",
+          modelSelection,
+          runtimePolicy,
+        });
+        const events1 = yield* Queue.unbounded<ProviderAdapterV2Event>();
+        yield* session1.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events1, event)),
+          Effect.forkScoped,
+        );
+        const providerThread1 = yield* session1.ensureThread({
+          threadId: thread1,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.deepEqual(providerThread1.contextPolicyNegotiation, {
+          attachment: {
+            providerSessionId: session1Id,
+            providerThreadId: providerThread1.id,
+            nativeThreadId: "kiro-sess-supported",
+            generation: "gen-kiro-1",
+          },
+          basis: { modelSelection },
+          canCompact: true,
+        });
+
+        const now = yield* DateTime.now;
+        const attachment1 = {
+          providerSessionId: session1Id,
+          providerThreadId: providerThread1.id,
+          nativeThreadId: "kiro-sess-supported",
+          generation: "gen-kiro-1",
+        } as const;
+        yield* session1.startTurn({
+          ...makeTurnInput({
+            threadId: thread1,
+            providerThread: providerThread1,
+            instanceId,
+            modelSelection,
+            runtimePolicy,
+            now,
+          }),
+          contextPolicyAttachment: attachment1,
+        });
+        const turn1Events: Array<ProviderAdapterV2Event> = [];
+        while (true) {
+          const event = yield* Queue.take(events1);
+          turn1Events.push(event);
+          if (event.type === "turn.terminal") break;
+        }
+        const afterTurn1 = turn1Events.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread;
+        assert.equal(afterTurn1?.contextUsage?.usedTokens, 40_000);
+        assert.equal(afterTurn1?.contextUsage?.maxTokens, 200_000);
+        assert.isUndefined(afterTurn1?.contextUsage?.policyMeasurement);
+
+        // Idle usage_update keeps display usage without policyMeasurement.
+        yield* sessions[0]!.sendUpdate({
+          sessionUpdate: "usage_update",
+          used: 41_000,
+          size: 200_000,
+        });
+        const idleEvent = yield* Queue.take(events1);
+        assert.equal(idleEvent.type, "provider_thread.updated");
+        if (idleEvent.type === "provider_thread.updated") {
+          assert.equal(idleEvent.providerThread.contextUsage?.usedTokens, 41_000);
+          assert.isUndefined(idleEvent.providerThread.contextUsage?.policyMeasurement);
+        }
+
+        // Turn 2: a repeat of the previous prompt's usage after turn_start is still display-only.
+        yield* session1.startTurn({
+          ...makeTurnInput({
+            threadId: thread1,
+            providerThread: afterTurn1 ?? providerThread1,
+            instanceId,
+            modelSelection,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+          }),
+          contextPolicyAttachment: attachment1,
+        });
+        const turn2Events: Array<ProviderAdapterV2Event> = [];
+        while (true) {
+          const event = yield* Queue.take(events1);
+          turn2Events.push(event);
+          if (event.type === "turn.terminal") break;
+        }
+        const afterTurn2 = turn2Events.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread;
+        assert.equal(afterTurn2?.contextUsage?.usedTokens, 40_000);
+        assert.isUndefined(afterTurn2?.contextUsage?.policyMeasurement);
+
+        // Native compaction calls `_kiro/session/compact` (not `session/prompt`) and clears usage.
+        yield* session1.compactThread!({
+          ...makeTurnInput({
+            threadId: thread1,
+            providerThread: afterTurn2 ?? afterTurn1 ?? providerThread1,
+            instanceId,
+            modelSelection,
+            runtimePolicy,
+            now,
+            ordinal: 3,
+            messageText: "/compact",
+          }),
+          contextPolicyAttachment: attachment1,
+        });
+        const compactEvents: Array<ProviderAdapterV2Event> = [];
+        while (true) {
+          const event = yield* Queue.take(events1);
+          compactEvents.push(event);
+          if (event.type === "turn.terminal") break;
+        }
+        assert.deepEqual(sessions[0]!.requests, [
+          { method: "_kiro/session/compact", params: { sessionId: "kiro-sess-supported" } },
+        ]);
+        assert.equal(sessions[0]!.prompts.length, 2);
+        const compactItem = compactEvents.findLast(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+        );
+        assert.isDefined(compactItem);
+        if (
+          compactItem?.type === "turn_item.updated" &&
+          compactItem.turnItem.type === "compaction"
+        ) {
+          assert.isUndefined(compactItem.turnItem.beforeTokenCount);
+          assert.isUndefined(compactItem.turnItem.afterTokenCount);
+        }
+        const afterCompact = compactEvents.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread;
+        assert.isNull(afterCompact?.contextUsage);
+
+        // Session 2 on the same instance: deployment omits `_kiro/session/compact`.
+        const thread2 = ThreadId.make("thread-kiro-unsupported");
+        const session2Id = ProviderSessionId.make("provider-session-kiro-unsupported");
+        const session2 = yield* adapter.openSession({
+          threadId: thread2,
+          providerSessionId: session2Id,
+          continuationGeneration: "gen-kiro-2",
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread2 = yield* session2.ensureThread({
+          threadId: thread2,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.deepEqual(providerThread2.contextPolicyNegotiation, {
+          attachment: {
+            providerSessionId: session2Id,
+            providerThreadId: providerThread2.id,
+            nativeThreadId: "kiro-sess-unsupported",
+            generation: "gen-kiro-2",
+          },
+          basis: { modelSelection },
+          canCompact: false,
+        });
+        const refused = yield* session2.compactThread!({
+          ...makeTurnInput({
+            threadId: thread2,
+            providerThread: providerThread2,
+            instanceId,
+            modelSelection,
+            runtimePolicy,
+            now,
+            ordinal: 1,
+            messageText: "/compact",
+          }),
+          contextPolicyAttachment: {
+            providerSessionId: session2Id,
+            providerThreadId: providerThread2.id,
+            nativeThreadId: "kiro-sess-unsupported",
+            generation: "gen-kiro-2",
+          },
+        }).pipe(Effect.flip);
+        assert.instanceOf(refused, ProviderAdapterTurnStartError);
+        assert.instanceOf(refused.cause, ProviderCompactionUnsupportedError);
+        assert.deepEqual(sessions[1]!.prompts, []);
+        assert.deepEqual(sessions[1]!.requests, []);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });

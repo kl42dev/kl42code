@@ -340,6 +340,56 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
   }),
 );
 
+it.effect("serves only the public toolkit summary on all three ordinary HTTP snapshots", () =>
+  Effect.gen(function* () {
+    const { eventSink, handler } = yield* serveOrchestrationHttp(() => true);
+    const summary = {
+      version: 1,
+      revision: 2,
+      off: ["browser"],
+      unknownOffCount: 0,
+      restrictedWork: "active",
+    } as const;
+    const payload = {
+      ...thread,
+      toolkitPolicySummary: { ...summary, inheritedDenyIds: ["private-floor"] },
+      providerInventory: ["private-provider"],
+    };
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("synthetic-summary"),
+          type: "thread.metadata-updated",
+          threadId: thread.id,
+          occurredAt: now,
+          payload,
+        },
+      ],
+    });
+    const read = async (path: string) => {
+      const response = await handler(
+        new Request(`http://localhost${path}`, {
+          headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+        }),
+      );
+      expect(response.status).toBe(200);
+      const wire = await response.text();
+      expect(wire).not.toMatch(/private-floor|private-provider/);
+      return JSON.parse(wire);
+    };
+    const [shell, full, bounded] = yield* Effect.promise(() =>
+      Promise.all([
+        read("/api/orchestration/shell"),
+        read(`/api/orchestration/threads/${thread.id}`),
+        read(`/api/orchestration/threads/${thread.id}/bounded`),
+      ]),
+    );
+    expect(shell.threads).toEqual([expect.objectContaining({ toolkitPolicySummary: summary })]);
+    expect(full.projection.thread.toolkitPolicySummary).toEqual(summary);
+    expect(bounded.projection.thread.toolkitPolicySummary).toEqual(summary);
+  }),
+);
+
 it.effect("leaves older settled threads out of the HTTP shell only when asked", () =>
   Effect.gen(function* () {
     const { eventSink, handler } = yield* serveOrchestrationHttp(() => true);

@@ -1,4 +1,5 @@
 import {
+  ChatAttachmentId,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -10,7 +11,10 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderDriverKind,
+  ProviderSessionId,
+  RunAttemptId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
   WS_METHODS,
@@ -48,6 +52,7 @@ import {
   revertThreadCheckpoint,
   resumeThreadQueue,
   startThreadTurn,
+  visitThread,
 } from "./commands.ts";
 
 const layerTestRandom = Layer.succeed(
@@ -148,6 +153,23 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
 });
 
 describe("V2 environment commands", () => {
+  it.effect("keeps visit dispatch on its existing unguarded client path", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const visit = {
+        commandId: CommandId.make("visit"),
+        threadId: v2ThreadId,
+        visitedAt: "2026-11-24T12:00:00Z",
+      };
+      expect(
+        yield* visitThread(visit).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        ),
+      ).toEqual({ sequence: 1 });
+      expect(commands).toEqual([{ type: "thread.visit", ...visit }]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
   it.effect("distinguishes sending a selected queued message from resuming queue order", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];
@@ -317,7 +339,7 @@ describe("V2 environment commands", () => {
         ["queue", "queue_after_active", "plan"],
         ["auto", "start_immediately", "default"],
         ["steer", "start_immediately", "plan"],
-        ["restart", "start_immediately", "default"],
+        ["restart", "queue_after_active", "default"],
         ["start", "start_immediately", "plan"],
       ] as const) {
         yield* startThreadTurn({
@@ -339,10 +361,113 @@ describe("V2 environment commands", () => {
           type: "message.dispatch",
           dispatchMode: { type: expectedType },
           interactionMode,
-          ...(mode === "queue" || mode === "start" ? {} : { deliveryIntent: mode }),
+          ...(mode === "auto" || mode === "steer" ? { deliveryIntent: mode } : {}),
         });
+        if (mode !== "auto" && mode !== "steer")
+          expect(commands.at(-1)).not.toHaveProperty("deliveryIntent");
       }
       expect(projectionRequests).toEqual([]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect.each([
+    {
+      label: "matching run and attempt",
+      run: "original",
+      attempt: "first",
+      status: "running",
+      restart: true,
+    },
+    {
+      label: "different active run",
+      run: "later",
+      attempt: "first",
+      status: "running",
+      restart: false,
+    },
+    {
+      label: "new attempt of the same run",
+      run: "original",
+      attempt: "second",
+      status: "running",
+      restart: false,
+    },
+    {
+      label: "finished run",
+      run: "original",
+      attempt: "first",
+      status: "completed",
+      restart: false,
+    },
+    {
+      label: "late Steer whose provider turn finished before its run",
+      run: "original",
+      attempt: "first",
+      status: "running",
+      restart: false,
+      steer: true,
+    },
+  ] as const)("rechecks delayed active delivery before dispatch ($label)", (fixture) =>
+    Effect.gen(function* () {
+      const { run, attempt, status, restart } = fixture;
+      const originalRunId = RunId.make("original");
+      const commands: OrchestrationV2Command[] = [];
+      const projectionRequests: ThreadId[] = [];
+      const supervisor = yield* makeSupervisor({
+        commands,
+        projects: [],
+        projectionRequests,
+        advertiseMessageInteractionMode: false,
+        projection: {
+          ...v2Projection,
+          runs: [
+            {
+              id: RunId.make(run),
+              threadId: v2ThreadId,
+              ordinal: 1,
+              providerInstanceId: v2Projection.thread.providerInstanceId,
+              modelSelection: v2Projection.thread.modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make("first-message"),
+              rootNodeId: null,
+              activeAttemptId: RunAttemptId.make(attempt),
+              status,
+              requestedAt: v2Now,
+              startedAt: v2Now,
+              completedAt: status === "completed" ? v2Now : null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+        },
+      });
+      yield* startThreadTurn({
+        commandId: CommandId.make("replacement-command"),
+        threadId: v2ThreadId,
+        message: {
+          messageId: MessageId.make("replacement-message"),
+          role: "user",
+          text: "Send after settings are saved",
+          attachments: [],
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        dispatchMode: "steer" in fixture ? "steer" : "restart",
+        activeRunTarget: { runId: originalRunId, attemptId: RunAttemptId.make("first") },
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+      expect(projectionRequests).toEqual([v2ThreadId]);
+      expect(commands.map((command) => command.type)).toEqual([
+        "thread.interaction-mode.set",
+        "message.dispatch",
+      ]);
+      expect(commands[1]).toMatchObject({
+        text: "Send after settings are saved",
+        dispatchMode: restart
+          ? { type: "restart_active", targetRunId: originalRunId }
+          : { type: "queue_after_active" },
+      });
+      expect(commands[1]).not.toHaveProperty("deliveryIntent");
     }).pipe(Effect.provide(layerTestRandom)),
   );
 
@@ -524,6 +649,127 @@ describe("V2 environment commands", () => {
       ]);
       expect(Exit.isSuccess(exit)).toBe(true);
     }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect.each(["attachment persistence", "settings save", "socket reconnect"] as const)(
+    "queues a composer send if an approval arrives during %s",
+    (during) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          advertiseMessageInteractionMode: during !== "settings save",
+        });
+        const session = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+        const originalClient = session.client;
+        const lostDispatch = yield* Deferred.make<void>();
+        let approvalPending = false;
+        let notices = 0;
+        const image = {
+          id: ChatAttachmentId.make("attached"),
+          type: "image",
+          name: "image.png",
+          mimeType: "image/png",
+          sizeBytes: 1,
+        } as const;
+        const healthyClient = {
+          ...originalClient,
+          [WS_METHODS.assetsPersistChatAttachments]: () =>
+            Effect.sync(() => {
+              approvalPending = true;
+              return { attachments: [image] };
+            }),
+          [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: () =>
+            Effect.sync(() => ({
+              ...v2Projection,
+              runtimeRequests: approvalPending
+                ? [
+                    {
+                      id: RuntimeRequestId.make("late-approval"),
+                      nodeId: NodeId.make("approval-node"),
+                      providerTurnId: null,
+                      nativeRequestRef: null,
+                      kind: "command" as const,
+                      status: "pending" as const,
+                      responseCapability: {
+                        type: "live" as const,
+                        providerSessionId: ProviderSessionId.make("session"),
+                      },
+                      createdAt: v2Now,
+                      resolvedAt: null,
+                    },
+                  ]
+                : [],
+            })),
+          [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+            Effect.sync(() => {
+              if (command.type === "thread.interaction-mode.set") approvalPending = true;
+              commands.push(command);
+              return { sequence: commands.length };
+            }),
+        } as unknown as WsRpcProtocolClient;
+        const healthySession = { ...session, client: healthyClient };
+        const lostClient = {
+          ...healthyClient,
+          [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+            Effect.gen(function* () {
+              commands.push(command);
+              approvalPending = true;
+              yield* SubscriptionRef.set(supervisor.session, Option.none());
+              yield* Deferred.succeed(lostDispatch, undefined);
+              return yield* Effect.failCause(Cause.interrupt());
+            }),
+        } as unknown as WsRpcProtocolClient;
+        yield* SubscriptionRef.set(
+          supervisor.session,
+          Option.some(
+            during === "socket reconnect" ? { ...session, client: lostClient } : healthySession,
+          ),
+        );
+        const send = yield* startThreadTurn({
+          commandId: CommandId.make("deferred-command"),
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("deferred-message"),
+            role: "user",
+            text: "Send this without responding to the approval",
+            attachments:
+              during === "attachment persistence"
+                ? [{ ...image, dataUrl: "data:image/png;base64,AA==" }]
+                : [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          dispatchMode: during === "attachment persistence" ? "queue" : "auto",
+          onApprovalWaiting: () => {
+            notices += 1;
+          },
+        }).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        if (during === "socket reconnect") {
+          yield* Deferred.await(lostDispatch);
+          yield* SubscriptionRef.set(supervisor.session, Option.some(healthySession));
+        }
+        yield* Fiber.join(send);
+        expect(commands.map((command) => command.type)).toEqual(
+          during === "attachment persistence"
+            ? ["message.dispatch"]
+            : [
+                during === "settings save" ? "thread.interaction-mode.set" : "message.dispatch",
+                "message.dispatch",
+              ],
+        );
+        expect(commands.at(-1)).toMatchObject({
+          commandId: "deferred-command",
+          dispatchMode: { type: "queue_after_active" },
+        });
+        expect(commands.at(-1)).not.toHaveProperty("deliveryIntent");
+        expect(notices).toBe(1);
+      }).pipe(Effect.provide(layerTestRandom)),
   );
 
   it.effect("stops resending a message whose dispatch keeps losing the socket", () =>

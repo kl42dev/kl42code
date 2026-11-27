@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   ThreadId,
   type ContextMenuItem,
+  type SidebarMode,
 } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -19,6 +20,7 @@ function deferred<T>() {
 
 const state = vi.hoisted(() => ({
   granted: new Set<string>(),
+  sidebarMode: "code" as SidebarMode,
   effects: [] as string[],
   navigations: [] as unknown[],
   completed: deferred<void>(),
@@ -117,8 +119,14 @@ vi.mock("../components/Sidebar.snooze", () => ({
 vi.mock("./useCopyToClipboard", () => ({
   useCopyToClipboard: () => ({ copyToClipboard: () => recordEffect("copy") }),
 }));
+vi.mock("./useChatMode", () => ({
+  getSidebarMode: () => state.sidebarMode,
+}));
 vi.mock("./useHandleNewThread", () => ({
-  useNewThreadHandler: () => async () => recordEffect("draft"),
+  useStartThread:
+    () =>
+    async ({ mode }: { mode: string }) =>
+      recordEffect(mode === "chat" ? "chat" : "draft"),
 }));
 vi.mock("./useSettings", () => ({
   useClientSettings: (select: (settings: unknown) => unknown) =>
@@ -170,6 +178,7 @@ const createMenu = (options: { readonly onFind?: (threadRef: typeof target) => v
 
 beforeEach(() => {
   state.granted = new Set(["primary"]);
+  state.sidebarMode = "code";
   state.effects = [];
   state.navigations = [];
   state.completed = deferred<void>();
@@ -190,6 +199,25 @@ describe("thread menu permissions", () => {
       expect(state.effects).toEqual([]);
     },
   );
+
+  it("uses Chat when a Code branch menu finishes after the view switches", async () => {
+    state.granted.add("secondary");
+    const choice = deferred<ThreadActionMenuId | null>();
+    state.show.mockReturnValueOnce(choice.promise);
+    createMenu().openMenu(position);
+    expect(state.show.mock.calls[0]![0].some((item) => item.id === "new-thread-on-branch")).toBe(
+      true,
+    );
+    state.sidebarMode = "chat";
+    choice.resolve("new-thread-on-branch");
+    await state.completed.promise;
+    expect(state.effects).toEqual(["chat"]);
+
+    createMenu().openMenu(position);
+    expect(state.show.mock.calls[1]![0].some((item) => item.id === "new-thread-on-branch")).toBe(
+      false,
+    );
+  });
 
   it("offers find only to a header that can open it, without task permission", async () => {
     createMenu().openMenu(position);

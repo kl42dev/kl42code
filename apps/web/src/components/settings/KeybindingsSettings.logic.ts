@@ -1,6 +1,7 @@
 import {
   STATIC_KEYBINDING_COMMANDS,
   type ClientSettings,
+  type ExecutionEnvironmentCapabilities,
   type KeybindingCommand,
   type KeybindingShortcut,
   type KeybindingWhenNode,
@@ -9,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import {
   DEFAULT_RESOLVED_KEYBINDINGS,
+  mergeWithDefaultKeybindings,
   parseKeybindingShortcut,
   parseKeybindingWhenExpression,
   US_SHIFTED_TO_UNSHIFTED_KEYS,
@@ -420,17 +422,99 @@ export function buildWhenVariableOptions(): ReadonlyArray<WhenVariableOption> {
   });
 }
 
+export interface KeybindingTargetServerConfig {
+  readonly environment?: {
+    readonly capabilities?: {
+      readonly sidebarSwitchModeKeybinding?: boolean | undefined;
+    };
+  };
+}
+
+export function serverSupportsKeybindingCommand(
+  serverConfig: KeybindingTargetServerConfig | null | undefined,
+  command: KeybindingCommand,
+): boolean {
+  if (command === "sidebar.switchMode") {
+    return serverConfig?.environment?.capabilities?.sidebarSwitchModeKeybinding === true;
+  }
+  return true;
+}
+
+export function supportedKeybindingTargets<
+  TTarget extends { readonly serverConfig: KeybindingTargetServerConfig | null | undefined },
+>(targets: ReadonlyArray<TTarget>, command: KeybindingCommand): ReadonlyArray<TTarget> {
+  return targets.filter((target) => serverSupportsKeybindingCommand(target.serverConfig, command));
+}
+
+type ShortcutEnvironmentConfig = KeybindingTargetServerConfig & {
+  readonly keybindings: ResolvedKeybindingsConfig;
+};
+
+/** The representative owns ordinary shortcuts; every capable server contributes its view switch. */
+export function keybindingsForShortcutEnvironments(
+  representative: ShortcutEnvironmentConfig | null,
+  connected: ReadonlyArray<ShortcutEnvironmentConfig | null>,
+): ResolvedKeybindingsConfig {
+  const command = "sidebar.switchMode";
+  const representativeBindings = representative?.keybindings ?? [];
+  const representativeSupportsSwitch = serverSupportsKeybindingCommand(representative, command);
+  const base = representativeSupportsSwitch
+    ? representativeBindings
+    : representativeBindings.filter((binding) => binding.command !== command);
+  const seen = new Set(
+    base.filter((binding) => binding.command === command).map((binding) => JSON.stringify(binding)),
+  );
+  const additional: ResolvedKeybindingRule[] = [];
+  for (const config of connected) {
+    if (config === null || !serverSupportsKeybindingCommand(config, command)) continue;
+    for (const binding of config.keybindings) {
+      if (binding.command !== command) continue;
+      const key = JSON.stringify(binding);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      additional.push(binding);
+    }
+  }
+  return mergeWithDefaultKeybindings(additional.length === 0 ? base : [...additional, ...base]);
+}
+
 export function buildKeybindingCommandOptions(
   keybindings: ResolvedKeybindingsConfig,
   resolve: MessageResolver = m,
+  supportsComposerDelivery = false,
+  targets?: ReadonlyArray<{
+    readonly serverConfig: KeybindingTargetServerConfig | null | undefined;
+  }>,
 ): ReadonlyArray<KeybindingCommandOption> {
   const commands = new Set<KeybindingCommand>(STATIC_KEYBINDING_COMMANDS);
   for (const binding of keybindings) {
     commands.add(binding.command);
   }
-  return [...commands].toSorted((left, right) =>
+  if (!supportsComposerDelivery) commands.delete("composer.delivery");
+  const filtered =
+    targets === undefined
+      ? [...commands]
+      : [...commands].filter((command) => supportedKeybindingTargets(targets, command).length > 0);
+  return filtered.toSorted((left, right) =>
     compareCommands(left, right, (command) => commandLabel(command, resolve)),
   );
+}
+
+export function keybindingWriteTargets<
+  T extends {
+    readonly serverConfig: {
+      readonly environment: {
+        readonly capabilities: Pick<ExecutionEnvironmentCapabilities, "composerDeliveryKeybinding">;
+      };
+    } | null;
+  },
+>(command: KeybindingCommand, targets: ReadonlyArray<T>): ReadonlyArray<T> {
+  return command === "composer.delivery"
+    ? targets.filter(
+        (target) =>
+          target.serverConfig?.environment.capabilities.composerDeliveryKeybinding === true,
+      )
+    : targets;
 }
 
 const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
@@ -444,6 +528,7 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
   "thread.editQueuedMessage": msg("Queue: Edit Last Queued Message"),
   "thread.copyReference": msg("Pull Request: Copy Link or Thread"),
   "sidebar.toggle": msg("Sidebar: Toggle"),
+  "sidebar.switchMode": msg("Sidebar: Switch Code / Chat"),
   "navigation.back": msg("Navigation: Back"),
   "navigation.forward": msg("Navigation: Forward"),
   "terminal.toggle": msg("Terminal: Toggle"),
@@ -453,6 +538,7 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
   "terminal.close": msg("Terminal: Close"),
   "rightPanel.toggle": msg("Right Panel: Toggle"),
   "rightPanel.new": msg("Right Panel: New"),
+  "rightPanel.openAgent": msg("Right Panel: Open Agent"),
   "threadPanel.toggle": msg("Thread Panel: Toggle"),
   "rightPanel.toggleMaximized": msg("Right Panel: Toggle Maximized"),
   "rightPanel.close": msg("Right Panel: Close"),
@@ -477,6 +563,7 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
   "composer.increaseEffort": msg("Composer: Increase Effort"),
   "composer.decreaseEffort": msg("Composer: Decrease Effort"),
   "composer.mode": msg("Composer: Mode"),
+  "composer.delivery": msg("Composer: Delivery Mode"),
   "composer.workspace": msg("Composer: Workspace"),
   "composer.previousWorktree": msg("Composer: Previous Worktree"),
   "composer.branch": msg("Composer: Branch"),

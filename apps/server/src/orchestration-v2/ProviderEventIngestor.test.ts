@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ChatAttachmentId,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -47,15 +48,24 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
+import { ProviderTurnPricing } from "../usage/ProviderTurnPricing.ts";
+import { resolveModelAliases } from "../usage/usageAggregation.ts";
+import {
+  createOverrideRateTable,
+  parseRateTable,
+  priceProviderTurn,
+} from "../usage/usagePricing.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import type { ServerProvider } from "@t3tools/contracts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import {
   makeProviderEventRoutingState,
   type ProviderEventRouteIdentity,
@@ -173,6 +183,33 @@ const modelSelection = {
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
 const isProviderEvent = Schema.is(ProviderAdapter.ProviderAdapterV2Event);
 
+it("accounts for media handling on every adapter event kind", () => {
+  const decisions = {
+    "app_thread.created": "app metadata",
+    "background_work.updated": "transient status",
+    "command_output.delta": "transient output",
+    "context_policy_binding.invalidated": "attachment identifiers and fence epoch",
+    "message.updated": "conversation and attachment references",
+    "node.updated": "execution metadata",
+    "plan.updated": "plan prose",
+    "pi_durable.unit": "private recovery carrier, never serialized to clients",
+    "prompt_suggestion.updated": "transient conversation",
+    "provider_session.updated": "scrub provider diagnostics and status text",
+    "provider_thread.updated": "native identifiers and thread metadata",
+    "provider_turn.updated": "native identifiers and turn metadata",
+    "runtime_request.updated": "scrub the provider reason, keep the submitted response",
+    "steer.updated": "keep the recorded user message on status change",
+    "subagent.updated": "display progress, with conversation and native metadata preserved",
+    "turn_item.updated": "scrub provider tool content and display fields by producer",
+    "turn.terminal": "scrub provider failure or stop reason",
+  } satisfies Record<ProviderAdapter.ProviderAdapterV2Event["type"], string>;
+
+  const kinds = ProviderAdapter.ProviderAdapterV2Event.members.map(
+    ({ fields }) => fields.type.literal,
+  );
+  assert.sameMembers([...new Set(kinds)], Object.keys(decisions));
+});
+
 function threadCreatedEvent(
   now: DateTime.Utc,
 ): Effect.Effect<
@@ -235,219 +272,627 @@ function threadCreatedEvent(
 
 const layer = it.layer(layerTest);
 
-it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the snapshot", () =>
-  Effect.gen(function* () {
-    const refreshed = yield* Deferred.make<void>();
-    const adapter = yield* ProviderAdapter.ProviderAdapterV2.pipe(
-      Effect.provide(
-        Layer.mock(ProviderAdapter.ProviderAdapterV2)({
-          instanceId: ProviderInstanceId.make("cursor-work"),
-          driver: ProviderDriverKind.make("cursor"),
+it.effect.each(["ordinary", "durable"] as const)(
+  "refreshes the usage snapshot after accepted usage limits (%s)",
+  (boundary) =>
+    Effect.gen(function* () {
+      const refreshed = yield* Deferred.make<void>();
+      const adapter = yield* ProviderAdapter.ProviderAdapterV2.pipe(
+        Effect.provide(
+          Layer.mock(ProviderAdapter.ProviderAdapterV2)({
+            instanceId: ProviderInstanceId.make("cursor-work"),
+            driver: ProviderDriverKind.make("cursor"),
+          }),
+        ),
+      );
+      const instance: ProviderInstance = {
+        instanceId: ProviderInstanceId.make("cursor-work"),
+        driverKind: ProviderDriverKind.make("cursor"),
+        continuationIdentity: {
+          driverKind: ProviderDriverKind.make("cursor"),
+          continuationKey: "work",
+        },
+        enabled: true,
+        displayName: undefined,
+        orchestrationAdapter: adapter,
+        textGeneration: {
+          generateBranchName: () => Effect.die("unused"),
+          generateCommitMessage: () => Effect.die("unused"),
+          generatePrContent: () => Effect.die("unused"),
+          generateThreadTitle: () => Effect.die("unused"),
+          generateReviewGuide: () => Effect.die("unused"),
+          generateTranscriptionPostProcessing: () => Effect.die("unused"),
+        },
+        snapshot: {
+          refreshUsage: Deferred.succeed(refreshed, undefined).pipe(Effect.asVoid),
+          getSnapshot: Effect.succeed({
+            auth: { status: "authenticated", endpoint: "http://hub.test:8317" },
+          } as ServerProvider),
+          refresh: Effect.die("unused"),
+          resolveMaintenance: () => Effect.die("unused"),
+          applyUsageLimits: () => Effect.die("unused"),
+          streamChanges: Stream.empty,
+        },
+      };
+      const lookups: ProviderInstanceId[] = [];
+      const hubLookups: Array<[string, string, string | null]> = [];
+      const instances = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+        getInstance: (id) =>
+          Effect.sync(() => {
+            lookups.push(id);
+            return id === instance.instanceId ? instance : undefined;
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadEvent = yield* threadCreatedEvent(now);
+        yield* eventSink.write({ events: [threadEvent] });
+        const input = {
+          providerSessionId: yield* idAllocator.allocate.providerSession({
+            providerInstanceId: instance.instanceId,
+            threadId: threadEvent.threadId,
+          }),
+          providerInstanceId: instance.instanceId,
+          threadId: threadEvent.threadId,
+        };
+        for (const failureClass of ["validation_error", "usage_limit"] as const) {
+          const ingest = ingestor.ingestNormalized({
+            ...input,
+            event: {
+              type: "turn.terminal",
+              driver: instance.driverKind,
+              providerThreadId: idAllocator.derive.providerThread({
+                driver: instance.driverKind,
+                nativeThreadId: "limited",
+              }),
+              providerTurnId: idAllocator.derive.providerTurn({
+                driver: instance.driverKind,
+                nativeTurnId: failureClass,
+              }),
+              runOrdinal: 1,
+              failureItemOrdinal: 1,
+              status: "failed",
+              failure: makeProviderFailure({
+                class: failureClass,
+                message: "Provider rejected turn.",
+              }),
+              threadDisposition: "reusable",
+            },
+          });
+          if (boundary === "durable" && failureClass === "usage_limit") {
+            const rolledBack = yield* eventSink
+              .withProviderBatch(
+                ingest.pipe(
+                  Effect.provideService(EventSink.InPiDurableUnit, true),
+                  Effect.andThen(Effect.fail("cut before commit")),
+                ),
+              )
+              .pipe(Effect.flip);
+            assert.equal(rolledBack, "cut before commit");
+            assert.isEmpty(lookups);
+            assert.isFalse(yield* Deferred.isDone(refreshed));
+          }
+          const stored = yield* boundary === "durable"
+            ? eventSink.withProviderBatch(
+                ingest.pipe(Effect.provideService(EventSink.InPiDurableUnit, true)),
+              )
+            : ingest;
+          assert.equal(stored.length, 1);
+          if (failureClass === "validation_error") assert.deepEqual(lookups, []);
+          else {
+            const event = stored[0]?.event;
+            assert.equal(
+              event?.type === "turn-item.updated" && event.payload.type === "error"
+                ? event.payload.failure.resetAt
+                : undefined,
+              boundary === "ordinary" ? "2026-11-13T18:00:00.000Z" : undefined,
+            );
+          }
+        }
+        assert.deepEqual(
+          lookups,
+          boundary === "ordinary"
+            ? [instance.instanceId, instance.instanceId]
+            : [instance.instanceId],
+        );
+        assert.deepEqual(
+          hubLookups,
+          boundary === "ordinary" ? [["cursor", "http://hub.test:8317", "gpt-5.4"]] : [],
+        );
+        yield* Deferred.await(refreshed);
+      }).pipe(
+        Effect.provide(makeLayerTest(layerTestEventSink, instances)),
+        Effect.provideService(UsageLimitResetFallback, {
+          resetAt: (driver, endpoint, model) =>
+            Effect.sync(() => {
+              hubLookups.push([driver, endpoint, model]);
+              return "2026-11-13T18:00:00.000Z";
+            }),
+        }),
+      );
+    }),
+);
+
+it.effect.each(["ordinary", "distinct cache-write", "durable rollback"] as const)(
+  "records accepted billed turn usage once at %s rates without billing the context window",
+  (rate) => {
+    const recorded: Array<ProviderUsageAnalytics.ProviderTurnReport> = [];
+    const layerAnalytics = Layer.succeed(ProviderUsageAnalytics.ProviderTurnAnalytics, {
+      runStarted: () => Effect.void,
+      turnCompleted: (report) =>
+        Effect.sync(() => {
+          recorded.push(report);
+        }),
+      runSettled: () => Effect.void,
+    });
+    const rates = parseRateTable({
+      [modelSelection.model]: {
+        input_cost_per_token: 0.125,
+        cache_read_input_token_cost: 0.0625,
+        output_cost_per_token: 0.25,
+        input_cost_per_token_priority: 0.25,
+        output_cost_per_token_priority: 0.5,
+        ...(rate === "distinct cache-write"
+          ? { cache_creation_input_token_cost_priority: 0.375 }
+          : {}),
+      },
+    });
+    const layerPricing = Layer.succeed(ProviderTurnPricing, ({ turn, selection, usageSpeed }) =>
+      Effect.succeed(
+        priceProviderTurn(rates, turn, {
+          model: selection?.model,
+          speed: usageSpeed ?? "standard",
         }),
       ),
     );
-    const instance: ProviderInstance = {
-      instanceId: ProviderInstanceId.make("cursor-work"),
-      driverKind: ProviderDriverKind.make("cursor"),
-      continuationIdentity: {
-        driverKind: ProviderDriverKind.make("cursor"),
-        continuationKey: "work",
-      },
-      enabled: true,
-      displayName: undefined,
-      orchestrationAdapter: adapter,
-      textGeneration: {
-        generateBranchName: () => Effect.die("unused"),
-        generateCommitMessage: () => Effect.die("unused"),
-        generatePrContent: () => Effect.die("unused"),
-        generateThreadTitle: () => Effect.die("unused"),
-        generateReviewGuide: () => Effect.die("unused"),
-        generateTranscriptionPostProcessing: () => Effect.die("unused"),
-      },
-      snapshot: {
-        refreshUsage: Deferred.succeed(refreshed, undefined).pipe(Effect.asVoid),
-        getSnapshot: Effect.succeed({
-          auth: { status: "authenticated", endpoint: "http://hub.test:8317" },
-        } as ServerProvider),
-        refresh: Effect.die("unused"),
-        resolveMaintenance: () => Effect.die("unused"),
-        applyUsageLimits: () => Effect.die("unused"),
-        streamChanges: Stream.empty,
-      },
-    };
-    const lookups: ProviderInstanceId[] = [];
-    const hubLookups: Array<[string, string, string | null]> = [];
-    const instances = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
-      getInstance: (id) =>
-        Effect.sync(() => {
-          lookups.push(id);
-          return id === instance.instanceId ? instance : undefined;
-        }),
-    });
-    yield* Effect.gen(function* () {
+    return Effect.gen(function* () {
       const now = yield* DateTime.now;
       const eventSink = yield* EventSink.EventSinkV2;
       const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const threadEvent = yield* threadCreatedEvent(now);
       yield* eventSink.write({ events: [threadEvent] });
-      const input = {
-        providerSessionId: yield* idAllocator.allocate.providerSession({
-          providerInstanceId: instance.instanceId,
-          threadId: threadEvent.threadId,
-        }),
-        providerInstanceId: instance.instanceId,
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
         threadId: threadEvent.threadId,
+      });
+      const providerThreadId = idAllocator.derive.providerThread({
+        driver: CODEX_DRIVER,
+        nativeThreadId: "billing-thread",
+      });
+      const providerTurn = {
+        id: idAllocator.derive.providerTurn({ driver: CODEX_DRIVER, nativeTurnId: "billing-turn" }),
+        providerThreadId,
+        nodeId: NodeId.make("node:billing-turn"),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed" as const,
+        startedAt: now,
+        completedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 120),
+        model: modelSelection.model,
+        tokenUsage: {
+          inputTokens: 4000,
+          cachedInputTokens: 3000,
+          outputTokens: 100,
+          usedTokens: 4100,
+          updatedAt: DateTime.formatIso(now),
+        },
+        turnTokenUsage: {
+          usageStatus: "complete" as const,
+          usageScope: "main_agent" as const,
+          hasSubagents: false,
+          inputTokens: 40,
+          cachedInputTokens: 30,
+          outputTokens: 10,
+        },
       };
-      for (const failureClass of ["validation_error", "usage_limit"] as const) {
-        const stored = yield* ingestor.ingestNormalized({
-          ...input,
-          event: {
-            type: "turn.terminal",
-            driver: instance.driverKind,
-            providerThreadId: idAllocator.derive.providerThread({
-              driver: instance.driverKind,
-              nativeThreadId: "limited",
-            }),
-            providerTurnId: idAllocator.derive.providerTurn({
-              driver: instance.driverKind,
-              nativeTurnId: failureClass,
-            }),
-            runOrdinal: 1,
-            failureItemOrdinal: 1,
-            status: "failed",
-            failure: makeProviderFailure({
-              class: failureClass,
-              message: "Provider rejected turn.",
-            }),
-            threadDisposition: "reusable",
+      const input = {
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId: threadEvent.threadId,
+        analyticsContext: {
+          modelSelection,
+          segment: "native_child" as const,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          origin: {
+            createdBy: "agent" as const,
+            creationSource: "provider" as const,
+            scheduled: false,
+            subagent: true,
           },
-        });
-        assert.equal(stored.length, 1);
-        if (failureClass === "validation_error") assert.deepEqual(lookups, []);
-        else {
-          const event = stored[0]?.event;
-          assert.equal(
-            event?.type === "turn-item.updated" && event.payload.type === "error"
-              ? event.payload.failure.resetAt
-              : undefined,
-            "2026-11-13T18:00:00.000Z",
-          );
-        }
+        },
+        event: {
+          type: "provider_turn.updated" as const,
+          driver: CODEX_DRIVER,
+          providerTurn,
+          usageSpeed: "fast" as const,
+        },
+      };
+      const ingest = ingestor.ingestNormalized(input);
+      if (rate === "durable rollback") {
+        const rolledBack = yield* eventSink
+          .withProviderBatch(
+            ingest.pipe(
+              Effect.provideService(EventSink.InPiDurableUnit, true),
+              Effect.andThen(Effect.fail("cut before commit")),
+            ),
+          )
+          .pipe(Effect.flip);
+        assert.equal(rolledBack, "cut before commit");
+        assert.isEmpty(recorded);
       }
-      assert.deepEqual(lookups, [instance.instanceId, instance.instanceId]);
-      assert.deepEqual(hubLookups, [["cursor", "http://hub.test:8317", "gpt-5.4"]]);
-      yield* Deferred.await(refreshed);
+      const persisted = yield* rate === "durable rollback"
+        ? eventSink.withProviderBatch(
+            ingest.pipe(Effect.provideService(EventSink.InPiDurableUnit, true)),
+          )
+        : ingest;
+      const cost = { amount: 11.25, currency: "USD", source: "modelPriced" } as const;
+      assert.deepInclude(persisted[0]?.event, {
+        type: "provider-turn.updated",
+        usageTotals: {
+          inputTokens: 40,
+          cachedInputTokens: 30,
+          outputTokens: 10,
+          costs: [cost],
+          hasUnpricedTurns: false,
+        },
+      });
+      assert.deepInclude(persisted[0]?.event.payload, { cost });
+      const events = yield* EventStore.EventStoreV2;
+      const replay = yield* events
+        .read({ threadId: threadEvent.threadId, eventType: "provider-turn.updated" })
+        .pipe(Stream.runCollect);
+      assert.deepEqual(Array.from(replay), persisted);
+      yield* ingestor.ingestNormalized(input);
+      const ignored = yield* ingestor.ingestNormalized({
+        ...input,
+        event: {
+          ...input.event,
+          providerTurn: {
+            ...providerTurn,
+            id: idAllocator.derive.providerTurn({
+              driver: CODEX_DRIVER,
+              nativeTurnId: "stale-billing-turn",
+            }),
+          },
+        },
+        writeIfRunCurrent: {
+          runId: RunId.make("missing-run"),
+          activeAttemptId: RunAttemptId.make("stale-attempt"),
+          expectedStatus: "running",
+        },
+      });
+      assert.isEmpty(ignored);
+      assert.lengthOf(recorded, 1);
+      assert.deepEqual(recorded[0], {
+        driver: CODEX_DRIVER,
+        providerTurn,
+        context: input.analyticsContext,
+      });
     }).pipe(
-      Effect.provide(makeLayerTest(layerTestEventSink, instances)),
-      Effect.provideService(UsageLimitResetFallback, {
-        resetAt: (driver, endpoint, model) =>
-          Effect.sync(() => {
-            hubLookups.push([driver, endpoint, model]);
-            return "2026-11-13T18:00:00.000Z";
-          }),
-      }),
+      Effect.provide(layerTest.pipe(Layer.provide(Layer.merge(layerAnalytics, layerPricing)))),
     );
-  }),
+  },
 );
 
-it.effect("records accepted billed turn usage once without billing the context window", () => {
-  const recorded: Array<ProviderUsageAnalytics.ProviderTurnReport> = [];
-  const layerAnalytics = Layer.succeed(ProviderUsageAnalytics.ProviderTurnAnalytics, {
-    runStarted: () => Effect.void,
-    turnCompleted: (report) =>
-      Effect.sync(() => {
-        recorded.push(report);
-      }),
-    runSettled: () => Effect.void,
+it.effect("skips pricing for presets even when the same model has an ordinary rate", () => {
+  const model = "glm-5.3";
+  const rates = parseRateTable({
+    "ordinary/glm-5.3": { input_cost_per_token: 2e-6, output_cost_per_token: 8e-6 },
+    "ordinary/aliased-model": { input_cost_per_token: 4e-6, output_cost_per_token: 16e-6 },
   });
+  const aliases = resolveModelAliases({ [model]: "aliased-model" });
+  const overrides = createOverrideRateTable({
+    [model]: { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 4 },
+  });
+  const pricedInstances: Array<ProviderInstanceId | undefined> = [];
+  const layerPricing = Layer.succeed(ProviderTurnPricing, ({ turn, selection }) =>
+    Effect.sync(() => {
+      pricedInstances.push(selection?.instanceId);
+      return priceProviderTurn(rates, turn, { aliases, overrides });
+    }),
+  );
   return Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const eventSink = yield* EventSink.EventSinkV2;
+    const now = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
     const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
-    const threadEvent = yield* threadCreatedEvent(now);
-    yield* eventSink.write({ events: [threadEvent] });
-    const providerSessionId = yield* idAllocator.allocate.providerSession({
-      providerInstanceId: modelSelection.instanceId,
-      threadId: threadEvent.threadId,
-    });
-    const providerThreadId = idAllocator.derive.providerThread({
-      driver: CODEX_DRIVER,
-      nativeThreadId: "billing-thread",
-    });
-    const providerTurn = {
-      id: idAllocator.derive.providerTurn({ driver: CODEX_DRIVER, nativeTurnId: "billing-turn" }),
-      providerThreadId,
-      nodeId: NodeId.make("node:billing-turn"),
+    const { threadId } = yield* threadCreatedEvent(now);
+    const gatewayInstanceId = ProviderInstanceId.make("model-gateway-glm-claude");
+    const directInstanceId = ProviderInstanceId.make("claude-direct");
+    const driver = ProviderDriverKind.make("claudeAgent");
+    const turn = {
+      id: ProviderTurnId.make("turn:matching-rate"),
+      providerThreadId: ProviderThreadId.make("provider-thread:matching-rate"),
+      nodeId: NodeId.make("node:matching-rate"),
       runAttemptId: null,
       nativeTurnRef: null,
       ordinal: 1,
-      status: "completed" as const,
+      status: "completed",
       startedAt: now,
-      completedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 120),
-      tokenUsage: {
-        inputTokens: 4000,
-        cachedInputTokens: 3000,
-        outputTokens: 100,
-        usedTokens: 4100,
-        updatedAt: DateTime.formatIso(now),
-      },
+      completedAt: now,
+      model,
       turnTokenUsage: {
-        usageStatus: "complete" as const,
-        usageScope: "main_agent" as const,
+        usageStatus: "complete",
+        usageScope: "main_agent",
         hasSubagents: false,
-        inputTokens: 40,
-        cachedInputTokens: 30,
+        inputTokens: 100,
+        cachedInputTokens: 20,
+        cacheCreationTokens: 10,
         outputTokens: 10,
       },
-    };
-    const input = {
-      providerSessionId,
-      providerInstanceId: modelSelection.instanceId,
-      threadId: threadEvent.threadId,
-      analyticsContext: {
-        modelSelection,
-        runtimeMode: "full-access" as const,
-        interactionMode: "default" as const,
-        origin: {
-          createdBy: "agent" as const,
-          creationSource: "provider" as const,
-          scheduled: false,
-          subagent: true,
+    } as const;
+    const reported = { amount: 9.99, currency: "USD", source: "providerReported" } as const;
+    const estimated = { amount: 0.25, currency: "USD", source: "modelPriced" } as const;
+    const normalize = Effect.fnUntraced(function* (
+      providerInstanceId: ProviderInstanceId,
+      cost?: typeof reported | typeof estimated,
+    ) {
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId,
+        threadId,
+      });
+      const [event] = yield* ingestor.normalize({
+        providerSessionId,
+        providerInstanceId,
+        threadId,
+        event: {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: cost === undefined ? turn : { ...turn, cost },
         },
-      },
-      event: { type: "provider_turn.updated" as const, driver: CODEX_DRIVER, providerTurn },
-    };
-    yield* ingestor.ingestNormalized(input);
-    yield* ingestor.ingestNormalized(input);
-    const ignored = yield* ingestor.ingestNormalized({
-      ...input,
-      event: {
-        ...input.event,
-        providerTurn: {
-          ...providerTurn,
-          id: idAllocator.derive.providerTurn({
-            driver: CODEX_DRIVER,
-            nativeTurnId: "stale-billing-turn",
-          }),
+        analyticsContext: {
+          modelSelection: { instanceId: providerInstanceId, model },
         },
-      },
-      writeIfRunCurrent: {
-        runId: RunId.make("missing-run"),
-        activeAttemptId: RunAttemptId.make("stale-attempt"),
-        expectedStatus: "running",
-      },
+      });
+      assert(event?.type === "provider-turn.updated");
+      return event.payload;
     });
-    assert.isEmpty(ignored);
-    assert.lengthOf(recorded, 1);
-    assert.deepEqual(recorded[0], {
-      driver: CODEX_DRIVER,
-      providerTurn,
-      context: input.analyticsContext,
+
+    assert.deepEqual((yield* normalize(directInstanceId)).cost, {
+      amount: 0.00056,
+      currency: "USD",
+      source: "modelPriced",
     });
-  }).pipe(Effect.provide(layerTest.pipe(Layer.provide(layerAnalytics))));
+    assert.deepEqual((yield* normalize(directInstanceId, reported)).cost, reported);
+    for (const cost of [undefined, reported, estimated]) {
+      const presetTurn = yield* normalize(gatewayInstanceId, cost);
+      assert.deepEqual(presetTurn.turnTokenUsage, turn.turnTokenUsage);
+      assert.isUndefined(presetTurn.cost);
+    }
+    assert.deepEqual(pricedInstances, [directInstanceId]);
+  }).pipe(Effect.provide(layerTest.pipe(Layer.provide(layerPricing))));
 });
+
+it.effect("removes a stale subscription cost on correction and projection replay", () =>
+  Effect.gen(function* () {
+    const now = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
+    const sink = yield* EventSink.EventSinkV2;
+    const events = yield* EventStore.EventStoreV2;
+    const projection = yield* ProjectionStore.ProjectionStoreV2;
+    const replay = yield* ProjectionReplay.ProjectionReplay;
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const sql = yield* SqlClient.SqlClient;
+    const created = yield* threadCreatedEvent(now);
+    const { threadId } = created;
+    const driver = ProviderDriverKind.make("claudeAgent");
+    const preset = ProviderInstanceId.make("model-gateway-qa-claude");
+    const direct = ProviderInstanceId.make("claude-direct");
+    yield* sink.write({ events: [created] });
+
+    const registerProviderThread = Effect.fnUntraced(function* (
+      providerInstanceId: ProviderInstanceId,
+    ) {
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId,
+        threadId,
+      });
+      const providerThreadId = ProviderThreadId.make(`provider-thread:${providerInstanceId}`);
+      yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId,
+        threadId,
+        event: {
+          type: "provider_thread.updated",
+          driver,
+          providerThread: {
+            id: providerThreadId,
+            driver,
+            providerInstanceId,
+            providerSessionId,
+            appThreadId: threadId,
+            ownerNodeId: null,
+            nativeThreadRef: null,
+            nativeConversationHeadRef: null,
+            status: "idle",
+            firstRunOrdinal: null,
+            lastRunOrdinal: null,
+            handoffIds: [],
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+      });
+      return { providerSessionId, providerInstanceId, providerThreadId, threadId };
+    });
+    const directThread = yield* registerProviderThread(direct);
+    const presetThread = yield* registerProviderThread(preset);
+    const makeTurn = (providerThreadId: ProviderThreadId) =>
+      ({
+        id: ProviderTurnId.make(`turn:${providerThreadId}`),
+        providerThreadId,
+        nodeId: NodeId.make(`node:${providerThreadId}`),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+        model: "glm-5.3",
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          inputTokens: 13,
+          outputTokens: 5,
+        },
+      }) as const;
+    const directTurn = makeTurn(directThread.providerThreadId);
+    const presetTurn = makeTurn(presetThread.providerThreadId);
+    const directCost = { amount: 0.25, currency: "USD", source: "providerReported" } as const;
+    const staleCost = { ...directCost, amount: 9.99 };
+    const staleEvent = {
+      id: yield* idAllocator.allocate.event({ threadId }),
+      type: "provider-turn.updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...presetTurn, cost: staleCost },
+    } as const;
+
+    yield* events.append({ events: [staleEvent] });
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_provider_turns
+        (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
+      VALUES (${presetTurn.id}, ${threadId}, ${presetTurn.providerThreadId}, ${presetTurn.nodeId},
+        1, 'completed', ${JSON.stringify(staleEvent.payload)})
+    `;
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET usage_totals_json = ${JSON.stringify({ inputTokens: 13, outputTokens: 5, costs: [staleCost], hasUnpricedTurns: false })}
+      WHERE thread_id = ${threadId}
+    `;
+
+    const [corrected] = yield* ingestor.ingestNormalized({
+      ...presetThread,
+      event: { type: "provider_turn.updated", driver, providerTurn: presetTurn },
+    });
+    const subscriptionTotals = { inputTokens: 13, outputTokens: 5, hasUnpricedTurns: false };
+    assert(corrected?.event.type === "provider-turn.updated");
+    assert.isUndefined(corrected.event.payload.cost);
+    assert.deepEqual(corrected.event.usageTotals, subscriptionTotals);
+
+    const live = yield* sink.write({
+      events: [
+        {
+          ...staleEvent,
+          id: yield* idAllocator.allocate.event({ threadId }),
+          usageTotals: { ...subscriptionTotals, costs: [staleCost] },
+        },
+      ],
+    });
+    assert(live[0]?.event.type === "provider-turn.updated");
+    assert.isUndefined(live[0].event.payload.cost);
+    assert.isUndefined(live[0].event.usageTotals?.costs);
+
+    for (const cost of [
+      directCost,
+      { ...directCost, amount: 0.5, source: "modelPriced" as const },
+    ]) {
+      yield* ingestor.ingestNormalized({
+        ...directThread,
+        event: { type: "provider_turn.updated", driver, providerTurn: { ...directTurn, cost } },
+      });
+    }
+    const expected = {
+      inputTokens: 26,
+      outputTokens: 10,
+      costs: [directCost],
+      hasUnpricedTurns: false,
+    };
+    const snapshot = yield* projection.getThreadProjection(threadId);
+    assert.isUndefined(snapshot.providerTurns.find(({ id }) => id === presetTurn.id)?.cost);
+    assert.deepEqual(
+      snapshot.providerTurns.find(({ id }) => id === directTurn.id)?.cost,
+      directCost,
+    );
+    assert.deepEqual(snapshot.usageTotals, expected);
+
+    assert.isTrue((yield* replay.rebuild).valid);
+    const rebuilt = yield* projection.getThreadProjection(threadId);
+    assert.deepEqual(rebuilt.providerTurns, snapshot.providerTurns);
+    assert.deepEqual(rebuilt.usageTotals, expected);
+    const bounded = yield* projection.getThreadSnapshotWindow(threadId, { rowLimit: 0 });
+    assert.deepEqual(bounded.projection.usageTotals, expected);
+  }).pipe(
+    Effect.provide(Layer.merge(layerTest, ProjectionReplay.layer.pipe(Layer.provide(layerTest)))),
+  ),
+);
+
+it.effect("uses the same cleared usage totals in a correction and its snapshots", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const created = yield* threadCreatedEvent(now);
+    const { threadId } = created;
+    yield* sink.write({ events: [created] });
+    assert.notProperty(yield* projections.getThreadProjection(threadId), "usageTotals");
+
+    const measured = {
+      id: yield* idAllocator.allocate.event({ threadId }),
+      type: "provider-turn.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: ProviderTurnId.make("turn:clear-usage"),
+        providerThreadId: ProviderThreadId.make("provider-thread:clear-usage"),
+        nodeId: NodeId.make("node:clear-usage"),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          inputTokens: 6,
+          outputTokens: 3,
+        },
+      },
+    } as const satisfies OrchestrationV2DomainEvent;
+    yield* sink.write({ events: [measured] });
+    const original = yield* projections.getThreadProjection(threadId);
+    const [cleared] = yield* sink.write({
+      events: [
+        {
+          ...measured,
+          id: yield* idAllocator.allocate.event({ threadId }),
+          payload: {
+            ...measured.payload,
+            turnTokenUsage: {
+              usageScope: "main_agent",
+              usageStatus: "unavailable",
+              hasSubagents: false,
+            },
+          },
+        },
+      ],
+    });
+    const correction = cleared?.event;
+    assert.isTrue(correction?.type === "provider-turn.updated");
+    if (correction?.type !== "provider-turn.updated") return;
+    assert.deepEqual(correction.usageTotals, { hasUnpricedTurns: true });
+    assert.deepEqual(
+      ProjectionStore.applyToProjection(original, correction).usageTotals,
+      correction.usageTotals,
+    );
+    assert.deepEqual(
+      (yield* projections.getThreadProjection(threadId)).usageTotals,
+      correction.usageTotals,
+    );
+    const window = yield* projections.getThreadSnapshotWindow(threadId, { rowLimit: 0 });
+    assert.deepEqual(window.projection.usageTotals, correction.usageTotals);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect(
   "reports invalid provider questions as typed errors and still ingests valid questions",
@@ -763,6 +1208,17 @@ layer("ProviderEventIngestorV2", (it) => {
               status: input.status,
               startedAt: now,
               completedAt,
+              ...(input.status === "completed"
+                ? {
+                    turnTokenUsage: {
+                      usageScope: "main_agent",
+                      usageStatus: "complete",
+                      hasSubagents: false,
+                      inputTokens: input.ordinal * 100,
+                      outputTokens: input.ordinal * 10,
+                    },
+                  }
+                : {}),
             },
           },
           {
@@ -887,6 +1343,11 @@ layer("ProviderEventIngestorV2", (it) => {
       });
 
       const projection = yield* projectionStore.getThreadProjection(threadId);
+      assert.deepEqual(projection.usageTotals, {
+        inputTokens: 600,
+        outputTokens: 60,
+        hasUnpricedTurns: true,
+      });
       const runIds = [otherProviderRun, keptRun, abandonedRun, unlocatedRun, rewindingRun];
       assert.deepEqual(
         runIds.map((runId) => projection.runs.find((run) => run.id === runId)?.status),
@@ -1580,6 +2041,7 @@ layer("ProviderEventIngestorV2", (it) => {
       const now = yield* DateTime.now;
       const retryStartedAt = DateTime.makeUnsafe(DateTime.toEpochMillis(now) - 5_000);
       const eventSink = yield* EventSink.EventSinkV2;
+      const eventStore = yield* EventStore.EventStoreV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
       const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1611,7 +2073,8 @@ layer("ProviderEventIngestorV2", (it) => {
           failureItemOrdinal: 102,
           status: "failed",
           failure: makeProviderFailure({
-            message: "Invalid reasoning effort.",
+            message:
+              "Invalid reasoning effort. Provider returned data:image/png;base64,dGVybWluYWw=",
             code: "invalid_request",
             class: "validation_error",
           }),
@@ -1632,11 +2095,18 @@ layer("ProviderEventIngestorV2", (it) => {
 
       assert.equal(stored.length, 1);
       assert.equal(stored[0]?.event.type, "turn-item.updated");
+      const reloaded = yield* eventStore
+        .read({ threadId: threadEvent.threadId, eventType: "turn-item.updated" })
+        .pipe(Stream.runCollect);
+      assert.isFalse(JSON.stringify(reloaded).includes("dGVybWluYWw="));
       assert.equal(errorItems.length, 1);
       const errorItem = errorItems[0]?.item;
       assert.equal(errorItem?.type, "error");
       if (errorItem?.type !== "error") return;
-      assert.equal(errorItem.failure.message, "Invalid reasoning effort.");
+      assert.equal(
+        errorItem.failure.message,
+        "Invalid reasoning effort. Provider returned [image omitted]",
+      );
       assert.equal(errorItem.failure.code, "invalid_request");
       assert.deepEqual(errorItem.retry, {
         attempt: 3,
@@ -1651,7 +2121,7 @@ layer("ProviderEventIngestorV2", (it) => {
     }),
   );
 
-  it.effect("stores tool image bytes only where a tool-output-image asset serves them", () =>
+  it.effect("persists provider tool media only in served previews", () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -1666,35 +2136,45 @@ layer("ProviderEventIngestorV2", (it) => {
       });
       const readBase64 = Buffer.alloc(30_000, 7).toString("base64");
       const screenshotBase64 = Buffer.alloc(20_000, 9).toString("base64");
-      const toolItem = (
-        id: string,
-        ordinal: number,
-        toolName: string,
-        output: unknown,
-      ): OrchestrationV2TurnItem => ({
-        id: TurnItemId.make(id),
-        threadId: threadEvent.threadId,
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal,
-        status: "completed",
-        title: toolName,
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-        type: "dynamic_tool",
-        toolName,
-        input: {},
-        output,
-      });
-      const read = toolItem("turn-item:read-image", 1, "Read", {
-        type: "image",
-        file: { base64: readBase64, type: "image/png", originalSize: 30_000 },
-      });
+      const commandBase64 = "Y29tbWFuZA==";
+      const requestBase64 = "cmVxdWVzdA==";
+      const sessionError = "Provider session data:image/png;base64,U0VTU0lPTg==";
+      const sessionStatus = "Provider status data:image/png;base64,U1RBVFVT";
+      const noticeTitleBase64 = "UElfVElUTEU=";
+      const approvalOptionBase64 = "T1BU";
+      const userInputAnswerBase64 = "QU5TV0VS==";
+      const itemBase = (id: string, ordinal: number, title: string) =>
+        ({
+          id: TurnItemId.make(id),
+          threadId: threadEvent.threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal,
+          status: "completed",
+          title,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        }) as const;
+      const toolItem = (id: string, ordinal: number, toolName: string, output: unknown) =>
+        ({
+          ...itemBase(id, ordinal, toolName),
+          type: "dynamic_tool",
+          toolName,
+          input: {},
+          output,
+        }) satisfies OrchestrationV2TurnItem;
+      const read = {
+        ...toolItem("turn-item:read-image", 1, "Read", {
+          type: "image",
+          file: { base64: readBase64, type: "image/png", originalSize: 30_000 },
+        }),
+        viewedImagePath: "/workspace/read-image.png",
+      };
       const screenshot = toolItem("turn-item:screenshot", 2, "mcp__t3-code__device_screenshot", {
         content: [
           {
@@ -1703,41 +2183,360 @@ layer("ProviderEventIngestorV2", (it) => {
           },
         ],
       });
+      const toolDisplay = toolItem(
+        "turn-item:display-name",
+        8,
+        "Image result data:image/png;base64,VE9PTERJU1BMQVk=",
+        "Result",
+      );
+      const toolIdentifier = {
+        ...toolDisplay,
+        id: TurnItemId.make("turn-item:native-tool-name"),
+        ordinal: 9,
+        toolName: "data:image/png;base64,TkFUSVZF",
+      };
+      const command = {
+        ...itemBase("turn-item:command", 3, "terminal"),
+        type: "command_execution",
+        input: "capture --format png",
+        output: `capture failed: data:image/png;base64,${commandBase64}\n`,
+        exitCode: 1,
+      } satisfies OrchestrationV2TurnItem;
+      const notice = {
+        ...itemBase("turn-item:notice", 5, `Notice: data:image/png;base64,${noticeTitleBase64}`),
+        type: "system_notice",
+        message: `Notice: data:image/png;base64,${noticeTitleBase64}`,
+      } satisfies OrchestrationV2TurnItem;
+      const approval = {
+        ...itemBase(
+          "turn-item:approval",
+          6,
+          `Approve data:image/png;base64,${approvalOptionBase64}`,
+        ),
+        type: "approval_request",
+        requestId: RuntimeRequestId.make("request:approval-title"),
+        requestKind: "command",
+        options: [
+          {
+            decision: "accept",
+            label: `Allow data:image/png;base64,${approvalOptionBase64}`,
+          },
+        ],
+      } satisfies OrchestrationV2TurnItem;
+      const snapShotIcon = "data:image/png;base64,aWNvbg==";
+      const answer =
+        'Source example:\r\n```css\r\nbackground:url("data:image/svg+xml,<svg/>");\r\n```';
+      const userInput = {
+        ...itemBase(
+          "turn-item:user-input",
+          7,
+          `Ask data:image/png;base64,${userInputAnswerBase64}`,
+        ),
+        type: "user_input_request",
+        requestId: RuntimeRequestId.make("request:tool-image"),
+        questions: [
+          {
+            id: "q1",
+            header: `Header data:image/png;base64,${userInputAnswerBase64}`,
+            question: `Pick one: data:image/png;base64,${userInputAnswerBase64}`,
+            options: [
+              {
+                label: "A",
+                description: `Desc data:image/png;base64,${userInputAnswerBase64}`,
+                preview: `data:image/png;base64,${userInputAnswerBase64}`,
+              },
+            ],
+          },
+        ],
+        questionAnswer: {
+          requestId: RuntimeRequestId.make("request:tool-image"),
+          answers: {
+            q1: answer,
+          },
+          attachmentsByQuestionId: {
+            q1: [
+              {
+                id: ChatAttachmentId.make("snap-shot-answer"),
+                type: "image",
+                name: "SnapShot.png",
+                mimeType: "image/png",
+                sizeBytes: 25,
+                source: {
+                  kind: "snap-shot",
+                  capturedAt: DateTime.formatIso(now),
+                  appName: "Sample App",
+                  windowTitle: "Sample Window",
+                  accessibleText: "Save",
+                  appIconDataUrl: snapShotIcon,
+                },
+              },
+            ],
+          },
+        },
+      } satisfies OrchestrationV2TurnItem;
+      const request: OrchestrationV2RuntimeRequest = {
+        id: RuntimeRequestId.make("request:tool-image"),
+        nodeId: NodeId.make("node:tool-image"),
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status: "resolved",
+        responseCapability: {
+          type: "not_resumable",
+          reason: `Provider closed the request (data:image/png;base64,${requestBase64}).`,
+        },
+        createdAt: now,
+        resolvedAt: now,
+        feedback: answer,
+        answers: {
+          q1: answer,
+        },
+      };
+      const legacy = toolItem("turn-item:legacy-media", 4, "Read", {
+        rawOutput: { type: "image", data: "bGVnYWN5", mimeType: "image/png" },
+      });
 
-      yield* eventSink.write({ events: [threadEvent] });
-      for (const turnItem of [read, screenshot]) {
-        yield* ingestor.ingestNormalized({
+      const threadId = threadEvent.threadId;
+      yield* eventSink.write({
+        events: [
+          threadEvent,
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            threadId,
+            type: "turn-item.updated",
+            payload: legacy,
+            occurredAt: now,
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            threadId,
+            type: "turn-item.updated",
+            payload: {
+              ...userInput,
+              title: "Ask [image omitted]",
+              questions: [
+                {
+                  id: "q1",
+                  header: "Header [image omitted]",
+                  question: "Pick one: [image omitted]",
+                  options: [
+                    { label: "A", description: "Desc [image omitted]", preview: "[image omitted]" },
+                  ],
+                },
+              ],
+            },
+            occurredAt: now,
+          },
+        ],
+      });
+      const ingest = (event: ProviderAdapter.ProviderAdapterV2Event) =>
+        ingestor.ingestNormalized({
           providerSessionId,
           providerInstanceId: modelSelection.instanceId,
-          threadId: threadEvent.threadId,
-          event: { type: "turn_item.updated", driver: CODEX_DRIVER, turnItem },
+          threadId,
+          event,
         });
+      for (const turnItem of [read, screenshot, command, notice, approval, userInput]) {
+        yield* ingest({ type: "turn_item.updated", driver: CODEX_DRIVER, turnItem });
       }
+      const displayEvent = {
+        type: "turn_item.updated",
+        driver: CODEX_DRIVER,
+        turnItem: toolDisplay,
+        toolNameMirrorsTitle: true,
+      } as const;
+      yield* ingest(displayEvent);
+      yield* ingest({ type: "turn_item.updated", driver: CODEX_DRIVER, turnItem: toolIdentifier });
+      yield* ingest({
+        type: "provider_session.updated",
+        driver: CODEX_DRIVER,
+        providerSession: {
+          id: providerSessionId,
+          driver: CODEX_DRIVER,
+          providerInstanceId: modelSelection.instanceId,
+          status: "ready",
+          cwd: "/tmp",
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt: now,
+          updatedAt: now,
+          lastError: sessionError,
+          extensionStatuses: [{ key: "scope", text: sessionStatus }],
+        },
+      });
+      yield* ingest({
+        type: "runtime_request.updated",
+        driver: CODEX_DRIVER,
+        runtimeRequest: request,
+      });
 
-      const storedEvents = yield* eventStore
-        .read({ threadId: threadEvent.threadId, eventType: "turn-item.updated" })
-        .pipe(Stream.runCollect);
+      const storedEvents = yield* eventStore.read({ threadId }).pipe(Stream.runCollect);
       const storedJson = JSON.stringify(Array.from(storedEvents, (stored) => stored.event));
-      const projectedRead = yield* projectionStore.getTurnItem({
-        threadId: threadEvent.threadId,
-        itemId: read.id,
-      });
-      const projectedScreenshot = yield* projectionStore.getTurnItem({
-        threadId: threadEvent.threadId,
-        itemId: screenshot.id,
-      });
+      const sessionEvent = Array.from(storedEvents, ({ event }) => event).find(
+        (event) => event.type === "provider-session.updated",
+      );
+      assert.ok(sessionEvent?.type === "provider-session.updated");
+      assert.equal(sessionEvent.payload.lastError, "Provider session [image omitted]");
+      assert.deepEqual(sessionEvent.payload.extensionStatuses, [
+        { key: "scope", text: "Provider status [image omitted]" },
+      ]);
+      const getItem = (itemId: TurnItemId) => projectionStore.getTurnItem({ threadId, itemId });
+      const projectedRead = yield* getItem(read.id);
+      const projectedScreenshot = yield* getItem(screenshot.id);
+      const projectedCommand = yield* getItem(command.id);
+      const projectedLegacy = yield* getItem(legacy.id);
+      const { runtimeRequests } = yield* projectionStore.getThreadRecords(threadId, [
+        "runtimeRequests",
+      ]);
 
-      assert.equal(storedJson.includes(readBase64), false);
       assert.equal(storedJson.includes(screenshotBase64), true);
+      assert.isTrue(storedJson.includes("bGVnYWN5"));
+      assert.deepEqual(
+        projectedLegacy?.type === "dynamic_tool" ? projectedLegacy.output : null,
+        legacy.output,
+      );
+      assert.deepEqual(
+        [
+          readBase64,
+          commandBase64,
+          requestBase64,
+          noticeTitleBase64,
+          approvalOptionBase64,
+          userInputAnswerBase64,
+        ].map((body) => storedJson.includes(body)),
+        [false, false, false, false, false, false],
+      );
+      const projectedUserInput = yield* getItem(userInput.id);
+      const projectedToolDisplay = yield* getItem(toolDisplay.id);
+      assert.include(projectedToolDisplay, {
+        title: "Image result [image omitted]",
+        toolName: "Image result [image omitted]",
+      });
+      const projectedToolIdentifier = yield* getItem(toolIdentifier.id);
+      assert.include(projectedToolIdentifier, { toolName: toolIdentifier.toolName });
+      assert.isFalse(storedJson.includes("VE9PTERJU1BMQVk="));
+      const answerUpdates = Array.from(storedEvents).flatMap(({ event }) =>
+        event.type === "turn-item.updated" &&
+        event.payload.type === "user_input_request" &&
+        event.payload.id === userInput.id
+          ? [event.payload.questionAnswer?.answers.q1]
+          : [],
+      );
+      assert.deepEqual(answerUpdates, [answer, answer]);
+      assert.deepEqual(
+        projectedUserInput?.type === "user_input_request"
+          ? projectedUserInput.questionAnswer
+          : null,
+        userInput.questionAnswer,
+      );
+      assert.equal(
+        projectedUserInput?.type === "user_input_request"
+          ? projectedUserInput.questionAnswer?.attachmentsByQuestionId.q1?.[0]?.type === "image"
+            ? projectedUserInput.questionAnswer.attachmentsByQuestionId.q1[0].source?.appIconDataUrl
+            : undefined
+          : undefined,
+        snapShotIcon,
+      );
       assert.deepEqual(projectedRead?.type === "dynamic_tool" ? projectedRead.output : null, {
         type: "image",
         file: { type: "image/png", originalSize: 30_000, sizeBytes: 30_000 },
       });
+      assert.include(projectedRead, { viewedImagePath: read.viewedImagePath });
       assert.deepEqual(
         toolOutputImages(
           projectedScreenshot?.type === "dynamic_tool" ? projectedScreenshot.output : null,
         ),
         [{ mimeType: "image/png", data: screenshotBase64 }],
+      );
+      assert.include(projectedCommand, {
+        type: "command_execution",
+        input: command.input,
+        output: "capture failed: [image omitted]\n",
+        exitCode: command.exitCode,
+      });
+      assert.deepEqual(
+        runtimeRequests.find((entry) => entry.id === request.id),
+        {
+          ...request,
+          responseCapability: {
+            type: "not_resumable",
+            reason: "Provider closed the request ([image omitted]).",
+          },
+        },
+      );
+    }),
+  );
+
+  it.effect("round-trips message code and SnapShot metadata with only attachment references", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const eventStore = yield* EventStore.EventStoreV2;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const threadEvent = yield* threadCreatedEvent(now);
+      const threadId = threadEvent.threadId;
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      const attachment = {
+        id: ChatAttachmentId.make("snap-shot-preview"),
+        type: "image",
+        name: "SnapShot.png",
+        mimeType: "image/png",
+        sizeBytes: 25,
+        source: {
+          kind: "snap-shot",
+          capturedAt: DateTime.formatIso(now),
+          appName: "Sample App",
+          windowTitle: "Sample Window",
+          accessibleText: "Save and close",
+          appIconDataUrl: "data:image/png;base64,aWNvbg==",
+        },
+      } as const;
+      const message = {
+        createdBy: "user",
+        creationSource: "provider",
+        id: MessageId.make("message:literal-data-url"),
+        threadId,
+        runId: null,
+        nodeId: null,
+        role: "user",
+        text: "\nHere is the example.\r\n\r\n```text\r\ndata:image/png;base64,Y29kZQ==\r\n```\r\n",
+        attachments: [attachment],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      } as const;
+      const attachmentWithBody = {
+        ...attachment,
+        dataUrl: "data:image/png;base64,dXBsb2Fk",
+        data: "YXR0YWNobWVudA==",
+        source: { ...attachment.source, blob: "c25hcHNob3Q=" },
+      };
+
+      yield* eventSink.write({ events: [threadEvent] });
+      yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+        event: {
+          type: "message.updated",
+          driver: CODEX_DRIVER,
+          message: { ...message, attachments: [attachmentWithBody] },
+        },
+      });
+      const stored = yield* eventStore
+        .read({ threadId, eventType: "message.updated" })
+        .pipe(Stream.runCollect);
+      const event = stored[0]?.event;
+      const projection = yield* projectionStore.getThreadProjection(threadId);
+      assert.deepEqual(event?.type === "message.updated" ? event.payload : undefined, message);
+      assert.deepEqual(
+        projection.messages.find((entry) => entry.id === message.id),
+        message,
       );
     }),
   );
@@ -2179,6 +2978,58 @@ layer("ProviderEventIngestorV2", (it) => {
       }),
   );
 
+  it.effect("ingests a durable child with the writer's child lock already held", () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const locks = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const ids = yield* IdAllocator.IdAllocatorV2;
+      const root = yield* threadCreatedEvent(yield* DateTime.now);
+      if (root.type !== "thread.created") throw new Error("Expected thread fixture");
+      yield* sink.write({ events: [root] });
+      const driver = ProviderDriverKind.make("piDurable");
+      const childId = ids.derive.threadFromProviderThread({
+        driver,
+        nativeThreadId: "durable-child",
+      });
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2.pipe(
+        Effect.provide(Layer.fresh(ProviderEventIngestor.layer)),
+        Effect.provideService(ThreadCommandExecutor.ThreadCommandExecutor, {
+          ...locks,
+          withLock: () => Effect.die("The durable writer already holds the child lock"),
+        }),
+      );
+      const providerSessionId = yield* ids.allocate.providerSession({
+        providerInstanceId: root.payload.providerInstanceId,
+        threadId: root.threadId,
+      });
+      const stored = yield* locks.withLock(
+        childId,
+        ingestor
+          .ingestNormalized({
+            providerSessionId,
+            providerInstanceId: root.payload.providerInstanceId,
+            threadId: root.threadId,
+            event: {
+              type: "app_thread.created",
+              driver,
+              appThread: {
+                ...root.payload,
+                id: childId,
+                lineage: {
+                  parentThreadId: root.threadId,
+                  rootThreadId: root.threadId,
+                  relationshipToParent: "subagent",
+                },
+              },
+            },
+          })
+          .pipe(Effect.provideService(EventSink.InPiDurableUnit, true)),
+      );
+      assert.equal(stored[0]?.event.type, "thread.created");
+      assert.equal(stored[0]?.event.threadId, childId);
+    }),
+  );
+
   it.effect("updates provider child metadata without recreating its saved thread", () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
@@ -2397,6 +3248,7 @@ layer("ProviderEventIngestorV2", (it) => {
           title: "review design",
           model: "gpt-6.1-sol",
           status: "running",
+          progress: "Reviewing data:image/png;base64,UFJPR1JFU1M=",
           result: null,
           startedAt: now,
           completedAt: null,
@@ -2407,6 +3259,11 @@ layer("ProviderEventIngestorV2", (it) => {
       const first = yield* ingest(subagentUpdated);
       const repeated = yield* ingest(subagentUpdated);
       const childThread = yield* projectionStore.getThread(childThreadId);
+      const committed = first.find((stored) => stored.event.type === "subagent.updated")?.event;
+      assert.equal(
+        committed?.type === "subagent.updated" ? committed.payload.progress : undefined,
+        "Reviewing [image omitted]",
+      );
 
       assert.deepEqual(
         first.map((stored) => [stored.event.type, stored.event.threadId]),

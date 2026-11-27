@@ -5,6 +5,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it, vi } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   ProjectId,
   ProviderInstanceId,
   ScheduledTaskError,
@@ -12,6 +13,8 @@ import {
   type ScheduledTaskUpsertInput,
   SecretRef,
   ThreadId,
+  ThreadTaskKey,
+  ThreadTaskRequestId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -20,8 +23,10 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 
 import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as Deferred from "effect/Deferred";
 import * as Ref from "effect/Ref";
@@ -30,6 +35,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { ThreadTaskStopStore } from "../orchestration-v2/ThreadTaskStopStore.ts";
 import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -1225,4 +1231,750 @@ it.effect("a run interrupted right after it reserves the task does not block the
       assert.equal(yield* Ref.get(launches), 1);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "enforces Tasks schedule config_generation CAS across admission races, recreation, bookkeeping, binding edits, manual runs, and expired one-shots",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-09-09T12:00:00.000Z"));
+      const baseSql = yield* SqlClient.SqlClient;
+      const webhookPendingReadGate = yield* Ref.make<{
+        readonly entered: Deferred.Deferred<void>;
+        readonly release: Deferred.Deferred<void>;
+      } | null>(null);
+      const webhookDeliveryFinished = yield* Ref.make<Deferred.Deferred<void> | null>(null);
+      const sql = new Proxy(baseSql, {
+        apply(target, thisArg, argArray) {
+          const stmt = Reflect.apply(target, thisArg, argArray) as Effect.Effect<
+            ReadonlyArray<unknown>,
+            SqlError.SqlError
+          >;
+          const parts = argArray[0];
+          if (Array.isArray(parts) && Effect.isEffect(stmt)) {
+            const queryText = parts.join(" ");
+            if (
+              queryText.includes("FROM scheduled_task_webhook_pending WHERE delivery_id =") &&
+              queryText.includes("state = 'completed'")
+            ) {
+              return Effect.tap(stmt, () =>
+                Ref.getAndSet(webhookPendingReadGate, null).pipe(
+                  Effect.flatMap((gate) =>
+                    gate === null
+                      ? Effect.void
+                      : Deferred.succeed(gate.entered, undefined).pipe(
+                          Effect.andThen(Deferred.await(gate.release)),
+                        ),
+                  ),
+                ),
+              );
+            }
+            if (
+              queryText.includes("UPDATE scheduled_task_webhook_deliveries") &&
+              queryText.includes("SET outcome = 'dispatch_failed'")
+            ) {
+              return Effect.tap(stmt, () =>
+                Ref.getAndSet(webhookDeliveryFinished, null).pipe(
+                  Effect.flatMap((done) =>
+                    done === null ? Effect.void : Deferred.succeed(done, undefined),
+                  ),
+                ),
+              );
+            }
+          }
+          return stmt;
+        },
+      });
+      const sqlLayer = Layer.succeed(SqlClient.SqlClient, sql);
+      const boundThreadId = ThreadId.make("thread:sched-cas");
+      const otherThreadId = ThreadId.make("thread:sched-other");
+      const projectA = ProjectId.make("project:sched-a");
+      const projectB = ProjectId.make("project:sched-b");
+      const dueTriggerRef = yield* Ref.make<Effect.Effect<void> | null>(null);
+      const sendCount = yield* Ref.make(0);
+      const sendStarted = yield* Deferred.make<void>();
+      const releaseSend = yield* Deferred.make<void>();
+      const gateFirstSend = yield* Ref.make(false);
+      const beforeMarkRunningHook = yield* Ref.make<Effect.Effect<void> | null>(null);
+
+      const readConfigGeneration = (taskId: ScheduledTaskId) =>
+        baseSql<{ readonly config_generation: string }>`
+          SELECT config_generation FROM scheduled_tasks WHERE task_id = ${taskId}
+        `.pipe(Effect.map((rows) => rows[0]?.config_generation ?? ""));
+
+      const layer = Layer.mergeAll(
+        ThreadTaskStopStore.layer.pipe(Layer.provide(sqlLayer)),
+        ScheduledTaskService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              sqlLayer,
+              ManagedPolicy.layerTest(),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+                launch: () => Effect.succeed({ threadId: boundThreadId, resumed: false } as never),
+              }),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: (id) =>
+                  Effect.succeed(threadShell(id === boundThreadId ? projectA : projectB)),
+                getThreadRecords: () =>
+                  Ref.getAndSet(beforeMarkRunningHook, null).pipe(
+                    Effect.flatMap((hook) => hook ?? Effect.void),
+                    Effect.as({ runs: [], messages: [] } as never),
+                  ),
+                getProjectThreadRecords: () =>
+                  Effect.succeed({ runs: [], messages: [], turnItems: [] } as never),
+                sendToThread: () =>
+                  Effect.gen(function* () {
+                    yield* Ref.update(sendCount, (n) => n + 1);
+                    const done = yield* Ref.getAndSet(webhookDeliveryFinished, null);
+                    if (done !== null) {
+                      yield* Deferred.succeed(done, undefined);
+                    }
+                    const shouldGate = yield* Ref.getAndSet(gateFirstSend, false);
+                    if (shouldGate) {
+                      yield* Deferred.succeed(sendStarted, undefined);
+                      yield* Deferred.await(releaseSend);
+                    }
+                    return { sequence: 1, storedEvents: [] } as never;
+                  }),
+                waitForThread: () => Effect.succeed({ run: null } as never),
+              }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                namedProjectsRoot: "/projects",
+                isScratchProject: () => Effect.succeed(false),
+              }),
+              NodeCrypto.layer,
+              Layer.succeed(Scheduler.Scheduler, {
+                register: <E, R>(name: string, effect: Effect.Effect<void, E, R>) =>
+                  Effect.context<R>().pipe(
+                    Effect.flatMap((context) =>
+                      name === "scheduled-tasks"
+                        ? Ref.set(
+                            dueTriggerRef,
+                            effect.pipe(Effect.provideContext(context), Effect.ignore),
+                          )
+                        : Effect.void,
+                    ),
+                  ),
+              }),
+            ),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const stopStore = yield* ThreadTaskStopStore;
+        const runDue = Effect.flatMap(Ref.get(dueTriggerRef), (fn) => fn ?? Effect.void);
+
+        const taskId = ScheduledTaskId.make("task:cas-main");
+        const baseInput: ScheduledTaskUpsertInput = {
+          id: taskId,
+          title: "Hourly check",
+          prompt: "Check status",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId: projectA,
+          threadId: boundThreadId,
+          threadMode: "continue",
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        };
+
+        yield* service.upsert(baseInput);
+        const gen0 = yield* readConfigGeneration(taskId);
+        assert.match(gen0, /^[0-9a-f]{32}$/);
+
+        // No-op save preserves config_generation.
+        yield* service.upsert(baseInput);
+        assert.strictEqual(yield* readConfigGeneration(taskId), gen0);
+
+        // Semantic edit advances config_generation.
+        yield* service.upsert({ ...baseInput, prompt: "Check status v2" });
+        const gen1 = yield* readConfigGeneration(taskId);
+        assert.notStrictEqual(gen1, gen0);
+
+        // moveThreadTasks advances config_generation, then restore projectA.
+        yield* service.moveThreadTasks({ threadIds: [boundThreadId], projectId: projectB });
+        const genMoved = yield* readConfigGeneration(taskId);
+        assert.notStrictEqual(genMoved, gen1);
+        yield* service.moveThreadTasks({ threadIds: [boundThreadId], projectId: projectA });
+        const gen2 = yield* readConfigGeneration(taskId);
+        assert.notStrictEqual(gen2, genMoved);
+
+        // 1. Admitted-before-Pause: due run starts, then Tasks Pause commits while run is in flight.
+        yield* TestClock.adjust("60 seconds");
+        yield* Ref.set(gateFirstSend, true);
+        const dueFiber = yield* Effect.forkChild(runDue);
+        yield* Deferred.await(sendStarted);
+        // markRunning bookkeeping preserved config_generation.
+        assert.strictEqual(yield* readConfigGeneration(taskId), gen2);
+
+        const pauseOpId = "00000000-0000-4000-8000-000000001001" as ThreadTaskRequestId;
+        const pausedRes = yield* service.applyThreadTaskScheduleAction({
+          threadId: boundThreadId,
+          scheduleId: taskId,
+          action: "pauseSchedule",
+          expectedConfigGeneration: gen2,
+          recordOutcome: (outcome) =>
+            stopStore.insertOperationInTransaction({
+              operationId: pauseOpId,
+              threadId: boundThreadId,
+              operationKind: "tasks",
+              selectionKind: "row",
+              requestMethod: "applyThreadTaskAction",
+              destinationEnvironmentId: EnvironmentId.make("env-local"),
+              principal: "op",
+              audience: "ordinary",
+              canonicalRequestDigest: "1".repeat(64),
+              targets: [
+                {
+                  ordinal: 0,
+                  rowKey: "a".repeat(64) as ThreadTaskKey,
+                  action: "pauseSchedule",
+                  targetKind: "sync",
+                  outcome,
+                },
+              ],
+            }),
+        });
+        assert.deepStrictEqual(pausedRes.outcome, { state: "confirmed", disposition: "paused" });
+        assert.isTrue(pausedRes.mutated);
+        const genPaused = yield* readConfigGeneration(taskId);
+        assert.notStrictEqual(genPaused, gen2);
+        assert.isTrue(Option.isSome(yield* stopStore.getOperation(pauseOpId)));
+
+        // Release the already-admitted occurrence: it completes while task stays paused and preserves genPaused.
+        yield* Deferred.succeed(releaseSend, undefined);
+        yield* Fiber.join(dueFiber);
+        const afterAdmitted = (yield* service.list()).tasks.find((t) => t.id === taskId);
+        assert.isDefined(afterAdmitted);
+        assert.isFalse(afterAdmitted.enabled);
+        assert.isNull(afterAdmitted.nextRunAt);
+        assert.strictEqual(afterAdmitted.runCount, 1);
+        assert.strictEqual(yield* readConfigGeneration(taskId), genPaused);
+
+        // 2. Explicit manual Run now still works while paused and preserves config_generation.
+        const manualRes = yield* service.runNow({ id: taskId });
+        assert.strictEqual(manualRes.threadId, boundThreadId);
+        assert.strictEqual(yield* Ref.get(sendCount), 2);
+        assert.strictEqual(yield* readConfigGeneration(taskId), genPaused);
+
+        // 3. Pause-before-admission (automatic): advance clock after resume, then pause before due tick.
+        const resumeOpId = "00000000-0000-4000-8000-000000001002" as ThreadTaskRequestId;
+        const resumedRes = yield* service.applyThreadTaskScheduleAction({
+          threadId: boundThreadId,
+          scheduleId: taskId,
+          action: "resumeSchedule",
+          expectedConfigGeneration: genPaused,
+          recordOutcome: (outcome) =>
+            stopStore.insertOperationInTransaction({
+              operationId: resumeOpId,
+              threadId: boundThreadId,
+              operationKind: "tasks",
+              selectionKind: "row",
+              requestMethod: "applyThreadTaskAction",
+              destinationEnvironmentId: EnvironmentId.make("env-local"),
+              principal: "op",
+              audience: "ordinary",
+              canonicalRequestDigest: "2".repeat(64),
+              targets: [
+                {
+                  ordinal: 0,
+                  rowKey: "a".repeat(64) as ThreadTaskKey,
+                  action: "resumeSchedule",
+                  targetKind: "sync",
+                  outcome,
+                },
+              ],
+            }),
+        });
+        assert.deepStrictEqual(resumedRes.outcome, { state: "confirmed", disposition: "resumed" });
+        const genResumed = yield* readConfigGeneration(taskId);
+        yield* TestClock.adjust("60 seconds");
+        // Pause wins the race AFTER runTask reads config_generation and BEFORE markRunning commits.
+        yield* Ref.set(
+          beforeMarkRunningHook,
+          service
+            .applyThreadTaskScheduleAction({
+              threadId: boundThreadId,
+              scheduleId: taskId,
+              action: "pauseSchedule",
+              expectedConfigGeneration: genResumed,
+              recordOutcome: Effect.succeed,
+            })
+            .pipe(
+              Effect.tap((res) =>
+                Effect.sync(() => {
+                  assert.deepStrictEqual(res.outcome, {
+                    state: "confirmed",
+                    disposition: "paused",
+                  });
+                }),
+              ),
+              Effect.asVoid,
+              Effect.orDie,
+            ),
+        );
+        yield* runDue;
+        // Admission saw the stale generation at the write boundary and skipped without dispatching.
+        assert.strictEqual(yield* Ref.get(sendCount), 2);
+        const pausedAfterRace = (yield* service.list()).tasks.find((t) => t.id === taskId);
+        assert.isFalse(pausedAfterRace?.enabled);
+        assert.notStrictEqual(pausedAfterRace?.lastRunStatus, "running");
+
+        // Wrong bound thread returns ownership_mismatch.
+        const wrongThreadRes = yield* service.applyThreadTaskScheduleAction({
+          threadId: otherThreadId,
+          scheduleId: taskId,
+          action: "resumeSchedule",
+          expectedConfigGeneration: yield* readConfigGeneration(taskId),
+          recordOutcome: Effect.succeed,
+        });
+        assert.deepStrictEqual(wrongThreadRes.outcome, {
+          state: "refused",
+          reason: "ownership_mismatch",
+        });
+
+        // 4. Same-ID recreation through real ScheduledTaskService.upsert mints a fresh config_generation and rejects old token.
+        const genBeforeDelete = yield* readConfigGeneration(taskId);
+        yield* service.delete({ id: taskId });
+        yield* service.upsert({
+          ...baseInput,
+          prompt: "Check status v2",
+          enabled: false,
+        });
+        const genAfterRecreate = yield* readConfigGeneration(taskId);
+        assert.notStrictEqual(genAfterRecreate, genBeforeDelete);
+        const staleAfterRecreate = yield* service.applyThreadTaskScheduleAction({
+          threadId: boundThreadId,
+          scheduleId: taskId,
+          action: "resumeSchedule",
+          expectedConfigGeneration: genBeforeDelete,
+          recordOutcome: Effect.succeed,
+        });
+        assert.deepStrictEqual(staleAfterRecreate.outcome, {
+          state: "refused",
+          reason: "stale_generation",
+        });
+
+        // 5. Webhook token rotation preserves config_generation; gating webhook execution AFTER
+        // runTask reads config_generation and BEFORE markRunning proves both pause and same-enabled
+        // semantic edit reject admission at the markRunning config_generation CAS boundary.
+        const hookId = ScheduledTaskId.make("task:cas-hook");
+        const hookInput: ScheduledTaskUpsertInput = {
+          id: hookId,
+          title: "Webhook",
+          prompt: "Handle {{body}}",
+          enabled: true,
+          schedule: { type: "webhook" },
+          projectId: projectA,
+          threadId: boundThreadId,
+          threadMode: "continue",
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        };
+        const { task: hookTask } = yield* service.upsert(hookInput);
+        const hookGen0 = yield* readConfigGeneration(hookId);
+        const { task: rotatedHook } = yield* service.rotateWebhookToken({ id: hookId });
+        assert.strictEqual(yield* readConfigGeneration(hookId), hookGen0);
+        const hookToken = rotatedHook.webhook?.path.split("/").at(-1) ?? "";
+        assert.isAbove(hookToken.length, 0);
+
+        // Race 5a: Pause commits AFTER webhook runTask reads enabled=1 & hookGen0 and BEFORE markRunning.
+        const pauseGateEntered = yield* Deferred.make<void>();
+        const pauseGateRelease = yield* Deferred.make<void>();
+        const pauseDeliveryDone = yield* Deferred.make<void>();
+        yield* Ref.set(webhookPendingReadGate, {
+          entered: pauseGateEntered,
+          release: pauseGateRelease,
+        });
+        yield* Ref.set(webhookDeliveryFinished, pauseDeliveryDone);
+        const hookPauseTrigger = yield* service.triggerWebhook({
+          hookId: hookTask.id,
+          token: hookToken,
+          method: "POST",
+          path: rotatedHook.webhook?.path ?? "",
+          query: "",
+          headers: {},
+          body: new TextEncoder().encode("payload-pause"),
+          bodyText: "payload-pause",
+        });
+        assert.strictEqual(hookPauseTrigger._tag, "accepted");
+        if (hookPauseTrigger._tag !== "accepted") return assert.fail("expected accepted");
+        yield* Deferred.await(pauseGateEntered);
+        const hookPaused = yield* service.applyThreadTaskScheduleAction({
+          threadId: boundThreadId,
+          scheduleId: hookId,
+          action: "pauseSchedule",
+          expectedConfigGeneration: hookGen0,
+          recordOutcome: Effect.succeed,
+        });
+        assert.deepStrictEqual(hookPaused.outcome, { state: "confirmed", disposition: "paused" });
+        yield* Deferred.succeed(pauseGateRelease, undefined);
+        yield* Deferred.await(pauseDeliveryDone);
+        assert.strictEqual(yield* Ref.get(sendCount), 2);
+        const hookAfterPauseRace = (yield* service.list()).tasks.find((t) => t.id === hookId);
+        assert.isFalse(hookAfterPauseRace?.enabled);
+        assert.notStrictEqual(hookAfterPauseRace?.lastRunStatus, "running");
+        const pauseDeliveryRows = yield* baseSql<{
+          readonly outcome: string;
+          readonly error: string | null;
+        }>`
+          SELECT outcome, error FROM scheduled_task_webhook_deliveries
+          WHERE delivery_id = ${hookPauseTrigger.deliveryId}
+        `;
+        assert.deepStrictEqual(pauseDeliveryRows, [
+          {
+            outcome: "dispatch_failed",
+            error: "The task was paused or modified before this delivery ran.",
+          },
+        ]);
+
+        // Race 5b: Semantic edit (enabled stays true!) commits AFTER webhook runTask reads hookGen1
+        // and BEFORE markRunning — exercises the webhook config_generation CAS directly!
+        const hookGen1 = yield* readConfigGeneration(hookId);
+        const hookResumed = yield* service.applyThreadTaskScheduleAction({
+          threadId: boundThreadId,
+          scheduleId: hookId,
+          action: "resumeSchedule",
+          expectedConfigGeneration: hookGen1,
+          recordOutcome: Effect.succeed,
+        });
+        assert.deepStrictEqual(hookResumed.outcome, { state: "confirmed", disposition: "resumed" });
+        const hookGen2 = yield* readConfigGeneration(hookId);
+        const editGateEntered = yield* Deferred.make<void>();
+        const editGateRelease = yield* Deferred.make<void>();
+        const editDeliveryDone = yield* Deferred.make<void>();
+        yield* Ref.set(webhookPendingReadGate, {
+          entered: editGateEntered,
+          release: editGateRelease,
+        });
+        yield* Ref.set(webhookDeliveryFinished, editDeliveryDone);
+        const hookEditTrigger = yield* service.triggerWebhook({
+          hookId: hookTask.id,
+          token: hookToken,
+          method: "POST",
+          path: rotatedHook.webhook?.path ?? "",
+          query: "",
+          headers: {},
+          body: new TextEncoder().encode("payload-edit"),
+          bodyText: "payload-edit",
+        });
+        assert.strictEqual(hookEditTrigger._tag, "accepted");
+        if (hookEditTrigger._tag !== "accepted") return assert.fail("expected accepted");
+        yield* Deferred.await(editGateEntered);
+        yield* service.upsert({
+          ...hookInput,
+          prompt: "Handle updated {{body}}",
+          enabled: true,
+        });
+        assert.notStrictEqual(yield* readConfigGeneration(hookId), hookGen2);
+        yield* Deferred.succeed(editGateRelease, undefined);
+        yield* Deferred.await(editDeliveryDone);
+        assert.strictEqual(yield* Ref.get(sendCount), 2);
+        const hookAfterEditRace = (yield* service.list()).tasks.find((t) => t.id === hookId);
+        assert.isTrue(hookAfterEditRace?.enabled);
+        assert.notStrictEqual(hookAfterEditRace?.lastRunStatus, "running");
+        const editDeliveryRows = yield* baseSql<{
+          readonly outcome: string;
+          readonly error: string | null;
+        }>`
+          SELECT outcome, error FROM scheduled_task_webhook_deliveries
+          WHERE delivery_id = ${hookEditTrigger.deliveryId}
+        `;
+        assert.deepStrictEqual(editDeliveryRows, [
+          {
+            outcome: "dispatch_failed",
+            error: "The task was paused or modified before this delivery ran.",
+          },
+        ]);
+
+        // 6. First run bindThread advances config_generation on an unbound continue task.
+        const unboundId = ScheduledTaskId.make("task:cas-bind");
+        yield* service.upsert({
+          id: unboundId,
+          title: "Bind on first run",
+          prompt: "Start",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId: projectA,
+          threadMode: "continue",
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const unboundGen0 = yield* readConfigGeneration(unboundId);
+        yield* service.runNow({ id: unboundId });
+        assert.notStrictEqual(yield* readConfigGeneration(unboundId), unboundGen0);
+
+        // 7. Expired one-shot Resume returns schedule_expired and writes receipt atomically.
+        const onceId = ScheduledTaskId.make("task:cas-once");
+        yield* service.upsert({
+          id: onceId,
+          title: "One-shot",
+          prompt: "Run once",
+          enabled: false,
+          schedule: { type: "once", runAt: "2026-09-09T12:00:30.000Z" },
+          projectId: projectA,
+          threadId: boundThreadId,
+          threadMode: "continue",
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const onceGen = yield* readConfigGeneration(onceId);
+        const expiredOpId = "00000000-0000-4000-8000-000000001003" as ThreadTaskRequestId;
+        const expiredRes = yield* service.applyThreadTaskScheduleAction({
+          threadId: boundThreadId,
+          scheduleId: onceId,
+          action: "resumeSchedule",
+          expectedConfigGeneration: onceGen,
+          recordOutcome: (outcome) =>
+            stopStore.insertOperationInTransaction({
+              operationId: expiredOpId,
+              threadId: boundThreadId,
+              operationKind: "tasks",
+              selectionKind: "row",
+              requestMethod: "applyThreadTaskAction",
+              destinationEnvironmentId: EnvironmentId.make("env-local"),
+              principal: "op",
+              audience: "ordinary",
+              canonicalRequestDigest: "3".repeat(64),
+              targets: [
+                {
+                  ordinal: 0,
+                  rowKey: "b".repeat(64) as ThreadTaskKey,
+                  action: "resumeSchedule",
+                  targetKind: "sync",
+                  outcome,
+                },
+              ],
+            }),
+        });
+        assert.deepStrictEqual(expiredRes.outcome, {
+          state: "refused",
+          reason: "schedule_expired",
+        });
+        assert.isFalse(expiredRes.mutated);
+        const onceAfter = (yield* service.list()).tasks.find((t) => t.id === onceId);
+        assert.isFalse(onceAfter?.enabled);
+        const storedExpired = yield* stopStore.getOperation(expiredOpId);
+        assert.isTrue(Option.isSome(storedExpired));
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "publishes exact bound thread IDs instead of wildcard on schedule writes, moves, dispatches, and deletes",
+  () =>
+    Effect.gen(function* () {
+      const project = ProjectId.make("project:sched-scope");
+      const threadA = ThreadId.make("thread:sched-a");
+      const threadB = ThreadId.make("thread:sched-b");
+      const taskId = ScheduledTaskId.make("task:sched-scoped");
+      const shells = new Map<ThreadId, ReturnType<typeof threadShell>>([
+        [threadA, threadShell(project)],
+        [threadB, threadShell(project)],
+      ]);
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+              sendToThread: () =>
+                Effect.succeed({
+                  commandId: CommandId.make("cmd:sched-run"),
+                  threadId: threadA,
+                  runId: null,
+                } as never),
+              getProjectThreadRecords: () =>
+                Effect.succeed({ runs: [], messages: [], turnItems: [] } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const threadAChanges = yield* Queue.unbounded<void>();
+        const threadBChanges = yield* Queue.unbounded<void>();
+        const subA = yield* Effect.forkScoped(
+          service
+            .watchThreadChanges(threadA)
+            .pipe(Stream.runForEach(() => Queue.offer(threadAChanges, undefined))),
+          { startImmediately: true },
+        );
+        const subB = yield* Effect.forkScoped(
+          service
+            .watchThreadChanges(threadB)
+            .pipe(Stream.runForEach(() => Queue.offer(threadBChanges, undefined))),
+          { startImmediately: true },
+        );
+
+        // 1. Create on threadB -> wakes ONLY threadB's watcher (zero wakeups on threadA)
+        yield* service.upsert({
+          id: taskId,
+          title: "On B",
+          prompt: "Run on B",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId: project,
+          threadId: threadB,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* Queue.take(threadBChanges);
+        assert.deepStrictEqual(yield* Queue.clear(threadAChanges), []);
+
+        // 2. Move from threadB to threadA -> wakes BOTH old (threadB) and new (threadA) watchers
+        yield* service.upsert({
+          id: taskId,
+          title: "Moved to A",
+          prompt: "Run on A",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId: project,
+          threadId: threadA,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* Queue.take(threadBChanges);
+        yield* Queue.take(threadAChanges);
+        yield* Queue.clear(threadBChanges);
+        yield* Queue.clear(threadAChanges);
+
+        // 3. Dispatch on threadA -> wakes ONLY threadA (zero wakeups on threadB)
+        yield* service.runNow({ id: taskId });
+        yield* Queue.take(threadAChanges);
+        assert.deepStrictEqual(yield* Queue.clear(threadBChanges), []);
+        yield* Queue.clear(threadAChanges);
+
+        // 4. Delete -> wakes previously bound threadA only (zero wakeups on threadB)
+        yield* service.delete({ id: taskId });
+        yield* Queue.take(threadAChanges);
+        assert.deepStrictEqual(yield* Queue.clear(threadBChanges), []);
+
+        yield* Fiber.interrupt(subA);
+        yield* Fiber.interrupt(subB);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "notifies the intermediate bound thread when overlapping moves A->B and A->C commit in sequence",
+  () =>
+    Effect.gen(function* () {
+      const project = ProjectId.make("project:sched-overlap");
+      const threadA = ThreadId.make("thread:sched-overlap-a");
+      const threadB = ThreadId.make("thread:sched-overlap-b");
+      const threadC = ThreadId.make("thread:sched-overlap-c");
+      const taskId = ScheduledTaskId.make("task:sched-overlap");
+      const move2AtValidation = yield* Deferred.make<void>();
+      const releaseMove2 = yield* Deferred.make<void>();
+      const shells = new Map<ThreadId, { projectId: ProjectId; archivedAt: null; deletedAt: null }>(
+        [
+          [threadA, { projectId: project, archivedAt: null, deletedAt: null }],
+          [threadB, { projectId: project, archivedAt: null, deletedAt: null }],
+          [threadC, { projectId: project, archivedAt: null, deletedAt: null }],
+        ],
+      );
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) =>
+                id === threadC
+                  ? Deferred.succeed(move2AtValidation, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseMove2)),
+                      Effect.andThen(Effect.succeed((shells.get(id) ?? null) as never)),
+                    )
+                  : Effect.succeed((shells.get(id) ?? null) as never),
+              sendToThread: () =>
+                Effect.succeed({
+                  commandId: CommandId.make("cmd:sched-overlap"),
+                  threadId: threadA,
+                  runId: null,
+                } as never),
+              getProjectThreadRecords: () =>
+                Effect.succeed({ runs: [], messages: [], turnItems: [] } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const baseInput = {
+          id: taskId,
+          prompt: "Run overlap",
+          enabled: true,
+          schedule: { type: "interval" as const, everyMs: 60_000 },
+          projectId: project,
+          workspaceStrategy: { type: "root" as const },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+        };
+
+        // Start task bound to thread A.
+        yield* service.upsert({ ...baseInput, title: "On A", threadId: threadA });
+
+        // Start Move 2 (A -> C), which reads existingTask.threadId === A and pauses at destination validation.
+        const move2 = yield* service
+          .upsert({ ...baseInput, title: "Move to C", threadId: threadC })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(move2AtValidation);
+
+        // Mount thread B watcher BEFORE Move 1 (A -> B) commits.
+        const threadBChanges = yield* Queue.unbounded<void>();
+        const subB = yield* Effect.forkScoped(
+          service
+            .watchThreadChanges(threadB)
+            .pipe(Stream.runForEach(() => Queue.offer(threadBChanges, undefined))),
+          { startImmediately: true },
+        );
+
+        // Move 1 (A -> B) commits and wakes B (task is now shown on B).
+        yield* service.upsert({ ...baseInput, title: "Move to B", threadId: threadB });
+        yield* Queue.take(threadBChanges);
+        assert.strictEqual((yield* service.listForThread(threadB)).length, 1);
+
+        // Release Move 2 (A -> C) -> commits C, overwriting B's binding.
+        // Thread B MUST wake so its mounted Tasks stream removes the stale row!
+        yield* Deferred.succeed(releaseMove2, undefined);
+        yield* Fiber.join(move2);
+        assert.strictEqual((yield* service.listForThread(threadB)).length, 0);
+        assert.strictEqual((yield* service.listForThread(threadC)).length, 1);
+        yield* Queue.take(threadBChanges);
+
+        yield* Fiber.interrupt(subB);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -44,6 +44,7 @@ import {
   type TurnItemId,
 } from "@t3tools/contracts";
 import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
+import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Clock from "effect/Clock";
@@ -62,6 +63,7 @@ import * as Stream from "effect/Stream";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { resolveEffectiveContextPolicy } from "./EffectiveContextPolicy.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
@@ -412,6 +414,8 @@ export type ThreadManagementError = typeof ThreadManagementError.Type;
 type ThreadManagementFailure = ThreadManagementError | Orchestrator.OrchestratorV2Error;
 
 export interface ThreadManagementServiceShape {
+  readonly commitProtectedSteer: Orchestrator.OrchestratorV2Shape["commitProtectedSteer"];
+  readonly sealUnsentProtectedSteer: Orchestrator.OrchestratorV2Shape["sealUnsentProtectedSteer"];
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
   ) => Stream.Stream<OrchestrationV2SearchThreadResult, Orchestrator.OrchestratorV2Error>;
@@ -726,19 +730,40 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const getThreadProjection: ThreadManagementServiceShape["getThreadProjection"] = (threadId) =>
-    ensureProjectionTranscript(threadId).pipe(
-      Effect.andThen(orchestrator.getThreadProjection(threadId)),
-    );
-
   const getCheckpointContext: ThreadManagementServiceShape["getCheckpointContext"] = (threadId) =>
     ensureProjectionTranscript(threadId).pipe(
       Effect.andThen(orchestrator.getCheckpointContext(threadId)),
     );
 
+  const withEffectiveContextPolicy = Effect.fn(
+    "ThreadManagementService.withEffectiveContextPolicy",
+  )(function* (projection: OrchestrationV2ThreadProjection) {
+    const settings = yield* Effect.option(serverSettings.getSettings);
+    if (Option.isNone(settings)) return projection;
+    return {
+      ...projection,
+      effectiveContextPolicy: resolveEffectiveContextPolicy(projection.thread, settings.value),
+    };
+  });
+
+  const withEffectiveContextPolicySnapshot = Effect.fn(
+    "ThreadManagementService.withEffectiveContextPolicySnapshot",
+  )(function* <Snapshot extends { readonly projection: OrchestrationV2ThreadProjection }>(
+    snapshot: Snapshot,
+  ) {
+    return { ...snapshot, projection: yield* withEffectiveContextPolicy(snapshot.projection) };
+  });
+
+  const getThreadProjection: ThreadManagementServiceShape["getThreadProjection"] = (threadId) =>
+    ensureProjectionTranscript(threadId).pipe(
+      Effect.andThen(orchestrator.getThreadProjection(threadId)),
+      Effect.flatMap(withEffectiveContextPolicy),
+    );
+
   const getThreadSnapshot: ThreadManagementServiceShape["getThreadSnapshot"] = (threadId) =>
     ensureProjectionTranscript(threadId).pipe(
       Effect.andThen(orchestrator.getThreadSnapshot(threadId)),
+      Effect.flatMap(withEffectiveContextPolicySnapshot),
     );
   // Full-thread exports can otherwise hold every SQLite reader and stall ordinary thread opens.
   const transcriptExportPermits = yield* Semaphore.make(2);
@@ -783,6 +808,7 @@ const make = Effect.gen(function* () {
   ) =>
     ensureProjectionTranscript(threadId).pipe(
       Effect.andThen(orchestrator.getThreadSnapshotWindow(threadId, options)),
+      Effect.flatMap(withEffectiveContextPolicySnapshot),
     );
 
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
@@ -1421,6 +1447,34 @@ const make = Effect.gen(function* () {
               reason: "superseded",
             });
           }
+          const bound = records.providerThreads.find(
+            (thread) =>
+              thread.id === (target?.providerThreadId ?? records.thread.activeProviderThreadId),
+          );
+          if (bound?.driver === PI_DURABLE_DRIVER) {
+            const session =
+              bound.providerSessionId === null
+                ? Option.none()
+                : yield* sessions.get(bound.providerSessionId);
+            const confirmed =
+              target !== undefined &&
+              Option.isSome(session) &&
+              session.value.forceStopTurn !== undefined &&
+              (yield* session.value
+                .forceStopTurn({
+                  providerThread: bound,
+                  runId: target.id,
+                  attemptId: target.activeAttemptId,
+                })
+                .pipe(Effect.orElseSucceed(() => false)));
+            if (!confirmed) {
+              return yield* new OrchestrationV2ForceStopThreadError({
+                threadId: input.threadId,
+                cause: { operation: "provider-host.stop", instanceId: bound.providerInstanceId },
+              });
+            }
+            return { records, target, killed: false };
+          }
           // Shared scopes are never tracked per thread, so this only kills the thread's own agent.
           const killed = yield* agentScope.kill(input.threadId);
           return { records, target, killed };
@@ -1463,6 +1517,8 @@ const make = Effect.gen(function* () {
                 reason: FORCE_STOP_REASON,
               });
       }
+      // The run-end reaction may still be waiting for the lock when settlement returns.
+      yield* orchestrator.settleForceStopQueue(input.threadId);
       const ownProviderThreadIds = records.providerThreads.flatMap((providerThread) =>
         providerThread.appThreadId === input.threadId ? [providerThread.id] : [],
       );
@@ -1513,8 +1569,9 @@ const make = Effect.gen(function* () {
           providerSessionId,
           threadId: input.threadId,
         });
-        for (const threadId of others) sharedWith.add(threadId);
         if (others.length > 0) {
+          if (yield* laterRunActive(providerSessionId)) continue;
+          for (const threadId of others) sharedWith.add(threadId);
           shared = true;
           yield* detach(providerSessionId);
           continue;
@@ -1778,6 +1835,8 @@ const make = Effect.gen(function* () {
   });
 
   return ThreadManagementService.of({
+    commitProtectedSteer: orchestrator.commitProtectedSteer,
+    sealUnsentProtectedSteer: orchestrator.sealUnsentProtectedSteer,
     ensureLegacyTranscript,
     searchThreadStream: (input) =>
       Stream.unwrap(

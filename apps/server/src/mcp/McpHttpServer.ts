@@ -5,7 +5,6 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -18,7 +17,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import type * as Types from "effect/Types";
 import { AiError, McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
   DeviceToolError,
   OrchestratorMcpFailure,
@@ -52,6 +51,7 @@ import {
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import * as McpCatalogEvidence from "./McpCatalogEvidence.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
@@ -280,8 +280,93 @@ const linkedEnvironmentsOff = HttpServerResponse.jsonUnsafe(
   { status: 403, headers: { "cache-control": "no-store" } },
 );
 
+const MAX_OBSERVED_LIST_BYTES = 512 * 1024;
+const LIST_REQUEST_LIMIT = 128;
+const listDecoder = new TextDecoder();
+
+function listRequestIds(body: unknown): ReadonlySet<string | number> {
+  const ids = new Set<string | number>();
+  const messages = Array.isArray(body) ? body.slice(0, LIST_REQUEST_LIMIT) : [body];
+  for (const message of messages) {
+    if (
+      Predicate.isReadonlyObject(message) &&
+      message.method === "tools/list" &&
+      (typeof message.id === "string" || typeof message.id === "number")
+    ) {
+      ids.add(message.id);
+    }
+  }
+  return ids;
+}
+
+function listReplies(
+  bytes: Uint8Array,
+  ids: ReadonlySet<string | number>,
+  sse: boolean,
+): string[][] {
+  if (bytes.byteLength > MAX_OBSERVED_LIST_BYTES) return [];
+  const tools: string[][] = [];
+  const read = (message: unknown) => {
+    if (
+      !Predicate.isReadonlyObject(message) ||
+      (typeof message.id !== "string" && typeof message.id !== "number") ||
+      !ids.has(message.id) ||
+      !Predicate.isReadonlyObject(message.result)
+    )
+      return;
+    const { tools: rows, nextCursor } = message.result;
+    if (!Array.isArray(rows) || rows.length > 128 || nextCursor !== undefined) return;
+    if (rows.every((row) => Predicate.isReadonlyObject(row) && typeof row.name === "string")) {
+      tools.push(rows.map((row) => row.name));
+    }
+  };
+  const text = listDecoder.decode(bytes);
+  const frames = sse ? text.split("\n") : [text];
+  for (const frame of frames) {
+    if (sse && !frame.startsWith("data: ")) continue;
+    const decoded = Option.getOrUndefined(decodeListFrame(sse ? frame.slice(6) : frame));
+    if (Array.isArray(decoded)) decoded.slice(0, LIST_REQUEST_LIMIT).forEach(read);
+    else read(decoded);
+  }
+  return tools;
+}
+const decodeListFrame = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+const observeListResponse = Effect.fn("McpHttpServer.observeListResponse")(function* (
+  request: HttpServerRequest.HttpServerRequest,
+  response: HttpServerResponse.HttpServerResponse,
+  invocation: McpInvocationContext.McpInvocationScope,
+  evidence: McpCatalogEvidence.McpCatalogEvidence["Service"],
+) {
+  const ids = listRequestIds(yield* Effect.orElseSucceed(request.json, () => undefined));
+  if (ids.size === 0) return response;
+  const body = response.body;
+  const isSse = response.headers["content-type"]?.startsWith("text/event-stream") === true;
+  const record = (bytes: Uint8Array) =>
+    Clock.currentTimeMillis.pipe(
+      Effect.map((now) => {
+        for (const tools of listReplies(bytes, ids, isSse)) {
+          evidence.observeList(invocation, tools, now);
+        }
+      }),
+    );
+  if (body._tag === "Uint8Array") {
+    yield* record(body.body);
+    return response;
+  }
+  // The MCP HTTP encoder frames complete JSON-RPC messages before handing over streamed bytes.
+  if (body._tag === "Stream" && isSse) {
+    return HttpServerResponse.setBody(
+      response,
+      HttpBody.stream(body.stream.pipe(Stream.tap(record)), body.contentType, body.contentLength),
+    );
+  }
+  return response;
+});
+
 const makeMcpAuthMiddleware = Effect.gen(function* () {
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
+  const catalog = yield* McpCatalogEvidence.McpCatalogEvidence;
   const clients = yield* Effect.serviceOption(McpClientAuthenticator);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimeModeCeiling = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
@@ -294,15 +379,23 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   // Every request reads it, and a remote added mid-thread shows the tools within a minute.
   const forgeOfThread = yield* Cache.make({
     capacity: 1_000,
-    timeToLive: Duration.minutes(1),
-    lookup: (threadId: ThreadId): Effect.Effect<boolean | undefined> =>
+    timeToLive: McpCatalogEvidence.FORGE_EVIDENCE_TTL_MS,
+    lookup: (threadId: ThreadId): Effect.Effect<McpCatalogEvidence.ForgeObservation | undefined> =>
       Option.isNone(pullRequests) || Option.isNone(projections)
         ? Effect.undefined
         : projections.value.getThreadShell(threadId).pipe(
             Effect.flatMap((thread) =>
               thread === null
                 ? Effect.undefined
-                : pullRequests.value.servesProject(thread.projectId),
+                : Effect.all({
+                    projectId: Effect.succeed(thread.projectId),
+                    available: pullRequests.value.servesProject(thread.projectId),
+                    observedAt: Clock.currentTimeMillis,
+                  }).pipe(
+                    Effect.tap((observation) =>
+                      Effect.sync(() => catalog.observeForge(threadId, observation)),
+                    ),
+                  ),
             ),
             Effect.orElseSucceed(() => undefined),
           ),
@@ -344,7 +437,12 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       limited.thread === undefined
         ? undefined
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
-    return { ...limited, linkedEnvironments, origin, ...(forge === undefined ? {} : { forge }) };
+    return {
+      ...limited,
+      linkedEnvironments,
+      origin,
+      ...(forge === undefined ? {} : { forge: forge.available }),
+    };
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
   return Effect.fnUntraced(function* (httpEffect) {
@@ -358,6 +456,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
       Effect.map(normalizeMcpHttpResponse),
+      Effect.filterOrElse(
+        (response) => response.status !== 200 || !catalog.hasListRequest(admitted),
+        (response) => observeListResponse(request, response, admitted, catalog),
+      ),
       Effect.map((response) =>
         linkExpiresAt === undefined
           ? response
@@ -377,7 +479,8 @@ const layerMcpAuthMiddleware = HttpRouter.middleware<{
 
 /**
  * OMP and Pi extensions pull at each turn a user or T3 starts, so a pin or Labs change reaches it.
- * The answer names skills only; the agent reads them from its own files, so no caller picks a path.
+ * The answer names the pinned skills the agent lists, for it to read from its own files, and
+ * carries the text T3 read for those only another provider lists. No caller picks a path.
  */
 export const layerActivePromptsRoute = Layer.unwrap(
   Effect.gen(function* () {
@@ -395,7 +498,7 @@ export const layerActivePromptsRoute = Layer.unwrap(
     });
     return HttpRouter.add("GET", `/mcp${T3_MCP_ACTIVE_PROMPTS_PATH}`, answer());
   }),
-).pipe(Layer.provide(layerMcpAuthMiddleware));
+).pipe(Layer.provide(layerMcpAuthMiddleware), Layer.provide(McpCatalogEvidence.layer));
 
 /** Claude Code spills oversized results to files, losing locators; bound both text and its preferred structuredContent. */
 export const MAX_SNAPSHOT_TEXT_BYTES = 20_000;
@@ -1271,8 +1374,8 @@ const provideRegistrationServices = <Services>() =>
 
 /**
  * Tools declare their handler services as request-level dependencies. Those
- * built with the server are provided here; `McpInvocationContext` is left to
- * the transport, whose auth middleware resolves it per request.
+ * built with the server are provided here. The transport provides
+ * `McpInvocationContext` and `McpRequestContext` for each request.
  */
 export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, RX>(
   toolkit: Toolkit.Toolkit<Tools>,
@@ -1287,7 +1390,10 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
   ).pipe(
     Layer.provide(
       provideRegistrationServices<
-        Exclude<Tool.Requirements<Tools[keyof Tools]>, McpInvocationContext.McpInvocationContext>
+        Exclude<
+          Tool.Requirements<Tools[keyof Tools]>,
+          McpInvocationContext.McpInvocationContext | McpSchema.McpRequestContext
+        >
       >().layer,
     ),
     Layer.provide(McpServer.McpServer.layer),
@@ -1398,6 +1504,22 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
+// A call by name still reaches the handler so it can explain the missing capability.
+const layerCapabilityListing = McpServer.visibility(
+  ({ method, target }) =>
+    method === "tools/list"
+      ? Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+          Effect.map((scope) =>
+            McpToolExposure.hasDiscoveryCapability(
+              target,
+              Option.getOrUndefined(scope)?.capabilities,
+            ),
+          ),
+        )
+      : Effect.succeed(true),
+  { global: true },
+);
+
 export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
   McpServer.layerHttp({
     name: "T3 Code",
@@ -1405,8 +1527,8 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
     path: MCP_HTTP_PATH,
     protocols: mcpProtocols,
     allowSessionTermination: true,
-    registrations,
-  }).pipe(Layer.provide(layerMcpAuthMiddleware));
+    registrations: Layer.merge(registrations, layerCapabilityListing),
+  }).pipe(Layer.provide(layerMcpAuthMiddleware), Layer.provideMerge(McpCatalogEvidence.layer));
 
 /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(
@@ -1431,10 +1553,16 @@ const layerToolExposure = Layer.effect(
   McpToolExposure.McpToolExposure,
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
+    const catalog = yield* Effect.serviceOption(McpCatalogEvidence.McpCatalogEvidence);
     return McpToolExposure.make(
       () =>
-        server.tools.map(({ tool }) => ({ name: tool.name, description: tool.description ?? "" })),
+        server.tools.map(({ tool, annotations }) => ({
+          name: tool.name,
+          description: tool.description ?? "",
+          annotations,
+        })),
       () => server.notifications["notifications/tools/list_changed"]({}),
+      Option.getOrUndefined(catalog)?.exposureChanged,
     );
   }),
 );
@@ -1447,12 +1575,19 @@ const layerToolExposure = Layer.effect(
 const layerDeferredListing = McpServer.visibility(
   Effect.gen(function* () {
     const exposure = yield* McpToolExposure.McpToolExposure;
+    const catalog = yield* Effect.serviceOption(McpCatalogEvidence.McpCatalogEvidence);
     // Untraced: it runs once per tool on every list request.
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
-      if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
+      const invocation = Option.getOrUndefined(scope);
+      const providerSessionId = invocation?.thread?.providerSessionId;
+      const deferred =
+        headers[MCP_TOOL_EXPOSURE_HEADER] === "deferred" && providerSessionId !== undefined;
+      if (invocation !== undefined && Option.isSome(catalog)) {
+        catalog.value.markListRequest(invocation, deferred ? "deferred" : "plain");
+      }
+      if (!deferred) {
         return target !== McpToolExposure.TOOL_SEARCH;
       }
       return exposure.isListed(providerSessionId, target);

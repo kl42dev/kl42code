@@ -1,3 +1,4 @@
+import { resolveClaudeEndpointFlags } from "../provider/providerEndpointStatus.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -37,6 +38,11 @@ import {
 import { readClaudeLaunchArgSettings } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
+import {
+  endpointCredentialValue,
+  isolateEndpointEnvironment,
+  redactEndpointCredential,
+} from "../provider/providerProcessEnvironment.ts";
 
 const CLAUDE_TIMEOUT_MS = 180_000;
 /** `--tools` takes bare names; patterns go in the allow list. */
@@ -114,7 +120,11 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig.ServerConfig;
-  const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
+  const claudeEnvironment = yield* makeClaudeEnvironment(
+    claudeSettings,
+    isolateEndpointEnvironment("claudeAgent", claudeSettings, environment ?? process.env),
+  );
+  const credential = endpointCredentialValue(claudeSettings.endpointCredential);
   const scopedModelCatalog = modelCatalog.pipe(
     Effect.map((catalog) => scopeClaudeModelCatalog(catalog, claudeSettings.customModels)),
   );
@@ -252,17 +262,45 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         (cause) => new TextGenerationError({ operation, detail: cause.message, cause }),
       ),
     );
+    const endpoint = yield* resolveClaudeEndpointFlags(claudeSettings, claudeEnvironment);
     const settings = {
       ...launchArgSettings,
+      ...(endpoint === undefined
+        ? {}
+        : {
+            apiKeyHelper: endpoint.apiKeyHelper,
+            env: { ...launchArgSettings?.env, ...endpoint.env, ...endpoint.secretEnv },
+          }),
       disableAllHooks: true,
       ...(typeof thinking === "boolean" ? { alwaysThinkingEnabled: thinking } : {}),
       ...(fastMode ? { fastMode: true } : {}),
       ...(typeof ultracode === "boolean" ? { ultracode } : {}),
     };
-    const settingsJson = yield* encodeJsonForOperation(
-      operation,
-      settings,
-      "Failed to encode Claude CLI settings.",
+    const settingsJson = endpoint?.secretEnv
+      ? yield* encodeJsonString(settings).pipe(
+          Effect.mapError(
+            () =>
+              new TextGenerationError({
+                operation,
+                detail: "Could not encode Claude CLI settings.",
+              }),
+          ),
+        )
+      : yield* encodeJsonForOperation(operation, settings, "Failed to encode Claude CLI settings.");
+    // Print mode accepts a settings file. Keep its credential out of argv and remove it on exit.
+    const settingsArg = yield* Effect.gen(function* () {
+      if (!endpoint?.secretEnv) return settingsJson;
+      const directory = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-claude-settings-",
+      });
+      const settingsPath = path.join(directory, "settings.json");
+      yield* fileSystem.writeFileString(settingsPath, settingsJson, { mode: 0o600 });
+      return settingsPath;
+    }).pipe(
+      Effect.mapError(
+        () =>
+          new TextGenerationError({ operation, detail: "Could not prepare Claude CLI settings." }),
+      ),
     );
 
     // `claude -p` accepts images only as content blocks of a stream-json user message.
@@ -306,7 +344,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           apiModelId,
           ...(cliEffort ? ["--effort", cliEffort] : []),
           "--settings",
-          settingsJson,
+          settingsArg,
           ...(investigate
             ? [
                 "--tools",
@@ -363,8 +401,11 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
 
       // stream-json prints one message per line and ends with the result message.
       return {
-        stdout: streamJson ? (stdout.trim().split("\n").at(-1) ?? "") : stdout,
-        stderr,
+        stdout: redactEndpointCredential(
+          streamJson ? (stdout.trim().split("\n").at(-1) ?? "") : stdout,
+          credential,
+        ),
+        stderr: redactEndpointCredential(stderr, credential),
         exitCode,
       };
     });

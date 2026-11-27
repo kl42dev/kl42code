@@ -3,7 +3,6 @@ import type {
   ProviderDriverKind,
   ModelCapabilities,
   RuntimeMode,
-  ServerProvider,
   ServerProviderAuth,
   ServerProviderSkill,
   ServerProviderSlashCommand,
@@ -13,6 +12,7 @@ import type {
   ServerProviderUsageLimits,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -22,6 +22,7 @@ import { readCustomModelEntries } from "@t3tools/shared/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createProviderVersionAdvisory } from "./maintenanceResolver.ts";
 import { collectUint8StreamText } from "./collectStreamText.ts";
+import type { ProviderSnapshot } from "./snapshot.ts";
 
 const WINDOWS_COMMAND_NOT_FOUND_PATTERNS = [
   /is not recognized as an internal or external command/i,
@@ -44,6 +45,18 @@ export const isWindowsCommandNotFound = Effect.fn("isWindowsCommandNotFound")(fu
 
 export const DEFAULT_TIMEOUT_MS = 4_000;
 export const AUTH_PROBE_TIMEOUT_MS = 10_000;
+
+export function sameProviderEndpoint(
+  previous: ProviderSnapshot["endpointStatus"],
+  next: ProviderSnapshot["endpointStatus"],
+): boolean {
+  return (
+    previous?.source === next?.source &&
+    // Codex learns the native default host from the account probe.
+    (next?.source === "vendorDefault" || previous?.hostname === next?.hostname) &&
+    Equal.equals(previous?.instanceEndpoint, next?.instanceEndpoint)
+  );
+}
 
 export const resolveProviderProbeTimeoutMs = (
   provider: string,
@@ -110,12 +123,11 @@ export interface ServerProviderPresentation {
   readonly displayName: string;
   readonly badgeLabel?: string;
   readonly showInteractionModeToggle?: boolean;
-  readonly reportsContextWindow?: boolean;
   readonly supportedRuntimeModes?: ReadonlyArray<RuntimeMode>;
   readonly supportsConversationRollback?: boolean;
 }
 
-export type ServerProviderDraft = Omit<ServerProvider, "instanceId" | "driver">;
+export type ServerProviderDraft = Omit<ProviderSnapshot, "instanceId" | "driver">;
 
 export function nonEmptyTrimmed(value: string | undefined): string | undefined {
   if (!value) return undefined;
@@ -296,6 +308,7 @@ export function buildServerProvider(input: {
   updateRequiredModels?: ReadonlyArray<ServerProviderUpdateRequiredModel>;
   slashCommands?: ReadonlyArray<ServerProviderSlashCommand>;
   skills?: ReadonlyArray<ServerProviderSkill>;
+  skillsUnread?: true;
   probe: ProviderProbeResult;
 }): ServerProviderDraft {
   const versionAdvisory = input.driver
@@ -313,9 +326,6 @@ export function buildServerProvider(input: {
     ...(input.presentation.badgeLabel ? { badgeLabel: input.presentation.badgeLabel } : {}),
     ...(typeof input.presentation.showInteractionModeToggle === "boolean"
       ? { showInteractionModeToggle: input.presentation.showInteractionModeToggle }
-      : {}),
-    ...(typeof input.presentation.reportsContextWindow === "boolean"
-      ? { reportsContextWindow: input.presentation.reportsContextWindow }
       : {}),
     ...(input.presentation.supportedRuntimeModes === undefined
       ? {}
@@ -335,6 +345,7 @@ export function buildServerProvider(input: {
       : {}),
     slashCommands: [...(input.slashCommands ?? [])],
     skills: [...(input.skills ?? [])],
+    ...(input.skillsUnread ? { skillsUnread: true } : {}),
     ...(input.probe.usageLimits ? { usageLimits: input.probe.usageLimits } : {}),
     ...(versionAdvisory ? { versionAdvisory } : {}),
   };

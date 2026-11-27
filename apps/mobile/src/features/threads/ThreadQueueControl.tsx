@@ -1,5 +1,6 @@
 import { type StaticScreenProps, useNavigation } from "@react-navigation/native";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
 import { useAtomValue } from "@effect/atom-react";
 import {
   makeQueuedRunsAtom,
@@ -10,8 +11,20 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { threadQueueActionBlockedReason } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  deriveThreadQueueWorkflowState,
+  findHeldManagedHost,
+  presentHeldThreadQueue,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
-import type { ChatAttachment, EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
+import type {
+  ChatAttachment,
+  EnvironmentId,
+  RunId,
+  ServerProvider,
+  ThreadId,
+} from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { Image } from "expo-image";
 import * as Haptics from "expo-haptics";
@@ -52,6 +65,12 @@ const REMOVE_ACTION_WIDTH = 76;
 const THUMBNAIL_LIMIT = 3;
 const EMPTY_QUEUED_COUNT_ATOM = Atom.make(0).pipe(
   Atom.withLabel("mobile-thread-queue-count:empty"),
+);
+const EMPTY_PROVIDERS_ATOM = Atom.make<ReadonlyArray<ServerProvider> | null>(null).pipe(
+  Atom.withLabel("mobile-thread-queue-providers:empty"),
+);
+const EMPTY_QUIET_THREAD_ATOM = Atom.make<null>(null).pipe(
+  Atom.withLabel("mobile-thread-queue-thread:empty"),
 );
 
 type QueueTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
@@ -134,7 +153,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const insets = useSafeAreaInsets();
   const gt = useGT();
   const m = useMessages();
-  const workflow = useThreadQueueWorkflow(target);
+  const baseWorkflow = useThreadQueueWorkflow(target);
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
   const editing = useQueuedRunEdit(threadKey);
   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
@@ -155,7 +174,29 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
+  const providers = useAtomValue(
+    baseWorkflow?.isHeld === true
+      ? serverEnvironment.providersValueAtom(target.environmentId)
+      : EMPTY_PROVIDERS_ATOM,
+  );
+  const quietThread = useAtomValue(
+    baseWorkflow?.isHeld === true
+      ? environmentThreadDetails.quietThreadAtom(target)
+      : EMPTY_QUIET_THREAD_ATOM,
+  );
+  const heldManagedHost =
+    baseWorkflow?.isHeld === true ? findHeldManagedHost(quietThread?.projection, providers) : null;
+  const workflow =
+    baseWorkflow !== null && heldManagedHost !== null && quietThread?.projection != null
+      ? deriveThreadQueueWorkflowState(quietThread.projection, m, heldManagedHost)
+      : baseWorkflow;
   const queuedRuns = workflow?.queuedRuns ?? [];
+  const queueBlockedReason = threadQueueActionBlockedReason(
+    workflow?.queueActionBlockedRecovery,
+    m,
+    workflow?.queueActionBlockedHost,
+  );
+  const heldQueue = presentHeldThreadQueue(workflow, m, heldManagedHost);
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pops the navigator once the server-side queue empties after it had runs
@@ -197,6 +238,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       return;
     }
     if (action !== "steer" && action !== "remove") return;
+    if (action === "steer" && queueBlockedReason !== null) return;
     busyRef.current = true;
     setBusyRunId(runId);
     void Haptics.selectionAsync();
@@ -237,14 +279,22 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     >
       {workflow?.isHeld && queuedRuns.length > 0 ? (
         <View className="gap-2 py-3">
-          <Text className="text-sm text-foreground-muted">
-            <T>Queue paused</T>
-          </Text>
+          {heldQueue !== null ? (
+            <View className="gap-0.5" accessibilityLiveRegion="polite">
+              <Text className="font-t3-medium text-sm text-foreground">{heldQueue.reason}</Text>
+              <Text className="text-sm text-foreground-muted">{heldQueue.release}</Text>
+            </View>
+          ) : (
+            <Text className="text-sm text-foreground-muted">
+              <T>Queue paused</T>
+            </Text>
+          )}
           <Button
             label={gt("Resume queue")}
-            disabled={resuming || busyRunId !== null}
+            accessibilityHint={queueBlockedReason ?? undefined}
+            disabled={resuming || busyRunId !== null || workflow.canResumeQueue !== true}
             onPress={async () => {
-              if (busyRef.current) return;
+              if (busyRef.current || workflow.canResumeQueue !== true) return;
               busyRef.current = true;
               setResuming(true);
               const result = await resumeHeldQueue({
@@ -264,6 +314,10 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
             }}
           />
         </View>
+      ) : queueBlockedReason !== null && queuedRuns.length > 0 ? (
+        <Text accessibilityLiveRegion="polite" className="py-3 text-sm text-foreground-muted">
+          {queueBlockedReason}
+        </Text>
       ) : null}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
         <Text className="py-3 text-sm text-foreground-muted">{editBlockedReason}</Text>
@@ -274,13 +328,18 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         </Text>
       ) : null}
       {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
+        const recovery =
+          run.managedHostRecovery === undefined
+            ? null
+            : managedRecoveryPresentation(run.managedHostRecovery, m);
+        const recoveryLabel = recovery?.reason ?? recovery?.status;
         const controls = resolveThreadQueueRowControls({
           busy: busyRunId !== null,
-          // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
-          canPromoteToSteer:
-            (workflow?.canPromoteToSteer ?? false) &&
-            (run.freshContext !== true || workflow?.promoteSkipsCompaction === true),
+          canPromoteToSteer: workflow?.canPromoteToSteer ?? false,
           canSendNow: workflow?.canSendNow ?? false,
+          freshContext: run.freshContext === true,
+          promoteSkipsCompaction: workflow?.promoteSkipsCompaction === true,
+          queueBlockedReason,
           editBlocked: editBlockedReason !== null,
           isEditing: editing?.runId === run.id,
           isGuestMessage: context?.guest !== undefined,
@@ -304,7 +363,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                   shouldOpenOnLongPress
                   style={{ flex: 1 }}
                   actions={[
-                    ...(workflow?.canPromoteToSteer || workflow?.canSendNow
+                    ...(controls.showSendAction
                       ? [
                           {
                             id: "steer",
@@ -332,7 +391,9 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                 >
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={title}
+                    accessibilityLabel={
+                      recoveryLabel === undefined ? title : `${title}. ${recoveryLabel}`
+                    }
                     accessibilityHint={
                       controls.canEdit
                         ? gt("Opens this message in the composer for editing")
@@ -366,6 +427,10 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                         )}
                         {title}
                       </Text>
+                      {recoveryLabel === undefined ||
+                      recoveryLabel === (heldQueue?.reason ?? queueBlockedReason) ? null : (
+                        <Text className="text-xs text-foreground-muted">{recoveryLabel}</Text>
+                      )}
                     </View>
                     {controls.isEditing ? (
                       <Text className="shrink-0 text-2xs uppercase tracking-wide text-primary">
@@ -376,13 +441,14 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                     ) : null}
                   </Pressable>
                 </Menu>
-                {workflow?.canPromoteToSteer || workflow?.canSendNow ? (
+                {controls.showSendAction ? (
                   // Outside the edit row and full row height, so a near miss never opens the editor.
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={gt("Send now, queued message {number}", {
                       number: index + 1,
                     })}
+                    accessibilityHint={queueBlockedReason ?? undefined}
                     disabled={!controls.canSend}
                     onPress={() => void act(run.id, "steer")}
                     className="shrink-0 justify-center self-stretch pl-4 active:opacity-70 disabled:opacity-40"

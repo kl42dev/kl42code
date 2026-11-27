@@ -1,0 +1,813 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "904d0d9e-3082-4865-abff-ba38078e3557",
+  "prevIds": ["a3bb25c7-6a5e-4b7c-8fc4-205cb8944826", "4a3b409a-6315-41e4-bd97-a2659709bf35"],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_connect_team_members"],
+      "writes": [
+        "s|tbl|public.ws_connect_team_members",
+        "n|tbl|public.ws_connect_team_members",
+        "e|tbl|public.ws_connect_team_members",
+        "n|rel|public.ws_connect_team_members",
+        "n|type|public.ws_connect_team_members",
+        "n|rel|public.ws_connect_team_members_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_connect_teams"],
+      "writes": [
+        "s|tbl|public.ws_connect_teams",
+        "n|tbl|public.ws_connect_teams",
+        "e|tbl|public.ws_connect_teams",
+        "n|rel|public.ws_connect_teams",
+        "n|type|public.ws_connect_teams",
+        "n|rel|public.ws_connect_teams_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_team_host_enrollment_teams"],
+      "writes": [
+        "s|tbl|public.ws_team_host_enrollment_teams",
+        "n|tbl|public.ws_team_host_enrollment_teams",
+        "e|tbl|public.ws_team_host_enrollment_teams",
+        "n|rel|public.ws_team_host_enrollment_teams",
+        "n|type|public.ws_team_host_enrollment_teams",
+        "n|rel|public.ws_team_host_enrollment_teams_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "drop_fk",
+      "statementTarget": ["table", "public", "ws_team_host_grants"],
+      "writes": [
+        "s|fk|public.ws_team_host_grants.ws_team_host_grants_zEMVIaMnkwK1_fkey",
+        "n|fk|public.ws_team_host_grants.ws_team_host_grants_zEMVIaMnkwK1_fkey",
+        "e|fk|public.ws_team_host_grants.ws_team_host_grants_zEMVIaMnkwK1_fkey",
+        "n|con|public.ws_team_host_grants.ws_team_host_grants_zEMVIaMnkwK1_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_grants",
+        "n|sch|public",
+        "e|col|public.ws_team_host_grants.enrollment_id"
+      ]
+    },
+    {
+      "statementType": "drop_table",
+      "statementTarget": ["table", "public", "ws_team_host_team"],
+      "writes": [
+        "s|tbl|public.ws_team_host_team",
+        "n|tbl|public.ws_team_host_team",
+        "e|tbl|public.ws_team_host_team",
+        "n|rel|public.ws_team_host_team",
+        "n|type|public.ws_team_host_team"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "ws_connect_users", "legacy_team_join_on_enable"],
+      "writes": [
+        "s|col|public.ws_connect_users.legacy_team_join_on_enable",
+        "n|col|public.ws_connect_users.legacy_team_join_on_enable",
+        "e|col|public.ws_connect_users.legacy_team_join_on_enable"
+      ],
+      "reads": ["n|tbl|public.ws_connect_users", "n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "ws_team_host_enrollments", "anchor_team_id"],
+      "writes": [
+        "s|col|public.ws_team_host_enrollments.anchor_team_id",
+        "n|col|public.ws_team_host_enrollments.anchor_team_id",
+        "e|col|public.ws_team_host_enrollments.anchor_team_id"
+      ],
+      "reads": ["n|tbl|public.ws_team_host_enrollments", "n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "ws_team_host_grants", "team_id"],
+      "writes": [
+        "s|col|public.ws_team_host_grants.team_id",
+        "n|col|public.ws_team_host_grants.team_id",
+        "e|col|public.ws_team_host_grants.team_id"
+      ],
+      "reads": ["n|tbl|public.ws_team_host_grants", "n|sch|public"]
+    },
+    {
+      "statementType": "alter_pk",
+      "statementTarget": ["table", "public", "ws_team_host_grants"],
+      "writes": ["s|pk|public.ws_team_host_grants"],
+      "reads": [
+        "n|tbl|public.ws_team_host_grants",
+        "n|sch|public",
+        "n|col|public.ws_team_host_grants.enrollment_id",
+        "n|col|public.ws_team_host_grants.team_id",
+        "n|col|public.ws_team_host_grants.account_id"
+      ],
+      "sharedWrites": ["e|uniqueness|public.ws_team_host_grants.account_id.enrollment_id"],
+      "sqlHash": "648da4fb545e2c36"
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_connect_team_members",
+        "ws_connect_team_members_user"
+      ],
+      "writes": [
+        "s|idx|public.ws_connect_team_members_user",
+        "n|idx|public.ws_connect_team_members_user",
+        "e|idx|public.ws_connect_team_members_user",
+        "n|rel|public.ws_connect_team_members_user"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_team_members",
+        "n|sch|public",
+        "n|col|public.ws_connect_team_members.user_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "public", "ws_connect_teams", "ws_connect_teams_legacy_default"],
+      "writes": [
+        "s|idx|public.ws_connect_teams_legacy_default",
+        "n|idx|public.ws_connect_teams_legacy_default",
+        "e|idx|public.ws_connect_teams_legacy_default",
+        "n|rel|public.ws_connect_teams_legacy_default"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_teams",
+        "n|sch|public",
+        "n|col|public.ws_connect_teams.legacy_default"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_team_host_enrollment_teams",
+        "ws_team_host_enrollment_teams_team"
+      ],
+      "writes": [
+        "s|idx|public.ws_team_host_enrollment_teams_team",
+        "n|idx|public.ws_team_host_enrollment_teams_team",
+        "e|idx|public.ws_team_host_enrollment_teams_team",
+        "n|rel|public.ws_team_host_enrollment_teams_team"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_enrollment_teams",
+        "n|sch|public",
+        "n|col|public.ws_team_host_enrollment_teams.team_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_team_host_enrollments",
+        "ws_team_host_enrollments_anchor_team"
+      ],
+      "writes": [
+        "s|idx|public.ws_team_host_enrollments_anchor_team",
+        "n|idx|public.ws_team_host_enrollments_anchor_team",
+        "e|idx|public.ws_team_host_enrollments_anchor_team",
+        "n|rel|public.ws_team_host_enrollments_anchor_team"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_enrollments",
+        "n|sch|public",
+        "n|col|public.ws_team_host_enrollments.anchor_team_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_connect_team_members"],
+      "writes": [
+        "s|fk|public.ws_connect_team_members.ws_connect_team_members_team_id_ws_connect_teams_id_fkey",
+        "n|fk|public.ws_connect_team_members.ws_connect_team_members_team_id_ws_connect_teams_id_fkey",
+        "e|fk|public.ws_connect_team_members.ws_connect_team_members_team_id_ws_connect_teams_id_fkey",
+        "n|con|public.ws_connect_team_members.ws_connect_team_members_team_id_ws_connect_teams_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_team_members",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_teams",
+        "n|sch|public",
+        "n|col|public.ws_connect_team_members.team_id",
+        "n|col|public.ws_connect_teams.id",
+        "e|uniqueness|public.ws_connect_teams.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_connect_team_members"],
+      "writes": [
+        "s|fk|public.ws_connect_team_members.ws_connect_team_members_user_id_ws_connect_users_user_id_fkey",
+        "n|fk|public.ws_connect_team_members.ws_connect_team_members_user_id_ws_connect_users_user_id_fkey",
+        "e|fk|public.ws_connect_team_members.ws_connect_team_members_user_id_ws_connect_users_user_id_fkey",
+        "n|con|public.ws_connect_team_members.ws_connect_team_members_user_id_ws_connect_users_user_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_team_members",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "n|col|public.ws_connect_team_members.user_id",
+        "n|col|public.ws_connect_users.user_id",
+        "e|uniqueness|public.ws_connect_users.user_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_team_host_enrollment_teams"],
+      "writes": [
+        "s|fk|public.ws_team_host_enrollment_teams.ws_team_host_enrollment_teams_oscJKF0K8a6L_fkey",
+        "n|fk|public.ws_team_host_enrollment_teams.ws_team_host_enrollment_teams_oscJKF0K8a6L_fkey",
+        "e|fk|public.ws_team_host_enrollment_teams.ws_team_host_enrollment_teams_oscJKF0K8a6L_fkey",
+        "n|con|public.ws_team_host_enrollment_teams.ws_team_host_enrollment_teams_oscJKF0K8a6L_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_enrollment_teams",
+        "n|sch|public",
+        "n|tbl|public.ws_team_host_enrollments",
+        "n|sch|public",
+        "n|col|public.ws_team_host_enrollment_teams.enrollment_id",
+        "n|col|public.ws_team_host_enrollments.enrollment_id",
+        "e|uniqueness|public.ws_team_host_enrollments.enrollment_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_team_host_enrollment_teams"],
+      "writes": [
+        "s|fk|public.ws_team_host_enrollment_teams.ws_team_host_enrollment_teams_team_id_ws_connect_teams_id_fkey",
+        "n|fk|public.ws_team_host_enrollment_teams.ws_team_host_enrollment_teams_team_id_ws_connect_teams_id_fkey",
+        "e|fk|public.ws_team_host_enrollment_teams.ws_team_host_enrollment_teams_team_id_ws_connect_teams_id_fkey",
+        "n|con|public.ws_team_host_enrollment_teams.ws_team_host_enrollment_teams_team_id_ws_connect_teams_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_enrollment_teams",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_teams",
+        "n|sch|public",
+        "n|col|public.ws_team_host_enrollment_teams.team_id",
+        "n|col|public.ws_connect_teams.id",
+        "e|uniqueness|public.ws_connect_teams.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_team_host_enrollments"],
+      "writes": [
+        "s|fk|public.ws_team_host_enrollments.ws_team_host_enrollments_w8puL2aJxiiQ_fkey",
+        "n|fk|public.ws_team_host_enrollments.ws_team_host_enrollments_w8puL2aJxiiQ_fkey",
+        "e|fk|public.ws_team_host_enrollments.ws_team_host_enrollments_w8puL2aJxiiQ_fkey",
+        "n|con|public.ws_team_host_enrollments.ws_team_host_enrollments_w8puL2aJxiiQ_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_enrollments",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_teams",
+        "n|sch|public",
+        "n|col|public.ws_team_host_enrollments.anchor_team_id",
+        "n|col|public.ws_connect_teams.id",
+        "e|uniqueness|public.ws_connect_teams.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_team_host_grants"],
+      "writes": [
+        "s|fk|public.ws_team_host_grants.ws_team_host_grants_0DfbbGrW2uxB_fkey",
+        "n|fk|public.ws_team_host_grants.ws_team_host_grants_0DfbbGrW2uxB_fkey",
+        "e|fk|public.ws_team_host_grants.ws_team_host_grants_0DfbbGrW2uxB_fkey",
+        "n|con|public.ws_team_host_grants.ws_team_host_grants_0DfbbGrW2uxB_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_grants",
+        "n|sch|public",
+        "n|tbl|public.ws_team_host_enrollment_teams",
+        "n|sch|public",
+        "n|col|public.ws_team_host_grants.enrollment_id",
+        "n|col|public.ws_team_host_grants.team_id",
+        "n|col|public.ws_team_host_enrollment_teams.enrollment_id",
+        "n|col|public.ws_team_host_enrollment_teams.team_id",
+        "e|uniqueness|public.ws_team_host_enrollment_teams.enrollment_id.team_id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_connect_team_members",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_connect_teams",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_team_host_enrollment_teams",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_team_members",
+        "name": "team_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_team_members",
+        "name": "user_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_team_members",
+        "name": "role",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_teams",
+        "name": "id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "gen_random_uuid()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_teams",
+        "name": "name",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_teams",
+        "name": "archived_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_teams",
+        "name": "legacy_default",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "legacy_team_join_on_enable",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollment_teams",
+        "name": "enrollment_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollment_teams",
+        "name": "team_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollment_teams",
+        "name": "approval_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "anchor_team_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "team_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_team_members",
+        "name": "ws_connect_team_members_user",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "user_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_teams",
+        "name": "ws_connect_teams_legacy_default",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "legacy_default",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "\"legacy_default\"",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollment_teams",
+        "name": "ws_team_host_enrollment_teams_team",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "team_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "ws_team_host_enrollments_anchor_team",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "anchor_team_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_team_members",
+        "name": "ws_connect_team_members_team_id_ws_connect_teams_id_fkey",
+        "nameExplicit": false,
+        "columns": ["team_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_teams",
+        "columnsTo": ["id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_team_members",
+        "name": "ws_connect_team_members_user_id_ws_connect_users_user_id_fkey",
+        "nameExplicit": false,
+        "columns": ["user_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_users",
+        "columnsTo": ["user_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollment_teams",
+        "name": "ws_team_host_enrollment_teams_oscJKF0K8a6L_fkey",
+        "nameExplicit": false,
+        "columns": ["enrollment_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_team_host_enrollments",
+        "columnsTo": ["enrollment_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollment_teams",
+        "name": "ws_team_host_enrollment_teams_team_id_ws_connect_teams_id_fkey",
+        "nameExplicit": false,
+        "columns": ["team_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_teams",
+        "columnsTo": ["id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "ws_team_host_enrollments_w8puL2aJxiiQ_fkey",
+        "nameExplicit": false,
+        "columns": ["anchor_team_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_teams",
+        "columnsTo": ["id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "ws_team_host_grants_0DfbbGrW2uxB_fkey",
+        "nameExplicit": false,
+        "columns": ["enrollment_id", "team_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_team_host_enrollment_teams",
+        "columnsTo": ["enrollment_id", "team_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_team_members",
+        "name": "ws_connect_team_members_pkey",
+        "columns": ["team_id", "user_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollment_teams",
+        "name": "ws_team_host_enrollment_teams_pkey",
+        "columns": ["enrollment_id", "team_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_teams",
+        "name": "ws_connect_teams_pkey",
+        "columns": ["id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_team_members",
+        "name": "ws_connect_team_members_role",
+        "value": "\"role\" IN ('admin', 'member')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "drop",
+      "key": "tables\u0000[\"public\",\"ws_team_host_team\"]"
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"ws_team_host_team\",\"singleton\"]"
+    },
+    {
+      "op": "drop",
+      "key": "columns\u0000[\"public\",\"ws_team_host_team\",\"team_id\"]"
+    },
+    {
+      "op": "drop",
+      "key": "fks\u0000[\"public\",\"ws_team_host_grants\",\"ws_team_host_grants_zEMVIaMnkwK1_fkey\"]"
+    },
+    {
+      "op": "drop",
+      "key": "pks\u0000[\"public\",\"ws_team_host_team\",\"ws_team_host_team_pkey\"]"
+    },
+    {
+      "op": "drop",
+      "key": "checks\u0000[\"public\",\"ws_team_host_team\",\"ws_team_host_team_singleton\"]"
+    },
+    {
+      "op": "alter",
+      "key": "pks\u0000[\"public\",\"ws_team_host_grants\",\"ws_team_host_grants_pkey\"]",
+      "set": {
+        "columns": ["enrollment_id", "team_id", "account_id"]
+      }
+    }
+  ]
+}

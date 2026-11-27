@@ -77,6 +77,36 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
+it.effect.each([false, true])("maps Pi Durable resources only when bundled (%s)", (bundled) =>
+  Effect.gen(function* () {
+    const config = yield* createBuildConfig(
+      "mac",
+      "dir",
+      "0.1.12-nightly.20261121.ws-900011.1",
+      false,
+      false,
+      undefined,
+      undefined,
+      false,
+      "arm64",
+      bundled,
+    );
+    const resource = {
+      from: "apps/desktop/prod-resources",
+      to: ".",
+      filter: ["pi-durable/**/*"],
+    };
+    const resources = config.extraResources as ReadonlyArray<unknown>;
+    if (bundled) {
+      assert.deepInclude(resources, resource);
+      assert.deepPropertyVal(config.mac, "signIgnore", ["/Contents/Resources/pi-durable/"]);
+    } else {
+      assert.notDeepInclude(resources, resource);
+      assert.notProperty(config.mac, "signIgnore");
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 const encodeModuleUrl = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
 const decodePackageVersion = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ version: Schema.String })),

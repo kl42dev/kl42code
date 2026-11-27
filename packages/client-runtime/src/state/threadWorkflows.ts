@@ -1,14 +1,26 @@
 import {
   type ChatAttachment,
   isCompactionCommandMessage,
+  type ManagedProviderHost,
+  type ManagedProviderRunRecovery,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ProviderCapabilities,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
+import {
+  isManagedHostHoldUnresolved,
+  managedHostQueueHeldUntilRecoveryFinishesDescription,
+  managedHostQueueHeldUntilRecoveryResolvedDescription,
+  managedHostQueueReleaseDescription,
+  managedHostUnresolvedHoldDetail,
+  managedRecoveryPresentation,
+} from "../managedProviderHost.ts";
 import type { ThreadStructure } from "./models.ts";
+import { selectThreadQueueActionAvailability } from "./threadExecution.ts";
 
 type Projection = ThreadStructure;
 type Run = Projection["runs"][number];
@@ -37,14 +49,121 @@ export interface ThreadQueueWorkflowState {
   readonly activeRun: Run | null;
   readonly queuedRuns: ReadonlyArray<QueuedThreadRun>;
   readonly isHeld: boolean;
+  readonly canResumeQueue: boolean;
   readonly canPromoteToSteer: boolean;
   /** The active run is a compaction, so promoting a queued message stops it instead of steering. */
   readonly promoteSkipsCompaction: boolean;
   readonly canSendNow: boolean;
+  /** Unresolved managed-host recovery blocking queue dispatch, steering, or resume. */
+  readonly queueActionBlockedRecovery: ManagedProviderRunRecovery | null;
+  /** Applicable unresolved managed host blocking queue dispatch, steering, or resume. */
+  readonly queueActionBlockedHost?: ManagedProviderHost | null;
+}
+
+export interface HeldThreadQueuePresentation {
+  readonly reason: string;
+  readonly release: string;
+}
+
+/**
+ * Finds the managed host whose authoritative hold applies to a thread's held queued run.
+ * Conservative: ties host evidence strictly to a held queued run for that provider instance,
+ * leaving unrelated threads and non-managed rows generic until per-thread evidence arrives.
+ */
+export function findHeldManagedHost(
+  projection: Pick<Projection, "runs"> | null | undefined,
+  providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "managedHost">> | null | undefined,
+): ManagedProviderHost | null {
+  if (projection == null || providers == null || providers.length === 0) return null;
+  const heldRuns = projection.runs.filter(
+    (run) => run.status === "queued" && run.queueHeld === true,
+  );
+  if (heldRuns.length === 0) return null;
+  const heldHosts = new Map<string, ManagedProviderHost>();
+  for (const provider of providers) {
+    if (provider.managedHost?.queueHeld === true) {
+      heldHosts.set(provider.instanceId, provider.managedHost);
+    }
+  }
+  if (heldHosts.size === 0) return null;
+  let matched: ManagedProviderHost | null = null;
+  for (const run of heldRuns) {
+    const host = heldHosts.get(run.providerInstanceId);
+    if (host === undefined) continue;
+    if (isManagedHostHoldUnresolved(host)) return host;
+    matched ??= host;
+  }
+  return matched;
+}
+
+/**
+ * Explains why a managed-host held queue is held and what releases it across web and mobile.
+ * Returns null without authoritative managed-host hold context from the server.
+ */
+export function presentHeldThreadQueue(
+  workflow:
+    | (Pick<ThreadQueueWorkflowState, "isHeld" | "queueActionBlockedRecovery" | "queuedRuns"> & {
+        readonly queueActionBlockedHost?: ManagedProviderHost | null;
+      })
+    | null
+    | undefined,
+  resolve: MFunctionType = mFallback,
+  heldManagedHost?: ManagedProviderHost | null,
+): HeldThreadQueuePresentation | null {
+  if (workflow == null || !workflow.isHeld) return null;
+  if (workflow.queueActionBlockedRecovery !== null) {
+    const recovery = workflow.queueActionBlockedRecovery;
+    const detail = managedRecoveryPresentation(recovery, resolve);
+    return {
+      reason: detail.reason ?? detail.status,
+      release: resolve(
+        recovery.state === "blocked"
+          ? managedHostQueueHeldUntilRecoveryResolvedDescription
+          : managedHostQueueHeldUntilRecoveryFinishesDescription,
+      ),
+    };
+  }
+  const unresolvedHost = managedHostUnresolvedHoldDetail(
+    workflow.queueActionBlockedHost ?? heldManagedHost,
+    resolve,
+  );
+  if (unresolvedHost !== null) {
+    return unresolvedHost;
+  }
+  const heldRecovery = workflow.queuedRuns.find(
+    ({ run }) => run.queueHeld === true && run.managedHostRecovery !== undefined,
+  )?.run.managedHostRecovery;
+  if (heldRecovery !== undefined) {
+    const detail = managedRecoveryPresentation(heldRecovery, resolve);
+    return {
+      reason: detail.reason ?? detail.status,
+      release: resolve(managedHostQueueReleaseDescription),
+    };
+  }
+  if (heldManagedHost?.queueHeld === true) {
+    return {
+      reason: resolve(msg("Queue held after Stop")),
+      release: resolve(managedHostQueueReleaseDescription),
+    };
+  }
+  return null;
 }
 
 export function resolveActiveThreadRun(projection: Pick<Projection, "runs">): Run | null {
   return projection.runs.findLast((run) => ACTIVE_RUN_STATUSES.has(run.status)) ?? null;
+}
+
+export function hasRunningProviderTurn(
+  projection: Pick<Projection, "providerTurns">,
+  run: Run | null,
+): boolean {
+  return (
+    run?.status === "running" &&
+    run.activeAttemptId !== null &&
+    projection.providerTurns.some(
+      (turn) => turn.runAttemptId === run.activeAttemptId && turn.status === "running",
+    )
+  );
 }
 
 /**
@@ -143,6 +262,7 @@ export function getUserQueuedThreadRuns(
 export function deriveThreadQueueWorkflowState(
   projection: Projection,
   resolve: MFunctionType = mFallback,
+  heldManagedHost?: ManagedProviderHost | null,
 ): ThreadQueueWorkflowState {
   const activeRun = resolveActiveThreadRun(projection);
   const session = resolveThreadProviderSession(projection);
@@ -152,12 +272,6 @@ export function deriveThreadQueueWorkflowState(
   );
   const promoteSkipsCompaction =
     activeMessage !== undefined && isCompactionCommandMessage(activeMessage);
-  const hasSteerableProviderTurn =
-    activeRun?.status === "running" &&
-    activeRun.activeAttemptId !== null &&
-    projection.providerTurns.some(
-      (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
-    );
   const queuedRuns = copySorted(
     getUserQueuedThreadRuns(projection),
     (left, right) =>
@@ -176,24 +290,29 @@ export function deriveThreadQueueWorkflowState(
     };
   });
 
+  const queueAvailability = selectThreadQueueActionAvailability(projection, heldManagedHost);
+  const isHeld = projection.runs.some((run) => run.status === "queued" && run.queueHeld === true);
+  const threadOpen = projection.thread.archivedAt == null && projection.thread.deletedAt == null;
+
   return {
     activeRun,
     queuedRuns,
-    isHeld: projection.runs.some((run) => run.status === "queued" && run.queueHeld === true),
-    canSendNow:
-      activeRun === null &&
-      projection.thread.archivedAt == null &&
-      projection.thread.deletedAt == null,
+    isHeld,
+    canResumeQueue: isHeld && queueAvailability.allowed,
+    canSendNow: activeRun === null && queueAvailability.allowed && threadOpen,
     canPromoteToSteer:
-      promoteSkipsCompaction ||
-      ((activeRun?.status === "preparing" || activeRun?.status === "starting") &&
-        (capabilities === undefined ||
-          capabilities.supportsActiveSteering ||
-          capabilities.supportsSteeringByInterruptRestart)) ||
-      (hasSteerableProviderTurn &&
-        (capabilities?.supportsActiveSteering === true ||
-          capabilities?.supportsSteeringByInterruptRestart === true)),
+      queueAvailability.allowed &&
+      (promoteSkipsCompaction ||
+        ((activeRun?.status === "preparing" || activeRun?.status === "starting") &&
+          (capabilities === undefined ||
+            capabilities.supportsActiveSteering ||
+            capabilities.supportsSteeringByInterruptRestart)) ||
+        (hasRunningProviderTurn(projection, activeRun) &&
+          (capabilities?.supportsActiveSteering === true ||
+            capabilities?.supportsSteeringByInterruptRestart === true))),
     promoteSkipsCompaction,
+    queueActionBlockedRecovery: queueAvailability.recovery,
+    queueActionBlockedHost: queueAvailability.host,
   };
 }
 

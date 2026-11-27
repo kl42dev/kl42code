@@ -565,11 +565,47 @@ describe("UsageService", () => {
               ),
           }),
         );
+        const priceTurn = (usageSpeed: "standard" | "ultrafast" | null) =>
+          service.priceTurn({
+            driver: ProviderDriverKind.make("codex"),
+            turn: {
+              model: "gpt-6-astra",
+              turnTokenUsage: {
+                usageScope: "main_agent",
+                usageStatus: "complete",
+                hasSubagents: false,
+                inputTokens: 0,
+                outputTokens: 1,
+              },
+            },
+            selection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-6-astra",
+              options: [{ id: "serviceTier", value: "priority" }],
+            },
+            usageSpeed,
+          });
         const initialPricing = yield* service.refreshRates;
+        assert.deepEqual(yield* priceTurn("standard"), {
+          amount: 1,
+          currency: "USD",
+          source: "modelPriced",
+        });
+        assert.deepEqual(yield* priceTurn("ultrafast"), {
+          amount: 4,
+          currency: "USD",
+          source: "modelPriced",
+        });
+        assert.isUndefined(yield* priceTurn(null));
         yield* TestClock.adjust(61_000);
         const pending = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
         yield* Deferred.await(resolving);
         yield* service.refreshRates;
+        assert.deepEqual(yield* priceTurn("standard"), {
+          amount: 2,
+          currency: "USD",
+          source: "modelPriced",
+        });
         yield* Deferred.succeed(release, undefined);
         const original = yield* Fiber.join(pending);
         assert.strictEqual(original.buckets[0]?.costUsd, 1);
@@ -583,12 +619,21 @@ describe("UsageService", () => {
             prefix: "concurrent-rates",
             home,
             settings,
-            ratesResponse: () =>
-              Effect.succeed(
+            ratesResponse: () => {
+              const standard = ++rate;
+              return Effect.succeed(
                 Response.json({
-                  "gpt-6-astra": { input_cost_per_token: 0, output_cost_per_token: ++rate },
+                  "gpt-6-astra": {
+                    input_cost_per_token: 0,
+                    output_cost_per_token: standard,
+                    input_cost_per_token_priority: 0,
+                    output_cost_per_token_priority: standard * 2,
+                    input_cost_per_token_ultrafast: 0,
+                    output_cost_per_token_ultrafast: standard * 4,
+                  },
                 }),
-              ),
+              );
+            },
           }),
         ),
       );

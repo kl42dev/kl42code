@@ -1,4 +1,4 @@
-import { requestGuarded, runStreamGuarded } from "../rpc/client.ts";
+import { requestGuarded, RpcPermissionGuard, runStreamGuarded } from "../rpc/client.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Option from "effect/Option";
@@ -19,13 +19,21 @@ import {
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   AuthSourceControlWriteScope,
+  CommandId,
   ThreadId,
   EnvironmentId,
+  NodeId,
+  RunId,
+  resolveThreadTaskPermission,
+  type ApplyThreadTaskActionInputV1,
+  type ApplyThreadTaskActionResultV1,
+  type ServerConfig,
   ORCHESTRATION_V2_WS_METHODS,
   ScheduledTaskId,
   WS_METHODS,
   type AuthSessionState,
   type PeerLinkSummary,
+  type ThreadContextPolicy,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -35,18 +43,37 @@ import * as Layer from "effect/Layer";
 import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { createCommandPermissions } from "./commandPermissions.ts";
-import { createEnvironmentRpcCommand, runAtomCommand } from "./runtime.ts";
-import { AVAILABLE_CONNECTION_STATE, BearerConnectionTarget } from "../connection/model.ts";
+import {
+  createEnvironmentRpcCommand,
+  createThreadTaskActionCommand,
+  runAtomCommand,
+} from "./runtime.ts";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  BearerConnectionTarget,
+  ConnectionBlockedError,
+  type PreparedConnection,
+  type TeamHostConnectionTarget,
+  type TeamHostHttpAuthorization,
+} from "../connection/model.ts";
+import { TEAM_HOST_PERMISSIONS, TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
 import {
   linkedEnvironmentTransferFailureMessage,
   createPeerLinkEnvironmentAtoms,
 } from "./peerLinks.ts";
 
 vi.mock("./session.ts", () => ({
-  createEnvironmentSessionAtoms: () => ({ sessionStateAtom: sessions }),
+  createEnvironmentSessionAtoms: () => ({
+    sessionStateAtom: sessions,
+    socketSessionStateAtom: socketSessions,
+  }),
 }));
 const sessions = Atom.family((_id: EnvironmentId) =>
   Atom.make<AsyncResult.AsyncResult<AuthSessionState, string>>(AsyncResult.initial()),
+);
+type SocketSessionState = { readonly socket: RpcSession; readonly session: AuthSessionState };
+const socketSessions = Atom.family((_id: EnvironmentId) =>
+  Atom.make<AsyncResult.AsyncResult<SocketSessionState, string>>(AsyncResult.initial()),
 );
 const env = EnvironmentId.make("target");
 const other = EnvironmentId.make("other");
@@ -75,6 +102,51 @@ const setup = Effect.gen(function* () {
 });
 
 describe("command permissions", () => {
+  it.effect.each([
+    { mode: "providerDefaults" },
+    null,
+  ] satisfies ReadonlyArray<ThreadContextPolicy | null>)(
+    "requires the destination operate grant for a policy edit with %j",
+    (contextPolicy) =>
+      Effect.gen(function* () {
+        const registry = yield* setup;
+        const dispatch = createCommandPermissions(
+          runtime,
+          ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+        );
+        const threadId = ThreadId.make("thread");
+        const commandId = CommandId.make("policy-edit");
+        const input = {
+          type: "thread.context-policy.set",
+          threadId,
+          commandId,
+          contextPolicy,
+        } as const;
+        const visit = {
+          type: "thread.visit",
+          threadId,
+          commandId,
+          visitedAt: "2026-11-24T12:00:00Z",
+        } as const;
+        registry.set(sessions(env), AsyncResult.success(grant(true)));
+        registry.set(
+          sessions(other),
+          AsyncResult.success({
+            ...grant(false),
+            scopes: [AuthOrchestrationReadScope],
+            permissions: [AuthOrchestrationReadScope],
+          }),
+        );
+        expect(registry.get(dispatch.permissionAtom(env, input))).toBe(true);
+        expect(registry.get(dispatch.permissionAtom(other, input))).toBe(false);
+        yield* dispatch.authorize(registry, env, input);
+        expect(yield* dispatch.authorize(registry, other, input).pipe(Effect.flip)).toMatchObject({
+          requiredPermission: AuthOrchestrationOperateScope,
+        });
+        yield* dispatch.authorize(registry, other, visit);
+      }),
+  );
+
   it.effect.each([
     WS_METHODS.serverRefreshProviders,
     WS_METHODS.serverReadProviderInventory,
@@ -327,10 +399,13 @@ describe("command permissions", () => {
 });
 
 it.effect.each([
+  { method: WS_METHODS.activePromptsListSkills, scope: AuthOrchestrationReadScope },
   { method: WS_METHODS.activePromptsReadSkill, scope: AuthFilesystemReadScope },
   { method: WS_METHODS.activePromptsWriteSkill, scope: AuthFilesystemWriteScope },
   { method: WS_METHODS.activePromptsCreateSkill, scope: AuthFilesystemWriteScope },
   { method: WS_METHODS.activePromptsDeleteSkill, scope: AuthFilesystemWriteScope },
+  { method: WS_METHODS.threadInstructionsRead, scope: AuthOrchestrationReadScope },
+  { method: WS_METHODS.threadContextFilesList, scope: AuthOrchestrationReadScope },
 ])("requires $scope on the destination for $method", ({ method, scope }) =>
   Effect.gen(function* () {
     const registry = yield* setup;
@@ -686,6 +761,8 @@ it.effect("rejects protected unary and streamed RPCs outside a guarded command",
     let writes = 0;
     const session = {
       client: {
+        [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: () =>
+          Effect.sync(() => ({ sequence: ++writes })),
         [WS_METHODS.scheduledTasksDelete]: () =>
           Effect.sync(() => {
             writes++;
@@ -707,6 +784,13 @@ it.effect("rejects protected unary and streamed RPCs outside a guarded command",
       id: ScheduledTaskId.make("task"),
     }).pipe(Effect.provideService(EnvironmentSupervisor, supervisor), Effect.flip);
     expect(unary._tag).toBe("EnvironmentAuthorizationError");
+    const policyEdit = yield* requestGuarded(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
+      type: "thread.context-policy.set",
+      commandId: CommandId.make("policy-without-guard"),
+      threadId: ThreadId.make("thread"),
+      contextPolicy: null,
+    }).pipe(Effect.provideService(EnvironmentSupervisor, supervisor), Effect.flip);
+    expect(policyEdit._tag).toBe("EnvironmentAuthorizationError");
     const streamed = yield* runStreamGuarded(WS_METHODS.gitRunStackedAction, {
       actionId: "test-action",
       cwd: "/repo",
@@ -739,7 +823,15 @@ it.effect.each([
   },
   { method: WS_METHODS.libraryInspectSource, required: [AuthSettingsWriteScope] },
   { method: WS_METHODS.libraryImportSource, required: [AuthSettingsWriteScope] },
-])("checks distinct Library grants on the destination for $method", ({ method, required }) =>
+  {
+    method: WS_METHODS.serverStopProviderHost,
+    required: [AuthProvidersManageScope, AuthOrchestrationOperateScope],
+  },
+  {
+    method: WS_METHODS.serverRetryProviderHostRecovery,
+    required: [AuthProvidersManageScope, AuthOrchestrationOperateScope],
+  },
+])("checks grants on the destination for $method", ({ method, required }) =>
   Effect.gen(function* () {
     const registry = yield* setup;
     const command = createCommandPermissions(runtime, method);
@@ -767,3 +859,509 @@ it.effect.each([
     }
   }),
 );
+
+describe("Tasks command permissions", () => {
+  const taskTag = ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction;
+  const remove = {
+    threadId: ThreadId.make("thread"),
+    requestId: "283dc130-a7b7-4d31-a853-5b754e4f353e",
+    selection: {
+      kind: "row",
+      action: "removeQueued",
+      locator: { kind: "run", runId: RunId.make("run") },
+      expectedGeneration: "1".repeat(64),
+    },
+  } satisfies ApplyThreadTaskActionInputV1;
+  const pause = {
+    ...remove,
+    selection: {
+      kind: "row",
+      action: "pauseSchedule",
+      locator: { kind: "schedule", scheduleId: ScheduledTaskId.make("schedule") },
+      expectedGeneration: "2".repeat(64),
+    },
+  } satisfies ApplyThreadTaskActionInputV1;
+
+  it.each([
+    { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: false },
+    { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: false },
+    { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: true },
+    { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: true },
+  ] as const)(
+    "uses the shared aggregate gate for $stopAllQueuePolicy/$allowTrustedOperatorTasksStopAll",
+    (policy) => {
+      expect(resolveThreadTaskPermission("ordinary", "all", policy)).toEqual({
+        kind: "all",
+        queuePolicy: policy.stopAllQueuePolicy,
+      });
+      expect(resolveThreadTaskPermission("trusted-operator", "all", policy)).toEqual(
+        policy.allowTrustedOperatorTasksStopAll ? { kind: "all", queuePolicy: "hold" } : null,
+      );
+    },
+  );
+
+  it.effect.each([true, false])(
+    "uses the live destination and action class with support %s",
+    (advertised) =>
+      Effect.gen(function* () {
+        const registry = yield* setup;
+        const target = new BearerConnectionTarget({
+          environmentId: env,
+          label: "target",
+          connectionId: "tasks",
+        });
+        const socket = {
+          initialConfig: Effect.succeed({
+            environment: { capabilities: advertised ? { threadTaskActionsV1: true } : {} },
+          } as ServerConfig),
+        } as unknown as RpcSession;
+        const prepared = { target, httpAuthorization: null } as PreparedConnection;
+        const supervisor = {
+          target,
+          session: yield* SubscriptionRef.make(Option.some(socket)),
+          prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+        } as unknown as EnvironmentSupervisor["Service"];
+        const tasksRuntime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry, {
+            followStream: (
+              _id: EnvironmentId,
+              stream: Stream.Stream<unknown, unknown, EnvironmentSupervisor>,
+            ) => stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+          } as unknown as EnvironmentRegistry["Service"]),
+        );
+        const task = createCommandPermissions(tasksRuntime, taskTag);
+        const ordinary = grant(true);
+        registry.set(socketSessions(env), AsyncResult.success({ socket, session: ordinary }));
+        const removeAtom = task.permissionAtom(env, remove);
+        const pauseAtom = task.permissionAtom(env, pause);
+        expect(task.permissionAtom(env, { ...remove, requestId: "other" })).toBe(removeAtom);
+        expect(pauseAtom).not.toBe(removeAtom);
+        registry.mount(removeAtom);
+        registry.mount(pauseAtom);
+        expect(yield* task.authorize(registry, env, pause).pipe(Effect.isSuccess)).toBe(advertised);
+        expect(registry.get(removeAtom)).toBe(advertised);
+        expect(registry.get(pauseAtom)).toBe(advertised);
+
+        const team = {
+          ...ordinary,
+          teamHost: {
+            enrollmentId: TeamHostEnrollmentId.make("team"),
+            profile: "trusted-operator" as const,
+          },
+        };
+        registry.set(socketSessions(env), AsyncResult.success({ socket, session: team }));
+        expect(yield* task.authorize(registry, env, remove).pipe(Effect.isSuccess)).toBe(
+          advertised,
+        );
+        expect(yield* task.authorize(registry, env, pause).pipe(Effect.isSuccess)).toBe(false);
+        expect(registry.get(pauseAtom)).toBe(false);
+        registry.set(
+          socketSessions(env),
+          AsyncResult.success({
+            socket,
+            session: { ...team, teamHost: { ...team.teamHost, profile: "viewer" } },
+          }),
+        );
+        expect(yield* task.authorize(registry, env, remove).pipe(Effect.isSuccess)).toBe(false);
+        expect(registry.get(removeAtom)).toBe(false);
+        expect(registry.get(task.permissionAtom(env))).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "keeps controls enabled during a same-socket SWR refresh, disables on authority loss, and waits on socket replacement",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* setup;
+        const target = new BearerConnectionTarget({
+          environmentId: env,
+          label: "target",
+          connectionId: "tasks-swr",
+        });
+        const makeSocket = () =>
+          ({
+            initialConfig: Effect.succeed({
+              environment: { capabilities: { threadTaskActionsV1: true } },
+            } as ServerConfig),
+          }) as unknown as RpcSession;
+        const socket1 = makeSocket();
+        const socket2 = makeSocket();
+        const socket3 = makeSocket();
+        const prepared = { target, httpAuthorization: null } as PreparedConnection;
+        const sessionRef = yield* SubscriptionRef.make(Option.some(socket1));
+        const preparedRef = yield* SubscriptionRef.make(Option.some(prepared));
+        const supervisor = {
+          target,
+          session: sessionRef,
+          prepared: preparedRef,
+        } as unknown as EnvironmentSupervisor["Service"];
+        const makeTasksRuntime = () =>
+          Atom.runtime(
+            Layer.succeed(EnvironmentRegistry, {
+              followStream: (
+                _id: EnvironmentId,
+                stream: Stream.Stream<unknown, unknown, EnvironmentSupervisor>,
+              ) => stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+            } as unknown as EnvironmentRegistry["Service"]),
+          );
+
+        const ordinary = grant(true);
+        const firstGrant = AsyncResult.success({ socket: socket1, session: ordinary });
+        // Settled session followed by a routine same-socket SWR refresh.
+        const task = createCommandPermissions(makeTasksRuntime(), taskTag);
+        const removeAtom = task.permissionAtom(env, remove);
+        registry.set(socketSessions(env), firstGrant);
+        registry.mount(removeAtom);
+        yield* task.authorize(registry, env, remove);
+        expect(registry.get(removeAtom)).toBe(true);
+
+        registry.set(socketSessions(env), AsyncResult.waiting(firstGrant));
+        expect(registry.get(removeAtom)).toBe(true);
+        yield* task.authorize(registry, env, remove);
+
+        // First mount while SWR revalidateOnMount is already in flight on the current socket.
+        const firstMount = createCommandPermissions(makeTasksRuntime(), taskTag);
+        const firstMountAtom = firstMount.permissionAtom(env, remove);
+        registry.mount(firstMountAtom);
+        yield* firstMount.authorize(registry, env, remove);
+        expect(registry.get(firstMountAtom)).toBe(true);
+
+        // Real loss of authority disables controls and denies authorize immediately.
+        registry.set(
+          socketSessions(env),
+          AsyncResult.success({
+            socket: socket1,
+            session: { ...ordinary, authenticated: false },
+          }),
+        );
+        expect(registry.get(removeAtom)).toBe(false);
+        expect((yield* task.authorize(registry, env, remove).pipe(Effect.flip))._tag).toBe(
+          "EnvironmentAuthorizationError",
+        );
+        const offlineFailure: AsyncResult.AsyncResult<SocketSessionState, string> =
+          AsyncResult.failure(Cause.fail("offline"));
+        registry.set(socketSessions(env), AsyncResult.waiting(offlineFailure));
+        expect(registry.get(removeAtom)).toBe(false);
+        expect((yield* task.authorize(registry, env, remove).pipe(Effect.flip))._tag).toBe(
+          "EnvironmentAuthorizationError",
+        );
+
+        // Recover on socket1, then replace the socket: cached session must not leak onto socket2.
+        registry.set(socketSessions(env), firstGrant);
+        expect(registry.get(removeAtom)).toBe(true);
+        yield* SubscriptionRef.set(sessionRef, Option.some(socket2));
+        registry.set(socketSessions(env), AsyncResult.waiting(firstGrant));
+        yield* Effect.yieldNow;
+        expect(registry.get(removeAtom)).toBe(false);
+        const deniedAfterReplace = yield* task
+          .authorize(registry, env, remove)
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Effect.yieldNow;
+        expect(deniedAfterReplace.pollUnsafe()).toBeUndefined();
+        const viewer = AsyncResult.success({
+          socket: socket2,
+          session: {
+            ...ordinary,
+            teamHost: {
+              enrollmentId: TeamHostEnrollmentId.make("team"),
+              profile: "viewer" as const,
+            },
+          },
+        });
+        registry.set(socketSessions(env), viewer);
+        expect((yield* Fiber.join(deniedAfterReplace))._tag).toBe("EnvironmentAuthorizationError");
+        expect(registry.get(removeAtom)).toBe(false);
+
+        // Replace again with socket3 and settle with an operating grant.
+        yield* SubscriptionRef.set(sessionRef, Option.some(socket3));
+        registry.set(socketSessions(env), AsyncResult.waiting(viewer));
+        yield* Effect.yieldNow;
+        expect(registry.get(removeAtom)).toBe(false);
+        const allowedAfterReplace = yield* task
+          .authorize(registry, env, remove)
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        expect(allowedAfterReplace.pollUnsafe()).toBeUndefined();
+        registry.set(
+          socketSessions(env),
+          AsyncResult.success({ socket: socket3, session: ordinary }),
+        );
+        yield* Fiber.join(allowedAfterReplace);
+        expect(registry.get(removeAtom)).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "enforces TeamHostConnectionTarget lease permissions, capability gating, and RpcPermissionGuard on Tasks actions",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* setup;
+        const stopAll = {
+          ...remove,
+          selection: { kind: "all", actionSetStamp: "3".repeat(64) },
+        } satisfies ApplyThreadTaskActionInputV1;
+        const unwatch = {
+          ...remove,
+          selection: {
+            kind: "row",
+            action: "unwatch",
+            locator: { kind: "watch", host: "github.com", repository: "org/repo", number: 7 },
+            expectedGeneration: "4".repeat(64),
+          },
+        } satisfies ApplyThreadTaskActionInputV1;
+        const remoteDelegateActions = [
+          "removeQueuedRemoteDelegate",
+          "cancelRemoteDelegateStart",
+          "interruptRemoteDelegatedTurn",
+        ] as const;
+        const remoteDelegates = remoteDelegateActions.map(
+          (action) =>
+            ({
+              ...remove,
+              selection: {
+                kind: "row",
+                action,
+                locator: { kind: "subagent", taskId: NodeId.make("remote-task") },
+                expectedGeneration: "5".repeat(64),
+              },
+            }) satisfies ApplyThreadTaskActionInputV1,
+        );
+
+        const target: TeamHostConnectionTarget = {
+          _tag: "TeamHostConnectionTarget",
+          environmentId: env,
+          label: "team-host",
+          origin: "https://team.example.com",
+          probe: Effect.succeed("answered"),
+          prepare: Effect.die("unused"),
+          deny: () => Effect.void,
+        };
+        const makeLease = (
+          permissions: ReadonlyArray<(typeof TEAM_HOST_PERMISSIONS)["trusted-operator"][number]>,
+          valid: Effect.Effect<void, ConnectionBlockedError> = Effect.void,
+        ): TeamHostHttpAuthorization => ({
+          _tag: "TeamHost",
+          permissions,
+          expiresAtEpochMs: 1_000_000,
+          valid,
+          ended: Effect.never,
+          release: Effect.void,
+          deny: () => Effect.void,
+          request: () => Effect.die("unused"),
+        });
+        const makePrepared = (
+          httpAuthorization: TeamHostHttpAuthorization,
+        ): PreparedConnection => ({
+          environmentId: env,
+          label: target.label,
+          httpBaseUrl: target.origin,
+          socketUrl: "wss://team.example.com/ws",
+          httpAuthorization,
+          target,
+        });
+        const receiptResult = {
+          version: 1,
+          receipt: {
+            operationId: remove.requestId,
+            revision: 1,
+            selectionKind: "row",
+            settled: true,
+            requestedAt: DateTime.makeUnsafe("2026-01-01T10:00:00Z"),
+            totals: {
+              accepted: 0,
+              outstanding: 0,
+              confirmed: 1,
+              ended: 0,
+              refused: 0,
+              unsupported: 0,
+              failed: 0,
+            },
+          },
+        } satisfies ApplyThreadTaskActionResultV1;
+
+        let rpcCalls = 0;
+        const makeSocket = (advertised: boolean) =>
+          ({
+            initialConfig: Effect.succeed({
+              environment: { capabilities: advertised ? { threadTaskActionsV1: true } : {} },
+            } as ServerConfig),
+            client: {
+              [taskTag]: () =>
+                Effect.sync(() => {
+                  rpcCalls += 1;
+                  return receiptResult;
+                }),
+            },
+          }) as unknown as RpcSession;
+
+        const validOperatorLease = makeLease(TEAM_HOST_PERMISSIONS["trusted-operator"]);
+        const expiredOperatorLease = makeLease(
+          TEAM_HOST_PERMISSIONS["trusted-operator"],
+          Effect.fail(
+            new ConnectionBlockedError({ reason: "authentication", detail: "Lease expired." }),
+          ),
+        );
+        const viewerLease = makeLease(TEAM_HOST_PERMISSIONS.viewer);
+
+        const sessionRef = yield* SubscriptionRef.make(Option.some(makeSocket(true)));
+        const preparedRef = yield* SubscriptionRef.make(
+          Option.some(makePrepared(validOperatorLease)),
+        );
+        const supervisor = {
+          target,
+          session: sessionRef,
+          prepared: preparedRef,
+        } as unknown as EnvironmentSupervisor["Service"];
+        const teamRuntime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry, {
+            followStream: (
+              _id: EnvironmentId,
+              stream: Stream.Stream<unknown, unknown, EnvironmentSupervisor>,
+            ) => stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+            run: <A, E>(_id: EnvironmentId, effect: Effect.Effect<A, E, EnvironmentSupervisor>) =>
+              effect.pipe(Effect.provideService(EnvironmentSupervisor, supervisor)),
+          } as unknown as EnvironmentRegistry["Service"]),
+        );
+
+        const task = createCommandPermissions(teamRuntime, taskTag);
+        const command = createThreadTaskActionCommand(teamRuntime);
+        const removeAtom = task.permissionAtom(env, remove);
+        const stopAllAtom = task.permissionAtom(env, stopAll);
+        const pauseAtom = task.permissionAtom(env, pause);
+        const unwatchAtom = task.permissionAtom(env, unwatch);
+        const remoteAtoms = remoteDelegates.map((input) => task.permissionAtom(env, input));
+        for (const atom of [removeAtom, stopAllAtom, pauseAtom, unwatchAtom, ...remoteAtoms]) {
+          registry.mount(atom);
+        }
+
+        // (1) Valid trusted-operator lease with threadTaskActionsV1: true allows removeQueued and all
+        // while denying pauseSchedule, unwatch, and remote delegate actions.
+        yield* task.authorize(registry, env, remove);
+        yield* task.authorize(registry, env, stopAll);
+        expect(registry.get(removeAtom)).toBe(true);
+        expect(registry.get(stopAllAtom)).toBe(true);
+        expect(resolveThreadTaskPermission("trusted-operator", "all")).toEqual({
+          kind: "all",
+          queuePolicy: "hold",
+        });
+        for (const [atom, input] of [
+          [pauseAtom, pause],
+          [unwatchAtom, unwatch],
+          ...remoteAtoms.map((atom, index) => [atom, remoteDelegates[index]!] as const),
+        ] as const) {
+          expect(registry.get(atom)).toBe(false);
+          expect((yield* task.authorize(registry, env, input).pipe(Effect.flip))._tag).toBe(
+            "EnvironmentAuthorizationError",
+          );
+        }
+
+        // (5) Transport guard: requestGuarded(applyThreadTaskAction, ...) must NOT return early
+        // after checking TeamHost lease scopes; it must invoke RpcPermissionGuard.
+        let guardChecks = 0;
+        const withoutGuard = yield* requestGuarded(taskTag, remove).pipe(
+          Effect.provideService(EnvironmentSupervisor, supervisor),
+          Effect.flip,
+        );
+        expect(withoutGuard._tag).toBe("EnvironmentAuthorizationError");
+        expect(rpcCalls).toBe(0);
+
+        const spyGuard = {
+          authorize: (id: EnvironmentId, method: string, payload: unknown) =>
+            Effect.sync(() => {
+              expect(method).toBe(taskTag);
+              guardChecks += 1;
+            }).pipe(Effect.andThen(task.authorize(registry, id, payload))),
+        };
+        yield* requestGuarded(taskTag, remove).pipe(
+          Effect.provideService(EnvironmentSupervisor, supervisor),
+          Effect.provideService(RpcPermissionGuard, spyGuard),
+        );
+        yield* requestGuarded(taskTag, stopAll).pipe(
+          Effect.provideService(EnvironmentSupervisor, supervisor),
+          Effect.provideService(RpcPermissionGuard, spyGuard),
+        );
+        expect(guardChecks).toBe(2);
+        expect(rpcCalls).toBe(2);
+        for (const deniedInput of [pause, unwatch, ...remoteDelegates]) {
+          const denied = yield* requestGuarded(taskTag, deniedInput).pipe(
+            Effect.provideService(EnvironmentSupervisor, supervisor),
+            Effect.provideService(RpcPermissionGuard, spyGuard),
+            Effect.flip,
+          );
+          expect(denied._tag).toBe("EnvironmentAuthorizationError");
+        }
+        expect(guardChecks).toBe(2 + 2 + remoteDelegates.length);
+        expect(rpcCalls).toBe(2);
+
+        // Shared createThreadTaskActionCommand enforces the same TeamHost guard end-to-end.
+        const quiet = { reportFailure: false, reportDefect: false };
+        const allowedViaCommand = yield* Effect.promise(() =>
+          runAtomCommand(registry, command, { environmentId: env, input: stopAll }, quiet),
+        );
+        expect(allowedViaCommand._tag).toBe("Success");
+        expect(rpcCalls).toBe(3);
+        const deniedViaCommand = yield* Effect.promise(() =>
+          runAtomCommand(registry, command, { environmentId: env, input: pause }, quiet),
+        );
+        expect(deniedViaCommand._tag).toBe("Failure");
+        if (deniedViaCommand._tag === "Failure") {
+          expect(
+            Option.getOrUndefined(Cause.findErrorOption(deniedViaCommand.cause)),
+          ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+        }
+        expect(rpcCalls).toBe(3);
+
+        // (2) Expired/invalid lease denies all actions.
+        yield* SubscriptionRef.set(preparedRef, Option.some(makePrepared(expiredOperatorLease)));
+        yield* Effect.yieldNow;
+        expect(registry.get(removeAtom)).toBe(false);
+        expect(registry.get(stopAllAtom)).toBe(false);
+        expect((yield* task.authorize(registry, env, remove).pipe(Effect.flip))._tag).toBe(
+          "EnvironmentAuthorizationError",
+        );
+        expect((yield* task.authorize(registry, env, stopAll).pipe(Effect.flip))._tag).toBe(
+          "EnvironmentAuthorizationError",
+        );
+        expect(
+          (yield* requestGuarded(taskTag, remove).pipe(
+            Effect.provideService(EnvironmentSupervisor, supervisor),
+            Effect.provideService(RpcPermissionGuard, spyGuard),
+            Effect.flip,
+          ))._tag,
+        ).toBe("EnvironmentAuthorizationError");
+
+        // (3) Viewer lease denies all actions.
+        yield* SubscriptionRef.set(preparedRef, Option.some(makePrepared(viewerLease)));
+        yield* Effect.yieldNow;
+        expect(registry.get(removeAtom)).toBe(false);
+        expect(registry.get(stopAllAtom)).toBe(false);
+        expect((yield* task.authorize(registry, env, remove).pipe(Effect.flip))._tag).toBe(
+          "EnvironmentAuthorizationError",
+        );
+        expect((yield* task.authorize(registry, env, stopAll).pipe(Effect.flip))._tag).toBe(
+          "EnvironmentAuthorizationError",
+        );
+
+        // (4) Absent threadTaskActionsV1 capability denies all actions even on a valid operator lease.
+        yield* SubscriptionRef.set(preparedRef, Option.some(makePrepared(validOperatorLease)));
+        yield* SubscriptionRef.set(sessionRef, Option.some(makeSocket(false)));
+        yield* Effect.yieldNow;
+        expect(registry.get(removeAtom)).toBe(false);
+        expect(registry.get(stopAllAtom)).toBe(false);
+        expect((yield* task.authorize(registry, env, remove).pipe(Effect.flip))._tag).toBe(
+          "EnvironmentAuthorizationError",
+        );
+        expect((yield* task.authorize(registry, env, stopAll).pipe(Effect.flip))._tag).toBe(
+          "EnvironmentAuthorizationError",
+        );
+        expect(
+          (yield* requestGuarded(taskTag, stopAll).pipe(
+            Effect.provideService(EnvironmentSupervisor, supervisor),
+            Effect.provideService(RpcPermissionGuard, spyGuard),
+            Effect.flip,
+          ))._tag,
+        ).toBe("EnvironmentAuthorizationError");
+        expect(rpcCalls).toBe(3);
+      }),
+  );
+});

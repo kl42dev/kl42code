@@ -1,6 +1,9 @@
+import { GatewayPreset, GatewayStatus } from "./modelGateway.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AcpRegistryUrlAuthAction } from "./acpRegistry.ts";
+import { ActivePromptManagedSkillKind } from "./activePrompts.ts";
+import { ContextPolicyCapability } from "./contextPolicy.ts";
 import {
   type EnvironmentMachineKind,
   ExecutionEnvironmentDescriptor,
@@ -9,6 +12,7 @@ import {
 import { AuthClientPresentationMetadata, ServerAuthDescriptor } from "./auth.ts";
 import {
   ForwardCompatibleArray,
+  ForwardCompatibleOptional,
   IsoDateTime,
   NonNegativeInt,
   PositiveInt,
@@ -24,6 +28,7 @@ import {
 } from "./keybindings.ts";
 import { EditorId, FileManagerRevealKind, RemoteOpenTarget } from "./editor.ts";
 import { ManagedPolicySummary } from "./managedPolicy.ts";
+import { ManagedProviderHost } from "./managedProviderHost.ts";
 import { ModelCapabilities, ProviderOptionDescriptor } from "./model.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
@@ -75,6 +80,16 @@ export const ServerProviderAuth = Schema.Struct({
 });
 export type ServerProviderAuth = typeof ServerProviderAuth.Type;
 
+const ProviderEndpointStatus = Schema.Struct({
+  source: Schema.Literals(["instance", "harnessHome", "machine", "vendorDefault"]),
+  hostname: TrimmedNonEmptyString,
+  warning: Schema.optionalKey(Schema.Literal("overriddenByWiderSetting")),
+  instanceEndpoint: Schema.optionalKey(
+    Schema.Struct({ host: TrimmedNonEmptyString, hasCredential: Schema.Boolean }),
+  ),
+});
+export type ProviderEndpointStatus = typeof ProviderEndpointStatus.Type;
+
 export const ServerProviderModel = Schema.Struct({
   slug: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
@@ -125,6 +140,7 @@ export const ServerProviderSkill = Schema.Struct({
   description: Schema.optional(TrimmedNonEmptyString),
   path: TrimmedNonEmptyString,
   scope: Schema.optional(TrimmedNonEmptyString),
+  managed: Schema.optionalKey(ActivePromptManagedSkillKind),
   enabled: Schema.Boolean,
   displayName: Schema.optional(TrimmedNonEmptyString),
   shortDescription: Schema.optional(TrimmedNonEmptyString),
@@ -175,6 +191,10 @@ export const ServerProviderWorkspaceSnapshot = Schema.Struct({
   slashCommands: Schema.Array(ServerProviderSlashCommand),
   slashCommandsPending: Schema.optional(Schema.Boolean),
   skills: Schema.Array(ServerProviderSkill),
+  /** This workspace's scan supplied the skills, even if the list is still settling. */
+  skillsObservedInWorkspace: Schema.optional(Schema.Literal(true)),
+  /** The provider published workspace metadata before reading the folder's skills. */
+  skillsPending: Schema.optional(Schema.Literal(true)),
   optionDescriptors: Schema.optional(Schema.Array(ProviderOptionDescriptor)),
   // Absent means the provider's machine `models`, which keeps most snapshots small.
   models: Schema.optional(Schema.Array(ServerProviderModel)),
@@ -191,11 +211,24 @@ export function isProviderWorkspaceSnapshotCurrent(
   return nowMs - Date.parse(snapshot.checkedAt) < PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS;
 }
 
+export function isProviderSkillListPending(
+  snapshot: Pick<ServerProviderWorkspaceSnapshot, "skillsPending"> | undefined,
+): boolean {
+  return snapshot?.skillsPending === true;
+}
+
 /** A pending snapshot keeps what it found before and is rescanned before its TTL. */
 export function isProviderWorkspaceSnapshotPending(
-  snapshot: Pick<ServerProviderWorkspaceSnapshot, "slashCommandsPending" | "modelsPending">,
+  snapshot: Pick<
+    ServerProviderWorkspaceSnapshot,
+    "slashCommandsPending" | "modelsPending" | "skillsPending"
+  >,
 ): boolean {
-  return snapshot.slashCommandsPending === true || snapshot.modelsPending === true;
+  return (
+    snapshot.slashCommandsPending === true ||
+    snapshot.modelsPending === true ||
+    isProviderSkillListPending(snapshot)
+  );
 }
 
 /** Unavailable snapshots must set installed and enabled false. */
@@ -261,6 +294,118 @@ export const ServerProviderUpdateState = Schema.Struct({
 });
 export type ServerProviderUpdateState = typeof ServerProviderUpdateState.Type;
 
+const ProviderSkillRoots = Schema.Union([
+  Schema.Array(TrimmedNonEmptyString),
+  Schema.Literals(["unknown", "agent-defined"]),
+]);
+
+const ProviderSkillsCapabilities = Schema.Struct({
+  // Folder names are relative to the project root or the provider's effective home.
+  projectRoots: Schema.optionalKey(ProviderSkillRoots),
+  personalRoots: Schema.optionalKey(ProviderSkillRoots),
+  extraRoots: Schema.optionalKey(
+    Schema.Union([
+      Schema.Array(
+        Schema.Struct({
+          mechanism: Schema.optionalKey(TrimmedNonEmptyString),
+          scope: Schema.optionalKey(
+            Schema.Literals(["session", "instance", "app-server", "configuration"]),
+          ),
+        }),
+      ),
+      Schema.Literals(["none", "unknown"]),
+    ]),
+  ),
+  nativeDisable: Schema.optionalKey(TrimmedNonEmptyString),
+  builtInRecognition: Schema.optionalKey(TrimmedNonEmptyString),
+  pluginRecognition: Schema.optionalKey(TrimmedNonEmptyString),
+  nameRules: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
+/** Pre-session capabilities. Missing fields are unknown, including inside a present record. */
+export const ServerProviderCapabilities = Schema.Struct({
+  delivery: Schema.optionalKey(
+    Schema.Struct({
+      steer: Schema.optionalKey(Schema.Boolean),
+      // Restart with the new message in the replacement attempt.
+      restart: Schema.optionalKey(Schema.Boolean),
+      queue: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  context: Schema.optionalKey(
+    Schema.Struct({
+      usageReporting: Schema.optionalKey(
+        Schema.Literals(["live", "per-turn", "conditional", "none"]),
+      ),
+      manualCompaction: Schema.optionalKey(Schema.Boolean),
+      autoCompaction: Schema.optionalKey(
+        Schema.Struct({
+          mode: Schema.optionalKey(Schema.Literals(["native", "t3", "none"])),
+          scope: Schema.optionalKey(
+            Schema.Literals(["environment", "instance", "session", "turn"]),
+          ),
+          threadPolicy: Schema.optionalKey(ContextPolicyCapability),
+        }),
+      ),
+    }),
+  ),
+  usage: Schema.optionalKey(
+    Schema.Struct({
+      // Billed per-turn counters, distinct from context occupancy and the Usage page's transcripts.
+      tokens: Schema.optionalKey(
+        Schema.Struct({
+          input: Schema.optionalKey(Schema.Boolean),
+          output: Schema.optionalKey(Schema.Boolean),
+          cacheRead: Schema.optionalKey(Schema.Boolean),
+          cacheWrite: Schema.optionalKey(Schema.Boolean),
+          reasoning: Schema.optionalKey(Schema.Boolean),
+        }),
+      ),
+      costSource: Schema.optionalKey(
+        Schema.Literals(["provider-reported", "model-priced", "none"]),
+      ),
+    }),
+  ),
+  instructions: Schema.optionalKey(
+    Schema.Struct({
+      channel: Schema.optionalKey(
+        Schema.Literals([
+          "system",
+          "developer",
+          "additional-context",
+          "prompt-prefix",
+          "prompt-suffix",
+        ]),
+      ),
+      userSections: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  contextFiles: Schema.optionalKey(
+    Schema.Struct({
+      names: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+      reload: Schema.optionalKey(Schema.Literals(["live", "session", "none"])),
+    }),
+  ),
+  tools: Schema.optionalKey(
+    Schema.Struct({ introspection: Schema.optionalKey(Schema.Literals(["mcp", "all", "none"])) }),
+  ),
+  memory: Schema.optionalKey(
+    // Memory integration exposed through T3 for this provider.
+    Schema.Struct({ mode: Schema.optionalKey(Schema.Literals(["native", "t3", "none"])) }),
+  ),
+  durability: Schema.optionalKey(
+    Schema.Struct({
+      turnsSurviveRestart: Schema.optionalKey(Schema.Boolean),
+      // Reattach to the same in-flight turn; replaying history or starting a continuation is separate.
+      resumesInFlightTurns: Schema.optionalKey(Schema.Boolean),
+      pendingRequestsSurviveRestart: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  skills: Schema.optionalKey(ProviderSkillsCapabilities),
+  conversationRollback: Schema.optionalKey(Schema.Boolean),
+});
+export type ServerProviderCapabilities = typeof ServerProviderCapabilities.Type;
+
 export const ServerProvider = Schema.Struct({
   // Only instanceId is stable enough for provider routing.
   instanceId: ProviderInstanceId,
@@ -271,9 +416,10 @@ export const ServerProvider = Schema.Struct({
   iconUrl: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(2_048))),
   badgeLabel: Schema.optional(TrimmedNonEmptyString),
   continuation: Schema.optional(ServerProviderContinuation),
+  capabilities: Schema.optionalKey(ServerProviderCapabilities),
   showInteractionModeToggle: Schema.optional(Schema.Boolean),
-  reportsContextWindow: Schema.optional(Schema.Boolean),
   supportedRuntimeModes: Schema.optional(ForwardCompatibleArray(RuntimeMode)),
+  /** @deprecated Legacy client presentation. Use capabilities.conversationRollback for support. */
   supportsConversationRollback: Schema.optional(Schema.Boolean),
   supportsTextGeneration: Schema.optional(Schema.Boolean),
   setup: Schema.optional(
@@ -292,6 +438,7 @@ export const ServerProvider = Schema.Struct({
     }),
   ),
   configurableProviders: Schema.optional(Schema.Boolean),
+  supportsAgentDirectory: Schema.optionalKey(Schema.Boolean),
   runtimePaths: Schema.optionalKey(
     Schema.Struct({
       homePath: TrimmedNonEmptyString,
@@ -306,6 +453,8 @@ export const ServerProvider = Schema.Struct({
   installedVersion: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   status: ServerProviderState,
   auth: ServerProviderAuth,
+  endpointStatus: Schema.optionalKey(ProviderEndpointStatus),
+  gatewayStatus: ForwardCompatibleOptional(GatewayStatus),
   checkedAt: IsoDateTime,
   message: Schema.optional(TrimmedNonEmptyString),
   availability: Schema.optional(ServerProviderAvailability),
@@ -332,6 +481,9 @@ export const ServerProvider = Schema.Struct({
   versionAdvisory: Schema.optionalKey(ServerProviderVersionAdvisory),
   compatibilityAdvisory: Schema.optionalKey(ServerProviderCompatibilityAdvisory),
   updateState: Schema.optionalKey(ServerProviderUpdateState),
+  managedHost: ForwardCompatibleOptional(ManagedProviderHost),
+  /** Admission can be fenced while configuration and the model catalog still hold. */
+  startAvailability: ForwardCompatibleOptional(Schema.Literal("unavailable")),
   /**
    * Stands for the machine slash commands and skills, which are then left out. Sent to clients
    * that ask for catalog digests; they load both lists with their next cwd snapshot.
@@ -342,9 +494,11 @@ export const ServerProvider = Schema.Struct({
 });
 export type ServerProvider = typeof ServerProvider.Type;
 
-/** A provider without the lists that equal the ones its reader already holds. */
+/** A provider without the lists and capabilities its reader already holds. */
 export const ServerProviderDelta = ServerProvider.mapFields((fields) => ({
   ...fields,
+  // Absence keeps the reader's record. Null clears it.
+  capabilities: Schema.optionalKey(Schema.NullOr(ServerProviderCapabilities)),
   models: Schema.optionalKey(fields.models),
   // Declared again without the decoding default, which would read as a change to an empty list.
   slashCommands: Schema.optionalKey(Schema.Array(ServerProviderSlashCommand)),
@@ -355,7 +509,7 @@ export type ServerProviderDelta = typeof ServerProviderDelta.Type;
 const sameJson = (left: unknown, right: unknown) =>
   left === right || JSON.stringify(left) === JSON.stringify(right);
 
-/** Leaves each provider's models, slash commands, and skills out when `previous` has the same. */
+/** Leaves reusable provider fields out when `previous` already has the same value. */
 export function serverProviderDeltas(
   previous: ReadonlyArray<ServerProvider>,
   next: ReadonlyArray<ServerProvider>,
@@ -364,9 +518,10 @@ export function serverProviderDeltas(
   return next.map((provider) => {
     const base = held.get(provider.instanceId);
     if (base === undefined) return provider;
-    const { models, slashCommands, skills, ...rest } = provider;
+    const { models, slashCommands, skills, capabilities, ...rest } = provider;
     return {
       ...rest,
+      ...(sameJson(base.capabilities, capabilities) ? {} : { capabilities: capabilities ?? null }),
       ...(sameJson(base.models, models) ? {} : { models }),
       ...(sameJson(base.slashCommands, slashCommands) ? {} : { slashCommands }),
       ...(sameJson(base.skills, skills) ? {} : { skills }),
@@ -382,11 +537,16 @@ export function applyServerProviderDeltas(
   const held = new Map(previous.map((provider) => [provider.instanceId, provider]));
   return deltas.flatMap((delta) => {
     const base = held.get(delta.instanceId);
+    const { capabilities: deltaCapabilities, ...rest } = delta;
+    const capabilities =
+      deltaCapabilities === null ? undefined : (deltaCapabilities ?? base?.capabilities);
     const models = delta.models ?? base?.models;
     const slashCommands = delta.slashCommands ?? base?.slashCommands;
     const skills = delta.skills ?? base?.skills;
     // A list this reader never held cannot be rebuilt; drop the provider like an unreadable one.
-    return models && slashCommands && skills ? [{ ...delta, models, slashCommands, skills }] : [];
+    return models && slashCommands && skills
+      ? [{ ...rest, models, slashCommands, skills, ...(capabilities && { capabilities }) }]
+      : [];
   });
 }
 
@@ -735,6 +895,8 @@ export const ServerEventLoopStall = Schema.Struct({
 });
 export type ServerEventLoopStall = typeof ServerEventLoopStall.Type;
 
+const ModelGatewayConfiguredVendors = Schema.optionalKey(ForwardCompatibleArray(GatewayPreset));
+
 export const ServerConfig = Schema.Struct({
   libraryPortable: Schema.optionalKey(Schema.Literal(1)),
   libraryManagement: Schema.optionalKey(Schema.Literal(1)),
@@ -757,6 +919,8 @@ export const ServerConfig = Schema.Struct({
   directEndpoints: Schema.optionalKey(ForwardCompatibleArray(ServerDirectEndpoint)),
   observability: ServerObservability,
   settings: ServerSettings,
+  /** Credential presence by vendor, including keys kept after the last preset was removed. */
+  modelGatewayConfiguredVendors: ModelGatewayConfiguredVendors,
   /** Present when an administrator's policy file manages this environment. */
   managedPolicy: Schema.optionalKey(ManagedPolicySummary),
   shellResumeCompletionMarker: Schema.optionalKey(Schema.Boolean),
@@ -872,6 +1036,7 @@ export type ServerConfigProviderStatusDeltasPayload =
 
 export const ServerConfigSettingsUpdatedPayload = Schema.Struct({
   settings: ServerSettings,
+  modelGatewayConfiguredVendors: ModelGatewayConfiguredVendors,
 });
 export type ServerConfigSettingsUpdatedPayload = typeof ServerConfigSettingsUpdatedPayload.Type;
 

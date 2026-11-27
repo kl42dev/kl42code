@@ -16,7 +16,11 @@ import { readCursorUsageLimits } from "./usageLimits.ts";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { makeCursorTextGeneration } from "./textGeneration.ts";
-import { makeCursorAdapterV2, type CursorAdapterV2DriverEnv } from "./adapter.ts";
+import {
+  cursorStaticCapabilities,
+  makeCursorAdapterV2,
+  type CursorAdapterV2DriverEnv,
+} from "./adapter.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { buildInitialCursorProviderSnapshot, checkCursorProviderStatus } from "./status.ts";
 import * as CursorSdkCatalog from "./CursorSdkCatalog.ts";
@@ -26,6 +30,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import type { DriverContextFilesDeclaration } from "@t3tools/provider-core/server/contextFiles";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
@@ -34,7 +39,7 @@ import {
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
-import { cursorPersonalSkillRoots, probeCursorSkills } from "./skills.ts";
+import { cursorManagedSkillRoots, cursorPersonalSkillRoots, probeCursorSkills } from "./skills.ts";
 import { makeCursorAuth } from "./auth.ts";
 import * as CursorCredentialStore from "./credentialStore.ts";
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
@@ -59,6 +64,30 @@ export type CursorDriverEnv =
   | CursorSdk.CursorSdk
   | ProviderHost.ProviderHost;
 
+const CURSOR_CONTEXT_FILES: DriverContextFilesDeclaration = {
+  // The SDK loads these rules only when the adapter enables the project settings source.
+  status: "partial",
+  rules: [
+    {
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: "AGENTS.md" },
+      applicability: "conditional",
+    },
+    {
+      scope: "cwd",
+      pattern: {
+        kind: "directory-glob",
+        directory: ".cursor/rules",
+        extensions: [".mdc"],
+        recursive: true,
+      },
+      applicability: "conditional",
+    },
+  ],
+  precedence: "unknown",
+  sizeLimit: { kind: "unknown" },
+};
+
 export const CursorDriver: ProviderDriver<
   CursorSettings,
   CursorDriverEnv,
@@ -69,8 +98,12 @@ export const CursorDriver: ProviderDriver<
     displayName: "Cursor",
     supportsMultipleInstances: true,
   },
+  contextFiles: CURSOR_CONTEXT_FILES,
   configSchema: CursorSettings,
   defaultConfig: (): CursorSettings => decodeCursorSettings({}),
+  getStaticCapabilities: () => cursorStaticCapabilities,
+  // Cursor loadLatest checkpoint occupancy lacks verified ref/run provenance; keep readings display-only.
+  assessNativeThreadContextPolicy: () => undefined,
   usage: {
     kind: "scan",
     provider: "cursor",
@@ -293,6 +326,28 @@ export const CursorDriver: ProviderDriver<
       ),
     );
 
+    const readSkills = (cwd?: string) =>
+      !effectiveConfig.enabled
+        ? snapshot.getSnapshot
+        : Effect.all([
+            snapshot.getSnapshot,
+            probeCursorSkills(cwd, processEnv).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+              Effect.mapError(
+                (cause) =>
+                  new ProviderDriverError({
+                    driver: DRIVER_KIND,
+                    instanceId,
+                    detail:
+                      cwd === undefined
+                        ? "Failed to discover personal Cursor skills"
+                        : `Failed to discover Cursor skills for '${cwd}'`,
+                    cause,
+                  }),
+              ),
+            ),
+          ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })));
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -302,29 +357,17 @@ export const CursorDriver: ProviderDriver<
       enabled,
       auth: auth.controller,
       snapshot,
-      snapshotForCwd: (cwd) =>
-        !effectiveConfig.enabled
-          ? snapshot.getSnapshot
-          : Effect.all([
-              snapshot.getSnapshot,
-              probeCursorSkills(cwd, processEnv).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystem),
-                Effect.provideService(Path.Path, path),
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderDriverError({
-                      driver: DRIVER_KIND,
-                      instanceId,
-                      detail: `Failed to discover Cursor skills for '${cwd}'`,
-                      cause,
-                    }),
-                ),
-              ),
-            ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills }))),
+      machineSkillDiscovery: () => readSkills(),
+      snapshotForCwd: readSkills,
       personalSkillRoots: cursorPersonalSkillRoots(processEnv).pipe(
         Effect.provideService(Path.Path, path),
       ),
-      orchestrationAdapter,
+      managedSkillRoots: () =>
+        cursorManagedSkillRoots(processEnv).pipe(Effect.provideService(Path.Path, path)),
+      orchestrationAdapter: {
+        ...orchestrationAdapter,
+        threadContextPolicy: Effect.undefined,
+      },
       textGeneration,
     } satisfies ProviderInstance;
   }),

@@ -31,16 +31,31 @@ import {
 import {
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
-  NodeId,
   type EnvironmentId,
+  type NodeId,
   type OrchestrationV2DelegatedFrom,
   type OrchestrationV2RemoteTaskChild,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
+  type ProviderDriverKind,
   type ScopedThreadRef,
   type ServerProvider,
   type ThreadId,
+  type ThreadTaskGeneration,
+  type ThreadTaskLocator,
+  type ThreadTaskRowSelectionV1,
 } from "@t3tools/contracts";
+import {
+  receiptNeedsTargetDetail,
+  resolveExactSubagentTaskAction,
+  selectVisibleThreadTaskLocators,
+  subagentTaskTargetSubtype,
+  type ThreadTasksState,
+  type ThreadTaskSubagentTargetSubtype,
+} from "@t3tools/client-runtime/state/thread-tasks";
+import type { SubagentWorkflowGroup } from "@t3tools/client-runtime/state/subagentRuntime";
+import type { ThreadRelationshipGraph } from "@t3tools/client-runtime/state/thread-relationships";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
 import { groupBy } from "effect/Array";
 import * as DateTime from "effect/DateTime";
@@ -58,7 +73,7 @@ import {
   UnplugIcon,
 } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
-import { useRef, useState, type ReactNode } from "react";
+import { useRef, useState, type ComponentProps, type ReactNode } from "react";
 import type { MessageResolver } from "~/i18n/messages";
 
 import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
@@ -82,9 +97,24 @@ import {
 } from "../../providerInstances";
 import { threadEnvironment } from "../../state/threads";
 import { orchestrationEnvironment, threadTitlesRead } from "../../state/orchestration";
+import {
+  useDispatchThreadTaskAction,
+  useIsThreadTaskActionPending,
+  useResolveThreadTaskReceiptOutcome,
+  useSupportsThreadTaskActions,
+  useTargetedThreadTasks,
+  useThreadTaskActionPermission,
+} from "../../state/threadTasks";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useEnvironmentQuery } from "../../state/query";
+import type { ProviderInstanceEntry } from "../../providerInstances";
 import { AgentElapsed } from "./AgentElapsed";
+import {
+  isLegacyLineageSubagentStopEligible,
+  isLegacyLineageWorkflowStopEligible,
+  presentThreadTaskActionLabel,
+  presentThreadTaskStopSummary,
+} from "./agentTasks.logic";
 import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import { ThreadLineageWorkflowRow } from "./ThreadLineageWorkflowRow";
 import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
@@ -290,6 +320,9 @@ function RemoteSubagentRow(props: {
   readonly agent: RemoteSubagent;
   /** The thread that delegated the task; its environment holds the link and its panel shows the read. */
   readonly parentRef: ScopedThreadRef;
+  readonly supportsExactActions: boolean;
+  readonly provenGeneration: ThreadTaskGeneration | null;
+  readonly tasksState: ThreadTasksState;
   readonly provider: ServerProvider | undefined;
   readonly anyInstanceBadge: boolean;
 }) {
@@ -304,6 +337,75 @@ function RemoteSubagentRow(props: {
   });
   const opener = useLinkedThreadOpener(props.parentRef, remoteChild, title);
   const trigger = useSideThreadTrigger();
+  // Exact Stop requires same-observation generation proof; without it, remote rows keep base behavior (no Stop).
+  const useExactStop = props.supportsExactActions && props.provenGeneration != null;
+  const taskAction = useExactStop
+    ? resolveExactSubagentTaskAction(props.tasksState, {
+        environmentId: props.parentRef.environmentId,
+        threadId: props.parentRef.threadId,
+        taskId: props.agent.id,
+        subtype: subagentTaskTargetSubtype(props.agent),
+        provenGeneration: props.provenGeneration,
+        status: props.agent.status,
+        runId: props.agent.runId,
+        driver: props.provider?.driver,
+      })
+    : null;
+  const selection = taskAction?.selection ?? null;
+  const stopAllowed = useThreadTaskActionPermission(
+    props.parentRef.environmentId,
+    useExactStop ? selection : null,
+  );
+  const stopPending = useIsThreadTaskActionPending(
+    props.parentRef.environmentId,
+    props.parentRef.threadId,
+    useExactStop ? selection : null,
+  );
+  const dispatchTaskAction = useDispatchThreadTaskAction();
+  const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
+  const canStop = useExactStop && selection !== null && stopAllowed;
+  const exactActionLabel =
+    selection !== null ? presentThreadTaskActionLabel(selection.action, m) : null;
+  const trailingVisibilityClass = canStop
+    ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
+    : "";
+  const handleStop = async (capturedSelection: ThreadTaskRowSelectionV1) => {
+    const result = await dispatchTaskAction({
+      environmentId: props.parentRef.environmentId,
+      threadId: props.parentRef.threadId,
+      selection: capturedSelection,
+      expectedAccessKey: taskAction?.expectedAccessKey ?? null,
+      ...(taskAction?.row.sourceKey === undefined ? {} : { sourceKey: taskAction.row.sourceKey }),
+    });
+    if (result.kind === "skipped" || result.kind === "discarded") return;
+    if (result.kind === "ambiguous" || result.kind === "error") {
+      toastManager.add({
+        type: "error",
+        title: gt("Could not stop subagent"),
+        description: result.errorMessage,
+      });
+      return;
+    }
+    if (receiptNeedsTargetDetail(result.receipt)) {
+      const summary = presentThreadTaskStopSummary(result.receipt, m);
+      const resolved = await resolveReceiptOutcome({
+        environmentId: props.parentRef.environmentId,
+        threadId: props.parentRef.threadId,
+        receipt: result.receipt,
+        row: taskAction?.row ?? null,
+        selection: capturedSelection,
+        expectedAccessKey: result.authorityKey,
+        sourceLabel: remoteChild.label,
+        resolve: m,
+      });
+      if (resolved.kind === "discarded") return;
+      toastManager.add({
+        type: "info",
+        title: summary.title,
+        description: resolved.kind === "outcome" ? resolved.outcome.text : summary.counts,
+      });
+    }
+  };
   return (
     <li className="group relative flex h-8 items-center rounded-lg">
       <Tooltip>
@@ -332,7 +434,7 @@ function RemoteSubagentRow(props: {
             </span>
           </span>
           <span
-            className={`flex max-w-1/2 shrink-0 gap-1 text-2xs ${failed ? "text-destructive" : "text-muted-foreground"}`}
+            className={`flex max-w-1/2 shrink-0 gap-1 text-2xs ${failed ? "text-destructive" : "text-muted-foreground"} ${trailingVisibilityClass}`}
           >
             <span className="truncate">
               <T>
@@ -353,6 +455,32 @@ function RemoteSubagentRow(props: {
           />
         </TooltipPopup>
       </Tooltip>
+      {canStop && selection !== null && exactActionLabel !== null ? (
+        <div className="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  tone="destructive"
+                  aria-label={`${exactActionLabel} ${title}`}
+                  disabled={stopPending}
+                  onClick={() => void handleStop(selection)}
+                />
+              }
+            >
+              {stopPending ? (
+                <Spinner aria-hidden size="xs" />
+              ) : (
+                <SquareIcon aria-hidden className="size-3 fill-current" />
+              )}
+            </TooltipTrigger>
+            <TooltipPopup side="left">{exactActionLabel}</TooltipPopup>
+          </Tooltip>
+        </div>
+      ) : null}
     </li>
   );
 }
@@ -462,11 +590,464 @@ function DelegatedFromRow(props: {
   );
 }
 
+type LineageProjectedSubagent = RuntimeSubagent & {
+  readonly id: OrchestrationV2Subagent["id"];
+  readonly threadId: ThreadId;
+  readonly runId: OrchestrationV2Subagent["runId"];
+  readonly nativeTaskRef: OrchestrationV2Subagent["nativeTaskRef"];
+  readonly nativeStatus: OrchestrationV2Subagent["status"];
+  readonly driver: ProviderDriverKind;
+  readonly providerInstanceId: OrchestrationV2Subagent["providerInstanceId"];
+  readonly origin: OrchestrationV2Subagent["origin"];
+  readonly modelSelection: OrchestrationV2Subagent["modelSelection"];
+  readonly remoteChild: OrchestrationV2Subagent["remoteChild"];
+  readonly workflow: OrchestrationV2Subagent["workflow"];
+};
+
+function ThreadRelationshipListRow(props: {
+  readonly environmentId: EnvironmentId;
+  readonly currentThreadId: ThreadId;
+  readonly row: ThreadRelationshipWalkRow;
+  readonly graph: ThreadRelationshipGraph;
+  readonly currentThread: ComponentProps<typeof SubagentTooltipContent>["parentThread"];
+  readonly currentProject: EnvironmentProject | undefined;
+  readonly projects: ReadonlyArray<EnvironmentProject>;
+  readonly providers: ReadonlyArray<ServerProvider> | undefined;
+  readonly providerEntries: ReadonlyArray<ProviderInstanceEntry>;
+  readonly parentRef: ScopedThreadRef | null;
+  readonly parentNativeStatus: string | undefined;
+  readonly subagentsByThreadId: ReadonlyMap<ThreadId | null, LineageProjectedSubagent>;
+  readonly workflowGroupsById: ReadonlyMap<string, SubagentWorkflowGroup>;
+  readonly resolvedThreadTitles: Readonly<Record<string, string>>;
+  readonly mergeTargetThreadId: ThreadId | null;
+  readonly parentTitle: string | null;
+  readonly canMerge: boolean;
+  readonly hasLatestMergeBackRun: boolean;
+  readonly busyAction: "merge" | "detach" | null;
+  readonly supportsExactActions: boolean;
+  readonly provenGenerations: ReadonlyMap<NodeId, ThreadTaskGeneration> | undefined;
+  readonly canOperateLegacy: boolean;
+  readonly tasksState: ThreadTasksState;
+  readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly onOpenSideThreadRow: (threadId: ThreadId, intent: SideThreadOpenIntent) => void;
+  readonly onMerge: () => Promise<void>;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const trigger = useSideThreadTrigger();
+  const { threadId, edge } = props.row;
+  const node = props.graph.nodes.get(threadId);
+  const isSubagent = edge.kind === "subagent";
+  const isMergeTarget = threadId === props.mergeTargetThreadId;
+  const isParent = isParentThreadRelationship(edge, props.currentThreadId);
+  const rowStatus =
+    (isParent && threadId === props.parentRef?.threadId
+      ? (node?.thread?.activityRunStatus ?? props.parentNativeStatus)
+      : undefined) ?? threadRelationshipRowStatus(props.graph, { threadId, edge });
+  const RelationshipIcon = isParent
+    ? CornerLeftUpIcon
+    : isSubagent
+      ? BotIcon
+      : node?.thread?.lineage.sideChat === true
+        ? MessagesSquareIcon
+        : GitForkIcon;
+
+  const projectedAgent =
+    isSubagent && !isParent ? props.subagentsByThreadId.get(threadId) : undefined;
+  const workflowGroup =
+    projectedAgent === undefined ? undefined : props.workflowGroupsById.get(projectedAgent.id);
+  const agent = workflowGroup ? projectedAgent : currentSubagent(projectedAgent, node?.thread);
+  const failed = rowStatus === "failed" || rowStatus === "error";
+  const threadTitle = relationshipThreadTitle({
+    title:
+      workflowGroup?.workflow.workflowName ??
+      // Fresher than an archived snapshot's copy.
+      (Object.hasOwn(props.resolvedThreadTitles, threadId)
+        ? props.resolvedThreadTitles[threadId]
+        : undefined) ??
+      node?.thread?.title ??
+      agent?.title ??
+      threadId,
+    isSubagent,
+  });
+  const provider = props.providers?.find(
+    (entry) => entry.instanceId === (agent?.providerInstanceId ?? node?.thread?.providerInstanceId),
+  );
+  const providerDriver = agent?.driver ?? provider?.driver;
+  const provenGeneration =
+    agent !== undefined ? (props.provenGenerations?.get(agent.id) ?? null) : null;
+  // Exact Stop requires same-observation generation proof from the subagent projection.
+  const useExactStop = props.supportsExactActions && provenGeneration != null;
+  const targetSubtype: ThreadTaskSubagentTargetSubtype | null =
+    agent === undefined
+      ? null
+      : workflowGroup !== undefined
+        ? { kind: "native", work: "workflow" }
+        : subagentTaskTargetSubtype(agent);
+  const taskAction =
+    useExactStop && agent !== undefined && targetSubtype !== null
+      ? resolveExactSubagentTaskAction(props.tasksState, {
+          environmentId: props.environmentId,
+          threadId: props.currentThreadId,
+          taskId: agent.id,
+          subtype: targetSubtype,
+          provenGeneration,
+          status: workflowGroup?.workflow.status === "running" ? "running" : agent.nativeStatus,
+          runId: agent.runId,
+          driver: providerDriver,
+        })
+      : null;
+  const taskSelection = taskAction?.selection ?? null;
+  const stopAllowed = useThreadTaskActionPermission(
+    props.environmentId,
+    useExactStop ? taskSelection : null,
+  );
+  const exactStopPending = useIsThreadTaskActionPending(
+    props.environmentId,
+    props.currentThreadId,
+    useExactStop ? taskSelection : null,
+  );
+  const dispatchTaskAction = useDispatchThreadTaskAction();
+  const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
+  const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn);
+  const stopWorkflowCommand = useAtomCommand(orchestrationEnvironment.stopWorkflow);
+  const [legacyStopping, setLegacyStopping] = useState(false);
+
+  const canStopExact = useExactStop && taskSelection !== null && stopAllowed;
+  const canStopWorkflowLegacy =
+    !useExactStop &&
+    agent !== undefined &&
+    workflowGroup !== undefined &&
+    isLegacyLineageWorkflowStopEligible({
+      canOperateWorkflow: props.canOperateLegacy,
+      workflowStatus: workflowGroup.workflow.status,
+      origin: agent.origin,
+      driver: providerDriver,
+    });
+  const canStopSubagentLegacy =
+    !useExactStop &&
+    agent !== undefined &&
+    workflowGroup === undefined &&
+    isLegacyLineageSubagentStopEligible({
+      canOperate: props.canOperateLegacy,
+      origin: agent.origin,
+      driver: providerDriver,
+      runId: agent.runId,
+      nativeTaskRef: agent.nativeTaskRef,
+      nativeStatus: agent.nativeStatus,
+      status: agent.status,
+      startedAt: agent.startedAt,
+    });
+  const canStopWorkflow = useExactStop
+    ? workflowGroup !== undefined && canStopExact
+    : canStopWorkflowLegacy;
+  const canStop = useExactStop
+    ? workflowGroup === undefined && canStopExact
+    : canStopSubagentLegacy;
+  const stopPending = useExactStop ? exactStopPending : legacyStopping;
+  const trailingVisibilityClass = (workflowGroup ? canStopWorkflow : canStop)
+    ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
+    : "";
+
+  const handleStop = async (capturedSelection: ThreadTaskRowSelectionV1, isWorkflow: boolean) => {
+    const result = await dispatchTaskAction({
+      environmentId: props.environmentId,
+      threadId: props.currentThreadId,
+      selection: capturedSelection,
+      expectedAccessKey: taskAction?.expectedAccessKey ?? null,
+      ...(taskAction?.row.sourceKey === undefined ? {} : { sourceKey: taskAction.row.sourceKey }),
+    });
+    if (result.kind === "skipped" || result.kind === "discarded") return;
+    if (result.kind === "ambiguous" || result.kind === "error") {
+      toastManager.add({
+        type: "error",
+        title: isWorkflow ? gt("Could not stop workflow") : gt("Could not stop subagent"),
+        description: result.errorMessage,
+      });
+      return;
+    }
+    if (receiptNeedsTargetDetail(result.receipt)) {
+      const summary = presentThreadTaskStopSummary(result.receipt, m);
+      const resolved = await resolveReceiptOutcome({
+        environmentId: props.environmentId,
+        threadId: props.currentThreadId,
+        receipt: result.receipt,
+        row: taskAction?.row ?? null,
+        selection: capturedSelection,
+        expectedAccessKey: result.authorityKey,
+        resolve: m,
+      });
+      if (resolved.kind === "discarded") return;
+      toastManager.add({
+        type: "info",
+        title: summary.title,
+        description: resolved.kind === "outcome" ? resolved.outcome.text : summary.counts,
+      });
+    }
+  };
+
+  const handleLegacyStopSubagent = async (
+    target: Pick<OrchestrationV2Subagent, "id" | "threadId">,
+  ) => {
+    if (legacyStopping) return;
+    setLegacyStopping(true);
+    const result = await interruptTurn({
+      environmentId: props.environmentId,
+      input: { threadId: target.threadId, subagentId: target.id },
+    });
+    setLegacyStopping(false);
+    if (result._tag === "Failure") {
+      toastManager.add({ type: "error", title: gt("Could not stop subagent") });
+    }
+  };
+
+  const handleLegacyStopWorkflow = async (subagentId: OrchestrationV2Subagent["id"]) => {
+    if (legacyStopping) return;
+    setLegacyStopping(true);
+    const result = await stopWorkflowCommand({
+      environmentId: props.environmentId,
+      input: { threadId: props.currentThreadId, subagentId },
+    });
+    setLegacyStopping(false);
+    if (result._tag === "Failure") {
+      toastManager.add({ type: "error", title: gt("Could not stop workflow") });
+    }
+  };
+
+  const project = props.projects.find((project) => project.id === node?.thread?.projectId);
+  const isSideChat = node?.thread?.lineage.sideChat === true && !isParent;
+  const hint = relationshipHint(edge, props.currentThreadId, isSideChat, m);
+  const openProps =
+    isSideChat || (isSubagent && !isParent)
+      ? trigger((intent) => props.onOpenSideThreadRow(threadId, intent))
+      : { onClick: () => props.onOpenThread(threadId) };
+  const RelationshipPopup = agent ? ThreadHoverCardPopup : TooltipPopup;
+  const relationshipTooltip = agent ? (
+    <SubagentTooltipContent
+      title={threadTitle}
+      model={agent.model}
+      providerInstanceId={agent.providerInstanceId}
+      origin={agent.origin}
+      modelSelection={agent.modelSelection}
+      provider={provider}
+      providers={props.providers}
+      driver={providerDriver}
+      elapsed={<AgentElapsed agent={agent} />}
+      status={agent.status}
+      result={agent.result}
+      progress={agent.progress}
+      parentThread={props.currentThread}
+      childThread={node?.thread ?? undefined}
+      parentProject={props.currentProject}
+      childProject={project}
+    />
+  ) : (
+    <LineageTooltipContent title={threadTitle} hint={hint} />
+  );
+  const relationshipContent = (
+    <>
+      <ThreadRelationshipIcon
+        driver={isSubagent && !isParent ? providerDriver : undefined}
+        provider={provider}
+        providerEntries={props.providerEntries}
+        fallbackIcon={RelationshipIcon}
+        status={rowStatus}
+      />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-left text-sm font-medium leading-4 text-foreground/85">
+          {threadTitle}
+        </span>
+      </span>
+      {agent ? null : (
+        <ArrowRightIcon className="size-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
+      )}
+      {agent && !failed && (deriveSubagentElapsedMs(agent, 0) !== null || canStopWorkflow) ? (
+        <span
+          className={`shrink-0 text-2xs font-normal tabular-nums text-muted-foreground ${canStopWorkflow ? "min-w-6 text-end" : ""} ${trailingVisibilityClass}`}
+        >
+          <AgentElapsed agent={agent} compact />
+        </span>
+      ) : !isMergeTarget ? (
+        <span
+          className={
+            workflowGroup
+              ? "sr-only"
+              : `shrink-0 text-2xs ${failed ? "text-destructive" : "text-muted-foreground"} ${trailingVisibilityClass}`
+          }
+        >
+          {threadRelationshipStatusLabel(rowStatus, m)}
+        </span>
+      ) : null}
+    </>
+  );
+  const relationshipLink = (
+    <Tooltip>
+      <TooltipTrigger
+        delay={200}
+        render={
+          <ThreadDetailsControl
+            size="sm"
+            variant="ghost"
+            part={workflowGroup ? "primary" : "row"}
+            {...openProps}
+          />
+        }
+      >
+        {relationshipContent}
+      </TooltipTrigger>
+      <RelationshipPopup side="left">{relationshipTooltip}</RelationshipPopup>
+    </Tooltip>
+  );
+  if (workflowGroup && agent) {
+    const workflowSelection = taskSelection;
+    return (
+      <ThreadLineageWorkflowRow
+        group={workflowGroup}
+        providerInstanceId={agent.providerInstanceId}
+        provider={provider}
+        providers={props.providers}
+        providerEntries={props.providerEntries}
+        driver={providerDriver}
+        onOpenThread={(memberThreadId, intent) =>
+          props.onOpenSideThreadRow(memberThreadId as ThreadId, intent)
+        }
+        onStop={
+          canStopWorkflow
+            ? useExactStop
+              ? workflowSelection !== null
+                ? () => void handleStop(workflowSelection, true)
+                : undefined
+              : () => void handleLegacyStopWorkflow(agent.id)
+            : undefined
+        }
+        stopping={stopPending}
+        stopDisabled={stopPending}
+        header={relationshipLink}
+      />
+    );
+  }
+  const subagentSelection = taskSelection;
+  const subagentActionLabel =
+    useExactStop && subagentSelection !== null && subagentSelection.action !== "stopNativeChild"
+      ? presentThreadTaskActionLabel(subagentSelection.action, m)
+      : null;
+  return (
+    <li className="group relative flex h-8 items-center rounded-lg">
+      {isMergeTarget ? (
+        <div className={THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS}>
+          <Tooltip>
+            <TooltipTrigger
+              delay={200}
+              render={
+                <ThreadDetailsControl
+                  size="sm"
+                  variant="ghost"
+                  part="primary"
+                  aria-label={`${threadTitle} ${threadRelationshipStatusLabel(rowStatus, m)}`}
+                  onClick={() => props.onOpenThread(threadId)}
+                />
+              }
+            >
+              {relationshipContent}
+            </TooltipTrigger>
+            <RelationshipPopup side="left">{relationshipTooltip}</RelationshipPopup>
+          </Tooltip>
+          <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="sm"
+                  variant="ghost"
+                  part="secondary"
+                  aria-label={
+                    props.parentTitle
+                      ? gt("Merge back to {parentTitle}", { parentTitle: props.parentTitle })
+                      : gt("Merge back to source conversation")
+                  }
+                  aria-disabled={!props.canMerge || props.busyAction !== null || undefined}
+                  onClick={() => void props.onMerge()}
+                >
+                  {props.busyAction === "merge" ? (
+                    <Spinner size="xs" />
+                  ) : (
+                    <PullRequestGlyph.merged className="size-3" />
+                  )}
+                </ThreadDetailsControl>
+              }
+            />
+            <TooltipPopup side="left">
+              {!props.hasLatestMergeBackRun
+                ? gt("Complete a run in this fork before merging it back")
+                : props.parentTitle
+                  ? gt("Merge this conversation back into {parentTitle}", {
+                      parentTitle: props.parentTitle,
+                    })
+                  : gt("Merge this conversation back into its source")}
+            </TooltipPopup>
+          </Tooltip>
+          <span className="shrink-0 border border-transparent ps-1 pe-2.5 text-2xs font-medium text-muted-foreground">
+            {threadRelationshipStatusLabel(rowStatus, m)}
+          </span>
+        </div>
+      ) : (
+        relationshipLink
+      )}
+      {canStop && agent && (!useExactStop || subagentSelection !== null) ? (
+        <div className="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  tone="destructive"
+                  aria-label={
+                    subagentActionLabel !== null
+                      ? `${subagentActionLabel} ${threadTitle}`
+                      : gt("Stop subagent {threadTitle}", { threadTitle })
+                  }
+                  disabled={stopPending}
+                  onClick={() => {
+                    if (useExactStop && subagentSelection !== null) {
+                      void handleStop(subagentSelection, false);
+                    } else if (!useExactStop) {
+                      void handleLegacyStopSubagent(agent);
+                    }
+                  }}
+                />
+              }
+            >
+              {stopPending ? (
+                <Spinner aria-hidden size="xs" />
+              ) : (
+                <SquareIcon aria-hidden className="size-3 fill-current" />
+              )}
+            </TooltipTrigger>
+            <TooltipPopup side="left">
+              {taskAction?.disposesNestedWork === true ? (
+                <T>Stop subagent and nested subagents</T>
+              ) : subagentActionLabel !== null ? (
+                subagentActionLabel
+              ) : (
+                <T>Stop subagent</T>
+              )}
+            </TooltipPopup>
+          </Tooltip>
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
 export function ThreadRelationshipsPanel(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly showLineage: boolean;
   readonly showSideChats: boolean;
+  /** Same-observation generations proved by the subagent projection; absent until WP1b/WP2b. */
+  readonly provenGenerations?: ReadonlyMap<NodeId, ThreadTaskGeneration>;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -500,18 +1081,11 @@ export function ThreadRelationshipsPanel(props: {
       : null;
   const parentProjection = useQuietThreadProjection(parentRef)?.projection;
   const navigate = useNavigate();
-  const trigger = useSideThreadTrigger();
   const mergeBack = useAtomCommand(threadEnvironment.mergeBack);
   const stopSession = useAtomCommand(threadEnvironment.stopSession);
-  const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn);
-  const stopWorkflowCommand = useAtomCommand(orchestrationEnvironment.stopWorkflow);
-  const canOperateWorkflow = useAtomValue(
-    orchestrationEnvironment.stopWorkflow.permissionAtom(props.environmentId),
-  );
   const [busyAction, setBusyAction] = useState<"merge" | "detach" | null>(null);
   const mergeErrorToastId = useRef<string | null>(null);
   const detachErrorToastId = useRef<string | null>(null);
-  const [stoppingId, setStoppingId] = useState<string | null>(null);
   // Derive graphs after hooks to preserve their compiler cache.
   const providers = providersByEnvironment.get(props.environmentId);
   const derivedProviderEntries = deriveProviderInstanceEntries(providers ?? []);
@@ -545,6 +1119,8 @@ export function ThreadRelationshipsPanel(props: {
           providerInstanceId: subagent.providerInstanceId,
           origin: subagent.origin,
           modelSelection: subagent.modelSelection,
+          remoteChild: subagent.remoteChild,
+          workflow: subagent.workflow,
         },
       ]),
   );
@@ -631,6 +1207,38 @@ export function ThreadRelationshipsPanel(props: {
       .map((remote) => ({ remote })),
     ({ remote }) => (isFinishedAgentStatus(remote.status) ? "remotePrevious" : "remoteActive"),
   );
+  const visibleActiveSubagentIds = [
+    ...active.flatMap((row) => {
+      const agent = subagentsByThreadId.get(row.threadId);
+      return agent === undefined ? [] : [agent.id];
+    }),
+    ...remoteActive.map(({ remote }) => remote.id),
+  ];
+  const supportsExactActions = useSupportsThreadTaskActions(props.environmentId);
+  const provenGenerations = props.provenGenerations;
+  const activeSubagentTargets: ReadonlyArray<ThreadTaskLocator> =
+    supportsExactActions &&
+    props.showLineage &&
+    provenGenerations !== undefined &&
+    provenGenerations.size > 0
+      ? selectVisibleThreadTaskLocators(
+          visibleActiveSubagentIds,
+          null,
+          (id) => id,
+          (id) => (provenGenerations.get(id) != null ? { kind: "subagent", taskId: id } : null),
+          16,
+        )
+      : [];
+  const canOperateLegacy =
+    useAtomValue(orchestrationEnvironment.stopWorkflow.permissionAtom(props.environmentId)) ===
+    true;
+  // Reuses an open full Tasks cut when present; otherwise mounts a narrow targeted stream only for displayed active Lineage subagents with generation proof.
+  const tasksState = useTargetedThreadTasks({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+    targets: activeSubagentTargets,
+    enabled: activeSubagentTargets.length > 0,
+  });
   const groups: ReadonlyArray<{
     id: string;
     label: string | null;
@@ -745,35 +1353,6 @@ export function ThreadRelationshipsPanel(props: {
     }
   };
 
-  const stopSubagent = async (
-    childThreadId: ThreadId,
-    agent: Pick<OrchestrationV2Subagent, "id" | "threadId">,
-  ) => {
-    if (stoppingId !== null) return;
-    setStoppingId(childThreadId);
-    const result = await interruptTurn({
-      environmentId: props.environmentId,
-      input: { threadId: agent.threadId, subagentId: agent.id },
-    });
-    setStoppingId(null);
-    if (result._tag === "Failure") {
-      toastManager.add({ type: "error", title: gt("Could not stop subagent") });
-    }
-  };
-
-  const stopWorkflow = async (subagentId: string) => {
-    if (stoppingId !== null) return;
-    setStoppingId(subagentId);
-    const result = await stopWorkflowCommand({
-      environmentId: props.environmentId,
-      input: { threadId: props.threadId, subagentId: NodeId.make(subagentId) },
-    });
-    setStoppingId(null);
-    if (result._tag === "Failure") {
-      toastManager.add({ type: "error", title: gt("Could not stop workflow") });
-    }
-  };
-
   const parentTitle =
     mergeTargetThreadId === null
       ? null
@@ -781,259 +1360,37 @@ export function ThreadRelationshipsPanel(props: {
         ? null
         : (graph.nodes.get(mergeTargetThreadId)?.thread?.title ?? null);
 
-  const renderRelationshipRow = ({ threadId, edge }: ThreadRelationshipWalkRow) => {
-    const node = graph.nodes.get(threadId);
-    const isSubagent = edge.kind === "subagent";
-    const isMergeTarget = threadId === mergeTargetThreadId;
-    const isParent = isParentThreadRelationship(edge, props.threadId);
-    const rowStatus =
-      (isParent && threadId === parentRef?.threadId
-        ? (node?.thread?.activityRunStatus ?? parentNativeStatus)
-        : undefined) ?? threadRelationshipRowStatus(graph, { threadId, edge });
-    const RelationshipIcon = isParent
-      ? CornerLeftUpIcon
-      : isSubagent
-        ? BotIcon
-        : node?.thread?.lineage.sideChat === true
-          ? MessagesSquareIcon
-          : GitForkIcon;
-
-    const projectedAgent = isSubagent && !isParent ? subagentsByThreadId.get(threadId) : undefined;
-    const workflowGroup =
-      projectedAgent === undefined ? undefined : workflowGroupsById.get(projectedAgent.id);
-    const agent = workflowGroup ? projectedAgent : currentSubagent(projectedAgent, node?.thread);
-    const failed = rowStatus === "failed" || rowStatus === "error";
-    const canStop =
-      agent &&
-      (agent.origin === "app_owned" ||
-        (agent.origin === "provider_native" &&
-          (agent.driver === "claudeAgent" || agent.driver === "omp" || agent.driver === "omlx") &&
-          agent.runId != null &&
-          agent.nativeTaskRef?.strength === "strong" &&
-          agent.nativeTaskRef.nativeId !== null &&
-          ["pending", "running", "waiting"].includes(agent.nativeStatus))) &&
-      agent.startedAt &&
-      ["pending", "running", "waiting"].includes(agent.status);
-    const threadTitle = relationshipThreadTitle({
-      title:
-        workflowGroup?.workflow.workflowName ??
-        // Fresher than an archived snapshot's copy.
-        (Object.hasOwn(resolvedThreadTitles, threadId)
-          ? resolvedThreadTitles[threadId]
-          : undefined) ??
-        node?.thread?.title ??
-        agent?.title ??
-        threadId,
-      isSubagent,
-    });
-    const provider = providers?.find(
-      (entry) =>
-        entry.instanceId === (agent?.providerInstanceId ?? node?.thread?.providerInstanceId),
-    );
-    const providerDriver = agent?.driver ?? provider?.driver;
-    const canStopWorkflow =
-      canOperateWorkflow &&
-      workflowGroup?.workflow.status === "running" &&
-      agent?.origin === "provider_native" &&
-      providerDriver === "claudeAgent";
-    const trailingVisibilityClass = (workflowGroup ? canStopWorkflow : canStop)
-      ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
-      : "";
-    const project = projects.find((project) => project.id === node?.thread?.projectId);
-    const isSideChat = node?.thread?.lineage.sideChat === true && !isParent;
-    const hint = relationshipHint(edge, props.threadId, isSideChat, m);
-    const openProps =
-      isSideChat || (isSubagent && !isParent)
-        ? trigger((intent) => openSideThreadRow(threadId, intent))
-        : { onClick: () => openThread(threadId) };
-    const RelationshipPopup = agent ? ThreadHoverCardPopup : TooltipPopup;
-    const relationshipTooltip = agent ? (
-      <SubagentTooltipContent
-        title={threadTitle}
-        model={agent.model}
-        providerInstanceId={agent.providerInstanceId}
-        origin={agent.origin}
-        modelSelection={agent.modelSelection}
-        provider={provider}
-        providers={providers}
-        driver={providerDriver}
-        elapsed={<AgentElapsed agent={agent} />}
-        status={agent.status}
-        result={agent.result}
-        progress={agent.progress}
-        parentThread={currentThread ?? undefined}
-        childThread={node?.thread ?? undefined}
-        parentProject={currentProject}
-        childProject={project}
-      />
-    ) : (
-      <LineageTooltipContent title={threadTitle} hint={hint} />
-    );
-    const relationshipContent = (
-      <>
-        <ThreadRelationshipIcon
-          driver={isSubagent && !isParent ? providerDriver : undefined}
-          provider={provider}
-          providerEntries={providerEntries}
-          fallbackIcon={RelationshipIcon}
-          status={rowStatus}
-        />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-left text-sm font-medium leading-4 text-foreground/85">
-            {threadTitle}
-          </span>
-        </span>
-        {agent ? null : (
-          <ArrowRightIcon className="size-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
-        )}
-        {agent && !failed && (deriveSubagentElapsedMs(agent, 0) !== null || canStopWorkflow) ? (
-          <span
-            className={`shrink-0 text-2xs font-normal tabular-nums text-muted-foreground ${canStopWorkflow ? "min-w-6 text-end" : ""} ${trailingVisibilityClass}`}
-          >
-            <AgentElapsed agent={agent} compact />
-          </span>
-        ) : !isMergeTarget ? (
-          <span
-            className={
-              workflowGroup
-                ? "sr-only"
-                : `shrink-0 text-2xs ${failed ? "text-destructive" : "text-muted-foreground"} ${trailingVisibilityClass}`
-            }
-          >
-            {threadRelationshipStatusLabel(rowStatus, m)}
-          </span>
-        ) : null}
-      </>
-    );
-    const relationshipLink = (
-      <Tooltip>
-        <TooltipTrigger
-          delay={200}
-          render={
-            <ThreadDetailsControl
-              size="sm"
-              variant="ghost"
-              part={workflowGroup ? "primary" : "row"}
-              {...openProps}
-            />
-          }
-        >
-          {relationshipContent}
-        </TooltipTrigger>
-        <RelationshipPopup side="left">{relationshipTooltip}</RelationshipPopup>
-      </Tooltip>
-    );
-    if (workflowGroup && agent) {
-      return (
-        <ThreadLineageWorkflowRow
-          key={threadId}
-          group={workflowGroup}
-          providerInstanceId={agent.providerInstanceId}
-          provider={provider}
-          providers={providers}
-          providerEntries={providerEntries}
-          driver={providerDriver}
-          onOpenThread={(memberThreadId, intent) =>
-            openSideThreadRow(memberThreadId as ThreadId, intent)
-          }
-          onStop={canStopWorkflow ? () => void stopWorkflow(agent.id) : undefined}
-          stopping={stoppingId === agent.id}
-          stopDisabled={stoppingId !== null}
-          header={relationshipLink}
-        />
-      );
-    }
-    return (
-      <li key={threadId} className="group relative flex h-8 items-center rounded-lg">
-        {isMergeTarget ? (
-          <div className={THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS}>
-            <Tooltip>
-              <TooltipTrigger
-                delay={200}
-                render={
-                  <ThreadDetailsControl
-                    size="sm"
-                    variant="ghost"
-                    part="primary"
-                    aria-label={`${threadTitle} ${threadRelationshipStatusLabel(rowStatus, m)}`}
-                    onClick={() => openThread(threadId)}
-                  />
-                }
-              >
-                {relationshipContent}
-              </TooltipTrigger>
-              <RelationshipPopup side="left">{relationshipTooltip}</RelationshipPopup>
-            </Tooltip>
-            <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <ThreadDetailsControl
-                    size="sm"
-                    variant="ghost"
-                    part="secondary"
-                    aria-label={
-                      parentTitle
-                        ? gt("Merge back to {parentTitle}", { parentTitle })
-                        : gt("Merge back to source conversation")
-                    }
-                    aria-disabled={!canMerge || busyAction !== null || undefined}
-                    onClick={() => void merge()}
-                  >
-                    {busyAction === "merge" ? (
-                      <Spinner size="xs" />
-                    ) : (
-                      <PullRequestGlyph.merged className="size-3" />
-                    )}
-                  </ThreadDetailsControl>
-                }
-              />
-              <TooltipPopup side="left">
-                {latestMergeBackRun === null
-                  ? gt("Complete a run in this fork before merging it back")
-                  : parentTitle
-                    ? gt("Merge this conversation back into {parentTitle}", { parentTitle })
-                    : gt("Merge this conversation back into its source")}
-              </TooltipPopup>
-            </Tooltip>
-            <span className="shrink-0 border border-transparent ps-1 pe-2.5 text-2xs font-medium text-muted-foreground">
-              {threadRelationshipStatusLabel(rowStatus, m)}
-            </span>
-          </div>
-        ) : (
-          relationshipLink
-        )}
-        {canStop && agent ? (
-          <div className="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <ThreadDetailsControl
-                    size="icon-xs"
-                    variant="ghost"
-                    part="icon"
-                    tone="destructive"
-                    aria-label={gt("Stop subagent {threadTitle}", { threadTitle })}
-                    disabled={stoppingId !== null}
-                    onClick={() => void stopSubagent(threadId, agent)}
-                  />
-                }
-              >
-                {stoppingId === threadId ? (
-                  <Spinner aria-hidden size="xs" />
-                ) : (
-                  <SquareIcon aria-hidden className="size-3 fill-current" />
-                )}
-              </TooltipTrigger>
-              <TooltipPopup side="left">
-                <T>Stop subagent</T>
-              </TooltipPopup>
-            </Tooltip>
-          </div>
-        ) : null}
-      </li>
-    );
-  };
+  const renderRelationshipRow = (row: ThreadRelationshipWalkRow) => (
+    <ThreadRelationshipListRow
+      key={row.threadId}
+      environmentId={props.environmentId}
+      currentThreadId={props.threadId}
+      row={row}
+      graph={graph}
+      currentThread={currentThread}
+      currentProject={currentProject}
+      projects={projects}
+      providers={providers}
+      providerEntries={providerEntries}
+      parentRef={parentRef}
+      parentNativeStatus={parentNativeStatus}
+      subagentsByThreadId={subagentsByThreadId}
+      workflowGroupsById={workflowGroupsById}
+      resolvedThreadTitles={resolvedThreadTitles}
+      mergeTargetThreadId={mergeTargetThreadId}
+      parentTitle={parentTitle}
+      canMerge={canMerge}
+      hasLatestMergeBackRun={latestMergeBackRun !== null}
+      busyAction={busyAction}
+      supportsExactActions={supportsExactActions}
+      provenGenerations={provenGenerations}
+      canOperateLegacy={canOperateLegacy}
+      tasksState={tasksState}
+      onOpenThread={openThread}
+      onOpenSideThreadRow={openSideThreadRow}
+      onMerge={merge}
+    />
+  );
 
   return (
     <>
@@ -1099,6 +1456,9 @@ export function ThreadRelationshipsPanel(props: {
                       key={row.remote.id}
                       agent={row.remote}
                       parentRef={ref}
+                      supportsExactActions={supportsExactActions}
+                      provenGeneration={provenGenerations?.get(row.remote.id) ?? null}
+                      tasksState={tasksState}
                       // Its provider instance belongs to the environment it runs in.
                       provider={providersByEnvironment
                         .get(row.remote.remoteChild.environmentId)

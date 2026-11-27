@@ -114,6 +114,16 @@ export const getOrCreateEnvironmentKeyPairFromSecretStore = Effect.fn(function* 
   return yield* persistEnvironmentKeyPair(secrets, keyPair);
 });
 
+/** Rotate only in an offline copy before it can be used as a new environment. */
+export const rotateEnvironmentKeyPair = Effect.fn("rotateEnvironmentKeyPair")(function* (
+  secrets: ServerSecretStore.ServerSecretStore["Service"],
+) {
+  yield* secrets.remove(CLOUD_LINK_KEY_PAIR);
+  yield* secrets.remove(CLOUD_LINK_PRIVATE_KEY);
+  yield* secrets.remove(CLOUD_LINK_PUBLIC_KEY);
+  yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+});
+
 /** The environment's Ed25519 relay signing key, loaded at startup and parsed on first use. */
 export class EnvironmentSigningKey extends Context.Service<
   EnvironmentSigningKey,

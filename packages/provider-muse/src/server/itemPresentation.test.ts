@@ -42,10 +42,20 @@ describe("Muse item presentation", () => {
       museToolPresentation(
         item({
           tool: "apply_patch",
-          args: JSON.stringify({ path: "README.md", patch: "@@ -1 +1 @@\n-old\n+new" }),
+          status: "rejected",
+          failureReason: "Patch rejected: data:image/png;base64,Tl9NVVNFX0VESVQ=",
+          args: JSON.stringify({
+            path: "README.md",
+            patch: "@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=",
+          }),
         }),
       ),
-    ).toMatchObject({ type: "file_change", diffStr: "@@ -1 +1 @@\n-old\n+new" });
+    ).toMatchObject({
+      type: "file_change",
+      status: "failed",
+      title: "apply_patch: Patch rejected: [image omitted]",
+      diffStr: "@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=",
+    });
   });
 
   it.each(["rejected", "timedOut", "handedOff"])(
@@ -61,14 +71,15 @@ describe("Muse item presentation", () => {
   );
 
   it("lists each web search hit and links a fetched page", () => {
+    const imageUrl = "data:image/png;base64,Tl9NVVNFX1BBR0U=";
     const search = item({
       tool: "web_search",
-      args: JSON.stringify({ query: "node lts" }),
+      args: JSON.stringify({ query: `node lts ${imageUrl}` }),
       visibleOutput: JSON.stringify({
         query: "node lts",
         results: [
           { url: "https://nodejs.org/", title: "Node.js", snippet: "Node 24 is LTS", extra: 1 },
-          { url: "", title: "", snippet: "No link" },
+          { url: imageUrl, title: `More ${imageUrl}`, snippet: `No link ${imageUrl}` },
         ],
       }),
     });
@@ -76,20 +87,44 @@ describe("Muse item presentation", () => {
       status: "completed",
       title: "web_search",
       type: "web_search",
-      patterns: ["node lts"],
+      patterns: ["node lts [image omitted]"],
       results: [
         { url: "https://nodejs.org/", title: "Node.js", snippet: "Node 24 is LTS" },
-        { snippet: "No link" },
+        { title: "More [image omitted]", snippet: "No link [image omitted]" },
       ],
     });
     const fetch = item({
       tool: "web_fetch",
       args: JSON.stringify({ url: "https://nodejs.org/en/about" }),
-      visibleOutput: "About Node.js",
+      visibleOutput: `<html><body>About Node.js\n${imageUrl}\n<svg><desc>Icon</desc></svg>\nInstallation guide</body></html>`,
     });
     expect(museToolPresentation(fetch)).toMatchObject({
       type: "web_search",
-      results: [{ url: "https://nodejs.org/en/about", snippet: "About Node.js" }],
+      results: [
+        {
+          url: "https://nodejs.org/en/about",
+          snippet:
+            "<html><body>About Node.js\n[image omitted]\n<svg><desc>Icon</desc></svg>\nInstallation guide</body></html>",
+        },
+      ],
+    });
+  });
+
+  it("keeps a bounded page excerpt and records the original size", () => {
+    const page = "é".repeat(8_001);
+    const fetch = item({
+      tool: "web_fetch",
+      args: JSON.stringify({ url: "https://example.test/guide" }),
+      visibleOutput: page,
+    });
+
+    expect(museToolPresentation(fetch)).toMatchObject({
+      results: [
+        {
+          url: "https://example.test/guide",
+          snippet: `${page.slice(0, 7_971)}\n[data omitted] (16002 bytes)`,
+        },
+      ],
     });
   });
 });

@@ -1,23 +1,36 @@
 import { describe, expect, it } from "vite-plus/test";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  resolveContextPolicy,
+} from "@t3tools/contracts";
 
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import {
+  ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+  ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
+  buildAcpContextPolicyNegotiation,
   decideToolCallUpdateEmission,
   applyAcpAgentTerminalUpdate,
   acpContentBlockDisplayText,
   embeddedTerminalIdsFromSessionUpdate,
   extractMcpToolCallIdentity,
+  liveAcpSessionModelId,
   mergeToolCallState,
   parsePermissionRequest,
   parseSessionModeState,
   parseSessionUpdateEvent,
+  resolveConfirmedAcpModelId,
   sessionModelStateFromInitialize,
   sessionUpdateCountsAsLoadReplayActivity,
   sessionUpdateIsReplay,
   syntheticLoadSessionResponseFromInitialize,
   toolCallProgressLength,
   toolCallVisibleOutputChanged,
+  withAcpContextPolicyNegotiation,
   withTrackedPermissionToolCall,
   type AcpToolCallState,
 } from "./runtimeModel.ts";
@@ -1779,5 +1792,242 @@ describe("embeddedTerminalIdsFromSessionUpdate", () => {
         },
       }),
     ).toBeUndefined();
+  });
+});
+
+describe("ACP context policy helpers", () => {
+  const providerSessionId = ProviderSessionId.make("ps-1");
+  const providerThreadId = ProviderThreadId.make("pt-1");
+  const modelSelection = {
+    instanceId: ProviderInstanceId.make("acp-instance"),
+    model: "model-a",
+  };
+  const providerThread = {
+    id: providerThreadId,
+    status: "active" as const,
+    nativeThreadRef: {
+      driver: ProviderDriverKind.make("acpRegistry"),
+      nativeId: "native-1",
+      strength: "strong" as const,
+    },
+  };
+
+  it.each([
+    {
+      name: "Kiro native method advertised",
+      input: { compactsContext: true, compactSessionSupported: true },
+      canCompact: true,
+    },
+    {
+      name: "Kiro native method absent",
+      input: { compactsContext: true, compactSessionSupported: false },
+      canCompact: false,
+    },
+    {
+      name: "advertised compact command present on active session",
+      input: {
+        compactsContext: true,
+        compactViaAdvertisedCommand: true,
+        advertisedCommandNames: new Set(["plan", "compact"]),
+      },
+      canCompact: true,
+    },
+    {
+      name: "advertised compact command absent on active session",
+      input: {
+        compactsContext: true,
+        compactViaAdvertisedCommand: true,
+        advertisedCommandNames: new Set(["plan"]),
+      },
+      canCompact: false,
+    },
+    {
+      name: "unverified manual supportsCompaction flag (Grok) does not enable automatic route",
+      input: { compactsContext: true },
+      canCompact: false,
+    },
+  ])("evaluates live negotiation for $name", ({ input, canCompact }) => {
+    const negotiation = buildAcpContextPolicyNegotiation({
+      ...input,
+      providerSessionId,
+      providerThread,
+      activeSessionId: "native-1",
+      generation: "gen-1",
+      modelSelection,
+    });
+    expect(negotiation).toEqual({
+      attachment: {
+        providerSessionId,
+        providerThreadId,
+        nativeThreadId: "native-1",
+        generation: "gen-1",
+      },
+      basis: { modelSelection },
+      canCompact,
+    });
+    expect(
+      resolveContextPolicy({
+        policy: { mode: "threshold", at: { unit: "tokens", value: 50_000 } },
+        capability: ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+        windowTokens: 200_000,
+        sessionQualified: negotiation!.canCompact,
+        editing: true,
+      }),
+    ).toEqual(
+      canCompact
+        ? { status: "ready", target: { mode: "threshold", atTokens: 50_000 } }
+        : { status: "pending", reason: "sessionCheck" },
+    );
+  });
+
+  it("omits negotiation when compaction is unsupported, inactive, broken, or missing generation", () => {
+    expect(
+      resolveContextPolicy({
+        policy: { mode: "threshold", at: { unit: "tokens", value: 50_000 } },
+        capability: ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
+        windowTokens: 200_000,
+        sessionQualified: false,
+        editing: true,
+      }),
+    ).toEqual({ status: "parked", reason: "unsupportedThreshold" });
+
+    for (const overrides of [
+      { compactsContext: false },
+      { activeSessionId: "other-session" },
+      { generation: undefined },
+      { generation: "   " },
+      { providerThread: { ...providerThread, status: "error" as const } },
+      { providerThread: { ...providerThread, nativeThreadRef: null } },
+    ]) {
+      expect(
+        buildAcpContextPolicyNegotiation({
+          compactsContext: true,
+          compactViaAdvertisedCommand: true,
+          advertisedCommandNames: new Set(["compact"]),
+          providerSessionId,
+          providerThread,
+          activeSessionId: "native-1",
+          generation: "gen-1",
+          modelSelection,
+          ...overrides,
+        }),
+      ).toBeUndefined();
+    }
+
+    const stripped = withAcpContextPolicyNegotiation(
+      {
+        ...providerThread,
+        contextPolicyNegotiation: {
+          attachment: {
+            providerSessionId,
+            providerThreadId,
+            nativeThreadId: "native-1",
+            generation: "gen-1",
+          },
+          basis: { modelSelection },
+          canCompact: true,
+        },
+      } as never,
+      undefined,
+    );
+    expect(stripped).not.toHaveProperty("contextPolicyNegotiation");
+  });
+
+  it("confirms ACP session model basis only with live or applied model evidence", () => {
+    const modelOption = (currentValue: string): EffectAcpSchema.SessionConfigOption => ({
+      type: "select",
+      id: "model",
+      name: "Model",
+      category: "model",
+      currentValue,
+      options: [
+        { value: "model-a", name: "Model A" },
+        { value: "model-b", name: "Model B" },
+      ],
+    });
+    expect(liveAcpSessionModelId({ configOptions: [modelOption("model-a")], models: null })).toBe(
+      "model-a",
+    );
+    expect(
+      liveAcpSessionModelId({
+        configOptions: [],
+        models: { currentModelId: "legacy-a", availableModels: [] },
+      }),
+    ).toBe("legacy-a");
+
+    // Explicit model without any setter path or live metadata is never confirmed.
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "unapplied-model",
+        appliedModel: undefined,
+        configOptions: [],
+        models: null,
+        hasRequestedOptions: false,
+      }),
+    ).toEqual({ confirmed: false });
+
+    // Explicit model applied and matched by live config option is confirmed.
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "model-b",
+        appliedModel: "model-b",
+        configOptions: [modelOption("model-b")],
+        models: null,
+        hasRequestedOptions: false,
+      }),
+    ).toEqual({ confirmed: true, confirmedModelId: "model-b" });
+
+    // Explicit model when agent silently keeps another live model is rejected.
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "model-b",
+        appliedModel: "model-b",
+        configOptions: [modelOption("model-a")],
+        models: null,
+        hasRequestedOptions: false,
+      }),
+    ).toEqual({ confirmed: false });
+
+    // Unconfigured session (e.g., fork) confirms explicit model only if live surface matches and no options pending.
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "model-a",
+        configOptions: [modelOption("model-a")],
+        models: null,
+        hasRequestedOptions: false,
+      }),
+    ).toEqual({ confirmed: true, confirmedModelId: "model-a" });
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "model-b",
+        configOptions: [modelOption("model-a")],
+        models: null,
+        hasRequestedOptions: false,
+      }),
+    ).toEqual({ confirmed: false });
+
+    // Default alias after switching away from initial model without reverting is rejected on generic ACP.
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "default",
+        appliedModel: undefined,
+        configOptions: [modelOption("model-b")],
+        models: null,
+        hasRequestedOptions: false,
+        initialModelId: "model-a",
+      }),
+    ).toEqual({ confirmed: false });
+
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "default",
+        appliedModel: "model-b",
+        previousLiveModelId: "model-b",
+        configOptions: [modelOption("model-b")],
+        models: null,
+        hasRequestedOptions: false,
+        initialModelId: "model-a",
+      }),
+    ).toEqual({ confirmed: false });
   });
 });

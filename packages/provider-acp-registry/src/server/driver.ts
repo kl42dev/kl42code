@@ -12,6 +12,7 @@ import {
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -28,16 +29,22 @@ import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { AcpRegistryAdapterV2Driver, type AcpRegistryAdapterV2DriverEnv } from "./adapter.ts";
+import {
+  getAcpRegistryStaticCapabilities,
+  AcpRegistryAdapterV2Driver,
+  type AcpRegistryAdapterV2DriverEnv,
+} from "./adapter.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import type { ProviderSnapshot } from "@t3tools/provider-core/server/snapshot";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import { UNKNOWN_CONTEXT_FILES_DECLARATION } from "@t3tools/provider-core/server/contextFiles";
 import {
   providerModelsFromSettings,
   providerProbeEnvironment,
@@ -340,13 +347,12 @@ function baseSnapshot(
 }
 
 export function applyAcpRegistryAvailableCommands(
-  provider: ServerProvider,
+  provider: ProviderSnapshot,
   commands: Option.Option<AcpRegistryAvailableCommands>,
-): ServerProvider {
-  return Option.match(commands, {
-    onNone: () => provider,
-    onSome: ({ slashCommands, skills }) => ({ ...provider, slashCommands, skills }),
-  });
+): ProviderSnapshot {
+  if (Option.isNone(commands)) return provider;
+  const { skillsPending: _skillsPending, skillsUnread: _skillsUnread, ...current } = provider;
+  return { ...current, slashCommands: commands.value.slashCommands, skills: commands.value.skills };
 }
 
 export function applyAcpRegistryLiveConfiguration(
@@ -612,8 +618,10 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     supportsMultipleInstances: true,
     hasDefaultInstance: false,
   },
+  contextFiles: UNKNOWN_CONTEXT_FILES_DECLARATION,
   configSchema: AcpRegistrySettings,
   defaultConfig: () => decodeSettings({}),
+  getStaticCapabilities: getAcpRegistryStaticCapabilities,
   create: Effect.fn("AcpRegistryDriver.create")(function* ({
     instanceId,
     displayName,
@@ -705,7 +713,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       });
     const clearLearnedModels = Ref.set(learnedModels, []);
     const withLiveRuntimeState = Effect.fn("AcpRegistryDriver.withLiveRuntimeState")(function* (
-      input: ServerProvider,
+      input: ProviderSnapshot,
     ) {
       if (input.auth.status === "unauthenticated") yield* confirmedAuthentication.set(false);
       const provider =
@@ -748,6 +756,9 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
               : provider,
           ),
         ),
+      ),
+      Effect.map((provider) =>
+        provider.installed ? { ...provider, skillsPending: true as const } : provider,
       ),
       Effect.flatMap(withLiveRuntimeState),
     );
@@ -830,6 +841,13 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         publishSnapshot,
       }) {
         if (!snapshot.installed) return Effect.void;
+        const publishUnread = liveSnapshotSemaphore.withPermit(
+          getSnapshot.pipe(
+            Effect.flatMap(({ skillsPending, ...current }) =>
+              skillsPending ? publishSnapshot({ ...current, skillsUnread: true }) : Effect.void,
+            ),
+          ),
+        );
         const publishEnrichment = (
           Option.isSome(runtimeCoordinator)
             ? runtimeCoordinator.value.runBackgroundProbe(
@@ -842,33 +860,38 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         ).pipe(
           Effect.flatMap(
             Option.match({
-              onNone: () => Effect.void,
+              onNone: () => publishUnread,
               onSome: ({ provider, generation }) =>
                 liveSnapshotSemaphore.withPermit(
                   Ref.get(enrichmentCache).pipe(
                     Effect.flatMap((current) =>
                       current.generation === generation
-                        ? withLiveRuntimeState(provider).pipe(Effect.flatMap(publishSnapshot))
+                        ? withLiveRuntimeState(
+                            provider.installed && provider.nativeSessions === undefined
+                              ? { ...provider, skillsUnread: true }
+                              : provider,
+                          ).pipe(Effect.flatMap(publishSnapshot))
                         : Effect.void,
                     ),
                   ),
                 ),
             }),
           ),
+          Effect.tapCause((cause) =>
+            Cause.hasInterruptsOnly(cause) ? Effect.void : publishUnread,
+          ),
         );
         if (Option.isNone(runtimeCoordinator)) return publishEnrichment;
 
         const publishLiveCommands = runtimeCoordinator.value.watchAvailableCommands(
           instanceId,
-          ({ slashCommands, skills }) =>
+          (commands) =>
             liveSnapshotSemaphore.withPermit(
               getSnapshot.pipe(
                 Effect.flatMap((current) =>
-                  publishSnapshot({
-                    ...current,
-                    slashCommands,
-                    skills,
-                  }),
+                  publishSnapshot(
+                    applyAcpRegistryAvailableCommands(current, Option.some(commands)),
+                  ),
                 ),
               ),
             ),
@@ -999,6 +1022,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       accentColor,
       enabled,
       auth,
+      machineSkillsFromStatus: true,
       snapshot: {
         ...snapshot,
         refresh: snapshot.refresh.pipe(Effect.tap(() => controller.refreshMethods ?? Effect.void)),

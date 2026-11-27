@@ -1,8 +1,7 @@
 import { type EnvironmentId, type ProjectId, type ThreadId } from "@t3tools/contracts";
 import {
-  activePromptChoices,
+  activePromptManagerChoices,
   resolveEffectiveActivePrompts,
-  resolveProviderSkillsForCwd,
 } from "@t3tools/client-runtime/providerSkills";
 import { useGT } from "gt-react";
 import { AlertTriangleIcon, ChevronRightIcon, PinIcon } from "lucide-react";
@@ -36,9 +35,7 @@ export function ActivePromptsControl(props: {
     environmentId: props.environmentId,
     threadId: props.threadId,
   });
-  const provider = useEnvironmentProviders()
-    .get(props.environmentId)
-    ?.find((candidate) => candidate.instanceId === shell?.providerInstanceId);
+  const providers = useEnvironmentProviders().get(props.environmentId) ?? [];
 
   if (!enabled || shell === null) return null;
 
@@ -48,12 +45,20 @@ export function ActivePromptsControl(props: {
     serverSettings: serverConfig?.settings,
     projectId,
   });
-  const choices = activePromptChoices(
-    effectiveState.effective,
-    provider ? resolveProviderSkillsForCwd(provider, props.gitCwd) : [],
-  );
+  // Only lists this client holds: a pin counts as missing once none could still list it.
+  const choices = activePromptManagerChoices({
+    catalogCapability: serverConfig?.environment.capabilities.activePromptsCatalog === true,
+    pinned: effectiveState.effective,
+    catalog: null,
+    providers,
+    provider: providers.find((candidate) => candidate.instanceId === shell.providerInstanceId),
+    cwd: props.gitCwd,
+    instanceId: shell.providerInstanceId,
+  });
   const activeCount = effectiveState.effective.length;
-  const missingCount = choices.filter((choice) => choice.pinned && !choice.available).length;
+  const missingCount = choices.filter(
+    (choice) => choice.pinned && choice.delivery === "missing",
+  ).length;
 
   return (
     <>

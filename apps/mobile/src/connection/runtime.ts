@@ -15,7 +15,7 @@ import { Atom } from "effect/reactivity";
 import type { FoundationHotModule } from "../lib/foundation-fast-refresh";
 import { hotSwappableAtomRuntime } from "../lib/hot-swappable-atom-runtime";
 import * as Runtime from "../lib/runtime";
-import { resolveCloudPublicConfig } from "../features/cloud/publicConfig";
+import { fetchWsConnect } from "../features/cloud/wsConnectFetch";
 import { appAtomRegistry } from "../state/atom-registry";
 import * as BackgroundActivity from "./background-activity";
 import * as ConnectionPlatform from "./platform";
@@ -25,11 +25,7 @@ declare const module: { readonly hot?: FoundationHotModule } | undefined;
 const layerProvidedConnectionPlatform = ConnectionPlatform.layer.pipe(Layer.provide(Runtime.layer));
 const layerTeamHostPlatform = Layer.succeed(
   TeamHostPlatform,
-  teamHostPlatformFromAccount(resolveCloudPublicConfig(), appAtomRegistry, async (input, init) => {
-    // XMLHttpRequest fetch follows redirects even when the caller refuses them.
-    const { fetch } = await import("expo/fetch");
-    return fetch(input instanceof URL ? input.href : input, init);
-  }),
+  teamHostPlatformFromAccount(appAtomRegistry, fetchWsConnect),
 );
 
 const layerSnapshotLoader = Layer.mergeAll(

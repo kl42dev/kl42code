@@ -1,4 +1,8 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import {
+  stripProviderMediaText,
+  stripProviderWebDisplay,
+} from "@t3tools/provider-core/server/providerMediaText";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
@@ -170,7 +174,7 @@ export function openCodeToolTurnItem(
       const newStr = recordText(input, "newString", "content", "newText");
       const diffStr =
         recordString(tool.completedMetadata, "diff", "patch") ??
-        (base.status === "failed" && output?.trim() ? output : undefined);
+        (base.status === "failed" && output?.trim() ? stripProviderMediaText(output) : undefined);
       return {
         ...base,
         type: "file_change",
@@ -183,6 +187,8 @@ export function openCodeToolTurnItem(
     case "file_search": {
       const pattern = recordString(input, "pattern", "query", "path", "filePath");
       const searchRoot = (recordString(input, "path", "filePath") ?? pattern)?.trim();
+      const preview =
+        output === undefined || base.status !== "failed" ? output : stripProviderMediaText(output);
       return {
         ...base,
         title:
@@ -190,11 +196,11 @@ export function openCodeToolTurnItem(
           base.title,
         type: "file_search",
         ...(pattern === undefined ? {} : { pattern }),
-        ...(!output?.trim() || searchRoot === undefined
+        ...(!preview?.trim() || searchRoot === undefined
           ? {}
           : {
               results: [
-                { fileName: searchRoot, preview: output.slice(0, SEARCH_PREVIEW_MAX_CHARS) },
+                { fileName: searchRoot, preview: preview.slice(0, SEARCH_PREVIEW_MAX_CHARS) },
               ],
             }),
       };
@@ -202,9 +208,9 @@ export function openCodeToolTurnItem(
     case "web_search": {
       const pattern = recordString(input, "query", "url", "pattern");
       const url = recordString(input, "url")?.trim();
-      return {
-        ...base,
-        type: "web_search",
+      const codeSearch = /^code_?search$/i.test(tool.name);
+      const display = {
+        title: base.title,
         ...(pattern === undefined ? {} : { patterns: [pattern] }),
         ...(!output?.trim()
           ? {}
@@ -212,10 +218,15 @@ export function openCodeToolTurnItem(
               results: [
                 {
                   ...(url === undefined ? {} : { url }),
-                  snippet: output.slice(0, SEARCH_PREVIEW_MAX_CHARS),
+                  snippet: codeSearch ? output.slice(0, SEARCH_PREVIEW_MAX_CHARS) : output,
                 },
               ],
             }),
+      };
+      return {
+        ...base,
+        ...(codeSearch ? display : stripProviderWebDisplay(display)),
+        type: "web_search",
       };
     }
     case "dynamic_tool": {

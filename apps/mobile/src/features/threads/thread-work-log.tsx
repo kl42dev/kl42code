@@ -81,6 +81,7 @@ import {
   isJsonToolText,
   toolCallLines,
   turnItemOutputImages,
+  turnItemImageStagingFailures,
   turnItemOutputText,
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { useTurnItemDetail } from "../../state/queries";
@@ -1016,8 +1017,9 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
       : null;
   // Signed in, the notice is an ordinary row again.
   const opensMcpSignIn = mcpSignInTarget !== null && !mcpSignedIn;
-  // A sign-in notice opens its sheet instead; a nested button would be out of VoiceOver's reach.
-  const canExpand = row.canExpand && notifiedSubagentThreadId === undefined && !opensMcpSignIn;
+  const inlineNotice = notice.type === "system_notice" && notice.noticeCode !== undefined;
+  const canExpand =
+    row.canExpand && notifiedSubagentThreadId === undefined && !opensMcpSignIn && !inlineNotice;
   const reasoning = row.projectedItem.item.type === "reasoning" ? row.projectedItem.item : null;
   const fetchedItem = fetchedDetail.data?.item ?? null;
   const isRead = toolGroupAction(row.workEntry) === "read";
@@ -1074,6 +1076,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const displayText =
     row.groupStandIn?.label ?? workEntryRowLabel(row.workEntry, expanded, messages);
   const isSystemNotice = row.projectedItem.item.type === "system_notice";
+  const isRecoveryWarning = inlineNotice && notice.level === "warning";
   const isUsageLimit =
     row.projectedItem.item.type === "error" &&
     row.projectedItem.item.failure.class === "usage_limit" &&
@@ -1163,7 +1166,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
                   icon={icon}
                   color={props.iconSubtleColor}
                   colorClassName={
-                    isUsageLimit
+                    isUsageLimit || isRecoveryWarning
                       ? "accent-warning-foreground"
                       : iconIsDestructive
                         ? "accent-adaptive-rose-600-400"
@@ -1175,7 +1178,14 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
               )}
             </WorkLogIconSlot>
             <WorkLogLabel
-              tone={isUsageLimit ? "warning" : iconIsDestructive ? "danger" : "default"}
+              tone={
+                isUsageLimit || isRecoveryWarning
+                  ? "warning"
+                  : iconIsDestructive
+                    ? "danger"
+                    : "default"
+              }
+              wrap={inlineNotice}
             >
               {displayText}
               {answerPreview ? (
@@ -1379,6 +1389,11 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
                 )}
               </Text>
             ) : null}
+            {turnItemImageStagingFailures(shownItem, messages).map(({ imageIndex, message }) => (
+              <Text className="text-warning-foreground" key={imageIndex}>
+                {message}
+              </Text>
+            ))}
             {streamsOutput ? null : exitLine}
           </ScrollView>
           {streamsOutput ? (

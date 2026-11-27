@@ -11,7 +11,11 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
-import { type FxAdapterV2DriverEnv, makeFxAdapterV2Driver } from "./adapter.ts";
+import {
+  fxStaticCapabilities,
+  type FxAdapterV2DriverEnv,
+  makeFxAdapterV2Driver,
+} from "./adapter.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import {
   buildInitialFxProviderSnapshot,
@@ -24,6 +28,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import { UNKNOWN_CONTEXT_FILES_DECLARATION } from "@t3tools/provider-core/server/contextFiles";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -79,8 +84,10 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
     displayName: "fx",
     supportsMultipleInstances: true,
   },
+  contextFiles: UNKNOWN_CONTEXT_FILES_DECLARATION,
   configSchema: FxSettings,
   defaultConfig: (): FxSettings => decodeFxSettings({}),
+  getStaticCapabilities: () => fxStaticCapabilities,
   create: Effect.fn("FxDriver.create")(function* ({
     instanceId,
     displayName,
@@ -188,6 +195,16 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
         ),
       );
 
+    const readSkills = (cwd?: string) =>
+      !effectiveConfig.enabled
+        ? snapshot.getSnapshot
+        : Effect.all([
+            snapshot.getSnapshot,
+            discoverFxSkills({ cwd, environment: processEnv }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+            ),
+          ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })));
     return {
       instanceId,
       driverKind: FX_DRIVER_KIND,
@@ -196,16 +213,8 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
       accentColor,
       enabled,
       snapshot,
-      snapshotForCwd: (cwd) =>
-        !effectiveConfig.enabled
-          ? snapshot.getSnapshot
-          : Effect.all([
-              snapshot.getSnapshot,
-              discoverFxSkills({ cwd, environment: processEnv }).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystem),
-                Effect.provideService(Path.Path, path),
-              ),
-            ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills }))),
+      machineSkillDiscovery: () => readSkills(),
+      snapshotForCwd: readSkills,
       personalSkillRoots: Effect.sync(() => fxPersonalSkillRoots(path, processEnv)),
       orchestrationAdapter,
       textGeneration: unsupportedTextGeneration,

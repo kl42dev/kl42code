@@ -20,6 +20,7 @@ import * as OpenCode2Client from "@t3tools/provider-opencode/server/v2/OpenCode2
 import * as OpenCode2Server from "@t3tools/provider-opencode/server/v2/OpenCode2Server";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import type { ProviderReplayGate } from "@t3tools/provider-testing/replayGate";
@@ -341,6 +342,7 @@ export const openCode2ReplayRuntime = (
     readonly attachmentsDir?: string;
     readonly resolveExtractedTextPath?: (path: string) => Effect.Effect<string | undefined>;
     readonly fileSystem?: FileSystem.FileSystem;
+    readonly observeThreadTools?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeThreadTools"];
   },
 ) =>
   Effect.gen(function* () {
@@ -367,6 +369,9 @@ export const openCode2ReplayRuntime = (
         interactionMode: "default",
         cwd: "/work/opencode2",
       },
+      ...(options?.observeThreadTools === undefined
+        ? {}
+        : { observeThreadTools: options.observeThreadTools }),
     });
   }).pipe(
     Effect.provide(

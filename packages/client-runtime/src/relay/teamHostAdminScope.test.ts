@@ -3,7 +3,11 @@ import { AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
-import { createTeamHostAdminScope, readTeamHostAdminSession } from "./teamHostAdminScope.ts";
+import {
+  createTeamHostAdminScope,
+  readTeamHostAdminSession,
+  readTeamHostScopeSession,
+} from "./teamHostAdminScope.ts";
 import { wsConnectAccountAtom } from "./wsConnectSession.ts";
 
 function setup() {
@@ -71,4 +75,20 @@ describe("team host admin scope", () => {
       expect(complete).not.toHaveBeenCalled();
     },
   );
+
+  it("allows a signed-in member on a non-installation scope and still rejects session replacement", async () => {
+    const { registry, session, setAccount } = setup();
+    setAccount("member");
+    expect(readTeamHostAdminSession(registry)).toBeNull();
+    expect(readTeamHostScopeSession(registry)).toBe(session);
+    const scope = createTeamHostAdminScope(registry, session, () => true, {
+      requireInstallationAdmin: false,
+    });
+    await expect(scope.relay(async () => "team-links")).resolves.toBe("team-links");
+
+    registry.set(managedRelaySessionAtom, { ...session });
+    await expect(scope.relay(async () => "stale")).rejects.toMatchObject({
+      reason: "scopeChanged",
+    });
+  });
 });

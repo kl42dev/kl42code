@@ -10,6 +10,7 @@ import { V5StackHeader } from "../../native/V5StackHeader.ios";
 import { WorkspaceSlotOptionsContext } from "../../native/v5-workspace-context";
 import {
   InspectorCloseContext,
+  InspectorColumnVisibleContext,
   useInspectorBarSlot,
   type InspectorBarStore,
 } from "./inspector-bar-store";
@@ -69,11 +70,13 @@ function PaneScreenContent(props: {
  */
 export function InspectorColumnScreens(props: {
   readonly content: InspectorContent | undefined;
+  readonly visible?: boolean;
   readonly onClose: () => void;
   /** Drawn over the active pane. */
   readonly overlay?: ReactNode;
 }) {
   const panes = useMountedInspectorPanes(props.content);
+  const columnVisible = props.visible ?? true;
   return panes.map((pane) => {
     const active = pane.key === props.content?.active;
     return (
@@ -82,11 +85,13 @@ export function InspectorColumnScreens(props: {
         screenKey={`inspector:${pane.key}`}
         activityMode={active ? "attached" : "detached"}
       >
-        <PaneScreenContent
-          pane={pane}
-          resetKeys={props.content?.resetKeys}
-          onClose={props.onClose}
-        />
+        <InspectorColumnVisibleContext value={columnVisible && active}>
+          <PaneScreenContent
+            pane={pane}
+            resetKeys={props.content?.resetKeys}
+            onClose={props.onClose}
+          />
+        </InspectorColumnVisibleContext>
         {active ? props.overlay : null}
       </Split.Inspector>
     );

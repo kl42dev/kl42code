@@ -25,7 +25,7 @@ type SkillRoot = {
   readonly followsLinks?: false;
 };
 
-const FX_WORKSPACE_ROOTS: ReadonlyArray<SkillRoot> = [
+export const FX_WORKSPACE_ROOTS: ReadonlyArray<SkillRoot> = [
   { relative: ".fx/skills", rank: 1 },
   { relative: "skills", rank: 1 },
   { relative: ".opencode/skills", rank: 2 },
@@ -34,7 +34,7 @@ const FX_WORKSPACE_ROOTS: ReadonlyArray<SkillRoot> = [
   { relative: ".agents/skills", rank: 2 },
   { relative: ".claw/skills", rank: 2 },
 ];
-const FX_HOME_ROOTS: ReadonlyArray<SkillRoot> = [
+export const FX_HOME_ROOTS: ReadonlyArray<SkillRoot> = [
   { relative: ".fx/skills", rank: 0, followsLinks: false },
   { relative: ".config/opencode/skills", rank: 2 },
   { relative: ".codex/skills", rank: 2 },
@@ -233,14 +233,14 @@ export function fxPersonalSkillRoots(
  * fx scans the workspace roots of each directory from the workspace up to,
  * not including, HOME, then its managed root, then the home roots.
  */
-function skillRoots(path: Path.Path, cwd: string, home: string) {
+function skillRoots(path: Path.Path, cwd: string | undefined, home: string) {
   const roots: Array<{
     readonly directory: string;
     readonly scope: string;
     readonly rank: number;
     readonly followsLinks: boolean;
   }> = [];
-  for (let current = cwd; current !== home;) {
+  for (let current = cwd; current !== undefined && current !== home;) {
     for (const root of FX_WORKSPACE_ROOTS) {
       roots.push({
         directory: path.join(current, root.relative),
@@ -351,7 +351,7 @@ const discoverSkillsInRoot = Effect.fn("discoverFxSkillsInRoot")(function* (inpu
  * takes the first copy, so that is the one listed here.
  */
 export const discoverFxSkills = Effect.fn("discoverFxSkills")(function* (input: {
-  readonly cwd: string;
+  readonly cwd?: string | undefined;
   readonly environment: NodeJS.ProcessEnv;
 }): Effect.fn.Return<ReadonlyArray<ServerProviderSkill>, never, FileSystem.FileSystem | Path.Path> {
   // fx reads skills only under a set HOME, and compares HOME and the
@@ -359,11 +359,30 @@ export const discoverFxSkills = Effect.fn("discoverFxSkills")(function* (input: 
   const configuredHome = input.environment.HOME?.trim();
   if (!configuredHome) return [];
   const fileSystem = yield* FileSystem.FileSystem;
-  const realPath = (target: string) =>
-    fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => target));
-  const home = yield* realPath(configuredHome);
-  const cwd = yield* realPath(input.cwd);
   const path = yield* Path.Path;
+  // Canonicalize through the deepest existing ancestor so a missing cwd still matches HOME across symlinks.
+  const canonicalPath = Effect.fnUntraced(function* (target: string) {
+    const resolved = path.resolve(target);
+    const missing: Array<string> = [];
+    let current = resolved;
+    for (;;) {
+      const real = yield* fileSystem.realPath(current).pipe(Effect.option);
+      if (Option.isSome(real)) {
+        if (missing.length === 0) return real.value;
+        // Missing segments can only hang below a directory; a link to a file is not an ancestor.
+        const info = yield* fileSystem.stat(real.value).pipe(Effect.option);
+        if (Option.isSome(info) && info.value.type === "Directory") {
+          return path.join(real.value, ...missing);
+        }
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      missing.unshift(path.basename(current));
+      current = parent;
+    }
+  });
+  const home = yield* canonicalPath(configuredHome);
+  const cwd = input.cwd === undefined ? undefined : yield* canonicalPath(input.cwd);
   const seenFolders = new Set<string>();
   // `$review` and `$Review` each load the skill whose name matches the typed
   // case, so only an exact repeat of a name is dropped.

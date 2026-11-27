@@ -150,6 +150,7 @@ interface HarnessOptions {
   readonly generateTitle?: TextGeneration.TextGeneration["Service"]["generateThreadTitle"];
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly orchestratorSettings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly getLaunchSettings?: ServerSettings.ServerSettingsService["Service"]["getSettings"];
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly git?: Partial<GitWorkflow.GitWorkflowService["Service"]>;
@@ -166,9 +167,15 @@ function makeHarness(options: HarnessOptions = {}) {
   const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
     { name: "thread-launch" },
     layerRegistry,
-    { databaseLayer: layerDatabase, runEffectWorker: false },
+    {
+      databaseLayer: layerDatabase,
+      runEffectWorker: false,
+      serverSettings: options.orchestratorSettings,
+    },
   );
-  const layerServerSettings = ServerSettings.layerTest(options.serverSettings);
+  const layerServerSettings = ServerSettings.layerTest(
+    options.serverSettings ?? options.orchestratorSettings,
+  );
   const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
   const layerThreadManagement = ThreadManagement.layer.pipe(
     Layer.provide(layerOrchestrator),
@@ -383,6 +390,31 @@ function launchInput(input: {
   };
 }
 
+it.effect("returns the inherited project context policy when launching a thread", () => {
+  const harness = makeHarness({
+    orchestratorSettings: {
+      projectSettingsOverrides: {
+        [projectId]: { contextPolicy: { mode: "off" }, contextPolicyRevision: "saved-default" },
+      },
+    },
+  });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const { threadId, projection } = yield* launches.launch(
+      launchInput({ command: "command:inherit-on-launch", thread: "thread:inherit-on-launch" }),
+    );
+    const { projection: snapshot } = yield* threads.getThreadSnapshotWindow(threadId, {
+      rowLimit: 1,
+    });
+    assert.deepEqual(snapshot.effectiveContextPolicy, {
+      key: { source: "project", projectId, revision: "saved-default" },
+      policy: { mode: "off" },
+    });
+    assert.deepEqual(projection.effectiveContextPolicy, snapshot.effectiveContextPolicy);
+  }).pipe(Effect.provide(harness.layer));
+});
+
 it.effect.each(
   (["new", "existing"] as const).flatMap((target) =>
     (["user", "agent"] as const).map((createdBy) => ({ target, createdBy })),
@@ -390,7 +422,13 @@ it.effect.each(
 )(
   "attributes $createdBy-configured automations in $target threads without changing their prompt",
   ({ target, createdBy }) => {
-    const harness = makeHarness();
+    const harness = makeHarness({
+      orchestratorSettings: {
+        projectSettingsOverrides: {
+          [projectId]: { contextPolicy: { mode: "off" }, contextPolicyRevision: "saved-default" },
+        },
+      },
+    });
     const layerScheduledTasks = ScheduledTasks.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -413,6 +451,15 @@ it.effect.each(
               launchInput({ command: "command:existing", thread: "thread:existing" }),
             )
           : null;
+      const bypassId = CommandId.make("command:existing-provider-defaults");
+      if (existing !== null) {
+        yield* threads.dispatch({
+          type: "thread.context-policy.set",
+          commandId: bypassId,
+          threadId: existing.threadId,
+          contextPolicy: { mode: "providerDefaults" },
+        });
+      }
       const { task } = yield* tasks.upsert({
         id: ScheduledTaskId.make("scheduled-task:attribution"),
         title: "Daily audit",
@@ -439,8 +486,20 @@ it.effect.each(
         projectThreads[0];
       assert.isDefined(thread);
       assert.equal(result.threadId, thread!.id);
-      const projection = yield* threads.getThreadProjection(thread!.id);
+      const projection = yield* existing === null
+        ? preparationSettled(thread!.id)
+        : threads.getThreadProjection(thread!.id);
       const wire = yield* encodeThreadProjection(projection);
+      assert.deepEqual(
+        wire.runs[0]?.contextPolicy?.key,
+        existing === null
+          ? { source: "project", projectId, revision: "saved-default" }
+          : { source: "thread", revision: bypassId },
+      );
+      assert.deepEqual(
+        wire.runs[0]?.contextPolicy?.policy,
+        existing === null ? { mode: "off" } : { mode: "providerDefaults" },
+      );
       assert.equal(wire.messages[0]?.text, task.prompt);
       assert.equal(wire.messages[0]?.scheduledTaskId, task.id);
       assert.equal(wire.messages[0]?.createdBy, createdBy);
@@ -1916,6 +1975,7 @@ it.effect.each(["fails", "is interrupted"] as const)(
     Effect.gen(function* () {
       const fetchEntered = yield* Deferred.make<void>();
       const allowFetch = yield* Deferred.make<void>();
+      const diagnostic = 'Git could not reach the remote. Example: "data:image/png;base64,QVBQ"';
       let fetchFailures = 1;
       const harness = makeHarness({
         fetchWorktreeBaseCommit: () =>
@@ -1929,7 +1989,7 @@ it.effect.each(["fails", "is interrupted"] as const)(
                       operation: "GitVcsDriver.fetchRemote",
                       command: "git",
                       cwd: project.workspaceRoot,
-                      detail: "Git could not reach the remote.",
+                      detail: diagnostic,
                       exitCode: 128,
                     }),
                   ),
@@ -1983,6 +2043,20 @@ it.effect.each(["fails", "is interrupted"] as const)(
         assert.equal(projection.thread.worktreePath, null);
 
         if (ending === "fails") {
+          const command = projection.turnItems.find(
+            (item) =>
+              item.type === "command_execution" && item.title === "Workspace preparation failed",
+          );
+          const error = projection.turnItems.find(
+            (item) => item.type === "error" && item.title === "Workspace preparation failed",
+          );
+          assert.isTrue(
+            command?.type === "command_execution" && command.output?.includes(diagnostic),
+          );
+          assert.equal(
+            error?.type === "error" ? error.failure.message : null,
+            command?.type === "command_execution" ? command.output : null,
+          );
           yield* launches.retryPreparation({
             commandId: CommandId.make("command:launch:queued-setup-retry"),
             threadId: launched.threadId,

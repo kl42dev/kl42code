@@ -63,6 +63,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
   makeAntigravityAdapterV2,
+  antigravityStaticCapabilities,
   type AntigravityAdapterV2RuntimeInput,
 } from "../../orchestration-v2/Adapters/AntigravityAdapterV2.ts";
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
@@ -76,9 +77,14 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import { UNKNOWN_CONTEXT_FILES_DECLARATION } from "@t3tools/provider-core/server/contextFiles";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
-import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
+import {
+  antigravityPluginSkillRoot,
+  discoverAntigravitySkills,
+  resolveAntigravityUserHome,
+} from "./AntigravitySkills.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 const decodeSettings = Schema.decodeSync(AntigravitySettings);
@@ -121,8 +127,10 @@ export const AntigravityDriver: ProviderDriver<
 > = {
   driverKind: DRIVER,
   metadata: { displayName: "Antigravity", supportsMultipleInstances: true },
+  contextFiles: UNKNOWN_CONTEXT_FILES_DECLARATION,
   configSchema: AntigravitySettings,
   defaultConfig: () => decodeSettings({}),
+  getStaticCapabilities: () => antigravityStaticCapabilities,
   usage: AntigravityUsage.antigravityUsageReader,
   create: Effect.fn("AntigravityDriver.create")(function* ({
     instanceId,
@@ -681,6 +689,23 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
 
+    const readSkills = (cwd?: string) =>
+      !enabled
+        ? provider.snapshot.getSnapshot
+        : discoverAntigravitySkills({ cwd, userHome, profileDirectory }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.flatMap((skills) => provider.snapshotForCwd(cwd, skills)),
+            Effect.mapError(
+              (cause) =>
+                new ProviderDriverError({
+                  driver: DRIVER,
+                  instanceId,
+                  detail: "Could not read Antigravity skills.",
+                  cause,
+                }),
+            ),
+          );
     return {
       instanceId,
       driverKind: DRIVER,
@@ -689,23 +714,9 @@ export const AntigravityDriver: ProviderDriver<
       accentColor,
       enabled,
       snapshot: provider.snapshot,
-      snapshotForCwd: (cwd) =>
-        !enabled
-          ? provider.snapshot.getSnapshot
-          : discoverAntigravitySkills({ cwd, userHome, profileDirectory }).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              Effect.provideService(Path.Path, path),
-              Effect.flatMap((skills) => provider.snapshotForCwd(cwd, skills)),
-              Effect.mapError(
-                (cause) =>
-                  new ProviderDriverError({
-                    driver: DRIVER,
-                    instanceId,
-                    detail: "Could not read Antigravity workspace skills.",
-                    cause,
-                  }),
-              ),
-            ),
+      machineSkillDiscovery: () => readSkills(),
+      managedSkillRoots: () => Effect.succeed([antigravityPluginSkillRoot(path, profileDirectory)]),
+      snapshotForCwd: readSkills,
       orchestrationAdapter,
       textGeneration,
       auth: authFlow.controller,

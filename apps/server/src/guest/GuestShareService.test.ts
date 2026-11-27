@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import {
   ChatAttachmentId,
   CommandId,
@@ -139,21 +139,31 @@ const layerAnalytics = Layer.effectContext(
     );
   }),
 );
-const layerTest = GuestShareService.layer.pipe(
-  Layer.provideMerge(
-    CommandOutputHub.layer.pipe(
-      Layer.provideMerge(layerOrchestration.pipe(Layer.provide(layerCleanup))),
+const guestEnabledLayer = () =>
+  GuestShareService.layer.pipe(
+    Layer.provide(ServerSettings.layerTest({ guestSharingEnabled: true })),
+  );
+const makeTestLayer = (
+  guestLayer: typeof GuestShareService.layer | ReturnType<typeof guestEnabledLayer>,
+) =>
+  guestLayer.pipe(
+    Layer.provideMerge(
+      CommandOutputHub.layer.pipe(
+        Layer.provideMerge(layerOrchestration.pipe(Layer.provide(layerCleanup))),
+      ),
     ),
-  ),
-  Layer.provide(layerProviders),
-  Layer.provideMerge(ServerSettings.layerTest({ guestSharingEnabled: true })),
-  Layer.provide(layerConnect),
-  Layer.provideMerge(layerAnalytics),
-  Layer.provide(ServerSecretStore.layer),
-  Layer.provide(DocumentText.layer),
-  Layer.provideMerge(layerConfig),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-);
+    Layer.provide(layerProviders),
+    Layer.provideMerge(ServerSettings.layerTest({ guestSharingEnabled: true })),
+    Layer.provide(layerConnect),
+    Layer.provideMerge(layerAnalytics),
+    Layer.provide(ServerSecretStore.layer),
+    Layer.provide(DocumentText.layer),
+    Layer.provideMerge(layerConfig),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+
+const layerTest = makeTestLayer(GuestShareService.layer);
+const layerGuestProjection = makeTestLayer(guestEnabledLayer());
 
 const threadId = ThreadId.make("thread:guest-share-service");
 
@@ -207,6 +217,72 @@ it.effect("spends an invite once and ends the guest stream when the owner stops 
     assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.stream(session))));
     assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.check(session))));
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["thread.archive", "thread.delete"] as const)(
+  "keeps the public toolkit summary on the authorized opening and replay while the guest stream filters it and ends on %s",
+  (type) =>
+    Effect.gen(function* () {
+      const { orchestrator, guestShares, credential } = yield* shareThread;
+      const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+      const eventSink = yield* EventSink.EventSinkV2;
+      const snapshot = yield* orchestrator.getThreadSnapshotWindow(threadId, { rowLimit: 10 });
+      const summary = {
+        version: 1,
+        revision: 4,
+        off: ["browser"],
+        unknownOffCount: 0,
+        restrictedWork: "active",
+      } as const;
+      const payload = { ...snapshot.projection.thread, toolkitPolicySummary: summary };
+      const write = (revision: number) =>
+        eventSink.write({
+          events: [
+            {
+              id: EventId.make(`toolkit-summary:${revision}`),
+              type: "thread.metadata-updated",
+              threadId,
+              occurredAt: payload.updatedAt,
+              payload: { ...payload, toolkitPolicySummary: { ...summary, revision } },
+            },
+          ],
+        });
+      yield* write(4);
+      const ownerOpening = yield* orchestrator.getThreadSnapshotWindow(threadId, { rowLimit: 10 });
+      const live = yield* guestShares.stream(session);
+      const replay = yield* guestShares.stream(session);
+      const opened = yield* Deferred.make<void>();
+      const collecting = yield* Stream.runCollect(
+        live.pipe(
+          Stream.tap((event) =>
+            event.type === "thread" && event.item.kind === "snapshot"
+              ? Deferred.succeed(opened, undefined)
+              : Effect.void,
+          ),
+        ),
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(opened);
+      yield* write(5);
+      yield* orchestrator.dispatch({ type, commandId: CommandId.make(type), threadId });
+      const ownerReplay = yield* orchestrator
+        .streamStoredEventsFrom({
+          threadId,
+          afterSequence: ownerOpening.snapshotSequence,
+        })
+        .pipe(Stream.take(1), Stream.runCollect);
+      expect(ownerOpening.projection.thread.toolkitPolicySummary).toEqual(summary);
+      expect(Array.from(ownerReplay)[0]?.event.payload).toMatchObject({
+        toolkitPolicySummary: { ...summary, revision: 5 },
+      });
+      for (const guest of [yield* Fiber.join(collecting), yield* Stream.runCollect(replay)]) {
+        const items = Array.from(guest);
+        expect(
+          items.filter((event) => event.type === "thread").map((event) => event.item.kind),
+        ).toEqual(["snapshot", "event"]);
+        expect(items.at(-1)).toEqual({ type: "ended" });
+        expect(JSON.stringify(items)).not.toContain("toolkitPolicySummary");
+      }
+    }).pipe(Effect.provide(layerGuestProjection)),
 );
 
 it.effect("counts a guest joining and sending, without their name or text", () =>

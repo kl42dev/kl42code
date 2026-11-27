@@ -1,0 +1,19 @@
+{
+  "node": "26.12.1",
+  "libraries": {
+    "@earendil-works/pi-durable": "1.6.0",
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/chord": "1.6.0",
+    "@silvia-odwyer/photon": "0.3.3"
+  },
+  "protocol": {
+    "management": 1,
+    "data": { "major": 1, "minor": 8 },
+    "storage": { "format": 2, "writer": "1.6.0" }
+  },
+  "currentRunOnly": {
+    "feature": "current-run-only-v1",
+    "writer": "1.6.0-t3-current-run-only.1",
+    "patchSha256": "06eb409c8a55225647a76e8fbde39b5a282110b9af4c1d3c18c52d5b3efc34d9"
+  }
+}

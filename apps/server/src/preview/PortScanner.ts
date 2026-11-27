@@ -25,6 +25,8 @@ import * as Semaphore from "effect/Semaphore";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as ModelGateway from "../gateway/ModelGateway.ts";
+import { previewPortRefusal } from "../gateway/ModelGatewayPreviewPort.ts";
 import * as WindowsTcpListeners from "../process/windowsTcpListeners.ts";
 import * as ProcessRunner from "../processRunner.ts";
 
@@ -530,6 +532,7 @@ const isCommandNotFound = (error: ProcessRunner.ProcessSpawnError): boolean =>
 
 /** @public */
 export const make = Effect.gen(function* PortDiscoveryMake() {
+  const gateway = yield* ModelGateway.ModelGateway;
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const fileSystem = yield* FileSystem.FileSystem;
   const hostPlatform = yield* HostProcess.Platform;
@@ -792,19 +795,21 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     const groups = makeWebProbeGroups(servers, configuredUrls);
     const probed = yield* Effect.forEach(
       groups,
-      (group) => {
-        const { pid } = group.server;
-        const cachedProbe = cached.get(group.configuredKey);
-        return cachedProbe?.pid === pid && cachedProbe.expiresAtMillis > nowMillis
-          ? Effect.succeed({ group, probe: cachedProbe, fresh: false })
-          : probeWebUrl(group.url).pipe(
-              Effect.map((result) => ({
-                group,
-                probe: { pid, isWeb: result !== null, expiresAtMillis: 0 },
-                fresh: true,
-              })),
-            );
-      },
+      (group) =>
+        Effect.suspend(() => {
+          if (previewPortRefusal(gateway, group.server.port)) return Effect.succeed(null);
+          const { pid } = group.server;
+          const cachedProbe = cached.get(group.configuredKey);
+          return cachedProbe?.pid === pid && cachedProbe.expiresAtMillis > nowMillis
+            ? Effect.succeed({ group, probe: cachedProbe, fresh: false })
+            : probeWebUrl(group.url).pipe(
+                Effect.map((result) => ({
+                  group,
+                  probe: { pid, isWeb: result !== null, expiresAtMillis: 0 },
+                  fresh: true,
+                })),
+              );
+        }),
       { concurrency: WEB_PROBE_CONCURRENCY },
     );
     const completedAtMillis = yield* Clock.currentTimeMillis;
@@ -812,7 +817,9 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       [...cached].filter(([, probe]) => probe.expiresAtMillis > completedAtMillis),
     );
     const configured = new Map<string, DiscoveredLocalServer>();
-    for (const { group, probe, fresh } of probed) {
+    for (const result of probed) {
+      if (result === null) continue;
+      const { group, probe, fresh } = result;
       nextCache.set(
         group.configuredKey,
         fresh ? { ...probe, expiresAtMillis: completedAtMillis + WEB_PROBE_CACHE_TTL_MS } : probe,

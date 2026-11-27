@@ -35,6 +35,7 @@ export function ThreadHeader(props: {
   readonly threadCwd?: string | null;
   readonly inspectorMode: ThreadInspectorMode | null;
   readonly onOpenFilesInspector: () => void;
+  readonly onOpenAgentInspector?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -49,7 +50,19 @@ export function ThreadHeader(props: {
   });
   const project = useThreadProjectHeaderItems(props.projectRef);
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
+  const agentVisible = props.inspectorMode === "agent" && panes.auxiliaryPaneVisible;
   const actions: AppBarAction[] = [
+    ...(props.onOpenAgentInspector
+      ? [
+          {
+            accessibilityLabel: agentVisible ? gt("Close agent panel") : gt("Open agent panel"),
+            icon: "info.circle" as const,
+            selected: agentVisible,
+            separateBackground: false,
+            onPress: agentVisible ? toggleAuxiliaryPane : props.onOpenAgentInspector,
+          },
+        ]
+      : []),
     ...(props.hasThreadCwd
       ? [
           {

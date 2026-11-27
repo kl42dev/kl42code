@@ -1,3 +1,5 @@
+import { GrokDriver } from "@t3tools/provider-grok/server";
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -24,6 +26,7 @@ import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
@@ -43,6 +46,7 @@ import * as RuntimePolicy from "../RuntimePolicy.ts";
 import * as WorkspaceFolders from "../../workspace/WorkspaceFolders.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { acpPermissionDisposition } from "@t3tools/provider-acp/server/clientPolicy";
+import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { acpCompletedTurnShouldTerminalizeTool } from "@t3tools/provider-acp/server/adapter";
 import {
   makeGrokAcpAdapterFlavor,
@@ -51,7 +55,11 @@ import {
   GROK_ACP_INITIALIZE_META,
 } from "@t3tools/provider-grok/testing";
 
-import { makeAcpReplayRuntime, type AcpReplayTranscript } from "./AcpAdapterV2.testkit.ts";
+import {
+  makeAcpReplayRuntime,
+  makeTurnInput,
+  type AcpReplayTranscript,
+} from "./AcpAdapterV2.testkit.ts";
 
 const LAUNCH_TEST_GROK_SETTINGS = Schema.decodeSync(GrokSettings)({
   binaryPath: "grok-launch-test",
@@ -97,6 +105,10 @@ describe("GrokAdapterV2 capabilities", () => {
       } as unknown as Parameters<typeof makeGrokAcpAdapterFlavor>[0],
       "/home/ada",
     );
+    const capabilities = GrokDriver.getStaticCapabilities?.(GrokDriver.defaultConfig());
+    assert.equal(capabilities?.context?.manualCompaction, flavor.supportsCompaction === true);
+    assert.isUndefined(flavor.reportsPerTurnPromptUsage);
+    assert.deepEqual(capabilities?.usage?.tokens, observedTurnTokenFields(undefined));
     const limit = flavor.promptFailure?.(
       new EffectAcpErrors.AcpRequestError({
         code: xAiRateLimitedErrorCode,
@@ -604,5 +616,282 @@ describe("Grok native questions", () => {
       });
       yield* Deferred.await(terminal);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+});
+
+describe("GrokAdapterV2 context policy gate", () => {
+  const layerHost = TestProviderHost.layer().pipe(
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+  const layerTest = Layer.mergeAll(
+    NodeServices.layer,
+    NodeCrypto.layer,
+    IdAllocator.layer,
+    McpProviderSessions.layer,
+    layerHost,
+  );
+
+  it.effect(
+    "keeps autoCompaction.threadPolicy omitted until verified while preserving manual /compact and structured compaction handling",
+    () =>
+      Effect.gen(function* () {
+        const capabilities = GrokDriver.getStaticCapabilities?.(GrokDriver.defaultConfig());
+        assert.equal(capabilities?.context?.manualCompaction, true);
+        assert.isUndefined(capabilities?.context?.autoCompaction?.threadPolicy);
+
+        const instanceId = ProviderInstanceId.make("grok-context-policy-gate");
+        const modelSelection = { instanceId, model: "grok-build" } as const;
+        const policy = runtimePolicy({ runtimeMode: "approval-required" });
+        const prompts: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>> = [];
+        let handler:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+        let step = 0;
+        const initializeResult: EffectAcpSchema.InitializeResponse = {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true },
+        };
+        const sendUpdate = (update: EffectAcpSchema.SessionUpdate) =>
+          handler === undefined ? Effect.void : handler({ sessionId: "grok-sess-1", update });
+        const fakeRuntime = {
+          handleRequestPermission: () => Effect.void,
+          handleElicitation: () => Effect.void,
+          handleMcpConnect: () => Effect.void,
+          handleMcpMessage: () => Effect.void,
+          handleMcpDisconnect: () => Effect.void,
+          handleMcpNotification: () => Effect.void,
+          handleReadTextFile: () => Effect.void,
+          handleWriteTextFile: () => Effect.void,
+          handleCreateTerminal: () => Effect.void,
+          handleTerminalOutput: () => Effect.void,
+          handleTerminalWaitForExit: () => Effect.void,
+          handleTerminalKill: () => Effect.void,
+          handleTerminalRelease: () => Effect.void,
+          handleSessionUpdate: (
+            nextHandler: (notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>,
+          ) =>
+            Effect.sync(() => {
+              handler = nextHandler;
+            }),
+          handleElicitationComplete: () => Effect.void,
+          handleUnknownExtRequest: () => Effect.void,
+          handleUnknownExtNotification: () => Effect.void,
+          handleExtRequest: () => Effect.void,
+          handleExtNotification: () => Effect.void,
+          initialize: () => Effect.succeed(initializeResult),
+          start: () =>
+            Effect.succeed({
+              initializeResult,
+              sessionId: "grok-sess-1",
+              sessionSetupResult: {
+                sessionId: "grok-sess-1",
+                models: {
+                  currentModelId: "grok-build",
+                  availableModels: [{ modelId: "grok-build", name: "Grok Build" }],
+                },
+              },
+            }),
+          getEvents: () => Stream.empty,
+          drainEvents: Effect.void,
+          getModeState: Effect.undefined,
+          getConfigOptions: Effect.succeed([]),
+          configOptionChanges: Stream.empty,
+          loadSession: (sessionId: string) =>
+            Effect.succeed({
+              initializeResult,
+              sessionId,
+              sessionSetupResult: { sessionId },
+            }),
+          resumeSession: (sessionId: string) =>
+            Effect.succeed({
+              initializeResult,
+              sessionId,
+              sessionSetupResult: { sessionId },
+            }),
+          forkSession: () =>
+            Effect.succeed({
+              initializeResult,
+              sessionId: "grok-sess-fork",
+              sessionSetupResult: { sessionId: "grok-sess-fork" },
+            }),
+          listSessions: () => Effect.succeed({ sessions: [] }),
+          closeSession: () => Effect.succeed({}),
+          deleteSession: () => Effect.succeed({}),
+          listProviders: Effect.succeed({ providers: [] }),
+          setProvider: () => Effect.succeed({}),
+          disableProvider: () => Effect.succeed({}),
+          logout: Effect.succeed({}),
+          prompt: (payload: { readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock> }) =>
+            Effect.gen(function* () {
+              prompts.push(payload.prompt);
+              step += 1;
+              if (step === 1) {
+                yield* sendUpdate({
+                  sessionUpdate: "usage_update",
+                  used: 120_000,
+                  size: 256_000,
+                });
+              } else if (step === 2) {
+                // Ordinary text response to /compact without structured compaction_update.
+                yield* sendUpdate({
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Compacted (plain reply)" },
+                });
+                yield* sendUpdate({
+                  sessionUpdate: "usage_update",
+                  used: 118_000,
+                  size: 256_000,
+                });
+              } else {
+                // Structured compaction_update(completed) clears stale usage and projects beforeTokenCount.
+                yield* sendUpdate({
+                  sessionUpdate: "compaction_update",
+                  state: "completed",
+                } as unknown as EffectAcpSchema.SessionUpdate);
+              }
+              return { stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse;
+            }),
+          cancel: Effect.void,
+          setMode: () => Effect.succeed({}),
+          setSessionModel: () => Effect.succeed({}),
+          setConfigOption: () => Effect.succeed({ configOptions: [] }),
+          setModel: () => Effect.succeed({ configOptions: [] }),
+          request: () => Effect.succeed({}),
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+
+        const adapter = yield* makeGrokAdapterV2({
+          instanceId,
+          settings: LAUNCH_TEST_GROK_SETTINGS,
+          environment: {},
+          hostPlatform: "darwin",
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: () => Effect.succeed(fakeRuntime),
+        });
+        const threadId = ThreadId.make("thread-grok-context-policy-gate");
+        const providerSessionId = ProviderSessionId.make("provider-session-grok-gate");
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId,
+          continuationGeneration: "gen-grok-1",
+          modelSelection,
+          runtimePolicy: policy,
+        });
+        assert.isDefined(session.compactThread);
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events, event)),
+          Effect.forkScoped,
+        );
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy: policy,
+        });
+        // Grok's unverified supportsCompaction flag must never publish negotiated policy evidence.
+        assert.isUndefined(providerThread.contextPolicyNegotiation);
+
+        const collectTurn = Effect.gen(function* () {
+          const collected: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+          while (true) {
+            const event = yield* Queue.take(events);
+            collected.push(event);
+            if (event.type === "turn.terminal") return collected;
+          }
+        });
+        const now = yield* DateTime.now;
+        const attachment = {
+          providerSessionId,
+          providerThreadId: providerThread.id,
+          nativeThreadId: "grok-sess-1",
+          generation: "gen-grok-1",
+        } as const;
+
+        // Turn 1: display contextUsage updates without attaching policyMeasurement.
+        yield* session.startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            modelSelection,
+            runtimePolicy: policy,
+            now,
+            ordinal: 1,
+          }),
+          contextPolicyAttachment: attachment,
+        });
+        const turn1 = yield* collectTurn;
+        const afterTurn1 = turn1.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread;
+        assert.equal(afterTurn1?.contextUsage?.usedTokens, 120_000);
+        assert.isUndefined(afterTurn1?.contextUsage?.policyMeasurement);
+
+        // Turn 2: manual /compact without structured compaction_update has no counts and no measurement.
+        yield* session.compactThread!({
+          ...makeTurnInput({
+            threadId,
+            providerThread: afterTurn1 ?? providerThread,
+            instanceId,
+            modelSelection,
+            runtimePolicy: policy,
+            now,
+            ordinal: 2,
+            messageText: "/compact",
+          }),
+          contextPolicyAttachment: attachment,
+        });
+        const turn2 = yield* collectTurn;
+        assert.deepEqual(prompts[1], [{ type: "text", text: "/compact" }]);
+        const unstructuredCompact = turn2.findLast(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+        );
+        assert.isDefined(unstructuredCompact);
+        if (
+          unstructuredCompact?.type === "turn_item.updated" &&
+          unstructuredCompact.turnItem.type === "compaction"
+        ) {
+          assert.isUndefined(unstructuredCompact.turnItem.beforeTokenCount);
+          assert.isUndefined(unstructuredCompact.turnItem.afterTokenCount);
+        }
+        const afterTurn2 = turn2.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread;
+        assert.isUndefined(afterTurn2?.contextUsage?.policyMeasurement);
+
+        // Turn 3: structured compaction_update(completed) clears stale usage and records observed beforeTokenCount.
+        yield* session.compactThread!({
+          ...makeTurnInput({
+            threadId,
+            providerThread: afterTurn1 ?? providerThread,
+            instanceId,
+            modelSelection,
+            runtimePolicy: policy,
+            now,
+            ordinal: 3,
+            messageText: "/compact",
+          }),
+          contextPolicyAttachment: attachment,
+        });
+        const turn3 = yield* collectTurn;
+        const structuredCompact = turn3.findLast(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+        );
+        assert.isDefined(structuredCompact);
+        if (
+          structuredCompact?.type === "turn_item.updated" &&
+          structuredCompact.turnItem.type === "compaction"
+        ) {
+          assert.equal(structuredCompact.turnItem.beforeTokenCount, 120_000);
+          assert.isUndefined(structuredCompact.turnItem.afterTokenCount);
+        }
+        const afterTurn3 = turn3.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread;
+        assert.isNull(afterTurn3?.contextUsage);
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
+        Effect.provide(layerTest),
+      ),
   );
 });

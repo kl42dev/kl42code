@@ -17,6 +17,8 @@ import {
   OrchestrationMessageContext,
   ProjectId,
   ProviderInteractionMode,
+  RunAttemptId,
+  RunId,
   RuntimeMode,
   ThreadId,
   type ModelSelection as ModelSelectionType,
@@ -30,7 +32,10 @@ import * as Schema from "effect/Schema";
 
 import { DraftComposerAttachmentSchema } from "../lib/composer-image-schema";
 import { withImplicitFastModeSelection } from "../lib/providerOptions";
-import type { ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
+import type {
+  ComposerDispatchMode,
+  ComposerRunTarget,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import type { DraftComposerAttachment } from "../lib/composerImages";
 import { scopedThreadKey } from "../lib/scopedEntities";
 
@@ -63,6 +68,10 @@ export const QueuedThreadMessageSchema = Schema.Struct({
   attachments: Schema.Array(DraftComposerAttachmentSchema),
   modelSelection: Schema.optional(ModelSelection),
   dispatchMode: Schema.optional(Schema.Literals(["auto", "queue", "steer", "restart"])),
+  activeDeliveryMode: Schema.optional(Schema.Literals(["steer", "restart"])),
+  activeRunTarget: Schema.optional(
+    Schema.Struct({ runId: RunId, attemptId: Schema.NullOr(RunAttemptId) }),
+  ),
   compactBeforeSend: Schema.optional(Schema.Boolean),
   freshContext: Schema.optional(Schema.Boolean),
   runtimeMode: Schema.optional(RuntimeMode),
@@ -103,6 +112,7 @@ export interface QueuedThreadMessage {
   readonly interactionMode?: ProviderInteractionModeType;
   /** Captured at enqueue because draining may occur long after the tap. */
   readonly dispatchMode?: ComposerDispatchMode;
+  readonly activeRunTarget?: ComposerRunTarget | undefined;
   /** Sends "When you return"'s `/compact` ahead of the message, which queues behind it. */
   readonly compactBeforeSend?: boolean;
   /** Starts a new provider session (`/clear`). */
@@ -178,15 +188,36 @@ export function modelSelectionsEqual(left: ModelSelectionType, right: ModelSelec
 }
 
 export function encodeQueuedThreadMessage(message: QueuedThreadMessage): unknown {
+  const { activeRunTarget, dispatchMode, ...queued } = message;
+  const activeDelivery =
+    activeRunTarget !== undefined && (dispatchMode === "restart" || dispatchMode === "steer")
+      ? { activeRunTarget, activeDeliveryMode: dispatchMode }
+      : undefined;
   return encodeStoredQueuedThreadMessage({
     schemaVersion: THREAD_OUTBOX_SCHEMA_VERSION,
-    ...message,
+    ...queued,
+    ...(dispatchMode === undefined
+      ? {}
+      : {
+          dispatchMode:
+            activeDelivery !== undefined || dispatchMode === "restart" ? "queue" : dispatchMode,
+        }),
+    ...activeDelivery,
   });
 }
 
 export function decodeQueuedThreadMessage(value: unknown): QueuedThreadMessage {
-  const { schemaVersion: _, ...message } = decodeStoredQueuedThreadMessage(value);
-  return message;
+  const {
+    schemaVersion: _,
+    activeDeliveryMode,
+    activeRunTarget,
+    ...message
+  } = decodeStoredQueuedThreadMessage(value);
+  return activeRunTarget !== undefined &&
+    activeDeliveryMode !== undefined &&
+    message.dispatchMode === "queue"
+    ? { ...message, activeRunTarget, dispatchMode: activeDeliveryMode }
+    : message;
 }
 
 export function groupQueuedThreadMessages(

@@ -28,10 +28,12 @@ import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
@@ -106,6 +108,8 @@ export class PeerLinks extends Context.Service<
   {
     /** Whether the Linked environments beta (Settings → Labs) is on here. */
     readonly enabled: Effect.Effect<boolean>;
+    /** Fires only when the link for `environmentId` changes or Linked environments toggles. */
+    readonly watchGrantChanges: (environmentId: EnvironmentId) => Stream.Stream<void>;
     readonly link: (input: PeerLinkCreateInput) => Effect.Effect<PeerLink, PeerLinkError>;
     /**
      * Links like `link`, except that a machine whose link has not expired is
@@ -124,11 +128,15 @@ export class PeerLinks extends Context.Service<
     readonly get: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<Option.Option<PeerLink>, PeerLinkError>;
+    readonly grantGeneration: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<string | undefined, PeerLinkError>;
     /** Forgets the link here. The peer still lists the session until it is revoked there. */
     readonly unlink: (environmentId: EnvironmentId) => Effect.Effect<boolean, PeerLinkError>;
     /** An address that answers as the linked peer, with its token, ready to call. */
     readonly resolve: (
       environmentId: EnvironmentId,
+      onGrantRead?: (generation: string) => void,
     ) => Effect.Effect<ResolvedPeerLink, PeerLinkError>;
     /** Records the outcome of a call, so listing shows whether the peer answered last time. */
     readonly recordOutcome: (
@@ -271,6 +279,56 @@ const make = Effect.gen(function* () {
     Effect.map((settings) => settings.linkedEnvironmentsEnabled),
     Effect.orElseSucceed(() => false),
   );
+  const grantWatchers = new Map<EnvironmentId, Set<Queue.Queue<void>>>();
+  const notifyPeerGrant = (environmentId: EnvironmentId) =>
+    Effect.suspend(() => {
+      const watchers = grantWatchers.get(environmentId);
+      if (watchers === undefined || watchers.size === 0) return Effect.void;
+      return Effect.forEach([...watchers], (q) => Queue.offer(q, undefined), { discard: true });
+    });
+  const notifyAllPeerGrants = Effect.suspend(() => {
+    const all: Array<Queue.Queue<void>> = [];
+    for (const watchers of grantWatchers.values()) {
+      for (const q of watchers) all.push(q);
+    }
+    if (all.length === 0) return Effect.void;
+    return Effect.forEach(all, (q) => Queue.offer(q, undefined), { discard: true });
+  });
+  let lastLinkedEnabled = yield* enabled;
+  yield* Effect.forkScoped(
+    serverSettings.streamChanges.pipe(
+      Stream.runForEach((settings) => {
+        if (settings.linkedEnvironmentsEnabled === lastLinkedEnabled) {
+          return Effect.void;
+        }
+        lastLinkedEnabled = settings.linkedEnvironmentsEnabled;
+        return notifyAllPeerGrants;
+      }),
+    ),
+    { startImmediately: true },
+  );
+  const watchGrantChanges: PeerLinks["Service"]["watchGrantChanges"] = (environmentId) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const dirty = yield* Queue.dropping<void>(1);
+        let watchers = grantWatchers.get(environmentId);
+        if (watchers === undefined) {
+          watchers = new Set();
+          grantWatchers.set(environmentId, watchers);
+        }
+        watchers.add(dirty);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            const current = grantWatchers.get(environmentId);
+            if (current !== undefined) {
+              current.delete(dirty);
+              if (current.size === 0) grantWatchers.delete(environmentId);
+            }
+          }).pipe(Effect.andThen(Queue.shutdown(dirty))),
+        );
+        return Stream.fromQueue(dirty);
+      }),
+    );
 
   /** A fresh name for one link's token; the row records it. */
   const newSecretName = random.randomBytes(16).pipe(
@@ -647,6 +705,7 @@ const make = Effect.gen(function* () {
     if (Option.isSome(previous) && previous.value.secret_name !== secretName) {
       yield* secrets.remove(previous.value.secret_name).pipe(Effect.ignore);
     }
+    yield* notifyPeerGrant(peer.environmentId);
     return { link: linked, alreadyLinked: false };
   });
 
@@ -720,18 +779,22 @@ const make = Effect.gen(function* () {
       for (const row of deleted) {
         yield* secrets.remove(row.secret_name).pipe(Effect.catch(failStorage));
       }
+      if (deleted.length > 0) {
+        yield* notifyPeerGrant(environmentId);
+      }
       return deleted.length > 0;
     },
   );
 
   const resolve: PeerLinks["Service"]["resolve"] = Effect.fn("PeerLinks.resolve")(
-    function* (environmentId) {
+    function* (environmentId, onGrantRead) {
       const notLinked = new PeerLinkError({
         reason: "unknown_link",
         message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
       });
       const row = yield* readRow(environmentId);
       if (Option.isNone(row)) return yield* notLinked;
+      onGrantRead?.(row.value.secret_name);
       const link = yield* toLink(row.value);
       if (DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now)) {
         return yield* new PeerLinkError({
@@ -820,12 +883,16 @@ const make = Effect.gen(function* () {
 
   return PeerLinks.of({
     enabled,
+    watchGrantChanges,
     exportTransfer,
     link,
     linkUnlessLinked,
     list,
     names,
     get,
+    grantGeneration: Effect.fn("PeerLinks.grantGeneration")((environmentId) =>
+      readRow(environmentId).pipe(Effect.map((row) => Option.getOrUndefined(row)?.secret_name)),
+    ),
     unlink,
     resolve,
     recordOutcome,

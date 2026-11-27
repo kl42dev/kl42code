@@ -42,6 +42,7 @@ export function buildThreadRowSnoozePresetActions(
 export function buildThreadRowMenuActions(
   input: {
     readonly nested: boolean;
+    readonly canStartThreadOnBranch: boolean;
     readonly thread: Pick<
       EnvironmentThreadShell,
       "branch" | "pinnedAt" | "autoSettleDisabledAt" | "runtime" | "titleRegeneration"
@@ -141,7 +142,7 @@ export function buildThreadRowMenuActions(
       : []),
   ];
   const direct: MenuAction[] = [
-    ...(thread.branch
+    ...(input.canStartThreadOnBranch && thread.branch
       ? [
           {
             id: "new-thread-on-branch",

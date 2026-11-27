@@ -17,7 +17,7 @@ import { useEffect, useRef } from "react";
 import { msg } from "gt-react";
 
 import { m } from "../i18n/messages";
-import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { useStartThread } from "../hooks/useHandleNewThread";
 import { useRemoveClonedProject } from "../hooks/useRemoveClonedProject";
 import { useEnvironments } from "../state/environments";
 import {
@@ -70,7 +70,7 @@ async function runCloneAction(
 
 function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentId }) {
   const clones = useEnvironmentProjectClones(environmentId);
-  const handleNewThread = useNewThreadHandler();
+  const startThread = useStartThread();
   const { draftId: routeDraftId } = useParams({ strict: false });
   const cancelClone = useAtomCommand(sourceControlEnvironment.cancelProjectClone, {
     reportFailure: false,
@@ -88,7 +88,10 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
   };
 
   const openProject = (projectId: ProjectId) => {
-    void handleNewThread(scopeProjectRef(environmentId, projectId));
+    void startThread({
+      mode: "code",
+      code: { projectRef: scopeProjectRef(environmentId, projectId) },
+    });
   };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens, updates and closes imperative toastManager toasts to match the current project clones

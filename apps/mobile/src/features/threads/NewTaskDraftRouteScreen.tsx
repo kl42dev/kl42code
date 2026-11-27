@@ -39,7 +39,7 @@ import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorksp
 import { ThreadScreenFallback } from "./ThreadScreenHost";
 import { NewTaskDraftScreen } from "./NewTaskDraftScreen";
 
-import type { NewTaskDraftRouteParams } from "./thread-route-state";
+import { draftRouteIdentity, type NewTaskDraftRouteParams } from "./thread-route-state";
 export type { NewTaskDraftRouteParams } from "./thread-route-state";
 
 const branchCheckouts = makeNewTaskBranchCheckouts({
@@ -219,6 +219,9 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
               : params.incomingShareId
           }
           draftId={draftId}
+          focusComposerRequestId={
+            params.focusComposer ? (params.requestId ?? draftRouteIdentity(params)) : undefined
+          }
         />
       )}
     </>

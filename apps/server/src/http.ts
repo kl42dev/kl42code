@@ -4,7 +4,10 @@ import {
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
 } from "@t3tools/contracts";
-import { TEAM_HOST_ACCESS_VERSION } from "@t3tools/contracts/teamHostAccess";
+import {
+  TEAM_HOST_ACCESS_VERSION,
+  TEAM_HOST_LINK_APPROVAL_VERSION,
+} from "@t3tools/contracts/teamHostAccess";
 import * as TeamHostAccess from "./cloud/TeamHostAccess.ts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import { injectMcpAppCookieBootstrap, injectMcpAppThemeBootstrap } from "@t3tools/shared/mcpApp";
@@ -34,6 +37,8 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { OtlpTracer, OtlpSerialization } from "effect/observability";
 
 import * as ServerConfig from "./config.ts";
+import { WS_CONNECT_CLIENT_CONFIG_PATH } from "@t3tools/contracts/wsConnectAuth";
+import * as ServerSettings from "./serverSettings.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
@@ -61,6 +66,16 @@ import {
 import { requestUrl } from "./requestUrl.ts";
 
 const OTLP_TRACES_PROXY_PATH = "/api/observability/v1/traces";
+
+export const layerWsConnectClientConfigRoute = HttpRouter.add(
+  "GET",
+  WS_CONNECT_CLIENT_CONFIG_PATH,
+  Effect.gen(function* () {
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const config = yield* settings.getWsConnectClientConfig;
+    return HttpServerResponse.jsonUnsafe(config, { headers: { "cache-control": "no-store" } });
+  }),
+);
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "::1", "localhost"]);
 const SVG_CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 // Opaque origin blocks cookies, storage and API access while allowing scripts.
@@ -357,7 +372,11 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
         if (!teamHost.available) return descriptor;
         return {
           ...descriptor,
-          capabilities: { ...descriptor.capabilities, teamHostAccess: TEAM_HOST_ACCESS_VERSION },
+          capabilities: {
+            ...descriptor.capabilities,
+            teamHostAccess: TEAM_HOST_ACCESS_VERSION,
+            teamHostLinkApproval: TEAM_HOST_LINK_APPROVAL_VERSION,
+          },
         };
       }, traceRelayRequest),
     );

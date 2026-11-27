@@ -62,6 +62,7 @@ const PREVIEW_FORWARDED_COMMANDS = [
   "rightPanel.toggle",
   "rightPanel.toggleMaximized",
   "rightPanel.new",
+  "rightPanel.openAgent",
   "rightPanel.close",
   "preview.focusUrl",
   "preview.zoomIn",
@@ -167,6 +168,7 @@ export function ReopenClosedViewShortcut() {
       destination = linkOptions({ to: "/issues", search: readIssueListPreferences() });
     } else {
       const draftId = thread === null ? drafts.getDraftIdByRef(ref) : null;
+      // Existing draft: reopen the saved composer for the closed view.
       destination =
         draftId !== null
           ? linkOptions({ to: "/draft/$draftId", params: buildDraftThreadRouteParams(draftId) })

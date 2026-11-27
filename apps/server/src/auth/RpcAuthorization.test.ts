@@ -14,6 +14,12 @@ import {
   IssueTrackerKind,
   SecretProviderId,
   ThreadId,
+  NodeId,
+  ScheduledTaskId,
+  OrchestrationV2RpcSchemas,
+  resolveThreadTaskPermission,
+  type ThreadTaskSelectionV1,
+  ThreadToolsReadError,
   TurnItemId,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -21,7 +27,9 @@ import {
   CommandId,
   MessageId,
   RuntimeRequestId,
+  RunAttemptId,
   RunId,
+  type RetryProviderHostRecoveryInput,
   ORCHESTRATION_V2_WS_METHODS,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
@@ -32,7 +40,11 @@ import {
 import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as RpcTest from "effect/rpc/RpcTest";
 
@@ -42,6 +54,7 @@ import {
   requiredScopeForDeviceList,
 } from "./RpcAuthorization.ts";
 import * as RpcAuthorization from "./RpcAuthorization.ts";
+import { serverThreadTasksFixtures } from "../orchestration-v2/testkit/ThreadTasksFixtures.ts";
 
 describe("RPC authorization scopes", () => {
   it("declares exactly one scope for every RPC in the server group", () => {
@@ -86,6 +99,8 @@ describe("RPC authorization scopes", () => {
       WS_METHODS.subscribeVcsBranch,
       WS_METHODS.vcsRefreshBranch,
       WS_METHODS.serverReadProviderInventory,
+      WS_METHODS.threadInstructionsRead,
+      WS_METHODS.threadContextFilesList,
     ]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationReadScope);
     }
@@ -126,7 +141,12 @@ it("requires operate permission for tool updates even alongside a read-only chec
 });
 
 describe("RPC scope middleware", () => {
-  const tested = [WS_METHODS.serverProbe, WS_METHODS.serverRetryResourceTelemetry] as const;
+  const tested = [
+    WS_METHODS.serverProbe,
+    WS_METHODS.serverRetryResourceTelemetry,
+    WS_METHODS.serverStopProviderHost,
+    WS_METHODS.serverRetryProviderHostRecovery,
+  ] as const;
   const group = WsRpcGroup.omit(
     ...[...WsRpcGroup.requests.keys()].filter(
       (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
@@ -150,6 +170,12 @@ describe("RPC scope middleware", () => {
             group.toLayerHandler(WS_METHODS.serverRetryResourceTelemetry, () =>
               Effect.sync(() => handled.push("retry")).pipe(Effect.andThen(Effect.never)),
             ),
+            group.toLayerHandler(WS_METHODS.serverStopProviderHost, () =>
+              Effect.die("unused Stop"),
+            ),
+            group.toLayerHandler(WS_METHODS.serverRetryProviderHostRecovery, () =>
+              Effect.die("unused recovery"),
+            ),
             RpcAuthorization.layer(scopes),
           ),
         ),
@@ -165,18 +191,81 @@ describe("RPC scope middleware", () => {
       expect(handled).toEqual([]);
     }),
   );
+  it.effect.each([
+    { scopes: [AuthProvidersManageScope], missing: AuthOrchestrationOperateScope },
+    { scopes: [AuthOrchestrationOperateScope], missing: AuthProvidersManageScope },
+    { scopes: [AuthProvidersManageScope, AuthOrchestrationOperateScope], missing: null },
+  ])(
+    "requires both provider management and thread operation for Stop and recovery retry ($missing)",
+    ({ scopes, missing }) =>
+      Effect.gen(function* () {
+        const host = { phase: "stopped" as const, activeCount: 0, parkedCount: 0 };
+        const retryInputs: Array<RetryProviderHostRecoveryInput> = [];
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              group.toLayerHandler(WS_METHODS.serverProbe, () => Effect.succeed({})),
+              group.toLayerHandler(WS_METHODS.serverRetryResourceTelemetry, () =>
+                Effect.die("unused telemetry"),
+              ),
+              group.toLayerHandler(WS_METHODS.serverStopProviderHost, () =>
+                Effect.succeed({ host }),
+              ),
+              group.toLayerHandler(WS_METHODS.serverRetryProviderHostRecovery, (input) =>
+                Effect.sync(() => {
+                  retryInputs.push(input);
+                }),
+              ),
+              RpcAuthorization.layer(scopes),
+            ),
+          ),
+        );
+        const instanceId = ProviderInstanceId.make("piDurable_fixture");
+        const result = client[WS_METHODS.serverStopProviderHost]({
+          instanceId,
+          expectedEpoch: "94184713-3664-4f01-8889-a4576eb7acd1",
+        });
+        const target = {
+          instanceId,
+          threadId: ThreadId.make("durable-thread"),
+          runId: RunId.make("durable-run"),
+          attemptId: RunAttemptId.make("durable-attempt"),
+        };
+        const retry = client[WS_METHODS.serverRetryProviderHostRecovery](target);
+        if (missing === null) {
+          expect(yield* result).toEqual({ host });
+          yield* retry;
+          expect(retryInputs).toEqual([target]);
+        } else {
+          expect(yield* Effect.flip(result)).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+            requiredPermission: missing,
+          });
+          expect(yield* Effect.flip(retry)).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+            requiredPermission: missing,
+          });
+          expect(retryInputs).toEqual([]);
+        }
+      }),
+  );
 });
 
-it.effect.each(["viewer", "trusted-operator"] as const)(
+it.effect.each(["viewer", "trusted-operator", "owner"] as const)(
   "checks the team %s profile before running a published method",
   (profile) =>
     Effect.gen(function* () {
       const dispatch = ORCHESTRATION_V2_WS_METHODS.dispatchCommand;
+      const readTools = ORCHESTRATION_V2_WS_METHODS.readThreadTools;
       const tested = [
         dispatch,
+        readTools,
         WS_METHODS.assetsCreateUrl,
         WS_METHODS.guestShareCreate,
         WS_METHODS.serverProbe,
+        WS_METHODS.serverUpdateSettings,
+        WS_METHODS.threadInstructionsRead,
+        WS_METHODS.threadContextFilesList,
       ] as const;
       const group = WsRpcGroup.omit(
         ...[...WsRpcGroup.requests.keys()].filter(
@@ -190,6 +279,9 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
         Effect.provide(
           Layer.mergeAll(
             group.toLayerHandler(dispatch, () => Effect.sync(() => ({ sequence: ++dispatches }))),
+            group.toLayerHandler(readTools, ({ threadId }) =>
+              Effect.fail(new ThreadToolsReadError({ threadId, reason: "not_found" })),
+            ),
             group.toLayerHandler(WS_METHODS.assetsCreateUrl, () =>
               Effect.die("Team access cannot mint an asset URL."),
             ),
@@ -197,10 +289,21 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
               Effect.die("Team access cannot mint a guest link."),
             ),
             group.toLayerHandler(WS_METHODS.serverProbe, () => Effect.succeed({})),
-            RpcAuthorization.layer(TEAM_HOST_PERMISSIONS[profile], undefined, {
-              profile,
-              isActive: Effect.sync(() => active),
-            }),
+            group.toLayerHandler(WS_METHODS.serverUpdateSettings, () =>
+              Effect.succeed(DEFAULT_SERVER_SETTINGS),
+            ),
+            group.toLayerHandler(WS_METHODS.threadInstructionsRead, () =>
+              Effect.die("Team access cannot read thread instructions."),
+            ),
+            group.toLayerHandler(WS_METHODS.threadContextFilesList, () =>
+              Effect.die("Team access cannot list thread context files."),
+            ),
+            profile === "owner"
+              ? RpcAuthorization.layer(AuthStandardClientScopes)
+              : RpcAuthorization.layer(TEAM_HOST_PERMISSIONS[profile], undefined, {
+                  profile,
+                  isActive: Effect.sync(() => active),
+                }),
           ),
         ),
       );
@@ -233,6 +336,14 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
         },
         { ...send, dispatchMode: { type: "start_immediately" } },
         { ...send, dispatchMode: { type: "steer_active", targetRunId: RunId.make("run") } },
+        { type: "thread.visit", threadId, commandId, visitedAt: "2026-11-24T12:00:00Z" },
+        {
+          type: "thread.context-policy.set",
+          threadId,
+          commandId,
+          contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+        },
+        { type: "thread.context-policy.set", threadId, commandId, contextPolicy: null },
         {
           type: "runtime-request.respond",
           threadId,
@@ -242,11 +353,19 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
         },
       ] as const;
       for (const command of process) {
-        expect(yield* client[dispatch](command).pipe(Effect.isSuccess)).toBe(
-          profile === "trusted-operator",
-        );
+        expect(yield* client[dispatch](command).pipe(Effect.isSuccess)).toBe(profile !== "viewer");
       }
-      expect(dispatches).toBe(profile === "trusted-operator" ? process.length : 0);
+      expect(dispatches).toBe(profile === "viewer" ? 0 : process.length);
+      expect(
+        yield* client[WS_METHODS.serverUpdateSettings]({
+          patch: {
+            projectContextDefaults: {
+              [ProjectId.make("team-project")]: { contextPolicy: { mode: "off" } },
+            },
+          },
+        }).pipe(Effect.isSuccess),
+      ).toBe(profile === "owner");
+      if (profile === "owner") return;
       expect(
         yield* client[dispatch]({ type: "thread.guest-share.close", threadId, commandId }).pipe(
           Effect.isSuccess,
@@ -261,9 +380,48 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
         false,
       );
       expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.isSuccess)).toBe(true);
+      expect(
+        yield* client[WS_METHODS.threadInstructionsRead]({ threadId }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+      expect(
+        yield* client[WS_METHODS.threadContextFilesList]({ threadId }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+      expect(yield* client[readTools]({ threadId }).pipe(Effect.flip)).toMatchObject({
+        _tag: "ThreadToolsReadError",
+        threadId,
+        reason: "not_found",
+      });
       active = false;
+      expect(yield* client[readTools]({ threadId }).pipe(Effect.flip)).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+      });
       expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.isSuccess)).toBe(false);
     }),
+);
+
+it.effect("requires orchestration read scope before opening the Tools observation", () =>
+  Effect.gen(function* () {
+    const method = ORCHESTRATION_V2_WS_METHODS.readThreadTools;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+      ),
+    );
+    const client = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(
+          group.toLayerHandler(method, () => Effect.die("Unauthorized Tools read")),
+          RpcAuthorization.layer([AuthOrchestrationOperateScope]),
+        ),
+      ),
+    );
+    expect(
+      yield* client[method]({ threadId: ThreadId.make("target") }).pipe(Effect.flip),
+    ).toMatchObject({
+      _tag: "EnvironmentAuthorizationError",
+      requiredPermission: AuthOrchestrationReadScope,
+    });
+  }),
 );
 
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>
@@ -566,6 +724,14 @@ describe("settings mutation authorization", () => {
       expect(
         yield* client[WS_METHODS.serverUpdateSettings]({
           patch: { defaultRuntimeMode: "full-access" },
+          providerInstanceMutation,
+        }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+      expect(
+        yield* client[WS_METHODS.serverUpdateSettings]({
+          patch: {
+            projectContextDefaults: { [ProjectId.make("project-a")]: { contextPolicy: null } },
+          },
           providerInstanceMutation,
         }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
@@ -1131,3 +1297,347 @@ it.effect("requires provider management to send /logout through chat", () =>
     ]);
   }).pipe(Effect.scoped),
 );
+
+it.effect("requires provider management and settings write to configure the model gateway", () =>
+  Effect.gen(function* () {
+    const method = WS_METHODS.serverConfigureModelGateway;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+      ),
+    );
+    let handled = 0;
+    const handlers = group.toLayerHandler(method, () =>
+      Effect.sync(() => {
+        handled++;
+        return {};
+      }),
+    );
+    const input = {
+      operation: "replaceVendorKey" as const,
+      vendor: "glm" as const,
+      key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+    };
+    for (const [granted, missing] of [
+      [AuthProvidersManageScope, AuthSettingsWriteScope],
+      [AuthSettingsWriteScope, AuthProvidersManageScope],
+    ] as const) {
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([granted]))),
+      );
+      expect(yield* client[method](input).pipe(Effect.flip)).toMatchObject({
+        requiredPermission: missing,
+      });
+    }
+    expect(handled).toBe(0);
+    const authorized = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(
+          handlers,
+          RpcAuthorization.layer([AuthProvidersManageScope, AuthSettingsWriteScope]),
+        ),
+      ),
+    );
+    yield* authorized[method](input);
+    expect(handled).toBe(1);
+  }),
+);
+
+const taskMethod = ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction;
+const stopAll = { kind: "all", actionSetStamp: "0".repeat(64) } as const;
+const taskGeneration = "1".repeat(64);
+const taskRunLocator = { kind: "run", runId: RunId.make("run") } as const;
+const taskChildLocator = { kind: "subagent", taskId: NodeId.make("child") } as const;
+const taskScheduleLocator = {
+  kind: "schedule",
+  scheduleId: ScheduledTaskId.make("schedule"),
+} as const;
+const decodePublicDispatch = Schema.decodeUnknownOption(
+  OrchestrationV2RpcSchemas.dispatchCommand.input,
+);
+
+describe("Tasks RPC authorization", () => {
+  it.each([
+    { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: false },
+    { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: false },
+    { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: true },
+    { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: true },
+  ] as const)(
+    "resolves aggregate scope and queue disposition from $stopAllQueuePolicy/$allowTrustedOperatorTasksStopAll",
+    (policy) => {
+      expect(resolveThreadTaskPermission("ordinary", "all", policy)).toEqual({
+        kind: "all",
+        queuePolicy: policy.stopAllQueuePolicy,
+      });
+      expect(resolveThreadTaskPermission("trusted-operator", "all", policy)).toEqual(
+        policy.allowTrustedOperatorTasksStopAll ? { kind: "all", queuePolicy: "hold" } : null,
+      );
+      expect(resolveThreadTaskPermission("viewer", "all", policy)).toBeNull();
+      expect(resolveThreadTaskPermission("linked", "all", policy)).toBeNull();
+    },
+  );
+
+  it.effect.each([
+    { profile: undefined, scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope] },
+    { profile: undefined, scopes: [AuthOrchestrationReadScope] },
+    { profile: "trusted-operator", scopes: TEAM_HOST_PERMISSIONS["trusted-operator"] },
+    { profile: "viewer", scopes: TEAM_HOST_PERMISSIONS["viewer"] },
+  ] as const)(
+    "checks the active role and exact action before the stub ($profile, $scopes)",
+    ({ profile, scopes }) =>
+      Effect.gen(function* () {
+        const read = ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks;
+        const group = WsRpcGroup.omit(
+          ...[...WsRpcGroup.requests.keys()].filter(
+            (
+              tag,
+            ): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof read | typeof taskMethod> =>
+              tag !== read && tag !== taskMethod,
+          ),
+        );
+        let active = true;
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              group.toLayerHandler(taskMethod, () => RpcAuthorization.unsupportedThreadTaskAction),
+              group.toLayerHandler(read, () => Stream.empty),
+              RpcAuthorization.layer(
+                scopes,
+                undefined,
+                profile === undefined
+                  ? undefined
+                  : {
+                      profile,
+                      isActive: Effect.sync(() => active),
+                    },
+              ),
+            ),
+          ),
+        );
+        const { threadId } = serverThreadTasksFixtures.localRead.owner;
+        const { requestId } = serverThreadTasksFixtures.peerExact;
+        const permitted: ReadonlyArray<ThreadTaskSelectionV1> = [
+          stopAll,
+          ...(["removeQueued", "cancelStart", "interruptTurn", "forceStop"] as const).map(
+            (action) => ({
+              kind: "row" as const,
+              action,
+              locator: taskRunLocator,
+              expectedGeneration: taskGeneration,
+            }),
+          ),
+          ...(
+            [
+              "stopNativeChild",
+              "stopWorkflow",
+              "removeQueuedDelegate",
+              "cancelDelegateStart",
+              "interruptDelegatedTurn",
+            ] as const
+          ).map((action) => ({
+            kind: "row" as const,
+            action,
+            locator: taskChildLocator,
+            expectedGeneration: taskGeneration,
+          })),
+        ];
+        const ordinaryOnly: ReadonlyArray<ThreadTaskSelectionV1> = [
+          ...(
+            [
+              "removeQueuedRemoteDelegate",
+              "cancelRemoteDelegateStart",
+              "interruptRemoteDelegatedTurn",
+            ] as const
+          ).map((action) => ({
+            kind: "row" as const,
+            action,
+            locator: taskChildLocator,
+            expectedGeneration: taskGeneration,
+          })),
+          ...(["pauseSchedule", "resumeSchedule"] as const).map((action) => ({
+            kind: "row" as const,
+            action,
+            locator: taskScheduleLocator,
+            expectedGeneration: taskGeneration,
+          })),
+          {
+            kind: "row",
+            action: "unwatch",
+            locator: { kind: "watch", host: "github.com", repository: "org/repo", number: 1 },
+            expectedGeneration: taskGeneration,
+          },
+        ];
+        const shell: ThreadTaskSelectionV1 = {
+          kind: "row",
+          action: "stopBackgroundCommand",
+          locator: { kind: "registration", registrationKey: "2".repeat(64) },
+          expectedGeneration: taskGeneration,
+        };
+        const operate = (scopes as ReadonlyArray<string>).includes(AuthOrchestrationOperateScope);
+        yield* client[read]({ threadId }).pipe(Stream.runDrain);
+        for (const selection of [...permitted, shell, ...ordinaryOnly]) {
+          const out = yield* client[taskMethod]({ threadId, requestId, selection }).pipe(
+            Effect.flip,
+          );
+          const admitted =
+            operate &&
+            (profile === undefined ||
+              (profile === "trusted-operator" && !ordinaryOnly.includes(selection)));
+          expect(out._tag).toBe(admitted ? "ThreadTasksError" : "EnvironmentAuthorizationError");
+          if (out._tag === "ThreadTasksError") expect(out.reason).toBe("unsupported");
+        }
+        if (profile !== undefined) {
+          active = false;
+          expect((yield* client[read]({ threadId }).pipe(Stream.runDrain, Effect.flip))._tag).toBe(
+            "EnvironmentAuthorizationError",
+          );
+        }
+      }),
+  );
+
+  it("cannot dispatch Tasks aggregate or schedule operation through the prior transport", () => {
+    const commandId = CommandId.make("request");
+    const threadId = ThreadId.make("thread");
+    for (const type of [
+      "thread.tasks.stop-all",
+      "thread.tasks.pause-schedule",
+      "thread.tasks.resume-schedule",
+    ]) {
+      expect(decodePublicDispatch({ type, commandId, threadId, selection: stopAll })._tag).toBe(
+        "None",
+      );
+    }
+    expect(
+      decodePublicDispatch({
+        type: "thread.stop",
+        commandId,
+        threadId,
+        stopAllQueuePolicy: "clear",
+        selection: stopAll,
+      }),
+    ).toEqual(Option.some({ type: "thread.stop", commandId, threadId }));
+    const watch = {
+      type: "thread.pull-request.watch",
+      commandId,
+      threadId,
+      host: "github.com",
+      repository: "org/repo",
+      number: 1,
+    };
+    for (const watching of [true, false]) {
+      expect(decodePublicDispatch({ ...watch, watching })).toMatchObject({
+        _tag: "Some",
+        value: { ...watch, watching },
+      });
+    }
+  });
+
+  it.effect.each([
+    { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: false },
+    { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: false },
+    { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: true },
+    { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: true },
+  ] as const)(
+    "enforces the server switch point ($stopAllQueuePolicy/$allowTrustedOperatorTasksStopAll) and standalone watch payloads in RpcAuthorization.layer",
+    (policy) =>
+      Effect.gen(function* () {
+        const dispatchMethod = ORCHESTRATION_V2_WS_METHODS.dispatchCommand;
+        const group = WsRpcGroup.omit(
+          ...[...WsRpcGroup.requests.keys()].filter(
+            (
+              tag,
+            ): tag is Exclude<
+              keyof typeof RPC_REQUIRED_SCOPES,
+              typeof taskMethod | typeof dispatchMethod
+            > => tag !== taskMethod && tag !== dispatchMethod,
+          ),
+        );
+        const makeClientFor = (
+          scopes: ReadonlyArray<
+            typeof AuthOrchestrationReadScope | typeof AuthOrchestrationOperateScope
+          >,
+          profile?: "viewer" | "trusted-operator",
+        ) =>
+          RpcTest.makeClient(group).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                group.toLayerHandler(
+                  taskMethod,
+                  () => RpcAuthorization.unsupportedThreadTaskAction,
+                ),
+                group.toLayerHandler(dispatchMethod, () => Effect.succeed({ sequence: 1 })),
+                RpcAuthorization.layer(
+                  scopes,
+                  undefined,
+                  profile === undefined ? undefined : { profile, isActive: Effect.succeed(true) },
+                  policy,
+                ),
+              ),
+            ),
+          );
+
+        const { threadId } = serverThreadTasksFixtures.localRead.owner;
+        const { requestId } = serverThreadTasksFixtures.peerExact;
+        const ordinaryOperator = yield* makeClientFor([
+          AuthOrchestrationReadScope,
+          AuthOrchestrationOperateScope,
+        ]);
+        const ordinaryReader = yield* makeClientFor([AuthOrchestrationReadScope]);
+        const trustedOperator = yield* makeClientFor(
+          TEAM_HOST_PERMISSIONS["trusted-operator"],
+          "trusted-operator",
+        );
+        const viewer = yield* makeClientFor(TEAM_HOST_PERMISSIONS.viewer, "viewer");
+
+        // Stop all obeys allowTrustedOperatorTasksStopAll for trusted-operator and always admits ordinary operator.
+        const ordinaryAll = yield* ordinaryOperator[taskMethod]({
+          threadId,
+          requestId,
+          selection: stopAll,
+        }).pipe(Effect.flip);
+        expect(ordinaryAll._tag).toBe("ThreadTasksError");
+
+        const trustedAll = yield* trustedOperator[taskMethod]({
+          threadId,
+          requestId,
+          selection: stopAll,
+        }).pipe(Effect.flip);
+        expect(trustedAll._tag).toBe(
+          policy.allowTrustedOperatorTasksStopAll
+            ? "ThreadTasksError"
+            : "EnvironmentAuthorizationError",
+        );
+
+        const viewerAll = yield* viewer[taskMethod]({
+          threadId,
+          requestId,
+          selection: stopAll,
+        }).pipe(Effect.flip);
+        expect(viewerAll._tag).toBe("EnvironmentAuthorizationError");
+
+        // Standalone thread.pull-request.watch distinguishes watching: true and watching: false
+        // and denies both to Team Host profiles and read-only ordinary tokens.
+        for (const watching of [true, false]) {
+          const watchCommand = {
+            type: "thread.pull-request.watch" as const,
+            commandId: CommandId.make(`watch:${watching}`),
+            threadId,
+            host: "github.com",
+            repository: "org/repo",
+            number: 1,
+            watching,
+          };
+          expect(yield* ordinaryOperator[dispatchMethod](watchCommand)).toEqual({ sequence: 1 });
+          expect((yield* ordinaryReader[dispatchMethod](watchCommand).pipe(Effect.flip))._tag).toBe(
+            "EnvironmentAuthorizationError",
+          );
+          expect(
+            (yield* trustedOperator[dispatchMethod](watchCommand).pipe(Effect.flip))._tag,
+          ).toBe("EnvironmentAuthorizationError");
+          expect((yield* viewer[dispatchMethod](watchCommand).pipe(Effect.flip))._tag).toBe(
+            "EnvironmentAuthorizationError",
+          );
+        }
+      }).pipe(Effect.scoped),
+  );
+});

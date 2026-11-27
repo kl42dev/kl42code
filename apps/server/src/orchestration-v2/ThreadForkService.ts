@@ -1,4 +1,5 @@
 import {
+  CommandId,
   ContextTransferId,
   OrchestrationV2Actor,
   OrchestrationV2AppThread,
@@ -100,9 +101,24 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         });
       }
       // The remote parent delegated the source thread, not its forks.
-      const { delegatedFrom: _delegatedFrom, ...inherited } = input.sourceProjection.thread;
+      const {
+        delegatedFrom: _delegatedFrom,
+        contextPolicy,
+        contextPolicyRevision: _contextPolicyRevision,
+        contextPolicyGate: _contextPolicyGate,
+        contextRescueOrder,
+        contextRescueOrderRevision: _contextRescueOrderRevision,
+        ...inherited
+      } = input.sourceProjection.thread;
+      const forkRevision = CommandId.make(`fork:${input.transferId}`);
       const targetThread: OrchestrationV2AppThread = {
         ...inherited,
+        ...(input.sideChat || contextPolicy === undefined
+          ? {}
+          : { contextPolicy, contextPolicyRevision: forkRevision }),
+        ...(input.sideChat || contextRescueOrder === undefined
+          ? {}
+          : { contextRescueOrder, contextRescueOrderRevision: forkRevision }),
         // PR context follows the conversation; watching remains the source thread's responsibility.
         pullRequests: input.sourceProjection.thread.pullRequests?.map(
           ({ watch: _watch, ...link }) => link,
@@ -144,6 +160,16 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         opens: null,
         deletedAt: null,
       };
+      let sourceTokenUsage: OrchestrationV2ProviderTurnTokenUsage | undefined;
+      if (
+        input.sourceTokenUsage !== undefined &&
+        (sourceRun?.status === "completed" || sourceRun?.status === "waiting") &&
+        input.sourceProviderThread?.nativeThreadRef?.strength === "strong"
+      ) {
+        // Native forks retain the display counts, while the proof belongs to the source.
+        const { policyMeasurement: _measurement, ...usage } = input.sourceTokenUsage;
+        sourceTokenUsage = usage;
+      }
       const transfer: OrchestrationV2ContextTransfer = {
         id: input.transferId,
         type: "fork",
@@ -153,12 +179,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         basePoint: null,
         sourceProviderInstanceId:
           sourceRun?.providerInstanceId ?? input.sourceProjection.thread.providerInstanceId,
-        // Only native forks retain this context; portable handoffs rebuild it.
-        sourceTokenUsage:
-          (sourceRun?.status === "completed" || sourceRun?.status === "waiting") &&
-          input.sourceProviderThread?.nativeThreadRef?.strength === "strong"
-            ? input.sourceTokenUsage
-            : undefined,
+        sourceTokenUsage,
         targetProviderInstanceId: null,
         targetRunId: null,
         status: "pending",

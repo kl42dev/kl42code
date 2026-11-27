@@ -183,49 +183,62 @@ export class McpInvocationContext extends Context.Service<
   McpInvocationScope
 >()("t3/mcp/McpInvocationContext") {}
 
-/**
- * `McpSchema.EnabledWhen` for tools a delegated child must not see or call.
- * EnabledWhen only receives the MCP client profile, so read the T3 caller from the request fiber.
- */
-export const hiddenFromSubagents = (): boolean => {
-  const fiber = Fiber.getCurrent();
-  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return scope?.thread?.subagent !== true;
-};
+type DiscoveryGate =
+  | "outside_client"
+  | "delegated_child"
+  | "links_off"
+  | "no_forge"
+  | "missing_background_wait";
 
-/**
- * `McpSchema.EnabledWhen` for tools that act as the calling thread: a client
- * from outside has none. Discovery only; `McpToolAccess` still refuses the
- * call, and `toLayer` requires this on every thread-bound declaration.
- */
-export const hiddenFromOutsideClients = (): boolean => {
-  const fiber = Fiber.getCurrent();
-  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return scope === undefined || scope.thread !== undefined;
-};
+interface DiscoveryFacts {
+  readonly thread: boolean;
+  readonly delegated: boolean;
+  readonly backgroundWait?: boolean | undefined;
+  readonly links?: boolean | undefined;
+  readonly forge?: boolean | undefined;
+}
 
-/** `hiddenFromOutsideClients`, and hidden from a thread whose provider cannot hold for background work. */
-export const hiddenWithoutBackgroundWait = (): boolean => {
-  const fiber = Fiber.getCurrent();
-  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return (
-    scope === undefined || (scope.thread !== undefined && scope.capabilities.has("background-wait"))
-  );
-};
+export function discoveryGateAllows(
+  gate: DiscoveryGate,
+  facts: DiscoveryFacts,
+): boolean | undefined {
+  switch (gate) {
+    case "outside_client":
+      return facts.thread;
+    case "delegated_child":
+      return !facts.delegated;
+    case "missing_background_wait":
+      return facts.thread ? facts.backgroundWait : false;
+    case "links_off":
+      return facts.links;
+    case "no_forge":
+      return facts.forge;
+  }
+}
 
-/** `McpSchema.EnabledWhen` for tools that only serve links, hidden while the beta is off. */
-export const hiddenWhileLinksOff = (): boolean => {
-  const fiber = Fiber.getCurrent();
-  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return scope?.linkedEnvironments !== false;
-};
+// EnabledWhen receives only the MCP client profile; the current invocation supplies T3's facts.
+function discoveryPredicate(gate: DiscoveryGate): () => boolean {
+  return () => {
+    const fiber = Fiber.getCurrent();
+    const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+    return (
+      scope === undefined ||
+      discoveryGateAllows(gate, {
+        thread: scope.thread !== undefined,
+        delegated: scope.thread?.subagent === true,
+        backgroundWait: scope.capabilities.has("background-wait"),
+        links: scope.linkedEnvironments,
+        forge: scope.forge,
+      }) !== false
+    );
+  };
+}
 
-/** `McpSchema.EnabledWhen` for tools that act on the thread's forge, hidden where it has none. */
-export const hiddenWithoutForge = (): boolean => {
-  const fiber = Fiber.getCurrent();
-  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return scope?.forge !== false;
-};
+export const hiddenFromSubagents = discoveryPredicate("delegated_child");
+export const hiddenFromOutsideClients = discoveryPredicate("outside_client");
+export const hiddenWithoutBackgroundWait = discoveryPredicate("missing_background_wait");
+export const hiddenWhileLinksOff = discoveryPredicate("links_off");
+export const hiddenWithoutForge = discoveryPredicate("no_forge");
 
 export type McpCapabilityError<C extends McpCapability> = C extends "preview"
   ? PreviewAutomationUnavailableError

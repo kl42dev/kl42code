@@ -2483,3 +2483,37 @@ it("keeps concurrent approvals actionable outside collapsed work and restores se
     .element(screen.getByRole("button", { name: "Open the current tab", exact: true }))
     .toBeVisible();
 });
+
+it("wraps coded recovery notices without clipping them in a narrow timeline", async () => {
+  const warningText =
+    "A shell process from the crashed Pi Durable host may still be running. Work can continue in this workspace. Two processes may write to the same files.";
+  const now = DateTime.makeUnsafe(CREATED_AT);
+  const timelineEntries = deriveTimelineEntriesFromVisibleTurnItems({
+    optimisticMessages: [],
+    visibleTurnItems: [
+      v2Item("system_notice", {
+        id: TurnItemId.make("notice-macos-shell"),
+        noticeCode: "pi-durable-shell-teardown-unconfirmed",
+        level: "warning",
+        message: warningText,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      }),
+    ],
+  });
+  const container = document.createElement("div");
+  container.style.cssText = "height: 600px; width: 320px; display: flex; flex-direction: column;";
+  await using screen = await render(
+    <MessagesTimeline {...baseProps()} timelineEntries={timelineEntries} />,
+    { container },
+  );
+  const notice = screen.getByText(warningText, { exact: true });
+  await expect.element(notice).toBeVisible();
+  await vi.waitFor(() => {
+    const element = notice.element() as HTMLElement;
+    const style = getComputedStyle(element);
+    expect(style.whiteSpace).toBe("normal");
+    expect(element.scrollWidth).toBeLessThanOrEqual(element.clientWidth);
+  });
+});

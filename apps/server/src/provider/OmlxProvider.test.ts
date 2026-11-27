@@ -22,7 +22,7 @@ import {
   makeClaudeQueryOptions,
   readClaudeLaunchArgSettings,
 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
-import { buildOmlxClaudeLaunch } from "./Drivers/OmlxDriver.ts";
+import { buildOmlxClaudeLaunch, OmlxDriver } from "./Drivers/OmlxDriver.ts";
 import {
   DEFAULT_OMLX_SERVER_URL,
   generateOmlxText,
@@ -38,6 +38,20 @@ import {
 
 const decodeOmlxSettings = Schema.decodeSync(OmlxSettings);
 const DEFAULT_CLAUDE_VIEW = toClaudeSettingsView(decodeOmlxSettings({ enabled: true }));
+
+it("declares one owned-query threshold separately from oMLX native compaction", () => {
+  const capabilities = OmlxDriver.getStaticCapabilities?.(OmlxDriver.defaultConfig());
+  expect(capabilities?.context?.autoCompaction).toEqual({
+    mode: "native",
+    threadPolicy: {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "process",
+      applies: "nextSession",
+    },
+  });
+});
 
 function makeMockHttpLayer(handler: typeof fetch) {
   return FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, handler)));
@@ -365,6 +379,20 @@ describe("checkOmlxProviderStatus", () => {
         endpoint: "https://omlx-gateway.example",
       });
       expect(snapshot.models.map((model) => model.slug)).toEqual(["Qwen3.6-35B"]);
+      const declaration =
+        OmlxDriver.getStaticCapabilities?.(settings)?.context?.autoCompaction?.threadPolicy;
+      if (declaration?.mode !== "native")
+        throw new Error("Expected the native candidate declaration.");
+      expect(
+        OmlxDriver.assessNativeThreadContextPolicy?.({
+          snapshot: {
+            ...snapshot,
+            instanceId: ProviderInstanceId.make("omlx-fixture"),
+            driver: OmlxDriver.driverKind,
+          },
+          declaration,
+        }),
+      ).toBeUndefined();
       expect(seen.map((request) => new URL(request.url).pathname).toSorted()).toEqual([
         "/omlx/api/status",
         "/omlx/v1/models",

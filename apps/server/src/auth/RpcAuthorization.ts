@@ -24,6 +24,12 @@ import {
   AuthRelayWriteScope,
   AuthTerminalOperateScope,
   ORCHESTRATION_V2_WS_METHODS,
+  DEFAULT_THREAD_TASKS_POLICY,
+  type ApplyThreadTaskActionInputV1,
+  type ThreadTasksPolicy,
+  resolveThreadTaskPermission,
+  threadTaskPermissionClass,
+  ThreadTasksError,
   type OrchestrationV2Command,
   type OrchestrationV2ThreadLaunchInput,
   AuthTerminalReadScope,
@@ -62,10 +68,13 @@ export const RPC_REQUIRED_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.readThreadTools]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.launchThread]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: AuthOrchestrationReadScope,
   [WS_METHODS.projectsMutate]: AuthOrchestrationOperateScope,
@@ -75,6 +84,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
   [WS_METHODS.serverReadProviderInventory]: AuthOrchestrationReadScope,
   [WS_METHODS.serverUpdateProvider]: AuthProvidersManageScope,
+  [WS_METHODS.serverStopProviderHost]: AuthProvidersManageScope,
+  [WS_METHODS.serverRetryProviderHostRecovery]: AuthProvidersManageScope,
   [WS_METHODS.providerAuthStart]: AuthProvidersManageScope,
   [WS_METHODS.providerConsumeResetCredit]: AuthProvidersManageScope,
   [WS_METHODS.providerAuthComplete]: AuthProvidersManageScope,
@@ -105,6 +116,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.peerLinksNames]: AuthOrchestrationReadScope,
   // A linked environment's thread is read as this one's own are.
   [WS_METHODS.peerLinksSubscribeThread]: AuthOrchestrationReadScope,
+  [WS_METHODS.peerLinksSubscribeThreadTasks]: AuthOrchestrationReadScope,
   [WS_METHODS.peerLinksThreadHistoryPage]: AuthOrchestrationReadScope,
   [WS_METHODS.peerLinksThreadItem]: AuthOrchestrationReadScope,
   [WS_METHODS.serverUpdateSettings]: AuthSettingsWriteScope,
@@ -178,6 +190,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.projectSetupPreview]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupApply]: AuthFilesystemWriteScope,
   [WS_METHODS.projectSetupAdvise]: AuthSettingsWriteScope,
+  [WS_METHODS.activePromptsListSkills]: AuthOrchestrationReadScope,
   [WS_METHODS.activePromptsReadSkill]: AuthFilesystemReadScope,
   [WS_METHODS.activePromptsWriteSkill]: AuthFilesystemWriteScope,
   [WS_METHODS.activePromptsCreateSkill]: AuthFilesystemWriteScope,
@@ -361,6 +374,8 @@ const viewerMethods = new Set<string>([
   WS_METHODS.subscribeServerLifecycle,
   ORCHESTRATION_V2_WS_METHODS.subscribeShell,
   ORCHESTRATION_V2_WS_METHODS.subscribeThread,
+  ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
+  ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop,
   ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
   ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
   ORCHESTRATION_V2_WS_METHODS.getThreadTitles,
@@ -368,6 +383,7 @@ const viewerMethods = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
   ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads,
   ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
+  ORCHESTRATION_V2_WS_METHODS.readThreadTools,
   ORCHESTRATION_V2_WS_METHODS.getTurnItem,
   ORCHESTRATION_V2_WS_METHODS.getTurnDiff,
   ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
@@ -395,6 +411,7 @@ const trustedOperatorCommands = new Set<OrchestrationV2Command["type"]>([
   "thread.runtime-mode.set",
   "thread.interaction-mode.set",
   "thread.model-selection.set",
+  "thread.context-policy.set",
   "provider.switch",
   "provider-session.detach",
   "message.dispatch",
@@ -412,7 +429,19 @@ const trustedOperatorCommands = new Set<OrchestrationV2Command["type"]>([
   "thread.user-input.dismiss",
 ]);
 
-function teamHostAllowsRpc(profile: TeamHostProfile, method: string, payload: unknown) {
+function teamHostAllowsRpc(
+  profile: TeamHostProfile,
+  method: string,
+  payload: unknown,
+  tasksPolicy: ThreadTasksPolicy = DEFAULT_THREAD_TASKS_POLICY,
+) {
+  if (method === ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction) {
+    const { selection } = payload as ApplyThreadTaskActionInputV1;
+    return (
+      resolveThreadTaskPermission(profile, threadTaskPermissionClass(selection), tasksPolicy) !==
+      null
+    );
+  }
   if (viewerMethods.has(method)) return true;
   if (profile !== "trusted-operator") return false;
   if (method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand) {
@@ -439,12 +468,16 @@ export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
   teamHost?: { readonly profile: TeamHostProfile; readonly isActive: Effect.Effect<boolean> },
+  tasksPolicy: ThreadTasksPolicy = DEFAULT_THREAD_TASKS_POLICY,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
-    if (teamHost !== undefined && !teamHostAllowsRpc(teamHost.profile, rpc._tag, payload)) {
+    if (
+      teamHost !== undefined &&
+      !teamHostAllowsRpc(teamHost.profile, rpc._tag, payload, tasksPolicy)
+    ) {
       return Effect.fail(
         new EnvironmentAuthorizationError({
           message: "This RPC is outside the team host profile.",
@@ -470,6 +503,10 @@ export const layer = (
       ),
     );
   });
+
+export const unsupportedThreadTaskAction = Effect.fail(
+  new ThreadTasksError({ reason: "unsupported" }),
+);
 
 /** Retrying can install or restart tools even though ordinary listing is readable. */
 export const requiredScopeForDeviceList = (input: DeviceListInput): AuthEnvironmentScope =>

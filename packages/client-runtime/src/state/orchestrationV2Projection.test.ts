@@ -6,7 +6,10 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  type ThreadUsageTotals,
   MessageId,
+  CommandId,
+  EventId,
   ProjectId,
   ProviderInstanceId,
   NodeId,
@@ -19,6 +22,7 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
+import { applyThreadStreamItem, initialThreadStreamState } from "./threadStream.ts";
 
 const now = DateTime.makeUnsafe("2026-06-20T00:00:00.000Z");
 const threadId = ThreadId.make("thread-reducer");
@@ -106,6 +110,101 @@ const emptyProjection = {
   updatedAt: now,
 } as OrchestrationV2ThreadProjection;
 
+it("keeps a relayed thread's effective policy current through edits and moves", () => {
+  const thread = emptyProjection.thread;
+  const destination = ProjectId.make("other-project");
+  const override = CommandId.make("set-policy");
+  const reset = CommandId.make("reset-policy");
+  const off = { mode: "off" } as const;
+  const policy = { mode: "threshold", at: { unit: "tokens", value: 10_000 } } as const;
+  const startingPolicy = {
+    key: { source: "project", projectId: thread.projectId, revision: "first-project" },
+    policy: off,
+  } as const;
+  const overridePolicy = {
+    key: { source: "thread", revision: override },
+    policy: { mode: "providerDefaults" },
+    threadRevision: override,
+  } as const;
+  const movedPolicy = {
+    key: { source: "project", projectId: destination, revision: "other-project" },
+    policy,
+    threadRevision: reset,
+  } as const;
+  let state = applyThreadStreamItem(initialThreadStreamState, {
+    kind: "snapshot",
+    snapshotSequence: 1,
+    projection: { ...emptyProjection, effectiveContextPolicy: startingPolicy },
+  });
+  const edit = (
+    sequence: number,
+    payload: typeof thread,
+    effectiveContextPolicy: NonNullable<OrchestrationV2ThreadProjection["effectiveContextPolicy"]>,
+  ) => {
+    const item = {
+      kind: "event",
+      sequence,
+      event: {
+        id: EventId.make(`edit-${sequence}`),
+        type: "thread.metadata-updated",
+        threadId,
+        occurredAt: now,
+        payload,
+      },
+      effectiveContextPolicy,
+    } as const;
+    state = applyThreadStreamItem(state, item);
+    expect(state.projection?.effectiveContextPolicy).toEqual(effectiveContextPolicy);
+  };
+  edit(
+    2,
+    { ...thread, contextPolicy: overridePolicy.policy, contextPolicyRevision: override },
+    overridePolicy,
+  );
+  edit(
+    3,
+    { ...thread, contextPolicyRevision: reset },
+    { ...startingPolicy, threadRevision: reset },
+  );
+  edit(4, { ...thread, projectId: destination, contextPolicyRevision: reset }, movedPolicy);
+
+  const baseline = { key: { source: "baseline" }, threadRevision: reset } as const;
+  const update = {
+    kind: "synchronized",
+    contextPolicyUpdate: { projectId: destination, effectiveContextPolicy: baseline },
+  } as const;
+  const outOfOrder = {
+    ...update,
+    contextPolicyUpdate: { ...update.contextPolicyUpdate, projectId: thread.projectId },
+  };
+  expect(applyThreadStreamItem(state, outOfOrder)).toBe(state);
+  expect(
+    applyThreadStreamItem(state, {
+      ...update,
+      contextPolicyUpdate: {
+        projectId: destination,
+        effectiveContextPolicy: { ...baseline, threadRevision: override },
+      },
+    }),
+  ).toBe(state);
+  const updated = applyThreadStreamItem(state, update);
+  expect(updated.projection?.effectiveContextPolicy).toEqual(baseline);
+  expect(updated.sequence).toBe(4);
+
+  const legacyMove = applyThreadStreamItem(updated, {
+    kind: "event",
+    sequence: 5,
+    event: {
+      id: EventId.make("legacy-move"),
+      type: "thread.metadata-updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...thread, contextPolicyRevision: reset },
+    },
+  });
+  expect(legacyMove.projection?.effectiveContextPolicy).toBeUndefined();
+});
+
 describe("applyOrchestrationV2ProjectionEvent", () => {
   it("applies a compact PR sync without replacing other links or thread metadata", () => {
     const link = (number: number): ThreadPullRequestLink => ({
@@ -172,6 +271,39 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
 
     expect(next?.providerTurns[0]?.status).toBe("completed");
     expect(next?.providerTurns[0]?.tokenUsage).toEqual(running.tokenUsage);
+  });
+
+  it("replaces thread usage totals on terminal events and retains them when omitted", () => {
+    const initial = { inputTokens: 400, cachedInputTokens: 40, hasUnpricedTurns: true };
+    const projection = { ...emptyProjection, usageTotals: initial };
+    const event = {
+      id: "event-usage-totals",
+      type: "provider-turn.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: ProviderTurnId.make("usage-turn"),
+        providerThreadId: ProviderThreadId.make("usage-thread"),
+        nodeId: NodeId.make("usage-node"),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+      },
+    } as Extract<OrchestrationV2DomainEvent, { type: "provider-turn.updated" }>;
+    expect(applyOrchestrationV2ProjectionEvent(projection, event)?.usageTotals).toBe(initial);
+    const corrections: ReadonlyArray<ThreadUsageTotals> = [
+      { inputTokens: 375, hasUnpricedTurns: false },
+      { hasUnpricedTurns: true },
+      {},
+    ];
+    for (const usageTotals of corrections) {
+      expect(
+        applyOrchestrationV2ProjectionEvent(projection, { ...event, usageTotals })?.usageTotals,
+      ).toBe(usageTotals);
+    }
   });
 
   it("applies thread lifecycle payloads instead of leaving stale metadata", () => {
@@ -568,6 +700,19 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
       turnItems: requeued!.turnItems.filter((item) => item.id !== steer.id),
     };
     const partial = { partialTimeline: true, latestLocalTurnOrdinal: reply.ordinal };
+    const firstInput = event("turn-item.updated", {
+      ...steer,
+      runId: queuedRunId,
+      inputIntent: "queued_turn",
+      ordinal: 2_000_001,
+    });
+    const reopened = apply(bounded, [starting, firstInput, firstInput], partial);
+    expect(visibleIds(reopened)).toEqual([reply.id, steer.id]);
+    expect(reopened?.visibleTurnItems.at(-1)?.item).toMatchObject({
+      runId: queuedRunId,
+      messageId: steer.messageId,
+      inputIntent: "queued_turn",
+    });
     const failed = event("run.updated", { ...queuedRun, status: "failed" });
     const failedSteer = event("turn-item.updated", {
       ...steer,
@@ -891,5 +1036,23 @@ describe("provider-thread.updated", () => {
     expect(foreign?.providerThreads.map((thread) => thread.id)).toEqual([
       ProviderThreadId.make("provider-thread-foreign"),
     ]);
+
+    const active = apply(providerThread("provider-thread-active"));
+    const preserved = applyOrchestrationV2ProjectionEvent(active, {
+      id: "event-provider-thread-preserved",
+      type: "provider-thread.updated",
+      threadId,
+      occurredAt: now,
+      preserveActiveProviderThread: true,
+      payload: providerThread("provider-thread-previous", { status: "idle" }),
+    } as OrchestrationV2DomainEvent);
+    expect(preserved?.thread.activeProviderThreadId).toBe(
+      ProviderThreadId.make("provider-thread-active"),
+    );
+    expect(
+      preserved?.providerThreads.find(
+        (thread) => thread.id === ProviderThreadId.make("provider-thread-previous"),
+      )?.status,
+    ).toBe("idle");
   });
 });

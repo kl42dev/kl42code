@@ -42,7 +42,6 @@ const DEFAULT_OMLX_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabiliti
 const OMLX_PRESENTATION = {
   displayName: "oMLX",
   showInteractionModeToggle: true,
-  reportsContextWindow: true,
 } as const;
 
 // oMLX's own chat check: embedding, reranker, audio and markitdown models cannot run a turn.
