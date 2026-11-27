@@ -490,6 +490,10 @@ each can be loaded further on its own. Agents file new issues in the first team 
 connect another Linear workspace or user, add another account in the same place; each project
 reads its teams through the account you picked them under.
 
+You can also paste a full Linear issue URL into a thread, including a **No project** thread.
+If no project has a Linear binding, the first account handles the link. You can open and
+update issues in that workspace within your Linear permissions.
+
 Select an issue to open it beside the list: description, comments, state changes, linked pull
 requests, labels, assignees, and reactions. Linked pull requests open in the same panel. You can
 comment, edit the title and description, change labels and assignees, react, and close or
