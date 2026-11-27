@@ -1,6 +1,11 @@
-import { DEFAULT_SERVER_SETTINGS, type ServerSettingsPatch } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  type ManagedPolicySummary,
+  type ServerSettings,
+  type ServerSettingsPatch,
+} from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
-import type { ReactNode } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import { act, useSyncExternalStore } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -29,6 +34,8 @@ const { Children, mocks } = vi.hoisted(() => ({
     filterListeners: new Set<() => void>(),
   },
 }));
+
+const ScopeRevisionContext = createContext(0);
 
 vi.mock("react-native", () => ({
   View: Children,
@@ -80,12 +87,14 @@ vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ b
 vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({}) }));
 vi.mock("../../state/session", () => ({
   readEnvironmentScope: () => true,
-  useEnvironmentsWithScope: () =>
-    new Set(
+  useEnvironmentsWithScope: () => {
+    useContext(ScopeRevisionContext);
+    return new Set(
       mocks.targets
         .map((target) => target.environmentId)
         .filter((environmentId) => !mocks.readOnly.has(environmentId)),
-    ),
+    );
+  },
 }));
 vi.mock("../../state/server", () => ({ serverEnvironment: { updateSettings: {} } }));
 vi.mock("../../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
@@ -98,6 +107,32 @@ vi.mock("../threads/thread-settings-options", () => ({
 }));
 vi.mock("../../components/ui/ScreenScrollView", () => ({ ScreenScrollView: Children }));
 vi.mock("../../components/ui/AppText", () => ({ AppText: Children }));
+vi.mock("../../components/ui/SecretTextInput", () => ({
+  SecretTextInput: ({
+    accessibilityLabel,
+    value,
+    onChangeText,
+    onSubmitEditing,
+    editable,
+  }: {
+    accessibilityLabel?: string;
+    value: string;
+    onChangeText: (text: string) => void;
+    onSubmitEditing?: (text: string) => void;
+    editable?: boolean;
+  }) => (
+    <input
+      type="password"
+      aria-label={accessibilityLabel}
+      value={value}
+      disabled={editable === false}
+      onChange={(event) => onChangeText(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") onSubmitEditing?.(value);
+      }}
+    />
+  ),
+}));
 vi.mock("../../components/ui/Button", () => ({
   Button: ({
     label,
@@ -123,7 +158,23 @@ vi.mock("./components/SettingsEnvironmentFilterHeader", () => ({
 }));
 vi.mock("./components/DatabaseStorageNotice", () => ({ DatabaseStorageNotice: () => null }));
 vi.mock("./components/SettingsSection", () => ({ SettingsSection: Children }));
-vi.mock("../../components/ui/ListChoiceRow", () => ({ ListChoiceRow: () => null }));
+vi.mock("../../components/ui/ListChoiceRow", () => ({
+  ListChoiceRow: ({
+    label,
+    selected,
+    disabled,
+    onPress,
+  }: {
+    label: string;
+    selected: boolean;
+    disabled?: boolean;
+    onPress: () => void;
+  }) => (
+    <button role="radio" aria-checked={selected} disabled={disabled} onClick={onPress}>
+      {label}
+    </button>
+  ),
+}));
 vi.mock("./components/SettingsSwitchRow", () => ({
   SettingsSwitchRow: ({
     label,
@@ -158,6 +209,7 @@ vi.mock("./components/BranchNamingSettings", () => ({
 }));
 vi.mock("./settings-environment-filter", () => ({
   useSettingsEnvironmentFilter: () => {
+    useContext(ScopeRevisionContext);
     useSyncExternalStore(
       (listener) => {
         mocks.filterListeners.add(listener);
@@ -196,7 +248,14 @@ import {
   SettingsWorktreesRouteScreen,
 } from "./SettingsServerControlsRouteScreen";
 
-function environment(environmentId: string, label: string) {
+function environment(
+  environmentId: string,
+  label: string,
+  options: {
+    readonly settings?: Partial<ServerSettings>;
+    readonly managedPolicy?: ManagedPolicySummary;
+  } = {},
+) {
   return {
     environmentId,
     label,
@@ -206,21 +265,36 @@ function environment(environmentId: string, label: string) {
         ...DEFAULT_SERVER_SETTINGS,
         defaultAutoPull: false,
         sidebarAutoSettleOnMerge: false,
+        ...options.settings,
       },
       environment: {
         capabilities: { projectSettingsOverrides: true, threadAutoSettlement: true },
       },
+      ...(options.managedPolicy ? { managedPolicy: options.managedPolicy } : {}),
     },
   };
 }
 
 let root: Root;
 let container: HTMLDivElement;
+let revision = 0;
+
+function renderThreads() {
+  revision += 1;
+  act(() =>
+    root.render(
+      <ScopeRevisionContext value={revision}>
+        <SettingsThreadsRouteScreen />
+      </ScopeRevisionContext>,
+    ),
+  );
+}
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   container = document.createElement("div");
   root = createRoot(container);
+  revision = 0;
   mocks.targets = [environment("local", "Local")];
   mocks.projectSelected = false;
   mocks.projectKey = "project";
@@ -261,7 +335,7 @@ describe("SettingsServerControlsRouteScreen", () => {
     mocks.projectSelected = true;
     const pending = Promise.withResolvers<AsyncResult.Success<void>>();
     mocks.updateSettings.mockReturnValueOnce(pending.promise);
-    act(() => root.render(<SettingsThreadsRouteScreen />));
+    renderThreads();
     const toggle = (label: string) =>
       [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')].find(
         (button) => button.textContent === label,
@@ -281,12 +355,157 @@ describe("SettingsServerControlsRouteScreen", () => {
     remote.serverConfig.environment.capabilities.threadAutoSettlement = false;
     mocks.targets = [environment("local", "Local"), remote];
     mocks.readOnly = new Set(["remote"]);
-    act(() => root.render(<SettingsThreadsRouteScreen />));
+    renderThreads();
 
     const autoSettle = [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')].find(
       (button) => button.textContent === "Auto-settle merged threads",
     )!;
     expect(autoSettle.disabled).toBe(true);
+  });
+
+  it("toggles WSurf Micro Window at environment scope and disables it at project scope", async () => {
+    renderThreads();
+    const toggle = () =>
+      [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')].find(
+        (button) => button.textContent === "WSurf Micro Window",
+      )!;
+
+    expect(toggle().disabled).toBe(false);
+    await act(async () => {
+      toggle().click();
+    });
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "local",
+      input: { patch: { wsurfPreviewHost: { enabled: true } } },
+    });
+
+    mocks.projectSelected = true;
+    renderThreads();
+    expect(toggle().disabled).toBe(true);
+  });
+
+  it("discards a typed WSurf pairing token draft when switching target environments", () => {
+    const macA = environment("mac-a", "Mac A", {
+      settings: {
+        wsurfPreviewHost: { enabled: true, socketPath: "", pairingToken: "", access: "control" },
+      },
+    });
+    const macB = environment("mac-b", "Mac B", {
+      settings: {
+        wsurfPreviewHost: { enabled: true, socketPath: "", pairingToken: "", access: "control" },
+      },
+    });
+    mocks.targets = [macA];
+    renderThreads();
+
+    const tokenInput = () =>
+      container.querySelector<HTMLInputElement>('input[aria-label="WSurf pairing token"]')!;
+    const saveButton = () =>
+      [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+        (button) => button.textContent === "Save",
+      )!;
+
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(tokenInput(), "mac-a-secret");
+      tokenInput().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(tokenInput().value).toBe("mac-a-secret");
+    expect(saveButton().disabled).toBe(false);
+
+    // Switching to Mac B keeps the screen mounted but discards the draft for Mac A.
+    mocks.targets = [macB];
+    renderThreads();
+    expect(tokenInput().value).toBe("");
+    expect(saveButton().disabled).toBe(true);
+    act(() => saveButton().click());
+    expect(mocks.updateSettings).not.toHaveBeenCalled();
+
+    // Reconnecting another environment alongside Mac B also discards an unsaved draft.
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(tokenInput(), "mac-b-secret");
+      tokenInput().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(tokenInput().value).toBe("mac-b-secret");
+    mocks.targets = [macB, macA];
+    renderThreads();
+    expect(tokenInput().value).toBe("");
+    expect(saveButton().disabled).toBe(true);
+  });
+
+  it("checks leaf managed-policy locks per WSurf control and updates WSurf access", async () => {
+    const wsurfSettings = {
+      wsurfPreviewHost: {
+        enabled: true,
+        socketPath: "",
+        pairingToken: "\u2022\u2022\u2022\u2022\u2022\u2022",
+        access: "control" as const,
+      },
+    };
+    mocks.targets = [
+      environment("mac-a", "Mac A", {
+        settings: wsurfSettings,
+        managedPolicy: {
+          organization: "Example Corp",
+          lockedSettings: ["wsurfPreviewHost.socketPath"],
+        },
+      }),
+    ];
+    renderThreads();
+
+    const wsurfSwitch = () =>
+      [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')].find(
+        (button) => button.textContent === "WSurf Micro Window",
+      )!;
+    const tokenInput = () =>
+      container.querySelector<HTMLInputElement>('input[aria-label="WSurf pairing token"]')!;
+    const developerChoice = () =>
+      [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(
+        (button) => button.textContent === "Developer",
+      )!;
+
+    expect(wsurfSwitch().disabled).toBe(false);
+    expect(tokenInput().disabled).toBe(false);
+    expect(developerChoice().disabled).toBe(false);
+
+    await act(async () => {
+      developerChoice().click();
+    });
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "mac-a",
+      input: { patch: { wsurfPreviewHost: { access: "developer" } } },
+    });
+
+    // Locking only pairingToken leaves the switch and access tier editable.
+    mocks.targets = [
+      environment("mac-a", "Mac A", {
+        settings: wsurfSettings,
+        managedPolicy: {
+          organization: "Example Corp",
+          lockedSettings: ["wsurfPreviewHost.pairingToken"],
+        },
+      }),
+    ];
+    renderThreads();
+    expect(wsurfSwitch().disabled).toBe(false);
+    expect(tokenInput().disabled).toBe(true);
+    expect(developerChoice().disabled).toBe(false);
+
+    // Locking the whole object disables every WSurf control.
+    mocks.targets = [
+      environment("mac-a", "Mac A", {
+        settings: wsurfSettings,
+        managedPolicy: {
+          organization: "Example Corp",
+          lockedSettings: ["wsurfPreviewHost"],
+        },
+      }),
+    ];
+    renderThreads();
+    expect(wsurfSwitch().disabled).toBe(true);
+    expect(tokenInput().disabled).toBe(true);
+    expect(developerChoice().disabled).toBe(true);
   });
 
   it("changes the ProjectContextPolicySection scopeKey across project, membership, and checkout switches and keeps aggregate state when a checkout goes offline", () => {

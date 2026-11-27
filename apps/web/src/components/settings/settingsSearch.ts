@@ -1169,6 +1169,17 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("allow disable enable open drive preview tools sessions project override")],
   },
   {
+    id: "wsurf-preview-host",
+    title: msg("WSurf Micro Window"),
+    to: "/settings/browser",
+    scope: "environment-defaults",
+    searchTerms: [
+      msg(
+        "wsurf agent micro window preview browser host pairing token socket path wsurf access control development developer preview_evaluate take over hand back mac",
+      ),
+    ],
+  },
+  {
     id: "device-sources",
     title: msg("Device sources"),
     to: "/settings/devices",

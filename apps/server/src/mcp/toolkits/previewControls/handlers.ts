@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Preview from "../../../preview/Manager.ts";
+import * as WsurfPreviewHost from "../../../preview/wsurf/WsurfPreviewHost.ts";
 import { requireThreadMcpCapability } from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { unavailable } from "../../threadAccess.ts";
@@ -28,8 +29,10 @@ export const layer = McpToolAccess.toLayer(PreviewControlsToolkit, {
     Effect.gen(function* () {
       const { scope, manager } = yield* access;
       const { sessions } = yield* manager.list({ threadId: scope.thread.threadId });
+      const wsurf = yield* WsurfPreviewHost.WsurfPreviewHost;
       if (
-        sessions.some((session) => session.tabId === input.tabId && session.runtime === "server")
+        sessions.some((session) => session.tabId === input.tabId && session.runtime === "server") ||
+        (yield* wsurf.ownsTab(scope.thread.threadId, input.tabId))
       ) {
         const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
         yield* broker.invoke({ scope, operation: "close", input: {}, tabId: input.tabId });

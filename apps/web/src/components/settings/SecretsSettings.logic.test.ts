@@ -41,6 +41,7 @@ const settings = Schema.decodeSync(ServerSettings)({
     },
   ],
   cloudSpeechCredentials: { openai: personal("op://voice"), xai: "" },
+  wsurfPreviewHost: { enabled: true, pairingToken: personal("op://wsurf") },
 });
 
 it.each([
@@ -54,6 +55,7 @@ it.each([
       "Expo Simulators · Access Token",
       "Simlock Pool · Agent Token",
       "Voice · OpenAI",
+      "WSurf Micro Window · Pairing token",
     ],
   ],
   ["work", ["Antigravity Work · OTHER_TOKEN", "GitHub · ghe.acme.test"]],

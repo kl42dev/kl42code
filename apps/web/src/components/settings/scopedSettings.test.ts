@@ -327,6 +327,79 @@ describe("scoped settings writes", () => {
         ),
       ).toEqual({ saved: [laptop.label, server.label], failed: [] });
     });
+
+    it("accepts replacing a saved redacted secret while still flagging an older server that drops it", async () => {
+      const redacted = "\u2022\u2022\u2022\u2022\u2022\u2022";
+      const withStoredToken = environment("Laptop", {
+        settings: {
+          wsurfPreviewHost: {
+            enabled: true,
+            socketPath: "",
+            pairingToken: redacted,
+            access: "control",
+          },
+        },
+      });
+      expect(
+        await outcome(
+          planScopedSettingsPatch(all, [withStoredToken, server], {
+            wsurfPreviewHost: { pairingToken: "new-token" },
+          }),
+          upgradedLaptop({
+            wsurfPreviewHost: {
+              enabled: true,
+              socketPath: "",
+              pairingToken: redacted,
+              access: "control",
+            },
+          }),
+        ),
+      ).toEqual({ saved: [laptop.label], failed: unsupported });
+    });
+
+    it("still flags a dropped plain-text write when the previous value contains six bullets", async () => {
+      const bullets = "\u2022\u2022\u2022\u2022\u2022\u2022";
+      const withBullets = environment("Server", {
+        settings: {
+          reviewGuideInstructions: bullets,
+          wsurfPreviewHost: {
+            enabled: true,
+            socketPath: bullets,
+            pairingToken: "",
+            access: "control",
+          },
+        },
+      });
+      const unchangedServer = (saved: Partial<ServerSettings>) =>
+        vi.fn(async ({ environmentId }: { environmentId: EnvironmentId }) => ({
+          _tag: "Success" as const,
+          value:
+            environmentId === laptop.environmentId
+              ? { ...DEFAULT_SERVER_SETTINGS, ...saved }
+              : withBullets.serverConfig!.settings,
+        }));
+      expect(
+        await outcome(
+          planScopedSettingsPatch(all, [laptop, withBullets], {
+            reviewGuideInstructions: "Read tests",
+          }),
+          unchangedServer({ reviewGuideInstructions: "Read tests" }),
+        ),
+      ).toEqual({ saved: [laptop.label], failed: unsupported });
+      expect(
+        await outcome(
+          planScopedSettingsPatch(all, [laptop, withBullets], {
+            wsurfPreviewHost: { socketPath: "/tmp/wsurf.sock" },
+          }),
+          unchangedServer({
+            wsurfPreviewHost: {
+              ...DEFAULT_SERVER_SETTINGS.wsurfPreviewHost,
+              socketPath: "/tmp/wsurf.sock",
+            },
+          }),
+        ),
+      ).toEqual({ saved: [laptop.label], failed: unsupported });
+    });
   });
 
   it("persists client keys locally at any scope alongside server keys", async () => {

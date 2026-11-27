@@ -87,4 +87,11 @@ describe("filterSettingsSections", () => {
   it("drops sections that start empty", () => {
     expect(filterSettingsSections([{ rows: [] }, ...SECTIONS], "").length).toBe(SECTIONS.length);
   });
+
+  it("finds Threads when searching for WSurf", () => {
+    const sections = [
+      { title: "Server settings", rows: [{ id: "SettingsThreads", label: "Threads" }] },
+    ];
+    expect(filterSettingsSections(sections, "wsurf")).toEqual(sections);
+  });
 });

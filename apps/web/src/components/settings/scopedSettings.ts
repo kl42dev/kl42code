@@ -5,6 +5,7 @@ import {
 } from "@t3tools/client-runtime/state/threads";
 import {
   type ClientSettingsPatch,
+  CloudSpeechCredentials,
   type ContextPolicy,
   DEFAULT_CLIENT_SETTINGS,
   type EnvironmentId,
@@ -17,9 +18,13 @@ import {
   type ProjectId,
   type ProjectScopedServerSettingKey,
   type ProjectSettingsOverrides,
+  secretSettingsFields,
   ServerSettings,
   type T3ProjectFile,
   type ServerSettingsPatch,
+  TextGeneratorConfig,
+  UsageLimitSourceConfig,
+  WsurfPreviewHostSettings,
 } from "@t3tools/contracts";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import {
@@ -689,14 +694,47 @@ export function planScopedProjectContextPolicyPatch(
   };
 }
 
-function writeWasDropped(value: unknown, before: unknown, saved: unknown): boolean {
+const SECRET_REDACTED = "\u2022\u2022\u2022\u2022\u2022\u2022";
+const WSURF_SECRET_FIELDS = new Set(secretSettingsFields(WsurfPreviewHostSettings));
+const CLOUD_SPEECH_SECRET_FIELDS = new Set(secretSettingsFields(CloudSpeechCredentials));
+const USAGE_LIMIT_SECRET_FIELDS = new Set(secretSettingsFields(UsageLimitSourceConfig));
+const TEXT_GENERATOR_SECRET_FIELDS = new Set(secretSettingsFields(TextGeneratorConfig));
+
+function isSecretSettingPath(path: readonly string[]): boolean {
+  const [root, second, third] = path;
+  if (path.length === 2 && second !== undefined) {
+    if (root === "wsurfPreviewHost") return WSURF_SECRET_FIELDS.has(second);
+    if (root === "cloudSpeechCredentials") return CLOUD_SPEECH_SECRET_FIELDS.has(second);
+  }
+  if (path.length === 3 && third !== undefined) {
+    if (root === "usageLimitSources") return USAGE_LIMIT_SECRET_FIELDS.has(third);
+    if (root === "textGenerators") return TEXT_GENERATOR_SECRET_FIELDS.has(third);
+  }
+  return false;
+}
+
+function writeWasDropped(
+  value: unknown,
+  before: unknown,
+  saved: unknown,
+  path: readonly string[],
+): boolean {
   if (value === null) return before != null && Equal.equals(saved, before);
   if (isPlainObject(value) && !Array.isArray(before) && !Array.isArray(saved)) {
     const field = (source: unknown, key: string) =>
       isPlainObject(source) ? source[key] : undefined;
     return Object.entries(value).some(([key, next]) =>
-      writeWasDropped(next, field(before, key), field(saved, key)),
+      writeWasDropped(next, field(before, key), field(saved, key), [...path, key]),
     );
+  }
+  // A replaced secret comes back as the same redaction marker as before, which is a saved write.
+  if (
+    isSecretSettingPath(path) &&
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    saved === SECRET_REDACTED
+  ) {
+    return false;
   }
   const unchanged =
     typeof value === "string" && typeof before === "string"
@@ -729,6 +767,7 @@ function droppedSettingKeys(write: ScopedServerWrite, saved: ServerSettings | un
       value,
       write.previous[key as keyof ServerSettings],
       saved[key as keyof ServerSettings],
+      [key],
     )
       ? [key]
       : [];
