@@ -9,7 +9,7 @@ const whitespace = `'${JAVASCRIPT_TRIM_WHITESPACE}'`;
  * A user message that is a `/compact` or `/goal` command, whose turns defer context to the next
  * one. The partial index on it is only used when the read spells this text the same way.
  */
-export const DEFERRED_COMMAND_MESSAGE_CONDITION = `role = 'user' AND (
+export const DEFERRED_COMMAND_MESSAGE_CONDITION = `role = 'user' AND json_valid(payload_json) AND (
   lower(trim(${text}, ${whitespace})) = '/compact'
   OR trim(${text}, ${whitespace}) GLOB '/goal*'
 )`;
