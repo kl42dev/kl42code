@@ -220,6 +220,10 @@ export function clientRpcRequiredScopes(
     return [AuthOrchestrationReadScope, AuthFilesystemReadScope];
   if (method === WS_METHODS.skillsApplyOperation || method === WS_METHODS.skillsApplyUndo)
     return [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope];
+  // Checking a secret source resolves a caller-named reference and applies it to providers.
+  if (method === WS_METHODS.serverCheckSecretSource) {
+    return [AuthSettingsWriteScope, AuthProvidersManageScope];
+  }
   return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)
     ? [CLIENT_GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]]
     : [];
