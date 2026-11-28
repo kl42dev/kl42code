@@ -1,0 +1,408 @@
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off globalConsole:off - Standalone CLI probe owns its subprocesses, evidence and deadlines.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeStream from "node:stream";
+import * as NodeUtil from "node:util";
+import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+
+const reserveTokens = 33_000;
+const cliBinary = process.env.T3_CLAUDE_QUALIFICATION_BINARY;
+const modelPattern = /^claude-haiku-(?:4-5(?:-20251001)?|5-5)(?:\[1m\])?$/u;
+const safeIdentifier = /^[\w.:[\]-]{1,120}$/u;
+const acknowledgement = "Reply with exactly OK.";
+
+// @effect-diagnostics-next-line extendsNativeError:off -- This diagnostic stays in the standalone CLI's Promise boundary.
+class QualificationError extends Error {}
+
+function log(file: string, data: object): void {
+  NodeFS.appendFileSync(file, `${JSON.stringify(data)}\n`, { mode: 0o600 });
+}
+
+function integer(value: string | undefined, maximum: number): number | undefined {
+  if (value === undefined) return undefined;
+  const number = Number(value);
+  if (!/^\d+$/u.test(value) || !Number.isSafeInteger(number) || number < 1 || number > maximum) {
+    throw new QualificationError("Invalid numeric qualification argument.");
+  }
+  return number;
+}
+
+function preflight(binary: string, cwd: string, env: NodeJS.ProcessEnv, file: string) {
+  const call = (...args: string[]) =>
+    NodeChildProcess.spawnSync(binary, args, {
+      cwd,
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+    });
+  const versionCheck = call("--version");
+  const version = /^\s*(\d+\.\d+\.\d+)\s+\(Claude Code\)\s*$/u.exec(versionCheck.stdout ?? "")?.[1];
+  if (versionCheck.status !== 0 || version === undefined) {
+    log(file, { binary, version: null, versionExitCode: versionCheck.status, turns: 0 });
+    throw new QualificationError("Could not verify the Claude Code version.");
+  }
+
+  const check = call("auth", "status", "--json");
+  let status: Record<string, unknown> = {};
+  try {
+    const value: unknown = JSON.parse(check.stdout);
+    if (typeof value === "object" && value !== null) status = value as Record<string, unknown>;
+  } catch {
+    // Status output can contain account data. Retain only the fields below.
+  }
+  const apiProvider = status.apiProvider === "firstParty" ? "firstParty" : null;
+  const loggedIn = status.loggedIn === true;
+  log(file, {
+    binary,
+    version,
+    authExitCode: check.status,
+    oauthEnvironmentSupplied: env.CLAUDE_CODE_OAUTH_TOKEN !== undefined,
+    loggedIn,
+    apiProvider,
+    turns: 0,
+  });
+  if (check.status !== 0 || !loggedIn || apiProvider === null) {
+    throw new QualificationError(
+      "Isolated Claude Code authentication did not confirm a first-party login.",
+    );
+  }
+  return version;
+}
+
+async function measure(input: {
+  binary: string;
+  version: string;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  file: string;
+  model: string;
+  modelWindow: number;
+  launchWindow: number | undefined;
+  sessionId: string;
+  prompts: readonly string[];
+  resume?: boolean;
+  persist?: boolean;
+}): Promise<void> {
+  const { query } = await import("@anthropic-ai/claude-agent-sdk");
+  const { binary, version, cwd, env, file, model, modelWindow, launchWindow, sessionId } = input;
+  const record = (data: object) => log(file, data);
+  const expectedThreshold = launchWindow === undefined ? null : launchWindow - reserveTokens;
+  record({
+    event: "start",
+    version,
+    model,
+    modelWindow,
+    launchWindow: launchWindow ?? null,
+    reserveTokens,
+    expectedThreshold,
+    sessionId,
+    resume: input.resume === true,
+    at: new Date().toISOString(),
+  });
+
+  const prompt = new NodeStream.Readable({ objectMode: true, read() {} });
+  const abortController = new AbortController();
+  const deadline = setTimeout(() => abortController.abort(), 180_000);
+  let child: NodeChildProcess.ChildProcess | undefined;
+  let closed: Promise<void> | undefined;
+  const started = performance.now();
+  try {
+    await using runtime = query({
+      prompt: prompt as AsyncIterable<SDKUserMessage>,
+      options: {
+        pathToClaudeCodeExecutable: binary,
+        cwd,
+        env: { ...env },
+        model,
+        ...(input.resume ? { resume: sessionId } : { sessionId }),
+        persistSession: input.persist === true,
+        abortController,
+        tools: [],
+        settingSources: [],
+        strictMcpConfig: true,
+        maxTurns: 1,
+        settings: {
+          syncClaudeAiSkills: false,
+          syncClaudeAiPlugins: false,
+          ...(launchWindow === undefined ? {} : { autoCompactWindow: launchWindow }),
+          env: {
+            ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
+            ANTHROPIC_DEFAULT_OPUS_MODEL: model,
+            ANTHROPIC_DEFAULT_SONNET_MODEL: model,
+            ANTHROPIC_SMALL_FAST_MODEL: model,
+            CLAUDE_CODE_SUBAGENT_MODEL: model,
+            ...(launchWindow === undefined
+              ? {}
+              : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(launchWindow) }),
+          },
+        },
+        spawnClaudeCodeProcess: ({ command, args, env, cwd, signal }) => {
+          const spawned = NodeChildProcess.spawn(command, args, {
+            env,
+            cwd,
+            signal,
+            stdio: "pipe",
+          });
+          child = spawned;
+          closed = new Promise((resolve) => spawned.once("close", () => resolve()));
+          spawned.stderr.resume();
+          return spawned;
+        },
+      },
+    });
+    const init = await runtime.initializationResult();
+    const initializeMs = Math.round(performance.now() - started);
+    const readback = async (point: string) => {
+      const usage = await runtime.getContextUsage({ detail: "summary" });
+      const elapsedMs = Math.round(performance.now() - started);
+      record({
+        event: "summary",
+        point,
+        model: safeIdentifier.test(usage.model) ? usage.model : null,
+        rawMaxTokens: usage.rawMaxTokens,
+        autoCompactThreshold: usage.autoCompactThreshold ?? null,
+        isAutoCompactEnabled: usage.isAutoCompactEnabled,
+        totalTokens: usage.totalTokens,
+        elapsedMs,
+      });
+      return { ...usage, elapsedMs };
+    };
+    const reportedProvider = init.account?.apiProvider;
+    const apiProvider =
+      reportedProvider !== undefined && safeIdentifier.test(reportedProvider)
+        ? reportedProvider
+        : null;
+    const sdkVersion =
+      init.claude_code_version !== undefined && /^\d+\.\d+\.\d+$/u.test(init.claude_code_version)
+        ? init.claude_code_version
+        : null;
+    record({ event: "initialize", apiProvider, sdkVersion, initializeMs });
+    const before = await readback("before-first-prompt");
+    if (
+      input.prompts.length > 0 &&
+      (apiProvider !== "firstParty" ||
+        sdkVersion !== version ||
+        before.model !== model ||
+        before.elapsedMs > 5_000 ||
+        (expectedThreshold !== null &&
+          (before.isAutoCompactEnabled !== true ||
+            before.rawMaxTokens !== launchWindow ||
+            before.autoCompactThreshold !== expectedThreshold)))
+    ) {
+      throw new QualificationError(
+        "Claude readback failed the adapter's version, route, model, threshold or timing gate.",
+      );
+    }
+
+    for (const [index, content] of input.prompts.entries()) {
+      const turn = index + 1;
+      const message: SDKUserMessage = {
+        type: "user",
+        message: { role: "user", content },
+        parent_tool_use_id: null,
+      };
+      record({ event: "submit", turn, promptBytes: Buffer.byteLength(content) });
+      prompt.push(message);
+      let autoCompacted = false;
+      for (;;) {
+        const next = await runtime.next();
+        if (next.done)
+          throw new QualificationError("Claude closed before reporting a turn result.");
+        const frame = next.value;
+        if (frame.type === "system" && frame.subtype === "compact_boundary") {
+          const { trigger, pre_tokens, post_tokens } = frame.compact_metadata;
+          autoCompacted ||= trigger === "auto";
+          record({ event: "compact_boundary", turn, trigger, pre_tokens, post_tokens });
+        }
+        if (frame.type === "assistant" && frame.parent_tool_use_id === null) {
+          const { model, usage } = frame.message;
+          record({
+            event: "assistant",
+            turn,
+            model: safeIdentifier.test(model) ? model : null,
+            inputTokens: usage.input_tokens,
+            cacheReadTokens: usage.cache_read_input_tokens,
+            cacheWriteTokens: usage.cache_creation_input_tokens,
+            outputTokens: usage.output_tokens,
+          });
+        }
+        if (frame.type !== "result") continue;
+        const models = Object.entries(frame.modelUsage).map(([model, row]) => ({
+          model: safeIdentifier.test(model) ? model : null,
+          contextWindow: row.contextWindow,
+          inputTokens: row.inputTokens,
+          cacheReadInputTokens: row.cacheReadInputTokens,
+          cacheCreationInputTokens: row.cacheCreationInputTokens,
+          outputTokens: row.outputTokens,
+        }));
+        record({
+          event: "result",
+          turn,
+          subtype: frame.subtype,
+          isError: frame.is_error,
+          autoCompacted,
+          models,
+          estimatedCostUsd: frame.total_cost_usd,
+        });
+        if (frame.is_error || frame.subtype !== "success")
+          throw new QualificationError("Claude turn failed.");
+        break;
+      }
+      await readback(`after-turn-${turn}`);
+    }
+  } catch (error) {
+    const reason = error instanceof QualificationError ? error.message : "Claude SDK query failed.";
+    record({ event: "stopped", reason });
+    throw new QualificationError(reason);
+  } finally {
+    clearTimeout(deadline);
+    prompt.destroy();
+    if (closed !== undefined) {
+      const killDeadline = setTimeout(() => child?.kill("SIGKILL"), 5_000);
+      try {
+        await closed;
+      } finally {
+        clearTimeout(killDeadline);
+      }
+    }
+    record({ event: "closed", at: new Date().toISOString() });
+  }
+}
+
+async function main(): Promise<void> {
+  const { values, positionals } = NodeUtil.parseArgs({
+    allowPositionals: true,
+    options: {
+      model: { type: "string" },
+      "model-window": { type: "string" },
+      "launch-window": { type: "string" },
+      "peer-window": { type: "string" },
+      records: { type: "string" },
+      reset: { type: "boolean" },
+    },
+  });
+  const [directory] = positionals;
+  if (
+    cliBinary === undefined ||
+    !NodePath.isAbsolute(cliBinary) ||
+    positionals.length !== 1 ||
+    !directory
+  ) {
+    throw new QualificationError(
+      "Set T3_CLAUDE_QUALIFICATION_BINARY to an absolute path and pass a new output directory.",
+    );
+  }
+  const binary = NodeFS.realpathSync(cliBinary);
+  const model = values.model;
+  const modelWindow = integer(values["model-window"], 1_000_000);
+  const launchWindow = integer(values["launch-window"], 1_000_001);
+  const peerWindow = integer(values["peer-window"], 1_000_001);
+  const records = integer(values.records, 50_000);
+  if (
+    model === undefined
+      ? Object.keys(values).length > 0
+      : !modelPattern.test(model) ||
+        (modelWindow !== 200_000 && modelWindow !== 1_000_000) ||
+        (values.reset && records === undefined)
+  ) {
+    throw new QualificationError(
+      "Select an exact Haiku model and expected window (200000 or 1000000). Reset needs seeded history.",
+    );
+  }
+  if (
+    records !== undefined &&
+    modelWindow !== undefined &&
+    [launchWindow, peerWindow].some(
+      (window) => window !== undefined && (window < 100_000 || window >= modelWindow),
+    )
+  )
+    throw new QualificationError(
+      "Paid probes need a launch window at least 100000 and below the expected model window.",
+    );
+
+  const output = NodePath.resolve(directory);
+  NodeFS.mkdirSync(output, { mode: 0o700 });
+  const home = NodePath.join(output, "home");
+  const config = NodePath.join(output, "config");
+  const cwd = NodePath.join(output, "workspace");
+  const tmp = NodePath.join(output, "tmp");
+  for (const path of [home, config, cwd, tmp]) NodeFS.mkdirSync(path, { mode: 0o700 });
+  const env = {
+    PATH: "/usr/bin:/bin",
+    HOME: home,
+    CLAUDE_CONFIG_DIR: config,
+    TMPDIR: tmp,
+    CI: "1",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    DISABLE_AUTOUPDATER: "1",
+    DISABLE_TELEMETRY: "1",
+    DISABLE_ERROR_REPORTING: "1",
+    ...(process.env.CLAUDE_CODE_OAUTH_TOKEN === undefined
+      ? {}
+      : { CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN }),
+  };
+  const version = preflight(binary, cwd, env, NodePath.join(output, "preflight.jsonl"));
+  if (model === undefined || modelWindow === undefined) return;
+
+  const prompts =
+    records === undefined
+      ? []
+      : [
+          `${acknowledgement}\n\n${Array.from(
+            { length: records },
+            (_, index) =>
+              `Fixture ${index + 1}: amber north maple seven indigo west copper nine.\n`,
+          ).join("")}`,
+          acknowledgement,
+        ];
+  const common = { binary, version, cwd, env, model, modelWindow, prompts };
+  const sessionId = NodeCrypto.randomUUID();
+  const probes = [
+    measure({
+      ...common,
+      file: NodePath.join(output, "primary.jsonl"),
+      launchWindow,
+      sessionId,
+      persist: values.reset === true,
+    }),
+  ];
+  if (peerWindow !== undefined) {
+    probes.push(
+      measure({
+        ...common,
+        file: NodePath.join(output, "peer.jsonl"),
+        launchWindow: peerWindow,
+        sessionId: NodeCrypto.randomUUID(),
+      }),
+    );
+  }
+  const results = await Promise.allSettled(probes);
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure !== undefined) throw failure.reason;
+  if (values.reset) {
+    await measure({
+      ...common,
+      file: NodePath.join(output, "reset.jsonl"),
+      launchWindow: undefined,
+      sessionId,
+      prompts: [],
+      resume: true,
+      persist: true,
+    });
+  }
+}
+
+try {
+  await main();
+} catch (error) {
+  const message =
+    error instanceof QualificationError
+      ? error.message
+      : "Claude qualification stopped. Check the arguments and evidence directory.";
+  console.error(message);
+  process.exitCode = 1;
+}
