@@ -37,6 +37,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import capabilities from "../../../contracts/src/__fixtures__/skillsS1Capabilities.json" with { type: "json" };
 import inventory from "../../../contracts/src/__fixtures__/skillsS1Inventory.json" with { type: "json" };
 import type { SkillsHeldState, SkillsLaunchContext } from "../skillsManager.ts";
+import { wsConnectOriginAtom } from "../relay/wsConnectSession.ts";
 import type {
   ConnectSkillsChunk,
   ConnectSkillsDemand,
@@ -142,7 +143,7 @@ function setup(
     readonly held?: SkillsHeldState;
     readonly replies?: Partial<Record<CommandName, Reply>>;
     readonly connect?: ConnectSkillsSnapshot;
-    readonly connectConfigured?: boolean;
+    readonly hasCloudPublicConfig?: boolean;
     readonly destinations?: Inputs["destinations"];
   } = {},
 ) {
@@ -293,7 +294,6 @@ function setup(
   } as unknown as ConnectSkillsStore;
   const connectFactory = vi.fn(() => store);
   const readHeld = vi.fn(() => projection);
-  const connectConfigured = Atom.make(options.connectConfigured ?? true);
   const adapter = createSkillsShellAdapter({
     registry,
     context: options.context ?? context,
@@ -302,9 +302,7 @@ function setup(
     connect: connectFactory,
     commands,
     ...(options.destinations && { destinations: options.destinations }),
-    ...(options.connectConfigured !== undefined && {
-      connectConfigured,
-    }),
+    hasCloudPublicConfig: options.hasCloudPublicConfig ?? true,
   });
   const when = (predicate: (state: SkillsManagerSnapshot) => boolean) => {
     if (predicate(adapter.getSnapshot())) return Promise.resolve(adapter.getSnapshot());
@@ -341,7 +339,6 @@ function setup(
     demand,
     withdrawn,
     connectFactory,
-    connectConfigured,
     readHeld,
     loadMore,
     cancelReview,
@@ -1587,7 +1584,7 @@ describe("Skills shell contracts", () => {
       reason: "signed-out",
     });
     expect(h.adapter.getSnapshot().toolsTarget).toBeNull();
-    using unconfigured = setup({ connectConfigured: false });
+    using unconfigured = setup({ hasCloudPublicConfig: false });
     unconfigured.open();
     expect(unconfigured.adapter.getSnapshot().controls.openConnectTools).toEqual({
       enabled: false,
@@ -2694,7 +2691,7 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   accountTools.open();
   accountTools.adapter.openConnectTools();
   save("accountTools", accountTools.adapter);
-  using noConfig = setup({ connectConfigured: false });
+  using noConfig = setup({ hasCloudPublicConfig: false });
   noConfig.adapter.setTab("connect");
   noConfig.open();
   save("noRegistryConfig", noConfig.adapter);
@@ -4351,14 +4348,15 @@ describe("Skills contracts state review", () => {
     const personal = space("private");
     using h = setupSuspend({
       connect: { account, teamsStatus: "ready", spaces: [personal], evictionGeneration: 0 },
-      connectConfigured: true,
+      hasCloudPublicConfig: false,
     });
     h.adapter.setTab("connect");
+    h.registry.set(wsConnectOriginAtom, account.origin);
     h.open();
     h.adapter.openDetail(h.adapter.getSnapshot().rows[0]!.ref, personal.ref);
     expect(h.adapter.getSnapshot().detail?.kind).toBe("connect");
     h.adapter.setSuspended(true);
-    h.registry.set(h.connectConfigured, false);
+    h.registry.set(wsConnectOriginAtom, null);
     h.adapter.setSuspended(false);
     await h.when(({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready");
     expect(h.adapter.getSnapshot()).toMatchObject({ detail: null, teams: [] });

@@ -667,6 +667,19 @@ export function createSkillsSources(
     more,
     reset,
     rowReason,
+    localFilterReason(): SkillsUnavailable | null {
+      const state = lanes.get("local")?.state;
+      return (
+        surfaceReason() ??
+        (state === "denied"
+          ? "denied"
+          : !read().launch.inventoryTarget
+            ? "needs-project"
+            : state === "unavailable"
+              ? "unsupported"
+              : null)
+      );
+    },
     openRowReason(ref: SkillsRowRef, localRead?: boolean): SkillsUnavailable | null {
       return (
         rowReason(ref) ??

@@ -704,6 +704,7 @@ export function createSkillsActions(
         async () => ({
           kind: "pull",
           destination,
+          destinationLabel: auth.environmentLabel(destination),
           review: unwrap(await store.previewPull(ref)),
         }),
       );
@@ -720,6 +721,7 @@ export function createSkillsActions(
             { kind: "publish", ref, destination },
             async () => ({
               kind: "publish",
+              sourceEnvironmentLabel: auth.environmentLabel(ref.environmentId),
               review: unwrap(
                 await store.previewPublish(
                   destination,
@@ -949,7 +951,7 @@ export function createSkillsActions(
             scope,
             open: skillCapability(pinsReason(scope)),
           })),
-          ...auth.pinDrivers().map((driver) => ({
+          ...auth.pinDrivers(read().context.requestedDriver).map((driver) => ({
             scope: "driver" as const,
             driver,
             open: skillCapability(pinsReason("driver", driver)),

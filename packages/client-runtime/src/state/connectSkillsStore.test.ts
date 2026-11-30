@@ -590,6 +590,7 @@ describe("createConnectSkillsWorkflow", () => {
         const store = makeSkillsWorkflow();
         const adapter = createSkillsShellAdapter({
           registry,
+          hasCloudPublicConfig: true,
           context: {
             environmentId: source,
             savedThreadId: null,

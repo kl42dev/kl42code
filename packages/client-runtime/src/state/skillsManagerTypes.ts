@@ -130,8 +130,13 @@ export type SkillsDetail =
       readonly kind: "pull";
       readonly review: ConnectSkillsPullReview;
       readonly destination: EnvironmentId;
+      readonly destinationLabel: string;
     }
-  | { readonly kind: "publish"; readonly review: ConnectSkillsPublishReview };
+  | {
+      readonly kind: "publish";
+      readonly review: ConnectSkillsPublishReview;
+      readonly sourceEnvironmentLabel: string;
+    };
 
 export type SkillsPackageTarget =
   | { readonly kind: "local"; readonly ref: LocalRef | null }

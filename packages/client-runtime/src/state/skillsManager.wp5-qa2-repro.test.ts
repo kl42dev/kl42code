@@ -424,6 +424,7 @@ function makeHarness(
 
   const adapter = createSkillsShellAdapter({
     registry,
+    hasCloudPublicConfig: true,
     context: options.context ?? contextA,
     held: (ctx) =>
       Atom.make(

@@ -393,6 +393,7 @@ function makeHarness(
 
   const adapter = createSkillsShellAdapter({
     registry,
+    hasCloudPublicConfig: true,
     context: options.context ?? baseContext,
     held: () => projection,
     environment: envs,

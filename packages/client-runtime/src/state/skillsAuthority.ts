@@ -343,7 +343,7 @@ export function createSkillsAuthority(
   };
   return {
     value,
-    environmentLabel: () => environmentLabel(read().id),
+    environmentLabel: (id = read().id) => environmentLabel(id),
     pullDestinations() {
       if (!read().visible) return [];
       const catalog = destinations && registry.get(destinations);
@@ -364,7 +364,7 @@ export function createSkillsAuthority(
           }) as const,
       );
     },
-    pinDrivers() {
+    pinDrivers(requested?: ProviderDriverKind) {
       const { project } = read().launch;
       if (!project || !read().visible) return [];
       const config = value().config;
@@ -374,6 +374,7 @@ export function createSkillsAuthority(
         ...new Set([
           ...(config?.providers.map(({ driver }) => driver) ?? []),
           ...(Object.keys(stored ?? {}) as ProviderDriverKind[]),
+          ...(requested ? [requested] : []),
         ]),
       ].sort();
     },

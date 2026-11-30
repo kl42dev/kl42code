@@ -16,6 +16,7 @@ import type {
 import type { WsConnectTeamRole } from "@t3tools/contracts/wsConnectAuth";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
+import { wsConnectOriginAtom } from "../relay/wsConnectSession.ts";
 import {
   resolveSkillsLaunch,
   resolveSkillsPins,
@@ -154,7 +155,7 @@ interface ShellInputs {
   ) => Atom.Atom<SkillsEnvironment>;
   readonly commands: Commands;
   readonly destinations?: DestinationCatalog;
-  readonly connectConfigured?: Atom.Atom<boolean>;
+  readonly hasCloudPublicConfig?: boolean | undefined;
   readonly connect: (
     portableAvailable: (environmentId: EnvironmentId) => boolean,
   ) => ConnectSkillsStore;
@@ -169,7 +170,7 @@ export function createSkillsManager<R, E>(options: {
   readonly server: Server;
   readonly library: Library;
   readonly threads: Pick<Commands, "setActivePrompts">;
-  readonly connectConfigured?: ShellInputs["connectConfigured"];
+  readonly hasCloudPublicConfig?: boolean;
   readonly connect: Omit<
     ConnectRegistryWorkflowOptions,
     "registry" | "portableAvailable" | "commands"
@@ -184,7 +185,7 @@ export function createSkillsManager<R, E>(options: {
     commands: { ...server, ...library, ...threads },
     environment: environmentAtoms(runtime, server, destinations),
     destinations,
-    ...(options.connectConfigured && { connectConfigured: options.connectConfigured }),
+    hasCloudPublicConfig: options.hasCloudPublicConfig,
     connect: (portableAvailable) =>
       createConnectSkillsWorkflow({
         ...options.connect,
@@ -231,8 +232,10 @@ export interface SkillsView {
 
 export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapter {
   const { registry } = input;
-  const connectConfigured = () =>
-    input.connectConfigured ? registry.get(input.connectConfigured) : true;
+  const connectConfig = Atom.make(
+    (get) => input.hasCloudPublicConfig === true || get(wsConnectOriginAtom) !== null,
+  );
+  const connectConfigured = () => registry.get(connectConfig);
   let view: SkillsView = {
     context: input.context,
     launch: resolveSkillsLaunch(input.context, { projects: [] }),
@@ -454,9 +457,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         search: skillCapability(view.suspended ? "suspended" : null),
         setTeams: skillCapability(inactive ?? sources.connectReason()),
         retryTeams: skillCapability(sources.retryTeamsReason()),
-        setLocalPackageFilter: skillCapability(
-          inactive ?? (launch.inventoryTarget ? null : "unavailable"),
-        ),
+        setLocalPackageFilter: skillCapability(sources.localFilterReason()),
         backToFirstResults: skillCapability(
           inactive ?? (sourceState.window ? null : "no-earlier-results"),
         ),
@@ -593,7 +594,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     const values = Atom.make((get) => ({
       environment: get(environment),
       held: get(held),
-      configured: input.connectConfigured ? get(input.connectConfigured) : true,
+      configured: get(connectConfig),
     }));
     let previous: ReturnType<(typeof values)["read"]> | undefined;
     const sync = () => {
@@ -728,7 +729,8 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       if (view.visible && !sources.connectReason()) sources.setTeamScope(scope, selected);
     },
     setLocalPackageFilter(id) {
-      if (!disposed && !view.suspended) sources.setFilter(id);
+      if (!disposed && !view.suspended && (!view.visible || !sources.localFilterReason()))
+        sources.setFilter(id);
     },
     refresh() {
       if (view.visible) sources.refresh();
