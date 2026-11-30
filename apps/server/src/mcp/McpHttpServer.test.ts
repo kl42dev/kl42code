@@ -1524,10 +1524,8 @@ it.effect(
               ServerSettings.layerTest({
                 providerInstances: {
                   [customInstanceId]: {
-                    driver: "pi",
-                    label: "Reconfigured Pi",
+                    driver: ProviderDriverKind.make("pi"),
                     enabled: true,
-                    config: {},
                   },
                 },
               }),

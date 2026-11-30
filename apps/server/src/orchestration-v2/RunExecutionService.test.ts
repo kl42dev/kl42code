@@ -26,6 +26,7 @@ import {
   ProviderTurnId,
   RunAttemptId,
   RunId,
+  ScheduledTaskId,
   ServerSettingsError,
   ThreadId,
   TurnItemId,
@@ -1012,7 +1013,8 @@ it.effect(
   "passes the admitted session driver to ActivePrompts.forTurn for ordinary, resumed, scheduled, and storage-only turns",
   () =>
     Effect.gen(function* () {
-      const seenForTurn: Array<ActivePrompts.ActivePromptsTurnInput> = [];
+      const seenForTurn: Array<Parameters<ActivePrompts.ActivePrompts["Service"]["forTurn"]>[0]> =
+        [];
       const layer = RunExecutionService.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
@@ -1065,7 +1067,8 @@ it.effect(
             label: "scheduled",
             driver: ProviderDriverKind.make("claudeAgent"),
             instanceId: ProviderInstanceId.make("claudeAgent"),
-            creationSource: "schedule" as const,
+            creationSource: "server" as const,
+            scheduledTaskId: ScheduledTaskId.make("scheduled:driver-test"),
             resume: false,
             ordinal: 1,
           },
@@ -1124,6 +1127,7 @@ it.effect(
               attachments: [],
               createdBy: "user",
               creationSource: item.creationSource,
+              ...("scheduledTaskId" in item ? { scheduledTaskId: item.scheduledTaskId } : {}),
             },
             modelSelection: { instanceId: item.instanceId, model: "model-1" },
             runtimePolicy: {

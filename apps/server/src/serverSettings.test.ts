@@ -26,6 +26,7 @@ import {
   ServerSettingsError,
   ServerSettingsPatch,
   SetProjectHarnessPinsInput,
+  SetProjectHarnessPinsResult,
   ThreadId,
   UsageLimitSourceId,
   type SimlockDeviceHostConfig,
@@ -75,6 +76,7 @@ const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 const decodeServerSettingsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings));
 const decodeServerSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
 const decodeSetProjectHarnessPinsInput = Schema.decodeUnknownEffect(SetProjectHarnessPinsInput);
+const decodeSetProjectHarnessPinsResult = Schema.decodeUnknownEffect(SetProjectHarnessPinsResult);
 const encodeServerSettingsJson = Schema.encodeEffect(Schema.fromJsonString(ServerSettings));
 const encodeServerSettingsError = Schema.encodeEffect(Schema.fromJsonString(ServerSettingsError));
 
@@ -1117,13 +1119,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           yield* service.setProjectHarnessPins(
             yield* decodeSetProjectHarnessPinsInput(skillsPins.explicitOff),
           ),
-          skillsPins.written,
+          yield* decodeSetProjectHarnessPinsResult(skillsPins.written),
         );
         assert.deepEqual(
           yield* service.setProjectHarnessPins(
             yield* decodeSetProjectHarnessPinsInput(skillsPins.reset),
           ),
-          skillsPins.cleared,
+          yield* decodeSetProjectHarnessPinsResult(skillsPins.cleared),
         );
 
         // Malformed wire input fails schema decode.

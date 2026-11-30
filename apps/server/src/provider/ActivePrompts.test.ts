@@ -4335,6 +4335,12 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
 
 it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted driver", (it) => {
   const projectId = ProjectId.make("project:harness-pins");
+  const driverPins = (
+    entries: Readonly<Record<string, ReadonlyArray<string>>>,
+  ): Readonly<Record<ProviderDriverKind, ReadonlyArray<string>>> =>
+    Object.fromEntries(
+      Object.entries(entries).map(([driver, skills]) => [ProviderDriverKind.make(driver), skills]),
+    );
 
   const makeDriverProvider = (input: {
     readonly instanceId: ProviderInstanceId;
@@ -4403,10 +4409,10 @@ it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted dr
           projectSettingsOverrides: {
             [projectId]: {
               defaultActivePromptSkills: ["project-skill"],
-              activePromptSkillsByDriver: {
+              activePromptSkillsByDriver: driverPins({
                 claudeAgent: ["claude-skill"],
                 omlx: ["omlx-skill"],
-              },
+              }),
             },
           },
         });
@@ -4595,9 +4601,9 @@ it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted dr
               defaultActivePromptSkills: [],
               projectSettingsOverrides: {
                 [projectId]: {
-                  activePromptSkillsByDriver: {
+                  activePromptSkillsByDriver: driverPins({
                     claudeAgent: ["review"],
-                  },
+                  }),
                 },
               },
             }),
@@ -4630,9 +4636,9 @@ it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted dr
               projectSettingsOverrides: {
                 [projectId]: {
                   defaultActivePromptSkills: ["review"],
-                  activePromptSkillsByDriver: {
+                  activePromptSkillsByDriver: driverPins({
                     claudeAgent: [],
-                  },
+                  }),
                 },
               },
             }),
@@ -4651,9 +4657,9 @@ it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted dr
           activePromptsEnabled: true,
           projectSettingsOverrides: {
             [projectId]: {
-              activePromptSkillsByDriver: {
+              activePromptSkillsByDriver: driverPins({
                 claudeAgent: ["review"],
-              },
+              }),
             },
           },
         });
@@ -4700,11 +4706,11 @@ it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted dr
                 activePromptsEnabled: true,
                 projectSettingsOverrides: {
                   [projectId]: {
-                    activePromptSkillsByDriver: {
+                    activePromptSkillsByDriver: driverPins({
                       piDurable: ["review"],
                       claudeAgent: ["review"],
                       omp: ["review"],
-                    },
+                    }),
                   },
                 },
               }),

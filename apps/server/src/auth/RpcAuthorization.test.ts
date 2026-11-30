@@ -1767,6 +1767,7 @@ describe("project harness pin RPC authorization and Team Host exclusion", () => 
       platform: { os: "darwin" as const, arch: "arm64" as const },
       serverVersion: "0.0.1",
       capabilities: {
+        repositoryIdentity: true,
         activePromptsCatalog: true,
         projectDriverPromptPins: true,
       },

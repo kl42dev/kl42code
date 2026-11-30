@@ -1261,7 +1261,6 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
         (committed) => buildProjectHarnessPinsResult(committed, input),
       ).pipe(
         Effect.catchTags({
-          ProjectHarnessPinsError: Effect.fail,
           ServerSettingsError: (error) =>
             Effect.logWarning("Failed to update test project harness pins.", {
               projectId: input.projectId,
@@ -2586,7 +2585,6 @@ const make = Effect.gen(function* () {
         (committed) => buildProjectHarnessPinsResult(committed, input),
       ).pipe(
         Effect.catchTags({
-          ProjectHarnessPinsError: Effect.fail,
           ServerSettingsError: (error) => {
             if (
               error.operation === "write-managed-setting" &&
