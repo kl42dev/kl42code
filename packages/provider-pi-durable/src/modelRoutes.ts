@@ -696,7 +696,7 @@ export function shapePiDurableCatalog({
   } else {
     for (const row of rows) {
       if (typeof row !== "object" || row === null) continue;
-      if (row.vendor !== undefined && row.vendor !== route.vendor) continue;
+      if (row.vendor !== route.vendor) continue;
       if (row.modelType !== "chat" || row.api !== route.api) continue;
       if (typeof row.modelId !== "string" || !MODEL_ID_PATTERN.test(row.modelId)) continue;
       if (route.routeId === "openrouter-chat-v1" && isOpenRouterDynamicAlias(row.modelId)) continue;

@@ -781,6 +781,16 @@ describe("shapePiDurableCatalog", () => {
           api: "openai-completions",
           modelType: "chat",
         }),
+        {
+          modelId: "example/missing-vendor",
+          name: "Missing vendor",
+          api: "openai-completions",
+          modelType: "chat",
+          images: false,
+          thinking: [],
+          contextWindow: 128_000,
+          maxOutputTokens: 16_384,
+        },
         stagedRow({
           modelId: "../escape",
           vendor: "openrouter",
@@ -1288,6 +1298,27 @@ describe("shapePiDurableCatalog", () => {
       if (qualified.ok) {
         expect(qualified.trafficEligible).toBe(true);
         expect(qualified.models[0]?.slug).toBe(`${vendor}/${modelId}`);
+      }
+
+      const missingVendor = shapePiDurableCatalog({
+        route,
+        rows: [
+          {
+            modelId: "example/foreign-model",
+            name: "Unpartitioned",
+            api: "openai-completions",
+            modelType: "chat",
+            images: false,
+            thinking: [],
+            contextWindow: 128_000,
+            maxOutputTokens: 16_384,
+          },
+        ],
+        qualifiedRoutes: new Set<PiDurableRouteId>([routeId]),
+      });
+      expect(missingVendor.ok).toBe(false);
+      if (!missingVendor.ok) {
+        expect(missingVendor.reason).toBe("invalid-catalog");
       }
     },
   );
