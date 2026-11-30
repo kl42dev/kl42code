@@ -4405,8 +4405,8 @@ describe("Skills contracts state review", () => {
     using h = setupSuspend({ held: projectHeld });
     h.open();
     await h.adapter.openPins("driver", driver);
-    h.adapter.closeDetail();
     expect(h.adapter.getSnapshot().pinTarget).toEqual({ scope: "driver", driver });
+    h.adapter.closeDetail();
     h.registry.set(h.projection, {
       ...projectHeld,
       thread: { ...held.thread!, projectId: projectB },

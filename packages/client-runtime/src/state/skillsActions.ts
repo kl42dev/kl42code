@@ -69,8 +69,8 @@ export function createSkillsActions(
   targetId: () => SkillsTargetId,
   publishReceipt: (receipt: SkillsFileReceipt) => void,
 ) {
-  const pins = createSkillsPinEdits(read, auth, selectedDriver);
   let panel: ActionPanel | null = null;
+  const pins = createSkillsPinEdits(read, auth, selectedDriver, () => panel);
   let active: ActionPanel | null = null;
   let standalone: AbortController | undefined;
   let busy = false;
@@ -175,10 +175,7 @@ export function createSkillsActions(
 
   const setPins = (p: SkillsPinsView, names: readonly string[] | null) => {
     const target = pinTarget(read().launch);
-    const owner = panel;
-    return run("write", (s, receipt) =>
-      pins.write(p, names, s, target, receipt, () => panel === owner),
-    );
+    return run("write", (s, receipt) => pins.write(p, names, s, target, receipt));
   };
   const changePin = (p: SkillsPinsView, key: string, pin: boolean) => {
     const names = configuredPins(p);
@@ -303,11 +300,7 @@ export function createSkillsActions(
       }
       transitionSkillsPanel(p, { kind: "result", state: result });
       if (result.kind === "current") {
-        if (result.detail) {
-          p.detail = result.detail;
-          if (result.detail.kind === "pins" && result.detail.scope === "driver")
-            pins.select(result.detail);
-        }
+        if (result.detail) p.detail = result.detail;
         if (result.row) p.row = result.row;
         relay.watch(p);
       }
@@ -562,18 +555,14 @@ export function createSkillsActions(
       const reason = pinsReason(scope, driver);
       if (reason) return Promise.resolve({ ok: false, error: reason } as const);
       if (scope !== "driver") {
-        const p = pins.scopePins(scope);
-        pins.select(p);
-        begin(["inventory"], p);
+        begin(["inventory"], pins.scopePins(scope));
         changed();
         return Promise.resolve(done);
       }
       if (!projectId || !driver) return Promise.resolve(denied);
-      return open(["inventory"], undefined, { kind: "pins", driver }, async (signal) => {
-        const p = await pins.readDriver(projectId, driver, signal);
-        if (!signal.aborted) pins.select(p);
-        return p;
-      });
+      return open(["inventory"], undefined, { kind: "pins", driver }, (signal) =>
+        pins.readDriver(projectId, driver, signal),
+      );
     },
     openInstructions() {
       const thread = read().launch.thread;
@@ -779,7 +768,6 @@ export function createSkillsActions(
     launchChanged(before: SkillsView["launch"]) {
       const { launch } = read();
       if (launch.inventoryTarget && !sameSkillsTarget(panel?.launch ?? before, launch)) {
-        pins.select(null);
         tools = null;
         close();
       }
@@ -789,7 +777,6 @@ export function createSkillsActions(
       close();
       tools = null;
       seedTools = seed;
-      pins.select(null);
     },
     portable(id: SkillsView["context"]["environmentId"]) {
       const kind = active?.detail.kind ?? detail()?.kind;

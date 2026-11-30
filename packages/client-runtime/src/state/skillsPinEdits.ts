@@ -6,6 +6,7 @@ import {
 import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
 import * as Struct from "effect/Struct";
 import { resolveSkillsPins, validateSkillsPinEdit } from "../skillsManager.ts";
+import type { ActionPanel } from "./skillsActionPanel.ts";
 import type { SkillsAuthority } from "./skillsAuthority.ts";
 import {
   skillCapability,
@@ -25,8 +26,8 @@ export function createSkillsPinEdits(
   read: () => SkillsView,
   auth: SkillsAuthority,
   selectedDriver: () => ProviderDriverKind | undefined,
+  panel: () => ActionPanel | null,
 ) {
-  let selected: SkillsPinsView | null = null;
   function scopePins(scope: PinScope): SkillsPinsView {
     const { launch } = read();
     const settings = auth.settings();
@@ -134,17 +135,15 @@ export function createSkillsPinEdits(
     scopePins,
     edits,
     editError,
-    select(p: SkillsPinsView | null) {
-      selected = p;
-    },
     current(): SkillsPinsView | null {
       const { tab, visible } = read();
       if (!visible) return null;
-      const scope = selected?.scope ?? tab;
+      const detail = panel()?.detail;
+      const scope = detail?.kind === "pins" ? detail.scope : tab;
       if (scope === "library" || scope === "connect") return null;
       const base = scopePins(scope);
-      return scope === "driver" && selected
-        ? { ...selected, inherited: base.inherited, inheritedSource: base.inheritedSource }
+      return scope === "driver" && detail?.kind === "pins"
+        ? { ...detail, inherited: base.inherited, inheritedSource: base.inheritedSource }
         : base;
     },
     describe(p: SkillsPinsView, blocked?: SkillsUnavailable | null) {
@@ -189,7 +188,6 @@ export function createSkillsPinEdits(
       signal: AbortSignal,
       { projectId, threadId }: ReturnType<typeof pinTarget>,
       receipt: AbortSignal,
-      ownsWrite: () => boolean = () => true,
     ) {
       if (signal.aborted) throw { reason: "stale" };
       const error = editError(p, names);
@@ -231,7 +229,8 @@ export function createSkillsPinEdits(
         }
         case "driver": {
           if (!projectId || !p.driver) throw { reason: "denied" };
-          const before = selected;
+          const owner = panel();
+          const before = owner?.detail;
           const result = await auth.call(
             "setProjectHarnessPins",
             {
@@ -243,12 +242,13 @@ export function createSkillsPinEdits(
             receipt,
           );
           if (
-            !receipt.aborted &&
-            ownsWrite() &&
-            selected === before &&
-            selected?.driver === p.driver
+            owner &&
+            panel() === owner &&
+            owner.detail === before &&
+            before?.kind === "pins" &&
+            before.driver === p.driver
           )
-            selected = { ...selected, stored: result.configuredOverride };
+            owner.detail = { ...before, stored: result.configuredOverride };
         }
       }
     },
