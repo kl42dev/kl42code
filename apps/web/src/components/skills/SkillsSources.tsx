@@ -20,6 +20,14 @@ const sourceStatus = {
   unavailable: msg("Unavailable"),
 } satisfies Record<SkillsSourceView["status"], string>;
 
+const instanceStatus = {
+  held: msg("Held"),
+  stale: msg("Stale"),
+  disabled: msg("Disabled"),
+  unsupported: msg("Unsupported"),
+  unavailable: msg("Unavailable"),
+};
+
 const isPackageId = Schema.is(LibraryPackageId);
 
 export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
@@ -63,6 +71,24 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
               {progress?.reason && progress.reason !== "ready" && progress.reason !== "denied" ? (
                 <p className="text-xs wrap-anywhere text-muted-foreground">
                   {reason(progress.reason)}
+                </p>
+              ) : null}
+              {progress?.inventory?.checkout === "worktree-missing" ? (
+                <p className="text-xs text-muted-foreground">{gt("Worktree missing")}</p>
+              ) : null}
+              {progress?.inventory?.instances
+                .filter((instance) => instance.status !== "held")
+                .map((instance) => (
+                  <p
+                    key={instance.instanceId}
+                    className="text-xs wrap-anywhere text-muted-foreground"
+                  >
+                    {instance.instanceId} · {m(instanceStatus[instance.status])}
+                  </p>
+                ))}
+              {progress?.inventory?.instancesTruncated ? (
+                <p className="text-xs text-muted-foreground">
+                  {gt("Additional provider instances omitted.")}
                 </p>
               ) : null}
               {progress?.mode === "packages" ? (

@@ -1,16 +1,43 @@
 import "~/index.css";
 import { skillsManagerFixture as fixtures } from "@t3tools/client-runtime/state/skillsManager.fixture";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
+  type ServerConfig,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { useState } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { mockSkillsFocus, skillsTestAdapter } from "../../../test/skillsAdapter";
+import { makeThreadFixture } from "../../test-fixtures";
+import { serverEnvironment } from "../../state/server";
+import { toastManager } from "../ui/toast";
 import { ActivePromptsControl } from "./ActivePromptsControl";
 import { ActivePromptsManagerDialog } from "./ActivePromptsManagerDialog";
 
 const { create } = vi.hoisted(() => ({ create: vi.fn() }));
 vi.mock("@t3tools/client-runtime/state/skillsManager", () => ({ createSkillsManager: create }));
+
+const held = vi.hoisted(() => ({
+  thread: null as EnvironmentThreadShell | null,
+  config: undefined as ServerConfig | undefined,
+  providers: [] as readonly ServerProvider[],
+}));
+vi.mock(import("../../state/entities"), async (original) => ({
+  ...(await original()),
+  useQuietThreadShell: (ref) => (ref ? held.thread : null),
+  useServerConfigs: () =>
+    held.config && held.thread ? new Map([[held.thread.environmentId, held.config]]) : new Map(),
+}));
+vi.mock(import("../../state/environments"), async (original) => ({
+  ...(await original()),
+  useEnvironmentProviders: () =>
+    held.thread ? new Map([[held.thread.environmentId, held.providers]]) : new Map(),
+}));
 
 function ThreadSkills({ fixture }: { readonly fixture: "inventory" | "draft" | "savedWorktree" }) {
   const [open, setOpen] = useState(false);
@@ -24,6 +51,9 @@ function ThreadSkills({ fixture }: { readonly fixture: "inventory" | "draft" | "
 }
 
 function setup(key: "inventory" | "draft" | "savedWorktree") {
+  held.thread = null;
+  held.config = undefined;
+  held.providers = [];
   const harness = skillsTestAdapter(fixtures[key]);
   create.mockReset().mockReturnValue(harness.adapter);
   return harness;
@@ -58,9 +88,36 @@ it("reads supplied instruction IDs and routes a file edit and confirmed delete t
   await screen.getByRole("button", { name: "Skills" }).click();
   const dialog = page.getByRole("dialog", { name: "Skills" });
   const editor = dialog.getByRole("textbox", { name: "Skill file" });
+  const save = dialog.getByRole("button", { name: "Save skill file" });
+  await expect.element(save).toBeDisabled();
+  await editor.fill("# Discard this");
+  await expect.element(dialog.getByText("Unsaved changes")).toBeVisible();
+  await dialog.getByRole("button", { name: "Discard", exact: true }).click();
+  await expect.element(editor).toHaveValue("# Review\n");
+  await expect
+    .element(dialog.getByRole("heading", { name: "Review", exact: true }).last())
+    .toBeVisible();
+  await dialog.getByRole("button", { name: "Show raw SKILL.md" }).click();
+  expect(dialog.element().querySelector("pre")?.textContent).toBe("# Review\n");
   await editor.fill("# Updated\n");
-  await dialog.getByRole("button", { name: "Save skill file" }).click();
-  expect(adapter.saveFile).toHaveBeenCalledWith("# Updated\n");
+  const failed = Promise.withResolvers<Awaited<ReturnType<typeof adapter.saveFile>>>();
+  adapter.saveFile.mockImplementationOnce(() => {
+    update({ busy: true });
+    return failed.promise;
+  });
+  await save.click();
+  await expect.element(editor).toHaveAttribute("readonly");
+  await act(() => {
+    update({ busy: false });
+    failed.resolve({ ok: false, error: "conflict" });
+  });
+  await expect.element(editor).toHaveValue("# Updated\n");
+  using toast = vi.spyOn(toastManager, "add");
+  await save.click();
+  expect(adapter.saveFile).toHaveBeenLastCalledWith("# Updated\n");
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ title: "Skill file saved", type: "success" }),
+  );
   await dialog.getByRole("button", { name: "Delete prompt" }).click();
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   expect(adapter.deleteFile).not.toHaveBeenCalled();
@@ -78,7 +135,16 @@ it("reads supplied instruction IDs and routes a file edit and confirmed delete t
         ...detail,
         value: {
           ...detail.value,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          source: "resolved-settings",
           sections: [
+            {
+              id: "runtime-info",
+              channel: "system-prompt-append",
+              conditions: ["always"],
+              text: "Runtime rules",
+              utf8Bytes: 13,
+            },
             {
               id: "future.instruction",
               channel: "future-channel",
@@ -91,8 +157,22 @@ it("reads supplied instruction IDs and routes a file edit and confirmed delete t
       },
     }),
   );
+  await expect.element(dialog.getByText("2 sections · 29 B")).toBeVisible();
+  const panel = dialog.getByRole("region", { name: "Skill details" });
+  expect(panel.element().textContent).toContain("Based on settings for the next session.");
+  await dialog.getByText("Agent runtime", { exact: true }).click();
+  await expect.element(dialog.getByText("System prompt addition · Always included")).toBeVisible();
+  await panel.getByRole("button", { name: "Refresh" }).click();
+  expect(adapter.openInstructions).toHaveBeenCalledTimes(2);
   await dialog.getByText("future.instruction", { exact: true }).click();
   await expect.element(dialog.getByText("Instruction body", { exact: true })).toBeVisible();
+  expect(panel.element().textContent).toContain("future-channel · Always included");
+  await act(() => update({ detail: { kind: "error", reason: "provider" } }));
+  await expect
+    .element(panel.getByRole("alert"))
+    .toHaveTextContent("This thread's provider is not available.");
+  await panel.getByRole("button", { name: "Retry" }).click();
+  expect(adapter.openInstructions).toHaveBeenCalledTimes(3);
 });
 
 it("creates in the draft checkout and makes pin-on-discovery opt-in", async () => {
@@ -106,6 +186,11 @@ it("creates in the draft checkout and makes pin-on-discovery opt-in", async () =
   await screen.getByRole("button", { name: "Skills" }).click();
   const dialog = page.getByRole("dialog", { name: "Skills" });
   await dialog.getByText("Create new prompt skill", { exact: true }).click();
+  const location = dialog.getByRole("combobox", { name: "Skill location" });
+  await expect.element(location).toHaveTextContent("Project");
+  await location.click();
+  await page.getByRole("option", { name: "Personal" }).click();
+  await expect.element(location).toHaveTextContent("Personal");
   const pin = dialog.getByRole("checkbox", { name: "Pin if the provider discovers this skill" });
   await expect.element(pin).not.toBeChecked();
   await pin.click();
@@ -116,10 +201,57 @@ it("creates in the draft checkout and makes pin-on-discovery opt-in", async () =
     {
       instanceId: "codex",
       name: "test-skill",
-      scope: "project",
+      scope: "user",
       body: "Read this first.",
     },
     true,
   );
   await expect.element(dialog.getByRole("textbox", { name: "Skill name" })).toHaveValue("");
+  await expect.element(location).toHaveTextContent("Project");
+  await expect.element(pin).not.toBeChecked();
+});
+
+it("shows held pin count and missing evidence before making any Skills read", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter } = setup("savedWorktree");
+  const thread = makeThreadFixture();
+  held.thread = thread;
+  held.config = {
+    settings: {
+      ...DEFAULT_SERVER_SETTINGS,
+      activePromptsEnabled: true,
+      defaultActivePromptSkills: ["known", "missing"],
+    },
+    environment: { capabilities: { activePromptsCatalog: false } },
+  } as unknown as ServerConfig;
+  held.providers = [
+    {
+      instanceId: thread.providerInstanceId,
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [{ name: "known", path: "/skills/known/SKILL.md", enabled: true }],
+    },
+  ];
+  using listInventory = vi.spyOn(serverEnvironment.listSkillInventory, "run");
+  using readFile = vi.spyOn(serverEnvironment.readSkillInventoryFile, "run");
+  await using screen = await render(
+    <ActivePromptsControl
+      threadRef={{ environmentId: thread.environmentId, threadId: thread.id }}
+      onOpen={() => {}}
+    />,
+  );
+  const button = screen.getByRole("button", { name: "Skills" });
+  await expect.element(button.getByText("2 on")).toBeVisible();
+  expect(button.element().querySelector('[aria-label="1 missing"]')).not.toBeNull();
+  expect(create).not.toHaveBeenCalled();
+  expect(adapter.setVisible).not.toHaveBeenCalled();
+  expect(listInventory).not.toHaveBeenCalled();
+  expect(readFile).not.toHaveBeenCalled();
 });

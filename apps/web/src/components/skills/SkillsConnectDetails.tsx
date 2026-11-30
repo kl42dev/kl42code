@@ -7,13 +7,14 @@ import type {
   SkillsManagerAdapter,
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
+import { useHasConnectRegistryPublicConfig } from "../../cloud/wsConnect";
 import { useGT } from "gt-react";
 import { useState } from "react";
 
 import { LibrarySettings } from "../settings/LibrarySettings";
 import { useRevisionPublisherText } from "../settings/ConnectRegistryParts";
 import { SkillsAction, useSkillsFeedback, useSkillsReason } from "./SkillsFeedback";
-import { useSkillChipLabel } from "./SkillsRows";
+import { isSkillsConnectSignedOut, useSkillChipLabel } from "./SkillsRows";
 import type { SkillsDetailProps } from "./useSkillsManager";
 
 function useConnectScopeLabel(snapshot: SkillsManagerSnapshot) {
@@ -29,6 +30,7 @@ export function SkillsConnectDetail({ detail, adapter, snapshot }: SkillsDetailP
   const gt = useGT();
   const chipLabel = useSkillChipLabel();
   const publisher = useRevisionPublisherText();
+  const registryConfigured = useHasConnectRegistryPublicConfig();
   const { action, row } = detail;
   const chip = row.chips.find((entry) => entry.ref.source.scope === action?.source.scope);
   return (
@@ -50,9 +52,11 @@ export function SkillsConnectDetail({ detail, adapter, snapshot }: SkillsDetailP
           </div>
           <div className="flex flex-wrap gap-2">
             <SkillsPullAction action={action} adapter={adapter} snapshot={snapshot} />
-            <SkillsAction onClick={() => adapter.openPackageTools(row.ref, action.source)}>
-              {gt("Package tools")}
-            </SkillsAction>
+            {registryConfigured ? (
+              <SkillsAction onClick={() => adapter.openPackageTools(row.ref, action.source)}>
+                {gt("Package tools")}
+              </SkillsAction>
+            ) : null}
             {chip.skillsNextCursor ? (
               <SkillsAction onClick={() => adapter.continueHead(action)}>
                 {gt("Continue revision")}
@@ -61,9 +65,11 @@ export function SkillsConnectDetail({ detail, adapter, snapshot }: SkillsDetailP
           </div>
         </>
       ) : row.chips.length === 0 ? (
-        <SkillsAction onClick={() => adapter.openPackageTools(row.ref)}>
-          {gt("Package tools")}
-        </SkillsAction>
+        registryConfigured ? (
+          <SkillsAction onClick={() => adapter.openPackageTools(row.ref)}>
+            {gt("Package tools")}
+          </SkillsAction>
+        ) : null
       ) : (
         <p className="text-sm text-muted-foreground">{gt("Choose a source for this skill.")}</p>
       )}
@@ -194,6 +200,7 @@ export function SkillsConnectPackages({
   const publisher = useRevisionPublisherText();
   const feedback = useSkillsFeedback();
   const [remove, setRemove] = useState<ConnectSkillsActionRef | null>(null);
+  if (isSkillsConnectSignedOut(snapshot)) return <p>{gt("Sign in to browse Connect skills.")}</p>;
   if (detail?.target.kind !== "connect" || detail.target.packageId === null) {
     return <LibrarySettings />;
   }

@@ -2,11 +2,14 @@ import {
   ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES,
   ActivePromptSkillName,
   ProviderInstanceId,
+  type ActivePromptSkillScope,
 } from "@t3tools/contracts";
+import { maskMarkdownFrontmatter } from "@t3tools/shared/markdownFrontmatter";
 import * as Schema from "effect/Schema";
 import { msg, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
+import ChatMarkdown from "../ChatMarkdown";
 import { toastManager } from "../ui/toast";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
@@ -41,6 +44,18 @@ export function SkillsInventoryDetail({
   const badge = useSkillBadgeLabel();
   const feedback = useSkillsFeedback();
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [draft, setDraft] = useState<string | null>(null);
+  const [showRaw, setShowRaw] = useState(false);
+  const content = draft ?? detail.content;
+  const dirty = draft !== null && draft !== detail.content;
+  async function saveFile(content: string) {
+    const result = await adapter.saveFile(content);
+    feedback(result);
+    if (result.ok) {
+      setDraft(null);
+      toastManager.add({ type: "success", title: gt("Skill file saved") });
+    }
+  }
   const { permissions, busy, tab, context } = snapshot;
   const blocked = busy ? reason("busy") : reason("denied");
   const deleteSkill = async () => {
@@ -82,34 +97,61 @@ export function SkillsInventoryDetail({
       {detail.status !== "found" ? <p>{m(fileStatuses[detail.status])}</p> : null}
       {detail.truncated ? <p>{gt("This preview is truncated.")}</p> : null}
       {detail.validUtf8 === false ? <p>{gt("This file is not valid UTF-8.")}</p> : null}
-      {detail.content !== null && permissions.saveFile ? (
-        <form
-          className="space-y-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const content = new FormData(event.currentTarget).get("content");
-            if (typeof content === "string") void adapter.saveFile(content).then(feedback);
-          }}
-        >
-          <Textarea
-            name="content"
-            aria-label={gt("Skill file")}
-            maxLength={ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES}
-            defaultValue={detail.content}
-            readOnly={busy}
-          />
-          <Button size="sm" type="submit" disabled={busy}>
-            {gt("Save skill file")}
-          </Button>
-        </form>
-      ) : detail.content !== null ? (
+      {detail.content !== null && content !== null ? (
         <>
-          <p className="text-sm text-muted-foreground">
-            {detail.binding?.canEdit ? blocked : gt("Read-only")}
-          </p>
-          <pre className="max-h-80 overflow-y-auto text-sm wrap-anywhere whitespace-pre-wrap">
-            {detail.content}
-          </pre>
+          <Button size="xs" variant="ghost" onClick={() => setShowRaw(!showRaw)}>
+            {showRaw ? gt("Show instructions") : gt("Show raw SKILL.md")}
+          </Button>
+          {showRaw ? (
+            <pre className="max-h-80 overflow-y-auto text-sm wrap-anywhere whitespace-pre-wrap">
+              {detail.content}
+            </pre>
+          ) : (
+            <ChatMarkdown
+              text={maskMarkdownFrontmatter(detail.content).trim()}
+              cwd={detail.binding?.cwd ?? snapshot.launch.cwd ?? undefined}
+              environmentId={context.environmentId}
+              className="text-sm"
+            />
+          )}
+          {detail.binding?.canEdit ? (
+            <form
+              className="space-y-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (dirty && !busy && permissions.saveFile) void saveFile(content);
+              }}
+            >
+              <Textarea
+                aria-label={gt("Skill file")}
+                maxLength={ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES}
+                value={content}
+                onChange={(event) => setDraft(event.currentTarget.value)}
+                readOnly={busy || !permissions.saveFile}
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                {dirty ? (
+                  <p className="text-xs text-muted-foreground">{gt("Unsaved changes")}</p>
+                ) : null}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!dirty || busy}
+                  onClick={() => setDraft(null)}
+                >
+                  {gt("Discard")}
+                </Button>
+                <Button size="sm" type="submit" disabled={!dirty || busy || !permissions.saveFile}>
+                  {gt("Save skill file")}
+                </Button>
+              </div>
+              {!permissions.saveFile ? (
+                <p className="text-xs text-muted-foreground">{reason("denied")}</p>
+              ) : null}
+            </form>
+          ) : (
+            <p className="text-sm text-muted-foreground">{gt("Read-only")}</p>
+          )}
         </>
       ) : null}
       {busy ? (
@@ -160,6 +202,13 @@ export function SkillsCreateForm({ adapter, snapshot }: SkillsViewProps) {
     ]),
   ];
   const showProject = snapshot.tab !== "environment" && snapshot.launch.cwd !== null;
+  const [instanceChoice, setInstanceChoice] = useState<ProviderInstanceId | null>(null);
+  const [location, setLocation] = useState<ActivePromptSkillScope>("project");
+  const [pin, setPin] = useState(false);
+  const instance =
+    instanceChoice && instanceIds.includes(instanceChoice)
+      ? instanceChoice
+      : (instanceIds[0] ?? null);
   const pinScope = snapshot.detail?.kind === "pins" ? snapshot.detail.scope : snapshot.tab;
   const canPin =
     pinScope === "driver"
@@ -171,8 +220,8 @@ export function SkillsCreateForm({ adapter, snapshot }: SkillsViewProps) {
         : snapshot.permissions.updateSettings;
   const unavailable = !snapshot.permissions.createActivePromptSkill || instanceIds.length === 0;
   const create = async (form: HTMLFormElement) => {
+    if (unavailable || snapshot.busy) return;
     const fields = new FormData(form);
-    const instance = fields.get("instance");
     const name = fields.get("name");
     if (!isSkillName(name) || !isInstanceId(instance)) {
       const input = form.querySelector<HTMLInputElement>('input[name="name"]');
@@ -184,7 +233,7 @@ export function SkillsCreateForm({ adapter, snapshot }: SkillsViewProps) {
     const result = await adapter.createSkill(
       {
         instanceId: instance,
-        scope: showProject && fields.get("scope") === "project" ? "project" : "user",
+        scope: showProject ? location : "user",
         name,
         ...(description ? { description } : {}),
         body: fields.get("body")?.toString() ?? "",
@@ -194,6 +243,9 @@ export function SkillsCreateForm({ adapter, snapshot }: SkillsViewProps) {
     feedback(result);
     if (!result.ok) return;
     form.reset();
+    setInstanceChoice(null);
+    setLocation("project");
+    setPin(false);
     const value = result.value;
     toastManager.add({
       type: value.pinError ? "warning" : "success",
@@ -218,72 +270,80 @@ export function SkillsCreateForm({ adapter, snapshot }: SkillsViewProps) {
             ? gt("No provider instance is available for skill creation.")
             : reason("denied")}
         </p>
-      ) : (
-        <form
-          className="mt-2 space-y-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void create(event.currentTarget);
-          }}
-        >
-          <div className="grid min-w-0 gap-2 @min-[42rem]:grid-cols-2">
-            <Select name="instance" defaultValue={instanceIds[0]}>
-              <SelectTrigger aria-label={gt("Provider instance")}>
-                <SelectValue />
+      ) : null}
+      <form
+        className="mt-2 space-y-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void create(event.currentTarget);
+        }}
+      >
+        <div className="grid min-w-0 gap-2 @min-[42rem]:grid-cols-2">
+          <Select
+            value={instance}
+            onValueChange={setInstanceChoice}
+            disabled={unavailable || snapshot.busy}
+          >
+            <SelectTrigger aria-label={gt("Provider instance")}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectPopup>
+              {instanceIds.map((id) => (
+                <SelectItem key={id} value={id}>
+                  {id}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+          {showProject ? (
+            <Select
+              value={location}
+              onValueChange={(next) => {
+                if (next) setLocation(next);
+              }}
+            >
+              <SelectTrigger aria-label={gt("Skill location")}>
+                <SelectValue>{location === "project" ? gt("Project") : gt("Personal")}</SelectValue>
               </SelectTrigger>
               <SelectPopup>
-                {instanceIds.map((id) => (
-                  <SelectItem key={id} value={id}>
-                    {id}
-                  </SelectItem>
-                ))}
+                <SelectItem value="project">{gt("Project")}</SelectItem>
+                <SelectItem value="user">{gt("Personal")}</SelectItem>
               </SelectPopup>
             </Select>
-            {showProject ? (
-              <Select name="scope" defaultValue="project">
-                <SelectTrigger aria-label={gt("Skill location")}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectPopup>
-                  <SelectItem value="project">{gt("Project")}</SelectItem>
-                  <SelectItem value="user">{gt("Personal")}</SelectItem>
-                </SelectPopup>
-              </Select>
-            ) : null}
-          </div>
-          <Input
-            name="name"
-            size="sm"
-            required
-            aria-label={gt("Skill name")}
-            placeholder={gt("Skill name")}
-            onChange={(event) => event.currentTarget.setCustomValidity("")}
-          />
-          <Input
-            name="description"
-            size="sm"
-            maxLength={1024}
-            aria-label={gt("Description")}
-            placeholder={gt("Description")}
-          />
-          <Textarea
-            name="body"
-            aria-label={gt("Skill instructions")}
-            placeholder={gt("Skill instructions")}
-            maxLength={ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES}
-          />
-          {canPin && !snapshot.paused && !snapshot.locked ? (
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox name="pin" />
-              {gt("Pin if the provider discovers this skill")}
-            </label>
           ) : null}
-          <Button type="submit" size="sm" disabled={snapshot.busy}>
-            {gt("Create prompt")}
-          </Button>
-          {snapshot.busy ? <p className="text-xs text-muted-foreground">{reason("busy")}</p> : null}
-        </form>
-      )}
+        </div>
+        <Input
+          name="name"
+          size="sm"
+          required
+          aria-label={gt("Skill name")}
+          placeholder={gt("Skill name")}
+          onChange={(event) => event.currentTarget.setCustomValidity("")}
+        />
+        <Input
+          name="description"
+          size="sm"
+          maxLength={1024}
+          aria-label={gt("Description")}
+          placeholder={gt("Description")}
+        />
+        <Textarea
+          name="body"
+          aria-label={gt("Skill instructions")}
+          placeholder={gt("Skill instructions")}
+          maxLength={ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES}
+        />
+        {canPin && !snapshot.paused && !snapshot.locked ? (
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox name="pin" checked={pin} onCheckedChange={setPin} />
+            {gt("Pin if the provider discovers this skill")}
+          </label>
+        ) : null}
+        <Button type="submit" size="sm" disabled={unavailable || snapshot.busy}>
+          {gt("Create prompt")}
+        </Button>
+        {snapshot.busy ? <p className="text-xs text-muted-foreground">{reason("busy")}</p> : null}
+      </form>
     </details>
   );
 }

@@ -1,6 +1,7 @@
 import { getRouteApi, useLocation } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 
+import { useProject, useQuietThreadShell } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { SkillsManager } from "../skills/SkillsManager";
 import { skillsSearchAnchor } from "../skills/skillsRouteSearch";
@@ -27,7 +28,7 @@ export function SkillsSettings() {
   const singleMember =
     scope.kind === "checkout"
       ? scope.checkout
-      : scope.kind === "project" && scope.group.memberProjects.length === 1
+      : scope.kind === "project" && scope.members.length === 1
         ? scope.members[0]
         : undefined;
   const groupProjectIds =
@@ -36,8 +37,19 @@ export function SkillsSettings() {
       : undefined;
   const label =
     environments.find((entry) => entry.environmentId === environmentId)?.label ?? environmentId;
+  const thread = useQuietThreadShell(
+    environmentId && search.thread ? { environmentId, threadId: search.thread } : null,
+  );
+  const draftProject = useProject(
+    environmentId && !search.thread && search.draftProject
+      ? { environmentId, projectId: search.draftProject }
+      : null,
+  );
   return (
-    <SettingsPageContainer width="expanded">
+    <SettingsPageContainer
+      width="expanded"
+      showScopeSentence={!search.thread && !search.draftProject}
+    >
       <SettingsSearchTarget id={anchor}>
         {environmentId === null ? (
           <p className="text-sm text-muted-foreground">
@@ -46,6 +58,15 @@ export function SkillsSettings() {
         ) : (
           <div className="min-w-0 space-y-3">
             <p className="text-sm wrap-anywhere text-muted-foreground">
+              {search.thread ? (
+                <>
+                  {gt("Thread")} · {thread?.title ?? search.thread} ·{" "}
+                </>
+              ) : search.draftProject ? (
+                <>
+                  {gt("Project")} · {draftProject?.title ?? search.draftProject} ·{" "}
+                </>
+              ) : null}
               {gt("Environment")} · {label}
             </p>
             <SkillsManager

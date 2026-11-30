@@ -1,8 +1,10 @@
 import type { SkillsTab } from "@t3tools/client-runtime/skillsManager";
 import { Link } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
-import { useId } from "react";
+import { useId, useRef } from "react";
 
+import { useHasConnectRegistryPublicConfig } from "../../cloud/wsConnect";
+import { useStableCallback } from "../../hooks/useStableCallback";
 import { formatProviderDriverKindLabel } from "../../providerModels";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -13,7 +15,7 @@ import { SkillsDetailPanel } from "./SkillsDetailPanel";
 import { SkillsAction, useSkillsFeedback, useSkillsReason } from "./SkillsFeedback";
 import { SkillsCreateForm } from "./SkillsFiles";
 import { skillsTabLabels } from "./SkillsPins";
-import { SkillsRows } from "./SkillsRows";
+import { isSkillsConnectSignedOut, SkillsRows } from "./SkillsRows";
 import { SkillsSources } from "./SkillsSources";
 import { useSkillsManager, type SkillsTarget, type SkillsViewProps } from "./useSkillsManager";
 
@@ -30,11 +32,35 @@ function SkillsView({ visible = true, ...target }: SkillsTarget & { readonly vis
   const m = useMessages();
   const { adapter, snapshot } = useSkillsManager(target, visible);
   const titleId = useId();
+  const opener = useRef<HTMLElement | null>(null);
+  const resultsHeading = useRef<HTMLHeadingElement | null>(null);
+  const registryConfigured = useHasConnectRegistryPublicConfig();
   const { detail, launch, packageTools, tab, window: pageWindow } = snapshot;
   const inventory = tab === "thread" || tab === "project" || tab === "environment";
-  const showDetail = detail !== null || packageTools;
+  const showDetail =
+    detail?.kind === "package"
+      ? detail.target.kind === "local" || registryConfigured
+      : detail !== null || (packageTools && (tab !== "connect" || registryConfigured));
+  const restoreFocusOnClose = useStableCallback((panel: HTMLDivElement | null) => {
+    if (panel) return;
+    queueMicrotask(() => {
+      if (document.activeElement !== document.body || !resultsHeading.current?.isConnected) return;
+      const previous = opener.current;
+      (previous?.isConnected ? previous : resultsHeading.current).focus();
+      if (document.activeElement === document.body) resultsHeading.current.focus();
+    });
+  });
   return (
-    <section hidden={!visible} aria-label={gt("Skills")} className="@container min-w-0 space-y-4">
+    <section
+      hidden={!visible}
+      aria-label={gt("Skills")}
+      className="@container min-w-0 space-y-4"
+      onClickCapture={(event) => {
+        if (!(event.target instanceof Element)) return;
+        const trigger = event.target.closest<HTMLElement>("[data-skills-detail-trigger]");
+        if (trigger) opener.current = trigger;
+      }}
+    >
       <div className="flex min-w-0 flex-wrap gap-1" role="group" aria-label={gt("Skills views")}>
         {tabs
           .filter(
@@ -58,105 +84,109 @@ function SkillsView({ visible = true, ...target }: SkillsTarget & { readonly vis
             </Button>
           ))}
       </div>
-      {snapshot.visible ? (
-        <>
-          {launch.choices.length > 0 ? (
-            <div className="min-w-0 max-w-lg">
-              <Select
-                value={launch.project?.projectId ?? null}
-                onValueChange={(id) => {
-                  if (id) adapter.selectProject(id);
-                }}
-              >
-                <SelectTrigger aria-label={gt("Choose project checkout")}>
-                  <SelectValue placeholder={gt("Choose project checkout")}>
-                    {launch.project?.workspaceRoot}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectPopup>
-                  {launch.choices.map((project) => (
-                    <SelectItem key={project.projectId} value={project.projectId}>
-                      <span className="wrap-anywhere">{project.workspaceRoot}</span>
-                    </SelectItem>
-                  ))}
-                </SelectPopup>
-              </Select>
-            </div>
-          ) : null}
-          {launch.project && tab !== "environment" ? (
-            <div className="min-w-0 space-y-1 text-sm wrap-anywhere text-muted-foreground">
-              <p>
-                {gt("Registered checkout")} · {launch.project.workspaceRoot}
-              </p>
-              {launch.checkout === "worktree" ? (
-                <p>
-                  {gt("Thread worktree")} · {launch.cwd}
-                </p>
-              ) : null}
-            </div>
-          ) : null}
-          <SkillsControls adapter={adapter} snapshot={snapshot} />
-          {inventory && launch.inventoryTarget ? (
-            <SkillsCreateForm
-              key={JSON.stringify([tab, launch.project?.projectId])}
-              adapter={adapter}
-              snapshot={snapshot}
-            />
-          ) : null}
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <div className="min-w-0 flex-1 basis-48">
-              <Input
-                size="sm"
-                type="search"
-                aria-label={gt("Search skills")}
-                placeholder={gt("Search skills")}
-                value={snapshot.query}
-                onChange={(event) => adapter.setQuery(event.target.value)}
-              />
-            </div>
-            <Button size="sm" variant="outline" onClick={adapter.refresh}>
-              {gt("Refresh")}
-            </Button>
-          </div>
-          {snapshot.query.trim() ? (
-            <p className="text-xs text-muted-foreground">
-              {gt("Search covers loaded results from the sources shown below.")}
+      {launch.choices.length > 0 ? (
+        <div className="min-w-0 max-w-lg">
+          <Select
+            value={launch.project?.projectId ?? null}
+            onValueChange={(id) => {
+              if (id) adapter.selectProject(id);
+            }}
+          >
+            <SelectTrigger aria-label={gt("Choose project checkout")}>
+              <SelectValue placeholder={gt("Choose project checkout")}>
+                {launch.project?.workspaceRoot}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup>
+              {launch.choices.map((project) => (
+                <SelectItem key={project.projectId} value={project.projectId}>
+                  <span className="wrap-anywhere">{project.workspaceRoot}</span>
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        </div>
+      ) : null}
+      {launch.project && tab !== "environment" ? (
+        <div className="min-w-0 space-y-1 text-sm wrap-anywhere text-muted-foreground">
+          <p>
+            {gt("Registered checkout")} · {launch.project.workspaceRoot}
+          </p>
+          {launch.checkout === "worktree" ? (
+            <p>
+              {gt("Thread worktree")} · {launch.cwd}
             </p>
           ) : null}
-          <SkillsSources adapter={adapter} snapshot={snapshot} />
-          <div
-            className={
-              showDetail
-                ? "grid min-w-0 gap-4 @min-[46rem]:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]"
-                : "min-w-0"
-            }
-          >
-            {showDetail ? (
-              <div className="min-w-0 @min-[46rem]:order-2">
-                <SkillsDetailPanel adapter={adapter} snapshot={snapshot} />
-              </div>
-            ) : null}
-            <section aria-labelledby={titleId} className="min-w-0 space-y-2 @min-[46rem]:order-1">
-              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
-                <h2 id={titleId} className="font-semibold">
-                  {gt("Results")}
-                </h2>
-                {pageWindow > 0 ? (
-                  <Button size="sm" variant="outline" onClick={adapter.backToFirstResults}>
-                    {gt("Back to first results")}
-                  </Button>
-                ) : null}
-              </div>
-              <SkillsRows adapter={adapter} snapshot={snapshot} />
-            </section>
-          </div>
-        </>
+        </div>
       ) : null}
+      <SkillsControls
+        adapter={adapter}
+        snapshot={snapshot}
+        registryConfigured={registryConfigured}
+      />
+      <div hidden={!inventory || !launch.inventoryTarget}>
+        <SkillsCreateForm
+          key={JSON.stringify([tab, snapshot.context.draftProjectId])}
+          adapter={adapter}
+          snapshot={snapshot}
+        />
+      </div>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="min-w-0 flex-1 basis-48">
+          <Input
+            size="sm"
+            type="search"
+            aria-label={gt("Search skills")}
+            placeholder={gt("Search skills")}
+            value={snapshot.query}
+            onChange={(event) => adapter.setQuery(event.target.value)}
+          />
+        </div>
+        <Button size="sm" variant="outline" onClick={adapter.refresh}>
+          {gt("Refresh")}
+        </Button>
+      </div>
+      {snapshot.query.trim() ? (
+        <p className="text-xs text-muted-foreground">
+          {gt("Search covers loaded results from the sources shown below.")}
+        </p>
+      ) : null}
+      <SkillsSources adapter={adapter} snapshot={snapshot} />
+      <div
+        className={
+          showDetail
+            ? "grid min-w-0 gap-4 @min-[46rem]:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]"
+            : "min-w-0"
+        }
+      >
+        {showDetail ? (
+          <div ref={restoreFocusOnClose} className="min-w-0 @min-[46rem]:order-2">
+            <SkillsDetailPanel adapter={adapter} snapshot={snapshot} />
+          </div>
+        ) : null}
+        <section aria-labelledby={titleId} className="min-w-0 space-y-2 @min-[46rem]:order-1">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
+            <h2 id={titleId} ref={resultsHeading} tabIndex={-1} className="font-semibold">
+              {gt("Results")}
+            </h2>
+            {pageWindow > 0 ? (
+              <Button size="sm" variant="outline" onClick={adapter.backToFirstResults}>
+                {gt("Back to first results")}
+              </Button>
+            ) : null}
+          </div>
+          <SkillsRows adapter={adapter} snapshot={snapshot} />
+        </section>
+      </div>
     </section>
   );
 }
 
-function SkillsControls({ adapter, snapshot }: SkillsViewProps) {
+function SkillsControls({
+  adapter,
+  snapshot,
+  registryConfigured,
+}: SkillsViewProps & { registryConfigured: boolean }) {
   const gt = useGT();
   const reason = useSkillsReason();
   const feedback = useSkillsFeedback();
@@ -225,6 +255,7 @@ function SkillsControls({ adapter, snapshot }: SkillsViewProps) {
       <div className="flex min-w-0 flex-wrap items-start gap-2">
         {pinTab ? (
           <SkillsAction
+            opensDetail
             reason={canReadPins ? undefined : blocked}
             onClick={() => void adapter.openPins(pinTab).then(feedback)}
           >
@@ -243,6 +274,7 @@ function SkillsControls({ adapter, snapshot }: SkillsViewProps) {
               {drivers.map((driver) => (
                 <MenuItem
                   key={driver}
+                  data-skills-detail-trigger
                   onClick={() => void adapter.openPins("driver", driver).then(feedback)}
                 >
                   {formatProviderDriverKindLabel(driver)}
@@ -253,6 +285,7 @@ function SkillsControls({ adapter, snapshot }: SkillsViewProps) {
         ) : null}
         {tab === "thread" && launch.thread ? (
           <SkillsAction
+            opensDetail
             reason={permissions.readThreadInstructions ? undefined : blocked}
             onClick={() => void adapter.openInstructions().then(feedback)}
           >
@@ -260,18 +293,21 @@ function SkillsControls({ adapter, snapshot }: SkillsViewProps) {
           </SkillsAction>
         ) : null}
         {launch.project && tab !== "environment" && tab !== "connect" ? (
-          <SkillsAction onClick={() => void adapter.openCheckout(false).then(feedback)}>
+          <SkillsAction opensDetail onClick={() => void adapter.openCheckout(false).then(feedback)}>
             {gt("Inspect checkout pin")}
           </SkillsAction>
         ) : null}
-        {!packageTools ? (
+        {!packageTools && (tab !== "connect" || registryConfigured) ? (
           <SkillsAction
+            opensDetail
             reason={
-              busy
-                ? reason("busy")
-                : (tab === "connect" ? !connect : !localTools)
-                  ? blocked
-                  : undefined
+              tab === "connect" && isSkillsConnectSignedOut(snapshot)
+                ? reason("signed-out")
+                : busy
+                  ? reason("busy")
+                  : (tab === "connect" ? !connect : !localTools)
+                    ? blocked
+                    : undefined
             }
             onClick={() =>
               adapter.openPackageTools(undefined, tab === "connect" ? connect?.ref : undefined)

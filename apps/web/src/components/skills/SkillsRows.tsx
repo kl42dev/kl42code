@@ -20,13 +20,15 @@ const badgeLabels: Readonly<Record<string, string>> = {
   plugin: msg("Plugin"),
   "account-synced": msg("Synced"),
   trash: msg("Trash"),
-  neutral: msg("Unknown source"),
+  neutral: msg("Shared skills"),
+  unknown: msg("Unknown source"),
   package: msg("Package"),
   private: msg("Personal"),
   empty: msg("Empty"),
   incomplete: msg("Incomplete"),
   "manifest-invalid": msg("Manifest invalid"),
-  "manifest-too-large": msg("Manifest too large"),
+  "too-large": msg("Manifest too large"),
+  "manifest-missing": msg("Manifest missing"),
 };
 
 export function useSkillBadgeLabel() {
@@ -40,18 +42,20 @@ export function useSkillChipLabel() {
     chip.ref.source.scope === "private" ? gt("Personal") : chip.displayName;
 }
 
+export function isSkillsConnectSignedOut(snapshot: SkillsViewProps["snapshot"]) {
+  return (
+    snapshot.teamsStatus === "idle" &&
+    snapshot.sources.some((source) => source.id === "private" && source.status === "unavailable") &&
+    !snapshot.sourceProgress.private?.reason
+  );
+}
+
 export function SkillsRows({ adapter, snapshot }: SkillsViewProps) {
   const gt = useGT();
   if (snapshot.rows.length === 0) {
-    const personal = snapshot.sources.find((source) => source.id === "private");
-    const signedOut =
-      snapshot.tab === "connect" &&
-      snapshot.teamsStatus === "idle" &&
-      personal?.status === "unavailable" &&
-      !snapshot.sourceProgress.private?.reason;
     return (
       <p role="status" className="py-3 text-sm text-muted-foreground">
-        {signedOut
+        {snapshot.tab === "connect" && isSkillsConnectSignedOut(snapshot)
           ? gt("Sign in to browse Connect skills.")
           : snapshot.sources.some((source) => source.status === "loading")
             ? gt("Loading…")
@@ -93,6 +97,7 @@ function SkillsRow({
         size="sm-multiline"
         variant="ghost"
         disabled={disabled}
+        data-skills-detail-trigger
         onClick={() => adapter.openDetail(row.ref)}
       >
         <span className="text-start wrap-anywhere">{row.name}</span>
@@ -119,6 +124,7 @@ function SkillsRow({
                 size="sm-multiline"
                 variant="outline"
                 aria-label={gt("{name} in {source}", { name: row.name, source: chipLabel(chip) })}
+                data-skills-detail-trigger
                 onClick={() => adapter.openDetail(row.ref, chip.ref.source)}
               >
                 <span className="wrap-anywhere">{chipLabel(chip)}</span>

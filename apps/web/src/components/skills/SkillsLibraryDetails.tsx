@@ -28,6 +28,7 @@ const lockLabels = {
 function SkillsCheckoutSummary({ pin }: { readonly pin: CheckoutPin | null }) {
   const gt = useGT();
   const m = useMessages();
+  if (pin?.checkoutState === "worktree-missing") return <p>{gt("Worktree missing")}</p>;
   if (pin === null) return <p>{gt("Checkout lock status unknown")}</p>;
   return (
     <div className="space-y-1 text-sm wrap-anywhere text-muted-foreground">

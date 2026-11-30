@@ -2,6 +2,7 @@ import type { SkillsTab } from "@t3tools/client-runtime/skillsManager";
 import { validateSkillsPinEdit } from "@t3tools/client-runtime/skillsManager";
 import { msg, useGT, useMessages } from "gt-react";
 
+import { formatProviderDriverKindLabel } from "../../providerModels";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { SkillsAction, useSkillsFeedback, useSkillsReason } from "./SkillsFeedback";
@@ -28,7 +29,7 @@ export function SkillsPins({ detail, adapter, snapshot }: SkillsDetailProps<"pin
       : scope === "driver"
         ? permissions.setProjectHarnessPins
         : permissions.updateSettings;
-  const policyLocked = locked || detail.lockedByPolicy !== undefined;
+  const policyLocked = locked || detail.lockedByPolicy != null;
   const fixed = policyLocked && (scope === "driver" || scope === "environment");
   const blocked = busy ? reason("busy") : !permitted ? reason("denied") : undefined;
   const blockedAdd =
@@ -46,7 +47,10 @@ export function SkillsPins({ detail, adapter, snapshot }: SkillsDetailProps<"pin
   return (
     <>
       <h3 className="font-medium wrap-anywhere">
-        {gt("Active prompt pins")} · {scope === "driver" ? driver : m(skillsTabLabels[scope])}
+        {gt("Active prompt pins")} ·{" "}
+        {scope === "driver"
+          ? driver && formatProviderDriverKindLabel(driver)
+          : m(skillsTabLabels[scope])}
       </h3>
       {policyLocked ? (
         <p className="text-sm text-muted-foreground">{reason("policy-locked")}</p>

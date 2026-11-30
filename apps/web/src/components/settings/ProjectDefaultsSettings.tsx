@@ -367,13 +367,21 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
       }
       control={
         <div className="flex flex-wrap items-center justify-end gap-2">
+          {activePromptsSummary.paused &&
+          (mixedActivePrompts || activePromptsSummary.kind === "count") ? (
+            <Badge size="sm" variant="warning">
+              {gt("Paused")}
+            </Badge>
+          ) : null}
           {mixedActivePrompts ? (
             <Badge size="sm" variant="secondary">
               {gt("Mixed", { $context: "values differ across targets" })}
             </Badge>
           ) : activePromptsSummary.kind === "count" ? (
-            <Badge size="sm" variant="success">
-              {gt("{count} on", { count: activePromptsSummary.count })}
+            <Badge size="sm" variant={activePromptsSummary.paused ? "secondary" : "success"}>
+              {activePromptsSummary.paused
+                ? gt("{count} configured", { count: activePromptsSummary.count })
+                : gt("{count} on", { count: activePromptsSummary.count })}
             </Badge>
           ) : (
             <Badge size="sm" variant="secondary">

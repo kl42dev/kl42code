@@ -97,13 +97,13 @@ export function useSkillsManager(
   );
   const mounted = useRef(false);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- register and withdraw adapter demand with actual window and surface activity
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- register and withdraw adapter demand with document and surface visibility
   useEffect(() => {
     mounted.current = true;
     let active = false;
     const sync = () => {
       const activity = getDocumentActivity();
-      const next = visible && activity.visible && activity.focused;
+      const next = visible && activity.visible;
       if (next === active) return;
       active = next;
       adapter.setVisible(next);
