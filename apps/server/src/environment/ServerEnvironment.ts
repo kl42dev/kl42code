@@ -380,6 +380,7 @@ export const make = Effect.gen(function* () {
       shellOlderSettled: true,
       offerChatSetting: true,
       sidebarSwitchModeKeybinding: true,
+      libraryMcpAuthorV1: true,
     },
   };
 

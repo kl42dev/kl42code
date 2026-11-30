@@ -1498,6 +1498,7 @@ it("propagates Team Host profile into config and welcome/ready lifecycle capabil
       ...baseEnv.capabilities,
       threadTaskActionsV1: true as const,
       remoteComposerStopReadV1: true as const,
+      libraryMcpAuthorV1: true as const,
     },
   };
   const auth = {
@@ -1543,9 +1544,11 @@ it("propagates Team Host profile into config and welcome/ready lifecycle capabil
   assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
   assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
   assert.isUndefined(viewerConfig.environment.capabilities.remoteComposerStopReadV1);
+  assert.isUndefined(viewerConfig.environment.capabilities.libraryMcpAuthorV1);
   assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
   assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
   assert.isTrue(operatorConfig.environment.capabilities.remoteComposerStopReadV1);
+  assert.isUndefined(operatorConfig.environment.capabilities.libraryMcpAuthorV1);
 
   for (const event of [
     {
@@ -1567,11 +1570,13 @@ it("propagates Team Host profile into config and welcome/ready lifecycle capabil
       assert.isTrue(viewerEv.payload.environment.capabilities.threadTasksV1);
       assert.isUndefined(viewerEv.payload.environment.capabilities.threadTaskActionsV1);
       assert.isUndefined(viewerEv.payload.environment.capabilities.remoteComposerStopReadV1);
+      assert.isUndefined(viewerEv.payload.environment.capabilities.libraryMcpAuthorV1);
     }
     if (operatorEv.type === "welcome" || operatorEv.type === "ready") {
       assert.isTrue(operatorEv.payload.environment.capabilities.threadTasksV1);
       assert.isTrue(operatorEv.payload.environment.capabilities.threadTaskActionsV1);
       assert.isTrue(operatorEv.payload.environment.capabilities.remoteComposerStopReadV1);
+      assert.isUndefined(operatorEv.payload.environment.capabilities.libraryMcpAuthorV1);
     }
   }
 });

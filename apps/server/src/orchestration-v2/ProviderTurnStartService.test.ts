@@ -47,6 +47,13 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import { LibrarySessionPreparationError } from "../library/LibrarySessionPreparation.ts";
+import { LibrarySelectionConflictError } from "../library/libraryErrors.ts";
+import type {
+  LibraryComponentId,
+  LibraryPackageId,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -3148,6 +3155,96 @@ effectIt.effect("terminalizes a starting run when its provider session cannot op
       },
     ]);
   }),
+);
+
+effectIt.effect(
+  "surfaces bounded Library MCP repair guidance when session open fails on a blocked checkout lock or saved selection",
+  () =>
+    Effect.gen(function* () {
+      const rev = `sha256:${"a".repeat(64)}` as LibraryRevisionId;
+      const pkg = "acme.remote" as LibraryPackageId;
+      const repoHarness = makeLocalCommandHarness({
+        text: "Continue",
+        openFailure: new LibrarySessionPreparationError({
+          projectId: ProjectId.make("project-1"),
+          harness: "codex",
+          stage: "selection",
+          cause: new LibrarySelectionConflictError({
+            projectId: ProjectId.make("project-1"),
+            conflicts: [],
+            selectionSource: "repository",
+            blockedMcp: [
+              {
+                packageId: pkg,
+                revisionId: rev,
+                componentId: "srv-1" as LibraryComponentId,
+                reason: "broker-required",
+              },
+              {
+                packageId: pkg,
+                revisionId: rev,
+                componentId: "srv-2" as LibraryComponentId,
+                reason: "broker-required",
+              },
+              {
+                packageId: pkg,
+                revisionId: rev,
+                componentId: "srv-3" as LibraryComponentId,
+                reason: "broker-required",
+              },
+              {
+                packageId: pkg,
+                revisionId: rev,
+                componentId: "srv-4" as LibraryComponentId,
+                reason: "broker-required",
+              },
+            ],
+          }),
+        }),
+      });
+      yield* repoHarness.start;
+      const repoItem = repoHarness.projection().turnItems[0];
+      expect(repoItem?.type).toBe("error");
+      if (repoItem?.type === "error") {
+        expect(repoItem.failure.message).toContain("acme.remote/srv-1");
+        expect(repoItem.failure.message).toContain("acme.remote/srv-3");
+        expect(repoItem.failure.message).toContain("and 1 more");
+        expect(repoItem.failure.message).not.toContain("acme.remote/srv-4");
+        expect(repoItem.failure.message).toContain("t3.json");
+        expect(repoItem.failure.message).toContain("t3.library.lock.json");
+        expect(repoItem.failure.message).not.toContain("LibrarySelectionConflictError");
+      }
+
+      const envHarness = makeLocalCommandHarness({
+        text: "Continue",
+        openFailure: new LibrarySessionPreparationError({
+          projectId: ProjectId.make("project-1"),
+          harness: "claudeAgent",
+          stage: "selection",
+          cause: new LibrarySelectionConflictError({
+            projectId: ProjectId.make("project-1"),
+            conflicts: [],
+            selectionSource: "environment",
+            blockedMcp: [
+              {
+                packageId: pkg,
+                revisionId: rev,
+                componentId: "srv-1" as LibraryComponentId,
+                reason: "broker-required",
+              },
+            ],
+          }),
+        }),
+      });
+      yield* envHarness.start;
+      const envItem = envHarness.projection().turnItems[0];
+      expect(envItem?.type).toBe("error");
+      if (envItem?.type === "error") {
+        expect(envItem.failure.message).toContain("acme.remote/srv-1");
+        expect(envItem.failure.message).toContain("Local Library");
+        expect(envItem.failure.message).not.toContain("t3.library.lock.json");
+      }
+    }),
 );
 
 effectIt.effect("leaves the run starting when a session-open failure will be retried", () =>

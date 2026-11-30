@@ -5,6 +5,7 @@ import {
   type ServerConfig,
 } from "@t3tools/contracts";
 import { LibraryOperationError, type LibraryCheckoutPin } from "@t3tools/contracts/libraryRpc";
+import type { LibraryBlockedMcpComponent } from "@t3tools/contracts/library";
 import * as Schema from "effect/Schema";
 import type { AtomRegistry } from "effect/reactivity";
 import type { createLibraryCommands } from "./library.ts";
@@ -19,6 +20,7 @@ export function checkoutLockAction(
   pin: LibraryCheckoutPin | null,
 ): "generate" | "regenerate" | null {
   if (pin === null || pin.applies !== "repository" || pin.lockGeneration === null) return null;
+  if ((pin.blockedMcp?.length ?? 0) > 0) return null;
   if (pin.status === "missing") return "generate";
   return pin.status === "stale" || pin.status === "invalid" ? "regenerate" : null;
 }
@@ -33,6 +35,7 @@ export interface LibraryCheckoutState {
   readonly pin: LibraryCheckoutPin | null;
   readonly error: Failure | null;
   readonly actualGeneration: number | null;
+  readonly blockedMcp: ReadonlyArray<LibraryBlockedMcpComponent>;
 }
 const isLibraryError = Schema.is(LibraryOperationError);
 const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
@@ -50,7 +53,13 @@ export function createLibraryCheckoutWorkflow({
   readonly projectId: ProjectId;
   readonly available: () => boolean;
 }) {
-  let state: LibraryCheckoutState = { busy: false, pin: null, error: null, actualGeneration: null };
+  let state: LibraryCheckoutState = {
+    busy: false,
+    pin: null,
+    error: null,
+    actualGeneration: null,
+    blockedMcp: [],
+  };
   const listeners = new Set<() => void>();
   const update = (patch: Partial<LibraryCheckoutState>) => {
     state = { ...state, ...patch };
@@ -71,7 +80,12 @@ export function createLibraryCheckoutWorkflow({
     );
   const run = async (operation: () => Promise<void>) => {
     if (state.busy || !available()) return;
-    update({ busy: true, error: null, actualGeneration: null });
+    update({
+      busy: true,
+      error: null,
+      actualGeneration: null,
+      blockedMcp: state.pin?.blockedMcp ?? [],
+    });
     try {
       await operation();
     } catch (error) {
@@ -80,9 +94,13 @@ export function createLibraryCheckoutWorkflow({
         error:
           failure?.reason ?? (isAuthorizationError(error) ? "access-denied" : "request-failed"),
         actualGeneration: failure?.actualGeneration ?? null,
+        blockedMcp: failure?.blockedMcp ?? state.pin?.blockedMcp ?? [],
       });
       // Show what changed, so a retry names the generation now on disk.
-      if (failure?.reason === "lock-changed") update({ pin: await inspect().catch(() => null) });
+      if (failure?.reason === "lock-changed") {
+        const refreshed = await inspect().catch(() => null);
+        update({ pin: refreshed, blockedMcp: refreshed?.blockedMcp ?? [] });
+      }
     } finally {
       update({ busy: false });
     }
@@ -97,30 +115,30 @@ export function createLibraryCheckoutWorkflow({
     },
     refresh: () =>
       run(async () => {
-        update({ pin: await inspect() });
+        const pin = await inspect();
+        update({ pin, blockedMcp: pin.blockedMcp ?? [] });
       }),
     writeLock: () =>
       run(async () => {
         const pin = state.pin;
         if (checkoutLockAction(pin) === null || pin?.lockGeneration == null) return;
         if (pin.selectionDigest === null) return;
-        update({
-          pin: value(
-            await runAtomCommand(
-              registry,
-              commands.writeCheckoutLock,
-              {
-                environmentId,
-                input: {
-                  projectId,
-                  expectedGeneration: pin.lockGeneration,
-                  expectedSelectionDigest: pin.selectionDigest,
-                },
+        const written = value(
+          await runAtomCommand(
+            registry,
+            commands.writeCheckoutLock,
+            {
+              environmentId,
+              input: {
+                projectId,
+                expectedGeneration: pin.lockGeneration,
+                expectedSelectionDigest: pin.selectionDigest,
               },
-              { reportFailure: false },
-            ),
+            },
+            { reportFailure: false },
           ),
-        });
+        );
+        update({ pin: written, blockedMcp: written.blockedMcp ?? [] });
       }),
   };
 }

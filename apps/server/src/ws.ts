@@ -3252,6 +3252,7 @@ export const layerWsRpc = (
         [WS_METHODS.libraryList]: () => library.list(),
         [WS_METHODS.libraryInspectSource]: (input) => librarySources.inspect(input),
         [WS_METHODS.libraryImportSource]: (input) => librarySources.import(input),
+        [WS_METHODS.libraryAuthorMcpPackage]: (input) => library.authorMcpPackage(input),
         [WS_METHODS.projectSetupInspect]: (input) => projectSetup.inspect(input),
         [WS_METHODS.projectSetupPreview]: (input) => projectSetup.preview(input),
         [WS_METHODS.projectSetupApply]: (input) => projectSetup.apply(input),

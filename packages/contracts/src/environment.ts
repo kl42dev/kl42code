@@ -258,6 +258,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   offerChatSetting: Schema.optionalKey(Schema.Boolean),
   /** Accepts `sidebar.switchMode` in keybindings config and upsert/remove RPCs. */
   sidebarSwitchModeKeybinding: Schema.optionalKey(Schema.Boolean),
+  /** Serves `library.authorMcpPackage` for portable broker MCP authoring. */
+  libraryMcpAuthorV1: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

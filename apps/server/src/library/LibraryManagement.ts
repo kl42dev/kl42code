@@ -1,14 +1,27 @@
 import { type ProjectId } from "@t3tools/contracts";
 import * as LibraryRpc from "@t3tools/contracts/libraryRpc";
-import type { LibraryPackageRevision, LibrarySourceInspection } from "@t3tools/contracts/library";
+import {
+  buildAuthoredMcpPackageFiles,
+  type LibraryPackageRevision,
+  type LibrarySourceInspection,
+} from "@t3tools/contracts/library";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
+import { describeRevisionMcpDefinitions } from "./libraryMcpAdmission.ts";
 import { checkPortableFiles } from "./libraryPortable.ts";
+import { sha256Digest } from "./libraryRevision.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
+
+const decodeAuthorMcpPackageInput = Schema.decodeUnknownOption(
+  LibraryRpc.LibraryAuthorMcpPackageInput,
+  { onExcessProperty: "error" },
+);
+const utf8Encoder = new TextEncoder();
 
 // The wire error deliberately contains no cause, source path, defect text or stored payload.
 export const wireError = (error: {
@@ -16,6 +29,7 @@ export const wireError = (error: {
   readonly reason?: unknown;
   readonly actualGeneration?: number | undefined;
   readonly conflicts?: LibraryRpc.LibraryOperationError["conflicts"];
+  readonly blockedMcp?: LibraryRpc.LibraryOperationError["blockedMcp"];
 }) => {
   switch (error._tag) {
     case "LibraryPortableInvalidError":
@@ -33,6 +47,9 @@ export const wireError = (error: {
       return new LibraryRpc.LibraryOperationError({
         reason: "conflict",
         ...(error.conflicts === undefined ? {} : { conflicts: error.conflicts }),
+        ...(error.blockedMcp === undefined || error.blockedMcp.length === 0
+          ? {}
+          : { blockedMcp: error.blockedMcp }),
       });
     case "LibraryRevisionNotFoundError":
     case "LibraryRevisionCorruptError":
@@ -110,6 +127,10 @@ export class LibraryManagement extends Context.Service<
     readonly writeCheckoutLock: (
       input: Input<typeof LibraryRpc.LibraryCheckoutLockInput>,
     ) => Effect.Effect<LibraryRpc.LibraryCheckoutPin, LibraryRpc.LibraryOperationError>;
+    /** Authors one verified portable broker MCP package into this environment's Library as data only. */
+    readonly authorMcpPackage: (
+      input: Input<typeof LibraryRpc.LibraryAuthorMcpPackageInput>,
+    ) => Effect.Effect<LibraryRpc.LibraryImportView, LibraryRpc.LibraryOperationError>;
   }
 >()("t3/library/LibraryManagement") {}
 
@@ -155,11 +176,33 @@ const make = Effect.gen(function* () {
   const readRevision = Effect.fn("LibraryManagement.readRevision")(function* (
     input: Input<typeof LibraryRpc.LibraryRevisionInput>,
   ) {
-    const { summary, revision } = yield* library
-      .getRevision(input)
-      .pipe(Effect.mapError(wireError));
-    return { summary, components: revision.components };
-  });
+    const { summary, revision } = yield* library.getRevision(input);
+    const hasMcp = revision.components.some((component) => component.kind === "mcp-server");
+    if (!hasMcp) {
+      return { summary, components: revision.components };
+    }
+    // The label is optional metadata of a revision that already verified, so its read never fails the view.
+    const mcpDefinitions = yield* library.openRevision(input).pipe(
+      Effect.flatMap((opened) =>
+        describeRevisionMcpDefinitions({
+          revision: opened.revision,
+          readDefinitionBytes: (file) =>
+            opened.readFile(file.path).pipe(
+              Effect.catchTags({
+                LibraryRevisionFileNotFoundError: () => Effect.succeed(null),
+                LibraryRevisionCorruptError: () => Effect.succeed(null),
+              }),
+            ),
+        }),
+      ),
+      Effect.orElseSucceed(() => undefined),
+    );
+    return {
+      summary,
+      components: revision.components,
+      ...(mcpDefinitions === undefined ? {} : { mcpDefinitions }),
+    };
+  }, Effect.mapError(wireError));
   return LibraryManagement.of({
     previewExport: Effect.fn("LibraryManagement.previewExport")(function* (input) {
       yield* library.openRevision({ ...input, portable: true });
@@ -224,6 +267,44 @@ const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(wireError));
       return yield* checkouts.inspectCheckout(target).pipe(Effect.mapError(wireError));
+    }),
+    authorMcpPackage: Effect.fn("LibraryManagement.authorMcpPackage")(function* (rawInput) {
+      const validated = decodeAuthorMcpPackageInput(rawInput);
+      if (Option.isNone(validated)) {
+        return yield* new LibraryRpc.LibraryOperationError({ reason: "source-invalid" });
+      }
+      const authored = buildAuthoredMcpPackageFiles(validated.value);
+      if (!authored.ok) {
+        return yield* new LibraryRpc.LibraryOperationError({ reason: "source-invalid" });
+      }
+      const files: ReadonlyArray<PackageLibrary.LibrarySourceFile> = authored.files.map((entry) => {
+        const bytes = utf8Encoder.encode(entry.contents);
+        return {
+          file: {
+            path: entry.path,
+            size: bytes.byteLength,
+            executable: false,
+            sha256: sha256Digest(bytes),
+          },
+          bytes,
+        };
+      });
+      const mapAuthorError = (error: Parameters<typeof wireError>[0]) =>
+        error._tag === "LibraryPortableInvalidError" || error._tag === "LibraryManifestInvalidError"
+          ? new LibraryRpc.LibraryOperationError({ reason: "source-invalid" })
+          : wireError(error);
+      const inspected = yield* library
+        .inspectFiles({ files })
+        .pipe(Effect.mapError(mapAuthorError));
+      const result = yield* library
+        .importFiles({
+          files,
+          expectedRevisionId: inspected.revision.revisionId,
+          source: { kind: "portable" },
+        })
+        .pipe(Effect.mapError(mapAuthorError));
+      const revision = yield* readRevision(result.revision);
+      return { ...revision, repairedFileCount: result.repairedPaths.length };
     }),
   });
 });

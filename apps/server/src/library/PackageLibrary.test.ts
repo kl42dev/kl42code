@@ -74,7 +74,10 @@ const baseTree = (marker: string): Tree => ({
   "skills/review/SKILL.md": "---\nname: review\n---\nReview the diff.\n",
   "skills/plan/SKILL.md": "---\nname: plan\n---\nWrite a plan.\n",
   "shared/checklist.md": "- read the code\n",
-  "mcp/tracker.json": JSON.stringify({ command: "tracker-mcp", env: ["TRACKER_TOKEN"] }),
+  "mcp/tracker.json": JSON.stringify({
+    command: "tracker-mcp",
+    env: { TRACKER_TOKEN: { secret: "TRACKER_TOKEN" } },
+  }),
   "hooks/on-start.sh": { contents: `#!/bin/sh\ntouch '${marker}'\n`, mode: 0o755 },
   ".env.example": "TRACKER_TOKEN=\n",
   ".git/HEAD": "ref: refs/heads/main\n",
@@ -1190,6 +1193,193 @@ describe("PackageLibrary", () => {
         expect(noRevision._tag).toBe("LibraryRevisionNotFoundError");
         expect(noComponent._tag).toBe("LibraryComponentNotFoundError");
       }).pipe(Effect.provide(libraryLayer)),
+    );
+
+    it.effect(
+      "blocks broker, invalid, missing, and oversized MCP components directly and across dependency closures",
+      () =>
+        Effect.gen(function* () {
+          const library = yield* PackageLibrary.PackageLibrary;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+
+          const pkg = yield* makeSource({
+            "t3-package.json": manifest({
+              packageId: "acme.mcp-safety",
+              components: [
+                {
+                  id: "helper-skill",
+                  kind: "skill",
+                  path: "skills/helper",
+                  dependsOn: ["http-srv"],
+                },
+                { id: "http-srv", kind: "mcp-server", path: "mcp/http.json" },
+                { id: "broker-stdio", kind: "mcp-server", path: "mcp/broker-stdio.json" },
+                { id: "bad-legacy", kind: "mcp-server", path: "mcp/bad-legacy.json" },
+                { id: "missing-def", kind: "mcp-server", path: "mcp/missing" },
+                { id: "huge-def", kind: "mcp-server", path: "mcp/huge.json" },
+                { id: "ok-legacy", kind: "mcp-server", path: "mcp/ok-legacy.json" },
+              ],
+            }),
+            "skills/helper/SKILL.md": "---\nname: helper\n---\nHelper skill.\n",
+            "mcp/http.json": JSON.stringify({
+              type: "http",
+              url: "https://mcp.example.com/v1",
+              auth: "none",
+            }),
+            "mcp/broker-stdio.json": JSON.stringify({
+              type: "stdio",
+              activation: "broker",
+              command: "linear-mcp",
+            }),
+            "mcp/bad-legacy.json": JSON.stringify({
+              command: "tracker-mcp",
+              env: ["TRACKER_TOKEN"],
+            }),
+            "mcp/missing/README.md": "missing t3-mcp.json\n",
+            "mcp/huge.json": JSON.stringify({
+              command: "tracker-mcp",
+              args: ["a".repeat(66_000)],
+            }),
+            "mcp/ok-legacy.json": JSON.stringify({ command: "tracker-mcp" }),
+          });
+          const revId = yield* importSource(pkg.root);
+          const pkgId = "acme.mcp-safety" as LibraryPackageId;
+
+          // Legacy stdio is admitted without blockedMcp.
+          const legacyPreview = yield* library.previewProjectSelection({
+            projectId: projectA,
+            entries: [
+              { packageId: pkgId, revisionId: revId, componentIds: [componentId("ok-legacy")] },
+            ],
+          });
+          expect(legacyPreview.blockedMcp).toBeUndefined();
+          yield* library.applyProjectSelection({
+            projectId: projectA,
+            entries: [
+              { packageId: pkgId, revisionId: revId, componentIds: [componentId("ok-legacy")] },
+            ],
+            expectedGeneration: 0,
+          });
+          expect((yield* library.getProjectSelection({ projectId: projectA })).generation).toBe(1);
+
+          // Selecting a skill that depends on a broker HTTP MCP blocks on closure.
+          const transitiveEntries = [
+            { packageId: pkgId, revisionId: revId, componentIds: [componentId("helper-skill")] },
+          ];
+          const transitivePreview = yield* library.previewProjectSelection({
+            projectId: projectA,
+            entries: transitiveEntries,
+          });
+          expect(transitivePreview.blockedMcp).toEqual([
+            {
+              packageId: pkgId,
+              revisionId: revId,
+              componentId: "http-srv",
+              reason: "broker-required",
+            },
+          ]);
+          const applyFailed = yield* library
+            .applyProjectSelection({
+              projectId: projectA,
+              entries: transitiveEntries,
+              expectedGeneration: 1,
+            })
+            .pipe(Effect.flip);
+          expect(applyFailed).toMatchObject({
+            _tag: "LibrarySelectionConflictError",
+            projectId: projectA,
+            blockedMcp: transitivePreview.blockedMcp,
+          });
+          // Failed commit must leave generation unchanged.
+          expect((yield* library.getProjectSelection({ projectId: projectA })).generation).toBe(1);
+
+          // Selecting all blocked variants reports every distinct reason.
+          const allBlockedPreview = yield* library.previewProjectSelection({
+            projectId: projectB,
+            entries: [
+              {
+                packageId: pkgId,
+                revisionId: revId,
+                componentIds: [
+                  componentId("http-srv"),
+                  componentId("broker-stdio"),
+                  componentId("bad-legacy"),
+                  componentId("missing-def"),
+                  componentId("huge-def"),
+                ],
+              },
+            ],
+          });
+          expect(allBlockedPreview.blockedMcp).toEqual([
+            {
+              packageId: pkgId,
+              revisionId: revId,
+              componentId: "bad-legacy",
+              reason: "definition-invalid",
+            },
+            {
+              packageId: pkgId,
+              revisionId: revId,
+              componentId: "broker-stdio",
+              reason: "broker-required",
+            },
+            {
+              packageId: pkgId,
+              revisionId: revId,
+              componentId: "http-srv",
+              reason: "broker-required",
+            },
+            {
+              packageId: pkgId,
+              revisionId: revId,
+              componentId: "huge-def",
+              reason: "definition-too-large",
+            },
+            {
+              packageId: pkgId,
+              revisionId: revId,
+              componentId: "missing-def",
+              reason: "definition-missing",
+            },
+          ]);
+
+          // Pre-existing saved selection containing a blocked MCP fails closed in resolveProjectSelection.
+          const selectionFile = `${config.stateDir}/library/selections/${sha256Digest(projectA).slice(7)}.json`;
+          const saved = JSON.parse(yield* fileSystem.readFileString(selectionFile));
+          saved.entries = transitiveEntries;
+          yield* fileSystem.writeFileString(selectionFile, JSON.stringify(saved));
+          const resolvedFailure = yield* library
+            .resolveProjectSelection({ projectId: projectA })
+            .pipe(Effect.flip);
+          expect(resolvedFailure).toMatchObject({
+            _tag: "LibrarySelectionConflictError",
+            projectId: projectA,
+            blockedMcp: transitivePreview.blockedMcp,
+          });
+
+          // Corrupting the stored definition blob fails with LibraryRevisionCorruptError, not definition-invalid.
+          const { revision } = yield* library.getRevision({ packageId: pkgId, revisionId: revId });
+          const legacyFile = revision.files.find((file) => file.path === "mcp/ok-legacy.json")!;
+          const digestHex = legacyFile.sha256.slice(7);
+          const blobPath = `${config.stateDir}/library/blobs/sha256/${digestHex.slice(0, 2)}/${digestHex}`;
+          yield* fileSystem.chmod(blobPath, 0o600);
+          yield* fileSystem.writeFileString(blobPath, "corrupted-bytes");
+          const corruptFailure = yield* library
+            .resolveSelectionEntries({
+              entries: [
+                { packageId: pkgId, revisionId: revId, componentIds: [componentId("ok-legacy")] },
+              ],
+            })
+            .pipe(Effect.flip);
+          expect(corruptFailure).toMatchObject({
+            _tag: "LibraryRevisionCorruptError",
+            packageId: pkgId,
+            revisionId: revId,
+            reason: "blob",
+            entryPath: "mcp/ok-legacy.json",
+          });
+        }).pipe(Effect.provide(libraryLayer)),
     );
   });
 });

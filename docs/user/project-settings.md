@@ -375,6 +375,18 @@ separate `-claude` package. Imports are limited to 2047 files and about 7.5 MB s
 transferable, and require `settings.write`. For a branch whose name matches another branch or tag
 prefix, or has more than three slashes, use a commit URL.
 
+### Author portable MCP packages
+
+Under **Author portable MCP package**, you can save a portable remote HTTP (`https://`) or broker
+stdio MCP server definition directly into that environment's Library. Header fields take portable
+secret slot names rather than credential values, and authoring requires `settings.write`.
+
+Authored broker MCP packages are stored as data only in this release and can be inspected,
+transferred between environments, or published to a Connect registry. Broker MCP activation is off
+in this release: selecting a broker MCP package (or a skill that depends on one) is blocked in
+selection previews, project saves, checkout locks, and session launches. Existing legacy stdio MCP
+packages continue to work as before.
+
 ### Pin a checkout's Library in t3.json
 
 A repository can pin its own selection so every checkout of a branch, including new worktrees,
