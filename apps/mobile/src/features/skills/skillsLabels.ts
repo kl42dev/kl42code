@@ -1,12 +1,17 @@
 import type { SkillsTab } from "@t3tools/client-runtime/skillsManager";
 import type {
+  SkillsCopyIdentity,
+  SkillsDetailOperation,
+  SkillsManagerSnapshot,
+  SkillsPinTarget,
   SkillsSourceProgress,
   SkillsSourceStatus,
   SkillsSourceView,
 } from "@t3tools/client-runtime/state/skillsManager";
-import type { useGT } from "gt-react-native";
 
-export type GtFn = ReturnType<typeof useGT>;
+import { formatSkillsError, type GtFn } from "./skillsReasonLabels";
+
+export type { GtFn } from "./skillsReasonLabels";
 
 export const fallbackTag = (raw: string): string =>
   raw.includes(" ") ? raw : raw.replace(/[-_]+/g, " ");
@@ -72,7 +77,6 @@ export function sourceProgressSummary(
     if (progress.inventory?.coverage === "partial-truncated") {
       return gt("Inventory truncated at server limits.");
     }
-    return null;
   }
   if (source.id === "local") {
     if (progress.reason === "indexing") {
@@ -82,55 +86,27 @@ export function sourceProgressSummary(
       return gt("Local index limit reached. Filter by exact package ID or open Package tools.");
     }
     if (progress.mode === "packages") return gt("Package-level Local Library fallback.");
+  }
+  const { reason } = progress;
+  if (
+    !reason ||
+    reason === "ready" ||
+    reason === "held" ||
+    reason === "indexing" ||
+    reason === "index-too-large" ||
+    reason === "partial-no-fs-read" ||
+    reason === "partial-pending" ||
+    reason === "partial-truncated"
+  ) {
     return null;
   }
-  if (progress.reason === "offline") return gt("Connect is offline.");
-  if (progress.reason === "denied") return gt("Access to this Connect space was refused.");
-  if (progress.reason === "incompatible")
-    return gt("This relay returned incomplete skill summary data.");
-  if (progress.reason === "admission-refused")
-    return gt("Too many active spaces are open at once.");
-  return progress.reason ? formatSkillsError(progress.reason, gt) : null;
-}
-
-export function formatSkillsError(reason: string, gt: GtFn): string {
-  switch (reason) {
-    case "offline":
-      return gt("Offline. Check your connection and try again.");
-    case "denied":
-    case "forbidden":
-      return gt("You do not have permission for this action.");
-    case "stale":
-      return gt("The selection or preview expired. Open it again to retry.");
-    case "conflict":
-      return gt("This item changed elsewhere. Refresh and review before trying again.");
-    case "paused-add":
-      return gt("Active prompts are paused. Turn them on in Labs before adding new pins.");
-    case "policy-locked":
-      return gt("Managed policy locks these pins. Only resetting a stored override is allowed.");
-    case "invalid-pins":
-      return gt("Pin list is invalid or exceeds the maximum allowed.");
-    case "reduce-pins":
-      return gt("Existing pins exceed current limits. Remove pins or reset to continue.");
-    case "project-unavailable":
-      return gt("This project is no longer available on the environment.");
-    case "unsupported-driver":
-      return gt("This harness does not support per-driver pin overrides here.");
-    case "settings-unavailable":
-      return gt("Server settings could not be updated right now.");
-    case "target-unavailable":
-      return gt("The target thread or project is unavailable.");
-    case "cursor-expired":
-    case "cursor-invalid":
-    case "snapshot-changed":
-      return gt("Results changed while loading. Refresh to restart from the beginning.");
-    case "unavailable":
-      return gt("This action is currently unavailable.");
-    case "io-error":
-      return gt("Could not read or write the skill file.");
-    default:
-      return fallbackTag(reason);
+  if (reason === "offline") return gt("Connect is offline.");
+  if (reason === "denied") {
+    return source.id === "inventory" || source.id === "local"
+      ? gt("You do not have permission for this source.")
+      : gt("Access to this Connect space was refused.");
   }
+  return formatSkillsError(reason, gt);
 }
 
 export function fileReadStatusLabel(status: string, gt: GtFn): string {
@@ -243,6 +219,10 @@ export function pinScopeLabel(
   return driver ? gt("Harness pins · {driver}", { driver }) : gt("Harness pins");
 }
 
+export function pinTargetLabel(target: SkillsPinTarget, gt: GtFn): string {
+  return pinScopeLabel(target.scope, target.driver, gt);
+}
+
 export function pinSourceLabel(
   source: "thread" | "driver" | "project" | "environment" | "none",
   gt: GtFn,
@@ -258,5 +238,79 @@ export function pinSourceLabel(
       return gt("Environment default");
     case "none":
       return gt("None");
+  }
+}
+
+export function emptyReasonLabel(
+  reason: NonNullable<SkillsManagerSnapshot["emptyReason"]>,
+  query: string,
+  gt: GtFn,
+): string {
+  switch (reason) {
+    case "signed-out":
+      return gt("Sign in to WS Connect to browse Personal and Team skills.");
+    case "loading":
+      return gt("Loading skills…");
+    case "no-match":
+      return query.trim()
+        ? gt("No skills match “{query}” in the loaded results.", { query: query.trim() })
+        : gt("No skills match the current filter.");
+    case "nothing-here":
+      return gt("No skills to show in this view.");
+    case "unavailable":
+      return gt("Skills are unavailable for this target.");
+  }
+}
+
+export function configuredPinStatusLabel(
+  status: "present" | "missing" | "unknown",
+  gt: GtFn,
+): string {
+  switch (status) {
+    case "present":
+      return gt("In inventory");
+    case "missing":
+      return gt("Not in this inventory");
+    case "unknown":
+      return gt("Inventory status unknown");
+  }
+}
+
+export function copyIdentitySummary(identity: SkillsCopyIdentity, gt: GtFn): string {
+  const provenance = badgeLabel(identity.provenance, gt);
+  if (identity.path) return `${provenance} · ${identity.path}`;
+  const shortId = identity.copyId.length > 10 ? identity.copyId.slice(0, 8) : identity.copyId;
+  return `${provenance} · #${shortId}`;
+}
+
+export function detailStatusBannerText(
+  status: "checking" | "stale" | undefined,
+  saveError: "conflict" | undefined,
+  gt: GtFn,
+): string | null {
+  if (saveError === "conflict") {
+    return gt("This file changed elsewhere. Your draft is preserved; reload to compare.");
+  }
+  if (status === "checking") return gt("Rechecking this item against the latest state…");
+  if (status === "stale") {
+    return gt("This item is out of date. Your unsaved edits stay here until you reload or close.");
+  }
+  return null;
+}
+
+export function detailOperationLabel(op: SkillsDetailOperation, gt: GtFn): string {
+  switch (op.kind) {
+    case "row":
+      return gt("Loading skill details");
+    case "pins":
+      return gt("Loading harness pins ({driver})", { driver: op.driver });
+    case "instructions":
+      return gt("Loading T3 instructions");
+    case "checkout":
+      return op.registered ? gt("Inspecting registered checkout") : gt("Inspecting checkout pin");
+    case "pull":
+      return gt("Preparing pull review");
+    case "publish":
+      return gt("Preparing publish review");
   }
 }

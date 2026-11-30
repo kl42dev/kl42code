@@ -1,5 +1,12 @@
-import type { SkillsManagerSnapshot } from "@t3tools/client-runtime/state/skillsManager";
-import type { LibraryBlockedMcpReason, LibraryLockChange } from "@t3tools/contracts/library";
+import type {
+  SkillsManagerSnapshot,
+  SkillsSelectedComponents,
+} from "@t3tools/client-runtime/state/skillsManager";
+import type {
+  LibraryBlockedMcpReason,
+  LibraryComponentKind,
+  LibraryLockChange,
+} from "@t3tools/contracts/library";
 import type { LibraryCheckoutPin } from "@t3tools/contracts/libraryRpc";
 
 import { fallbackTag, type GtFn } from "./skillsLabels";
@@ -35,6 +42,32 @@ export function connectSpaceLabel(
 ): string {
   if (scope === "private") return gt("Personal");
   return teams.find((team) => team.ref.scope === scope)?.displayName ?? fallbackTag(scope);
+}
+
+export function componentKindLabel(kind: LibraryComponentKind, gt: GtFn): string {
+  switch (kind) {
+    case "skill":
+      return gt("Skill");
+    case "agent":
+      return gt("Agent");
+    case "hook":
+      return gt("Hook");
+    case "mcp-server":
+      return gt("MCP server");
+    case "support":
+      return gt("Support");
+  }
+}
+
+export function selectedComponentsLabel(selected: SkillsSelectedComponents, gt: GtFn): string {
+  if (selected.kind === "whole") return gt("Whole package selected for this project.");
+  if (selected.kind === "components") {
+    return gt(
+      "{count, plural, one {{count} component selected for this project.} other {{count} components selected for this project.}}",
+      { count: selected.ids.length },
+    );
+  }
+  return gt("Not selected for this project.");
 }
 
 export function selectionChangeLabel(change: LibraryLockChange["change"], gt: GtFn): string {
