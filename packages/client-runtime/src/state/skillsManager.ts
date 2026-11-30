@@ -359,6 +359,14 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     const frozen = view.suspended && previous?.context === view.context ? previous : undefined;
     const { launch, tab } = view;
     const projectTarget = tab === "environment" ? null : launch.project;
+    const instances = view.visible
+      ? authority.creatableInstances(tab === "environment" ? null : launch.cwd)
+      : [];
+    const createReason =
+      actions.createBlocked() ??
+      authority.createReason() ??
+      (instances.length ? null : "no-providers");
+    const create = skillCapability(createReason);
     const edited = view.visible ? actions.edited() : null;
     const evidence = edited && configuredPins(edited).length ? sources.inventoryEvidence() : null;
     const { teams, ...sourceState } = sources.snapshot();
@@ -414,6 +422,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       toolsTarget,
       controls: reuseUnchanged(previous?.controls, {
         ...controls,
+        createSkill: create,
         changeContext: skillCapability(),
         show: skillCapability(view.visible || view.suspended ? "unavailable" : null),
         hide: skillCapability(view.visible || view.suspended ? null : "hidden"),
@@ -519,18 +528,20 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         frozen?.creatableInstances ??
         reuseUnchanged(
           previous?.creatableInstances,
-          view.visible
-            ? authority
-                .creatableInstances(tab === "environment" ? null : launch.cwd)
-                .map((instance) => ({
-                  ...instance,
-                  create: skillCapability(
-                    actions.createBlocked() ??
-                      (authority.allows("createActivePromptSkill") ? null : "denied"),
-                  ),
-                  pinAfterCreate: actions.files.pinAfterCreate(instance.driver),
-                }))
-            : [],
+          instances.map((instance) => ({
+            ...instance,
+            create,
+            locations: {
+              user: { ...instance.locations.user, create },
+              project: {
+                root: instance.locations.project?.root ?? null,
+                create: skillCapability(
+                  createReason ?? (instance.locations.project ? null : "needs-project"),
+                ),
+              },
+            },
+            pinAfterCreate: actions.files.pinAfterCreate(instance.driver),
+          })),
         ),
       permissions: reuseUnchanged(previous?.permissions, {
         ...authority.permissions(actions.canAct()),

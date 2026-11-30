@@ -80,9 +80,9 @@ type SkillCreationLocation = { readonly root: string };
 const joinSkillPath = (root: string, segment: string) =>
   joinPath(root, segment, isWindowsAbsolutePath(root) ? "\\" : "/");
 
-export function skillCreationPath(location: SkillCreationLocation | null, name: string) {
+export function skillCreationPath(location: { readonly root: string | null } | null, name: string) {
   const slug = activePromptSkillSlug(name);
-  return location && slug ? joinSkillPath(location.root, `${slug}/SKILL.md`) : null;
+  return location?.root && slug ? joinSkillPath(location.root, `${slug}/SKILL.md`) : null;
 }
 
 export type CommandName = keyof Commands;
@@ -291,7 +291,12 @@ export function createSkillsAuthority(
   const allows = (name: CommandName, payload?: unknown, destination?: EnvironmentId) => {
     const { id, launch, visible } = read();
     const target = destination ?? id;
-    if (!visible || (!destination && !launch.inventoryTarget) || disabled(target)) return false;
+    if (
+      !visible ||
+      (!destination && !launch.inventoryTarget && name !== "createActivePromptSkill") ||
+      disabled(target)
+    )
+      return false;
     if (projectCommands.has(name) && (!launch.project || target !== id)) return false;
     if (
       (name === "readThreadInstructions" || name === "setActivePrompts") &&
@@ -429,6 +434,12 @@ export function createSkillsAuthority(
       );
     },
     allows,
+    createReason() {
+      const { config, authorization } = value();
+      const server = authorization?.config ?? config;
+      if (server && !capabilityFor.createActivePromptSkill(server)) return "unsupported" as const;
+      return allows("createActivePromptSkill") ? null : ("denied" as const);
+    },
     checkoutPinReason(input: ReturnType<typeof checkoutInput>) {
       const { config, authorization } = value();
       const server = authorization?.config ?? config;

@@ -23,6 +23,7 @@ const changedTarget = { ok: false, error: "target-changed" } as const;
 const samePin = (a: string, b: string) => activePromptSkillKey(a) === activePromptSkillKey(b);
 type DeletedPin = Extract<SkillsFileReceipt, { kind: "deleted" | "not-deleted" }>["pin"];
 type CreatedPin = Extract<SkillsFileReceipt, { kind: "created" }>["pin"];
+type ReceiptTarget = Pick<SkillsFileReceipt, "target" | "targetLabel" | "name">;
 const fileCommands = {
   create: "createActivePromptSkill",
   save: "writeActivePromptSkill",
@@ -54,9 +55,20 @@ export function createSkillsFileActions({
   targetId: () => SkillsTargetId;
   publishReceipt: (receipt: SkillsFileReceipt) => void;
 }) {
+  function receiptTarget(name: string, personal = false): ReceiptTarget {
+    const { launch, tab } = read();
+    const project = personal || tab === "environment" ? null : launch.project;
+    return {
+      target: targetId(),
+      name,
+      targetLabel: [auth.environmentLabel(), project?.title, project && launch.cwd]
+        .filter(Boolean)
+        .join(" · "),
+    };
+  }
   async function write<A>(
     operation: "create" | "save" | "delete",
-    target: SkillsTargetId,
+    target: ReceiptTarget,
     execute: (signal: AbortSignal, receipt: AbortSignal) => Promise<A>,
   ) {
     let started = false;
@@ -72,14 +84,15 @@ export function createSkillsFileActions({
       operation === "create" ? "create" : undefined,
     );
     if (started && !result.ok && (operation === "create" || result.error !== "conflict"))
-      publishReceipt({ kind: "failed", operation, reason: result.error, target });
+      publishReceipt({ kind: "failed", operation, reason: result.error, ...target });
     return result;
   }
   const pinAfterCreate = (driver: ProviderDriverKind) => {
+    const { tab } = read();
     const scope = pins.current();
-    return scope?.driver && scope.driver !== driver
-      ? skillCapability("unavailable")
-      : pins.edits(scope, blocked()).add;
+    if (!scope || tab === "library" || tab === "connect") return skillCapability("needs-pin-scope");
+    if (scope.driver && scope.driver !== driver) return skillCapability("driver-mismatch");
+    return pins.edits(scope, panel()?.detail.kind === "pins" ? blocked() : null).add;
   };
   async function readInventory(
     row: NonNullable<ReturnType<SkillsSources["row"]>>,
@@ -173,16 +186,16 @@ export function createSkillsFileActions({
       operation: "save" | "delete",
       p: ActionPanel | null,
       value: Detail<"inventory">,
-      target: SkillsTargetId,
+      target: ReceiptTarget,
     ) =>
     (error: unknown): never => {
       if (failure(error) === "conflict") {
-        if (p && panel() === p && target === targetId()) {
+        if (p && panel() === p && target.target === targetId()) {
           p.detail = { ...value, saveError: "conflict" };
           transitionSkillsPanel(p, { kind: "conflict" });
         }
-        publishReceipt({ kind: "conflict", operation, target });
-        if (p && panel() === p && read().visible && target === targetId())
+        publishReceipt({ kind: "conflict", operation, ...target });
+        if (p && panel() === p && read().visible && target.target === targetId())
           sources.retry("inventory");
       }
       throw error;
@@ -192,15 +205,19 @@ export function createSkillsFileActions({
       if (targetIdentity !== targetId()) return changedTarget;
       const { launch, tab, context } = read();
       if (!read().visible) return denied;
-      const identity = targetId();
       const cwd = tab === "environment" ? null : launch.cwd;
       const provider = auth.creatableInstances(cwd).find((p) => p.instanceId === input.instanceId);
-      if (!provider?.roots[input.scope]) return denied;
+      const reason =
+        auth.createReason() ??
+        (!provider ? "no-providers" : !provider.locations[input.scope] ? "needs-project" : null);
+      if (reason || !provider) return { ok: false, error: reason ?? "no-providers" } as const;
+      const captured = receiptTarget(input.name, input.scope === "user");
+      const identity = captured.target;
       const scope = pins.current();
       const capability = pinAfterCreate(provider.driver);
       const target = pinTarget(launch);
       let pin: CreatedPin = { kind: "not-attempted", reason: "not-requested" };
-      const result = await write("create", identity, async (s, receipt) => {
+      const result = await write("create", captured, async (s, receipt) => {
         const created = await auth.call("createActivePromptSkill", { ...input, cwd }, receipt);
         const value = { name: created.name, discovered: created.discovered, pinned: false };
         if (!pinOnCreate) return value;
@@ -232,7 +249,7 @@ export function createSkillsFileActions({
       });
       if (result.ok) {
         const { name, discovered } = result.value;
-        publishReceipt({ kind: "created", target: identity, name, discovered, pin });
+        publishReceipt({ kind: "created", ...captured, name, discovered, pin });
         if (read().visible && read().context === context && identity === targetId())
           sources.retry("inventory");
       }
@@ -244,9 +261,9 @@ export function createSkillsFileActions({
       const value = p?.detail;
       if (!p || value?.kind !== "inventory" || value.saveError || !value.binding?.canEdit)
         return denied;
-      const target = targetId();
       const binding = value.binding;
       const { instanceId, cwd, skillName, fileId, revision } = binding;
+      const target = receiptTarget(skillName);
       const result = await write("save", target, async (_, receipt) => {
         const saved = await auth
           .call(
@@ -270,7 +287,7 @@ export function createSkillsFileActions({
             binding: { ...binding, revision: saved.revision },
           };
       });
-      if (result.ok) publishReceipt({ kind: "saved", target });
+      if (result.ok) publishReceipt({ kind: "saved", ...target });
       return result;
     },
     async deleteFile() {
@@ -287,12 +304,13 @@ export function createSkillsFileActions({
       } = value.binding;
       const scope = pins.current();
       const { context, launch } = read();
-      const identity = targetId();
+      const captured = receiptTarget(skillName);
+      const identity = captured.target;
       const target = pinTarget(launch);
       const hasCatalog =
         auth.value().authorization?.config.environment.capabilities.activePromptsCatalog === true;
       let pin: DeletedPin = { kind: "not-pinned" };
-      const result = await write("delete", identity, async (s, receipt) => {
+      const result = await write("delete", captured, async (s, receipt) => {
         const removed = await auth
           .call(
             "deleteActivePromptSkill",
@@ -305,7 +323,7 @@ export function createSkillsFileActions({
             },
             receipt,
           )
-          .catch(conflict("delete", owner, value, identity));
+          .catch(conflict("delete", owner, value, captured));
         try {
           if (!scope?.stored?.some((name) => samePin(name, skillName))) return removed;
           if (!removed.deleted) {
@@ -344,7 +362,7 @@ export function createSkillsFileActions({
       if (result.ok) {
         publishReceipt({
           kind: result.value.deleted ? "deleted" : "not-deleted",
-          target: identity,
+          ...captured,
           pin,
         });
       }

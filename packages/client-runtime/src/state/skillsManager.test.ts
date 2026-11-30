@@ -1301,7 +1301,10 @@ it("offers only eligible held providers for creation on an older server", () => 
     label: "codex label",
     driver: "codex",
     roots: { project: null, user: ".agents/skills" },
-    locations: { user: { root: "~/.agents/skills" }, project: null },
+    locations: {
+      user: { root: "~/.agents/skills" },
+      project: { root: null, create: { enabled: false } },
+    },
   });
   h.adapter.setContext(context);
   const projectScope = h.adapter.getSnapshot().creatableInstances;
@@ -4154,20 +4157,23 @@ describe("Skills contracts state review", () => {
     expect(signal.aborted).toBe(false);
     await expect(result).resolves.toMatchObject({ ok: true });
     expect(h.names().filter((name) => name === command)).toHaveLength(1);
-    expect(adapter.getSnapshot().fileReceipt).toEqual(
+    const receipt = adapter.getSnapshot().fileReceipt;
+    if (!receiptKind) {
+      expect(receipt).toBeNull();
+      return;
+    }
+    expect(receipt).toMatchObject(
       receiptKind === "saved"
         ? { kind: "saved", target: target.id }
         : receiptKind === "deleted"
           ? { kind: "deleted", target: target.id, pin: { kind: "not-pinned" } }
-          : receiptKind === "created"
-            ? {
-                kind: "created",
-                target: target.id,
-                pin: { kind: "not-attempted", reason: "not-requested" },
-                name: "fresh",
-                discovered: true,
-              }
-            : null,
+          : {
+              kind: "created",
+              target: target.id,
+              pin: { kind: "not-attempted", reason: "not-requested" },
+              name: "fresh",
+              discovered: true,
+            },
     );
   });
 

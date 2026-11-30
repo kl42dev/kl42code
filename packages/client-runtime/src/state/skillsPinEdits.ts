@@ -140,11 +140,13 @@ export function createSkillsPinEdits(
       affordance(p, blocked).edits,
     editError,
     current(): SkillsPinsView | null {
-      const { tab, visible } = read();
+      const { tab, visible, launch } = read();
       if (!visible) return null;
       const detail = panel()?.detail;
       const scope = detail?.kind === "pins" ? detail.scope : tab;
       if (scope === "library" || scope === "connect") return null;
+      if ((scope === "project" && !launch.project) || (scope === "thread" && !launch.thread))
+        return null;
       const base = scopePins(scope);
       return scope === "driver" && detail?.kind === "pins"
         ? { ...detail, inherited: base.inherited, inheritedSource: base.inheritedSource }

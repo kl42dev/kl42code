@@ -178,6 +178,9 @@ export type SkillsUnavailable =
   | "no-public-config"
   | "unselected"
   | "needs-project"
+  | "needs-pin-scope"
+  | "no-providers"
+  | "driver-mismatch"
   | "needs-thread"
   | "needs-detail"
   | "needs-choice"
@@ -302,6 +305,7 @@ export type SkillsControlName =
   | "writeLock"
   | "loadPackageHistory"
   | "saveFile"
+  | "createSkill"
   | "deleteFile"
   | "rereadFile"
   | "retryDetail"
@@ -327,11 +331,15 @@ export type SkillsFileReceipt = (
   | { readonly kind: "deleted" | "not-deleted"; readonly pin: DeletedPin }
   | {
       readonly kind: "created";
-      readonly name: string;
       readonly discovered: boolean;
       readonly pin: CreatedPin;
     }
-) & { readonly target: SkillsTargetId };
+) & { readonly target: SkillsTargetId; readonly name: string; readonly targetLabel: string };
+
+export interface SkillsCreationOption {
+  readonly root: string | null;
+  readonly create: SkillsCapability;
+}
 
 export type SkillsSelectionIntent = "component" | "whole" | "remove-component" | "remove-package";
 export type SkillsSelectedComponents =
@@ -392,8 +400,9 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
     | "nothing-here"
     | "unavailable"
     | null;
-  readonly creatableInstances: readonly (CreatableSkillInstance & {
+  readonly creatableInstances: readonly (Omit<CreatableSkillInstance, "locations"> & {
     readonly create: SkillsCapability;
+    readonly locations: Readonly<Record<"user" | "project", SkillsCreationOption>>;
     readonly pinAfterCreate: SkillsCapability;
   })[];
   readonly permissions: Readonly<

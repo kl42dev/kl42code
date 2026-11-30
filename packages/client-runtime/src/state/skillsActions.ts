@@ -250,6 +250,8 @@ export function createSkillsActions(
     return sources.row(ref) ?? (retained && retained.view.ref === ref ? retained : undefined);
   };
   const pinAffordance = () => {
+    const { tab } = read();
+    if (tab === "library" || tab === "connect") return () => [];
     const scope = edited();
     const names = new Set(scope ? configuredPins(scope).map(activePromptSkillKey) : []);
     const { edits, remove } = pins.affordance(
@@ -369,7 +371,10 @@ export function createSkillsActions(
   function sourceChanged() {
     if (seedTools && read().visible) {
       const connect = read().tab === "connect";
-      if (!(connect ? connectToolsReason() : localToolsReason()))
+      const reason = connect ? connectToolsReason() : localToolsReason();
+      if (reason === "no-public-config" || (reason === "denied" && !auth.value().waiting))
+        seedTools = false;
+      if (!reason)
         openTools(
           connect
             ? { kind: "connect", scope: null, source: null, packageId: null, revisionId: null }
