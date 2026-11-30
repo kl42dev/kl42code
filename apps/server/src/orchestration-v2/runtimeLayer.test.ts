@@ -1885,7 +1885,7 @@ it.effect("ordinary non-rescue turn finalization skips EventSink pending-binding
   }),
 );
 
-it.effect("uses the alternate runtime's exact issuer to settle an admitted Tasks target", () =>
+it.effect("exports rescue alongside the alternate runtime's exact Tasks issuer", () =>
   Effect.gen(function* () {
     const fake = makeExactWorkAdapter(modelSelection.instanceId);
     const instance = { ...providerInstance, orchestrationAdapter: fake.adapter };
@@ -1914,6 +1914,7 @@ it.effect("uses the alternate runtime's exact issuer to settle an admitted Tasks
       const store = yield* ThreadTaskStopStore;
       const stop = yield* ThreadTaskStopService;
       const worker = yield* ThreadTaskStopWorker;
+      const rescue = yield* ContextRescueService.ContextRescueService;
       const auth = yield* AuthSessions.AuthSessionRepository;
       const owner = {
         environmentId: EnvironmentId.make("alternate:environment"),
@@ -1948,6 +1949,15 @@ it.effect("uses the alternate runtime's exact issuer to settle an admitted Tasks
         branch: null,
         worktreePath: null,
       });
+      assert.isNull(
+        yield* rescue.status(
+          { threadId: owner.threadId },
+          {
+            principal: { kind: "human", key: authority.principal },
+            authorize: () => Effect.succeed(true),
+          },
+        ),
+      );
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make("alternate:exact:send"),
