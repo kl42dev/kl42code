@@ -30,6 +30,7 @@ import {
   type ThreadTaskGeneration,
   ThreadTaskKey,
   ThreadTaskRequestId,
+  ThreadTasksError,
   type ThreadTasksPolicy,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -4104,4 +4105,75 @@ it.effect(
       assert.strictEqual(mixAfter.runs.find((r) => r.id === mixAuto.id)?.queueHeld, false);
       assert.strictEqual(mixAfter.runs.find((r) => r.id === mixUnheld.id)?.queueHeld, false);
     }).pipe(Effect.provide(makeTasksStopLayer())),
+);
+
+it.effect(
+  "commits an eventless guarded Stop only once and rolls back its receipt on a failed write",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("thread:guarded-stop");
+      yield* createWatchingThread(threadId, 88);
+      yield* send(threadId, "delegate", "start_immediately");
+      const [run] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert(run?.rootNodeId);
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make("delegate:guarded-stop"),
+        parentThreadId: threadId,
+        parentRunId: run.id,
+        parentNodeId: run.rootNodeId,
+        task: "remote child",
+        driver: ProviderDriverKind.make("codex"),
+        modelSelection,
+        remoteChild: {
+          environmentId: EnvironmentId.make("env:guarded-stop"),
+          threadId: ThreadId.make("thread:remote-child"),
+          label: "Peer",
+          title: "Child",
+        },
+      });
+
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const commandId = CommandId.make("stop:guarded-mixed");
+      const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+      const writeError = new ThreadTasksError({ reason: "unavailable" });
+      let writes = 0;
+      const capture = (plan: Orchestrator.RemoteComposerStopPlan) => {
+        assert.equal(plan.kind, "mixed");
+        return Effect.succeed(
+          Effect.sync(() => {
+            writes += 1;
+          }),
+        );
+      };
+      const failed = yield* Effect.exit(
+        orchestrator.dispatchGuardedRemoteComposerStop({
+          threadId,
+          commandId,
+          capture: () => Effect.succeed(Effect.fail(writeError)),
+        }),
+      );
+      assert(Exit.isFailure(failed));
+      assert(Option.isNone(yield* receipts.getByCommandId(commandId)));
+
+      const dispatch = orchestrator.dispatchGuardedRemoteComposerStop({
+        threadId,
+        commandId,
+        capture,
+      });
+      assert.equal((yield* dispatch).sequence, sequence);
+      assert.equal((yield* dispatch).sequence, sequence);
+      assert.equal(writes, 1);
+      assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+
+      const legacy = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "thread.stop",
+          threadId,
+          commandId,
+        }),
+      );
+      assert(Exit.isFailure(legacy));
+    }).pipe(Effect.provide(layerTest), Effect.provide(NodeServices.layer)),
 );

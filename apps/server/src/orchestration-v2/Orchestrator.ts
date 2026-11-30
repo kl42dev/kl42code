@@ -651,6 +651,121 @@ class NativeDelegateAlreadySettledRollback {
   }
 }
 
+const guardedRemoteStopCommand = "thread.stop.remote-composer";
+export const MAX_REMOTE_COMPOSER_STOP_TARGETS = 8;
+
+export type RemoteComposerStopBinding = {
+  readonly taskId: NodeId;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+};
+
+export type RemoteComposerStopPlan =
+  | { readonly kind: "empty" | "mixed" | "cohort_exceeded" }
+  | {
+      readonly kind: "remote";
+      readonly targets: ReadonlyArray<{
+        readonly taskId: NodeId;
+        readonly binding?: RemoteComposerStopBinding;
+      }>;
+    };
+
+export const remoteTaskOwesStop = (task: OrchestrationV2Subagent): boolean =>
+  task.result !== null &&
+  task.remoteChild !== undefined &&
+  (task.remoteChild.stoppedThere === false ||
+    ((task.status === "cancelled" || task.status === "interrupted") &&
+      task.remoteChild.stoppedThere !== true));
+
+const hasRemoteStopDebt = (
+  tasks: ReadonlyArray<OrchestrationV2Subagent>,
+  child: Pick<OrchestrationV2RemoteTaskChild, "environmentId" | "threadId">,
+) =>
+  tasks.some(
+    (task) =>
+      task.remoteChild?.environmentId === child.environmentId &&
+      task.remoteChild.threadId === child.threadId &&
+      remoteTaskOwesStop(task),
+  );
+
+function planRemoteComposerStop(
+  projection: Pick<
+    OrchestrationV2ThreadProjection,
+    "thread" | "runs" | "subagents" | "turnItems" | "providerThreads"
+  >,
+  restartPending: boolean,
+): RemoteComposerStopPlan {
+  const tasks = projection.subagents.filter((task) => task.origin === "app_owned");
+  if (
+    tasks.some(
+      (task) =>
+        task.remoteChild === undefined && task.childThreadId !== null && task.result === null,
+    )
+  ) {
+    return { kind: "mixed" };
+  }
+  const remote = tasks.flatMap((task) =>
+    task.remoteChild === undefined ? [] : [{ task, child: task.remoteChild }],
+  );
+  const unfinished = remote.filter(({ task }) => task.result === null);
+  if (unfinished.length === 0) return { kind: "empty" };
+  const remoteIds = new Set(remote.map(({ task }) => task.id));
+  if (
+    projection.runs.some(
+      (run) =>
+        run.status === "preparing" ||
+        run.status === "starting" ||
+        run.status === "running" ||
+        run.status === "queued",
+    ) ||
+    projection.subagents.some(
+      (task) => task.origin === "provider_native" && isOrchestrationV2WorkActive(task.status),
+    ) ||
+    projection.thread.limitRecovery?.autoResume === true ||
+    restartPending ||
+    projection.turnItems.some(
+      (item) => item.type === "link_request" && item.linkStatus === "pending",
+    ) ||
+    derivePendingBackgroundWork({
+      latestRun: projection.runs.findLast((run) => run.status !== "queued"),
+      runs: projection.runs,
+      activeProviderThreadId: projection.thread.activeProviderThreadId,
+      providerThreads: projection.providerThreads,
+      pullRequests: projection.thread.pullRequests,
+      turnItems: projection.turnItems.filter(
+        (item) =>
+          !(
+            item.type === "subagent" &&
+            item.origin === "app_owned" &&
+            (item.remoteChild !== undefined || remoteIds.has(item.subagentId))
+          ),
+      ),
+    }).length > 0
+  )
+    return { kind: "mixed" };
+
+  if (unfinished.length > MAX_REMOTE_COMPOSER_STOP_TARGETS) return { kind: "cohort_exceeded" };
+  return {
+    kind: "remote",
+    targets: unfinished
+      .toSorted((a, b) => (a.task.id < b.task.id ? -1 : 1))
+      .map(({ task, child }) => ({
+        taskId: task.id,
+        ...(child.runId !== undefined && !hasRemoteStopDebt(tasks, child)
+          ? {
+              binding: {
+                taskId: task.id,
+                environmentId: child.environmentId,
+                threadId: child.threadId,
+                runId: child.runId,
+              },
+            }
+          : {}),
+      })),
+  };
+}
+
 export interface OrchestratorV2Shape {
   readonly commitProtectedSteer: (
     threadId: ThreadId,
@@ -664,6 +779,14 @@ export interface OrchestratorV2Shape {
   readonly commitThreadTaskStopPlan: <Receipt, E>(
     input: CommitThreadTaskStopPlanInput<Receipt, E>,
   ) => Effect.Effect<CommitThreadTaskStopPlanResult<Receipt>, E | OrchestratorV2Error>;
+  readonly dispatchGuardedRemoteComposerStop: (input: {
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+    readonly capture: (
+      plan: RemoteComposerStopPlan,
+      thread: OrchestrationV2AppThread,
+    ) => Effect.Effect<Effect.Effect<void, ThreadTasksError>, ThreadTasksError>;
+  }) => Effect.Effect<{ readonly sequence: number }, OrchestratorV2Error | ThreadTasksError>;
   readonly executeLocalDelegateStop: <E>(
     input: ExecuteLocalDelegateStopInput<E>,
   ) => Effect.Effect<ExecuteLocalDelegateStopResult, E | OrchestratorV2Error>;
@@ -16933,6 +17056,63 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  const dispatchGuardedRemoteComposerStop: OrchestratorV2Shape["dispatchGuardedRemoteComposerStop"] =
+    Effect.fn("Orchestrator.dispatchGuardedRemoteComposerStop")(function* ({
+      threadId,
+      commandId,
+      capture,
+    }) {
+      const failed = (cause: unknown) =>
+        new OrchestratorDispatchError({ commandId, commandType: guardedRemoteStopCommand, cause });
+      yield* Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": threadId });
+      return yield* threadDispatch.withLock(
+        threadId,
+        Effect.gen(function* () {
+          const receipt = yield* commandReceipts
+            .getByCommandId(commandId)
+            .pipe(Effect.mapError(failed));
+          const replay = (value: CommandReceiptV2) =>
+            value.threadId === threadId &&
+            value.commandType === guardedRemoteStopCommand &&
+            value.status === "accepted"
+              ? Effect.succeed({ sequence: value.resultSequence })
+              : Effect.fail(failed("Conflicting command receipt."));
+          if (Option.isSome(receipt)) return yield* replay(receipt.value);
+
+          const projection = yield* projectionStore
+            .getThreadRecords(threadId, ["runs", "providerThreads", "turnItems", "subagents"], {
+              turnItemTypes: ["command_execution", "dynamic_tool", "subagent", "link_request"],
+              turnItemStatuses: ["pending", "running", "waiting"],
+            })
+            .pipe(Effect.mapError(failed));
+          if (projection.thread.deletedAt !== null) return yield* failed("Parent unavailable.");
+          const restartPending =
+            projection.subagents.some(
+              (task) => task.remoteChild !== undefined && task.result === null,
+            ) &&
+            (yield* Effect.forEach(projection.runs, awaitsRestartContinuation).pipe(
+              Effect.mapError(failed),
+            )).some(Boolean);
+          const writeComposerStop = yield* capture(
+            planRemoteComposerStop(projection, restartPending),
+            projection.thread,
+          );
+          const result = yield* eventSink
+            .commitCommand({
+              threadId,
+              commandId,
+              commandType: guardedRemoteStopCommand,
+              acceptedAt: yield* DateTime.now,
+              events: [],
+              effects: [],
+              writeComposerStop,
+            })
+            .pipe(Effect.mapError(failed));
+          return yield* replay(result.receipt);
+        }),
+      );
+    });
+
   const dispatchThreadStop = Effect.fn("Orchestrator.dispatchThreadStop")(function* (
     command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.stop" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -18931,6 +19111,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: OrchestrationV2ServerCommand,
     receipt: CommandReceiptV2,
   ) {
+    if (receipt.commandType === guardedRemoteStopCommand) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Conflicting command receipt.",
+      });
+    }
     if (receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,
@@ -22139,6 +22326,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
     dispatch: dispatchWithReceipt,
+    dispatchGuardedRemoteComposerStop,
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,
