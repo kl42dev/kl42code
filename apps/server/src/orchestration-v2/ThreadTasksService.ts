@@ -1631,16 +1631,13 @@ const make = Effect.gen(function* () {
       }
     }
 
-    // 9. Open completion cohorts with outstanding obligations and no materialized wake
+    // 9. Open completion cohorts with outstanding obligations. A cohort whose wake is already a
+    // queued message shows that row only, but Stop all must still close the cohort itself.
     for (const run of activeWork.runs) {
       const cohort = run.delegatedCompletion;
       if (cohort?.disposition !== "open") continue;
-      if (
-        cohort.delivery !== null &&
-        materializedDeliveryMessageIds.has(cohort.delivery.messageId)
-      ) {
-        continue;
-      }
+      const hasMaterializedWake =
+        cohort.delivery !== null && materializedDeliveryMessageIds.has(cohort.delivery.messageId);
       const members = completionCohortMembers(activeWork.subagents, run.id);
       if (members.length === 0) continue;
 
@@ -1671,6 +1668,7 @@ const make = Effect.gen(function* () {
         }),
         fence,
       });
+      if (hasMaterializedWake) continue;
       const wakeRow: ThreadTasksRowV1 = {
         key,
         kind: "completionWake",

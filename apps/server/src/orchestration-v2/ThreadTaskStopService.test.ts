@@ -2337,6 +2337,117 @@ describe("ThreadTaskStopService integration", () => {
     }).pipe(Effect.provide(makeIntegrationHarness({ useLiveTasks: true }))),
   );
 
+  it.effect("closes a completion cohort whose first wake is already queued", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const tasks = yield* ThreadTasksService;
+      const stop = yield* ThreadTaskStopService;
+      const now = yield* DateTime.now;
+      const tid = ThreadId.make("thread:queued-wake-completion-cohort");
+      const owner = { environmentId: envId, threadId: tid };
+      const actions = { enabled: Effect.succeed(true), changes: Stream.empty };
+      yield* createThread(tid);
+      yield* sendMessage(tid, "delegate two tasks", "start_immediately");
+      const [run] = (yield* orchestrator.getThreadProjection(tid)).runs;
+      assert(run?.rootNodeId);
+      for (const name of ["first", "second"]) {
+        yield* orchestrator.dispatch({
+          type: "delegated_task.remote.request",
+          commandId: CommandId.make(`delegate:queued-wake:${name}`),
+          parentThreadId: tid,
+          parentRunId: run.id,
+          parentNodeId: run.rootNodeId,
+          task: name,
+          title: name,
+          driver: ProviderDriverKind.make("codex"),
+          completionWake: "always",
+          modelSelection,
+          remoteChild: {
+            environmentId: EnvironmentId.make("env:queued-wake-peer"),
+            threadId: ThreadId.make(`thread:queued-wake-child:${name}`),
+            label: "Test peer",
+            title: name,
+          },
+        });
+      }
+      const [first, second] = (yield* orchestrator.getThreadProjection(tid)).subagents;
+      assert(first && second);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:queued-wake:parent-running"),
+            type: "run.updated",
+            threadId: tid,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...run, status: "running", startedAt: now },
+          },
+        ],
+      });
+      const complete = (taskId: NodeId) =>
+        orchestrator.dispatch({
+          type: "delegated_task.remote.complete",
+          commandId: CommandId.make(`delegate:queued-wake:complete:${taskId}`),
+          parentThreadId: tid,
+          taskId,
+          status: "completed",
+          result: "Finished",
+          stoppedThere: "ran-out",
+        });
+      yield* complete(first.id);
+      const delivery = (yield* orchestrator.getThreadProjection(tid)).runs[0]?.delegatedCompletion
+        ?.delivery;
+      assert(delivery);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("delegate:queued-wake:materialize"),
+        threadId: tid,
+        messageId: delivery.messageId,
+        text: "first completed",
+        attachments: [],
+        modelSelection,
+        delegatedCompletion: {
+          parentRunId: run.id,
+          generation: delivery.generation,
+          taskIds: [...delivery.taskIds],
+        },
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+
+      const cut = yield* tasks.readSnapshot({ owner, authority: defaultAuthority, actions });
+      assert(cut.stopAll);
+      const result = yield* stop.apply({
+        owner,
+        authority: defaultAuthority,
+        request: {
+          threadId: tid,
+          requestId: uuid(2412),
+          selection: { kind: "all", actionSetStamp: cut.stopAll.actionSetStamp },
+        },
+      });
+      assert.strictEqual(result.receipt.totals.refused, 0);
+      const stopped = yield* orchestrator.getThreadProjection(tid);
+      const stoppedCohort = stopped.runs.find((entry) => entry.id === run.id)?.delegatedCompletion;
+      assert.strictEqual(stoppedCohort?.disposition, "stopped");
+      const after = yield* tasks.readSnapshot({ owner, authority: defaultAuthority, actions });
+      assert.notInclude(
+        after.rows.map((row) => row.kind),
+        "completionWake",
+      );
+
+      yield* complete(second.id);
+      const finished = yield* orchestrator.getThreadProjection(tid);
+      assert.lengthOf(finished.runs, stopped.runs.length);
+      assert.deepEqual(
+        finished.runs.find((entry) => entry.id === run.id)?.delegatedCompletion,
+        stoppedCohort,
+      );
+    }).pipe(Effect.provide(makeIntegrationHarness({ useLiveTasks: true }))),
+  );
+
   it.effect("returns unsupported without writing a receipt when ThreadTasksService is absent", () =>
     Effect.gen(function* () {
       const taskStop = yield* ThreadTaskStopService;
