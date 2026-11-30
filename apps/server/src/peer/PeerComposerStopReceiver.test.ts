@@ -1,8 +1,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthOrchestrationReadScope,
+  AuthOrchestrationOperateScope,
+  AuthSessionId,
   CommandId,
   EnvironmentId,
   EnvironmentHttpApi,
@@ -21,18 +24,20 @@ import {
   ThreadTaskRequestId,
   ThreadTasksError,
   type AuthMcpClientAccess,
-  type AuthSessionId,
   type RuntimeMode,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { assert, it } from "@effect/vitest";
+import * as Context from "effect/Context";
+import * as Queue from "effect/Queue";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Etag from "effect/http/Etag";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Layer from "effect/Layer";
@@ -44,6 +49,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as TeamHostAccess from "../cloud/TeamHostAccess.ts";
 import * as ServerConfig from "../config.ts";
@@ -66,7 +72,14 @@ import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderRepl
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import { ThreadTaskStopStore } from "../orchestration-v2/ThreadTaskStopStore.ts";
+import {
+  ThreadTaskStopStore,
+  composerStopOperationId,
+} from "../orchestration-v2/ThreadTaskStopStore.ts";
+import * as ComposerWorker from "../orchestration-v2/RemoteComposerStopWorker.ts";
+import * as ComposerService from "../orchestration-v2/RemoteComposerStopService.ts";
+import * as StopLane from "../orchestration-v2/ThreadTaskStopService.ts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as ApplicationEvents from "../persistence/OrchestrationEventStore.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -81,7 +94,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as LinkThreadHttp from "./linkThreadHttp.ts";
 import * as Receiver from "./PeerComposerStopReceiver.ts";
-import { descriptorOf } from "./PeerLinks.testkit.ts";
+import { descriptorOf, layerLinkingEnvironment } from "./PeerLinks.testkit.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
 
 const destinationId = EnvironmentId.make("receiver-environment");
@@ -835,7 +848,7 @@ it.effect(
         { expiresAt: undefined },
         { expiresAt: input.issuedAt - 1 },
         { expiresAt: input.expiresAt + 1 },
-        { issuedAt: input.issuedAt + 5_001 },
+        { issuedAt: input.issuedAt + 30_001, expiresAt: input.issuedAt + 30_001 },
       ]) {
         assert.deepEqual(
           yield* t.call(postRoute, { ...input, ...window }),
@@ -846,13 +859,20 @@ it.effect(
         yield* t.call(postRoute, { ...input, issuedAt: -1 }),
         refused(400, "invalid_request"),
       );
-      const expired = input.issuedAt - 5_001;
+      const expired = input.issuedAt - 30_001;
       assert.deepEqual(
         yield* t.call(postRoute, { ...input, issuedAt: expired, expiresAt: expired }),
         refused(400, "expired_window"),
       );
       assert.equal(yield* t.countReceipts, 0);
-      assert.deepEqual(yield* t.call(postRoute, input), confirmed("cancelled"));
+      assert.deepEqual(
+        yield* t.call(postRoute, {
+          ...input,
+          issuedAt: input.issuedAt + 30_000,
+          expiresAt: input.issuedAt + 50_000,
+        }),
+        confirmed("cancelled"),
+      );
     }).pipe(Effect.provide(fixtureLayer())),
 );
 
@@ -1663,6 +1683,23 @@ it.effect("returns non-confirming ended evidence for a previously cancelled queu
   }).pipe(Effect.provide(fixtureLayer())),
 );
 
+const protectQueueSlot = Effect.fn("ComposerStopTest.protectQueueSlot")(function* (
+  t: Effect.Success<typeof setup>,
+  childThreadId: ThreadId,
+  queued: Effect.Success<ReturnType<Effect.Success<typeof setup>["followUp"]>>,
+) {
+  if (queued.event.type !== "run.created") return assert.fail("expected a queue entry");
+  const { id: runId, userMessageId, activeAttemptId, rootNodeId } = queued.event.payload;
+  yield* t.sql`
+    INSERT INTO orchestration_v2_pi_durable_protected_steers
+      (effect_id, thread_id, message_id, source_effect_id, text, follow_run_id,
+        follow_attempt_id, follow_root_node_id, queue_ordinal, promoted, stop_sequence)
+    VALUES ('fixture-slot', ${childThreadId}, ${userMessageId}, 'fixture-source',
+      'held', ${runId}, ${activeAttemptId}, ${rootNodeId}, 1, 1, 0)
+  `;
+  return runId;
+});
+
 it.effect.each(["record", "revoke"] as const)(
   "handles a Pi Durable slot miss and %s on the refusal writer",
   (race) =>
@@ -1682,16 +1719,8 @@ it.effect.each(["record", "revoke"] as const)(
       yield* Effect.gen(function* () {
         const t = yield* setup;
         const { childThreadId } = yield* t.birth(`occupied:${race}`);
-        const queued = (yield* t.followUp(childThreadId, `occupied-queue:${race}`)).event;
-        if (queued.type !== "run.created") return assert.fail("expected a queue entry");
-        const { id: runId, userMessageId, activeAttemptId, rootNodeId } = queued.payload;
-        yield* t.sql`
-        INSERT INTO orchestration_v2_pi_durable_protected_steers
-          (effect_id, thread_id, message_id, source_effect_id, text, follow_run_id,
-            follow_attempt_id, follow_root_node_id, queue_ordinal, promoted, stop_sequence)
-        VALUES ('fixture-slot', ${childThreadId}, ${userMessageId}, 'fixture-source',
-          'held', ${runId}, ${activeAttemptId}, ${rootNodeId}, 1, 1, 0)
-      `;
+        const queued = yield* t.followUp(childThreadId, `occupied-queue:${race}`);
+        const runId = yield* protectQueueSlot(t, childThreadId, queued);
         const input = yield* t.makePost(childThreadId, runId);
         const posted = yield* t.call(postRoute, input).pipe(Effect.forkScoped);
         yield* Deferred.await(fallback);
@@ -1712,4 +1741,661 @@ it.effect.each(["record", "revoke"] as const)(
         assert.equal(yield* t.countReceipts, race === "revoke" ? 0 : 1);
       }).pipe(Effect.provide(fixtureLayer({ wrapEventSink })));
     }),
+);
+
+const composerGate = Layer.succeed(ServerEnvironment.PeerComposerStopGate, {
+  enabled: Effect.succeed(true),
+});
+
+const serveComposerLoopback = Effect.fn("ComposerStopTest.serveLoopback")(function* (options?: {
+  readonly withoutCapability?: boolean;
+  readonly beforeRequest?: (
+    url: string,
+  ) => Effect.Effect<HttpServerResponse.HttpServerResponse | undefined>;
+  readonly beforeReply?: (
+    url: string,
+    response: HttpServerResponse.HttpServerResponse,
+  ) => Effect.Effect<void>;
+}) {
+  const router = Layer.merge(
+    LinkThreadHttp.layerDelegatedStop.pipe(Layer.provide(Receiver.layer)),
+    HttpApiBuilder.layer(
+      HttpApi.make(EnvironmentHttpApi.identifier).add(EnvironmentHttpApi.groups.metadata),
+    ).pipe(
+      Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
+      Layer.provide(
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed(descriptorOf(destinationId, "Receiver")),
+        }),
+      ),
+      Layer.provide(Layer.mock(TeamHostAccess.TeamHostAccess)({ available: false })),
+    ),
+  ).pipe(
+    Layer.provide(
+      HttpRouter.middleware(
+        (httpEffect) =>
+          Effect.gen(function* () {
+            const { url } = yield* HttpServerRequest.HttpServerRequest;
+            const substitute = yield* options?.beforeRequest?.(url) ?? Effect.undefined;
+            if (substitute !== undefined) return substitute;
+            const response = yield* httpEffect;
+            yield* options?.beforeReply?.(url, response) ?? Effect.void;
+            return response;
+          }),
+        { global: true },
+      ),
+    ),
+    Layer.provideMerge(composerGate),
+    Layer.provideMerge(
+      Layer.succeed(Startup.ServerRuntimeStartup, {
+        isCommandReady: Effect.succeed(options?.withoutCapability !== true),
+        awaitCommandReady: Effect.void,
+        markHttpListening: Effect.void,
+        enqueueCommand: (effect) => effect,
+      }),
+    ),
+  );
+  const running = yield* Layer.build(
+    HttpRouter.serve(router, {
+      disableListenLog: true,
+      disableLogger: true,
+    }).pipe(Layer.provideMerge(Layer.fresh(NodeHttpServer.layerTest))),
+  );
+  return HttpServer.formatAddress(Context.get(running, HttpServer.HttpServer).address).replace(
+    "http://localhost",
+    "http://127.0.0.1",
+  );
+});
+
+const senderFixture = Effect.fn("ComposerStopTest.sender")(function* (
+  wrapFetch?: (nativeFetch: typeof fetch) => typeof fetch,
+) {
+  const db = Layer.fresh(Sqlite.layerMemory);
+  const settings = ServerSettings.layerTest({ linkedEnvironmentsEnabled: true }).pipe(Layer.orDie);
+  const fetchLayer =
+    wrapFetch === undefined
+      ? FetchHttpClient.layer
+      : FetchHttpClient.layer.pipe(
+          Layer.provide(
+            Layer.succeed(FetchHttpClient.Fetch, wrapFetch(yield* FetchHttpClient.Fetch)),
+          ),
+        );
+  const runtime = yield* Layer.build(
+    Layer.mergeAll(ComposerService.layer, Layer.fresh(StopLane.layerWorker)).pipe(
+      Layer.provideMerge(ComposerWorker.layer),
+      Layer.provideMerge(composerGate),
+      Layer.provideMerge(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "composer-stop-sender" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          { databaseLayer: db, serverSettingsLayer: settings, runEffectWorker: false },
+        ),
+      ),
+      Layer.provideMerge(
+        layerLinkingEnvironment(
+          descriptorOf(parentEnvironmentId, "Sender"),
+          ServerSecretStore.layer,
+          db,
+          settings,
+          fetchLayer,
+        ),
+      ),
+      Layer.provideMerge(fetchLayer),
+      Layer.provide(
+        Layer.mock(SessionStore.SessionStore)({
+          cookieName: "composer-sender-fixture",
+          legacyCookieName: undefined,
+          streamChanges: Stream.empty,
+        }),
+      ),
+    ),
+  );
+  const dbClient = Context.get(runtime, SqlClient.SqlClient);
+  const secrets = Context.get(runtime, ServerSecretStore.ServerSecretStore);
+  const auth = Context.get(runtime, AuthSessions.AuthSessionRepository);
+  const orchestrator = Context.get(runtime, Orchestrator.OrchestratorV2);
+  const sink = Context.get(runtime, EventSink.EventSinkV2);
+  const store = Context.get(runtime, ThreadTaskStopStore);
+  const service = Context.get(runtime, ComposerService.RemoteComposerStopService);
+  const lane = Context.get(runtime, StopLane.ThreadTaskStopWorker);
+  const scope = yield* Effect.scope;
+
+  const link = Effect.fn("ComposerStopTest.link")(function* (
+    remoteEnvironmentId: EnvironmentId,
+    url: string,
+    token: string,
+  ) {
+    const key = `fixture-link-${remoteEnvironmentId}`;
+    yield* secrets.set(key, new TextEncoder().encode(token));
+    const now = yield* DateTime.now;
+    const expires = DateTime.formatIso(DateTime.add(now, { days: 1 }));
+    yield* dbClient`
+      INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access, linked_at, expires_at, fenced)
+      VALUES (${remoteEnvironmentId}, ${key}, 'Receiver', ${encodeBody([url])}, 'full-access', ${DateTime.formatIso(now)}, ${expires}, 1)
+    `;
+  });
+
+  const session = Effect.fn("ComposerStopTest.session")(function* (name: string) {
+    const value = {
+      sessionId: AuthSessionId.make(name),
+      subject: "one-time-token",
+      method: "bearer-access-token" as const,
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    };
+    const now = yield* DateTime.now;
+    yield* auth.create({
+      ...value,
+      issuedAt: now,
+      expiresAt: DateTime.add(now, { hours: 1 }),
+      client: {
+        label: null,
+        ipAddress: null,
+        userAgent: null,
+        deviceType: "desktop",
+        os: null,
+        browser: null,
+      },
+    });
+    return value;
+  });
+
+  const parent = Effect.fn("ComposerStopTest.parent")(function* (
+    children: ReadonlyArray<{
+      environmentId?: EnvironmentId;
+      threadId: ThreadId;
+      runId: RunId;
+    }>,
+    runtimeMode: RuntimeMode = "full-access",
+  ) {
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create:remote-composer-parent"),
+      threadId: parentThreadId,
+      projectId,
+      title: "Parent",
+      modelSelection: { instanceId, model: "gpt-5" },
+      runtimeMode,
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+      initialMessage: {
+        messageId: MessageId.make("parent-message"),
+        text: "Delegate",
+        attachments: [],
+      },
+    });
+    const [run] = (yield* orchestrator.getThreadProjection(parentThreadId)).runs;
+    assert(run?.rootNodeId);
+    for (const [i, child] of children.entries()) {
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make(`remote-delegate:${i}`),
+        parentThreadId,
+        parentRunId: run.id,
+        parentNodeId: run.rootNodeId,
+        task: `Child ${i}`,
+        driver: ProviderDriverKind.make("codex"),
+        modelSelection: { instanceId, model: "gpt-5" },
+        completionWake: "always",
+        remoteChild: {
+          environmentId: child.environmentId ?? destinationId,
+          threadId: child.threadId,
+          runId: child.runId,
+          title: "Child",
+          label: "Receiver",
+        },
+      });
+    }
+    const now = yield* DateTime.now;
+    yield* sink.write({
+      events: [
+        {
+          type: "run.updated",
+          id: EventId.make("event:parent-completed"),
+          threadId: parentThreadId,
+          runId: run.id,
+          occurredAt: now,
+          payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+        },
+      ],
+    });
+  });
+
+  return {
+    link,
+    session,
+    parent,
+    service,
+    store,
+    orchestrator,
+    auth,
+    dbClient,
+    runNext: lane.runIn!(scope),
+    runOnce: lane.runOnce,
+  };
+});
+
+const guarded = (suffix: string) => ({
+  commandId: CommandId.make(`guarded:${suffix}`),
+  threadId: parentThreadId,
+  type: "thread.stop" as const,
+  remoteStopMode: "guarded" as const,
+});
+
+it.effect("guards two remote children over loopback and settles each owner's subscription", () =>
+  Effect.gen(function* () {
+    const t = yield* setup;
+    const arrived = yield* Queue.unbounded<void>();
+    const release = yield* Deferred.make<void>();
+    const url = yield* serveComposerLoopback({
+      beforeReply: (path) =>
+        path !== postRoute
+          ? Effect.void
+          : Queue.offer(arrived, undefined).pipe(Effect.andThen(Deferred.await(release))),
+    });
+    yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+    const a = yield* t.birth("first-remote-child");
+    const b = yield* t.birth("second-remote-child");
+    const firstRun = runIdOf(a.birth);
+    const secondRun = runIdOf(yield* t.followUp(b.childThreadId, "second-queued"));
+    const sender = yield* senderFixture();
+    yield* sender.link(destinationId, url, t.peer.token);
+    yield* sender.parent([
+      { threadId: a.childThreadId, runId: firstRun },
+      { threadId: b.childThreadId, runId: secondRun },
+    ]);
+    const first = yield* sender.session("ordinary-first");
+    const second = yield* sender.session("ordinary-second");
+    const firstPress = guarded("first");
+    const secondPress = guarded("second");
+    yield* sender.service.dispatch(firstPress, first);
+    const subscribe = (input: ReturnType<typeof guarded>, session: typeof first) =>
+      Effect.forkScoped(sender.service.subscribe(input, session).pipe(Stream.runCollect), {
+        startImmediately: true,
+      });
+    const firstFeed = yield* subscribe(firstPress, first);
+    assert.equal(
+      (yield* sender.service.subscribe(firstPress, second).pipe(Stream.runCollect)).length,
+      1,
+    );
+    for (let i = 0; i < 2; i++) assert.isTrue(yield* sender.runNext);
+    const holdUntilResponse = (feedback: typeof firstFeed) =>
+      Effect.raceFirst(
+        Queue.take(arrived),
+        Fiber.join(feedback).pipe(
+          Effect.flatMap((frames) =>
+            Effect.die(new Error(`Feedback settled before POST arrived: ${encodeBody(frames)}`)),
+          ),
+        ),
+      );
+    yield* holdUntilResponse(firstFeed);
+    yield* holdUntilResponse(firstFeed);
+    assert.equal((yield* t.currentRun(a.childThreadId, firstRun))?.status, "interrupted");
+    assert.equal((yield* t.currentRun(b.childThreadId, secondRun))?.status, "cancelled");
+    yield* sender.service.dispatch(secondPress, second);
+    const secondFeed = yield* subscribe(secondPress, second);
+    for (let i = 0; i < 2; i++) assert.isTrue(yield* sender.runNext);
+    yield* holdUntilResponse(secondFeed);
+    yield* holdUntilResponse(secondFeed);
+
+    const before = yield* sender.orchestrator.getThreadProjection(parentThreadId);
+    const followers = yield* Effect.forEach(before.subagents, (task) =>
+      Effect.forkScoped(
+        sender.orchestrator.dispatch({
+          type: "delegated_task.remote.complete",
+          commandId: CommandId.make(`follow:${task.id}`),
+          parentThreadId,
+          taskId: task.id,
+          status: "cancelled",
+          result: "Child cancelled",
+          stoppedThere: "ran-out",
+        }),
+        { startImmediately: true },
+      ),
+    );
+    assert.deepEqual(
+      followers.map((fiber) => fiber.pollUnsafe()),
+      [undefined, undefined],
+    );
+    yield* Deferred.succeed(release, undefined);
+    const firstResult = (yield* Fiber.join(firstFeed)).at(-1);
+    const secondResult = (yield* Fiber.join(secondFeed)).at(-1);
+    assert.equal(firstResult?.presentationState, "confirmed");
+    assert.deepEqual(
+      firstResult?.audience === "ordinary" &&
+        firstResult.entries.map(({ reason }) => reason).toSorted(),
+      ["cancelled", "removed"],
+    );
+    assert.equal(secondResult?.presentationState, "unverified");
+    assert.deepEqual(
+      secondResult?.audience === "ordinary" && secondResult.entries.map(({ reason }) => reason),
+      ["already_ended", "already_ended"],
+    );
+    yield* Effect.forEach(followers, Fiber.join);
+    const after = yield* sender.orchestrator.getThreadProjection(parentThreadId);
+    assert.lengthOf(after.runs, before.runs.length);
+    assert.equal(after.runs[0]?.delegatedCompletion?.disposition, "disposed");
+    assert.deepEqual(
+      after.subagents.map((task) => [
+        task.completionDelivery?.state,
+        task.remoteChild?.stoppedThere,
+      ]),
+      [
+        ["disposed", true],
+        ["disposed", true],
+      ],
+    );
+    assert.equal(yield* t.countReceipts, 4);
+    assert.isFalse(yield* sender.runNext);
+  }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect("recovers a lost POST reply using one receipt read on the same link", () =>
+  Effect.gen(function* () {
+    const t = yield* setup;
+    const url = yield* serveComposerLoopback();
+    const child = yield* t.birth("lost-reply");
+    const childRun = runIdOf(child.birth);
+    const methods: string[] = [];
+    const sender = yield* senderFixture((nativeFetch) => async (input, init) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      const response = await nativeFetch(input, init);
+      if (path === postRoute || path === readRoute) methods.push(path);
+      if (path === postRoute) {
+        await response.body?.cancel();
+        throw new Error("The loopback reply was lost after commit");
+      }
+      return response;
+    });
+    yield* sender.link(destinationId, url, t.peer.token);
+    yield* sender.parent([{ threadId: child.childThreadId, runId: childRun }]);
+    const operator = yield* sender.session("lost-reply-operator");
+    const input = guarded("lost-reply");
+    yield* sender.service.dispatch(input, operator);
+    assert.isTrue(yield* sender.runNext);
+    const frames = yield* sender.service.subscribe(input, operator).pipe(Stream.runCollect);
+    assert.equal(frames.at(-1)?.presentationState, "confirmed");
+    assert.deepEqual(methods, [postRoute, readRoute]);
+    assert.equal(yield* t.countReceipts, 1);
+    assert.isFalse(yield* sender.runNext);
+  }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect("keeps a reachable child's budget when a peer probe never replies", () =>
+  Effect.gen(function* () {
+    const t = yield* setup;
+    const probeArrived = yield* Deferred.make<void>();
+    const releaseProbe = yield* Deferred.make<void>();
+    const silent = yield* serveComposerLoopback({
+      beforeRequest: (url) =>
+        url.startsWith("/.well-known/")
+          ? Deferred.succeed(probeArrived, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseProbe)),
+              Effect.as(HttpServerResponse.empty({ status: 503 })),
+            )
+          : Effect.undefined,
+    });
+    yield* Effect.addFinalizer(() => Deferred.succeed(releaseProbe, undefined));
+    const live = yield* serveComposerLoopback();
+    const child = yield* t.birth("reachable-beside-silent");
+    const remote = EnvironmentId.make("silent-peer");
+    const sender = yield* senderFixture();
+    yield* sender.link(remote, silent, t.peer.token);
+    yield* sender.link(destinationId, live, t.peer.token);
+    yield* sender.parent([
+      {
+        environmentId: remote,
+        threadId: ThreadId.make("unreachable-child"),
+        runId: RunId.make("remote-run"),
+      },
+      { threadId: child.childThreadId, runId: runIdOf(child.birth) },
+    ]);
+    const operator = yield* sender.session("parallel-operator");
+    const input = guarded("parallel-peers");
+    yield* sender.service.dispatch(input, operator);
+    const confirmedWhileSilent = yield* Deferred.make<void>();
+    const feed = yield* Effect.forkScoped(
+      sender.service.subscribe(input, operator).pipe(
+        Stream.tap((frame) =>
+          frame.audience === "ordinary" &&
+          frame.entries.some((entry) => entry.presentationState === "confirmed")
+            ? Deferred.succeed(confirmedWhileSilent, undefined)
+            : Effect.void,
+        ),
+        Stream.runCollect,
+      ),
+    );
+    assert.isTrue(yield* sender.runNext);
+    assert.isTrue(yield* sender.runNext);
+    yield* Deferred.await(probeArrived);
+    yield* Deferred.await(confirmedWhileSilent);
+    yield* TestClock.adjust(5_000);
+    const result = (yield* Fiber.join(feed)).at(-1);
+    assert.equal(result?.presentationState, "unverified");
+    assert.deepEqual(
+      result?.audience === "ordinary" && result.entries.map((entry) => entry.reason).toSorted(),
+      ["cancelled", "peer_offline"],
+    );
+    const receipt = Option.getOrThrow(
+      yield* sender.store.getOperation(
+        composerStopOperationId(parentEnvironmentId, parentThreadId, input.commandId),
+      ),
+    );
+    assert.equal(receipt.targets.filter((entry) => entry.issuedAt !== null).length, 1);
+    assert.isFalse(yield* sender.runNext);
+  }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect.each([
+  "old-peer",
+  "oversized",
+  "malformed",
+  "contradictory",
+  "receipt_not_found",
+] as const)("settles %s without another mutation POST", (kind) =>
+  Effect.gen(function* () {
+    const t = yield* setup;
+    const url = yield* serveComposerLoopback({
+      withoutCapability: kind === "old-peer",
+      beforeRequest: (path) =>
+        kind === "receipt_not_found" && path === postRoute
+          ? Effect.succeed(HttpServerResponse.empty({ status: 503 }))
+          : Effect.undefined,
+    });
+    const child = yield* t.birth(kind);
+    const requests: string[] = [];
+    const sender = yield* senderFixture((nativeFetch) => async (input, init) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      const response = await nativeFetch(input, init);
+      if (path === postRoute || path === readRoute) requests.push(path);
+      if (path !== postRoute) return response;
+      if (kind === "receipt_not_found") throw new Error("Loopback connection lost before reply");
+      const original = await response.text();
+      switch (kind) {
+        case "oversized":
+          return new Response("x".repeat(THREAD_TASKS_MAX_FRAME_BYTES + 1));
+        case "malformed":
+          return new Response("{");
+        case "contradictory":
+          return new Response(original.replace('"composer"', '"exact"'));
+        default:
+          return new Response(original, { status: response.status });
+      }
+    });
+    yield* sender.link(destinationId, url, t.peer.token);
+    yield* sender.parent([{ threadId: child.childThreadId, runId: runIdOf(child.birth) }]);
+    const operator = yield* sender.session("bad-reply-operator");
+    const input = guarded(kind);
+    yield* sender.service.dispatch(input, operator);
+    assert.isTrue(yield* sender.runNext);
+    const result = (yield* sender.service.subscribe(input, operator).pipe(Stream.runCollect)).at(
+      -1,
+    );
+    assert.equal(result?.presentationState, "unverified");
+    assert.deepEqual(
+      result?.audience === "ordinary" && result.entries.map((entry) => entry.reason),
+      [kind === "old-peer" ? "peer_unsupported" : "unverified"],
+    );
+    assert.deepEqual(
+      requests,
+      kind === "old-peer"
+        ? []
+        : kind === "receipt_not_found"
+          ? [postRoute, readRoute]
+          : [postRoute],
+    );
+    const parent = yield* sender.orchestrator.getThreadProjection(parentThreadId);
+    assert.notEqual(parent.subagents[0]?.completionDelivery?.state, "disposed");
+    assert.isFalse(yield* sender.runNext);
+  }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect.each([
+  "phase_unsupported",
+  "unproven_binding",
+  "mode_limit",
+  "thread_deleted",
+  "stale_generation",
+] as const)("preserves the parent wake when the receiver reports %s", (reason) =>
+  Effect.gen(function* () {
+    const t = yield* setup;
+    const url = yield* serveComposerLoopback();
+    const child = yield* t.birth(reason, { preparing: reason === "phase_unsupported" });
+    const runId =
+      reason === "stale_generation"
+        ? yield* protectQueueSlot(
+            t,
+            child.childThreadId,
+            yield* t.followUp(child.childThreadId, "protected-queue"),
+          )
+        : reason === "unproven_binding"
+          ? runIdOf(yield* t.followUp(child.childThreadId, "unstamped-legacy-follow-up", false))
+          : runIdOf(child.birth);
+    if (reason === "thread_deleted") {
+      yield* t.orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make("delete:composer-peer"),
+        threadId: child.childThreadId,
+      });
+    }
+    const sender = yield* senderFixture();
+    yield* sender.link(destinationId, url, t.peer.token);
+    yield* sender.parent(
+      [{ threadId: child.childThreadId, runId }],
+      reason === "mode_limit" ? "approval-required" : "full-access",
+    );
+    const operator = yield* sender.session("non-confirming-owner");
+    const input = guarded(reason);
+    yield* sender.service.dispatch(input, operator);
+    assert.isTrue(yield* sender.runNext);
+    const result = (yield* sender.service.subscribe(input, operator).pipe(Stream.runCollect)).at(
+      -1,
+    );
+    assert.equal(result?.presentationState, "unverified");
+    assert.deepEqual(
+      result?.audience === "ordinary" && result.entries.map((entry) => entry.reason),
+      [reason],
+    );
+    const projection = yield* sender.orchestrator.getThreadProjection(parentThreadId);
+    assert.notEqual(projection.subagents[0]?.completionDelivery?.state, "disposed");
+    assert.notEqual(projection.runs[0]?.delegatedCompletion?.disposition, "disposed");
+  }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect.each(["revoked_during_probe", "late_reply", "process_loss"] as const)(
+  "settles an uncertain Stop as unverified after %s",
+  (cut) =>
+    Effect.gen(function* () {
+      const t = yield* setup;
+      const paused = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let posts = 0;
+      const url = yield* serveComposerLoopback({
+        beforeReply: (path) => {
+          if (path === postRoute) posts += 1;
+          const hold =
+            cut === "revoked_during_probe"
+              ? path.startsWith("/.well-known/")
+              : path === postRoute || path === readRoute;
+          return hold
+            ? Deferred.succeed(paused, undefined).pipe(Effect.andThen(Deferred.await(release)))
+            : Effect.void;
+        },
+      });
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+      const child = yield* t.birth(cut);
+      const s = yield* senderFixture();
+      yield* s.link(destinationId, url, t.peer.token);
+      yield* s.parent([{ threadId: child.childThreadId, runId: runIdOf(child.birth) }]);
+      const operator = yield* s.session("uncertain-stop-owner");
+      const input = guarded(cut);
+      yield* s.service.dispatch(input, operator);
+      const attempt = yield* Effect.forkScoped(s.runOnce, { startImmediately: true });
+      yield* Deferred.await(paused);
+      switch (cut) {
+        case "revoked_during_probe":
+          assert.isTrue(
+            yield* s.auth.revoke({ sessionId: operator.sessionId, revokedAt: yield* DateTime.now }),
+          );
+          yield* Deferred.succeed(release, undefined);
+          assert.isTrue(yield* Fiber.join(attempt));
+          break;
+        case "late_reply":
+          yield* TestClock.adjust(20_000);
+          assert.isTrue(yield* Fiber.join(attempt));
+          break;
+        case "process_loss":
+          yield* Fiber.interrupt(attempt);
+          assert.equal((yield* s.store.reconcileAfterProcessLoss()).settledUnissued, 1);
+          break;
+      }
+      yield* Deferred.succeed(release, undefined);
+      const opId = composerStopOperationId(parentEnvironmentId, parentThreadId, input.commandId);
+      const stored = Option.getOrThrow(yield* s.store.getOperation(opId));
+      assert.deepEqual(
+        stored.targets.map((row) => [row.phase, row.outcome.state, row.attemptCount]),
+        [["settled", "failed", 1]],
+      );
+      assert.equal(posts, cut === "revoked_during_probe" ? 0 : 1);
+      assert.equal(yield* t.countReceipts, posts);
+      assert.isFalse(yield* s.runNext);
+    }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect.each([0, 9])("returns bounded feedback for a guarded cohort of %s", (count) =>
+  Effect.gen(function* () {
+    const s = yield* senderFixture();
+    yield* s.parent(
+      Array.from({ length: count }, (_, i) => ({
+        threadId: ThreadId.make(`child-${i}`),
+        runId: RunId.make(`run-${i}`),
+      })),
+    );
+    const operator = yield* s.session("cohort-owner");
+    const input = guarded("cohort-bound");
+    const opId = composerStopOperationId(parentEnvironmentId, parentThreadId, input.commandId);
+    const snap = yield* s.orchestrator.getThreadEventSequence(parentThreadId);
+    assert.deepEqual(yield* s.service.dispatch(input, operator), { sequence: snap });
+    const op = yield* s.store.getOperation(opId);
+    if (count === 0) {
+      assert.isTrue(Option.isNone(op));
+    } else {
+      const { operation, targets } = Option.getOrThrow(op);
+      assert.isTrue(operation.settled);
+      assert.deepEqual(
+        targets.map((row) => [row.ordinal, row.targetKind, row.phase]),
+        [[0, "sync", "settled"]],
+      );
+    }
+    const frames = yield* s.service.subscribe(input, operator).pipe(Stream.runCollect);
+    assert.lengthOf(frames, 1);
+    const result = frames[0];
+    assert.deepEqual(
+      result?.audience === "ordinary" && result.entries.map((entry) => entry.reason),
+      [count === 0 ? "unverified" : "cohort_exceeded"],
+    );
+    assert.isFalse(yield* s.runNext);
+  }).pipe(Effect.provide(fixtureLayer())),
 );
