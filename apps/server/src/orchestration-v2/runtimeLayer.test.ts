@@ -822,7 +822,7 @@ it.effect.each(["duplicate", "refused", "process-loss", "competing", "rejected-p
                   !Array.isArray(chunks) ||
                   !chunks
                     .join("?")
-                    .includes("SELECT 1 FROM orchestration_v2_projection_provider_threads")
+                    .includes("json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?")
                 )
                   return query;
                 const checked: Effect.Effect<unknown> = query;

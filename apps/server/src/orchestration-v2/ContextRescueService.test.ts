@@ -2375,6 +2375,26 @@ effectIt.effect.each([
       if (!tasksFirst) {
         const reservedStamp = yield* plan();
         expect(yield* service.runOne()).toBe(true);
+        const rescueStore = yield* Store.ContextRescueStore;
+        const observed = yield* rescueStore.readStopCut(threadId);
+        expect(observed).not.toBeNull();
+        const missedStart = yield* sink.commitThreadTaskStop({
+          threadId,
+          commandId: CommandId.make("missed-tasks-start-with-rescue"),
+          contextRescueStop: observed,
+          events: [],
+          cancelPendingStarts: [
+            {
+              effectId: "missing-pending-start",
+              runId,
+              attemptId: RunAttemptId.make("missing-start-attempt"),
+              reason: "Tasks Stop all",
+            },
+          ],
+          writeReceipt: Effect.die("The losing start CAS cannot record the plan."),
+        });
+        expect(missedStart.status).toBe("start_cas_missed");
+        expect(yield* rescueStore.readStopCut(threadId)).toEqual(observed);
         const stale = yield* stopAll(reservedStamp, "8cb2bfc2-59c2-461c-bb51-27d39718c431");
         expect(stale.receipt.totals.confirmed).toBe(0);
         expect(yield* service.status({ threadId }, human)).toMatchObject({ phase: "prepared" });
