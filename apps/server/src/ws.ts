@@ -1996,6 +1996,7 @@ export const layerWsRpc = (
           libraryCheckoutLock: 1 as const,
           libraryPortable: 1 as const,
           librarySources: 1 as const,
+          librarySkillSummaries: 1 as const,
           cwd: config.cwd,
           hostname: yield* HostProcess.Hostname,
           keybindingsConfigPath: config.keybindingsConfigPath,
@@ -3250,6 +3251,8 @@ export const layerWsRpc = (
         [WS_METHODS.libraryPreviewTransfer]: (input) => libraryTransfer.preview(input),
         [WS_METHODS.libraryTransfer]: (input) => libraryTransfer.send(input),
         [WS_METHODS.libraryList]: () => library.list(),
+        [WS_METHODS.libraryListSkillSummaries]: (input) =>
+          library.listSkillSummaries(input, currentSessionId),
         [WS_METHODS.libraryInspectSource]: (input) => librarySources.inspect(input),
         [WS_METHODS.libraryImportSource]: (input) => librarySources.import(input),
         [WS_METHODS.projectSetupInspect]: (input) => projectSetup.inspect(input),

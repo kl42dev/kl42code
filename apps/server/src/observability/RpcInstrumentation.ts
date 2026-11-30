@@ -195,6 +195,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.projectCloneRetry]: "source-control",
   [WS_METHODS.subscribeProjectClones]: "source-control",
   [WS_METHODS.libraryList]: "library",
+  [WS_METHODS.libraryListSkillSummaries]: "library",
   [WS_METHODS.libraryPreviewExport]: "library",
   [WS_METHODS.libraryExportRevision]: "library",
   [WS_METHODS.libraryImportRevision]: "library",

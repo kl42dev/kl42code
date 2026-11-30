@@ -1,4 +1,4 @@
-import { type ProjectId } from "@t3tools/contracts";
+import { type AuthSessionId, type ProjectId } from "@t3tools/contracts";
 import * as LibraryRpc from "@t3tools/contracts/libraryRpc";
 import type { LibraryPackageRevision, LibrarySourceInspection } from "@t3tools/contracts/library";
 import * as Context from "effect/Context";
@@ -84,6 +84,10 @@ export class LibraryManagement extends Context.Service<
       ReadonlyArray<LibraryRpc.LibraryPackageSummary>,
       LibraryRpc.LibraryOperationError
     >;
+    readonly listSkillSummaries: (
+      input: LibraryRpc.LibraryListSkillSummariesInput,
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<LibraryRpc.LibrarySkillSummaryPage, LibraryRpc.LibraryOperationError>;
     readonly readRevision: (
       input: Input<typeof LibraryRpc.LibraryRevisionInput>,
     ) => Effect.Effect<LibraryRpc.LibraryRevisionView, LibraryRpc.LibraryOperationError>;
@@ -186,6 +190,7 @@ const make = Effect.gen(function* () {
     list: Effect.fn("LibraryManagement.list")(() =>
       library.listPackages().pipe(Effect.mapError(wireError)),
     ),
+    listSkillSummaries: library.listSkillSummaries,
     readRevision,
     inspect: Effect.fn("LibraryManagement.inspect")((input) =>
       library.inspectDirectory(input).pipe(Effect.map(inspectionView), Effect.mapError(wireError)),

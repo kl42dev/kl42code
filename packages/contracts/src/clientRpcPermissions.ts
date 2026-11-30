@@ -23,6 +23,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentSessionsScan]: AuthOrchestrationReadScope,
   [WS_METHODS.agentSessionsImport]: AuthOrchestrationOperateScope,
   [WS_METHODS.libraryList]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryListSkillSummaries]: AuthFilesystemReadScope,
   [WS_METHODS.libraryReadRevision]: AuthOrchestrationReadScope,
   [WS_METHODS.libraryPreviewExport]: AuthFilesystemReadScope,
   [WS_METHODS.libraryExportRevision]: AuthFilesystemReadScope,

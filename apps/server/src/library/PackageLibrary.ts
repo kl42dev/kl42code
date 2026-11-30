@@ -15,12 +15,17 @@ import {
   type LibrarySourceInspection,
 } from "@t3tools/contracts/library";
 import type { LibraryPortableRevision } from "@t3tools/contracts/libraryPortable";
+import type {
+  LibraryListSkillSummariesInput,
+  LibraryOperationError,
+  LibrarySkillSummaryPage,
+} from "@t3tools/contracts/libraryRpc";
 import {
   checkPortableFiles,
   LibraryPortableInvalidError,
   verifyPortableRevision,
 } from "./libraryPortable.ts";
-import type { ProjectId } from "@t3tools/contracts";
+import type { AuthSessionId, ProjectId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -47,6 +52,7 @@ import {
 } from "./libraryErrors.ts";
 import { buildRevision, computeRevisionId, sha256Digest } from "./libraryRevision.ts";
 import { diffLocks, resolveSelection } from "./librarySelection.ts";
+import { makeListSkillSummaries } from "./librarySkillSummaries.ts";
 import {
   isScannableFileTable,
   scanSourceDirectory,
@@ -154,6 +160,10 @@ export class PackageLibrary extends Context.Service<
       ReadonlyArray<LibraryPackageSummary>,
       LibraryStorageError
     >;
+    readonly listSkillSummaries: (
+      input: LibraryListSkillSummariesInput,
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<LibrarySkillSummaryPage, LibraryOperationError>;
     readonly getRevision: (input: {
       readonly packageId: LibraryPackageId;
       readonly revisionId: LibraryRevisionId;
@@ -249,6 +259,12 @@ const make = Effect.gen(function* () {
     path.join(revisionsDir, packageId, `${digestHex(revisionId)}.json`);
   const localStatePath = (packageId: string, revisionId: string) =>
     path.join(revisionsDir, packageId, `${digestHex(revisionId)}.local.json`);
+  const listSkillSummaries = yield* makeListSkillSummaries({
+    revisionsDir,
+    recordPath,
+    localStatePath,
+    blobPath,
+  });
   // Project IDs are not path-safe; hash them into the file name and keep the ID inside.
   const selectionPath = (projectId: ProjectId) =>
     path.join(selectionsDir, `${digestHex(sha256Digest(projectId))}.json`);
@@ -909,6 +925,7 @@ const make = Effect.gen(function* () {
     inspectDirectory,
     importDirectory,
     listPackages,
+    listSkillSummaries,
     getRevision,
     verifyRevision,
     openRevision,

@@ -47,6 +47,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as RpcTest from "effect/rpc/RpcTest";
+import librarySkillsFixture from "../../../../packages/contracts/src/__fixtures__/skillsS1Library.json" with { type: "json" };
 
 import {
   RPC_REQUIRED_SCOPES,
@@ -1089,6 +1090,7 @@ it.effect("separates Library directory reads, imports and project writes before 
       WS_METHODS.libraryImport,
       WS_METHODS.libraryCommitSelection,
       WS_METHODS.libraryInspectCheckout,
+      WS_METHODS.libraryListSkillSummaries,
       WS_METHODS.libraryWriteCheckoutLock,
       WS_METHODS.libraryInspectSource,
       WS_METHODS.libraryImportSource,
@@ -1115,7 +1117,20 @@ it.effect("separates Library directory reads, imports and project writes before 
         Effect.sync(() => handled.push("commit")).pipe(Effect.andThen(Effect.never)),
       ),
       group.toLayerHandler(WS_METHODS.libraryInspectCheckout, () =>
-        Effect.sync(() => handled.push("inspect-checkout")).pipe(Effect.andThen(Effect.never)),
+        Effect.sync(() => {
+          handled.push("inspect-checkout");
+          return {
+            ...librarySkillsFixture.oldInspection,
+            applies: "none",
+            status: "absent",
+          } as const;
+        }),
+      ),
+      group.toLayerHandler(WS_METHODS.libraryListSkillSummaries, () =>
+        Effect.sync(() => {
+          handled.push("list-summaries");
+          return { status: "ready", items: [], nextCursor: null } as const;
+        }),
       ),
       group.toLayerHandler(WS_METHODS.libraryWriteCheckoutLock, () =>
         Effect.sync(() => handled.push("write-lock")).pipe(Effect.andThen(Effect.never)),
@@ -1186,6 +1201,15 @@ it.effect("separates Library directory reads, imports and project writes before 
     expect(
       yield* reader[WS_METHODS.libraryInspectCheckout](checkout).pipe(Effect.flip),
     ).toMatchObject({ requiredPermission: AuthFilesystemReadScope });
+    const threadCheckout = { ...checkout, threadId: ThreadId.make("checkout-thread") };
+    expect(
+      yield* filesystem[WS_METHODS.libraryInspectCheckout](threadCheckout).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthOrchestrationReadScope });
+    expect(
+      yield* reader[WS_METHODS.libraryListSkillSummaries](librarySkillsFixture.first).pipe(
+        Effect.flip,
+      ),
+    ).toMatchObject({ requiredPermission: AuthFilesystemReadScope });
     for (const client of [settings, filesystem]) {
       expect(
         yield* client[WS_METHODS.libraryWriteCheckoutLock]({
@@ -1220,7 +1244,35 @@ it.effect("separates Library directory reads, imports and project writes before 
         }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
     }
+    for (const profile of ["viewer", "trusted-operator"] as const) {
+      const team = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlers,
+            RpcAuthorization.layer(AuthStandardClientScopes, undefined, {
+              profile,
+              isActive: Effect.succeed(true),
+            }),
+          ),
+        ),
+      );
+      expect(yield* team[WS_METHODS.libraryListSkillSummaries]({}).pipe(Effect.flip)).toMatchObject(
+        { _tag: "EnvironmentAuthorizationError" },
+      );
+      expect(
+        yield* team[WS_METHODS.libraryInspectCheckout](threadCheckout).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+    }
     expect(handled).toEqual([]);
+    expect(yield* filesystem[WS_METHODS.libraryListSkillSummaries]({})).toEqual({
+      status: "ready",
+      items: [],
+      nextCursor: null,
+    });
+    expect(yield* filesystem[WS_METHODS.libraryInspectCheckout](checkout)).toEqual(
+      librarySkillsFixture.oldInspection,
+    );
+    expect(handled).toEqual(["list-summaries", "inspect-checkout"]);
   }),
 );
 

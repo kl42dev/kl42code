@@ -5,7 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { ProjectId } from "@t3tools/contracts";
+import { AuthSessionId, ProjectId } from "@t3tools/contracts";
 import type {
   LibraryComponentId,
   LibraryPackageId,
@@ -19,8 +19,12 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import { LibrarySkillSummaryPage } from "@t3tools/contracts/libraryRpc";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { vi } from "vite-plus/test";
+import skillsFixture from "../../../../packages/contracts/src/__fixtures__/skillsS1Library.json" with { type: "json" };
 
 import * as ServerConfig from "../config.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
@@ -145,6 +149,247 @@ const storedBlobPath = (stateDir: string, digest: string) => {
   const hex = digest.slice("sha256:".length);
   return `${stateDir}/library/blobs/sha256/${hex.slice(0, 2)}/${hex}`;
 };
+
+const isSkillSummaryPage = Schema.is(LibrarySkillSummaryPage);
+const summaryPackageId = skillsFixture.limit.packageId as LibraryPackageId;
+const sessionId = AuthSessionId.make("summary-session");
+const summaryTree = {
+  "t3-package.json": manifest({
+    packageId: summaryPackageId,
+    components: [
+      { id: "verify", kind: "skill", path: "skills/review" },
+      { id: "review", kind: "skill", path: "skills/review" },
+    ],
+  }),
+  "skills/review/SKILL.md": "Review a change.",
+};
+
+describe("PackageLibrary skill summaries", () => {
+  it.effect("resumes bounded name steps once and binds both kinds of cursors to the session", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const { root } = yield* makeSource(summaryTree);
+      const revisionId = yield* importSource(root);
+      const directory = `${config.stateDir}/library/revisions/${summaryPackageId}`;
+      yield* Effect.forEach(
+        Array.from({ length: 4_100 }, (_, index) => index),
+        (index) => fs.writeFileString(`${directory}/ignored-${index}`, ""),
+        { concurrency: 16, discard: true },
+      );
+      const query = { packageId: summaryPackageId, limit: 1 };
+      const first = yield* library.listSkillSummaries(query, sessionId);
+      expect(first).toMatchObject({ status: skillsFixture.indexing.status, items: [] });
+      const step = { ...query, cursor: first.nextCursor! };
+      const second = yield* library.listSkillSummaries(step, sessionId);
+      expect(second).toMatchObject({ status: "indexing", items: [] });
+      expect(second.nextCursor).not.toBe(first.nextCursor);
+      expect(yield* library.listSkillSummaries(step, sessionId)).toEqual(second);
+      for (const [filter, session] of [
+        [step, AuthSessionId.make("different-session")],
+        [{ ...step, packageId: PACKAGE_ID }, sessionId],
+      ] as const) {
+        expect(yield* library.listSkillSummaries(filter, session).pipe(Effect.flip)).toMatchObject({
+          reason: "cursor-invalid",
+        });
+      }
+      const lastStep = { ...query, cursor: second.nextCursor! };
+      const ready = yield* library.listSkillSummaries(lastStep, sessionId);
+      expect(ready.items).toMatchObject([{ revisionId, componentId: "review" }]);
+      expect(yield* library.listSkillSummaries(lastStep, sessionId)).toEqual(ready);
+      expect(yield* library.listSkillSummaries(step, sessionId).pipe(Effect.flip)).toMatchObject(
+        skillsFixture.cursorError,
+      );
+      const resume = { ...query, cursor: ready.nextCursor! };
+      const final = yield* library.listSkillSummaries(resume, sessionId);
+      expect(final).toMatchObject({ items: [{ componentId: "verify" }], nextCursor: null });
+      expect(yield* library.listSkillSummaries(resume, sessionId)).toEqual(final);
+      yield* fs.remove(`${directory}/${revisionId.slice(7)}.json`);
+      expect(yield* library.listSkillSummaries(resume, sessionId)).toMatchObject({
+        items: [{ kind: "revision-status", revisionId, status: "manifest-missing" }],
+        nextCursor: null,
+      });
+      yield* TestClock.adjust("61 seconds");
+      expect(yield* library.listSkillSummaries(resume, sessionId).pipe(Effect.flip)).toMatchObject(
+        skillsFixture.cursorError,
+      );
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect(
+    "makes a valid cold 5 MiB manifest searchable and advances past oversized records",
+    () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fs = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const largeManifest = new TextEncoder().encode(summaryTree["t3-package.json"]);
+        const { root } = yield* makeSource({
+          ...summaryTree,
+          "t3-package.json":
+            summaryTree["t3-package.json"] + " ".repeat(5_242_880 - largeManifest.length),
+        });
+        const revisionId = yield* importSource(root);
+        const directory = `${config.stateDir}/library/revisions/aaa`;
+        const oversizedId = `sha256:${"0".repeat(64)}`;
+        yield* fs.makeDirectory(directory, { recursive: true });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const file = yield* fs.open(`${directory}/${oversizedId.slice(7)}.json`, { flag: "w" });
+            yield* file.truncate(16 * 1024 * 1024 + 1);
+          }),
+        );
+        const first = yield* library.listSkillSummaries(skillsFixture.first, sessionId);
+        expect(first.items).toEqual([
+          {
+            ...skillsFixture.statuses[3],
+            packageId: "aaa",
+            revisionId: oversizedId,
+            packageName: null,
+          },
+        ]);
+        const final = yield* library.listSkillSummaries({ cursor: first.nextCursor! }, sessionId);
+        expect(final).toMatchObject({
+          status: "ready",
+          items: [
+            { kind: "skill", componentId: "review", revisionId },
+            { kind: "skill", componentId: "verify", revisionId },
+          ],
+          nextCursor: null,
+        });
+        expect(isSkillSummaryPage(final)).toBe(true);
+      }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect(
+    "emits verified empty, missing, broken and oversized manifest statuses with exact IDs",
+    () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fs = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const directory = `${config.stateDir}/library/revisions/${summaryPackageId}`;
+        const empty = yield* makeSource({
+          "t3-package.json": manifest({
+            packageId: summaryPackageId,
+            components: [{ id: "support", kind: "support", path: "README.md" }],
+          }),
+          "README.md": "Reference only.",
+        });
+        const emptyId = yield* importSource(empty.root);
+        const missing = yield* makeSource(summaryTree);
+        const missingId = yield* importSource(missing.root);
+        yield* fs.remove(
+          storedBlobPath(config.stateDir, sha256Digest(summaryTree["t3-package.json"])),
+        );
+        const invalidText = summaryTree["t3-package.json"] + " ";
+        const invalid = yield* makeSource({ ...summaryTree, "t3-package.json": invalidText });
+        const invalidId = yield* importSource(invalid.root);
+        yield* fs.writeFileString(
+          storedBlobPath(config.stateDir, sha256Digest(invalidText)),
+          invalidText.slice(1) + " ",
+        );
+        const files = [
+          {
+            path: "t3-package.json",
+            sha256: sha256Digest("oversized"),
+            size: 32 * 1024 * 1024 + 1,
+            executable: false,
+          },
+        ];
+        const oversizedId = computeRevisionId(files);
+        yield* fs.writeFileString(
+          `${directory}/${oversizedId.slice(7)}.json`,
+          JSON.stringify({
+            schemaVersion: 1,
+            packageId: summaryPackageId,
+            revisionId: oversizedId,
+            files,
+          }),
+        );
+
+        const page = yield* library.listSkillSummaries({ packageId: summaryPackageId }, sessionId);
+        expect(page).toMatchObject({ status: "ready", nextCursor: null });
+        expect(page.items).toHaveLength(4);
+        expect(page.items).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              kind: "revision-status",
+              revisionId: emptyId,
+              status: "empty",
+            }),
+            expect.objectContaining({
+              kind: "revision-status",
+              revisionId: missingId,
+              status: "manifest-missing",
+            }),
+            expect.objectContaining({
+              kind: "revision-status",
+              revisionId: invalidId,
+              status: "manifest-invalid",
+            }),
+            expect.objectContaining({
+              kind: "revision-status",
+              revisionId: oversizedId,
+              status: "too-large",
+            }),
+          ]),
+        );
+      }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect("charges escaped JSON bytes and reaches the final skill in a maximal revision", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const escaped = "\u0001".repeat(252) + '語"\\語';
+      const components = Array.from({ length: 1024 }, (_, index) => {
+        const id = `s${String(index).padStart(4, "0")}`;
+        return {
+          id,
+          kind: "skill",
+          path: `skills/${id}`,
+          name: index === 1023 ? "Find this final skill" : escaped,
+          description: index === 1023 ? "a".repeat(255) + "😀" : escaped,
+        };
+      });
+      const { root } = yield* makeSource({
+        "t3-package.json": JSON.stringify({
+          schemaVersion: 1,
+          packageId: summaryPackageId,
+          name: escaped,
+          version: escaped,
+          components,
+        }),
+        ...Object.fromEntries(components.map(({ path }) => [`${path}/SKILL.md`, "Review."])),
+      });
+      yield* importSource(root);
+      let cursor: string | undefined;
+      const seen: string[] = [];
+      for (let index = 0; index < 20; index++) {
+        const page = yield* library.listSkillSummaries(
+          { packageId: summaryPackageId, limit: 250, ...(cursor === undefined ? {} : { cursor }) },
+          sessionId,
+        );
+        expect(page.status).toBe("ready");
+        expect(page.items.length).toBeGreaterThan(0);
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(512 * 1024);
+        if (index === 0) expect(page.items.length).toBeLessThan(250);
+        for (const item of page.items) {
+          if (item.kind !== "skill") throw new Error("Expected a verified skill");
+          seen.push(item.componentId);
+          if (item.componentId === "s1023") {
+            expect(item.skillName).toBe("Find this final skill");
+            expect(item.description).toBe("a".repeat(255));
+          }
+        }
+        if (page.nextCursor === null) break;
+        cursor = page.nextCursor;
+      }
+      expect(seen).toEqual(components.map(({ id }) => id));
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+});
 
 describe("PackageLibrary", () => {
   it.effect.each(["blob", "revision"] as const)(
