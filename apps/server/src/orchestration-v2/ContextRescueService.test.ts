@@ -5588,7 +5588,7 @@ effectIt.effect.each([
       expect(run2.queueHeld === true).toBe(false);
 
       const now = yield* DateTime.now;
-      const runningWrite = yield* sink.writeIfRunCurrent({
+      const runningInput = {
         threadId,
         runId: run1.id,
         activeAttemptId: attempt1.id,
@@ -5603,7 +5603,33 @@ effectIt.effect.each([
             payload: { ...run1, status: "running", startedAt: now },
           },
         ],
+      } as const;
+      const revision = CommandId.make(`policy-during-claim-${scenario}`);
+      yield* orchestrator.dispatch({
+        type: "thread.context-policy.set",
+        threadId,
+        commandId: revision,
+        contextPolicy: { mode: "providerDefaults" },
       });
+      expect(yield* sink.readThreadContextPolicy(threadId)).toMatchObject({
+        contextPolicyRevision: revision,
+        contextPolicy: { mode: "providerDefaults" },
+      });
+      const reader = yield* sink.openTasksInvalidationReader({ threadIds: [threadId] });
+      const position = reader.position();
+      expect(
+        yield* sink.writeIfRunCurrent({
+          ...runningInput,
+          expectedThreadContextPolicyRevision: before.thread.contextPolicyRevision ?? null,
+        }),
+      ).toMatchObject({ committed: false, threadContextPolicyChanged: true, storedEvents: [] });
+      expect(reader.position()).toBe(position);
+      expect((yield* service.status({ threadId }, human))?.phase).toBe("claimed");
+      const runningWrite = yield* sink.writeIfRunCurrent({
+        ...runningInput,
+        expectedThreadContextPolicyRevision: revision,
+      });
+      expect(reader.position()).toBeGreaterThan(position);
       expect(runningWrite.committed).toBe(true);
       const sequenceBeforeRehold = runningWrite.storedEvents.at(-1)!.sequence;
 
