@@ -4135,6 +4135,7 @@ describe("Skills contracts state review", () => {
         adapter.closeDetail();
         break;
       case "replace":
+        adapter.closeDetail();
         adapter.openDetail(
           command === "commitSelection" ? adapter.getSnapshot().rows[0]!.ref : rows[1]!.ref,
         );

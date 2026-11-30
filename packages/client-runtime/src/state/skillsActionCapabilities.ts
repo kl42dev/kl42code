@@ -20,6 +20,7 @@ export function skillActionCapabilities({
   sources,
   blocked,
   surfaceReason,
+  openingReason,
   toolsTarget,
   detail,
   live,
@@ -30,21 +31,22 @@ export function skillActionCapabilities({
   sources: SkillsSources;
   blocked: () => SkillsUnavailable | null;
   surfaceReason: () => SkillsUnavailable | null;
+  openingReason: () => SkillsUnavailable | null;
   toolsTarget: () => SkillsPackageTarget | null;
   detail: () => SkillsDetail | null;
   live: (ref: SkillsConnectActions["ref"]) => unknown;
   actionRow: (ref: SkillsRowRef) => ReturnType<SkillsSources["row"]>;
 }) {
   const localToolsReason = (): SkillsUnavailable | null =>
-    blocked() ?? (auth.packageAvailable() ? null : "denied");
+    surfaceReason() ?? (auth.packageAvailable() ? null : "denied");
   const connectToolsReason = (
     source?: NonNullable<Extract<SkillsPackageTarget, { kind: "connect" }>["source"]>,
   ): SkillsUnavailable | null =>
-    blocked() ?? (source ? sources.scopeReason(source) : sources.connectReason());
+    surfaceReason() ?? (source ? sources.scopeReason(source) : sources.connectReason());
   const pinsReason = (scope: PinScope, driver?: ProviderDriverKind): SkillsUnavailable | null => {
     const { launch } = read();
     return (
-      surfaceReason() ??
+      openingReason() ??
       (scope === "thread" && !launch.thread
         ? "needs-thread"
         : (scope === "project" || scope === "driver") && !launch.project
@@ -57,14 +59,14 @@ export function skillActionCapabilities({
     );
   };
   const instructionsReason = () =>
-    surfaceReason() ??
+    openingReason() ??
     (!read().launch.thread
       ? "needs-thread"
       : auth.allows("readThreadInstructions")
         ? null
         : "denied");
   const checkoutReason = (registered: boolean) =>
-    surfaceReason() ??
+    openingReason() ??
     (!read().launch.project
       ? "needs-project"
       : registered && toolsTarget()?.kind !== "local"

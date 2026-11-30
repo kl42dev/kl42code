@@ -373,7 +373,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         parent?.source ?? (row.chips.length === 1 ? row.chips[0]?.ref.source : undefined);
       const result = reuseUnchanged(rowViews.get(row), {
         ...row,
-        open: skillCapability(sources.openRowReason(row.ref)),
+        open: skillCapability(actions.rowOpenReason(row.ref)),
         tools: skillCapability(actions.rowToolsReason(row.ref, source)),
         connectActions: row.chips.map(({ ref }) => remote(ref)),
         ...(options.length === 1 && { pin: options[0]! }),
@@ -525,7 +525,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
                 .map((instance) => ({
                   ...instance,
                   create: skillCapability(
-                    actions.blocked() ??
+                    actions.createBlocked() ??
                       (authority.allows("createActivePromptSkill") ? null : "denied"),
                   ),
                   pinAfterCreate: actions.files.pinAfterCreate(instance.driver),

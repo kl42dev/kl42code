@@ -55,10 +55,12 @@ export type SkillsPanelOpen = (
   operation: SkillsDetailOperation,
   load: (signal: AbortSignal, panel: ActionPanel) => Promise<SkillsDetail>,
 ) => Promise<SkillsResult>;
+type ActionScope = "create" | { readonly ref: SkillsRowView["ref"]; readonly key: string };
 export type SkillsActionRun = <A>(
   mode: "write" | "read" | "relay",
   execute: (signal: AbortSignal, receipt: AbortSignal) => Promise<A>,
   allowed?: () => boolean,
+  scope?: ActionScope,
 ) => Promise<SkillsResult<A>>;
 export function createSkillsActions(
   read: () => SkillsView,
@@ -71,21 +73,34 @@ export function createSkillsActions(
 ) {
   let panel: ActionPanel | null = null;
   const pins = createSkillsPinEdits(read, auth, selectedDriver, () => panel);
-  let active: ActionPanel | null = null;
-  let standalone: AbortController | undefined;
-  let busy = false;
+  const runs = new Map<
+    "detail" | "create" | "row-pin",
+    {
+      readonly mode: Parameters<SkillsActionRun>[0];
+      readonly owner: ActionPanel | null;
+      readonly controller: AbortController;
+      readonly scope: ActionScope | undefined;
+    }
+  >();
   let tools: ActionPanel | null = null;
   let seedTools = read().context.packageTools === true;
   const toolsTarget = () => (tools?.detail.kind === "package" ? tools.detail.target : null);
   const detail = () => panel?.detail ?? null;
   const canAct = () => read().visible && (!panel || panel.state.kind === "current");
+  function cancelStandalone() {
+    for (const { owner, controller } of runs.values()) if (!owner) controller.abort();
+  }
   function close() {
-    standalone?.abort();
+    cancelStandalone();
     const p = panel;
     if (!p) return;
     panel = null;
     transitionSkillsPanel(p, { kind: "close" });
-    if (p !== active && (p.detail.kind === "pull" || p.detail.kind === "publish"))
+    const active = runs.get("detail");
+    if (
+      !(active?.mode === "relay" && active.owner === p) &&
+      (p.detail.kind === "pull" || p.detail.kind === "publish")
+    )
       sources.store?.cancelReview(p.detail.review.reviewId);
   }
   function begin(
@@ -136,12 +151,15 @@ export function createSkillsActions(
     mode: "write" | "read" | "relay",
     execute: (signal: AbortSignal, receipt: AbortSignal) => Promise<A>,
     allowed = canAct,
+    scope?: ActionScope,
   ): Promise<SkillsResult<A>> {
-    if (!allowed() || busy) return denied;
-    const owner = panel;
-    busy = true;
-    active = mode === "relay" ? owner : null;
-    const signal = (owner?.controller ?? (standalone = new AbortController())).signal;
+    const channel = !scope ? "detail" : scope === "create" ? "create" : "row-pin";
+    if (!allowed()) return denied;
+    if (runs.has(channel)) return { ok: false, error: "busy" };
+    const owner = scope ? null : panel;
+    const controller = owner?.controller ?? new AbortController();
+    runs.set(channel, { mode, owner, controller, scope });
+    const { signal } = controller;
     // Dispatched writes settle independently of detail and surface navigation.
     const receipt = mode === "write" ? new AbortController().signal : signal;
     changed();
@@ -151,9 +169,7 @@ export function createSkillsActions(
     } catch (error) {
       return receipt.aborted && mode !== "relay" ? stale : { ok: false, error: failure(error) };
     } finally {
-      busy = false;
-      active = null;
-      standalone = undefined;
+      runs.delete(channel);
       advance();
       changed();
     }
@@ -164,7 +180,7 @@ export function createSkillsActions(
       ? "suspended"
       : !read().visible
         ? "hidden"
-        : busy
+        : runs.has("detail")
           ? "busy"
           : panel?.state.kind === "checking"
             ? "checking"
@@ -172,16 +188,31 @@ export function createSkillsActions(
               ? "stale"
               : null;
   const surfaceReason = () => (read().suspended ? "suspended" : read().visible ? null : "hidden");
-
-  const setPins = (p: SkillsPinsView, names: readonly string[] | null) => {
-    const target = pinTarget(read().launch);
-    return run("write", (s, receipt) => pins.write(p, names, s, target, receipt));
+  const openingReason = () => {
+    const pending = runs.get("detail");
+    return (
+      surfaceReason() ??
+      (panel && pending?.owner === panel && pending.mode === "write" ? "busy" : null)
+    );
   };
-  const changePin = (p: SkillsPinsView, key: string, pin: boolean) => {
+  const rowOpenReason = (ref: SkillsRowView["ref"]) =>
+    openingReason() ?? sources.openRowReason(ref);
+  const createBlocked = () => surfaceReason() ?? (runs.has("create") ? "busy" : null);
+
+  const setPins = (p: SkillsPinsView, names: readonly string[] | null, scope?: ActionScope) => {
+    const target = pinTarget(read().launch);
+    return run(
+      "write",
+      (s, receipt) => pins.write(p, names, s, target, receipt),
+      scope ? () => read().visible : canAct,
+      scope,
+    );
+  };
+  const changePin = (p: SkillsPinsView, key: string, pin: boolean, scope?: ActionScope) => {
     const names = configuredPins(p);
     const sameKey = (name: string) => activePromptSkillKey(name) === activePromptSkillKey(key);
     if (pin === names.some(sameKey)) return Promise.resolve(done);
-    return setPins(p, pin ? [...names, key] : names.filter((name) => !sameKey(name)));
+    return setPins(p, pin ? [...names, key] : names.filter((name) => !sameKey(name)), scope);
   };
   const editPins = (edit: keyof ReturnType<typeof pins.edits> | "remove", key?: string) => {
     const p = detail()?.kind === "pins" && edited();
@@ -221,14 +252,24 @@ export function createSkillsActions(
   const pinAffordance = () => {
     const scope = edited();
     const names = new Set(scope ? configuredPins(scope).map(activePromptSkillKey) : []);
-    const { edits, remove } = pins.affordance(scope, blocked());
+    const { edits, remove } = pins.affordance(
+      scope,
+      detail()?.kind === "pins" ? blocked() : surfaceReason(),
+    );
     const removals = new Map<string, ReturnType<typeof remove>>();
+    const pending = runs.get("row-pin")?.scope;
     const { instanceId } = read().launch;
     return (row: Parameters<typeof pinKeysForRow>[0]) =>
       pinKeysForRow(row, scope?.driver, instanceId).map((key) => {
         const pinned = names.has(activePromptSkillKey(key));
-        const reason = sources.rowReason(row.view.ref);
         const canonical = activePromptSkillKey(key);
+        const reason =
+          sources.rowReason(row.view.ref) ??
+          (typeof pending === "object" &&
+          pending.ref === row.view.ref &&
+          activePromptSkillKey(pending.key) === canonical
+            ? "busy"
+            : null);
         if (pinned && !removals.has(canonical)) removals.set(canonical, remove(key));
         return {
           key,
@@ -285,7 +326,7 @@ export function createSkillsActions(
     auth,
     sources,
     panel: () => panel,
-    canAct: () => canAct() && !busy,
+    canAct: () => canAct() && !runs.has("detail"),
     open,
     onRevoked: () => {
       leaveDetail();
@@ -294,7 +335,8 @@ export function createSkillsActions(
   });
   function advance() {
     const p = panel;
-    if (!read().visible || busy || p?.state.kind !== "checking" || p.verifying) return;
+    if (!read().visible || runs.has("detail") || p?.state.kind !== "checking" || p.verifying)
+      return;
     const controller = p.controller;
     transitionSkillsPanel(p, { kind: "verify" });
     const settle = (result: Awaited<ReturnType<typeof revalidateSkillsDetail>>) => {
@@ -357,6 +399,7 @@ export function createSkillsActions(
     sources,
     blocked,
     surfaceReason,
+    openingReason,
     toolsTarget,
     detail,
     live,
@@ -470,7 +513,7 @@ export function createSkillsActions(
   }
   const methods = {
     openDetail(ref, source) {
-      if (sources.openRowReason(ref)) return;
+      if (rowOpenReason(ref)) return;
       const row = sources.openRow(ref);
       if (!row) return;
       if (ref.kind === "connect") {
@@ -609,7 +652,7 @@ export function createSkillsActions(
           : options.find((option) => option.key === key);
       if (!pin) return Promise.resolve({ ok: false, error: "needs-choice" } as const);
       return pin.toggle.enabled
-        ? changePin(p, pin.key, !pin.pinned)
+        ? changePin(p, pin.key, !pin.pinned, { ref, key: pin.key })
         : Promise.resolve({ ok: false, error: pin.toggle.reason } as const);
     },
     ...files.methods,
@@ -742,6 +785,8 @@ export function createSkillsActions(
     methods,
     blocked,
     canAct,
+    createBlocked,
+    rowOpenReason,
     pinAffordance,
     remoteAffordance,
     currentDetail: detail,
@@ -764,7 +809,7 @@ export function createSkillsActions(
       if (panel?.owners.includes(id)) recheckPanel("invalidate");
     },
     suspend() {
-      standalone?.abort();
+      cancelStandalone();
       if (tools && tools !== panel) transitionSkillsPanel(tools, { kind: "suspend" });
       if (panel) transitionSkillsPanel(panel, { kind: "suspend" });
     },
@@ -786,7 +831,9 @@ export function createSkillsActions(
       seedTools = seed;
     },
     portable(id: SkillsView["context"]["environmentId"]) {
-      const kind = active?.detail.kind ?? detail()?.kind;
+      const active = runs.get("detail");
+      const kind =
+        (active?.mode === "relay" ? active.owner?.detail.kind : undefined) ?? detail()?.kind;
       return auth.allows(kind === "pull" ? "importRevision" : "exportRevision", undefined, id);
     },
     snapshot() {
@@ -822,7 +869,7 @@ export function createSkillsActions(
                         remoteActions: current.row.chips.map(({ ref }) => remote(ref)),
                       }
                     : current,
-        busy: busy || p?.kind === "loading",
+        busy: runs.size > 0 || p?.kind === "loading",
         detailStatus: panel?.state.kind === "current" ? undefined : panel?.state.kind,
         packageTools: panel !== null && tools !== null,
         toolsTarget: panel ? toolsTarget() : null,

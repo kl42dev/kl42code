@@ -29,6 +29,7 @@ export function createSkillsPinEdits(
   selectedDriver: () => ProviderDriverKind | undefined,
   panel: () => ActionPanel | null,
 ) {
+  let writing = false;
   function scopePins(scope: PinScope): SkillsPinsView {
     const { launch } = read();
     const settings = auth.settings();
@@ -195,64 +196,70 @@ export function createSkillsPinEdits(
       if (signal.aborted) throw { reason: "stale" };
       const error = editError(p, names);
       if (error) throw { reason: error };
-      switch (p.scope) {
-        case "thread":
-          if (!threadId) throw { reason: "denied" };
-          await auth.call("setActivePrompts", { threadId, skillNames: names }, receipt);
-          return;
-        case "environment":
-          await auth.call(
-            "updateSettings",
-            { patch: { defaultActivePromptSkills: names ?? [] } },
-            receipt,
-          );
-          return;
-        case "project": {
-          const settings = auth.settings();
-          if (!projectId || !settings) throw { reason: "denied" };
-          const entry =
-            names === null
-              ? clearProjectSettingsOverrides(settings, projectId, ["defaultActivePromptSkills"])
-              : {
-                  ...settings.projectSettingsOverrides[projectId],
-                  defaultActivePromptSkills: names,
-                };
-          await auth.call(
-            "updateSettings",
-            {
-              patch: {
-                projectSettingsOverrides: {
-                  [projectId]: entry && Struct.omit(entry, SERVER_OWNED_PROJECT_OVERRIDE_KEYS),
+      if (writing) throw { reason: "busy" };
+      writing = true;
+      try {
+        switch (p.scope) {
+          case "thread":
+            if (!threadId) throw { reason: "denied" };
+            await auth.call("setActivePrompts", { threadId, skillNames: names }, receipt);
+            return;
+          case "environment":
+            await auth.call(
+              "updateSettings",
+              { patch: { defaultActivePromptSkills: names ?? [] } },
+              receipt,
+            );
+            return;
+          case "project": {
+            const settings = auth.settings();
+            if (!projectId || !settings) throw { reason: "denied" };
+            const entry =
+              names === null
+                ? clearProjectSettingsOverrides(settings, projectId, ["defaultActivePromptSkills"])
+                : {
+                    ...settings.projectSettingsOverrides[projectId],
+                    defaultActivePromptSkills: names,
+                  };
+            await auth.call(
+              "updateSettings",
+              {
+                patch: {
+                  projectSettingsOverrides: {
+                    [projectId]: entry && Struct.omit(entry, SERVER_OWNED_PROJECT_OVERRIDE_KEYS),
+                  },
                 },
               },
-            },
-            receipt,
-          );
-          return;
+              receipt,
+            );
+            return;
+          }
+          case "driver": {
+            if (!projectId || !p.driver) throw { reason: "denied" };
+            const owner = panel();
+            const before = owner?.detail;
+            const result = await auth.call(
+              "setProjectHarnessPins",
+              {
+                projectId,
+                driver: p.driver,
+                skillNames: names,
+                expectedOverride: p.stored,
+              },
+              receipt,
+            );
+            if (
+              owner &&
+              panel() === owner &&
+              owner.detail === before &&
+              before?.kind === "pins" &&
+              before.driver === p.driver
+            )
+              owner.detail = { ...before, stored: result.configuredOverride };
+          }
         }
-        case "driver": {
-          if (!projectId || !p.driver) throw { reason: "denied" };
-          const owner = panel();
-          const before = owner?.detail;
-          const result = await auth.call(
-            "setProjectHarnessPins",
-            {
-              projectId,
-              driver: p.driver,
-              skillNames: names,
-              expectedOverride: p.stored,
-            },
-            receipt,
-          );
-          if (
-            owner &&
-            panel() === owner &&
-            owner.detail === before &&
-            before?.kind === "pins" &&
-            before.driver === p.driver
-          )
-            owner.detail = { ...before, stored: result.configuredOverride };
-        }
+      } finally {
+        writing = false;
       }
     },
   };

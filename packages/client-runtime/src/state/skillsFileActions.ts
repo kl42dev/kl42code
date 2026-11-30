@@ -66,7 +66,10 @@ export function createSkillsFileActions({
         started = true;
         return execute(signal, receipt);
       },
-      () => canAct() && auth.allows(fileCommands[operation]),
+      () =>
+        (operation === "create" ? read().visible : canAct()) &&
+        auth.allows(fileCommands[operation]),
+      operation === "create" ? "create" : undefined,
     );
     if (started && !result.ok && (operation === "create" || result.error !== "conflict"))
       publishReceipt({ kind: "failed", operation, reason: result.error, target });
@@ -158,7 +161,7 @@ export function createSkillsFileActions({
   }
 
   function recovery(value: Detail<"inventory">) {
-    if (!value.saveError || value.row.ref.kind !== "inventory")
+    if (panel()?.state.kind !== "stale" || value.row.ref.kind !== "inventory")
       return { reason: "unavailable" } as const;
     if (read().suspended) return { reason: "suspended" } as const;
     if (!read().visible) return { reason: "hidden" } as const;
@@ -188,7 +191,7 @@ export function createSkillsFileActions({
     async createSkill(input, pinOnCreate = false, targetIdentity) {
       if (targetIdentity !== targetId()) return changedTarget;
       const { launch, tab, context } = read();
-      if (!canAct()) return denied;
+      if (!read().visible) return denied;
       const identity = targetId();
       const cwd = tab === "environment" ? null : launch.cwd;
       const provider = auth.creatableInstances(cwd).find((p) => p.instanceId === input.instanceId);
@@ -230,7 +233,7 @@ export function createSkillsFileActions({
       if (result.ok) {
         const { name, discovered } = result.value;
         publishReceipt({ kind: "created", target: identity, name, discovered, pin });
-        if (canAct() && read().context === context && identity === targetId())
+        if (read().visible && read().context === context && identity === targetId())
           sources.retry("inventory");
       }
       return result;
