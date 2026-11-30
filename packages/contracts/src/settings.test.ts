@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
+import skillsSettings from "./__fixtures__/skillsS1Settings.json" with { type: "json" };
 import { type CommandId, ProjectId } from "./baseSchemas.ts";
 import {
   ProviderDriverKind,
@@ -16,11 +18,15 @@ import {
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
   idleCompactionPatch,
+  keepUnknownOverrideKeys,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
+  ProjectSettingsOverrides,
   requiredScopesForProjectMutation,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
+  SERVER_OWNED_PROJECT_OVERRIDE_KEYS,
+  type ServerOwnedProjectOverrideKey,
   ServerSettings,
   ServerSettingsPatch,
   withIdleCompaction,
@@ -460,6 +466,15 @@ it("validates remote device hosts and rejects ambiguous host ids", () => {
 
 describe("ServerSettings project overrides across versions", () => {
   it("decodes context defaults only in a per-project patch and keeps revision input out", () => {
+    const serverOwned: readonly ServerOwnedProjectOverrideKey[] = [
+      "contextPolicy",
+      "contextPolicyRevision",
+      "contextRescueOrder",
+      "contextRescueOrderRevision",
+      "activePromptSkillsByDriver",
+    ];
+    expect(SERVER_OWNED_PROJECT_OVERRIDE_KEYS).toEqual(serverOwned);
+
     const projectId = ProjectId.make("project-a");
     const contextPolicy = { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } };
     const contextRescueOrder = ["promotion", "soft", "snapcompact", "handoff", "shake"];
@@ -513,6 +528,38 @@ describe("ServerSettings project overrides across versions", () => {
       addedByNewerServer: { mode: "kept" },
     });
   });
+
+  it("round-trips the 900011.2 project settings storage format in both directions", () => {
+    const projectId = ProjectId.make("project-a");
+    const legacyStored = Schema.fromJsonString(
+      Schema.Struct({
+        projectSettingsOverrides: Schema.Record(
+          ProjectId,
+          keepUnknownOverrideKeys(
+            ProjectSettingsOverrides.mapFields(Struct.omit(["activePromptSkillsByDriver"])),
+          ),
+        ),
+      }),
+    );
+    const legacy = {
+      projectSettingsOverrides: {
+        [projectId]: { defaultActivePromptSkills: ["Legacy skill"], defaultAutoPull: true },
+      },
+    };
+    const currentStored = Schema.fromJsonString(ServerSettings);
+    expect(
+      Schema.decodeSync(currentStored)(Schema.encodeSync(legacyStored)(legacy))
+        .projectSettingsOverrides,
+    ).toEqual(legacy.projectSettingsOverrides);
+
+    const saved = Schema.encodeSync(currentStored)(decodeServerSettings(skillsSettings.stored));
+    const decodedByLegacy = Schema.decodeSync(legacyStored)(saved);
+    expect(decodedByLegacy).toEqual(skillsSettings.stored);
+    expect(
+      Schema.decodeSync(currentStored)(Schema.encodeSync(legacyStored)(decodedByLegacy))
+        .projectSettingsOverrides,
+    ).toEqual(skillsSettings.stored.projectSettingsOverrides);
+  });
 });
 
 describe("default active prompts", () => {
@@ -524,12 +571,81 @@ describe("default active prompts", () => {
         projectSettingsOverrides: { [projectId]: { defaultActivePromptSkills: names(16) } },
       }).projectSettingsOverrides?.[projectId]?.defaultActivePromptSkills,
     ).toHaveLength(16);
-    expect(() =>
-      decodeServerSettingsPatch({
-        projectSettingsOverrides: { [projectId]: { defaultActivePromptSkills: names(17) } },
-      }),
-    ).toThrow();
+    expect(() => decodeServerSettingsPatch(skillsSettings.badLegacyPinWrite)).toThrow();
+    expect(
+      decodeServerSettings(skillsSettings.badLegacyPinWrite).projectSettingsOverrides[projectId]
+        ?.defaultActivePromptSkills,
+    ).toEqual(
+      skillsSettings.badLegacyPinWrite.projectSettingsOverrides["project-a"]
+        .defaultActivePromptSkills,
+    );
     expect(() => decodeServerSettingsPatch({ defaultActivePromptSkills: names(17) })).toThrow();
+  });
+
+  it("round-trips valid driver pins and drops only invalid stored drivers", () => {
+    const project = "project-a";
+    const defaults = encodeServerSettings(DEFAULT_SERVER_SETTINGS);
+    const stored = skillsSettings.stored.projectSettingsOverrides[project];
+    const input = {
+      ...defaults,
+      projectSettingsOverrides: {
+        [project]: {
+          ...stored,
+          activePromptSkillsByDriver: {
+            ...stored.activePromptSkillsByDriver,
+            "Retired-driver": [" Review ", "Review", "review"],
+            "!invalid-driver": ["review"],
+            malformed: [1],
+            oversized:
+              skillsSettings.badLegacyPinWrite.projectSettingsOverrides[project]
+                .defaultActivePromptSkills,
+          },
+        },
+      },
+    };
+    const expected = {
+      ...stored,
+      activePromptSkillsByDriver: {
+        ...stored.activePromptSkillsByDriver,
+        "Retired-driver": ["Review", "Review", "review"],
+      },
+    };
+    const decoded = decodeServerSettings(input);
+    expect(decoded.projectSettingsOverrides[ProjectId.make(project)]).toStrictEqual(expected);
+    expect(encodeServerSettings(decoded).projectSettingsOverrides?.[project]).toStrictEqual(
+      expected,
+    );
+  });
+
+  it("omits an absent or unusable driver map without leaving an undefined key", () => {
+    const projectId = ProjectId.make("project-a");
+    const defaults = encodeServerSettings(DEFAULT_SERVER_SETTINGS);
+    expect(
+      decodeServerSettings({ ...defaults, ...skillsSettings.noStoredOverride })
+        .projectSettingsOverrides[projectId],
+    ).toStrictEqual({ defaultAutoPull: true });
+
+    for (const { projectSettingsOverrides } of [
+      skillsSettings.malformedPreviouslyUnknown,
+      skillsSettings.mapNullEcho,
+      skillsSettings.malformedEcho,
+      {
+        projectSettingsOverrides: {
+          [projectId]: { activePromptSkillsByDriver: [], defaultAutoPull: false },
+        },
+      },
+      {
+        projectSettingsOverrides: {
+          [projectId]: { activePromptSkillsByDriver: {}, defaultAutoPull: false },
+        },
+      },
+    ]) {
+      const decoded = decodeServerSettings({ ...defaults, projectSettingsOverrides });
+      expect(decoded.projectSettingsOverrides[projectId]).toStrictEqual({ defaultAutoPull: false });
+      expect(encodeServerSettings(decoded).projectSettingsOverrides?.[projectId]).toStrictEqual({
+        defaultAutoPull: false,
+      });
+    }
   });
 });
 

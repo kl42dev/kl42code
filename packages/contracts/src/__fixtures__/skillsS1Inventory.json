@@ -1,0 +1,325 @@
+{
+  "first": {
+    "target": {
+      "kind": "thread",
+      "threadId": "thread-a"
+    }
+  },
+  "next": {
+    "target": {
+      "kind": "thread",
+      "threadId": "thread-a"
+    },
+    "cursor": "inventoryNext"
+  },
+  "badRefresh": {
+    "target": {
+      "kind": "thread",
+      "threadId": "thread-a"
+    },
+    "cursor": "inventoryNext",
+    "refresh": true
+  },
+  "page": {
+    "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "checkout": "worktree",
+    "coverage": "held",
+    "instances": [
+      {
+        "instanceId": "codex",
+        "driver": "codex",
+        "status": "held"
+      }
+    ],
+    "instancesTruncated": false,
+    "rows": [
+      {
+        "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "identityMode": "canonical",
+        "kind": "file",
+        "origin": "provider",
+        "state": "active",
+        "provenance": "workspace",
+        "name": "Review",
+        "aliases": [
+          {
+            "aliasId": "dddddddddddddddddddddddddddddddd",
+            "rootId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        ],
+        "aliasesTruncated": false,
+        "observations": [
+          {
+            "instanceId": "codex",
+            "driver": "codex",
+            "nativeName": "review",
+            "pinKey": "review",
+            "enabled": true,
+            "observationKind": "native",
+            "provenance": "workspace",
+            "deliveryChannels": ["native"],
+            "listingOrder": 0,
+            "resolution": "winner"
+          }
+        ],
+        "observationsTruncated": false,
+        "protected": false
+      }
+    ],
+    "nextCursor": "inventoryNext"
+  },
+  "final": {
+    "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "checkout": "worktree",
+    "coverage": "held",
+    "instances": [
+      {
+        "instanceId": "codex",
+        "driver": "codex",
+        "status": "held"
+      }
+    ],
+    "instancesTruncated": false,
+    "rows": [
+      {
+        "copyId": "dddddddddddddddddddddddddddddddd",
+        "identityMode": "canonical",
+        "kind": "file",
+        "origin": "provider",
+        "state": "active",
+        "provenance": "workspace",
+        "name": "Alternate",
+        "aliases": [
+          {
+            "aliasId": "dddddddddddddddddddddddddddddddd",
+            "rootId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        ],
+        "aliasesTruncated": false,
+        "observations": [
+          {
+            "instanceId": "codex",
+            "driver": "codex",
+            "nativeName": "review",
+            "pinKey": "review",
+            "enabled": true,
+            "observationKind": "native",
+            "provenance": "workspace",
+            "deliveryChannels": ["native"],
+            "listingOrder": 1,
+            "resolution": "shadowed",
+            "shadowedByCopyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ],
+        "observationsTruncated": false,
+        "protected": false
+      }
+    ],
+    "nextCursor": null
+  },
+  "heldOnly": {
+    "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "checkout": "held",
+    "coverage": "partial-no-fs-read",
+    "instances": [
+      {
+        "instanceId": "codex",
+        "driver": "codex",
+        "status": "held"
+      }
+    ],
+    "instancesTruncated": false,
+    "rows": [
+      {
+        "copyId": "dddddddddddddddddddddddddddddddd",
+        "identityMode": "lexical",
+        "kind": "file",
+        "origin": "provider",
+        "state": "active",
+        "provenance": "workspace",
+        "name": "Review",
+        "aliases": [],
+        "aliasesTruncated": false,
+        "observations": [
+          {
+            "instanceId": "codex",
+            "driver": "codex",
+            "nativeName": "review",
+            "pinKey": "review",
+            "enabled": true,
+            "observationKind": "native",
+            "provenance": "workspace",
+            "deliveryChannels": ["native"],
+            "listingOrder": 0,
+            "resolution": "winner"
+          }
+        ],
+        "observationsTruncated": false,
+        "protected": false
+      }
+    ],
+    "nextCursor": null
+  },
+  "partial": {
+    "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "checkout": "worktree",
+    "coverage": "partial-truncated",
+    "instances": [
+      {
+        "instanceId": "codex",
+        "driver": "codex",
+        "status": "held"
+      }
+    ],
+    "instancesTruncated": true,
+    "rows": [
+      {
+        "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "identityMode": "canonical",
+        "kind": "file",
+        "origin": "provider",
+        "state": "active",
+        "provenance": "workspace",
+        "name": "Review",
+        "aliases": [
+          {
+            "aliasId": "dddddddddddddddddddddddddddddddd",
+            "rootId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        ],
+        "aliasesTruncated": false,
+        "observations": [
+          {
+            "instanceId": "codex",
+            "driver": "codex",
+            "nativeName": "review",
+            "pinKey": "review",
+            "enabled": true,
+            "observationKind": "native",
+            "provenance": "workspace",
+            "deliveryChannels": ["native"],
+            "listingOrder": 0,
+            "resolution": "winner"
+          }
+        ],
+        "observationsTruncated": true,
+        "protected": false
+      }
+    ],
+    "nextCursor": null
+  },
+  "pending": {
+    "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "checkout": "worktree",
+    "coverage": "partial-pending",
+    "instances": [
+      {
+        "instanceId": "codex",
+        "driver": "codex",
+        "status": "held"
+      }
+    ],
+    "instancesTruncated": false,
+    "rows": [],
+    "nextCursor": null
+  },
+  "expired": {
+    "_tag": "SkillInventoryError",
+    "reason": "cursor-expired"
+  },
+  "invalidCursor": {
+    "_tag": "SkillInventoryError",
+    "reason": "cursor-invalid"
+  },
+  "snapshotChanged": {
+    "_tag": "SkillInventoryError",
+    "reason": "snapshot-changed"
+  },
+  "targetUnavailable": {
+    "_tag": "SkillInventoryError",
+    "reason": "target-unavailable"
+  },
+  "io": {
+    "_tag": "SkillInventoryError",
+    "reason": "io-error"
+  },
+  "denied": {
+    "_tag": "EnvironmentAuthorizationError",
+    "message": "The authenticated token is missing required scope: filesystem:read.",
+    "requiredScope": "filesystem:read",
+    "requiredPermission": "filesystem:read"
+  },
+  "read": {
+    "target": {
+      "kind": "thread",
+      "threadId": "thread-a"
+    },
+    "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "found": {
+    "status": "found",
+    "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "content": "# Review\n",
+    "truncated": false,
+    "validUtf8": true,
+    "byteLength": 9,
+    "s0EditContext": {
+      "instanceId": "codex",
+      "skillName": "review",
+      "cwd": "/example/task",
+      "fileId": "file-fixture",
+      "revision": "revision-fixture",
+      "canEdit": true,
+      "canDelete": true
+    }
+  },
+  "invalidUtf8": {
+    "status": "found",
+    "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "content": "�",
+    "truncated": false,
+    "validUtf8": false,
+    "byteLength": 1
+  },
+  "truncated": {
+    "status": "found",
+    "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "content": "preview prefix",
+    "truncated": true,
+    "validUtf8": true,
+    "byteLength": 131073
+  },
+  "unavailable": [
+    {
+      "status": "missing",
+      "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "status": "virtual",
+      "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "status": "unreadable",
+      "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "status": "forbidden",
+      "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "protectedRow": {
+    "copyId": "cccccccccccccccccccccccccccccccc",
+    "identityMode": "canonical",
+    "kind": "file",
+    "origin": "provider",
+    "state": "active",
+    "provenance": "account-synced",
+    "name": "Synced Review",
+    "aliases": [],
+    "aliasesTruncated": false,
+    "observations": [],
+    "observationsTruncated": false,
+    "protected": true
+  }
+}

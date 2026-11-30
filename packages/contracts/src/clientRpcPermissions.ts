@@ -182,6 +182,14 @@ export function clientRpcRequiredScopes(
   if (method === WS_METHODS.libraryTransfer || method === WS_METHODS.libraryPreviewTransfer)
     return [AuthFilesystemReadScope, AuthSettingsWriteScope];
   if (method === WS_METHODS.libraryImport) return [AuthFilesystemReadScope, AuthSettingsWriteScope];
+  if (
+    method === WS_METHODS.libraryInspectCheckout &&
+    typeof input === "object" &&
+    input !== null &&
+    "threadId" in input &&
+    input.threadId !== undefined
+  )
+    return [AuthFilesystemReadScope, AuthOrchestrationReadScope];
   // A lock changes what agents in the checkout load, as a saved selection does.
   if (method === WS_METHODS.projectSetupApply || method === WS_METHODS.libraryWriteCheckoutLock)
     return [AuthFilesystemWriteScope, AuthSettingsWriteScope];

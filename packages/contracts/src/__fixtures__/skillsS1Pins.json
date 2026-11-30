@@ -1,0 +1,94 @@
+{
+  "read": {
+    "projectId": "project-a"
+  },
+  "laterDrivers": {
+    "projectId": "project-a",
+    "afterDriver": "codex"
+  },
+  "lockedPage": {
+    "projectId": "project-a",
+    "entries": [
+      {
+        "driver": "codex",
+        "skillNames": []
+      }
+    ],
+    "nextDriver": null,
+    "lockedByPolicy": {
+      "path": "defaultActivePromptSkills",
+      "organization": "Example"
+    }
+  },
+  "add": {
+    "projectId": "project-a",
+    "driver": "codex",
+    "skillNames": ["review"],
+    "expectedOverride": null
+  },
+  "explicitOff": {
+    "projectId": "project-a",
+    "driver": "codex",
+    "skillNames": [],
+    "expectedOverride": ["review"]
+  },
+  "reset": {
+    "projectId": "project-a",
+    "driver": "codex",
+    "skillNames": null,
+    "expectedOverride": []
+  },
+  "written": {
+    "projectId": "project-a",
+    "driver": "codex",
+    "configuredOverride": [],
+    "effectiveOverride": []
+  },
+  "cleared": {
+    "projectId": "project-a",
+    "driver": "codex",
+    "configuredOverride": null,
+    "effectiveOverride": null
+  },
+  "lockedValue": {
+    "projectId": "project-a",
+    "driver": "codex",
+    "configuredOverride": [],
+    "effectiveOverride": null
+  },
+  "errors": [
+    {
+      "_tag": "ProjectHarnessPinsError",
+      "reason": "project-unavailable",
+      "lockedByPolicy": null
+    },
+    {
+      "_tag": "ProjectHarnessPinsError",
+      "reason": "unsupported-driver",
+      "lockedByPolicy": null
+    },
+    {
+      "_tag": "ProjectHarnessPinsError",
+      "reason": "conflict",
+      "lockedByPolicy": null
+    },
+    {
+      "_tag": "ProjectHarnessPinsError",
+      "reason": "paused-add",
+      "lockedByPolicy": null
+    },
+    {
+      "_tag": "ProjectHarnessPinsError",
+      "reason": "settings-unavailable",
+      "lockedByPolicy": null
+    },
+    {
+      "_tag": "ProjectHarnessPinsError",
+      "reason": "policy-locked",
+      "lockedByPolicy": {
+        "path": "defaultActivePromptSkills",
+        "organization": "Example"
+      }
+    }
+  ]
+}

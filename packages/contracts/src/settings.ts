@@ -1401,6 +1401,43 @@ export const ProjectContextDefaults = Schema.Struct({
   contextRescueOrderRevision: Schema.optionalKey(TrimmedNonEmptyString),
 });
 
+export const SERVER_OWNED_PROJECT_OVERRIDE_KEYS = [
+  ...Struct.keys(ProjectContextDefaults.fields),
+  "activePromptSkillsByDriver",
+] as const;
+export type ServerOwnedProjectOverrideKey = (typeof SERVER_OWNED_PROJECT_OVERRIDE_KEYS)[number];
+
+export const ProjectActivePromptSkillsByDriver = Schema.Record(
+  ProviderDriverKind,
+  ActivePromptSkillNames,
+);
+export type ProjectActivePromptSkillsByDriver = typeof ProjectActivePromptSkillsByDriver.Type;
+
+const decodeProjectDriverSkillsEntry = Schema.decodeUnknownOption(
+  Schema.Tuple([ProviderDriverKind, ActivePromptSkillNames]),
+);
+const StoredProjectActivePromptSkillsByDriver = Schema.optionalKey(Schema.Unknown).pipe(
+  Schema.decodeTo(
+    Schema.optionalKey(ProjectActivePromptSkillsByDriver),
+    SchemaTransformation.transformOptional<
+      typeof ProjectActivePromptSkillsByDriver.Encoded,
+      unknown
+    >({
+      decode: (input) =>
+        Option.flatMap(input, (value) => {
+          if (value === null || typeof value !== "object" || Array.isArray(value)) {
+            return Option.none();
+          }
+          const entries = Object.entries(value).flatMap((entry) =>
+            Option.toArray(decodeProjectDriverSkillsEntry(entry)),
+          );
+          return entries.length > 0 ? Option.some(Object.fromEntries(entries)) : Option.none();
+        }),
+      encode: (value) => value,
+    }),
+  ),
+);
+
 /** Absent keys inherit; null is a value for nullable settings.
  * providerInstances overrides fields per instance; other keys replace the whole setting. */
 export const ProjectSettingsOverrides = Schema.Struct({
@@ -1433,11 +1470,12 @@ export const ProjectSettingsOverrides = Schema.Struct({
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   speechProjectCustomWords: Schema.optionalKey(SpeechCustomWords),
   defaultActivePromptSkills: Schema.optionalKey(StoredActivePromptSkills),
+  activePromptSkillsByDriver: StoredProjectActivePromptSkillsByDriver,
   providerInstances: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, ProjectProviderInstanceOverride),
   ),
 } satisfies Record<
-  ProjectScopedServerSettingKey | keyof typeof ProjectContextDefaults.fields | "providerInstances",
+  ProjectScopedServerSettingKey | ServerOwnedProjectOverrideKey | "providerInstances",
   unknown
 >);
 export type ProjectSettingsOverrides = typeof ProjectSettingsOverrides.Type;
@@ -2183,17 +2221,14 @@ export const ServerSettingsPatch = Schema.Struct({
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
   fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
-  /** Replaces each project's override set; null removes it. Omitted providerInstances retains its stored value. */
+  /** Replaces writable project overrides. Null clears them. On replacement, omitted providerInstances are preserved. */
   projectSettingsOverrides: Schema.optionalKey(
     Schema.Record(
       ProjectId,
       Schema.NullOr(
         keepUnknownOverrideKeys(
           Schema.Struct({
-            ...Struct.omit(
-              ProjectSettingsOverrides.fields,
-              Struct.keys(ProjectContextDefaults.fields),
-            ),
+            ...Struct.omit(ProjectSettingsOverrides.fields, SERVER_OWNED_PROJECT_OVERRIDE_KEYS),
             sourceControlWritingStyle: Schema.optionalKey(SourceControlWritingStyleSettings),
             // Stored lists decode leniently; a write is held to the same rules as the environment's.
             defaultActivePromptSkills: Schema.optionalKey(ActivePromptSkillNames),

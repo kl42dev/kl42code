@@ -1,0 +1,317 @@
+{
+  "capabilitiesBefore": {
+    "schemaVersion": 1,
+    "portableSchemaVersion": 1,
+    "limits": {
+      "revisionDecodedBytes": 8388608,
+      "revisionFiles": 2048,
+      "requestBodyBytes": 12582912,
+      "accountStoredBytes": 268435456,
+      "accountRevisions": 512,
+      "accountProjects": 256,
+      "projectPlacements": 64,
+      "selectionEntries": 256,
+      "pageSize": 100
+    },
+    "teamScopes": true,
+    "publisherAttribution": true
+  },
+  "capabilitiesAfter": {
+    "schemaVersion": 1,
+    "portableSchemaVersion": 1,
+    "limits": {
+      "revisionDecodedBytes": 8388608,
+      "revisionFiles": 2048,
+      "requestBodyBytes": 12582912,
+      "accountStoredBytes": 268435456,
+      "accountRevisions": 512,
+      "accountProjects": 256,
+      "projectPlacements": 64,
+      "selectionEntries": 256,
+      "pageSize": 100
+    },
+    "teamScopes": true,
+    "publisherAttribution": true,
+    "skillSummaries": true
+  },
+  "capabilitiesOff": {
+    "schemaVersion": 1,
+    "portableSchemaVersion": 1,
+    "limits": {
+      "revisionDecodedBytes": 8388608,
+      "revisionFiles": 2048,
+      "requestBodyBytes": 12582912,
+      "accountStoredBytes": 268435456,
+      "accountRevisions": 512,
+      "accountProjects": 256,
+      "projectPlacements": 64,
+      "selectionEntries": 256,
+      "pageSize": 100
+    },
+    "teamScopes": true,
+    "publisherAttribution": true,
+    "skillSummaries": false
+  },
+  "basePackagesQuery": {
+    "limit": "25"
+  },
+  "richPackagesQuery": {
+    "limit": "25",
+    "includeSkills": "true"
+  },
+  "exactRevisionsQuery": {
+    "includeSkills": "true",
+    "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "cursor": "headNext"
+  },
+  "firstBasePackages": {
+    "packages": [
+      {
+        "packageId": "review-kit",
+        "revisionCount": 2,
+        "latestPublishedAt": "2026-11-30T12:00:00.000Z"
+      }
+    ],
+    "nextCursor": null
+  },
+  "firstBaseRevisions": {
+    "revisions": [
+      {
+        "packageId": "review-kit",
+        "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "name": "Review Kit",
+        "version": null,
+        "fileCount": 3,
+        "totalBytes": 123,
+        "sourceEnvironmentId": null,
+        "publishedAt": "2026-11-30T12:00:00.000Z",
+        "publisher": {
+          "userId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "username": "alice",
+          "displayName": "Alice"
+        }
+      }
+    ],
+    "nextCursor": null
+  },
+  "richPackagesPersonal": {
+    "packages": [
+      {
+        "packageId": "review-kit",
+        "revisionCount": 2,
+        "latestPublishedAt": "2026-11-30T12:00:00.000Z",
+        "head": {
+          "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "publishedAt": "2026-11-30T12:00:00.000Z",
+          "publisher": {
+            "userId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "username": "alice",
+            "displayName": "Alice"
+          },
+          "name": "Review Kit",
+          "version": null,
+          "summaryStatus": "ok",
+          "skills": [
+            {
+              "componentId": "review",
+              "name": "Review",
+              "description": "Review a change"
+            }
+          ],
+          "skillsComplete": false,
+          "skillsNextCursor": "headNext"
+        }
+      }
+    ],
+    "nextCursor": null
+  },
+  "richPackagesTeamA": {
+    "packages": [
+      {
+        "packageId": "review-kit",
+        "revisionCount": 2,
+        "latestPublishedAt": "2026-11-30T12:01:00.000Z",
+        "head": {
+          "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "publishedAt": "2026-11-30T12:01:00.000Z",
+          "publisher": {
+            "userId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "username": "bobby",
+            "displayName": "Bobby"
+          },
+          "name": "Review Kit",
+          "version": null,
+          "summaryStatus": "ok",
+          "skills": [
+            {
+              "componentId": "review",
+              "name": "Review",
+              "description": "Review a change"
+            }
+          ],
+          "skillsComplete": false,
+          "skillsNextCursor": "headNext"
+        }
+      }
+    ],
+    "nextCursor": null
+  },
+  "richPackagesTeamB": {
+    "packages": [
+      {
+        "packageId": "review-kit",
+        "revisionCount": 2,
+        "latestPublishedAt": "2026-11-30T12:02:00.000Z",
+        "head": {
+          "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "publishedAt": "2026-11-30T12:02:00.000Z",
+          "publisher": null,
+          "name": "Review Kit",
+          "version": null,
+          "summaryStatus": "ok",
+          "skills": [
+            {
+              "componentId": "review",
+              "name": "Review",
+              "description": "Review a change"
+            }
+          ],
+          "skillsComplete": false,
+          "skillsNextCursor": "headNext"
+        }
+      }
+    ],
+    "nextCursor": null
+  },
+  "scopeHeaders": {
+    "personal": {},
+    "teamA": {
+      "x-ws-connect-registry-scope": "team:22222222-2222-4222-8222-222222222222"
+    },
+    "teamB": {
+      "x-ws-connect-registry-scope": "team:33333333-3333-4333-8333-333333333333"
+    }
+  },
+  "finalExactChunk": {
+    "revisions": [
+      {
+        "packageId": "review-kit",
+        "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "name": "Review Kit",
+        "version": null,
+        "fileCount": 3,
+        "totalBytes": 123,
+        "sourceEnvironmentId": null,
+        "publishedAt": "2026-11-30T12:00:00.000Z",
+        "publisher": {
+          "userId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "username": "alice",
+          "displayName": "Alice"
+        },
+        "summaryStatus": "ok",
+        "skills": [
+          {
+            "componentId": "verify",
+            "name": "Verify"
+          }
+        ],
+        "skillsComplete": true
+      }
+    ],
+    "nextCursor": null
+  },
+  "corruptHead": {
+    "revisionId": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "publishedAt": "2026-11-30T12:00:00.000Z",
+    "publisher": {
+      "userId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "username": "alice",
+      "displayName": "Alice"
+    },
+    "name": "Review Kit",
+    "version": null,
+    "summaryStatus": "manifest-invalid",
+    "skills": [],
+    "skillsComplete": false,
+    "skillsNextCursor": null
+  },
+  "oversizedHead": {
+    "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "publishedAt": "2026-11-30T12:00:00.000Z",
+    "publisher": {
+      "userId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "username": "alice",
+      "displayName": "Alice"
+    },
+    "name": "Review Kit",
+    "version": null,
+    "summaryStatus": "too-large",
+    "skills": [],
+    "skillsComplete": false,
+    "skillsNextCursor": null
+  },
+  "verifiedSkillFreeHead": {
+    "revisionId": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "publishedAt": "2026-11-30T12:00:00.000Z",
+    "publisher": {
+      "userId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "username": "alice",
+      "displayName": "Alice"
+    },
+    "name": "Review Kit",
+    "version": null,
+    "summaryStatus": "ok",
+    "skills": [],
+    "skillsComplete": true,
+    "skillsNextCursor": null
+  },
+  "cursorError": {
+    "_tag": "ConnectRegistrySkillQueryError",
+    "code": "registry_invalid_skill_query",
+    "reason": "cursor-invalid"
+  },
+  "scopedForbidden": {
+    "_tag": "ConnectRegistrySpaceForbiddenError",
+    "code": "registry_space_forbidden"
+  },
+  "exactGone": {
+    "_tag": "ConnectRegistryNotFoundError",
+    "code": "registry_not_found",
+    "resource": "revision"
+  },
+  "capabilitiesLegacyTeam": {
+    "schemaVersion": 1,
+    "portableSchemaVersion": 1,
+    "limits": {
+      "revisionDecodedBytes": 8388608,
+      "revisionFiles": 2048,
+      "requestBodyBytes": 12582912,
+      "accountStoredBytes": 268435456,
+      "accountRevisions": 512,
+      "accountProjects": 256,
+      "projectPlacements": 64,
+      "selectionEntries": 256,
+      "pageSize": 100
+    },
+    "teamLibrary": true
+  },
+  "bareRegistryMissing": {
+    "status": 404,
+    "body": null
+  },
+  "incompatibleRichPackages": {
+    "packages": [
+      {
+        "packageId": "review-kit",
+        "revisionCount": 2,
+        "latestPublishedAt": "2026-11-30T12:00:00.000Z"
+      }
+    ],
+    "nextCursor": null
+  },
+  "filterNeedsFlag": {
+    "_tag": "ConnectRegistrySkillQueryError",
+    "code": "registry_invalid_skill_query",
+    "reason": "revision-filter-requires-skills"
+  }
+}
