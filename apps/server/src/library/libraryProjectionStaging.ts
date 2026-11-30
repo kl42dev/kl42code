@@ -274,7 +274,7 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
         parent: HeldDirectory,
         name: string,
         mode: "new" | "if-missing",
-        permissions = 0o755,
+        permissions: number = 0o755,
         options?: { readonly exactMode?: boolean },
       ): Promise<HeldDirectory> => {
         const path = childPath(parent, name);
