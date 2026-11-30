@@ -4,14 +4,15 @@ import {
   unpinsAfterActivePromptDelete,
 } from "../providerSkills.ts";
 import { transitionSkillsPanel, type ActionPanel, type Detail } from "./skillsActionPanel.ts";
-import type { SkillsActionRun } from "./skillsActions.ts";
+import type { SkillsActionRun } from "./skillsActionRuns.ts";
 import type { SkillsAuthority } from "./skillsAuthority.ts";
-import { failure, invalidCursor, type SkillsSources } from "./skillsSources.ts";
+import { invalidCursor, type SkillsSources } from "./skillsSources.ts";
 import { inventoryCopyIdentity } from "./skillsSourceRows.ts";
 import type { SkillsView } from "./skillsManager.ts";
 import { configuredPins, pinTarget, type createSkillsPinEdits } from "./skillsPinEdits.ts";
 import {
   skillCapability,
+  failure,
   type SkillsFileReceipt,
   type SkillsManagerAdapter,
   type SkillsTargetId,

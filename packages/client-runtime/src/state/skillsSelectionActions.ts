@@ -1,6 +1,6 @@
 import type { LibrarySelectionEntry } from "@t3tools/contracts/library";
 import type { ActionPanel, Detail } from "./skillsActionPanel.ts";
-import type { SkillsActionRun } from "./skillsActions.ts";
+import type { SkillsActionRun } from "./skillsActionRuns.ts";
 import type { SkillsAuthority } from "./skillsAuthority.ts";
 import type { SkillsView } from "./skillsManager.ts";
 import {

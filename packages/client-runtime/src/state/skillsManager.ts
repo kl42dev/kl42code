@@ -302,7 +302,10 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       readonly pins: readonly SkillsInventoryPin[] | undefined;
     }
   >();
-  const detailViews = new WeakMap<object, NonNullable<SkillsManagerSnapshot["detail"]>>();
+  const detailViews = new WeakMap<
+    object,
+    Partial<Record<"current" | "checking" | "stale", NonNullable<SkillsManagerSnapshot["detail"]>>>
+  >();
   const suspensionViews = new WeakMap<object, object>();
   const suspendedCapability = skillCapability("suspended");
   function suspendCapabilities(value: unknown): unknown {
@@ -422,8 +425,11 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     const rawDetail = actions.currentDetail();
     let projectedDetail = detail;
     if (detail && rawDetail && !frozen) {
-      projectedDetail = reuseUnchanged(detailViews.get(rawDetail), detail);
-      detailViews.set(rawDetail, projectedDetail);
+      const state = detailStatus ?? "current";
+      const cached = detailViews.get(rawDetail) ?? {};
+      projectedDetail = reuseUnchanged(cached[state] ?? cached.current, detail);
+      cached[state] = projectedDetail;
+      detailViews.set(rawDetail, cached);
     }
     const pins = view.visible
       ? resolveSkillsPins(
@@ -451,7 +457,6 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         show: skillCapability(view.visible || view.suspended ? "already-visible" : null),
         hide: skillCapability(view.visible || view.suspended ? null : "hidden"),
         suspend: surface,
-        resume: skillCapability(view.suspended ? null : "not-suspended"),
         refresh: surface,
         revalidate: surface,
         search: skillCapability(view.suspended ? "suspended" : null),

@@ -7,15 +7,18 @@ import {
 import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
 import * as Struct from "effect/Struct";
 import { resolveSkillsPins, validateSkillsPinEdit } from "../skillsManager.ts";
+import type { ActionScope } from "./skillsActionRuns.ts";
+import { pinKeysForRow, reuseProjectedArray, type Row } from "./skillsSourceRows.ts";
 import type { ActionPanel } from "./skillsActionPanel.ts";
 import type { SkillsAuthority } from "./skillsAuthority.ts";
 import {
   skillCapability,
   type PinScope,
+  type SkillsInventoryPin,
   type SkillsPinsView,
   type SkillsUnavailable,
 } from "./skillsManagerTypes.ts";
-import type { SkillsView } from "./skillsManager.ts";
+import type { SkillsRowRef, SkillsView } from "./skillsManager.ts";
 
 export const pinTarget = ({ project, thread }: SkillsView["launch"]) => ({
   projectId: project?.projectId,
@@ -90,7 +93,9 @@ export function createSkillsPinEdits(
             ? "policy-locked"
             : remaining.length === names.length
               ? "no-pins"
-              : validateSkillsPinEdit(names, remaining, paused),
+              : validateSkillsPinEdit([], remaining, false) === "invalid-pins"
+                ? "invalid-pins"
+                : null,
         );
       },
       edits: {
@@ -133,25 +138,80 @@ export function createSkillsPinEdits(
       },
     };
   }
+  function current(): SkillsPinsView | null {
+    const { tab, visible, launch } = read();
+    if (!visible) return null;
+    const detail = panel()?.detail;
+    const scope = detail?.kind === "pins" ? detail.scope : tab;
+    if (scope === "library" || scope === "connect") return null;
+    if ((scope === "project" && !launch.project) || (scope === "thread" && !launch.thread))
+      return null;
+    const base = scopePins(scope);
+    return scope === "driver" && detail?.kind === "pins"
+      ? { ...detail, inherited: base.inherited, inheritedSource: base.inheritedSource }
+      : base;
+  }
+  const noPins: readonly SkillsInventoryPin[] = [];
+  const pinKeys = new WeakMap<
+    Row,
+    {
+      readonly driver: ProviderDriverKind | undefined;
+      readonly instanceId: SkillsView["launch"]["instanceId"];
+      readonly keys: readonly { readonly key: string; readonly canonical: string }[];
+    }
+  >();
+  function rows(
+    blocked: SkillsUnavailable | null,
+    rowReason: (ref: SkillsRowRef) => SkillsUnavailable | null,
+    pending: ActionScope | undefined,
+  ) {
+    const { tab } = read();
+    const scope = current();
+    if (!scope || tab === "library" || tab === "connect") return () => noPins;
+    const names = new Set(configuredPins(scope).map(activePromptSkillKey));
+    const { edits, remove } = affordance(scope, blocked);
+    const removals = new Map<string, ReturnType<typeof remove>>();
+    const { instanceId } = read().launch;
+    const { driver } = scope;
+    return (row: Row, previous = noPins) => {
+      let cached = pinKeys.get(row);
+      if (!cached || cached.driver !== driver || cached.instanceId !== instanceId) {
+        cached = {
+          driver,
+          instanceId,
+          keys: pinKeysForRow(row, driver, instanceId).map((key) => ({
+            key,
+            canonical: activePromptSkillKey(key),
+          })),
+        };
+        pinKeys.set(row, cached);
+      }
+      const source = rowReason(row.view.ref);
+      return reuseProjectedArray(cached.keys, previous, ({ key, canonical }, prior) => {
+        const pinned = names.has(canonical);
+        const reason =
+          source ??
+          (typeof pending === "object" &&
+          pending.ref === row.view.ref &&
+          activePromptSkillKey(pending.key) === canonical
+            ? "busy"
+            : null);
+        if (pinned && !removals.has(canonical)) removals.set(canonical, remove(key));
+        const toggle = reason ? skillCapability(reason) : (removals.get(canonical) ?? edits.add);
+        return prior?.key === key && prior.pinned === pinned && prior.toggle === toggle
+          ? prior
+          : { key, pinned, toggle };
+      });
+    };
+  }
   return {
     scopePins,
     affordance,
     edits: (p: SkillsPinsView | null, blocked?: SkillsUnavailable | null) =>
       affordance(p, blocked).edits,
     editError,
-    current(): SkillsPinsView | null {
-      const { tab, visible, launch } = read();
-      if (!visible) return null;
-      const detail = panel()?.detail;
-      const scope = detail?.kind === "pins" ? detail.scope : tab;
-      if (scope === "library" || scope === "connect") return null;
-      if ((scope === "project" && !launch.project) || (scope === "thread" && !launch.thread))
-        return null;
-      const base = scopePins(scope);
-      return scope === "driver" && detail?.kind === "pins"
-        ? { ...detail, inherited: base.inherited, inheritedSource: base.inheritedSource }
-        : base;
-    },
+    current,
+    rows,
     describe(p: SkillsPinsView, blocked?: SkillsUnavailable | null) {
       const configured = configuredPins(p);
       return {

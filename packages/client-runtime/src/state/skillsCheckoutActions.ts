@@ -1,5 +1,6 @@
 import type { ActionPanel } from "./skillsActionPanel.ts";
-import type { SkillsActionRun, SkillsPanelOpen } from "./skillsActions.ts";
+import type { SkillsPanelOpen } from "./skillsActions.ts";
+import type { SkillsActionRun } from "./skillsActionRuns.ts";
 import { checkoutInput, type SkillsAuthority } from "./skillsAuthority.ts";
 import type { SkillsView } from "./skillsManager.ts";
 import type {

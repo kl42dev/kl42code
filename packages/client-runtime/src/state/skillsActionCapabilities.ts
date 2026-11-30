@@ -20,6 +20,7 @@ export function skillActionCapabilities({
   auth,
   sources,
   blocked,
+  taskBlocked,
   surfaceReason,
   openingReason,
   toolsTarget,
@@ -31,6 +32,7 @@ export function skillActionCapabilities({
   auth: SkillsAuthority;
   sources: SkillsSources;
   blocked: () => SkillsUnavailable | null;
+  taskBlocked: () => SkillsUnavailable | null;
   surfaceReason: () => SkillsUnavailable | null;
   openingReason: () => SkillsUnavailable | null;
   toolsTarget: () => SkillsPackageTarget | null;
@@ -111,10 +113,10 @@ export function skillActionCapabilities({
     );
   };
   const relayReason = (ref: SkillsConnectActions["ref"]) =>
-    blocked() ?? sources.scopeReason(ref.source) ?? (live(ref) ? null : "stale");
-  const removeReason = (ref: SkillsConnectActions["ref"]) => {
+    taskBlocked() ?? sources.scopeReason(ref.source) ?? (live(ref) ? null : "stale");
+  const removeReason = (ref: SkillsConnectActions["ref"], reason = relayReason(ref)) => {
     const role = sources.exact(ref.source)?.role;
-    return relayReason(ref) ?? (role === "owner" || role === "admin" ? null : "denied");
+    return reason ?? (role === "owner" || role === "admin" ? null : "denied");
   };
   const publishReason = (
     ref: NonNullable<Parameters<SkillsManagerAdapter["previewPublish"]>[0]>,
@@ -127,17 +129,20 @@ export function skillActionCapabilities({
       : auth.allows("previewExport", undefined, ref.environmentId)
         ? null
         : "denied");
-  const remoteAffordance = () => {
+  const remoteAffordance = (insideDetail = false) => {
+    const detailReason = insideDetail ? blocked() : null;
     let destinations: ReturnType<typeof auth.pullDestinations> | undefined;
     return (
       ref: SkillsConnectActions["ref"],
       previous?: SkillsConnectActions,
     ): SkillsConnectActions => {
-      const reason = relayReason(ref);
-      const open = skillCapability(openingReason());
-      const tools = skillCapability(connectToolsReason(ref.source));
-      const continueHead = skillCapability(sources.moreReason(ref.source.scope, ref));
-      const remove = skillCapability(removeReason(ref));
+      const reason = detailReason ?? relayReason(ref);
+      const open = skillCapability(detailReason ?? openingReason());
+      const tools = skillCapability(detailReason ?? connectToolsReason(ref.source));
+      const continueHead = skillCapability(
+        detailReason ?? sources.moreReason(ref.source.scope, ref),
+      );
+      const remove = skillCapability(removeReason(ref, reason));
       const pull = reuseProjectedArray(
         (destinations ??= auth.pullDestinations()),
         previous?.pull,

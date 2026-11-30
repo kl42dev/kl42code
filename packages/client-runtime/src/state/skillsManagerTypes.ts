@@ -207,7 +207,6 @@ export const skillsUnavailableReasons = [
   "policy-locked",
   "pin-limit",
   "invalid-pins",
-  "reduce-pins",
   "no-pins",
   "already-inherited",
   "catalog-pending",
@@ -219,7 +218,6 @@ export const skillsUnavailableReasons = [
   "already-selected",
   "not-applicable",
   "already-visible",
-  "not-suspended",
   "no-receipt",
   "no-earlier-results",
   "window-full",
@@ -252,8 +250,40 @@ export const skillsOperationFailures = [
   "conflict",
   "already-exists",
   "invalid-name",
+  "reduce-pins",
 ] as const;
 export type SkillsFailure = SkillsUnavailable | (typeof skillsOperationFailures)[number];
+
+const failureNames: ReadonlySet<string> = new Set([
+  ...skillsOperationFailures,
+  ...skillsUnavailableReasons,
+]);
+const failureAliases = new Map<string, SkillsFailure>([
+  ["not_found", "missing-copy"],
+  ["not_editable", "read-only"],
+  ["already_exists", "already-exists"],
+  ["invalid_name", "invalid-name"],
+  ["missing_workspace", "needs-project"],
+  ["too_large", "too-large"],
+  ["io_error", "io-error"],
+  ["unsupported-driver", "unsupported"],
+  ["settings-unavailable", "unavailable"],
+]);
+function isSkillsFailure(value: string): value is SkillsFailure {
+  return failureNames.has(value);
+}
+export const failure = (e: unknown): SkillsFailure => {
+  if (typeof e !== "object" || e === null) return "operation-failed";
+  if ("_tag" in e && e._tag === "EnvironmentAuthorizationError") return "denied";
+  for (const key of ["reason", "error", "code"] as const) {
+    const value = (e as Partial<Record<typeof key, unknown>>)[key];
+    if (typeof value !== "string") continue;
+    const alias = failureAliases.get(value);
+    if (alias) return alias;
+    if (isSkillsFailure(value)) return value;
+  }
+  return "operation-failed";
+};
 
 export type SkillsCapability =
   | { readonly enabled: true; readonly reason: null }
@@ -355,7 +385,6 @@ export type SkillsControlName =
   | "show"
   | "hide"
   | "suspend"
-  | "resume"
   | "refresh"
   | "revalidate"
   | "search"
