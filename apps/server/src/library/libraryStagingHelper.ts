@@ -12,6 +12,7 @@ const { O_RDONLY, O_WRONLY, O_CREAT, O_EXCL, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK
 const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
 const uid = BigInt(process.getuid());
 const big = { bigint: true };
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 let anchored = false;
 const unsafe = (reason) => Object.assign(new Error(reason), { unsafe: true });
 const same = (stat, id) => stat.dev === id.dev && stat.ino === id.ino;
@@ -36,7 +37,7 @@ const openDirectory = (name, what, noFollow = O_NOFOLLOW) => {
 };
 const owned = (stat, what) => {
   if (!stat.isDirectory() || stat.uid !== uid) throw unsafe("not a directory owned by this process: " + what);
-  return identity(stat);
+  return { ...identity(stat), mode: Number(stat.mode) & 0o7777 };
 };
 const walk = (path) => {
   const names = path.split("/").slice(1);
@@ -74,15 +75,23 @@ const operations = {
   walk({ path }) {
     return walk(path);
   },
-  makeDirectory({ name, permissions, exclusive }) {
+  makeDirectory({ name, permissions, exclusive, exactMode }) {
+    let created = false;
     try {
       fs.mkdirSync(single(name), permissions);
+      created = true;
     } catch (cause) {
       if (exclusive || cause.code !== "EEXIST") throw cause;
     }
     const fd = openDirectory(name, name);
     try {
-      return owned(fs.fstatSync(fd, big), name);
+      const stat = fs.fstatSync(fd, big);
+      const info = owned(stat, name);
+      if (created && exactMode === true && info.mode !== permissions) {
+        fs.fchmodSync(fd, permissions);
+        return owned(fs.fstatSync(fd, big), name);
+      }
+      return info;
     } finally {
       fs.closeSync(fd);
     }
@@ -101,7 +110,54 @@ const operations = {
       fs.closeSync(fd);
     }
   },
-  create({ name, bytes, mode }) {
+  statDirectory({ dev, ino }) {
+    anchor();
+    const fd = openDirectory(".", ".");
+    try {
+      const stat = fs.fstatSync(fd, big);
+      const info = owned(stat, ".");
+      if (!same(stat, { dev, ino })) throw unsafe("directory was replaced");
+      return info;
+    } finally {
+      fs.closeSync(fd);
+    }
+  },
+  chmodDirectory({ name, dev, ino, mode }) {
+    const fd = openDirectory(single(name), name);
+    try {
+      const stat = fs.fstatSync(fd, big);
+      owned(stat, name);
+      if (!same(stat, { dev, ino })) throw unsafe("directory was replaced: " + name);
+      fs.fchmodSync(fd, mode);
+    } finally {
+      fs.closeSync(fd);
+    }
+  },
+  fsyncDirectory({ dev, ino }) {
+    anchor();
+    const fd = openDirectory(".", ".");
+    try {
+      const stat = fs.fstatSync(fd, big);
+      owned(stat, ".");
+      if (!same(stat, { dev, ino })) throw unsafe("directory was replaced");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  },
+  fsyncFile({ name, dev, ino }) {
+    const fd = fs.openSync(single(name), O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    try {
+      const stat = fs.fstatSync(fd, big);
+      if (!stat.isFile() || stat.uid !== uid || !same(stat, { dev, ino })) {
+        throw unsafe("file was replaced: " + name);
+      }
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  },
+  create({ name, bytes, mode, fsync }) {
     const fd = fs.openSync(single(name), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600);
     const created = identity(fs.fstatSync(fd, big));
     try {
@@ -109,6 +165,7 @@ const operations = {
         offset += fs.writeSync(fd, bytes, offset, bytes.byteLength - offset);
       }
       fs.fchmodSync(fd, mode);
+      if (fsync === true) fs.fsyncSync(fd);
       return created;
     } catch (cause) {
       try {
@@ -119,25 +176,70 @@ const operations = {
       fs.closeSync(fd);
     }
   },
-  list() {
+  list({ maxEntries } = {}) {
     anchor();
-    return fs.readdirSync(".").map((name) => {
-      const stat = fs.lstatSync(name, big);
-      const kind = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other";
-      return { name, kind, ...identity(stat) };
-    });
+    if (maxEntries === undefined) {
+      return fs.readdirSync(".").map((name) => {
+        const stat = fs.lstatSync(name, big);
+        const kind = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other";
+        return { name, kind, ...identity(stat) };
+      });
+    }
+    if (typeof maxEntries !== "number" || !Number.isInteger(maxEntries) || maxEntries < 0) {
+      throw unsafe("invalid directory listing bound");
+    }
+    const dir = fs.opendirSync(".", { encoding: "buffer" });
+    const entries = [];
+    try {
+      for (;;) {
+        const dirent = dir.readSync();
+        if (dirent === null) break;
+        if (entries.length >= maxEntries) return { truncated: true, invalidName: false, entries };
+        const rawName = dirent.name;
+        let name;
+        try {
+          name = utf8.decode(rawName);
+        } catch {
+          return { truncated: false, invalidName: true, entries: [] };
+        }
+        if (!Buffer.from(name, "utf8").equals(rawName)) {
+          return { truncated: false, invalidName: true, entries: [] };
+        }
+        const stat = fs.lstatSync(rawName, big);
+        const kind = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other";
+        entries.push({ name, kind, mode: Number(stat.mode) & 0o7777, ...identity(stat) });
+      }
+    } finally {
+      dir.closeSync();
+    }
+    return { truncated: false, invalidName: false, entries };
   },
-  read({ name, dev, ino, size }) {
+  read({ name, dev, ino, size, expectedMode, requireSingleLink }) {
     let fd;
     try {
       fd = fs.openSync(single(name), O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     } catch (cause) {
       if (cause.code === "ELOOP") return null;
+      if (
+        (requireSingleLink === true || expectedMode !== undefined) &&
+        (cause.code === "ENOENT" || cause.code === "EACCES")
+      ) {
+        return null;
+      }
       throw cause;
     }
     try {
       const stat = fs.fstatSync(fd, big);
-      if (!stat.isFile() || !same(stat, { dev, ino }) || stat.size !== BigInt(size)) return null;
+      const mode = Number(stat.mode) & 0o7777;
+      if (
+        !stat.isFile() ||
+        !same(stat, { dev, ino }) ||
+        stat.size !== BigInt(size) ||
+        (requireSingleLink === true && (stat.nlink !== 1n || stat.uid !== uid)) ||
+        (expectedMode !== undefined && mode !== expectedMode)
+      ) {
+        return null;
+      }
       const bytes = new Uint8Array(size + 1);
       let length = 0;
       for (let read = -1; read !== 0 && length < bytes.length; length += read) {
@@ -145,14 +247,73 @@ const operations = {
       }
       if (length !== size) return null;
       const digest = crypto.createHash("sha256").update(bytes.subarray(0, size)).digest("hex");
-      return { sha256: "sha256:" + digest, executable: (Number(stat.mode) & 0o111) !== 0 };
+      return {
+        sha256: "sha256:" + digest,
+        executable: (mode & 0o111) !== 0,
+      };
     } finally {
       fs.closeSync(fd);
     }
   },
-  rename({ from, to }) {
+  readSmallFile({ name }) {
+    const entry = single(name);
+    let preStat;
     try {
-      fs.renameSync(single(from), single(to));
+      preStat = fs.lstatSync(entry, big);
+    } catch (cause) {
+      if (cause.code === "ENOENT") return { status: "missing" };
+      throw cause;
+    }
+    if (preStat.isSymbolicLink()) return { status: "invalid", reason: "symlink" };
+    if (!preStat.isFile()) return { status: "invalid", reason: "not-file" };
+    if (preStat.uid === uid && (Number(preStat.mode) & 0o400) === 0) {
+      return { status: "invalid", reason: "unreadable" };
+    }
+    let fd;
+    try {
+      fd = fs.openSync(entry, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    } catch (cause) {
+      if (cause.code === "ENOENT") return { status: "missing" };
+      if (cause.code === "ELOOP") return { status: "invalid", reason: "symlink" };
+      if (cause.code === "EACCES") return { status: "invalid", reason: "unreadable" };
+      throw cause;
+    }
+    try {
+      const stat = fs.fstatSync(fd, big);
+      const mode = Number(stat.mode) & 0o7777;
+      if (!stat.isFile()) return { status: "invalid", reason: "not-file" };
+      if (stat.uid !== uid) return { status: "invalid", reason: "foreign-owner" };
+      if (stat.nlink !== 1n) return { status: "invalid", reason: "hard-link" };
+      if (mode !== 0o400) return { status: "invalid", reason: "wrong-mode" };
+      if (stat.size > 256n) return { status: "invalid", reason: "too-large" };
+      const buffer = new Uint8Array(257);
+      let length = 0;
+      for (let read = -1; read !== 0 && length < 257; length += read) {
+        read = fs.readSync(fd, buffer, length, 257 - length, length);
+      }
+      if (length > 256 || BigInt(length) !== stat.size) {
+        return { status: "invalid", reason: "size-changed" };
+      }
+      return { status: "ok", bytes: buffer.subarray(0, length) };
+    } finally {
+      fs.closeSync(fd);
+    }
+  },
+  rename({ from, to, noReplace }) {
+    const source = single(from);
+    const target = single(to);
+    if (noReplace === true) {
+      let exists = false;
+      try {
+        fs.lstatSync(target, big);
+        exists = true;
+      } catch (cause) {
+        if (cause.code !== "ENOENT") throw cause;
+      }
+      if (exists) return false;
+    }
+    try {
+      fs.renameSync(source, target);
       return true;
     } catch (cause) {
       if (cause.code === "EEXIST" || cause.code === "ENOTEMPTY" || cause.code === "ENOTDIR") return false;
@@ -163,6 +324,24 @@ const operations = {
     try {
       if (!same(fs.lstatSync(single(name), big), { dev, ino })) return false;
       fs.unlinkSync(name);
+      return true;
+    } catch (cause) {
+      if (cause.code === "ENOENT") return false;
+      throw cause;
+    }
+  },
+  unlinkFile({ name }) {
+    const entry = single(name);
+    let stat;
+    try {
+      stat = fs.lstatSync(entry, big);
+    } catch (cause) {
+      if (cause.code === "ENOENT") return false;
+      throw cause;
+    }
+    if (!stat.isFile()) throw unsafe("not a regular file: " + name);
+    try {
+      fs.unlinkSync(entry);
       return true;
     } catch (cause) {
       if (cause.code === "ENOENT") return false;
