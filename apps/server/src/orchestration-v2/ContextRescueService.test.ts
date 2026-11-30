@@ -2393,6 +2393,34 @@ effectIt.effect.each([
   }).pipe(Effect.provide(layerOrchestratorFixture())),
 );
 
+effectIt.effect("reserves rescue while another fiber holds the settings write permit", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const service = yield* ContextRescue.ContextRescueService;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const { threadId, events } = yield* makeThread("rescue-settings-permit");
+    yield* sink.write({ events });
+    const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+
+    const acquired = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const holder = yield* settings
+      .withSettingsSnapshot(() =>
+        Deferred.succeed(acquired, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      )
+      .pipe(Effect.forkScoped);
+    yield* Deferred.await(acquired);
+    const receipt = yield* service
+      .start(
+        { threadId, cut, requestId: CommandId.make("reserve-during-settings-snapshot") },
+        human,
+      )
+      .pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+    yield* Fiber.join(holder);
+    expect(receipt).toMatchObject({ phase: "reserved", queueHeld: true });
+  }).pipe(Effect.provide(layerOrchestratorFixture())),
+);
+
 const layerRescueTasksTest = ThreadTasksService.layer.pipe(
   Layer.provide(
     Layer.merge(
