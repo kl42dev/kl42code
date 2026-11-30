@@ -123,7 +123,7 @@ export class LibraryManagement extends Context.Service<
     readonly commitSelection: (
       input: Input<typeof LibraryRpc.LibraryCommitInput>,
     ) => Effect.Effect<LibraryRpc.LibraryProjectSelection, LibraryRpc.LibraryOperationError>;
-    readonly supportsThreadCheckout: boolean;
+    readonly supportsThreadCheckout?: true;
     readonly inspectCheckout: (
       input: LibraryRpc.LibraryInspectCheckoutInput,
     ) => Effect.Effect<LibraryRpc.LibraryCheckoutPin, LibraryRpc.LibraryOperationError>;
@@ -233,7 +233,7 @@ const make = Effect.fn("LibraryManagement.make")(function* (threadCheckout?: {
       yield* requireProject(input.projectId);
       return yield* library.applyProjectSelection(input).pipe(Effect.mapError(wireError));
     }),
-    supportsThreadCheckout: threadCheckout !== undefined,
+    ...(threadCheckout === undefined ? {} : { supportsThreadCheckout: true as const }),
     inspectCheckout: Effect.fn("LibraryManagement.inspectCheckout")(function* ({
       projectId,
       threadId,

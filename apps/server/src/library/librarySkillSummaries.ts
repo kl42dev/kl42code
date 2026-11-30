@@ -551,8 +551,8 @@ export const makeListSkillSummaries = Effect.fn("PackageLibrary.makeListSkillSum
         index = found;
       }
       const page = yield* serve(index, input.limit ?? DEFAULT_LIMIT, cursor);
-      indexes.delete(index.id);
       index.expiresAt = (yield* Clock.currentTimeMillis) + INDEX_TTL_MS;
+      indexes.delete(index.id);
       if (page.nextCursor !== null || cursor !== undefined) indexes.set(index.id, index);
       return page;
     }, serial.withPermit);

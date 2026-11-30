@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - FileSystem cannot create a FIFO, and races spy on native lstat.
 import * as NodeChildProcess from "node:child_process";
+import type * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -32,7 +33,7 @@ import { computeRevisionId, sha256Digest } from "./libraryRevision.ts";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFSP>();
-  return { ...actual, lstat: vi.fn(actual.lstat) };
+  return { ...actual, lstat: vi.fn(actual.lstat), opendir: vi.fn(actual.opendir) };
 });
 
 const libraryLayer = PackageLibrary.layer.pipe(
@@ -182,10 +183,13 @@ describe("PackageLibrary skill summaries", () => {
       const first = yield* library.listSkillSummaries(query, sessionId);
       expect(first).toMatchObject({ status: skillsFixture.indexing.status, items: [] });
       const step = { ...query, cursor: first.nextCursor! };
-      const second = yield* library.listSkillSummaries(step, sessionId);
+      const [second, replay] = yield* Effect.all(
+        [library.listSkillSummaries(step, sessionId), library.listSkillSummaries(step, sessionId)],
+        { concurrency: 2 },
+      );
       expect(second).toMatchObject({ status: "indexing", items: [] });
       expect(second.nextCursor).not.toBe(first.nextCursor);
-      expect(yield* library.listSkillSummaries(step, sessionId)).toEqual(second);
+      expect(replay).toEqual(second);
       for (const [filter, session] of [
         [step, AuthSessionId.make("different-session")],
         [{ ...step, packageId: PACKAGE_ID }, sessionId],
@@ -215,6 +219,49 @@ describe("PackageLibrary skill summaries", () => {
         skillsFixture.cursorError,
       );
     }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect(
+    "closes an oversized directory snapshot and evicts the oldest of eight live indexes",
+    () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const { root } = yield* makeSource(summaryTree);
+        yield* importSource(root);
+        const query = { packageId: summaryPackageId, limit: 1 };
+        let reads = 0;
+        let closed = false;
+        vi.mocked(NodeFSP.opendir).mockImplementationOnce(() =>
+          Promise.resolve({
+            read: () =>
+              Promise.resolve({ name: `${String(reads++).padStart(6, "0")}${"x".repeat(249)}` }),
+            close: () => {
+              closed = true;
+              return Promise.resolve();
+            },
+          } as unknown as NodeFS.Dir),
+        );
+        expect(yield* library.listSkillSummaries(query, sessionId)).toEqual(
+          skillsFixture.indexTooLarge,
+        );
+        expect(closed).toBe(true);
+        expect(reads).toBeLessThanOrEqual(Math.floor((8 * 1024 * 1024) / (255 + 8)) + 1);
+
+        const first = yield* library.listSkillSummaries(query, sessionId);
+        expect(first.nextCursor).not.toBeNull();
+        for (let index = 0; index < 8; index++) {
+          const page = yield* library.listSkillSummaries(
+            query,
+            AuthSessionId.make(`session-${index}`),
+          );
+          expect(page.nextCursor).not.toBeNull();
+        }
+        expect(
+          yield* library
+            .listSkillSummaries({ ...query, cursor: first.nextCursor! }, sessionId)
+            .pipe(Effect.flip),
+        ).toMatchObject(skillsFixture.cursorError);
+      }).pipe(Effect.provide(libraryLayer)),
   );
 
   it.effect(
