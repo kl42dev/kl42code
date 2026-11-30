@@ -347,6 +347,23 @@ describe("ThreadTaskStopStore", () => {
         );
         assert.deepEqual(yield* read(key.operationId), leaderBefore);
         assert.deepEqual(yield* read(follower), followerBefore);
+
+        const force = uuid(9108);
+        yield* insertExactFixtureTarget(store, force, {
+          targetKind: "force",
+          action: "forceStop",
+          outcome: { state: "ended", terminalStatus: "completed" },
+        });
+        const invalidReplays = yield* Effect.forEach([follower, force], (operationId) =>
+          store.writeExactOutcome({ ...proof, operationId }).pipe(Effect.result),
+        );
+        assert.deepEqual(
+          invalidReplays.map((result) =>
+            result._tag === "Failure" ? result.failure.reason : "succeeded",
+          ),
+          ["unavailable", "unavailable"],
+        );
+
         const late = yield* store
           .writeExactOutcome({ ...key, write: { kind: "awaiting_provider" } })
           .pipe(Effect.exit);

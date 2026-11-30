@@ -1845,6 +1845,12 @@ export class ThreadTaskStopStore extends Context.Service<
                   if (currentRow === undefined) {
                     return yield* new ThreadTasksError({ reason: "receipt_not_found" });
                   }
+                  if (
+                    currentRow.leader_operation_id !== null ||
+                    currentRow.target_kind !== "provider"
+                  ) {
+                    return yield* new ThreadTasksError({ reason: "unavailable" });
+                  }
 
                   let changedOps: ReadonlyArray<ThreadTaskStopChangeEvent>;
                   if (currentRow.phase === nextPhase && currentRow.outcome_json === outcomeJson) {
@@ -1881,11 +1887,7 @@ export class ThreadTaskStopStore extends Context.Service<
                           accepted
                         : currentRow.phase === "issued" &&
                           (accepted || (write.kind !== "awaiting_provider" && settleable));
-                    if (
-                      currentRow.leader_operation_id !== null ||
-                      currentRow.target_kind !== "provider" ||
-                      !allowed
-                    ) {
+                    if (!allowed) {
                       return yield* new ThreadTasksError({ reason: "unavailable" });
                     }
                     const applied = yield* applyLeaderOutcomeInTx({
