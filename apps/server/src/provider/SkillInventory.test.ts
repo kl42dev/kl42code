@@ -3083,6 +3083,7 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
 
         const fileA = yield* writeSkillFile(path.join(home, ".agents", "skills"), "a", "# A\n");
         const fileB = yield* writeSkillFile(path.join(home, ".agents", "skills"), "b", "# B\n");
+        const fileC = yield* writeSkillFile(path.join(home, ".agents", "skills"), "c", "# C\n");
         const aliasesA: Array<string> = [fileA.file];
         for (let i = 1; i <= 3; i += 1) {
           const dir = path.join(repoDir, ".agents", "skills", `alias-a-${i}`);
@@ -3103,7 +3104,10 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             workspaceSnapshots: [
               {
                 cwd: repoDir,
-                skills: [{ name: "docs", path: fileA.file, enabled: true, scope: "user" }],
+                skills: [
+                  { name: "docs", path: fileA.file, enabled: true, scope: "user" },
+                  { name: "triage", path: fileC.file, enabled: false, scope: "user" },
+                ],
               },
             ],
           }),
@@ -3113,7 +3117,10 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             workspaceSnapshots: [
               {
                 cwd: repoDir,
-                skills: [{ name: "review", path: fileB.file, enabled: true, scope: "user" }],
+                skills: [
+                  { name: "review", path: fileB.file, enabled: true, scope: "user" },
+                  { name: "triage", path: fileB.file, enabled: true, scope: "user" },
+                ],
               },
             ],
           }),
@@ -3123,12 +3130,15 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             workspaceSnapshots: [
               {
                 cwd: repoDir,
-                skills: aliasesA.map((p) => ({
-                  name: "review",
-                  path: p,
-                  enabled: true,
-                  scope: "project",
-                })),
+                skills: [
+                  ...aliasesA.map((p) => ({
+                    name: "review",
+                    path: p,
+                    enabled: true,
+                    scope: "project",
+                  })),
+                  { name: "triage", path: fileC.file, enabled: true, scope: "project" },
+                ],
               },
             ],
           }),
@@ -3160,8 +3170,11 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             { target: { kind: "project", projectId } },
             { sessionId: SESSION_A, scopes: FULL_SCOPES },
           );
-          const rowA = page.rows.find((r) => r.observations.some((o) => o.instanceId === "p0"))!;
+          const rowA = page.rows.find((r) => r.observations.some((o) => o.pinKey === "docs"))!;
           const rowB = page.rows.find((r) => r.observations.some((o) => o.instanceId === "p1"))!;
+          const rowC = page.rows.find((r) =>
+            r.observations.some((o) => o.instanceId === "p0" && o.pinKey === "triage"),
+          )!;
 
           // For pinKey "review", fileB (personal, p1) MUST outrank fileA (project, p2), NOT inherit p0's "docs" scope!
           const reviewB = rowB.observations.find((o) => o.pinKey === "review")!;
@@ -3170,6 +3183,16 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           )!;
           assert.strictEqual(reviewB.foreignRank, 0);
           assert.strictEqual(reviewA.foreignRank, 1);
+
+          // For "triage", C keeps its first listing's personal scope and order when p2 enables it.
+          assert.deepEqual(
+            [
+              rowC.observations.find((o) => o.instanceId === "p0")?.foreignRank,
+              rowC.observations.find((o) => o.instanceId === "p2")?.foreignRank,
+              rowB.observations.find((o) => o.pinKey === "triage")?.foreignRank,
+            ],
+            [undefined, 0, 1],
+          );
 
           // All 4 aliases of fileA are preserved independently, while p2 emitted ONLY 1 observation
           // so all 8 instances (p0, p2..p8) fit without truncating observations!

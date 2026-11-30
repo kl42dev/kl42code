@@ -14,6 +14,7 @@ import {
   SKILL_INVENTORY_STATES,
   SkillInventoryError,
   activePromptCatalogCopyScope,
+  activePromptCatalogDeliveryOrder,
   activePromptLexicalCopyId,
   activePromptSkillKey,
   activePromptSkillsByName,
@@ -21,7 +22,9 @@ import {
   isActivePromptProjectScope,
   isProviderSkillListPending,
   isProviderWorkspaceSnapshotCurrent,
-  type ActivePromptCatalogCopyScope,
+  mergeActivePromptCatalog,
+  type ActivePromptCatalogInstanceList,
+  type ActivePromptCatalogListedSkill,
   type AuthEnvironmentScope,
   type AuthSessionId,
   type EnvironmentId,
@@ -145,12 +148,6 @@ const SCOPE_PROVENANCE: Readonly<Record<string, SkillProvenance>> = {
   user: "user",
   personal: "user",
   global: "user",
-};
-const COPY_SCOPE_RANK: Readonly<Record<ActivePromptCatalogCopyScope, number>> = {
-  personal: 0,
-  project: 1,
-  system: 2,
-  other: 3,
 };
 const ALIAS_STATUS_RANK: Readonly<Record<AliasFailStatus, number>> = {
   changed: 4,
@@ -283,7 +280,6 @@ type RowDraft = {
 };
 type ProviderListing = {
   readonly provider: ServerProvider;
-  readonly listIndex: number;
   readonly skills: ReadonlyArray<ServerProviderSkill>;
   readonly source:
     | { readonly kind: "machine"; readonly s0WinnerPaths: ReadonlyMap<string, string> }
@@ -294,6 +290,7 @@ type ProviderListing = {
         readonly currentScan: boolean;
       };
 };
+type RankedSkill = ActivePromptCatalogListedSkill & { readonly copyId: SkillRowId };
 type ActiveJob = {
   readonly key: string;
   readonly deferred: Deferred.Deferred<GenerationEntry, SkillInventoryError>;
@@ -964,8 +961,7 @@ const make = Effect.gen(function* () {
     let totalObs = 0;
     let observationsTruncated = false;
 
-    for (let listIndex = 0; listIndex < providers.length; listIndex += 1) {
-      const provider = providers[listIndex]!;
+    for (const provider of providers) {
       let status: SkillInventoryInstanceStatus["status"] = "held";
       let selected: ReadonlyArray<ServerProviderSkill> = [];
       let source: ProviderListing["source"] = { kind: "machine", s0WinnerPaths: new Map() };
@@ -1065,7 +1061,7 @@ const make = Effect.gen(function* () {
         else {
           if (selected.length > rem) observationsTruncated = true;
           const slice = selected.slice(0, rem);
-          providerListings.push({ provider, listIndex, skills: slice, source });
+          providerListings.push({ provider, skills: slice, source });
           totalObs += slice.length;
         }
       }
@@ -1108,10 +1104,7 @@ const make = Effect.gen(function* () {
       let truncated =
         input.initialTruncated || input.held.instancesTruncated || input.held.observationsTruncated;
       const drafts = new Map<SkillRowId, RowDraft>();
-      const winnersByPinKey = new Map<
-        string,
-        Map<SkillRowId, { readonly scopeRank: number; readonly firstListIndex: number }>
-      >();
+      const rankLists: Array<ActivePromptCatalogInstanceList<RankedSkill>> = [];
 
       const addAlias = (draft: RowDraft, alias: PrivateAlias) => {
         if (
@@ -1127,9 +1120,9 @@ const make = Effect.gen(function* () {
       };
 
       for (const listing of input.held.providerListings) {
-        const { provider, listIndex, skills } = listing;
+        const { provider, skills } = listing;
         const channels = deliveryChannelsForDriver(provider.driver);
-        const winnerByPinKey = new Map<string, SkillRowId>();
+        const ranked: Array<RankedSkill> = [];
         const chosenObs = new Map<string, { readonly index: number; readonly enabled: boolean }>();
         const items: Array<{
           readonly cand: EnrichedCandidate;
@@ -1154,9 +1147,14 @@ const make = Effect.gen(function* () {
                   skill.path,
                 );
           if (cand.truncated) truncated = true;
-          if (skill.enabled && pinKey !== null && !winnerByPinKey.has(pinKey))
-            winnerByPinKey.set(pinKey, cand.copyId);
           if (pinKey !== null) {
+            ranked.push({
+              name: pinKey,
+              path: skill.path,
+              scope: skill.scope,
+              enabled: skill.enabled,
+              copyId: cand.copyId,
+            });
             const dedupKey = `${pinKey}\0${cand.copyId}`;
             const prev = chosenObs.get(dedupKey);
             if (prev === undefined || (!prev.enabled && skill.enabled))
@@ -1164,6 +1162,8 @@ const make = Effect.gen(function* () {
           }
           items.push({ cand, skill, listingOrder, pinKey, isFile });
         }
+        rankLists.push({ instanceId: provider.instanceId, status: "ready", skills: ranked });
+        const winnerByPinKey = activePromptSkillsByName(ranked);
 
         for (let i = 0; i < items.length; i += 1) {
           const { cand, skill, listingOrder, pinKey, isFile } = items[i]!;
@@ -1196,7 +1196,7 @@ const make = Effect.gen(function* () {
           if (cand.alias !== null) addAlias(draft, cand.alias);
           if (pinKey !== null && chosenObs.get(`${pinKey}\0${cand.copyId}`)?.index !== i) continue;
 
-          const winnerId = pinKey === null ? undefined : winnerByPinKey.get(pinKey);
+          const winnerId = pinKey === null ? undefined : winnerByPinKey.get(pinKey)?.copyId;
           const resolution: SkillInventoryObservation["resolution"] = !skill.enabled
             ? "disabled"
             : pinKey === null
@@ -1235,34 +1235,27 @@ const make = Effect.gen(function* () {
             truncated = true;
           }
 
-          if (isFile && resolution === "winner" && pinKey !== null) {
-            if (
-              input.mode === "canonical" &&
-              retainedObs &&
-              cand.identityMode === "canonical" &&
-              cand.editCwd !== undefined &&
-              !draft.eligibleWinners.some(
-                (w) =>
-                  w.instanceId === provider.instanceId &&
-                  activePromptSkillKey(w.skillName) === pinKey,
-              )
-            ) {
-              draft.eligibleWinners.push({
-                instanceId: provider.instanceId,
-                driver: provider.driver,
-                skillName: skill.name,
-                lexicalFilePath: cand.lexicalFilePath,
-                editCwd: cand.editCwd,
-              });
-            }
-            const perKey = winnersByPinKey.get(pinKey) ?? new Map();
-            winnersByPinKey.set(pinKey, perKey);
-            if (!perKey.has(cand.copyId)) {
-              perKey.set(cand.copyId, {
-                scopeRank: COPY_SCOPE_RANK[activePromptCatalogCopyScope(skill, input.displayCwd)],
-                firstListIndex: listIndex,
-              });
-            }
+          if (
+            isFile &&
+            resolution === "winner" &&
+            pinKey !== null &&
+            input.mode === "canonical" &&
+            retainedObs &&
+            cand.identityMode === "canonical" &&
+            cand.editCwd !== undefined &&
+            !draft.eligibleWinners.some(
+              (w) =>
+                w.instanceId === provider.instanceId &&
+                activePromptSkillKey(w.skillName) === pinKey,
+            )
+          ) {
+            draft.eligibleWinners.push({
+              instanceId: provider.instanceId,
+              driver: provider.driver,
+              skillName: skill.name,
+              lexicalFilePath: cand.lexicalFilePath,
+              editCwd: cand.editCwd,
+            });
           }
         }
       }
@@ -1274,15 +1267,15 @@ const make = Effect.gen(function* () {
         truncated = true;
 
       const foreignRanks = new Map<string, number>();
-      for (const [pinKey, perKey] of winnersByPinKey) {
-        [...perKey.entries()]
-          .sort(
-            ([idA, a], [idB, b]) =>
-              a.scopeRank - b.scopeRank ||
-              a.firstListIndex - b.firstListIndex ||
-              compareAscii(idA, idB),
-          )
-          .forEach(([copyId], idx) => foreignRanks.set(`${pinKey}\0${copyId}`, idx));
+      const catalog = mergeActivePromptCatalog(
+        rankLists,
+        input.displayCwd,
+        (skill) => skill.copyId,
+      );
+      for (const skill of catalog.skills) {
+        activePromptCatalogDeliveryOrder(skill, null).forEach((copy, rank) =>
+          foreignRanks.set(`${skill.name}\0${copy.id}`, rank),
+        );
       }
 
       const rows: Array<SkillInventoryRow> = [];
