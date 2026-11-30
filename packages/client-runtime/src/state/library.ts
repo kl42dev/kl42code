@@ -69,5 +69,9 @@ export function createLibraryCommands<R, E>(runtime: Atom.AtomRuntime<Environmen
       label: "library:importSource",
       tag: WS_METHODS.libraryImportSource,
     }),
+    authorMcpPackage: createEnvironmentRpcCommand(runtime, {
+      label: "library:authorMcpPackage",
+      tag: WS_METHODS.libraryAuthorMcpPackage,
+    }),
   };
 }

@@ -230,6 +230,86 @@ describe("Library workflow", () => {
       registry.dispose();
     }
   });
+
+  it("disables commit when preview reports blockedMcp and surfaces blockedMcp on conflict errors", async () => {
+    const registry = AtomRegistry.make();
+    try {
+      const commands = createLibraryCommands(
+        Atom.runtime(Layer.empty as Layer.Layer<EnvironmentRegistry>),
+      );
+      const blocked = [
+        {
+          packageId: summary.packageId,
+          revisionId: summary.revisionId,
+          componentId: "remote" as LibraryComponentId,
+          reason: "broker-required" as const,
+        },
+      ];
+      let commitCalls = 0;
+      let previewBlocked = true;
+      const workflow = createLibraryWorkflow({
+        registry,
+        environmentId,
+        projectId,
+        available: () => true,
+        commands: {
+          ...commands,
+          list: {
+            ...commands.list,
+            run: () => Effect.succeed([{ packageId: summary.packageId, revisions: [summary] }]),
+          },
+          getSelection: {
+            ...commands.getSelection,
+            run: () => Effect.succeed(initial),
+          },
+          previewSelection: {
+            ...commands.previewSelection,
+            run: () =>
+              Effect.sync(() => ({
+                projectId,
+                baseGeneration: initial.generation,
+                locked: [],
+                changes: [],
+                conflicts: [],
+                ...(previewBlocked ? { blockedMcp: blocked } : {}),
+              })),
+          },
+          commitSelection: {
+            ...commands.commitSelection,
+            run: () =>
+              Effect.suspend(() => {
+                commitCalls += 1;
+                return Effect.fail(
+                  new LibraryOperationError({ reason: "conflict", blockedMcp: blocked }),
+                );
+              }),
+          },
+        },
+      });
+      await workflow.refresh();
+      workflow.add({ packageId: summary.packageId, revisionId: summary.revisionId });
+      await workflow.preview();
+      expect(workflow.getSnapshot().review?.preview.blockedMcp).toEqual(blocked);
+      // Commit is refused client-side while blockedMcp is present in the reviewed preview.
+      await workflow.commit();
+      expect(commitCalls).toBe(0);
+
+      // If a server conflict returns blockedMcp during commit, workflow surfaces it and clears review.
+      previewBlocked = false;
+      await workflow.preview();
+      await workflow.commit();
+      expect(commitCalls).toBe(1);
+      expect(workflow.getSnapshot()).toMatchObject({
+        error: "conflict",
+        blockedMcp: blocked,
+        review: null,
+      });
+      workflow.clear();
+      expect(workflow.getSnapshot().blockedMcp).toEqual([]);
+    } finally {
+      registry.dispose();
+    }
+  });
 });
 
 it("requires a reviewed destination before sending, discards cancellations and invalidates failed reviews", async () => {

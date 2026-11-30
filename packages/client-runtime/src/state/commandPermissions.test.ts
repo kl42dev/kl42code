@@ -823,6 +823,7 @@ it.effect.each([
   },
   { method: WS_METHODS.libraryInspectSource, required: [AuthSettingsWriteScope] },
   { method: WS_METHODS.libraryImportSource, required: [AuthSettingsWriteScope] },
+  { method: WS_METHODS.libraryAuthorMcpPackage, required: [AuthSettingsWriteScope] },
   {
     method: WS_METHODS.serverStopProviderHost,
     required: [AuthProvidersManageScope, AuthOrchestrationOperateScope],
