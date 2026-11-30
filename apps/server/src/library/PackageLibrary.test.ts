@@ -429,6 +429,47 @@ describe("PackageLibrary skill summaries", () => {
     }).pipe(Effect.provide(libraryLayer)),
   );
 
+  it.effect.each(["revision", "package"] as const)(
+    "emits each skill once when readdir repeats a %s",
+    (duplicate) =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const { root } = yield* makeSource(summaryTree);
+        const revisionId = yield* importSource(root);
+        const query = duplicate === "revision" ? { packageId: summaryPackageId } : {};
+        if (duplicate === "revision") {
+          mockSummaryDirectory((offset) => {
+            if (offset === 0 || offset === 2_048) return `${revisionId.slice(7)}.json`;
+            return offset < 2_048 ? "ignored" : null;
+          });
+        } else {
+          let reads = 0;
+          vi.mocked(NodeFSP.opendir).mockImplementationOnce(() =>
+            Promise.resolve({
+              read: () =>
+                Promise.resolve(
+                  reads++ < 2 ? { name: summaryPackageId, isDirectory: () => true } : null,
+                ),
+              close: () => Promise.resolve(),
+            } as unknown as NodeFS.Dir),
+          );
+        }
+        const first = yield* library.listSkillSummaries(query, sessionId);
+        const ready =
+          duplicate === "revision"
+            ? yield* library.listSkillSummaries({ ...query, cursor: first.nextCursor! }, sessionId)
+            : first;
+        expect(ready).toMatchObject({
+          status: "ready",
+          items: [
+            { revisionId, componentId: "review" },
+            { revisionId, componentId: "verify" },
+          ],
+          nextCursor: null,
+        });
+      }).pipe(Effect.provide(libraryLayer)),
+  );
+
   it.effect("waits to open a package found on the last physical read of a page", () =>
     Effect.gen(function* () {
       const library = yield* PackageLibrary.PackageLibrary;

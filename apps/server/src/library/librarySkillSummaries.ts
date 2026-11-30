@@ -316,6 +316,17 @@ export const makeListSkillSummaries = Effect.fn("PackageLibrary.makeListSkillSum
       index.identities.sort(
         (a, b) => compare(a.packageId, b.packageId) || compare(a.revisionId, b.revisionId),
       );
+      let unique = 0;
+      for (const identity of index.identities) {
+        const previous = index.identities[unique - 1];
+        if (
+          previous?.packageId === identity.packageId &&
+          previous.revisionId === identity.revisionId
+        )
+          continue;
+        index.identities[unique++] = identity;
+      }
+      index.identities.length = unique;
       index.scan = undefined;
       return "ready" as const;
     });
