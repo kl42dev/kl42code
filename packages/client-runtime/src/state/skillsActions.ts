@@ -26,6 +26,7 @@ import { createSkillsCheckoutActions } from "./skillsCheckoutActions.ts";
 import { createSkillsSelectionActions } from "./skillsSelectionActions.ts";
 
 import {
+  createSkillsPanel,
   sameSkillsTarget,
   transitionSkillsPanel,
   type Detail,
@@ -84,8 +85,7 @@ export function createSkillsActions(
     if (id !== undefined && !p?.owners.includes(id)) return;
     if (!p) return;
     panel = null;
-    p.controller.abort();
-    p.stop?.();
+    transitionSkillsPanel(p, { kind: "close" });
     if (p !== active && (p.detail.kind === "pull" || p.detail.kind === "publish"))
       sources.store?.cancelReview(p.detail.review.reviewId);
   }
@@ -95,14 +95,7 @@ export function createSkillsActions(
     row?: SkillsRowView,
   ) {
     close();
-    return (panel = {
-      owners,
-      launch: read().launch,
-      state: { kind: "current" },
-      controller: new AbortController(),
-      detail: value,
-      row,
-    });
+    return (panel = createSkillsPanel(owners, read().launch, value, row));
   }
   async function open(
     owners: ActionPanel["owners"],
@@ -295,7 +288,7 @@ export function createSkillsActions(
     canAct: () => canAct() && !busy,
     open,
     onRevoked: () => {
-      close();
+      leaveDetail();
       changed();
     },
   });
@@ -303,13 +296,14 @@ export function createSkillsActions(
     const p = panel;
     if (!read().visible || busy || p?.state.kind !== "checking" || p.verifying) return;
     const controller = p.controller;
-    p.verifying = controller;
+    transitionSkillsPanel(p, { kind: "verify" });
     const settle = (result: Awaited<ReturnType<typeof revalidateSkillsDetail>>) => {
       if (panel !== p || p.controller !== controller || controller.signal.aborted) return;
       if (result.kind === "revoked") {
-        close();
+        leaveDetail();
         return;
       }
+      transitionSkillsPanel(p, { kind: "result", state: result });
       if (result.kind === "current") {
         if (result.detail) {
           p.detail = result.detail;
@@ -319,7 +313,6 @@ export function createSkillsActions(
         if (result.row) p.row = result.row;
         relay.watch(p);
       }
-      transitionSkillsPanel(p, { kind: "result", state: result });
     };
     const result = revalidateSkillsDetail(p, read, auth, sources, files, pins);
     if (result instanceof Promise)
@@ -400,10 +393,10 @@ export function createSkillsActions(
   }
   function leaveDetail() {
     const parent = panel === tools ? null : tools;
-    close();
     if (!parent) tools = null;
-    else {
-      parent.controller = new AbortController();
+    close();
+    if (parent) {
+      transitionSkillsPanel(parent, { kind: "restore" });
       panel = parent;
       advance();
     }
@@ -679,7 +672,7 @@ export function createSkillsActions(
         );
         if (owner && owner === panel) {
           if (canAct()) leaveDetail();
-          else owner.consumed = true;
+          else transitionSkillsPanel(owner, { kind: "consume" });
         }
         if (
           p.kind === "pull" &&
@@ -760,8 +753,11 @@ export function createSkillsActions(
     edited,
     close,
     evict(id: SkillsOwner) {
-      if (tools?.owners.includes(id)) tools = null;
-      close(id);
+      if (tools?.owners.includes(id)) {
+        if (tools !== panel) transitionSkillsPanel(tools, { kind: "close" });
+        tools = null;
+      }
+      if (panel?.owners.includes(id)) leaveDetail();
     },
     invalidate(id: SkillsOwner) {
       if (!read().visible) return;
@@ -771,12 +767,11 @@ export function createSkillsActions(
     },
     suspend() {
       standalone?.abort();
-      if (!panel) return;
-      panel.stop?.();
-      delete panel.stop;
-      transitionSkillsPanel(panel, { kind: "suspend" });
+      if (tools && tools !== panel) transitionSkillsPanel(tools, { kind: "suspend" });
+      if (panel) transitionSkillsPanel(panel, { kind: "suspend" });
     },
     resume() {
+      if (tools && tools !== panel) transitionSkillsPanel(tools, { kind: "resume" });
       if (panel) transitionSkillsPanel(panel, { kind: "resume" });
     },
     launchChanged() {
@@ -822,8 +817,8 @@ export function createSkillsActions(
                     : current,
         busy: busy || p?.kind === "loading",
         detailStatus: panel?.state.kind === "current" ? undefined : panel?.state.kind,
-        packageTools: seedTools || tools !== null,
-        toolsTarget: toolsTarget(),
+        packageTools: panel !== null && tools !== null,
+        toolsTarget: panel ? toolsTarget() : null,
         controls: {
           openLocalTools: skillCapability(localToolsReason()),
           openConnectTools: skillCapability(connectToolsReason()),

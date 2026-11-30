@@ -1,4 +1,9 @@
-import type { ActionPanel, Detail } from "./skillsActionPanel.ts";
+import {
+  bindSkillsDestination,
+  watchSkillsDestination,
+  type ActionPanel,
+  type Detail,
+} from "./skillsActionPanel.ts";
 import type { SkillsPanelOpen } from "./skillsActions.ts";
 import type { SkillsAuthority } from "./skillsAuthority.ts";
 import type { SkillsRowView, SkillsView } from "./skillsManager.ts";
@@ -40,7 +45,7 @@ export function createSkillsRelayReview({
       if (signal.aborted) throw stale;
       const socket = auth.value(id).authorization?.socket;
       if (!socket) throw denied;
-      p.destination = { id, command: name, socket };
+      bindSkillsDestination(p, { id, command: name, socket });
       watchReview(p);
       const value = await load();
       if (signal.aborted) store?.cancelReview(value.review.reviewId);
@@ -48,18 +53,16 @@ export function createSkillsRelayReview({
     });
   }
   function watchReview(p: ActionPanel) {
-    const destination = p.destination;
-    if (p.stop || !destination) return;
-    const { id, socket, command } = destination;
-    p.stop = auth.observe(id, ({ authorization }) => {
-      if (
-        read().visible &&
-        panel() === p &&
-        (authorization?.socket !== socket || !auth.allows(command, undefined, id))
-      ) {
-        onRevoked();
-      }
-    });
+    watchSkillsDestination(p, ({ id, socket, command }) =>
+      auth.observe(id, ({ authorization }) => {
+        if (
+          read().visible &&
+          panel() === p &&
+          (authorization?.socket !== socket || !auth.allows(command, undefined, id))
+        )
+          onRevoked();
+      }),
+    );
   }
   return { open: review, watch: watchReview };
 }

@@ -143,6 +143,7 @@ function setup(
     readonly replies?: Partial<Record<CommandName, Reply>>;
     readonly connect?: ConnectSkillsSnapshot;
     readonly connectConfigured?: boolean;
+    readonly destinations?: Inputs["destinations"];
   } = {},
 ) {
   const registry = AtomRegistry.make();
@@ -299,6 +300,7 @@ function setup(
     environment: envs,
     connect: connectFactory,
     commands,
+    ...(options.destinations && { destinations: options.destinations }),
     ...(options.connectConfigured !== undefined && {
       connectConfigured: Atom.make(options.connectConfigured),
     }),
@@ -3752,6 +3754,12 @@ describe("Skills suspension review", () => {
       const entered = Promise.withResolvers<AbortSignal>();
       const pending = Promise.withResolvers<typeof inventory.found>();
       using h = setupSuspend({
+        destinations: Atom.make({
+          _tag: "Success",
+          value: new Map(
+            [host, linked].map((id) => [id, { enabled: true, target: { label: id } }]),
+          ),
+        }) as unknown as Inputs["destinations"],
         replies: {
           readSkillInventoryFile: () =>
             Effect.promise((signal) => {
@@ -3763,14 +3771,18 @@ describe("Skills suspension review", () => {
       h.adapter.setVisible(true);
       h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
       const signal = await entered.promise;
+      const duringSuspend: SkillsManagerSnapshot[] = [];
+      let publishedDuringAbort = false;
       signal.addEventListener("abort", () => {
         const envAtom = h.envs(host);
-        h.registry.set(envAtom, { ...h.registry.get(envAtom) });
+        const environment = h.registry.get(envAtom);
+        h.registry.set(envAtom, { ...environment, authorization: null });
+        publishedDuringAbort = duringSuspend.length > 0;
       });
-      const duringSuspend: SkillsManagerSnapshot[] = [];
       const stop = h.adapter.subscribe(() => duringSuspend.push(h.adapter.getSnapshot()));
       h.adapter.setSuspended(true);
       stop();
+      expect(publishedDuringAbort).toBe(false);
       expect(duringSuspend).toHaveLength(1);
       expect(duringSuspend[0]?.suspended).toBe(true);
       expect(duringSuspend[0]?.sources.length).toBeGreaterThan(0);
@@ -4199,4 +4211,126 @@ describe("Skills contracts state review", () => {
       expect(h.names()).not.toContain("createActivePromptSkill");
     },
   );
+
+  it("F3 checks Local tools again when returning from a checkout after resume", async () => {
+    using h = setupSuspend({
+      replies: {
+        listLibrarySkillSummaries: vi
+          .fn<Reply>()
+          .mockImplementationOnce(fake({ status: "ready", items: [], nextCursor: null }))
+          .mockImplementation(() => Effect.fail(new SkillInventoryError({ reason: "io-error" }))),
+      },
+    });
+    h.open();
+    await h.when(({ sources }) => sources.find(({ id }) => id === "local")?.status === "ready");
+    h.adapter.openLocalTools();
+    await h.adapter.openCheckout(true);
+    h.adapter.setSuspended(true);
+    h.adapter.setSuspended(false);
+    await h.when(({ detailStatus }) => detailStatus === "stale");
+    h.adapter.closeDetail();
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      packageTools: true,
+      detail: { kind: "package" },
+      detailStatus: "stale",
+    });
+  });
+
+  it.each(["offline", "destination revoked"] as const)(
+    "F3 rechecks the Connect tools parent after %s",
+    async (event) => {
+      const personal = space("private");
+      using h = setupSuspend({
+        connect: { account, teamsStatus: "ready", spaces: [personal], evictionGeneration: 0 },
+      });
+      h.adapter.setTab("connect");
+      h.open();
+      const row = h.adapter.getSnapshot().rows[0]!;
+      const ref = row.chips[0]!.ref;
+      h.previewPull.mockResolvedValue({
+        ok: true,
+        value: {
+          ref,
+          reviewId: "parent-review",
+          files: [],
+          totalBytes: 0,
+          summary: {
+            packageId,
+            revisionId,
+            name: "Review",
+            version: null,
+            publishedAt: head().publishedAt,
+            sourceEnvironmentId: null,
+            fileCount: 0,
+            totalBytes: 0,
+          },
+        },
+      });
+      h.adapter.openPackageTools(row.ref, personal.ref);
+      await h.when(({ busy }) => !busy);
+      await expect(h.adapter.previewPull(ref, linked)).resolves.toMatchObject({ ok: true });
+      if (event === "offline") {
+        h.adapter.setSuspended(true);
+        h.publishConnect({
+          account,
+          teamsStatus: "ready",
+          spaces: [{ ...personal, status: "error", stale: true, error: "offline" }],
+          evictionGeneration: 0,
+        });
+        h.adapter.setSuspended(false);
+        await h.when(({ detailStatus }) => detailStatus === "stale");
+        h.adapter.closeDetail();
+      } else {
+        h.registry.set(h.envs(linked), { ...h.registry.get(h.envs(linked)), authorization: null });
+      }
+      const restored = h.adapter.getSnapshot();
+      expect(restored).toMatchObject({ packageTools: true, detail: { kind: "package" } });
+      expect(restored.detailStatus).toBe(event === "offline" ? "stale" : undefined);
+    },
+  );
+
+  it("F3 closes both nested checkout and Local tools on Team Host revocation", async () => {
+    using h = setupSuspend();
+    h.open();
+    await h.when(({ sources }) => sources.find(({ id }) => id === "local")?.status === "ready");
+    h.adapter.openLocalTools();
+    await h.adapter.openCheckout(true);
+    h.adapter.setSuspended(true);
+    const before = h.registry.get(h.envs(host));
+    h.registry.set(h.envs(host), {
+      ...before,
+      authorization: { ...before.authorization!, session: auth(scopes, "viewer") },
+    });
+    h.adapter.setSuspended(false);
+    await h.when(({ detail }) => detail === null);
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      detail: null,
+      packageTools: false,
+      toolsTarget: null,
+    });
+  });
+
+  it("F8 automatically rechecks source-stale inventory when resuming", async () => {
+    using h = setupSuspend({
+      replies: {
+        listSkillInventory: vi
+          .fn<Reply>()
+          .mockImplementationOnce(fake(first))
+          .mockImplementationOnce(() =>
+            Effect.fail(new SkillInventoryError({ reason: "io-error" })),
+          )
+          .mockImplementation(fake(first)),
+      },
+    });
+    h.open();
+    h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+    await h.when(({ permissions }) => permissions.saveFile);
+    h.adapter.refresh();
+    await h.when(({ detailStatus }) => detailStatus === "stale");
+    h.adapter.setSuspended(true);
+    h.adapter.setSuspended(false);
+    await h.when(({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready");
+    expect(h.adapter.getSnapshot().detailStatus).not.toBe("stale");
+    await h.when(({ permissions }) => permissions.saveFile);
+  });
 });

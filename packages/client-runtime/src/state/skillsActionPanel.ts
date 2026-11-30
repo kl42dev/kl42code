@@ -11,14 +11,10 @@ type PanelState =
   | { readonly kind: "current" | "checking" }
   | { readonly kind: "stale"; readonly cause: StaleCause };
 
-export type ActionPanel = {
-  owners: readonly SkillsOwner[];
-  readonly launch: SkillsResolvedLaunch;
+type PanelLifecycle = {
   state: PanelState;
   controller: AbortController;
   verifying?: AbortController;
-  detail: SkillsDetail;
-  row: SkillsRowView | undefined;
   consumed?: true;
   destination?: {
     readonly id: EnvironmentId;
@@ -28,28 +24,60 @@ export type ActionPanel = {
   stop?: () => void;
 };
 
-type PanelEvent =
-  | { readonly kind: "suspend" | "resume" | "invalidate" }
-  | { readonly kind: "result"; readonly state: PanelState }
-  | { readonly kind: "conflict" | "recovered" };
+export type ActionPanel = Readonly<PanelLifecycle> & {
+  readonly owners: readonly SkillsOwner[];
+  readonly launch: SkillsResolvedLaunch;
+  detail: SkillsDetail;
+  row: SkillsRowView | undefined;
+};
 
-export function transitionSkillsPanel(panel: ActionPanel, event: PanelEvent) {
+export function createSkillsPanel(
+  owners: readonly SkillsOwner[],
+  launch: SkillsResolvedLaunch,
+  detail: SkillsDetail,
+  row: SkillsRowView | undefined,
+): ActionPanel {
+  return {
+    owners,
+    launch,
+    detail,
+    row,
+    state: { kind: "current" },
+    controller: new AbortController(),
+  };
+}
+
+type PanelEvent =
+  | { readonly kind: "suspend" | "resume" | "invalidate" | "close" | "restore" | "verify" }
+  | { readonly kind: "result"; readonly state: PanelState }
+  | { readonly kind: "conflict" | "recovered" | "consume" };
+
+const recheck = (state: PanelState) => state.kind !== "stale" || state.cause === "source";
+
+export function transitionSkillsPanel(panel: PanelLifecycle, event: PanelEvent) {
   switch (event.kind) {
     case "suspend":
+    case "close":
     case "invalidate": {
-      if (
-        event.kind === "invalidate" &&
-        (panel.state.kind !== "stale" || panel.state.cause === "source")
-      )
-        panel.state = { kind: "checking" };
+      if (event.kind === "invalidate" && recheck(panel.state)) panel.state = { kind: "checking" };
       const previous = panel.controller;
-      panel.controller = new AbortController();
+      if (event.kind !== "close") panel.controller = new AbortController();
       delete panel.verifying;
+      if (event.kind !== "invalidate") {
+        panel.stop?.();
+        delete panel.stop;
+      }
       previous.abort();
       break;
     }
+    case "restore":
     case "resume":
-      if (panel.state.kind === "current") panel.state = { kind: "checking" };
+      if (event.kind === "restore" && panel.controller.signal.aborted)
+        panel.controller = new AbortController();
+      if (recheck(panel.state)) panel.state = { kind: "checking" };
+      break;
+    case "verify":
+      panel.verifying = panel.controller;
       break;
     case "result":
       delete panel.verifying;
@@ -61,7 +89,28 @@ export function transitionSkillsPanel(panel: ActionPanel, event: PanelEvent) {
     case "recovered":
       panel.state = { kind: "current" };
       break;
+    case "consume":
+      panel.consumed = true;
+      break;
   }
+}
+
+export function bindSkillsDestination(
+  panel: PanelLifecycle,
+  destination: NonNullable<PanelLifecycle["destination"]>,
+) {
+  panel.destination = destination;
+}
+
+export function watchSkillsDestination(
+  panel: PanelLifecycle,
+  observe: (destination: NonNullable<PanelLifecycle["destination"]>) => () => void,
+) {
+  if (panel.stop || !panel.destination || panel.controller.signal.aborted) return;
+  const controller = panel.controller;
+  const stop = observe(panel.destination);
+  if (panel.controller !== controller || controller.signal.aborted) stop();
+  else panel.stop = stop;
 }
 
 export function sameSkillsTarget(a: SkillsResolvedLaunch, b: SkillsResolvedLaunch) {
