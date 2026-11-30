@@ -1297,6 +1297,75 @@ describe("Skills published surface", () => {
     });
   });
 
+  it.each(["library", "connect"] as const)(
+    "uses the open pins editor's scope for row pins and pin-after-create on %s",
+    async (tab) => {
+      using h = setup({
+        capabilities: {
+          providers: [creatableProvider(codexDriver)],
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            activePromptsEnabled: true,
+            defaultActivePromptSkills: ["review"],
+          },
+        },
+        replies: {
+          createActivePromptSkill: fake({
+            name: "fresh",
+            filePath: "/worktree/fresh/SKILL.md",
+            scope: "user",
+            discovered: true,
+          }),
+        },
+      });
+      h.adapter.setTab(tab);
+      h.adapter.setVisible(true);
+      await h.when(
+        ({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready",
+      );
+      h.adapter.setQuery("review");
+      const noEditor = h.adapter.getSnapshot();
+      expect(noEditor.pinTarget).toBeNull();
+      expect(noEditor.rows.find(({ ref }) => ref.kind === "inventory")?.pin).toBeUndefined();
+      expect(noEditor.creatableInstances[0]?.pinAfterCreate.reason).toBe("needs-pin-scope");
+      expect(noEditor.pinEditors.find(({ scope }) => scope === "project")?.open.enabled).toBe(true);
+
+      await expect(h.adapter.openPins("project")).resolves.toMatchObject({ ok: true });
+      const editing = h.adapter.getSnapshot();
+      expect(editing.pinTarget).toEqual({ scope: "project" });
+      expect(editing.configuredPins).toEqual([
+        { key: "review", status: "present", remove: { enabled: true, reason: null } },
+      ]);
+      expect
+        .soft(editing.creatableInstances[0]?.pinAfterCreate)
+        .toEqual({ enabled: true, reason: null });
+      const row = editing.rows.find(({ ref }) => ref.kind === "inventory")!;
+      expect
+        .soft(row.pin)
+        .toMatchObject({ key: "review", pinned: true, toggle: { enabled: true } });
+      await expect(h.adapter.togglePin(row.ref)).resolves.toMatchObject({ ok: true });
+      expect(h.counts.find(({ name }) => name === "updateSettings")?.request.input).toMatchObject({
+        patch: { projectSettingsOverrides: { [project]: { defaultActivePromptSkills: [] } } },
+      });
+      await expect(
+        h.adapter.createSkill(
+          {
+            instanceId: ProviderInstanceId.make("codex"),
+            scope: "user",
+            name: "fresh",
+            body: "Body",
+          },
+          true,
+          editing.target.id,
+        ),
+      ).resolves.toMatchObject({ ok: true, value: { pinned: true } });
+      expect(h.adapter.getSnapshot().fileReceipt).toMatchObject({
+        kind: "created",
+        pin: { kind: "pinned" },
+      });
+    },
+  );
+
   it("publishes copy identity and bounds an unknown transport failure", async () => {
     using h = setup({
       replies: {
