@@ -626,7 +626,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         sources.start();
       } else if (providersChanged && sources.snapshot().sourceProgress.inventory?.mode === "held")
         sources.start("inventory");
-      else update();
+      else onAuthorityChanged();
     };
     unwatch = registry.subscribe(values, sync);
     sync();

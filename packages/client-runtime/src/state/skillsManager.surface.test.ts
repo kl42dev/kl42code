@@ -754,6 +754,46 @@ describe("Skills published surface", () => {
     expect(h.counts).toEqual([]);
   });
 
+  it("drops a seeded tools request when bootstrap settles without authorization or a catalog", () => {
+    using h = setup({ context: { ...baseContext, packageTools: true } });
+    const environment = h.envs(host);
+    const waiting = { ...h.registry.get(environment), authorization: null, waiting: true };
+    h.registry.set(environment, waiting);
+    h.adapter.setVisible(true);
+    expect(h.adapter.getSnapshot().controls.closePackageTools.enabled).toBe(true);
+
+    h.registry.set(environment, { ...waiting, waiting: false });
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      toolsTarget: null,
+      detail: null,
+      controls: { closePackageTools: { enabled: false, reason: "needs-detail" } },
+    });
+  });
+
+  it("settles a checking detail when authorization fails before the destinations catalog arrives", async () => {
+    using h = setup({
+      destinations: Atom.make(AsyncResult.initial()),
+      replies: { readSkillInventoryFile: fake(inventory.found) },
+    });
+    h.adapter.setVisible(true);
+    const row = (await h.when(({ rows }) => rows.length > 0)).rows[0]!;
+    h.adapter.openDetail(row.ref);
+    await h.when(({ detail }) => detail?.kind === "inventory");
+
+    const environment = h.envs(host);
+    const waiting = { ...h.registry.get(environment), authorization: null, waiting: true };
+    h.adapter.setSuspended(true);
+    h.registry.set(environment, waiting);
+    h.adapter.setSuspended(false);
+    expect(h.adapter.getSnapshot().detailStatus).toBe("checking");
+
+    h.registry.set(environment, { ...waiting, waiting: false });
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      detailStatus: "stale",
+      detail: { kind: "inventory", row: { ref: row.ref } },
+    });
+  });
+
   it("R3 respects the Local read grant and explains path-only checkout", async () => {
     using h = setup({
       context: { ...baseContext, requestedTab: "library" },
