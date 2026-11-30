@@ -5191,8 +5191,16 @@ describe("createConnectSkillsWorkflow", () => {
 
           obs.setDemand({ visible: false, scopes: ["private", teamAScope, teamBScope] });
           yield* TestClock.adjust("1 minute"); // total +5 minutes
+          const earlierVerification = skills.getSnapshot().spaces[0]?.lastVerifiedAt;
           obs.setDemand({ visible: true, scopes: ["private", teamAScope, teamBScope] });
-          yield* Effect.promise(() => waitForActiveRuns());
+          yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (snapshot) =>
+                snapshot.spaces[0]?.status === "ready" &&
+                snapshot.spaces[0].lastVerifiedAt !== earlierVerification,
+            ),
+          );
           expect(requests.length).toBeGreaterThan(countBeforeFocus);
 
           // 7. Legacy teamLibrary without teamScopes exposes legacy "team" alias and drops team:<uuid>.

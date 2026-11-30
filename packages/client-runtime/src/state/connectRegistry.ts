@@ -35,7 +35,6 @@ import * as Schema from "effect/Schema";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import * as ManagedRelay from "../relay/managedRelay.ts";
-import { managedRelaySessionAtom } from "../relay/managedRelayState.ts";
 import {
   getConnectRegistryAuthority,
   registryAccountAtom,
@@ -46,7 +45,6 @@ import {
 } from "./connectRegistryAuthority.ts";
 import {
   CANCELLED,
-  CLIENT_MISSING,
   ORIGIN_CHANGED,
   STALE,
   registryFailure,
@@ -449,6 +447,7 @@ interface RegistrySelection {
   readonly teams: ReadonlyArray<WsConnectMyTeam>;
   readonly teamChoices: ReadonlyArray<ConnectRegistryTeamChoice>;
   readonly teamsStatus: ConnectRegistryTeamsStatus;
+  readonly canManage: boolean;
 }
 
 export function describeConnectRegistrySpace(
@@ -468,30 +467,6 @@ export function describeConnectRegistrySpace(
     disambiguator: choice.disambiguator,
     displayName: choice.displayName,
   };
-}
-
-function findTeamForScope(
-  teams: ReadonlyArray<WsConnectMyTeam>,
-  scope: ConnectRegistryScope,
-): WsConnectMyTeam | null {
-  if (!scope.startsWith("team:")) return null;
-  const teamId = scope.slice("team:".length);
-  return teams.find((team) => team.id === teamId) ?? null;
-}
-
-function effectiveCanManage(selection: RegistrySelection): boolean {
-  if (selection.space === "private") return true;
-  if (selection.space === "team") return selection.account?.teamAdmin === true;
-  return findTeamForScope(selection.teams, selection.space)?.role === "admin";
-}
-
-function isSelectableScope(selection: RegistrySelection, space: ConnectRegistryScope): boolean {
-  if (space === "private") return true;
-  if (!selection.teamAvailable) return false;
-  if (selection.teamScopes) {
-    return findTeamForScope(selection.teams, space) !== null;
-  }
-  return space === "team";
 }
 
 export function connectRegistryStoreKey(key: ConnectRegistryStoreKey): string {
@@ -555,8 +530,6 @@ interface SharedStoreLoadInput {
   readonly initiatorPanelId?: symbol;
 }
 
-const SPACE_FORBIDDEN_HANDLED = Symbol("connect-registry-space-forbidden-handled");
-
 class ConnectRegistrySharedStore {
   readonly authority: ConnectRegistryAuthority;
   private selection: RegistrySelection;
@@ -583,6 +556,7 @@ class ConnectRegistrySharedStore {
       account,
       origin,
       space,
+      canManage: space === "private" || this.authority.roleForScope(space) === "admin",
       teamScopes,
       teams: teamScopes ? directory.teams : [],
       teamChoices: teamScopes ? directory.choices : [],
@@ -593,7 +567,7 @@ class ConnectRegistrySharedStore {
     };
   }
 
-  private project(change: AuthorityChange): () => void {
+  private project(change: AuthorityChange): (current: () => boolean) => void {
     const previous = this.selection;
     let reload: (() => void) | undefined;
     if (change.kind === "epoch") {
@@ -629,14 +603,30 @@ class ConnectRegistrySharedStore {
       this.selection = this.projectSelection(
         previous.space === change.scope ? "private" : previous.space,
       );
-    } else if (change.kind !== "verified") {
+    } else if (change.kind === "verified") {
+      this.selection = this.projectSelection(previous.space);
+    } else {
       const next = this.projectSelection(previous.space);
-      const choices = this.authority.snapshot.directory.byScope;
-      const allowed = (space: ConnectRegistryScope) =>
-        space === "private" ||
-        (next.teamScopes ? choices.has(space) : next.teamAvailable && space === "team");
+      const allowed = (space: ConnectRegistryScope) => this.authority.isScopeEligible(space);
       for (const scope of this.entries.keys()) {
         if (!allowed(scope)) this.entries.delete(scope);
+      }
+      if (change.kind === "probe") {
+        const { probe, probeError } = this.authority.snapshot;
+        const privateSlot = this.entries.get("private");
+        if (
+          probe &&
+          !probeError &&
+          privateSlot &&
+          (privateSlot.snapshot.availability.status === "disabled" ||
+            privateSlot.snapshot.availability.status === "unsupported")
+        ) {
+          privateSlot.snapshot = {
+            ...emptySpaceSnapshot,
+            availability: { status: "ready", capabilities: probe.capabilities },
+          };
+          this.version += 1;
+        }
       }
       const selectedLost = !allowed(previous.space);
       if (selectedLost || (previous.teamAvailable && !next.teamAvailable)) {
@@ -651,11 +641,11 @@ class ConnectRegistrySharedStore {
           );
         }
       }
-      this.selection = selectedLost ? { ...next, space: "private" } : next;
+      this.selection = selectedLost ? this.projectSelection("private") : next;
     }
-    return () => {
+    return (current = () => true) => {
       this.emit();
-      reload?.();
+      if (current()) reload?.();
     };
   }
 
@@ -679,7 +669,7 @@ class ConnectRegistrySharedStore {
   }
 
   selectSpace(space: ConnectRegistryScope): void {
-    this.selection = { ...this.selection, space };
+    this.selection = this.projectSelection(space);
     this.emit();
   }
 
@@ -750,13 +740,6 @@ class ConnectRegistrySharedStore {
     return (this.skillsCoordinator ??= new ConnectSkillsCoordinator(
       this.registry,
       this.authority,
-      (account, scope, run) =>
-        this.applySpaceForbidden(
-          account,
-          scope,
-          { kind: "space-forbidden" },
-          { run, fromSkills: true },
-        ),
       (account, scope) => this.invalidateScopePackages(account, scope),
       (account, delta) => this.changeWriteCount(account, delta),
     ));
@@ -805,7 +788,8 @@ class ConnectRegistrySharedStore {
             guard,
           });
         } catch (error) {
-          this.handleRequestFailure(error, account, epoch, slot, runner);
+          if (current() && error !== STALE && error !== CANCELLED)
+            this.updateSlot(slot, { refreshError: classifyConnectRegistryFailure(error) });
           return null;
         }
       };
@@ -859,13 +843,11 @@ class ConnectRegistrySharedStore {
       readonly expectedSlot?: SpaceSlot | null;
       readonly initiatorPanelId?: symbol;
       readonly run?: ConnectRegistryWorkflowOptions["run"];
-      readonly fromSkills?: boolean;
     },
   ): void {
     if (!sameAccountIdentity(this.selection.account, account)) return;
     if (guard?.expectedSlot !== undefined && !this.isSlotRefCurrent(guard.expectedSlot)) return;
     const epoch = this.authority.snapshot.epoch;
-    const named = this.selection.teamScopes && forbiddenSpace.startsWith("team:");
     this.authority.refuse(
       forbiddenSpace,
       failure.kind === "space-forbidden"
@@ -873,17 +855,8 @@ class ConnectRegistrySharedStore {
         : failure,
       guard?.initiatorPanelId,
     );
-    if (!named || !guard?.run || !this.authority.isCurrent(account, epoch)) return;
-    if (guard.fromSkills) {
-      this.skillsCoordinator?.repairDirectory({ run: guard.run });
-      return;
-    }
-    const session = this.registry.get(managedRelaySessionAtom);
-    if (session?.kind === "ws-connect" && session.relayData) {
-      void session.relayData.refreshTeamAccess();
-    } else {
-      void this.loadTeams(account, guard.run, true, guard.initiatorPanelId);
-    }
+    if (guard?.run && this.authority.isCurrent(account, epoch))
+      this.authority.repairDirectory(guard.run, account, forbiddenSpace);
   }
 
   private getOrCreateSlot(spaceKey: ConnectRegistrySpaceKey): SpaceSlot {
@@ -971,49 +944,6 @@ class ConnectRegistrySharedStore {
     }
   }
 
-  private handleRequestFailure(
-    error: unknown,
-    account: RegistryAccount,
-    epoch: number,
-    slot: SpaceSlot,
-    run: ConnectRegistryWorkflowOptions["run"],
-    initiator?: symbol,
-  ): ConnectRegistryFailure | null {
-    if (!this.authority.isCurrent(account, epoch) || error === STALE || error === CANCELLED)
-      return null;
-    if (error === ORIGIN_CHANGED) {
-      this.authority.originChanged(account, epoch, initiator);
-      return null;
-    }
-    const failure = classifyConnectRegistryFailure(error);
-    if (
-      failure.kind === "disabled" ||
-      failure.kind === "unauthorized" ||
-      error === CLIENT_MISSING
-    ) {
-      this.authority.fail(
-        account,
-        epoch,
-        error === CLIENT_MISSING
-          ? "unsupported"
-          : failure.kind === "unauthorized"
-            ? "unauthorized"
-            : "disabled",
-      );
-      return null;
-    }
-    if (!this.isSlotCurrent(slot)) return null;
-    if (failure.kind === "space-forbidden" && this.authority.snapshot.probe) {
-      this.applySpaceForbidden(account, slot.spaceKey, failure, {
-        expectedSlot: slot,
-        run,
-        ...(initiator !== undefined ? { initiatorPanelId: initiator } : {}),
-      });
-      return null;
-    }
-    return failure;
-  }
-
   async loadTeams(
     account: RegistryAccount,
     run: ConnectRegistryWorkflowOptions["run"],
@@ -1095,7 +1025,7 @@ class ConnectRegistrySharedStore {
               epoch,
               spaceKey,
               (api, headers) => api.listPackages({ headers, query: {} }),
-              { guard: current },
+              { guard: current, ...(initiatorPanelId ? { initiator: initiatorPanelId } : {}) },
             );
             if (packagesCurrent()) this.authority.verify(spaceKey, revision);
             packages = { items: page.packages, nextCursor: page.nextCursor };
@@ -1108,7 +1038,7 @@ class ConnectRegistrySharedStore {
               epoch,
               spaceKey,
               (api, headers) => api.listProjects({ headers, query: {} }),
-              { guard: current },
+              { guard: current, ...(initiatorPanelId ? { initiator: initiatorPanelId } : {}) },
             );
             this.authority.verify(spaceKey, revision);
             projects = { items: page.projects, nextCursor: page.nextCursor };
@@ -1116,14 +1046,10 @@ class ConnectRegistrySharedStore {
         }
         succeeded = true;
       } catch (error) {
-        const failure = this.handleRequestFailure(
-          error,
-          account,
-          epoch,
-          slot,
-          run,
-          initiatorPanelId,
-        );
+        const failure =
+          current() && error !== STALE && error !== CANCELLED
+            ? classifyConnectRegistryFailure(error)
+            : null;
         if (failure)
           this.updateSlot(slot, {
             refreshError: failure,
@@ -1200,7 +1126,7 @@ function scopeChanged(previous: RegistrySelection, next: RegistrySelection): boo
   if ((previous.account === null) !== (next.account === null)) return true;
   if (previous.account && next.account) {
     if (!sameAccountIdentity(previous.account, next.account)) return true;
-    if (effectiveCanManage(previous) !== effectiveCanManage(next)) return true;
+    if (previous.canManage !== next.canManage) return true;
   }
   if (previous.space !== next.space) return true;
   if (previous.origin !== null && previous.origin !== next.origin) return true;
@@ -1240,7 +1166,7 @@ function combineState(
     activeTeam,
     activeTeamChoice,
     spaceDescriptor,
-    canManage: effectiveCanManage(selection),
+    canManage: selection.canManage,
     availability: signedIn ? shared.availability : { status: "signed-out" },
     refreshing: signedIn ? shared.refreshing : false,
     refreshError: visibleRefreshError,
@@ -1431,37 +1357,18 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       mode?: "write",
       currentRead?: () => boolean,
     ) => {
-      if (!ready() || !isSelectableScope(activeSelection, space)) throw STALE;
+      if (!ready() || !sharedStore.authority.isScopeEligible(space)) throw STALE;
       const expectedSlot = sharedStore.getSlotRef(owner, space);
-      try {
-        return await sharedStore.authority.call(options.run, owner, epoch, space, request, {
-          guard: () => isCurrent(scopeVersion) && (currentRead?.() ?? true),
-          beforeRequest: () => {
-            if (mode === "write") startWrite();
-            return isCurrent(scopeVersion) ? undefined : STALE;
-          },
-        });
-      } catch (error) {
-        if (!sharedStore.authority.isCurrent(owner, epoch)) throw STALE;
-        if (error !== STALE && error !== ORIGIN_CHANGED) {
-          const failure = classifyConnectRegistryFailure(error);
-          if (failure.kind === "unauthorized") {
-            sharedStore.authority.fail(owner, epoch, "unauthorized");
-            throw STALE;
-          }
-          if (!(currentRead?.() ?? true)) throw STALE;
-          if (failure.kind === "space-forbidden") {
-            sharedStore.applySpaceForbidden(owner, space, failure, {
-              expectedSlot,
-              initiatorPanelId: panelId,
-              run: options.run,
-            });
-            sync();
-            throw SPACE_FORBIDDEN_HANDLED;
-          }
-        }
-        throw error;
-      }
+      return sharedStore.authority.call(options.run, owner, epoch, space, request, {
+        initiator: panelId,
+        acceptFailure: () =>
+          sharedStore.isSlotRefCurrent(expectedSlot) && (currentRead?.() ?? true),
+        guard: () => isCurrent(scopeVersion) && (currentRead?.() ?? true),
+        beforeRequest: () => {
+          if (mode === "write") startWrite();
+          return isCurrent(scopeVersion) ? undefined : STALE;
+        },
+      });
     };
     const context: Context = {
       call: (request, current) => scopedCall(request, undefined, current),
@@ -1474,7 +1381,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         guard();
         if (
           !ready() ||
-          !isSelectableScope(selection, space) ||
+          !sharedStore.authority.isScopeEligible(space) ||
           !sharedStore.isSlotRefCurrent(slotRef)
         ) {
           throw STALE;
@@ -1504,29 +1411,8 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       guard();
       return await operation(context);
     } catch (error) {
-      if (error === STALE || error === SPACE_FORBIDDEN_HANDLED || !isCurrent(scopeVersion)) return;
-      if (error === ORIGIN_CHANGED) {
-        sharedStore.authority.originChanged(owner, epoch, panelId);
-        return;
-      }
-      const failure = classifyConnectRegistryFailure(error);
-      const status = availabilityFor(failure);
-      if (
-        status === "disabled" ||
-        status === "unauthorized" ||
-        (status === "unsupported" && error === CLIENT_MISSING)
-      ) {
-        sharedStore.authority.fail(owner, epoch, status);
-        sync();
-      } else if (failure.kind === "space-forbidden") {
-        sharedStore.applySpaceForbidden(owner, space, failure, {
-          initiatorPanelId: panelId,
-          run: options.run,
-        });
-        sync();
-      } else {
-        updatePanel({ error: failure });
-      }
+      if (error !== STALE && error !== CANCELLED && isCurrent(scopeVersion))
+        updatePanel({ error: classifyConnectRegistryFailure(error) });
     } finally {
       if (writeStarted) sharedStore.changeWriteCount(owner, -1);
       if (isCurrent(scopeVersion)) updatePanel({ busy: false });
@@ -1653,7 +1539,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         !selection.account ||
         registry.get(registrySpaceLockedAtom) ||
         space === selection.space ||
-        !isSelectableScope(selection, space)
+        !sharedStore.authority.isScopeEligible(space)
       )
         return;
       if (selection.space === "private") {
@@ -1857,11 +1743,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
                 await listRevisions(context, review.packageId);
               }
             } catch (refreshError) {
-              if (
-                refreshError === STALE ||
-                refreshError === ORIGIN_CHANGED ||
-                refreshError === SPACE_FORBIDDEN_HANDLED
-              ) {
+              if (refreshError === STALE || refreshError === ORIGIN_CHANGED) {
                 throw refreshError;
               }
               const refreshFailure = classifyConnectRegistryFailure(refreshError);

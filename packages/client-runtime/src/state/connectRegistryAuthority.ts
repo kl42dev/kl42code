@@ -34,7 +34,6 @@ import {
   headersForScope,
   deferredRegistryResult,
   registryFailure,
-  RegistryRequestError,
   registryRequestError,
   type RegistryApi,
   type RegistryHeaders,
@@ -44,7 +43,15 @@ type Run = ConnectRegistryWorkflowOptions["run"];
 type Relay = ManagedRelay.ManagedRelayClient["Service"];
 type Teams = WsConnectListMyTeamsResponse;
 
-export const registryAccountAtom = Atom.make((get) => {
+export interface RegistryAccount {
+  readonly id: string;
+  readonly origin: string | null;
+  readonly lifetime: ManagedRelaySession | symbol;
+  readonly teamAdmin: boolean;
+  readonly teamRole?: "admin" | "member" | undefined;
+}
+
+export const registryAccountAtom = Atom.make((get): RegistryAccount | null => {
   const session: (ManagedRelaySession & ConnectRegistrySessionContext) | null =
     get(managedRelaySessionAtom);
   return (
@@ -52,12 +59,12 @@ export const registryAccountAtom = Atom.make((get) => {
       id: session.accountId,
       origin: session.registryOrigin ?? null,
       teamAdmin: session.registryRole === "admin",
+      teamRole: session.registryRole,
       lifetime: (session.kind === "ws-connect" ? session.registryLifetime : undefined) ?? session,
     }
   );
 }).pipe(Atom.keepAlive);
 
-export type RegistryAccount = NonNullable<ReturnType<typeof registryAccountAtom.read>>;
 export type RegistryTerminal = "unauthorized" | "disabled" | "unsupported";
 
 export function sameAccountIdentity(
@@ -161,7 +168,7 @@ type AuthorityChange =
     }
   | { readonly kind: "verified"; readonly scope: ConnectRegistryScope };
 
-type Projection = (change: AuthorityChange) => (() => void) | void;
+type Projection = (change: AuthorityChange) => ((current: () => boolean) => void) | void;
 
 const emptyDirectory: DirectoryState = {
   status: "idle",
@@ -243,34 +250,160 @@ type ReadResult<A> =
 export type VerificationAdmission<A> = (start: () => Promise<A>, signal: AbortSignal) => Promise<A>;
 export type DirectoryAdmission = VerificationAdmission<Teams>;
 
-type DirectoryRead = {
-  readonly admit?: DirectoryAdmission;
+interface VerificationRead<A> {
+  readonly admit?: VerificationAdmission<A>;
   readonly current?: () => boolean;
-  readonly request: (signal: AbortSignal, start: () => boolean) => Promise<Teams>;
-  readonly publish?: (result: ReadResult<Teams>) => void;
-  readonly initiator?: symbol;
-};
+  readonly request: (signal: AbortSignal, start: () => boolean) => Promise<A>;
+  readonly started?: () => void;
+  readonly complete: (result: ReadResult<A>, started: boolean) => void | Promise<void>;
+}
 
-interface DirectoryFlight {
-  readonly reads: SharedRead<Teams>;
-  transport: {
-    readonly abort: AbortController;
-    readonly read: DirectoryRead;
-    generation: number | null;
-  } | null;
-  next: { readonly read: DirectoryRead; readonly generation: number };
-  direct: DirectoryRead | null;
+interface Attempt<Plan> {
+  readonly plan: Plan;
+  readonly abort: AbortController;
+  started: boolean;
+}
+
+interface Flight<A, Plan> {
+  readonly readers: SharedRead<A>;
+  next: Plan | null;
+  direct: Plan | null;
+  attempt: Attempt<Plan> | null;
   queued: boolean;
 }
 
-interface ProbeFlight {
+export class VerificationFlight<A, Plan extends VerificationRead<A>> {
+  private flight: Flight<A, Plan> | null = null;
+  private readonly onAbandoned: (() => void) | undefined;
+
+  constructor(onAbandoned?: () => void) {
+    this.onAbandoned = onAbandoned;
+  }
+
+  get pending() {
+    return this.flight !== null;
+  }
+
+  read(
+    plan: Plan,
+    signal?: AbortSignal,
+    supersedes?: (previous: Plan, started: boolean) => boolean,
+  ): Promise<A> {
+    if (signal?.aborted) return Promise.reject(CANCELLED);
+    const flight: Flight<A, Plan> = this.flight ?? {
+      readers: new SharedRead<A>(() => this.close(flight, CANCELLED)),
+      next: null,
+      direct: null,
+      attempt: null,
+      queued: false,
+    };
+    this.flight = flight;
+    const { next, attempt } = flight;
+    if (!signal && !plan.admit) flight.direct = plan;
+    if (
+      !next ||
+      next.current?.() === false ||
+      supersedes?.(next, attempt?.plan === next && attempt.started) ||
+      (next.admit && !plan.admit && !attempt?.started)
+    ) {
+      flight.next = plan;
+    }
+    const result = flight.readers.wait(signal);
+    this.queue(flight);
+    return result;
+  }
+
+  invalidate(): void {
+    if (!this.flight) return;
+    this.flight.next = null;
+    this.queue(this.flight);
+  }
+
+  reset(): void {
+    if (this.flight) this.close(this.flight, STALE, false);
+  }
+
+  private close(flight: Flight<A, Plan>, error: unknown, notify = true): void {
+    if (this.flight !== flight) return;
+    this.flight = null;
+    flight.readers.finish({ ok: false, error });
+    flight.attempt?.abort.abort();
+    if (notify && flight.attempt?.started) this.onAbandoned?.();
+  }
+
+  private queue(flight: Flight<A, Plan>): void {
+    if (flight.queued) return;
+    flight.queued = true;
+    queueMicrotask(() => {
+      flight.queued = false;
+      if (this.flight !== flight) return;
+      const plan = flight.next;
+      if (!plan || plan.current?.() === false) {
+        this.close(flight, STALE);
+        return;
+      }
+      if (flight.attempt?.plan === plan) return;
+      const previous = flight.attempt;
+      const attempt = { plan, abort: new AbortController(), started: false };
+      flight.attempt = attempt;
+      previous?.abort.abort();
+      if (previous?.started) this.onAbandoned?.();
+      void this.execute(flight, attempt);
+    });
+  }
+
+  private async execute(flight: Flight<A, Plan>, attempt: Attempt<Plan>): Promise<void> {
+    const { plan, abort } = attempt;
+    const owned = () =>
+      this.flight === flight && flight.attempt === attempt && flight.next === plan;
+    let admitted = false;
+    const request = () => {
+      admitted = true;
+      return plan.request(abort.signal, () => {
+        if (!owned() || plan.current?.() === false) return false;
+        attempt.started = true;
+        plan.started?.();
+        return owned() && plan.current?.() !== false;
+      });
+    };
+    let result: ReadResult<A>;
+    try {
+      result = {
+        ok: true,
+        value: await (plan.admit ? plan.admit(request, abort.signal) : request()),
+      };
+    } catch (error) {
+      result = { ok: false, error };
+    }
+    if (!owned()) return; // The queued successor or reset owns these readers.
+    if (plan.current?.() === false) {
+      this.close(flight, STALE);
+      return;
+    }
+    if (!result.ok && !admitted && plan.admit && flight.direct && flight.direct !== plan) {
+      flight.next = flight.direct;
+      this.queue(flight);
+      return;
+    }
+    this.flight = null;
+    try {
+      await plan.complete(result, attempt.started);
+    } catch (error) {
+      result = { ok: false, error };
+    }
+    flight.readers.finish(result);
+  }
+}
+
+type ProbeRead = VerificationRead<ConnectRegistryCapabilities> & {
   readonly origin: string;
   readonly force: boolean;
-  readonly scheduled: boolean;
-  readonly abort: AbortController;
-  readonly reads: SharedRead<ConnectRegistryCapabilities>;
-  sequence: number;
-}
+};
+type DirectoryRead = Pick<VerificationRead<Teams>, "admit" | "current" | "request"> & {
+  readonly publish?: (result: ReadResult<Teams>) => void;
+  readonly unauthorized?: () => void | Promise<void>;
+  readonly initiator?: symbol;
+};
 
 class ConnectRegistryAuthority {
   private state: RegistryAuthorityState = {
@@ -285,12 +418,12 @@ class ConnectRegistryAuthority {
   };
   private clock = Clock.Clock.defaultValue();
   private readonly projections = new Set<Projection>();
-  private probeSequence = 0;
-  private readonly probes = new Set<ProbeFlight>();
-  private directoryGeneration = 0;
+  private readonly probes = new VerificationFlight<ConnectRegistryCapabilities, ProbeRead>();
+  private readonly directory = new VerificationFlight<Teams, VerificationRead<Teams>>(() =>
+    this.finishDirectoryLoading(),
+  );
   private directoryCached = false;
   private directoryBeforeLoading = emptyDirectory;
-  private directoryFlight: DirectoryFlight | null = null;
 
   private readonly registry: AtomRegistry.AtomRegistry;
 
@@ -301,7 +434,7 @@ class ConnectRegistryAuthority {
       (account) => {
         if (!sameAccountIdentity(this.state.account, account)) {
           this.reset(account, null);
-        } else if (this.state.account?.teamAdmin !== account?.teamAdmin) {
+        } else if (this.state.account?.teamRole !== account?.teamRole) {
           this.commit({ account }, { kind: "account" });
         }
       },
@@ -330,13 +463,14 @@ class ConnectRegistryAuthority {
     change: AuthorityChange,
     publish?: () => void,
   ): void {
-    this.state = { ...this.state, ...patch };
-    // Project both views before a listener can synchronously change the authority again.
+    const committed = (this.state = { ...this.state, ...patch });
+    const current = () => this.state === committed;
     const notifications = Array.from(this.projections, (project) => project(change));
-    Atom.batch(() => {
-      publish?.();
-      for (const notify of notifications) notify?.();
-    });
+    if (publish) Atom.batch(publish);
+    for (const notify of notifications) {
+      if (!current()) break;
+      notify?.(current);
+    }
   }
 
   isCurrent(account: RegistryAccount, epoch: number): boolean {
@@ -345,6 +479,22 @@ class ConnectRegistryAuthority {
 
   scope(scope: ConnectRegistryScope): ScopeState {
     return this.state.scopes.get(scope) ?? emptyScope;
+  }
+
+  isScopeEligible(scope: ConnectRegistryScope): boolean {
+    if (scope === "private") return true;
+    const caps = this.state.probe?.capabilities;
+    return caps?.teamScopes === true
+      ? this.state.directory.byScope.has(scope)
+      : caps?.teamLibrary === true && scope === "team";
+  }
+
+  roleForScope(scope: ConnectRegistryScope): "owner" | "admin" | "member" | null {
+    if (this.scope(scope).refusedAt !== null || !this.isScopeEligible(scope)) return null;
+    if (scope === "private") return "owner";
+    return scope === "team"
+      ? (this.state.account?.teamRole ?? null)
+      : (this.state.directory.byScope.get(scope)?.team.role ?? null);
   }
 
   mutate(scope: ConnectRegistryScope, reloadLegacy: boolean): void {
@@ -402,12 +552,7 @@ class ConnectRegistryAuthority {
       session?.kind === "ws-connect" &&
       session.relayData !== undefined;
     if (!keepWsDirectory) this.abortDirectory();
-    for (const { abort, reads } of this.probes) {
-      abort.abort();
-      reads.finish({ ok: false, error: STALE });
-    }
-    this.probes.clear();
-    this.probeSequence += 1;
+    this.probes.reset();
     this.commit(
       {
         account,
@@ -455,10 +600,17 @@ class ConnectRegistryAuthority {
       readonly signal?: AbortSignal;
       readonly guard?: () => boolean;
       readonly beforeRequest?: () => EDispatch | undefined;
+      readonly initiator?: symbol;
+      readonly acceptFailure?: () => boolean;
+      readonly verification?: () =>
+        | { readonly signal: AbortSignal; readonly admit: DirectoryAdmission }
+        | undefined;
     } = {},
   ): Promise<A> {
     const self = this;
     const current = () => self.isCurrent(account, epoch) && (options.guard?.() ?? true);
+    const revision = this.scope(scope).revision;
+    let dispatchFailure: EDispatch | undefined;
     const exit = await run(
       Effect.gen(function* () {
         if (!current()) return yield* Effect.fail(STALE);
@@ -468,11 +620,9 @@ class ConnectRegistryAuthority {
           Effect.gen(function* () {
             if (!current()) return yield* Effect.fail(STALE);
             if (options.signal?.aborted) return yield* Effect.fail(CANCELLED);
-            const error = options.beforeRequest?.();
-            if (error !== undefined) return yield* Effect.fail(error);
-            return yield* request(api, headersForScope(bearer, scope)).pipe(
-              Effect.mapError((error) => new RegistryRequestError(error)),
-            );
+            dispatchFailure = options.beforeRequest?.();
+            if (dispatchFailure !== undefined) return yield* Effect.fail(dispatchFailure);
+            return yield* request(api, headersForScope(bearer, scope));
           }),
         ).pipe(Effect.provideService(ManagedRelay.ManagedRelayClient, relay));
         return yield* options.signal
@@ -480,9 +630,96 @@ class ConnectRegistryAuthority {
           : effect;
       }),
     );
-    if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
+    if (Exit.isFailure(exit)) {
+      const error = Cause.squash(exit.cause);
+      if (error === dispatchFailure) throw error;
+      const accept = () =>
+        this.isCurrent(account, epoch) &&
+        revision === this.scope(scope).revision &&
+        (options.acceptFailure?.() ?? options.guard?.() ?? true);
+      const accepted = accept();
+      const failure = registryRequestError(error);
+      this.routeFailure(failure, account, epoch, {
+        scope,
+        initiator: options.initiator,
+        current: () => accepted,
+        repair: () => this.repairDirectory(run, account, scope, options.verification?.()),
+      });
+      if (!accepted && error !== CANCELLED && error !== ORIGIN_CHANGED) throw STALE;
+      throw failure;
+    }
     if (!current()) throw STALE;
     return exit.value;
+  }
+
+  private routeFailure(
+    error: unknown,
+    account: RegistryAccount,
+    epoch: number,
+    context: {
+      readonly initiator?: symbol | undefined;
+      readonly probe?: boolean;
+      readonly scope?: ConnectRegistryScope;
+      readonly repair?: () => void;
+      readonly current?: () => boolean;
+    },
+  ): boolean {
+    if (!this.isCurrent(account, epoch)) return false;
+    if (error === ORIGIN_CHANGED) {
+      this.originChanged(account, epoch, context.initiator);
+      return true;
+    }
+    const failure = registryFailure(error);
+    if (failure.kind === "unauthorized") {
+      // WS Connect decides whether a rejected credential expires the session or is being rotated.
+      if (this.registry.get(managedRelaySessionAtom)?.kind !== "ws-connect")
+        this.fail(account, epoch, "unauthorized");
+      return true;
+    }
+    if (context.current?.() === false) return false;
+    if (
+      (failure.kind === "disabled" && (context.probe || context.scope !== undefined)) ||
+      (failure.kind === "unsupported" &&
+        (context.probe || (context.scope !== undefined && error === CLIENT_MISSING)))
+    ) {
+      this.fail(account, epoch, failure.kind);
+      return true;
+    }
+    if (failure.kind === "space-forbidden" && context.scope !== undefined && this.state.probe) {
+      this.refuse(
+        context.scope,
+        {
+          kind: "space-forbidden",
+          target: context.scope === "private" ? "private" : "team",
+        },
+        context.initiator,
+      );
+      if (this.isCurrent(account, epoch)) context.repair?.();
+      return true;
+    }
+    return false;
+  }
+
+  repairDirectory(
+    run: Run,
+    account: RegistryAccount,
+    scope: ConnectRegistryScope,
+    verification?: { readonly signal: AbortSignal; readonly admit: DirectoryAdmission },
+  ): void {
+    if (!scope.startsWith("team:") || !this.state.probe?.capabilities.teamScopes) return;
+    const session = this.registry.get(managedRelaySessionAtom);
+    if (!verification && session?.kind === "ws-connect" && session.relayData) {
+      void session.relayData.refreshTeamAccess();
+    } else {
+      void this.loadDirectory(
+        run,
+        account,
+        true,
+        verification?.signal,
+        undefined,
+        verification?.admit,
+      ).catch(() => undefined);
+    }
   }
 
   async readProbe(
@@ -498,129 +735,79 @@ class ConnectRegistryAuthority {
     try {
       relay = await this.execute(run, this.relay(account, epoch), signal);
     } catch (error) {
-      if (error === ORIGIN_CHANGED) this.originChanged(account, epoch, initiator);
+      this.routeFailure(error, account, epoch, { initiator, probe: true });
       throw error;
     }
     if (!this.isCurrent(account, epoch)) throw STALE;
     if (signal?.aborted) throw CANCELLED;
     const origin = relay.relayUrl;
     if (this.state.origin !== null && this.state.origin !== origin) throw STALE;
-    const previous = [...this.probes].findLast((probe) => probe.origin === origin);
-    if (
-      previous &&
-      (!force || previous.sequence === 0 || (previous.force && previous.scheduled && admit))
-    )
-      return previous.reads.wait(signal);
-    const abort = new AbortController();
-    const reads = new SharedRead<ConnectRegistryCapabilities>(() => {
-      this.probes.delete(flight);
-      abort.abort();
-    });
-    const flight: ProbeFlight = {
-      origin,
-      abort,
-      reads,
-      sequence: 0,
-      force,
-      scheduled: Boolean(admit),
-    };
-    this.probes.add(flight);
-    const pending = reads.wait(signal);
-    const beforeDispatch = this.probeSequence;
     const self = this;
-    const options = initiator ? { initiator } : {};
-    const effect = Effect.gen(function* () {
-      if (!self.isCurrent(account, epoch)) return yield* Effect.fail(STALE);
-      if (!relay.registry) {
-        flight.sequence = ++self.probeSequence;
-        return yield* Effect.fail(CLIENT_MISSING);
-      }
-      return yield* withConnectRegistry(self.registry, account.id, (api, headers) =>
-        Effect.gen(function* () {
-          if (
-            !self.isCurrent(account, epoch) ||
-            abort.signal.aborted ||
-            (self.state.origin !== null && self.state.origin !== origin)
-          )
-            return yield* Effect.fail(STALE);
-          flight.sequence = ++self.probeSequence;
-          return yield* api.getCapabilities({ headers });
-        }),
-      ).pipe(Effect.provideService(ManagedRelay.ManagedRelayClient, relay));
-    });
-    const retire = () => {
-      this.probes.delete(flight);
-    };
-    const request = () => this.execute(run, effect, abort.signal);
-    void (admit ? admit(request, abort.signal) : request()).then(
-      (value) => {
-        retire();
-        if (
-          !this.isCurrent(account, epoch) ||
-          flight.sequence !== this.probeSequence ||
-          abort.signal.aborted
-        ) {
-          reads.finish({ ok: false, error: STALE });
-          return;
-        }
-        reads.finish({ ok: true, value });
-        this.commit(
-          { origin, probe: { capabilities: value, verifiedAt: this.nowMs() }, probeError: null },
-          { kind: "probe", ...options },
-        );
+    const notice = initiator ? { initiator } : {};
+    return this.probes.read(
+      {
+        origin,
+        force,
+        ...(admit ? { admit } : {}),
+        current: () => this.isCurrent(account, epoch),
+        request: (transportSignal, start) =>
+          this.execute(
+            run,
+            Effect.gen(function* () {
+              if (!relay.registry) return yield* Effect.fail(CLIENT_MISSING);
+              return yield* withConnectRegistry(self.registry, account.id, (api, headers) =>
+                Effect.gen(function* () {
+                  if (!start()) return yield* Effect.fail(STALE);
+                  return yield* api.getCapabilities({ headers });
+                }),
+              ).pipe(Effect.provideService(ManagedRelay.ManagedRelayClient, relay));
+            }),
+            transportSignal,
+          ),
+        complete: (result, started) => {
+          if (result.ok) {
+            this.commit(
+              {
+                origin,
+                terminal: null,
+                probeError: null,
+                probe: { capabilities: result.value, verifiedAt: this.nowMs() },
+              },
+              { kind: "probe", ...notice },
+            );
+            if (!this.isCurrent(account, epoch)) throw STALE;
+          } else {
+            const handled = this.routeFailure(result.error, account, epoch, {
+              initiator,
+              probe: true,
+            });
+            if (
+              !handled &&
+              result.error !== STALE &&
+              result.error !== CANCELLED &&
+              (started || registryFailure(result.error).kind !== "request-failed")
+            ) {
+              this.commit({ probeError: result.error }, { kind: "probe", ...notice });
+            }
+          }
+        },
       },
-      (error: unknown) => {
-        retire();
-        if (
-          !this.isCurrent(account, epoch) ||
-          abort.signal.aborted ||
-          error === STALE ||
-          error === CANCELLED
-        ) {
-          reads.finish({ ok: false, error: abort.signal.aborted ? CANCELLED : STALE });
-          return;
-        }
-        const failure = registryFailure(error);
-        if (flight.sequence === 0 && admit && failure.kind === "request-failed") {
-          reads.finish({ ok: false, error });
-          return;
-        }
-        if (failure.kind === "unauthorized") {
-          reads.finish({ ok: false, error });
-          this.fail(account, epoch, "unauthorized");
-          return;
-        }
-        if ((flight.sequence || beforeDispatch) !== this.probeSequence) {
-          reads.finish({ ok: false, error: STALE });
-          return;
-        }
-        reads.finish({ ok: false, error });
-        if (failure.kind === "disabled" || failure.kind === "unsupported") {
-          this.fail(account, epoch, failure.kind);
-        } else {
-          this.commit({ probeError: error }, { kind: "probe", ...options });
-        }
-      },
+      signal,
+      (previous, started) =>
+        previous.origin !== origin ||
+        (force && started && !(previous.force && previous.admit && admit)),
     );
-    return pending;
   }
 
   private invalidateDirectoryState(): DirectoryState {
     this.directoryCached = false;
-    this.directoryGeneration += 1;
-    return this.loadingDirectory();
-  }
-
-  private loadingDirectory(): DirectoryState {
-    const { directory } = this.state;
-    if (directory.status === "loading") return directory;
-    this.directoryBeforeLoading = directory;
-    return { ...directory, status: "loading" };
+    this.directory.invalidate();
+    this.directoryBeforeLoading = { ...this.state.directory, status: "idle" };
+    return this.directoryBeforeLoading;
   }
 
   invalidateDirectory(): void {
-    const directory = this.invalidateDirectoryState();
-    if (directory !== this.state.directory) this.commit({ directory }, { kind: "directory" });
+    this.commit({ directory: this.invalidateDirectoryState() }, { kind: "directory" });
   }
 
   expireDirectoryCache(): void {
@@ -634,142 +821,66 @@ class ConnectRegistryAuthority {
   }
 
   private abortDirectory(): void {
-    this.directoryGeneration += 1;
     this.directoryCached = false;
     this.directoryBeforeLoading = emptyDirectory;
-    const flight = this.directoryFlight;
-    this.directoryFlight = null;
-    flight?.transport?.abort.abort();
-    flight?.reads.finish({ ok: false, error: STALE });
-  }
-
-  private cancelDirectory(flight: DirectoryFlight, error: unknown): void {
-    if (this.directoryFlight !== flight) return;
-    this.directoryFlight = null;
-    flight.transport?.abort.abort();
-    flight.reads.finish({ ok: false, error });
-    if (this.state.directory.status === "loading") {
-      this.commit({ directory: this.directoryBeforeLoading }, { kind: "directory" });
-    }
+    this.directory.reset();
   }
 
   readDirectory(read: DirectoryRead, force: boolean, signal?: AbortSignal): Promise<Teams> {
     if (signal?.aborted) return Promise.reject(CANCELLED);
-    if (!force && this.directoryCached && this.state.directory.value && !this.directoryFlight) {
+    if (!force && this.directoryCached && this.state.directory.value && !this.directory.pending)
       return Promise.resolve(this.state.directory.value);
-    }
-    const flight: DirectoryFlight = this.directoryFlight ?? {
-      reads: new SharedRead<Teams>(() => this.cancelDirectory(flight, CANCELLED)),
-      transport: null,
-      next: { read, generation: this.directoryGeneration },
-      direct: null,
-      queued: false,
+    const { account, epoch } = this.state;
+    const change = {
+      kind: "directory" as const,
+      ...(read.initiator ? { initiator: read.initiator } : {}),
     };
-    this.directoryFlight = flight;
-    // A caller outside Skills can satisfy all waiters without waiting for the Skills queue.
-    if (!signal && !read.admit) flight.direct = read;
-    if (
-      !read.admit ||
-      flight.next.read.admit ||
-      flight.next.generation !== this.directoryGeneration
-    ) {
-      flight.next = { read, generation: this.directoryGeneration };
-    }
-    const result = flight.reads.wait(signal);
-    this.queueDirectory(flight);
-    return result;
+    return this.directory.read(
+      {
+        ...read,
+        started: () => {
+          if (this.state.directory.status === "loading") return;
+          this.directoryBeforeLoading = this.state.directory;
+          this.commit({ directory: { ...this.state.directory, status: "loading" } }, change);
+        },
+        complete: (result, started) => {
+          if (
+            !result.ok &&
+            read.unauthorized &&
+            registryFailure(result.error).kind === "unauthorized"
+          ) {
+            this.commit({ directory: this.directoryBeforeLoading }, change);
+            return read.unauthorized();
+          }
+          if (
+            !result.ok &&
+            account &&
+            this.routeFailure(result.error, account, epoch, { initiator: read.initiator })
+          )
+            return;
+          if (
+            !result.ok &&
+            (result.error === STALE ||
+              result.error === CANCELLED ||
+              (!started && registryFailure(result.error).kind === "request-failed"))
+          ) {
+            this.finishDirectoryLoading();
+            return;
+          }
+          this.directoryCached = result.ok;
+          const directory = result.ok
+            ? verifiedDirectory(result.value, this.state.directory, this.nowMs())
+            : { ...this.state.directory, status: "error" as const };
+          this.commit({ directory }, change, () => read.publish?.(result));
+        },
+      },
+      signal,
+    );
   }
 
-  private queueDirectory(flight: DirectoryFlight): void {
-    if (flight.queued) return;
-    flight.queued = true;
-    queueMicrotask(() => {
-      flight.queued = false;
-      if (this.directoryFlight !== flight) return;
-      const {
-        transport: active,
-        next: { read },
-      } = flight;
-      if (
-        active &&
-        (active.read.current?.() ?? true) &&
-        (active.generation === this.directoryGeneration ||
-          (active.generation === null && (!active.read.admit || read.admit)))
-      )
-        return;
-
-      const transport = { abort: new AbortController(), read, generation: null as number | null };
-      flight.transport = transport;
-      active?.abort.abort();
-      const current = () => this.directoryFlight === flight && flight.transport === transport;
-      const start = () => {
-        if (!current()) return false;
-        const directory = this.loadingDirectory();
-        if (directory !== this.state.directory) this.commit({ directory }, { kind: "directory" });
-        if (!current()) return false;
-        transport.generation = this.directoryGeneration;
-        return true;
-      };
-      const finish = (result: ReadResult<Teams>) => {
-        if (!current()) return;
-        if (read.current?.() === false) {
-          if (flight.next.read !== read && (flight.next.read.current?.() ?? true)) {
-            flight.transport = null;
-            this.queueDirectory(flight);
-          } else {
-            this.cancelDirectory(flight, STALE);
-          }
-          return;
-        }
-        const failure = result.ok ? null : registryFailure(result.error);
-        if (
-          failure?.kind !== "unauthorized" &&
-          transport.generation !== null &&
-          transport.generation !== this.directoryGeneration
-        )
-          return;
-        if (
-          !result.ok &&
-          (result.error === STALE ||
-            result.error === CANCELLED ||
-            (transport.generation === null && read.admit && failure?.kind === "request-failed"))
-        ) {
-          if (read.admit && flight.direct) {
-            flight.transport = null;
-            flight.next = { read: flight.direct, generation: this.directoryGeneration };
-            this.queueDirectory(flight);
-          } else {
-            this.cancelDirectory(flight, result.error);
-          }
-          return;
-        }
-
-        this.directoryFlight = null;
-        flight.reads.finish(result);
-        const { account, epoch } = this.state;
-        if (!result.ok && result.error === ORIGIN_CHANGED && account) {
-          this.originChanged(account, epoch, read.initiator);
-        } else if (failure?.kind === "unauthorized" && account) {
-          this.fail(account, epoch, "unauthorized");
-          read.publish?.(result);
-        } else {
-          this.directoryCached = result.ok;
-          const directory: DirectoryState = result.ok
-            ? verifiedDirectory(result.value, this.state.directory, this.nowMs())
-            : { ...this.state.directory, status: "error" };
-          this.commit(
-            { directory },
-            { kind: "directory", ...(read.initiator ? { initiator: read.initiator } : {}) },
-            () => read.publish?.(result),
-          );
-        }
-      };
-      const request = () => read.request(transport.abort.signal, start);
-      void (read.admit ? read.admit(request, transport.abort.signal) : request()).then(
-        (value) => finish({ ok: true, value }),
-        (error: unknown) => finish({ ok: false, error }),
-      );
-    });
+  private finishDirectoryLoading(): void {
+    if (this.state.directory.status === "loading")
+      this.commit({ directory: this.directoryBeforeLoading }, { kind: "directory" });
   }
 
   loadDirectory(

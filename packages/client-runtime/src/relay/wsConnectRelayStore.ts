@@ -10,7 +10,7 @@ import {
 } from "../state/connectRegistryAuthority.ts";
 import { CANCELLED, STALE } from "../state/connectRegistryRequest.ts";
 import type { createWsConnectAuthClient } from "./wsConnectAuthClient.ts";
-import { isWsConnectRequestError, WsConnectRequestError } from "./wsConnectHttp.ts";
+import { WsConnectRequestError } from "./wsConnectHttp.ts";
 import { wsConnectSettingsIssue, type WsConnectSettingsIssue } from "./wsConnectSettings.ts";
 
 const emptyWsConnectCapabilities = {
@@ -127,12 +127,11 @@ export function createWsConnectRelayStore(
             if (!current() || !start() || !current()) return Promise.reject(STALE);
             return client.listMyTeams(token, transportSignal);
           },
+          unauthorized: () => (current() ? onUnauthorized() : undefined),
           publish: (result) => {
             if (!current()) return;
             if (result.ok) {
               registry.set(wsConnectMyTeamsAtom, { value: result.value, issue: null });
-            } else if (isWsConnectRequestError(result.error) && result.error.status === 401) {
-              void onUnauthorized();
             } else {
               registry.set(wsConnectMyTeamsAtom, {
                 value: registry.get(wsConnectMyTeamsAtom).value,

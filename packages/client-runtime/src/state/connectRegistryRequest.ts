@@ -53,7 +53,7 @@ type RequestFailure =
   | { readonly kind: "cursor-invalid" }
   | { readonly kind: "invalid-space" };
 
-export class RegistryRequestError {
+class RegistryRequestError {
   readonly failure: RequestFailure;
 
   constructor(error: unknown) {

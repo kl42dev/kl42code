@@ -18,7 +18,6 @@ import type { WsConnectTeamRole } from "@t3tools/contracts/wsConnectAuth";
 import type { AtomRegistry } from "effect/reactivity";
 import { mFallback, msg } from "gt-i18n";
 
-import { managedRelaySessionAtom } from "../relay/managedRelayState.ts";
 import type {
   AuthorityChange,
   ConnectRegistryAuthority,
@@ -27,7 +26,6 @@ import type {
 } from "./connectRegistryAuthority.ts";
 import {
   CANCELLED,
-  CLIENT_MISSING,
   ORIGIN_CHANGED,
   STALE,
   deferredRegistryResult,
@@ -320,6 +318,7 @@ interface ScheduledTask<A> {
   readonly scope?: ConnectRegistryScope;
   readonly demandScope?: ConnectRegistryScope;
   readonly validate?: () => ConnectSkillsFailure | null;
+  readonly current?: () => boolean;
   readonly prepare?: () => Promise<void>;
   readonly execute: (signal: AbortSignal, dispatch: () => void) => Promise<A>;
 }
@@ -414,7 +413,7 @@ class ConnectSkillsScheduler {
       if (job.cancelled) job.result.reject(job.reason);
       else job.result.resolve(value);
     } catch (error) {
-      job.result.reject(job.cancelled ? job.reason : error);
+      job.result.reject(job.cancelled && error === CANCELLED ? job.reason : error);
     } finally {
       this.running.delete(job);
       this.forget(job);
@@ -516,11 +515,6 @@ export class ConnectSkillsCoordinator {
 
   private readonly registry: AtomRegistry.AtomRegistry;
   private readonly authority: ConnectRegistryAuthority;
-  private readonly refuseScope: (
-    account: RegistryAccount,
-    scope: ConnectRegistryScope,
-    run: ConnectRegistryWorkflowOptions["run"],
-  ) => void;
   private readonly invalidatePackages: (
     account: RegistryAccount,
     scope: ConnectRegistryScope,
@@ -530,17 +524,11 @@ export class ConnectSkillsCoordinator {
   constructor(
     registry: AtomRegistry.AtomRegistry,
     authority: ConnectRegistryAuthority,
-    refuseScope: (
-      account: RegistryAccount,
-      scope: ConnectRegistryScope,
-      run: ConnectRegistryWorkflowOptions["run"],
-    ) => void,
     invalidatePackages: (account: RegistryAccount, scope: ConnectRegistryScope) => void,
     changeWriteCount: (account: RegistryAccount, delta: 1 | -1) => void,
   ) {
     this.registry = registry;
     this.authority = authority;
-    this.refuseScope = refuseScope;
     this.invalidatePackages = invalidatePackages;
     this.changeWriteCount = changeWriteCount;
     authority.subscribe((change) => this.project(change));
@@ -690,28 +678,6 @@ export class ConnectSkillsCoordinator {
     return this.authority.scope(scope).refusedAt !== null;
   }
 
-  private isScopeEligible(scope: ConnectRegistryScope): boolean {
-    if (scope === "private") return true;
-    return this.capabilities?.teamScopes === true
-      ? this.authority.snapshot.directory.byScope.has(scope)
-      : this.capabilities?.teamLibrary === true && scope === "team";
-  }
-
-  private roleForScope(scope: ConnectRegistryScope): WsConnectTeamRole | "owner" | null {
-    if (this.isRefused(scope)) return null;
-    if (scope === "private") return "owner";
-    if (scope === "team") {
-      const session = this.registry.get(managedRelaySessionAtom);
-      const role =
-        session && "registryRole" in session
-          ? (session.registryRole as WsConnectTeamRole | undefined)
-          : undefined;
-      if (role === "admin" || role === "member") return role;
-      return this.account?.teamAdmin === true ? "admin" : null;
-    }
-    return this.authority.snapshot.directory.byScope.get(scope)?.team.role ?? null;
-  }
-
   private displayNameForScope(scope: ConnectRegistryScope): string {
     if (scope === "private") return mFallback(msg("Personal"));
     if (scope === "team") return mFallback(msg("Team"));
@@ -744,7 +710,7 @@ export class ConnectSkillsCoordinator {
       return {
         ref: this.scopeRefFor(slot, accountRef),
         displayName: this.displayNameForScope(scope),
-        role: this.roleForScope(scope),
+        role: this.authority.roleForScope(scope),
         mode: slot.mode,
         status: slot.status,
         stale: slot.stale,
@@ -762,7 +728,7 @@ export class ConnectSkillsCoordinator {
     return this.cachedSnapshot;
   }
 
-  private project(change: AuthorityChange): () => void {
+  private project(change: AuthorityChange): (current: () => boolean) => void {
     let reconcile = false;
     switch (change.kind) {
       case "epoch":
@@ -793,7 +759,7 @@ export class ConnectSkillsCoordinator {
           const mode = this.getCurrentMode();
           for (const slot of this.slots.values()) {
             if (slot.mode !== mode) this.resetSlot(slot, false);
-            else if (!slot.first && slot.status === "error") {
+            else if (!slot.first && (slot.status === "error" || slot.status === "unavailable")) {
               slot.status = "idle";
               slot.error = null;
             }
@@ -838,21 +804,29 @@ export class ConnectSkillsCoordinator {
         reconcile = true;
         break;
       }
-      case "verified":
+      case "verified": {
+        const slot = this.slots.get(change.scope);
+        if (slot?.status === "denied") {
+          slot.status = "idle";
+          slot.error = null;
+          reconcile = true;
+        }
+        break;
+      }
       case "account":
         break;
     }
     this.markDirty();
-    return () => {
+    return (current) => {
       this.emit();
-      if (reconcile) this.reconcileDemand(false);
+      if (reconcile && current()) this.reconcileDemand(false);
     };
   }
 
   private removeIneligibleSlots(): void {
     let removed = false;
     for (const scope of this.slots.keys()) {
-      if (this.isScopeEligible(scope)) continue;
+      if (this.authority.isScopeEligible(scope)) continue;
       this.purgeReviewsForScope(scope);
       this.cancelScopeWorkOnGenerationChange(scope);
       this.deleteSlot(scope);
@@ -872,18 +846,6 @@ export class ConnectSkillsCoordinator {
     slot.error = this.isRefused(slot.scope) ? "denied" : null;
     this.purgeReviewsForScope(slot.scope);
     this.cancelScopeWorkOnGenerationChange(slot.scope);
-  }
-
-  repairDirectory(options: Pick<ConnectRegistryWorkflowOptions, "run">): void {
-    void this.runTeamsLoad(options, true);
-  }
-
-  private applyScopedRefusal(
-    ref: ConnectSkillsScopeRef,
-    options: ConnectRegistryWorkflowOptions,
-  ): void {
-    const account = this.account;
-    if (account && this.isScopeRefCurrent(ref)) this.refuseScope(account, ref.scope, options.run);
   }
 
   private purgeReviewsForScope(scope: ConnectRegistryScope): void {
@@ -1016,29 +978,14 @@ export class ConnectSkillsCoordinator {
       this.verificationDemand = new AbortController();
       demand.abort();
       this.scheduler.cancelMatching((task) => task.kind !== "teams" && task.kind !== "probe");
-      let changed = false;
-      for (const slot of this.slots.values()) {
-        if (slot.status === "loading") {
-          slot.loadSeq += 1;
-          slot.status =
-            slot.first !== null ? "ready" : this.isRefused(slot.scope) ? "denied" : "idle";
-          if (slot.first === null) slot.admitted = false;
-          changed = true;
-        } else if (slot.status === "admission-refused") {
-          slot.status = "idle";
-          slot.error = null;
-          changed = true;
-        }
-      }
-      if (changed) this.emit();
-      return;
+    } else {
+      this.scheduler.cancelMatching(
+        (task) => task.demandScope !== undefined && !activeScopes.has(task.demandScope),
+      );
     }
-    this.scheduler.cancelMatching(
-      (task) => task.demandScope !== undefined && !activeScopes.has(task.demandScope),
-    );
     let changed = false;
     for (const slot of this.slots.values()) {
-      if (activeScopes.has(slot.scope)) continue;
+      if (activeScopes?.has(slot.scope)) continue;
       if (slot.status === "loading") {
         slot.loadSeq += 1;
         slot.status =
@@ -1159,7 +1106,7 @@ export class ConnectSkillsCoordinator {
 
     // Touch already-admitted visibly demanded scopes before admitting new ones.
     for (const scope of demandedMap.keys()) {
-      if (!this.isScopeEligible(scope)) continue;
+      if (!this.authority.isScopeEligible(scope)) continue;
       const slot = this.getOrCreateSlot(scope);
       if (slot.admitted) {
         slot.lastUsedSeq = ++this.useSeq;
@@ -1167,7 +1114,7 @@ export class ConnectSkillsCoordinator {
     }
 
     for (const [scope, scopeOptions] of demandedMap) {
-      if (!this.isScopeEligible(scope)) continue;
+      if (!this.authority.isScopeEligible(scope)) continue;
       const slot = this.getOrCreateSlot(scope);
       const needsLoad =
         slot.status === "idle" ||
@@ -1194,33 +1141,6 @@ export class ConnectSkillsCoordinator {
     if (dirty) {
       this.emit();
     }
-  }
-
-  private relayFailure(
-    error: unknown,
-    account: RegistryAccount,
-    epoch: number,
-    current = true,
-  ): ConnectSkillsFailure {
-    if (error === CANCELLED || error === BUSY || error instanceof DispatchRejectedError)
-      return classifySkillsFailure(error);
-    if (!this.authority.isCurrent(account, epoch))
-      return this.terminalSignedOut ? "signed-out" : "stale";
-    if (error === ORIGIN_CHANGED) {
-      this.authority.originChanged(account, epoch);
-      return "stale";
-    }
-    const kind = registryFailure(error).kind;
-    if (kind === "unauthorized") {
-      this.authority.fail(account, epoch, kind);
-      return "signed-out";
-    }
-    if (!current) return "stale";
-    if (kind === "disabled" || error === CLIENT_MISSING) {
-      this.authority.fail(account, epoch, kind === "disabled" ? kind : "unsupported");
-      return "unavailable";
-    }
-    return classifySkillsFailure(error, { allowRevisionNotFound: true });
   }
 
   private async runProbe(
@@ -1307,6 +1227,7 @@ export class ConnectSkillsCoordinator {
     write?: { readonly onDispatch?: () => void },
   ): Promise<A> {
     const epoch = this.epoch;
+    const generation = this.slots.get(scope)?.generation;
     return this.scheduler.schedule({
       ...task,
       scope,
@@ -1314,6 +1235,15 @@ export class ConnectSkillsCoordinator {
       execute: async (signal, dispatch) => {
         const result = await this.authority.call(options.run, account, epoch, scope, request, {
           signal,
+          acceptFailure: () =>
+            this.slots.get(scope)?.generation === generation && (task.current?.() ?? true),
+          verification: () =>
+            this.hasVisibleObservers()
+              ? {
+                  signal: this.verificationDemand.signal,
+                  admit: this.admitVerification("teams", epoch),
+                }
+              : undefined,
           beforeRequest: () => {
             const failure = task.validate?.();
             if (failure) return new DispatchRejectedError(failure);
@@ -1337,7 +1267,7 @@ export class ConnectSkillsCoordinator {
     if (!account || this.terminalSignedOut) return skillsFail("signed-out");
     if (!this.hasVisibleDemandFor(scope)) return skillsFail("cancelled");
     if (!this.capabilities) return skillsFail(this.unavailable ? "unavailable" : "offline");
-    if (!this.isScopeEligible(scope)) return skillsFail("denied");
+    if (!this.authority.isScopeEligible(scope)) return skillsFail("denied");
     const slot = this.getOrCreateSlot(scope);
     if (!input.preAdmitted) {
       const admission = this.admitSlotForDemand(
@@ -1371,6 +1301,7 @@ export class ConnectSkillsCoordinator {
           key: `${epoch}:first:${scope}:${ref.generation}:${seq}`,
           kind: "first-page",
           demandScope: scope,
+          current,
           validate: () =>
             !this.hasVisibleDemandFor(scope) ? "cancelled" : current() ? null : "stale",
         },
@@ -1397,12 +1328,8 @@ export class ConnectSkillsCoordinator {
       else this.emit();
       return skillsOk(undefined);
     } catch (error) {
-      const failure = this.relayFailure(error, account, epoch, current());
+      const failure = classifySkillsFailure(error);
       if (!current()) return skillsFail(failure);
-      if (failure === "denied") {
-        this.applyScopedRefusal(ref, options);
-        return skillsFail(failure);
-      }
       if (failure === "incompatible") {
         slot.first = null;
         slot.lastVerifiedAt = null;
@@ -1449,7 +1376,7 @@ export class ConnectSkillsCoordinator {
           if (!this.hasVisibleObservers()) return skillsFail("cancelled");
           const teams = await Promise.all(
             [...this.visibleDemandedScopesWithOptions().keys()]
-              .filter((scope) => scope !== "private" && this.isScopeEligible(scope))
+              .filter((scope) => scope !== "private" && this.authority.isScopeEligible(scope))
               .map((scope) => this.runFirstPageLoad(options, scope, { force: true })),
           );
           return directory.ok ? (teams.find((result) => !result.ok) ?? directory) : directory;
@@ -1510,23 +1437,18 @@ export class ConnectSkillsCoordinator {
     if (!(demand === "scope" ? this.hasVisibleDemandFor(ref.scope) : this.hasVisibleObservers()))
       return "cancelled";
     if (!this.capabilities) return this.unavailable ? "unavailable" : "offline";
-    if (!this.isScopeEligible(ref.scope) || this.isRefused(ref.scope)) return "denied";
+    if (!this.authority.isScopeEligible(ref.scope) || this.isRefused(ref.scope)) return "denied";
     return null;
   }
 
   private scopedFailure(
     options: ConnectRegistryWorkflowOptions,
-    account: RegistryAccount,
     ref: ConnectSkillsScopeRef,
     error: unknown,
     exact = false,
   ): ConnectSkillsFailure {
-    const failure = this.relayFailure(error, account, ref.epoch, this.isScopeRefCurrent(ref));
-    if (failure === "denied" && !(error instanceof DispatchRejectedError)) {
-      this.applyScopedRefusal(ref, options);
-    }
+    const failure = classifySkillsFailure(error, { allowRevisionNotFound: exact });
     if (failure !== "revision-gone") return failure;
-    if (!exact) return "operation-failed";
     if (this.hasVisibleDemandFor(ref.scope))
       void this.runFirstPageLoad(options, ref.scope, { force: true });
     return failure;
@@ -1584,7 +1506,7 @@ export class ConnectSkillsCoordinator {
       });
     } catch (error) {
       return skillsFail(
-        this.scopedFailure(options, account, ref, error, continuation.kind === "head-skills"),
+        this.scopedFailure(options, ref, error, continuation.kind === "head-skills"),
       );
     }
   }
@@ -1643,7 +1565,7 @@ export class ConnectSkillsCoordinator {
       }
       return skillsOk({ revisions: page.revisions, nextCursor: page.nextCursor });
     } catch (error) {
-      return skillsFail(this.scopedFailure(options, account, ref, error, true));
+      return skillsFail(this.scopedFailure(options, ref, error, true));
     }
   }
 
@@ -1696,7 +1618,7 @@ export class ConnectSkillsCoordinator {
       });
       return skillsOk(review);
     } catch (error) {
-      return skillsFail(this.scopedFailure(options, account, source, error, true));
+      return skillsFail(this.scopedFailure(options, source, error, true));
     }
   }
 
@@ -1720,6 +1642,19 @@ export class ConnectSkillsCoordinator {
     return stored?.review === review ? stored : null;
   }
 
+  private reviewGuard(
+    options: ConnectRegistryWorkflowOptions,
+    stored: ActiveSkillsReview,
+    scope: ConnectSkillsScopeRef,
+    environmentId: EnvironmentId,
+  ): () => ConnectSkillsFailure | null {
+    return () =>
+      this.reviewFor(stored.review) !== stored
+        ? "stale"
+        : (this.validateScope(scope) ??
+          (options.portableAvailable(environmentId) ? null : "unavailable"));
+  }
+
   async confirmPull(
     options: ConnectRegistryWorkflowOptions,
     review: ConnectSkillsPullReview,
@@ -1731,13 +1666,7 @@ export class ConnectSkillsCoordinator {
     const stored = this.reviewFor(review);
     if (!stored) return skillsFail("stale");
     if (stored.claiming) return skillsFail("busy");
-    const validate = (): ConnectSkillsFailure | null => {
-      if (this.reviewFor(review) !== stored) return "stale";
-      return (
-        this.validateScope(source) ??
-        (options.portableAvailable(destination) ? null : "unavailable")
-      );
-    };
+    const validate = this.reviewGuard(options, stored, source, destination);
     const rejected = validate();
     if (rejected) return skillsFail(rejected);
     stored.claiming = true;
@@ -1757,7 +1686,7 @@ export class ConnectSkillsCoordinator {
       if (
         this.reviewFor(review) !== stored ||
         !this.isScopeRefCurrent(source) ||
-        !this.isScopeEligible(source.scope)
+        !this.authority.isScopeEligible(source.scope)
       ) {
         this.activeReviews.delete(review.reviewId);
         return skillsFail("stale");
@@ -1778,7 +1707,7 @@ export class ConnectSkillsCoordinator {
       this.activeReviews.delete(review.reviewId);
       return await this.withAccountWriteLock(account, async () => {
         // A synchronous lock observer can invalidate the scope before import.
-        if (!this.isScopeRefCurrent(source) || !this.isScopeEligible(source.scope))
+        if (!this.isScopeRefCurrent(source) || !this.authority.isScopeEligible(source.scope))
           return skillsFail("stale");
         if (!options.portableAvailable(destination)) return skillsFail("unavailable");
         const result = await runAtomCommand(
@@ -1795,7 +1724,7 @@ export class ConnectSkillsCoordinator {
           : skillsFail(classifySkillsFailure(squashAtomCommandFailure(result)));
       });
     } catch (error) {
-      const failure = this.scopedFailure(options, account, source, error, true);
+      const failure = this.scopedFailure(options, source, error, true);
       if (failure === "revision-gone") this.activeReviews.delete(review.reviewId);
       return skillsFail(failure);
     } finally {
@@ -1867,13 +1796,7 @@ export class ConnectSkillsCoordinator {
     if (stored.claiming) return skillsFail("busy");
     const { destination, environmentId, packageId, revisionId } = review;
     if (review.tooLarge) return skillsFail("operation-failed");
-    const validate = (): ConnectSkillsFailure | null => {
-      if (this.reviewFor(review) !== stored) return "stale";
-      return (
-        this.validateScope(destination) ??
-        (options.portableAvailable(environmentId) ? null : "unavailable")
-      );
-    };
+    const validate = this.reviewGuard(options, stored, destination, environmentId);
     const rejected = validate();
     if (rejected) return skillsFail(rejected);
 
@@ -1939,7 +1862,7 @@ export class ConnectSkillsCoordinator {
       );
       return skillsOk(undefined);
     } catch (error) {
-      return skillsFail(this.scopedFailure(options, account, destination, error));
+      return skillsFail(this.scopedFailure(options, destination, error));
     } finally {
       stored.claiming = false;
       if (locked) this.changeWriteCount(account, -1);
@@ -1954,7 +1877,7 @@ export class ConnectSkillsCoordinator {
     const validate = (): ConnectSkillsFailure | null => {
       const failure = this.validateScope(source);
       if (failure) return failure;
-      const role = this.roleForScope(source.scope);
+      const role = this.authority.roleForScope(source.scope);
       return role === "owner" || role === "admin" ? null : "denied";
     };
     const rejected = validate();
@@ -1984,7 +1907,7 @@ export class ConnectSkillsCoordinator {
       );
       return skillsOk(undefined);
     } catch (error) {
-      return skillsFail(this.scopedFailure(options, account, source, error, true));
+      return skillsFail(this.scopedFailure(options, source, error, true));
     }
   }
 
