@@ -285,27 +285,34 @@ const make = Effect.gen(function* () {
     opId: SkillOperationId,
     preimages: ReadonlyArray<Uint8Array | null>,
   ) {
-    const directory = directoryFor(opId);
-    yield* fs.makeDirectory(undoRoot, { recursive: true, mode: 0o700 });
-    yield* fs.makeDirectory(directory, { mode: 0o700 });
-    yield* Effect.gen(function* () {
-      for (const [ordinal, bytes] of preimages.entries()) {
-        if (bytes === null) continue;
-        yield* fs.open(fileFor(opId, ordinal), { flag: "wx", mode: 0o600 }).pipe(
-          Effect.flatMap((file) => file.writeAll(bytes).pipe(Effect.andThen(file.sync))),
-          Effect.scoped,
+    yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const directory = directoryFor(opId);
+        yield* fs.makeDirectory(undoRoot, { recursive: true, mode: 0o700 });
+        yield* fs.makeDirectory(directory, { mode: 0o700 });
+        yield* restore(
+          Effect.gen(function* () {
+            for (const [ordinal, bytes] of preimages.entries()) {
+              if (bytes === null) continue;
+              yield* fs.open(fileFor(opId, ordinal), { flag: "wx", mode: 0o600 }).pipe(
+                Effect.flatMap((file) => file.writeAll(bytes).pipe(Effect.andThen(file.sync))),
+                Effect.scoped,
+              );
+            }
+            for (let ancestor = directory; ; ancestor = path.dirname(ancestor)) {
+              yield* fs.open(ancestor, { flag: "r" }).pipe(
+                Effect.flatMap((file) => file.sync),
+                Effect.scoped,
+              );
+              if (ancestor === stateDir) break;
+            }
+          }),
+        ).pipe(
+          Effect.onInterrupt(() => removeUndo(opId)),
+          Effect.catchTags({
+            PlatformError: (cause) => removeUndo(opId).pipe(Effect.andThen(Effect.fail(cause))),
+          }),
         );
-      }
-      for (let ancestor = directory; ; ancestor = path.dirname(ancestor)) {
-        yield* fs.open(ancestor, { flag: "r" }).pipe(
-          Effect.flatMap((file) => file.sync),
-          Effect.scoped,
-        );
-        if (ancestor === stateDir) break;
-      }
-    }).pipe(
-      Effect.catchTags({
-        PlatformError: (cause) => removeUndo(opId).pipe(Effect.andThen(Effect.fail(cause))),
       }),
     );
   });
@@ -439,10 +446,16 @@ const make = Effect.gen(function* () {
         })),
       ),
     );
+    let committed = false;
     const commit = durable(
       Effect.gen(function* () {
         const checked = yield* checkReservation(input, now, reservedBytes);
         if (checked.kind === "existing") return checked;
+        yield* sql.afterCommit(
+          Effect.sync(() => {
+            committed = true;
+          }),
+        );
         yield* evict(checked.evictions);
         yield* sql`
         INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
@@ -457,16 +470,15 @@ const make = Effect.gen(function* () {
       }),
     );
     if (!preimageRef) return yield* commit;
-    // Keep staged files paired with their commit or cleanup on caller interruption.
-    return yield* writeUndo(opId, preimages).pipe(
-      Effect.mapError(undoError),
-      Effect.andThen(
-        commit.pipe(
-          Effect.tapError(() => removeUndo(opId)),
-          Effect.tap((result) => (result.kind === "existing" ? removeUndo(opId) : Effect.void)),
-        ),
-      ),
-      Effect.uninterruptible,
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        yield* restore(writeUndo(opId, preimages)).pipe(Effect.mapError(undoError));
+        const result = yield* restore(commit).pipe(
+          Effect.onError(() => (committed ? Effect.void : removeUndo(opId))),
+        );
+        if (result.kind === "existing") yield* removeUndo(opId);
+        return result;
+      }),
     );
   }, reservations.withPermit);
 

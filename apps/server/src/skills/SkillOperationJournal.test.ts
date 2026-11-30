@@ -6,6 +6,7 @@ import {
   SkillOperationTargetIdentity,
 } from "@t3tools/contracts/skillOperations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -16,6 +17,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 
 import * as ServerConfig from "../config.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
@@ -798,6 +800,76 @@ it.effect.each(["missing inverse", "done still at preimage", "no observation"] a
             assert.isTrue(yield* fs.exists(path.join(directory, "1.bin")));
           }),
         ),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect.each(["staging", "writer permit"] as const)(
+  "cleans up a reservation interrupted during %s",
+  (phase) =>
+    Effect.gen(function* () {
+      const { fs, path, root, use: open } = yield* fixture();
+      const staging = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const committing = yield* Deferred.make<void>();
+      const fileSystem = FileSystem.make({
+        ...fs,
+        open: (file, options) =>
+          options?.flag === "wx" && path.basename(file) === "0.bin"
+            ? Deferred.succeed(staging, undefined).pipe(
+                Effect.andThen(Deferred.await(resume)),
+                Effect.andThen(fs.open(file, options)),
+              )
+            : fs.open(file, options),
+      });
+      yield* open(
+        Effect.gen(function* () {
+          const journal = yield* SkillOperationJournal;
+          const sql = yield* SqlClient.SqlClient;
+          const prepared = input();
+          const tracer = Tracer.make({
+            span: (options) => {
+              if (options.name === "sql.transaction" && Deferred.isDoneUnsafe(staging)) {
+                Deferred.doneUnsafe(committing, Effect.void);
+              }
+              return new Tracer.NativeSpan(options);
+            },
+          });
+          const reservation = yield* journal
+            .reserve(prepared)
+            .pipe(Effect.withTracer(tracer), Effect.forkChild);
+          yield* Deferred.await(staging);
+          const held = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const holder =
+            phase === "writer permit"
+              ? yield* sql
+                  .withTransaction(
+                    Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+                  )
+                  .pipe(Effect.forkChild)
+              : undefined;
+          if (holder) {
+            yield* Deferred.await(held);
+            yield* Deferred.succeed(resume, undefined);
+            yield* Deferred.await(committing);
+          }
+          const interruption = yield* Effect.forkChild(Fiber.interrupt(reservation), {
+            startImmediately: true,
+          });
+          yield* Deferred.succeed(resume, undefined);
+          yield* Deferred.succeed(release, undefined);
+          if (holder) yield* Fiber.join(holder);
+          yield* Fiber.join(interruption);
+          const exit = yield* Fiber.await(reservation);
+          assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+          assert.isUndefined(
+            yield* journal.findByRequest(prepared.issuerSessionId, prepared.requestId),
+          );
+          assert.deepEqual(yield* fs.readDirectory(root), []);
+          assert.equal((yield* journal.reserve(input("retry"))).kind, "reserved");
+        }),
+        fileSystem,
       );
     }).pipe(Effect.provide(setup)),
 );
