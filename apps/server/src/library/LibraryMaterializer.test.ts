@@ -21,11 +21,14 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Scheduler from "effect/Scheduler";
+import * as Scope from "effect/Scope";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as LibraryMaterializer from "./LibraryMaterializer.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
+import { LibraryRevisionNotFoundError } from "./libraryErrors.ts";
 import { makeStagingTree } from "./libraryProjectionStaging.ts";
 import { buildRevision, sha256Digest } from "./libraryRevision.ts";
 import { SKILL_MATERIALIZATION_LIMITS } from "./librarySkillMaterializationPlan.ts";
@@ -1036,6 +1039,275 @@ describe("LibraryMaterializer", () => {
           expect(results[3]).toEqual(results[5]);
           expect(openCount).toBe(10);
         }).pipe(Effect.provide(testLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  const makeStubMaterializerLayer = (
+    baseDir: string,
+    openRevision: PackageLibrary.PackageLibrary["Service"]["openRevision"],
+  ) =>
+    LibraryMaterializer.layer.pipe(
+      Layer.provide(
+        Layer.succeed(
+          PackageLibrary.PackageLibrary,
+          PackageLibrary.PackageLibrary.of({
+            ...({} as PackageLibrary.PackageLibrary["Service"]),
+            openRevision,
+          }),
+        ),
+      ),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+    );
+
+  const stubMaterializeRef = (index: number) => ({
+    packageId: PACKAGE_ID,
+    revisionId: `sha256:${index.toString(16).padStart(64, "0")}` as LibraryRevisionId,
+    componentId: `distinct-${index}` as LibraryComponentId,
+  });
+
+  const makeManualScheduler = (yieldEveryOp: boolean) => {
+    const dispatchQueue: Array<{ readonly task: () => void; readonly priority: number }> = [];
+    const dispatcher: Scheduler.SchedulerDispatcher & { readonly flush: () => void } = {
+      scheduleTask(task, priority) {
+        dispatchQueue.push({ task, priority });
+      },
+      flush() {
+        while (dispatchQueue.length > 0) {
+          dispatchQueue.sort((left, right) => left.priority - right.priority);
+          dispatchQueue.shift()!.task();
+        }
+      },
+    };
+    const scheduler: Scheduler.Scheduler = {
+      executionMode: "sync",
+      shouldYield: (fiber) => yieldEveryOp && fiber.currentOpCount >= 1,
+      makeDispatcher: () => dispatcher,
+    };
+    return { scheduler, dispatcher };
+  };
+
+  it.effect(
+    "reserves admission map and execution/queue slots atomically under a forced-yield scheduler",
+    () =>
+      Effect.gen(function* () {
+        const baseDir = yield* makeSafeTempDir("t3-materializer-forced-yield-");
+        const scope = yield* Scope.make();
+        const release = yield* Deferred.make<void>();
+        const entered: Array<string> = [];
+        let activeNow = 0;
+        let maxActive = 0;
+        const services = yield* Layer.buildWithScope(
+          makeStubMaterializerLayer(baseDir, (ref) =>
+            Effect.acquireUseRelease(
+              Effect.sync(() => {
+                entered.push(ref.revisionId);
+                activeNow += 1;
+                if (activeNow > maxActive) maxActive = activeNow;
+              }),
+              () =>
+                Deferred.await(release).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new LibraryRevisionNotFoundError({
+                        packageId: ref.packageId,
+                        revisionId: ref.revisionId,
+                      }),
+                    ),
+                  ),
+                ),
+              () =>
+                Effect.sync(() => {
+                  activeNow -= 1;
+                }),
+            ),
+          ),
+          scope,
+        );
+        const service = Context.get(services, LibraryMaterializer.LibraryMaterializer);
+        const { scheduler, dispatcher } = makeManualScheduler(true);
+
+        const refs = Array.from({ length: 11 }, (_, index) => stubMaterializeRef(index));
+        const fibers = yield* Effect.forEach([refs[0]!, ...refs], (ref) =>
+          service
+            .materialize(ref)
+            .pipe(
+              Effect.provideService(Scheduler.Scheduler, scheduler),
+              Effect.forkChild({ startImmediately: true }),
+            ),
+        );
+        dispatcher.flush();
+        const enteredInitial = entered.length;
+        const maxActiveInitial = maxActive;
+        const ref0Initial = entered.filter((id) => id === refs[0]!.revisionId).length;
+        const immediateExits = fibers
+          .map((fiber) => fiber.pollUnsafe())
+          .filter((exit) => exit !== undefined);
+
+        Deferred.doneUnsafe(release, Exit.void);
+        dispatcher.flush();
+        const exits = yield* Effect.all(fibers.map((fiber) => Fiber.await(fiber)));
+        const closeFiber = yield* Scope.close(scope, Exit.void).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        dispatcher.flush();
+        yield* Fiber.join(closeFiber);
+
+        expect(enteredInitial).toBe(2);
+        expect(maxActiveInitial).toBe(2);
+        expect(ref0Initial).toBeLessThanOrEqual(1);
+        expect(immediateExits.length).toBe(1);
+        expect(Exit.isFailure(immediateExits[0]!)).toBe(true);
+        const reasons = exits.map((exit) =>
+          Exit.isFailure(exit) && exit.cause.reasons[0]?._tag === "Fail"
+            ? exit.cause.reasons[0].error.reason
+            : "ok",
+        );
+        expect(reasons.filter((reason) => reason === "limit").length).toBe(1);
+        expect(reasons.filter((reason) => reason === "revision-unavailable").length).toBe(11);
+        expect(entered.length).toBe(10);
+        expect(entered.filter((id) => id === refs[0]!.revisionId).length).toBe(1);
+        expect(maxActive).toBe(2);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "keeps a ref reserved until its interrupted worker settles and lets a retry succeed cleanly",
+    () =>
+      Effect.gen(function* () {
+        const baseDir = yield* makeSafeTempDir("t3-materializer-reserve-");
+        const scope = yield* Scope.make();
+        const allowCleanup = yield* Deferred.make<void>();
+        let openCount = 0;
+        let activeForRef = 0;
+        let maxActiveForRef = 0;
+        let cleanupEntered = false;
+        const services = yield* Layer.buildWithScope(
+          makeStubMaterializerLayer(baseDir, (ref) => {
+            const call = (openCount += 1);
+            if (call === 1) {
+              return Effect.acquireUseRelease(
+                Effect.sync(() => {
+                  activeForRef += 1;
+                  if (activeForRef > maxActiveForRef) maxActiveForRef = activeForRef;
+                }),
+                () => Effect.never,
+                () =>
+                  Effect.gen(function* () {
+                    cleanupEntered = true;
+                    yield* Deferred.await(allowCleanup);
+                    activeForRef -= 1;
+                  }),
+              );
+            }
+            return Effect.sync(() => {
+              activeForRef += 1;
+              if (activeForRef > maxActiveForRef) maxActiveForRef = activeForRef;
+              activeForRef -= 1;
+            }).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new LibraryRevisionNotFoundError({
+                    packageId: ref.packageId,
+                    revisionId: ref.revisionId,
+                  }),
+                ),
+              ),
+            );
+          }),
+          scope,
+        );
+        const service = Context.get(services, LibraryMaterializer.LibraryMaterializer);
+        const { scheduler, dispatcher } = makeManualScheduler(false);
+        const targetRef = stubMaterializeRef(99);
+
+        const first = yield* service
+          .materialize(targetRef)
+          .pipe(
+            Effect.provideService(Scheduler.Scheduler, scheduler),
+            Effect.forkChild({ startImmediately: true }),
+          );
+        dispatcher.flush();
+
+        const interrupting = yield* Fiber.interrupt(first).pipe(
+          Effect.provideService(Scheduler.Scheduler, scheduler),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        dispatcher.flush();
+
+        const retry = yield* service
+          .materialize(targetRef)
+          .pipe(
+            Effect.provideService(Scheduler.Scheduler, scheduler),
+            Effect.forkChild({ startImmediately: true }),
+          );
+        dispatcher.flush();
+        const openCountDuringCleanup = openCount;
+        const maxActiveDuringCleanup = maxActiveForRef;
+
+        Deferred.doneUnsafe(allowCleanup, Exit.void);
+        dispatcher.flush();
+        yield* Fiber.join(interrupting);
+        const retryExit = yield* Fiber.await(retry);
+        const closeFiber = yield* Scope.close(scope, Exit.void).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        dispatcher.flush();
+        yield* Fiber.join(closeFiber);
+
+        expect(cleanupEntered).toBe(true);
+        expect(openCountDuringCleanup).toBe(1);
+        expect(maxActiveDuringCleanup).toBe(1);
+        expect(
+          Exit.isFailure(retryExit) && retryExit.cause.reasons[0]?._tag === "Fail"
+            ? retryExit.cause.reasons[0].error.reason
+            : "other",
+        ).toBe("revision-unavailable");
+        expect(openCount).toBe(2);
+        expect(maxActiveForRef).toBe(1);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "closes admission before active workers can promote queued entries and settles all waiters on layer shutdown",
+    () =>
+      Effect.gen(function* () {
+        const baseDir = yield* makeSafeTempDir("t3-materializer-shutdown-");
+        const scope = yield* Scope.make();
+        const twoActive = yield* Deferred.make<void>();
+        let enteredCount = 0;
+        const services = yield* Layer.buildWithScope(
+          makeStubMaterializerLayer(baseDir, () =>
+            Effect.sync(() => {
+              enteredCount += 1;
+              if (enteredCount === 2) Deferred.doneUnsafe(twoActive, Exit.void);
+            }).pipe(Effect.andThen(Effect.never)),
+          ),
+          scope,
+        );
+        const service = Context.get(services, LibraryMaterializer.LibraryMaterializer);
+        const active1 = yield* service
+          .materialize(stubMaterializeRef(20))
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        const active2 = yield* service
+          .materialize(stubMaterializeRef(21))
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(twoActive);
+        const queued1 = yield* service
+          .materialize(stubMaterializeRef(22))
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        const queued2 = yield* service
+          .materialize(stubMaterializeRef(23))
+          .pipe(Effect.forkChild({ startImmediately: true }));
+
+        yield* Scope.close(scope, Exit.void);
+        const settled = [active1, active2, queued1, queued2].map((fiber) => fiber.pollUnsafe());
+        yield* Fiber.interruptAll([active1, active2, queued1, queued2]);
+
+        expect(enteredCount).toBe(2);
+        for (const exit of settled) {
+          expect(exit).toBeDefined();
+          expect(exit !== undefined && Exit.hasInterrupts(exit)).toBe(true);
+        }
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 

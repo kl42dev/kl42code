@@ -131,7 +131,7 @@ type CoalescedEntry = {
   readonly platform: NodeJS.Platform;
   readonly launch: StagingLaunch;
   readonly done: Deferred.Deferred<LibraryMaterializedSkill, LibraryMaterializerError>;
-  state: "queued" | "executing" | "settled";
+  state: "queued" | "executing" | "cancelling" | "settled";
   waiters: number;
   fiber: Fiber.Fiber<void, never> | null;
 };
@@ -146,17 +146,45 @@ const make = Effect.gen(function* () {
   let closed = false;
   let executing = 0;
   const queued: Array<CoalescedEntry> = [];
+  const activeEntries = new Set<CoalescedEntry>();
   const inFlightByRef = new Map<string, CoalescedEntry>();
+
+  const settleEntry = (
+    entry: CoalescedEntry,
+    exit: Exit.Exit<LibraryMaterializedSkill, LibraryMaterializerError>,
+  ): CoalescedEntry | null => {
+    if (entry.state === "settled") return null;
+    const wasActive = activeEntries.delete(entry);
+    if (wasActive) executing -= 1;
+    if (inFlightByRef.get(entry.key) === entry) inFlightByRef.delete(entry.key);
+    entry.state = "settled";
+    Deferred.doneUnsafe(entry.done, exit);
+    if (!wasActive || closed) return null;
+    const next = queued.shift();
+    if (next === undefined) return null;
+    next.state = "executing";
+    executing += 1;
+    activeEntries.add(next);
+    return next;
+  };
 
   yield* Scope.addFinalizer(
     serviceScope,
-    Effect.sync(() => {
+    Effect.suspend(() => {
       closed = true;
       for (const entry of queued.splice(0)) {
-        if (inFlightByRef.get(entry.key) === entry) inFlightByRef.delete(entry.key);
-        entry.state = "settled";
-        Deferred.doneUnsafe(entry.done, Exit.failCause(Cause.interrupt()));
+        settleEntry(entry, Exit.failCause(Cause.interrupt()));
       }
+      const fibers: Array<Fiber.Fiber<void, never>> = [];
+      for (const entry of activeEntries) {
+        if (entry.fiber !== null) {
+          entry.state = "cancelling";
+          fibers.push(entry.fiber);
+        } else {
+          settleEntry(entry, Exit.failCause(Cause.interrupt()));
+        }
+      }
+      return fibers.length === 0 ? Effect.void : Fiber.interruptAll(fibers);
     }),
   );
 
@@ -482,37 +510,88 @@ const make = Effect.gen(function* () {
     return yield* build().pipe(Effect.ensuring(Effect.promise(() => tree.close())));
   });
 
-  // Internal queue admission helper; each materialization already runs under materialize's span.
-  const startEntry = Effect.fnUntraced(function* (entry: CoalescedEntry): Effect.fn.Return<void> {
-    entry.state = "executing";
-    executing += 1;
+  const claim = (
+    key: string,
+    ref: LibraryMaterializeRef,
+    platform: NodeJS.Platform,
+    launch: StagingLaunch,
+  ):
+    | { readonly action: "closed" }
+    | { readonly action: "limit" }
+    | { readonly action: "wait-cancelling"; readonly entry: CoalescedEntry }
+    | { readonly action: "join"; readonly entry: CoalescedEntry }
+    | { readonly action: "start"; readonly entry: CoalescedEntry } => {
+    if (closed) return { action: "closed" };
+    const existing = inFlightByRef.get(key);
+    if (existing !== undefined) {
+      if (existing.state === "cancelling") {
+        return { action: "wait-cancelling", entry: existing };
+      }
+      existing.waiters += 1;
+      return { action: "join", entry: existing };
+    }
+    if (executing < MAX_EXECUTING) {
+      const entry: CoalescedEntry = {
+        key,
+        ref,
+        platform,
+        launch,
+        done: Deferred.makeUnsafe<LibraryMaterializedSkill, LibraryMaterializerError>(),
+        state: "executing",
+        waiters: 1,
+        fiber: null,
+      };
+      executing += 1;
+      activeEntries.add(entry);
+      inFlightByRef.set(key, entry);
+      return { action: "start", entry };
+    }
+    if (queued.length < MAX_QUEUED) {
+      const entry: CoalescedEntry = {
+        key,
+        ref,
+        platform,
+        launch,
+        done: Deferred.makeUnsafe<LibraryMaterializedSkill, LibraryMaterializerError>(),
+        state: "queued",
+        waiters: 1,
+        fiber: null,
+      };
+      inFlightByRef.set(key, entry);
+      queued.push(entry);
+      return { action: "join", entry };
+    }
+    return { action: "limit" };
+  };
+
+  // Internal queue worker launcher; each materialization already runs under materialize's span.
+  const launchEntry = Effect.fnUntraced(function* (entry: CoalescedEntry): Effect.fn.Return<void> {
+    if (closed || entry.state !== "executing") {
+      settleEntry(entry, Exit.failCause(Cause.interrupt()));
+      return;
+    }
+    let workerExit: Exit.Exit<LibraryMaterializedSkill, LibraryMaterializerError> = Exit.failCause(
+      Cause.interrupt(),
+    );
     const worker = Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const exit = yield* Effect.exit(
+        if (closed || entry.state !== "executing") return;
+        workerExit = yield* Effect.exit(
           restore(executeMaterialize(entry.ref, entry.platform, entry.launch)),
         );
-        if (inFlightByRef.get(entry.key) === entry) inFlightByRef.delete(entry.key);
-        entry.state = "settled";
-        Deferred.doneUnsafe(entry.done, exit);
       }).pipe(
         Effect.ensuring(
           Effect.suspend(() => {
-            if (inFlightByRef.get(entry.key) === entry) inFlightByRef.delete(entry.key);
-            if (entry.state !== "settled") {
-              entry.state = "settled";
-              Deferred.doneUnsafe(entry.done, Exit.failCause(Cause.interrupt()));
-            }
-            executing -= 1;
-            if (closed) return Effect.void;
-            const next = queued.shift();
-            return next !== undefined ? startEntry(next) : Effect.void;
+            const next = settleEntry(entry, workerExit);
+            return next !== null ? launchEntry(next) : Effect.void;
           }),
         ),
       ),
     );
-    entry.fiber = yield* Effect.forkIn(worker, serviceScope);
-    if (entry.waiters === 0) {
-      yield* Effect.forkIn(Fiber.interrupt(entry.fiber), serviceScope);
+    const fiber = yield* Effect.forkDetach(worker);
+    entry.fiber = fiber;
+    if (closed || entry.state === "cancelling") {
+      yield* Effect.forkDetach(Fiber.interrupt(fiber));
     }
   });
 
@@ -539,57 +618,33 @@ const make = Effect.gen(function* () {
     const key = refKey(ref);
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        let entry = inFlightByRef.get(key);
-        if (entry !== undefined) {
-          entry.waiters += 1;
-        } else if (executing < MAX_EXECUTING) {
-          entry = {
-            key,
-            ref,
-            platform,
-            launch,
-            done: yield* Deferred.make<LibraryMaterializedSkill, LibraryMaterializerError>(),
-            state: "executing",
-            waiters: 1,
-            fiber: null,
-          };
-          inFlightByRef.set(key, entry);
-          yield* startEntry(entry);
-        } else if (queued.length < MAX_QUEUED) {
-          entry = {
-            key,
-            ref,
-            platform,
-            launch,
-            done: yield* Deferred.make<LibraryMaterializedSkill, LibraryMaterializerError>(),
-            state: "queued",
-            waiters: 1,
-            fiber: null,
-          };
-          inFlightByRef.set(key, entry);
-          queued.push(entry);
-        } else {
-          return yield* fail(ref, "limit");
+        for (;;) {
+          const claimed = yield* Effect.sync(() => claim(key, ref, platform, launch));
+          if (claimed.action === "closed") return yield* Effect.interrupt;
+          if (claimed.action === "limit") return yield* fail(ref, "limit");
+          if (claimed.action === "wait-cancelling") {
+            yield* restore(Effect.exit(Deferred.await(claimed.entry.done)));
+            continue;
+          }
+          const active = claimed.entry;
+          if (claimed.action === "start") yield* launchEntry(active);
+          return yield* restore(Deferred.await(active.done)).pipe(
+            Effect.onInterrupt(() =>
+              Effect.suspend(() => {
+                active.waiters -= 1;
+                if (active.waiters > 0 || active.state === "settled") return Effect.void;
+                if (active.state === "queued") {
+                  const index = queued.indexOf(active);
+                  if (index !== -1) queued.splice(index, 1);
+                  settleEntry(active, Exit.failCause(Cause.interrupt()));
+                  return Effect.void;
+                }
+                active.state = "cancelling";
+                return active.fiber !== null ? Fiber.interrupt(active.fiber) : Effect.void;
+              }),
+            ),
+          );
         }
-
-        const active = entry;
-        return yield* restore(Deferred.await(active.done)).pipe(
-          Effect.onInterrupt(() =>
-            Effect.suspend(() => {
-              active.waiters -= 1;
-              if (active.waiters > 0 || active.state === "settled") return Effect.void;
-              if (inFlightByRef.get(active.key) === active) inFlightByRef.delete(active.key);
-              if (active.state === "queued") {
-                active.state = "settled";
-                const index = queued.indexOf(active);
-                if (index !== -1) queued.splice(index, 1);
-                Deferred.doneUnsafe(active.done, Exit.failCause(Cause.interrupt()));
-                return Effect.void;
-              }
-              return active.fiber !== null ? Fiber.interrupt(active.fiber) : Effect.void;
-            }),
-          ),
-        );
       }),
     );
   });
