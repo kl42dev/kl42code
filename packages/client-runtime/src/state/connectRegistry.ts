@@ -2995,10 +2995,6 @@ function isValidRichRevisionsPage(
     }
     return page.nextCursor === null;
   }
-  const last = page.revisions[page.revisions.length - 1];
-  if (last && last.summaryStatus === "ok" && last.skillsComplete === false) {
-    return page.nextCursor !== null;
-  }
   return true;
 }
 
@@ -4918,10 +4914,13 @@ class ConnectSkillsCoordinator {
       if (error === CANCELLED) return skillsFail("cancelled");
       const terminal = this.handleTerminalRelayError(error, expectedEpoch, account, true);
       if (terminal !== null) return skillsFail(terminal);
-      const failure = classifySkillsFailure(error);
+      const failure = classifySkillsFailure(error, { allowRevisionNotFound: true });
       if (failure === "denied") {
         this.applyScopedRefusal(scopeRef.scope, expectedEpoch, expectedGeneration, options, true);
         return skillsFail("denied");
+      }
+      if (failure === "revision-gone" && this.hasVisibleDemandFor(scopeRef.scope)) {
+        void this.runFirstPageLoad(options, scopeRef.scope, { force: true });
       }
       return skillsFail(failure);
     }
