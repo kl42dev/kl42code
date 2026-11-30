@@ -1922,12 +1922,11 @@ const make = Effect.gen(function* () {
         const { markDirty, markDirtyAfterCommit } = tasksReader;
         const actionGate = actionGateFor(input);
         const actionsEnabled = actionGate?.enabled ?? Effect.succeed(false);
-        const gateChanges = receiptReader.gateChanges ?? actionGate?.changes;
-        if (gateChanges !== undefined) {
-          yield* Effect.forkScoped(
-            gateChanges.pipe(Stream.runForEach(() => markDirtyAfterCommit)),
-            { startImmediately: true },
-          );
+        for (const changes of new Set([receiptReader.gateChanges, actionGate?.changes])) {
+          if (changes === undefined) continue;
+          yield* Effect.forkScoped(changes.pipe(Stream.runForEach(() => markDirtyAfterCommit)), {
+            startImmediately: true,
+          });
         }
         const receiptChanges = yield* receiptReader.subscribeChanges;
         yield* Effect.forkScoped(

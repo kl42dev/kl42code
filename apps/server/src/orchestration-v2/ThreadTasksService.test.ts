@@ -658,6 +658,12 @@ describe("ThreadTasksService", () => {
       const operationId = "00000000-0000-4000-8000-000000009104" as ThreadTaskRequestId;
       const enabled = yield* Ref.make(false);
       const gateChanges = yield* PubSub.unbounded<void>();
+      const actionsEnabled = yield* Ref.make(false);
+      const actionChanges = yield* PubSub.unbounded<void>();
+      const actions = {
+        enabled: Ref.get(actionsEnabled),
+        changes: Stream.fromPubSub(actionChanges),
+      };
       const reads = yield* Ref.make(0);
       const gate = { enabled: Ref.get(enabled), changes: Stream.fromPubSub(gateChanges) };
       const storeLayer = ThreadTaskStopStore.layer.pipe(Layer.provide(Sqlite.layerMemory));
@@ -681,7 +687,7 @@ describe("ThreadTasksService", () => {
               type: "thread.created",
               threadId,
               occurredAt: now,
-              payload: makeThread(threadId, now),
+              payload: makeThread(threadId, now, { pullRequests: [makeStoppableWatch(now)] }),
             },
           ],
         });
@@ -742,7 +748,7 @@ describe("ThreadTasksService", () => {
           assert.strictEqual(off.statements, base.statements, authority.audience);
         }
         const queue = yield* Queue.unbounded<ThreadTasksFrameV1>();
-        yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
+        yield* tasks.subscribe({ owner, authority: ordinaryOperator, actions }).pipe(
           Stream.runForEach((frame) => Queue.offer(queue, frame)),
           Effect.forkScoped,
         );
@@ -783,6 +789,14 @@ describe("ThreadTasksService", () => {
               frame.kind === "patch" &&
               frame.removes.some((entry) => entry.kind === "receipt" && entry.key === operationId),
           ),
+        );
+        yield* Ref.set(actionsEnabled, true);
+        yield* PubSub.publish(actionChanges, undefined);
+        yield* TestClock.adjust("250 millis");
+        const actionCut = yield* Queue.clear(queue);
+        assert.isTrue(
+          actionCut.some((frame) => frame.kind === "ready" && frame.stopAll !== undefined),
+          "the distinct action gate must wake the mounted cut",
         );
       }).pipe(Effect.provide(Layer.merge(harness, storeLayer)));
     }),
