@@ -2588,6 +2588,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       disposition: "placed" | "withdrawn" | "follow-up",
       seal: PiDurableSteerSeal | undefined,
       heldBeforePlacement: boolean,
+      preserveWithdrawal = false,
     ) {
       const { delivery, followUp, promoted } = state;
       const messageId = state.request.identity.messageId;
@@ -2632,8 +2633,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       let providerTurnId: ProviderTurnId | null = ProviderTurnId.make(
         state.request.identity.providerTurnId,
       );
-      const preserveWithdrawal =
-        disposition === "withdrawn" && restored !== undefined && isExplicitQueueHold(restored);
       const remainsQueued = disposition === "follow-up" || preserveWithdrawal;
       if (disposition === "follow-up") {
         if (seal === undefined) return yield* conflict;
@@ -2793,16 +2792,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return yield* threadDispatch.withLock(
       threadId,
       eventSink
-        .commitPiDurableProtectedSteer(owner, proof, (state, disposition, held) =>
-          disposition === "queued"
-            ? Effect.undefined
-            : writeProtectedSteerDisposition(
-                threadId,
-                state,
-                disposition,
-                proof.kind === "steer-seal" ? proof : undefined,
-                held,
-              ),
+        .commitPiDurableProtectedSteer(
+          owner,
+          proof,
+          (state, disposition, held, preserveWithdrawal) =>
+            disposition === "queued"
+              ? Effect.undefined
+              : writeProtectedSteerDisposition(
+                  threadId,
+                  state,
+                  disposition,
+                  proof.kind === "steer-seal" ? proof : undefined,
+                  held,
+                  preserveWithdrawal,
+                ),
         )
         .pipe(
           Effect.map((result) => result !== "conflict"),

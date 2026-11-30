@@ -312,6 +312,18 @@ const queuedFollowUpQuery = (
     AND COALESCE(json_extract(follow.payload_json, '$.queuePosition'), follow.ordinal) = ${input.followUp.queueOrdinal}
 `;
 
+function firstQueueHoldReasonSql(sql: SqlClient.SqlClient, runAlias: string) {
+  const payload = sql`${sql(runAlias)}.payload_json`;
+  return sql`COALESCE(
+    json_extract(${payload}, '$.queueHoldReasons[0]'),
+    json_extract(${payload}, '$.queueHoldReason'),
+    CASE WHEN json_extract(${payload}, '$.queueHeld') IS 1 AND EXISTS (
+      SELECT 1 FROM orchestration_v2_context_rescue_threads AS rescue
+      WHERE rescue.thread_id = ${sql(runAlias)}.thread_id AND rescue.queue_held = 1
+    ) THEN 'context_rescue' ELSE 'automatic' END
+  )`;
+}
+
 export const protectedSteerText = (
   message: Parameters<typeof withMessageSenderNote>[0] &
     Pick<OrchestrationV2ConversationMessage, "text" | "context">,
@@ -338,11 +350,7 @@ const readPromotedFollowUp = Effect.fn("PiDurableDeliveryStore.readPromotedFollo
   }>`
     SELECT (
       COALESCE(json_array_length(follow.payload_json, '$.queueHoldReasons'), 1) > 1 OR
-      COALESCE(
-        json_extract(follow.payload_json, '$.queueHoldReasons[0]'),
-        json_extract(follow.payload_json, '$.queueHoldReason'),
-        'automatic'
-      ) <> 'automatic'
+      ${firstQueueHoldReasonSql(sql, "follow")} <> 'automatic'
     ) AS explicit_hold,
       (SELECT message.payload_json FROM orchestration_v2_projection_messages AS message
         WHERE message.message_id = ${input.messageId} AND message.thread_id = follow.thread_id
@@ -1345,11 +1353,7 @@ export const findCausalQueueHolds = Effect.fn("PiDurableDeliveryStore.findCausal
       AND hold.predecessor_attempt_id = ${source.predecessorAttemptId} AND hold.stop_sequence = ${source.stopSequence}
       AND run.status = 'queued' AND json_extract(run.payload_json, '$.queueHeld') = 1
       AND COALESCE(json_array_length(run.payload_json, '$.queueHoldReasons'), 1) = 1
-      AND COALESCE(
-        json_extract(run.payload_json, '$.queueHoldReasons[0]'),
-        json_extract(run.payload_json, '$.queueHoldReason'),
-        'automatic'
-      ) = 'automatic'
+      AND ${firstQueueHoldReasonSql(sql, "run")} = 'automatic'
   `.pipe(NodeSqliteClient.readOnly);
     return rows.map((row) => RunId.make(row.run_id));
   },
@@ -1386,11 +1390,7 @@ export const findAutomaticLinkedStarts = Effect.fn(
         AND queued.status = 'queued'
         AND json_extract(queued.payload_json, '$.queueHeld') = 1
         AND COALESCE(json_array_length(queued.payload_json, '$.queueHoldReasons'), 1) = 1
-        AND COALESCE(
-          json_extract(queued.payload_json, '$.queueHoldReasons[0]'),
-          json_extract(queued.payload_json, '$.queueHoldReason'),
-          'automatic'
-        ) = 'automatic'
+        AND ${firstQueueHoldReasonSql(sql, "queued")} = 'automatic'
         AND link.predecessor_failed = 1 AND link.failure_code = 'turn_limit'
         AND link.readiness_reason IS NULL
         AND binding.status NOT IN ('error', 'closed', 'archived')

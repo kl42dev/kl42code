@@ -432,6 +432,7 @@ export interface EventSinkV2Shape {
       state: PiDurableDeliveryStore.PiDurableProtectedSteerState,
       disposition: NonNullable<PiDurableDeliveryStore.PiDurableProtectedSteerState["disposition"]>,
       held: boolean,
+      preserveWithdrawal: boolean,
     ) => Effect.Effect<PiDurableDeliveryStore.PiDurableUnitCommit["handoff"], E, R>,
   ) => Effect.Effect<"committed" | "duplicate" | "conflict", EventSinkV2Error | E, R>;
   readonly sealPiDurableUnsentProtectedSteer: <E, R>(
@@ -3328,7 +3329,7 @@ const layerBase: Layer.Layer<
             ).pipe(Effect.mapError(protectedSteerWriterError));
             if (typeof checked === "string") return checked;
             const { disposition, state, held, preserveWithdrawal } = checked;
-            const handoff = yield* work(state, disposition, held).pipe(
+            const handoff = yield* work(state, disposition, held, preserveWithdrawal).pipe(
               Effect.provideService(InPiDurableUnit, true),
             );
             if (held && handoff?.held !== true)

@@ -823,6 +823,54 @@ it.effect.each(["Tasks-held", "cancelled", "reordered", "edited"] as const)(
     }).pipe(Effect.provide(layerQueue)),
 );
 
+it.effect.each([
+  { cause: "rescue", rescueHeld: true, status: "queued" },
+  { cause: "automatic", rescueHeld: false, status: "cancelled" },
+])("attributes a legacy $cause hold when a promoted steer is withdrawn", ({ rescueHeld, status }) =>
+  Effect.gen(function* () {
+    const db = yield* SqlClient.SqlClient;
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const { queued, followUp, claim, owner } = yield* reservePromotedSteer();
+      assert.isTrue(yield* sink.authorizePiDurableProtectedSteer(claim, owner));
+      const state = yield* sink.getPiDurableProtectedSteer(claim.effectId);
+      assert.isDefined(state?.delivery.envelope);
+      if (rescueHeld) {
+        yield* db`
+          INSERT INTO orchestration_v2_context_rescue_threads (thread_id, queue_held, receipt_id)
+          VALUES (${stoppedThread}, 1, 'legacy-receipt')
+        `;
+      }
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("legacy-bare-held-follow-up"),
+            type: "run.updated",
+            threadId: stoppedThread,
+            runId: queued.id,
+            occurredAt: yield* DateTime.now,
+            payload: { ...queued, queueHeld: true },
+          },
+        ],
+      });
+
+      assert.isTrue(
+        yield* orchestrator.commitProtectedSteer(stoppedThread, owner, {
+          version: 1,
+          kind: "declined",
+          reason: "aborted",
+          revision: 2,
+          identity: state.request.identity,
+          binding: state.delivery.binding,
+          fingerprint: state.delivery.envelope.fingerprint,
+        }),
+      );
+      assert.equal((yield* runFor(followUp)).status, status);
+    }).pipe(Effect.provide(layerOrchestration(db)));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 const workerId = "queue-hold-fixture";
 const claimStart = Effect.fn("test.claimStart")(function* (runId: RunId) {
   const outbox = yield* EffectOutbox.EffectOutboxV2;
