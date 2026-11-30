@@ -1,3 +1,4 @@
+import { makeExactTurnCapture, makeExactWorkAdapter } from "./testkit/ThreadTasksFixtures.ts";
 import { type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import * as NetAddress from "effect/net/NetAddress";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -32,7 +33,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  type ProviderSessionId,
+  ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   resolveContextPolicy,
@@ -555,6 +556,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly mcpConfigs?: Ref.Ref<
       ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
     >;
+    readonly exactWork?: ProviderAdapter.ProviderAdapterV2SessionRuntime["exactWork"];
     readonly beforeOpen?: (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
@@ -666,6 +668,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           ...(options.runtimeOverrides === undefined
             ? {}
             : { readInstructionOverrides: options.runtimeOverrides }),
+          ...(options.exactWork === undefined ? {} : { exactWork: options.exactWork }),
           providerSessionId: input.providerSessionId,
           ...(options.canResumeAfterRestart === undefined
             ? {}
@@ -791,6 +794,7 @@ function layerTest(input: {
   readonly mcpConfigs?: Ref.Ref<
     ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
   >;
+  readonly exactWork?: ProviderAdapter.ProviderAdapterV2SessionRuntime["exactWork"];
   readonly beforeOpen?: (
     input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
   ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
@@ -864,6 +868,7 @@ function layerTest(input: {
         ? {}
         : { extensionStatuses: input.extensionStatuses }),
       ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
+      ...(input.exactWork === undefined ? {} : { exactWork: input.exactWork }),
       ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
       ...(input.canResumeAfterRestart === undefined
         ? {}
@@ -10087,4 +10092,106 @@ it.effect(
       });
       yield* effect.pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "captures only the loaded exact binding and refuses a prepared offer after in-process rebinding",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const fake = makeExactWorkAdapter(modelSelection.instanceId);
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadId = ThreadId.make("thread:exact-binding");
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const providerSessionId = ProviderSessionId.make("session:exact-binding");
+        const firstNative = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-thread:exact-binding",
+        });
+        const work = makeExactTurnCapture({
+          threadId,
+          providerInstanceId: modelSelection.instanceId,
+          providerThreadId: firstNative.id,
+          suffix: "exact-binding",
+        });
+        fake.setWork(work);
+        const owner = { threadId, providerSessionId, providerThreadId: firstNative.id };
+        const runtime = yield* manager.open({ ...owner, modelSelection, runtimePolicy });
+        assert.deepEqual(manager.captureExactWork(owner), { prospective: false, eligible: [] });
+        assert.isUndefined(manager.openExactWorkInterest({ ...owner, onChange: () => {} }));
+        yield* runtime.resumeThread({
+          providerThread: firstNative,
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const before = yield* Ref.get(state);
+        const capture = manager.captureExactWork(owner).eligible[0];
+        assert(capture);
+        assert.equal(capture.continuationGeneration, runtime.contextPolicyGeneration);
+        assert.equal(capture.loadedProviderThreadId, firstNative.id);
+        assert.strictEqual(capture.native, work.native);
+        assert.deepEqual(manager.captureExactWork(owner).eligible[0], capture);
+        assert.deepEqual(yield* Ref.get(state), before);
+        assert.deepEqual(
+          manager.captureExactWork({ ...owner, threadId: ThreadId.make("wrong-owner") }).eligible,
+          [],
+        );
+
+        let changes = 0;
+        const interest = manager.openExactWorkInterest({
+          ...owner,
+          onChange: () => {
+            changes++;
+          },
+        });
+        assert(interest);
+        fake.setWork(work);
+        assert.equal(interest.position(), 1);
+        assert.equal(changes, 1);
+
+        const prepared = yield* manager.prepareExactStop(capture);
+        assert(prepared.kind === "prepared");
+        yield* runtime.resumeThread({
+          providerThread: {
+            ...firstNative,
+            nativeThreadRef: {
+              driver: CODEX_DRIVER,
+              nativeId: "rebound-native-thread",
+              strength: "strong",
+            },
+          },
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        const stale = yield* prepared.request.tryOffer(() => undefined, {
+          offer: () => assert.fail("old route must not offer"),
+          observe: () => assert.fail("old route must not observe"),
+        });
+        assert.deepEqual(stale, {
+          kind: "zero_send",
+          outcome: { state: "refused", reason: "stale_generation" },
+        });
+        prepared.request.dispose();
+        interest.close();
+        fake.setWork(work);
+        assert.equal(interest.position(), 1);
+        assert.equal(fake.watchCount(), 0);
+        yield* manager.close(providerSessionId);
+        assert.equal(fake.controls.retirements, 1);
+      }).pipe(
+        Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, exactWork: fake.exactWork })),
+      );
+    }),
 );

@@ -1,3 +1,4 @@
+import { noExactWork } from "./orchestration-v2/testkit/ProviderSessionManagerFixtures.ts";
 import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
 import * as ModelGateway from "./gateway/ModelGateway.ts";
 import * as LibraryTransfer from "./library/LibraryTransfer.ts";
@@ -83,7 +84,6 @@ import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Redacted from "effect/Redacted";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
@@ -195,6 +195,12 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
+import { layerThreadTasksForRoutes } from "./server.ts";
+import { layerThreadTaskStopRuntime } from "./orchestration-v2/runtimeLayer.ts";
+import {
+  makeExactWorkAdapter,
+  mountExactTurn,
+} from "./orchestration-v2/testkit/ThreadTasksFixtures.ts";
 import * as ThreadTasksService from "./orchestration-v2/ThreadTasksService.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as UsageService from "./usage/UsageService.ts";
@@ -224,7 +230,6 @@ import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
-import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as ThreadTaskStopService from "./orchestration-v2/ThreadTaskStopService.ts";
@@ -1127,7 +1132,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({}),
   Layer.mock(ProviderLatestVersions.ProviderLatestVersions)({}),
   Layer.mock(ProviderMaintenanceRunner.ProviderMaintenanceRunner)({}),
-  Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+  Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)(noExactWork),
   Layer.mock(ThreadToolsService.ThreadToolsService)({}),
   Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
   Layer.mock(PullRequestService.PullRequestService)({}),
@@ -3601,20 +3606,13 @@ it.effect(
       const database = SqlitePersistence.layerMemory;
       const instanceId = ProviderInstanceId.make("codex");
       const modelSelection = { instanceId, model: "gpt-5.1-codex" };
-      const adapter = {
-        instanceId,
-        driver: ProviderDriverKind.make("codex"),
-        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
-        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
-      };
+      const exact = makeExactWorkAdapter(instanceId);
       const replayLayer = ProviderReplayHarness.layerWithRegistry(
         { name: "ws-task-action-gate" },
-        ProviderAdapterRegistry.layerFromAdapters([adapter as never]),
+        ProviderAdapterRegistry.layerFromAdapters([exact.adapter]),
         { databaseLayer: database, runEffectWorker: false },
       );
-      const gateEnabledRef = yield* Ref.make(false);
-      const gateChanges = yield* PubSub.unbounded<void>();
-      const gate = { enabled: Ref.get(gateEnabledRef), changes: Stream.fromPubSub(gateChanges) };
+      const gate = yield* ServerEnvironment.makeThreadTaskActionsGate(false);
 
       const serverEnvBaseLayer = Layer.fresh(ServerEnvironment.layer).pipe(
         Layer.provide(
@@ -3671,7 +3669,10 @@ it.effect(
             messageId: MessageId.make(`msg:ws-gate:${text}`),
             text,
             attachments: [],
-            dispatchMode: { type: text === "active" ? "start_immediately" : "queue_after_active" },
+            dispatchMode: {
+              type:
+                text === "active" || text === "native" ? "start_immediately" : "queue_after_active",
+            },
             createdBy: "user",
             creationSource: "web",
             ...(scheduledTaskId === undefined ? {} : { scheduledTaskId }),
@@ -3719,45 +3720,39 @@ it.effect(
           listForThread: () => Effect.succeed([]),
           watchThreadChanges: () => Stream.empty,
         });
-        const tasksReadLayer = ThreadTasksService.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              Layer.succeed(
-                ProjectionStore.ProjectionStoreV2,
-                yield* ProjectionStore.ProjectionStoreV2,
-              ),
-              Layer.succeed(EventSink.EventSinkV2, yield* EventSink.EventSinkV2),
-              Layer.succeed(EffectOutbox.EffectOutboxV2, yield* EffectOutbox.EffectOutboxV2),
-              Layer.succeed(
-                ProviderSessionManager.ProviderSessionManagerV2,
-                yield* ProviderSessionManager.ProviderSessionManagerV2,
-              ),
-              Layer.succeed(ThreadTaskStopStore, stopStore),
-              Layer.succeed(SqlClient.SqlClient, sql),
-              schedules,
-              NodeCrypto.layer,
-              ThreadTasksService.layerReceiptReader.pipe(
-                Layer.provide(
-                  Layer.merge(
-                    Layer.succeed(ThreadTaskStopStore, stopStore),
-                    Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, gate),
-                  ),
+        const tasksGraph = yield* Layer.build(
+          layerThreadTasksForRoutes.pipe(
+            Layer.provideMerge(layerThreadTaskStopRuntime),
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(
+                  ProjectionStore.ProjectionStoreV2,
+                  yield* ProjectionStore.ProjectionStoreV2,
                 ),
+                Layer.succeed(EventSink.EventSinkV2, yield* EventSink.EventSinkV2),
+                Layer.succeed(EffectOutbox.EffectOutboxV2, yield* EffectOutbox.EffectOutboxV2),
+                Layer.succeed(
+                  ProviderSessionManager.ProviderSessionManagerV2,
+                  yield* ProviderSessionManager.ProviderSessionManagerV2,
+                ),
+                Layer.succeed(ThreadTaskStopStore, stopStore),
+                Layer.succeed(SqlClient.SqlClient, sql),
+                Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+                Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, gate),
+                ManagedPolicy.layerTest().pipe(Layer.orDie),
+                schedules,
+                NodeCrypto.layer,
               ),
             ),
           ),
         );
-        const stopServiceWithRead = Layer.fresh(ThreadTaskStopService.layer).pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
-              Layer.succeed(ThreadTaskStopStore, stopStore),
-              Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
-              Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
-              ManagedPolicy.layerTest().pipe(Layer.orDie),
-              tasksReadLayer,
-            ),
-          ),
+        const stopWorker = Context.get(tasksGraph, ThreadTaskStopService.ThreadTaskStopWorker);
+        assert.notStrictEqual(stopWorker, yield* ThreadTaskStopService.ThreadTaskStopWorker);
+        assert.notStrictEqual(
+          Context.get(tasksGraph, ThreadTaskStopService.ThreadTaskStopService),
+          yield* ThreadTaskStopService.ThreadTaskStopService,
         );
         const serverEnvLayer = Layer.succeed(ServerEnvironment.ServerEnvironment, serverEnvService);
 
@@ -3782,8 +3777,7 @@ it.effect(
           Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
           Layer.succeed(SqlClient.SqlClient, sql),
           serverEnvLayer,
-          stopServiceWithRead,
-          tasksReadLayer,
+          Layer.succeedContext(tasksGraph),
         );
 
         const client = yield* RpcTest.makeClient(threadTaskActionRpcs).pipe(
@@ -3870,8 +3864,7 @@ it.effect(
         );
 
         // Reuse the exact selections returned by the server.
-        yield* Ref.set(gateEnabledRef, true);
-        yield* PubSub.publish(gateChanges, undefined);
+        yield* gate.setEnabled(true);
         assert.isTrue((yield* serverEnvService.getDescriptor).capabilities.threadTaskActionsV1);
         const openedCut = yield* readCut(subscribe());
         assert.isTrue(
@@ -4011,8 +4004,7 @@ it.effect(
           edited.row.control.expectedGeneration,
         );
 
-        yield* Ref.set(gateEnabledRef, false);
-        yield* PubSub.publish(gateChanges, undefined);
+        yield* gate.setEnabled(false);
         const disabledCut = yield* nextMountedCut();
         assert.isTrue(
           disabledCut.some(
@@ -4026,8 +4018,7 @@ it.effect(
               ),
           ),
         );
-        yield* Ref.set(gateEnabledRef, true);
-        yield* PubSub.publish(gateChanges, undefined);
+        yield* gate.setEnabled(true);
         const reenabledCut = yield* nextMountedCut();
         assert.isTrue(
           reenabledCut.some(
@@ -4056,6 +4047,124 @@ it.effect(
         assert.strictEqual(openedRead.kind, "history");
         if (openedRead.kind === "history") {
           assert.isAtLeast(openedRead.receipts.length, 2);
+        }
+
+        const issuedAt = yield* DateTime.now;
+        yield* authSessions.create({
+          sessionId: AuthSessionId.make("ws-gate-session"),
+          subject: "ws-gate-operator",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          method: "browser-session-cookie",
+          client: {
+            label: null,
+            ipAddress: null,
+            userAgent: null,
+            deviceType: "unknown",
+            os: null,
+            browser: null,
+          },
+          issuedAt,
+          expiresAt: DateTime.addDuration(issuedAt, "1 hour"),
+        });
+        yield* send("native");
+        const nativeProjection = yield* orchestrator.getThreadProjection(threadId);
+        const nativeRun = nativeProjection.runs.find(
+          (run) => run.userMessageId === MessageId.make("msg:ws-gate:native"),
+        );
+        assert(nativeRun);
+        const nativeAttempt = nativeProjection.attempts.find(
+          (attempt) => attempt.id === nativeRun.activeAttemptId,
+        );
+        assert(nativeAttempt);
+        const { work } = yield* mountExactTurn(exact, nativeRun, nativeAttempt, "ws-exact");
+
+        yield* gate.setEnabled(false);
+        const beforeClosedCapture = exact.controls.captures;
+        const exactOff = yield* readCut(subscribe());
+        exact.controls.qualified = false;
+        const darkOff = yield* readCut(subscribe());
+        assert.strictEqual(exact.controls.captures, beforeClosedCapture);
+        const comparable = (frames: typeof exactOff) =>
+          frames.map((frame) => ({ ...frame, epoch: "stable" }));
+        assert.deepEqual(comparable(exactOff), comparable(darkOff));
+        exact.controls.qualified = true;
+        yield* gate.setEnabled(true);
+
+        const exactControl = (cut: typeof exactOff) =>
+          cut
+            .flatMap((frame) => (frame.kind === "rows" ? frame.entries : []))
+            .find(
+              (entry) =>
+                entry.kind === "row" &&
+                entry.row.control.kind === "row" &&
+                entry.row.control.action === "interruptTurn",
+            );
+        const beforeRotation = yield* readCut(subscribe());
+        const oldControl = exactControl(beforeRotation);
+        assert(oldControl?.kind === "row" && oldControl.row.control.kind === "row");
+        exact.setWork({
+          ...work,
+          native: { ...work.native, routeIncarnation: "ws-exact-rotated" },
+        });
+        const rejected = yield* apply(9010, oldControl.row.control);
+        assert.strictEqual(rejected.receipt.totals.refused, 1);
+        assert.lengthOf(exact.offered, 0);
+
+        const qualified = yield* readCut(subscribe());
+        const control = exactControl(qualified);
+        assert(control?.kind === "row" && control.row.control.kind === "row");
+        const stopAll = qualified.find((frame) => frame.kind === "ready")?.stopAll;
+        assert(stopAll?.targets.some((row) => row.kind === "run"));
+        const accepted = yield* apply(9011, control.row.control);
+        assert.strictEqual(accepted.receipt.totals.accepted, 1);
+        const replayed = yield* apply(9011, control.row.control);
+        assert.deepEqual(replayed.receipt, accepted.receipt);
+        yield* gate.setEnabled(false);
+        const localStop = Context.get(tasksGraph, ThreadTaskStopService.ThreadTaskStopService);
+        const selection = control.row.control;
+        const localApply = (requestId: ThreadTaskRequestId) =>
+          localStop.apply({
+            owner: { threadId, environmentId: realEnvId },
+            authority: {
+              sessionId: AuthSessionId.make("ws-gate-session"),
+              principal: "ws-gate-operator",
+              audience: "ordinary",
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            },
+            request: { threadId, requestId, selection },
+          });
+        assert.deepEqual((yield* localApply(requestId(9011))).receipt, accepted.receipt);
+        assert.equal((yield* localApply(requestId(9013)).pipe(Effect.flip)).reason, "unsupported");
+        assert.isTrue(Option.isNone(yield* stopStore.getOperation(requestId(9013))));
+        yield* gate.setEnabled(true);
+        const follower = yield* apply(9012, control.row.control);
+        assert.strictEqual(follower.receipt.totals.accepted, 1);
+        const changes = yield* stopStore.subscribeChanges;
+        assert.isTrue(yield* stopWorker.runOnce);
+        assert.isFalse(yield* stopWorker.runOnce);
+        assert.lengthOf(exact.offered, 1);
+        yield* changes.pipe(
+          Stream.filter((change) => change.operationId === requestId(9011)),
+          Stream.runHead,
+        );
+        exact.offered[0]!.admission.observe({ kind: "ack" });
+        exact.offered[0]!.admission.observe({ kind: "terminal", status: "interrupted" });
+        yield* changes.pipe(
+          Stream.filter((change) => change.operationId === requestId(9012)),
+          Stream.mapEffect(() => stopStore.getOperation(requestId(9012))),
+          Stream.filter((receipt) => Option.isSome(receipt) && receipt.value.operation.settled),
+          Stream.runHead,
+        );
+        for (const id of [9011, 9012]) {
+          const page = yield* client[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
+            threadId,
+            page: { kind: "targets", operationId: requestId(id) },
+          });
+          assert(page.kind === "targets");
+          assert.deepEqual(page.targets[0]?.outcome, {
+            state: "ended",
+            terminalStatus: "interrupted",
+          });
         }
       }).pipe(Effect.provide(Layer.mergeAll(database, replayLayer)));
     }).pipe(

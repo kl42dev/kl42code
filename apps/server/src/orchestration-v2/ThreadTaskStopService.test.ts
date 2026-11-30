@@ -95,6 +95,15 @@ import {
   type ThreadTaskCandidate,
   type ThreadTaskStopTerminalEvidence,
 } from "./ThreadTaskStopService.ts";
+import {
+  makeExactTurnCapture,
+  makeExactWorkAdapter,
+  mountExactTurn,
+} from "./testkit/ThreadTasksFixtures.ts";
+import { makeExactTaskStopSettlement } from "./ExactTaskStopSettlement.ts";
+import { layerThreadTaskStopRuntime } from "./runtimeLayer.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { layerThreadTasksForRoutes } from "../server.ts";
 import { ThreadTaskProviderStopIssuer } from "./ThreadTaskProviderStopIssuer.ts";
 import {
   ThreadTasksService,
@@ -102,11 +111,7 @@ import {
   type ThreadTaskActiveWork,
   type ThreadTasksAuthority,
 } from "./ThreadTasksService.ts";
-import {
-  ThreadTaskStopStore,
-  isTerminalThreadTaskOutcome,
-  summarizeThreadTaskOperation,
-} from "./ThreadTaskStopStore.ts";
+import { ThreadTaskStopStore, summarizeThreadTaskOperation } from "./ThreadTaskStopStore.ts";
 
 const makeStoreLayer = () => {
   const sqlite = NodeSqliteClient.layer({ filename: ":memory:" });
@@ -127,11 +132,228 @@ const rowKeyA = "a".repeat(64) as ThreadTaskKey;
 const rowKeyB = "b".repeat(64) as ThreadTaskKey;
 const genA = "1".repeat(64) as ThreadTaskGeneration;
 const digest = "f".repeat(64);
+const fixtureExactFence = (threadId: ThreadId, suffix: string) =>
+  ({
+    kind: "provider",
+    capture: makeExactTurnCapture({ threadId, providerInstanceId: instanceId, suffix }),
+  }) as const;
+
+const fixtureForceFence = (threadId: ThreadId, suffix: string) =>
+  ({
+    kind: "force",
+    runId: RunId.make(`run:${suffix}`),
+    attemptId: RunAttemptId.make(`attempt:${suffix}`),
+    binding: {
+      threadId,
+      providerInstanceId: instanceId,
+      providerSessionId: ProviderSessionId.make(`session:${suffix}`),
+      providerThreadId: ProviderThreadId.make(`pt:${suffix}`),
+      runtimeIncarnation: `runtime:${suffix}`,
+      bindingIncarnation: `binding:${suffix}`,
+    },
+    unresponsiveGeneration: `unresponsive:${suffix}`,
+  }) as const;
+
 const uuid = (n: number) =>
   `00000000-0000-4000-8000-${String(n).padStart(12, "0")}` as ThreadTaskRequestId;
 const encodePage = Schema.encodeSync(ThreadTaskStopPageV1);
 
+const insertExactFixtureTarget = (
+  store: ThreadTaskStopStore["Service"],
+  operationId: ThreadTaskRequestId,
+  overrides: Partial<
+    Parameters<ThreadTaskStopStore["Service"]["insertOperation"]>[0]["targets"][number]
+  > = {},
+) =>
+  store.insertOperation({
+    operationId,
+    threadId,
+    operationKind: "tasks",
+    selectionKind: "row",
+    requestMethod: "applyThreadTaskAction",
+    destinationEnvironmentId: envId,
+    principal: defaultAuthority.principal,
+    audience: defaultAuthority.audience,
+    canonicalRequestDigest: digest,
+    targets: [
+      {
+        ordinal: 0,
+        rowKey: rowKeyA,
+        action: "interruptTurn",
+        targetKind: "provider",
+        outcome: { state: "accepted" },
+        ...overrides,
+      },
+    ],
+  });
 describe("ThreadTaskStopStore", () => {
+  it.effect(
+    "recovers a commit with an uncertain acknowledgement before another provider claim",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const baseSql = yield* SqlClient.SqlClient;
+        const store = yield* ThreadTaskStopStore;
+        const settlement = yield* makeExactTaskStopSettlement;
+        const first = uuid(9101);
+        const next = uuid(9102);
+        const ordinary = uuid(9103);
+        yield* insertExactFixtureTarget(store, first);
+        yield* insertExactFixtureTarget(store, next);
+        yield* insertExactFixtureTarget(store, ordinary, {
+          targetKind: "force",
+          action: "forceStop",
+        });
+
+        const commitReturned = yield* Deferred.make<void>();
+        const loseAcknowledgement = yield* Deferred.make<void>();
+        const wrapped = new Proxy(baseSql, {
+          get(target, property, receiver) {
+            if (property !== "withTransaction") return Reflect.get(target, property, receiver);
+            const transaction: SqlClient.SqlClient["withTransaction"] = (body) =>
+              target
+                .withTransaction(body)
+                .pipe(
+                  Effect.andThen(Deferred.succeed(commitReturned, undefined)),
+                  Effect.andThen(Deferred.await(loseAcknowledgement).pipe(Effect.interruptible)),
+                  Effect.andThen(Effect.die("ambiguous claim acknowledgement")),
+                );
+            return transaction;
+          },
+        });
+        const faultingStore = Context.get(
+          yield* Layer.build(
+            Layer.fresh(ThreadTaskStopStore.layer).pipe(
+              Layer.provide(Layer.succeed(SqlClient.SqlClient, wrapped)),
+            ),
+          ),
+          ThreadTaskStopStore,
+        );
+        const claim = yield* faultingStore
+          .claimNextTarget({ workerId: "first", exact: settlement })
+          .pipe(Effect.exit, Effect.forkScoped);
+        yield* Deferred.await(commitReturned);
+        assert.isTrue(settlement.providerClaimsBlocked());
+        const second = yield* store.claimNextTarget({ workerId: "second", exact: settlement });
+        assert.equal(Option.getOrThrow(second).target.operationId, ordinary);
+        yield* store.recordOutcome({
+          operationId: ordinary,
+          ordinal: 0,
+          outcome: { state: "refused", reason: "thread_deleted" },
+          source: "reconcile",
+        });
+        assert.isFalse(yield* store.hasWorkForDrain(settlement));
+        assert.isTrue(Option.isNone(yield* store.nextClaimableAt(settlement)));
+        yield* Deferred.succeed(loseAcknowledgement, undefined);
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(claim)));
+        assert.isTrue(
+          Option.isNone(yield* store.claimNextTarget({ workerId: "second", exact: settlement })),
+        );
+
+        const changes = yield* store.subscribeChanges;
+        yield* settlement.start;
+        yield* TestClock.adjust(50);
+        yield* changes.pipe(
+          Stream.filter((change) => change.operationId === first),
+          Stream.runHead,
+        );
+        assert.deepEqual(Option.getOrThrow(yield* store.getOperation(first)).targets[0]?.outcome, {
+          state: "failed",
+          reason: "execution_failed",
+          retryable: true,
+        });
+        assert.equal(
+          Option.getOrThrow(yield* store.claimNextTarget({ workerId: "second", exact: settlement }))
+            .target.operationId,
+          next,
+        );
+      }).pipe(Effect.provide(makeStoreLayer())),
+  );
+
+  it.effect("releases a reservation on pre-commit rollback and preserves the pending leader", () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const sql = yield* SqlClient.SqlClient;
+      const store = yield* ThreadTaskStopStore;
+      const settlement = yield* makeExactTaskStopSettlement;
+      const first = uuid(9104);
+      yield* insertExactFixtureTarget(store, first);
+      yield* sql`CREATE TEMP TRIGGER fail_exact_claim BEFORE UPDATE OF phase
+        ON orchestration_v2_thread_task_stop_targets WHEN NEW.phase = 'claimed'
+        BEGIN SELECT RAISE(ABORT, 'claim failed in body'); END`;
+      const failed = yield* store
+        .claimNextTarget({ workerId: "first", exact: settlement })
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(failed));
+      assert.deepEqual(settlement.activeKeys(), []);
+      assert.isFalse(settlement.providerClaimsBlocked());
+      assert.equal(
+        Option.getOrThrow(yield* store.getOperation(first)).targets[0]?.phase,
+        "pending",
+      );
+      yield* sql`DROP TRIGGER fail_exact_claim`;
+      assert.equal(
+        Option.getOrThrow(yield* store.claimNextTarget({ workerId: "second", exact: settlement }))
+          .target.operationId,
+        first,
+      );
+    }).pipe(Effect.provide(makeStoreLayer())),
+  );
+
+  it.effect(
+    "replays matching exact writes with the same revision and preserves a protected slot on shutdown",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const store = yield* ThreadTaskStopStore;
+        const key = { operationId: uuid(9105), ordinal: 0 };
+        const follower = uuid(9106);
+        const pending = uuid(9107);
+        yield* insertExactFixtureTarget(store, key.operationId, {
+          coalesceKey: "exact-idempotent",
+        });
+        yield* insertExactFixtureTarget(store, follower, { coalesceKey: "exact-idempotent" });
+        yield* insertExactFixtureTarget(store, pending);
+        yield* store.claimNextTarget({ workerId: "first" });
+        yield* store.markIssued({ ...key, workerId: "first" });
+
+        const recovery = yield* store.reconcileAfterProcessLoss({ excludeTargets: [key] });
+        assert.equal(recovery.settledUnissued, 1);
+        assert.deepEqual(
+          Option.getOrThrow(yield* store.getOperation(pending)).targets[0]?.outcome,
+          {
+            state: "failed",
+            reason: "unissued_runtime_lost",
+            retryable: false,
+          },
+        );
+        assert.equal(
+          Option.getOrThrow(yield* store.getOperation(key.operationId)).targets[0]?.outcome.state,
+          "accepted",
+        );
+
+        const proof = { ...key, write: { kind: "ended", status: "completed" } } as const;
+        yield* store.writeExactOutcome(proof);
+        const read = (id: ThreadTaskRequestId) =>
+          store.getOperation(id).pipe(Effect.map(Option.getOrThrow));
+        const leaderBefore = yield* read(key.operationId);
+        const followerBefore = yield* read(follower);
+        const changes = yield* store.subscribeChanges;
+        yield* store.writeExactOutcome(proof);
+        const republished = yield* changes.pipe(Stream.take(2), Stream.runCollect);
+        assert.deepEqual(
+          republished.map((change) => change.operationId),
+          [key.operationId, follower],
+        );
+        assert.deepEqual(yield* read(key.operationId), leaderBefore);
+        assert.deepEqual(yield* read(follower), followerBefore);
+        const late = yield* store
+          .writeExactOutcome({ ...key, write: { kind: "awaiting_provider" } })
+          .pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(late));
+      }).pipe(Effect.provide(makeStoreLayer())),
+  );
+
   it.effect(
     "coalesces concurrent provider targets, keeps terminal evidence monotonic, and propagates settlement to followers",
     () =>
@@ -204,41 +426,27 @@ describe("ThreadTaskStopStore", () => {
           "issued",
         );
 
-        // Terminal evidence arrives before acceptance return.
-        const evidenceResult = yield* store.recordOutcome({
+        yield* store.writeExactOutcome({
           operationId: op1,
           ordinal: 0,
-          outcome: { state: "confirmed", disposition: "interrupted" },
-          source: "evidence",
+          write: { kind: "ended", status: "interrupted" },
         });
-        assert.isTrue(evidenceResult.updated);
-        assert.isTrue(isTerminalThreadTaskOutcome(evidenceResult.currentOutcome));
-
-        // Late acceptance cannot overwrite terminal evidence.
-        const lateAcceptance = yield* store.recordOutcome({
-          operationId: op1,
-          ordinal: 0,
-          outcome: {
-            state: "outstanding",
-            reason: "awaiting_provider",
-            canSend: false,
-            canSettle: true,
-          },
-          source: "acceptance",
-        });
-        assert.isFalse(lateAcceptance.updated);
-        assert.deepStrictEqual(lateAcceptance.currentOutcome, {
-          state: "confirmed",
-          disposition: "interrupted",
-        });
+        const lateAcceptance = yield* store
+          .writeExactOutcome({
+            operationId: op1,
+            ordinal: 0,
+            write: { kind: "awaiting_provider" },
+          })
+          .pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(lateAcceptance));
 
         // Follower settled automatically with the leader's evidence.
         const loadedFollower = yield* store.getOperation(op2);
         if (Option.isNone(loadedFollower)) return assert.fail("expected follower");
         assert.isTrue(loadedFollower.value.operation.settled);
         assert.deepStrictEqual(loadedFollower.value.targets[0]?.outcome, {
-          state: "confirmed",
-          disposition: "interrupted",
+          state: "ended",
+          terminalStatus: "interrupted",
         });
       }).pipe(Effect.provide(makeStoreLayer())),
   );
@@ -632,11 +840,10 @@ describe("ThreadTaskStopStore", () => {
           yield* store.markIssued({ operationId: op, ordinal: 4, workerId: "old" }),
           "issued",
         );
-        yield* store.recordOutcome({
+        yield* store.writeExactOutcome({
           operationId: op,
           ordinal: 4,
-          outcome: { state: "confirmed", disposition: "interrupted" },
-          source: "evidence",
+          write: { kind: "ended", status: "interrupted" },
         });
 
         // Also insert an unissued pending local provider target in a second op.
@@ -690,8 +897,8 @@ describe("ThreadTaskStopStore", () => {
         // Already-settled target stays untouched
         assert.strictEqual(afterOp.value.targets[4]?.phase, "settled");
         assert.deepStrictEqual(afterOp.value.targets[4]?.outcome, {
-          state: "confirmed",
-          disposition: "interrupted",
+          state: "ended",
+          terminalStatus: "interrupted",
         });
 
         // Coalesced follower of ordinal 0 also moved to original_runtime_lost.
@@ -763,9 +970,9 @@ describe("ThreadTaskStopStore", () => {
             {
               ordinal: 0,
               rowKey: rowKeyA,
-              action: "interruptTurn",
+              action: "forceStop",
               expectedGeneration: genA,
-              targetKind: "provider",
+              targetKind: "force",
               outcome: { state: "accepted" },
             },
           ],
@@ -982,8 +1189,8 @@ describe("ThreadTaskStopStore", () => {
                 {
                   ordinal: 0,
                   rowKey: rowKeyA,
-                  action: "interruptTurn",
-                  targetKind: "provider",
+                  action: "forceStop",
+                  targetKind: "force",
                   outcome: { state: "accepted" },
                 },
               ],
@@ -1372,6 +1579,19 @@ describe("ThreadTaskStopStore", () => {
         assert.isTrue(Option.isNone(yield* store.nextClaimableAt()));
         currentLabel = "idle:hasWorkForDrain";
         assert.isFalse(yield* store.hasWorkForDrain());
+        const exactBlocked = {
+          providerClaimsBlocked: () => true,
+          reserve: () => assert.fail("blocked provider claims cannot reserve"),
+          activeKeys: () => [{ operationId: uuid(7990), ordinal: 0 }],
+        };
+        currentLabel = "blocked:claimNextTarget";
+        assert.isTrue(
+          Option.isNone(yield* store.claimNextTarget({ workerId: "w-idle", exact: exactBlocked })),
+        );
+        currentLabel = "blocked:nextClaimableAt";
+        assert.isTrue(Option.isNone(yield* store.nextClaimableAt(exactBlocked)));
+        currentLabel = "blocked:hasWorkForDrain";
+        assert.isFalse(yield* store.hasWorkForDrain(exactBlocked));
         currentLabel = "";
 
         // Seed one future pending target, one claimable local_delegate (to expire), and one coalesceable provider target.
@@ -1541,10 +1761,15 @@ function makeIntegrationHarness(options?: {
   readonly readLocalCount?: Ref.Ref<number>;
   readonly onStartAttempt?: Ref.Ref<number>;
   readonly wrapSql?: (sql: SqlClient.SqlClient) => SqlClient.SqlClient;
+  readonly exactAdapter?: ProviderAdapter.ProviderAdapterV2["Service"];
+  readonly databaseLayer?: Layer.Layer<
+    SqlClient.SqlClient,
+    Layer.Error<ReturnType<typeof SqlitePersistence.layerFromPath>>
+  >;
 }) {
   const layerDatabase =
     options?.wrapSql === undefined
-      ? SqlitePersistence.layerMemory
+      ? (options?.databaseLayer ?? SqlitePersistence.layerMemory)
       : Layer.effect(SqlClient.SqlClient, Effect.map(SqlClient.SqlClient, options.wrapSql)).pipe(
           Layer.provide(SqlitePersistence.layerMemory),
         );
@@ -1568,7 +1793,7 @@ function makeIntegrationHarness(options?: {
   ).pipe(Layer.provide(layerManagedPolicy), Layer.orDie);
   const replayBase = ProviderReplayHarness.layerWithRegistry(
     { name: "thread-task-stop-service" },
-    ProviderAdapterRegistry.layerFromAdapters([adapter]),
+    ProviderAdapterRegistry.layerFromAdapters([options?.exactAdapter ?? adapter]),
     {
       databaseLayer: layerDatabase,
       runEffectWorker: false,
@@ -2479,23 +2704,7 @@ describe("ThreadTaskStopService integration", () => {
         const readCount = yield* Ref.make(0);
         const tid = ThreadId.make("thread:replay-and-eventfree");
         const providerRowKey = "c".repeat(64) as ThreadTaskKey;
-        const providerHandle = {
-          action: "interruptTurn" as const,
-          threadId: tid,
-          providerInstanceId: instanceId,
-          providerSessionId: ProviderSessionId.make("session:1"),
-          providerThreadId: ProviderThreadId.make("pt:1"),
-          runtimeIncarnation: "rt:1",
-          bindingIncarnation: "bind:1",
-          registrationKey: providerRowKey,
-          incarnation: "inc:1",
-          runId: RunId.make("run:synth"),
-          attemptId: RunAttemptId.make("attempt:synth"),
-          providerTurnId: ProviderTurnId.make("turn:synth"),
-          nativeThreadId: "native-thread-1",
-          nativeTurnId: "native-turn-1",
-        };
-        const providerFence = { kind: "provider" as const, handle: providerHandle };
+        const providerFence = fixtureExactFence(tid, "synth");
         const providerGen = computeThreadTaskGeneration({
           destinationEnvironmentId: envId,
           threadId: tid,
@@ -2536,6 +2745,7 @@ describe("ThreadTaskStopService integration", () => {
         yield* Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const taskStop = yield* ThreadTaskStopService;
+          const store = yield* ThreadTaskStopStore;
           const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
           const owner = { environmentId: envId, threadId: tid };
 
@@ -2553,8 +2763,12 @@ describe("ThreadTaskStopService integration", () => {
           assert.strictEqual(yield* orchestrator.getThreadEventSequence(tid), seq0);
           assert.strictEqual(yield* Ref.get(readCount), 1);
 
-          // Drain worker: with no provider issuer installed, settles unsupported without fallback.
+          const changes = yield* store.subscribeChanges;
           yield* worker.drain();
+          yield* changes.pipe(
+            Stream.filter((change) => change.operationId === opAsync),
+            Stream.runHead,
+          );
           assert.strictEqual(yield* orchestrator.getThreadEventSequence(tid), seq0);
 
           // Exact same-ID replay returns current settled unsupported receipt WITHOUT calling readLocal!
@@ -2867,37 +3081,24 @@ describe("ThreadTaskStopService integration", () => {
         const tidRollback = ThreadId.make("thread:cas-rollback");
         const tidPreCommit = ThreadId.make("thread:start-cas-precommit-rollback");
         const makeBgExtra = (targetThreadId: ThreadId) => {
-          const extraHandle = {
-            action: "stopBackgroundCommand" as const,
-            threadId: targetThreadId,
-            providerInstanceId: instanceId,
-            providerSessionId: ProviderSessionId.make("session:bg"),
-            providerThreadId: ProviderThreadId.make("pt:bg"),
-            runtimeIncarnation: "rt:bg",
-            bindingIncarnation: "bind:bg",
-            registrationKey: providerRowKey,
-            incarnation: "bg-inc:1",
-            nativeTaskId: "bg-1",
-          };
-          const bgFence = { kind: "provider" as const, handle: extraHandle };
+          const bgFence = fixtureExactFence(targetThreadId, "bg");
           const bgGen = computeThreadTaskGeneration({
             destinationEnvironmentId: envId,
             threadId: targetThreadId,
-            action: "stopBackgroundCommand",
+            action: "interruptTurn",
             fence: bgFence,
           });
           const bgSelection = {
             kind: "row" as const,
-            action: "stopBackgroundCommand" as const,
-            locator: { kind: "registration" as const, registrationKey: providerRowKey },
+            action: "interruptTurn" as const,
+            locator: { kind: "run" as const, runId: bgFence.capture.native.runId },
             expectedGeneration: bgGen,
           };
           return {
             rows: [
               {
                 key: providerRowKey,
-                kind: "background" as const,
-                work: "command" as const,
+                kind: "run" as const,
                 status: "running" as const,
                 control: bgSelection,
               },
@@ -3715,39 +3916,24 @@ describe("ThreadTaskStopService integration", () => {
           yield* sendMessage(mixedId, "active-mixed", "start_immediately");
           yield* sendMessage(mixedId, "queued-mixed", "queue_after_active");
           const unsupKey = "e".repeat(64) as ThreadTaskKey;
-          const unsupFence = {
-            kind: "provider" as const,
-            handle: {
-              action: "stopBackgroundCommand" as const,
-              threadId: mixedId,
-              providerInstanceId: instanceId,
-              providerSessionId: ProviderSessionId.make("session:mixed"),
-              providerThreadId: ProviderThreadId.make("pt:mixed"),
-              runtimeIncarnation: "rt:mixed",
-              bindingIncarnation: "bind:mixed",
-              registrationKey: unsupKey,
-              incarnation: "mixed:1",
-              nativeTaskId: "cmd-mixed",
-            },
-          };
+          const unsupFence = fixtureExactFence(mixedId, "mixed");
           const unsupGen = computeThreadTaskGeneration({
             destinationEnvironmentId: envId,
             threadId: mixedId,
-            action: "stopBackgroundCommand",
+            action: "interruptTurn",
             fence: unsupFence,
           });
           const unsupSel = {
             kind: "row" as const,
-            action: "stopBackgroundCommand" as const,
-            locator: { kind: "registration" as const, registrationKey: unsupKey },
+            action: "interruptTurn" as const,
+            locator: { kind: "run" as const, runId: unsupFence.capture.native.runId },
             expectedGeneration: unsupGen,
           };
           yield* Ref.set(extraRef, {
             rows: [
               {
                 key: unsupKey,
-                kind: "background",
-                work: "command",
+                kind: "run",
                 status: "running",
                 control: unsupSel,
               },
@@ -3786,7 +3972,12 @@ describe("ThreadTaskStopService integration", () => {
           assert.isFalse(mixedInitial.receipt.settled);
           assert.strictEqual(mixedInitial.receipt.totals.accepted, 1);
           assert.isAtLeast(mixedInitial.receipt.totals.confirmed, 1);
+          const changes = yield* stopStore.subscribeChanges;
           yield* worker.drain();
+          yield* changes.pipe(
+            Stream.filter((change) => change.operationId === opMixed),
+            Stream.runHead,
+          );
           const mixedSummary = (yield* taskStop.recent({
             owner: { environmentId: envId, threadId: mixedId },
             authority: defaultAuthority,
@@ -3796,6 +3987,429 @@ describe("ThreadTaskStopService integration", () => {
           assert.isAtLeast(mixedSummary?.totals.confirmed ?? 0, 1);
         }).pipe(Effect.provide(harness));
       }),
+  );
+
+  const openExactAction = Effect.fn("ThreadTaskStopService.test.openExactAction")(function* (
+    fake: ReturnType<typeof makeExactWorkAdapter>,
+    suffix: string,
+    authority: ThreadTasksAuthority = defaultAuthority,
+    authOverride?: AuthSessions.AuthSessionRepository["Service"],
+  ) {
+    const gate = yield* ServerEnvironment.makeThreadTaskActionsGate(true);
+    const graph = yield* Layer.build(
+      layerThreadTasksForRoutes.pipe(
+        Layer.provideMerge(layerThreadTaskStopRuntime),
+        Layer.provide(
+          Layer.mergeAll(
+            NodeCrypto.layer,
+            Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, gate),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+              listForThread: () => Effect.succeed([]),
+            }),
+            ...(authOverride === undefined
+              ? []
+              : [Layer.succeed(AuthSessions.AuthSessionRepository, authOverride)]),
+          ),
+        ),
+      ),
+    );
+    const tid = ThreadId.make(`thread:exact:${suffix}`);
+    const owner = { environmentId: envId, threadId: tid };
+    yield* createThread(tid);
+    yield* sendMessage(tid, "exact", "start_immediately");
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projection = yield* orchestrator.getThreadProjection(tid);
+    const run = projection.runs[0];
+    assert(run);
+    const attempt = projection.attempts.find((attempt) => attempt.id === run.activeAttemptId);
+    assert(attempt);
+    yield* mountExactTurn(fake, run, attempt, suffix);
+
+    const tasks = Context.get(graph, ThreadTasksService);
+    const cut = yield* tasks.readSnapshot({ owner, authority, actions: gate });
+    const selection = cut.rows.find(
+      (row) => row.control.kind === "row" && row.control.action === "interruptTurn",
+    )?.control;
+    assert(selection?.kind === "row");
+    const stop = Context.get(graph, ThreadTaskStopService);
+    const worker = Context.get(graph, ThreadTaskStopWorker);
+    const apply = (requestId: ThreadTaskRequestId) =>
+      stop.apply({
+        owner,
+        authority,
+        request: { requestId, threadId: tid, selection },
+      });
+    return { gate, stop, worker, apply, tid };
+  });
+
+  it.effect.each([
+    "corrupt",
+    "missing-issuer",
+    "deleted",
+    "interrupted-liveness",
+    "skipped",
+    "ambiguous-fence",
+  ] as const)("settles an exact leader through the dispatcher after %s", (scenario) =>
+    Effect.gen(function* () {
+      const fake = makeExactWorkAdapter(instanceId);
+      yield* Effect.gen(function* () {
+        const store = yield* ThreadTaskStopStore;
+        const sql = yield* SqlClient.SqlClient;
+        const { apply, tid } = yield* openExactAction(fake, scenario);
+        const operationId = uuid(9850);
+        assert.equal((yield* apply(operationId)).receipt.totals.accepted, 1);
+        if (scenario === "corrupt") {
+          yield* sql`UPDATE orchestration_v2_thread_task_stop_targets SET payload_json = '{"version":1,"kind":"tasks","target":{"candidate":{"fence":{"kind":"provider","handle":{}}}}}'
+            WHERE operation_id = ${operationId}`;
+        }
+        if (scenario === "deleted") {
+          yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = ${DateTime.formatIso(yield* DateTime.now)}
+            WHERE thread_id = ${tid}`;
+        }
+
+        const liveness = yield* Deferred.make<void>();
+        const wrapped = {
+          ...store,
+          isThreadLive:
+            scenario === "interrupted-liveness"
+              ? () => Deferred.succeed(liveness, undefined).pipe(Effect.andThen(Effect.never))
+              : store.isThreadLive,
+          markIssued:
+            scenario === "skipped"
+              ? () => Effect.succeed("skipped" as const)
+              : scenario === "ambiguous-fence"
+                ? (input: Parameters<typeof store.markIssued>[0]) =>
+                    store
+                      .markIssued(input)
+                      .pipe(
+                        Effect.andThen(
+                          Effect.fail(new ThreadTasksError({ reason: "unavailable" })),
+                        ),
+                      )
+                : store.markIssued,
+          recordOutcome: () => Effect.die("exact outcomes belong to the dispatcher"),
+        } satisfies ThreadTaskStopStore["Service"];
+        const worker = Context.get(
+          yield* Layer.build(
+            Layer.fresh(layerThreadTaskStopWorker).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(ThreadTaskStopStore, wrapped),
+                  Layer.succeed(
+                    ThreadTaskProviderStopIssuer,
+                    scenario === "missing-issuer"
+                      ? {}
+                      : {
+                          exact: {
+                            issueCommitted: () =>
+                              Effect.die("must not offer before the crash fence"),
+                          },
+                        },
+                  ),
+                ),
+              ),
+            ),
+          ),
+          ThreadTaskStopWorker,
+        );
+        const changes = yield* store.subscribeChanges;
+        const issuing = yield* worker.runOnce.pipe(Effect.exit, Effect.forkScoped);
+        if (scenario === "interrupted-liveness") {
+          yield* Deferred.await(liveness);
+          yield* Fiber.interrupt(issuing);
+        } else {
+          yield* Fiber.join(issuing);
+        }
+        yield* changes.pipe(
+          Stream.filter((change) => change.operationId === operationId),
+          Stream.runHead,
+        );
+        const target = Option.getOrThrow(yield* store.getOperation(operationId)).targets[0];
+        assert.equal(target?.phase, "settled");
+        assert.deepEqual(
+          target?.outcome,
+          scenario === "missing-issuer"
+            ? { state: "unsupported", reason: "provider_unsupported" }
+            : scenario === "deleted"
+              ? { state: "refused", reason: "thread_deleted" }
+              : { state: "failed", reason: "execution_failed", retryable: scenario !== "corrupt" },
+        );
+        assert.equal(target?.issuedAt !== null, scenario === "ambiguous-fence");
+        assert.lengthOf(fake.offered, 0);
+      }).pipe(Effect.provide(makeIntegrationHarness({ exactAdapter: fake.adapter })));
+    }),
+  );
+
+  it.effect.each(["closed", "contention", "timeout", "interrupted", "after-offer"] as const)(
+    "owns exact admission through %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fake = makeExactWorkAdapter(instanceId);
+        yield* Effect.gen(function* () {
+          const store = yield* ThreadTaskStopStore;
+          const { worker, apply } = yield* openExactAction(fake, scenario);
+          const operationId = uuid(9800);
+          assert.equal((yield* apply(operationId)).receipt.totals.accepted, 1);
+          const changes = yield* store.subscribeChanges;
+          const entered = yield* Deferred.make<void>();
+          const parked = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never));
+          if (scenario === "closed") fake.controls.transportOpen = false;
+          if (scenario === "contention") fake.controls.rechecks = 2;
+          if (scenario === "timeout") fake.controls.beforePrepare = parked;
+          if (scenario === "interrupted") fake.controls.beforeOffer = parked;
+          if (scenario === "after-offer") fake.controls.afterOffer = parked;
+          const issuing = yield* worker.runOnce.pipe(Effect.forkScoped);
+          if (scenario === "timeout" || scenario === "interrupted" || scenario === "after-offer") {
+            yield* Deferred.await(entered);
+            if (scenario === "timeout") {
+              yield* TestClock.adjust(2000);
+              assert.isTrue(yield* Fiber.join(issuing));
+            } else {
+              yield* Fiber.interrupt(issuing);
+            }
+          } else {
+            assert.isTrue(yield* Fiber.join(issuing));
+          }
+          if (scenario === "after-offer") {
+            assert.lengthOf(fake.offered, 1);
+            fake.offered[0]!.admission.observe({ kind: "terminal", status: "interrupted" });
+          } else {
+            assert.lengthOf(fake.offered, 0);
+          }
+          const settled = yield* changes.pipe(
+            Stream.filter((change) => change.operationId === operationId),
+            Stream.mapEffect(() =>
+              store.getOperation(operationId).pipe(Effect.map(Option.getOrThrow)),
+            ),
+            Stream.filter(({ operation }) => operation.settled),
+            Stream.runHead,
+          );
+          assert.deepEqual(
+            Option.getOrThrow(settled).targets[0]?.outcome,
+            scenario === "after-offer"
+              ? { state: "ended", terminalStatus: "interrupted" }
+              : scenario === "closed"
+                ? { state: "failed", reason: "unissued_runtime_lost", retryable: false }
+                : { state: "failed", reason: "execution_failed", retryable: true },
+          );
+          if (scenario === "contention") assert.equal(fake.controls.disposals, 2);
+        }).pipe(Effect.provide(makeIntegrationHarness({ exactAdapter: fake.adapter })));
+      }),
+  );
+
+  it.effect.each([
+    ["revocation", "mutation"],
+    ["revocation", "offer"],
+    ["replacement", "mutation"],
+    ["replacement", "offer"],
+    ["deletion", "mutation"],
+    ["deletion", "offer"],
+    ["link", "mutation"],
+    ["link", "offer"],
+    ["expiry", "mutation"],
+  ] as const)("serializes exact admission with %s when %s wins", ([change, winner]) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-exact-writer-" });
+      const databaseLayer = SqlitePersistence.layerFromPath(
+        path.join(directory, "state.sqlite"),
+      ).pipe(Layer.provide(NodeServices.layer));
+      const fake = makeExactWorkAdapter(instanceId);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const authSessions = yield* AuthSessions.AuthSessionRepository;
+        const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+        const store = yield* ThreadTaskStopStore;
+        const now = yield* DateTime.now;
+        const enrollmentId = TeamHostEnrollmentId.make("enrollment:exact");
+        const teamId = TeamHostTeamId.make("team:exact");
+        const approvalId = TeamHostApprovalId.make("approval:exact");
+        const permissions = TEAM_HOST_PERMISSIONS["trusted-operator"];
+        const sessionInput = {
+          sessionId: AuthSessionId.make("session:exact-writer"),
+          subject:
+            change === "link" ? `team-host:${enrollmentId}:${teamId}:operator` : "exact-user",
+          scopes: change === "link" ? permissions : defaultAuthority.scopes,
+          method: change === "link" ? "dpop-access-token" : "browser-session-cookie",
+          client: {
+            label: null,
+            ipAddress: null,
+            userAgent: null,
+            deviceType: "unknown",
+            os: null,
+            browser: null,
+          },
+          issuedAt: now,
+          expiresAt: DateTime.add(now, { milliseconds: change === "expiry" ? 1000 : 60_000 }),
+          ...(change === "link"
+            ? { teamEnrollmentId: enrollmentId, teamId, teamApprovalId: approvalId }
+            : {}),
+        } satisfies AuthSessions.CreateAuthSessionInput;
+        if (change === "link") {
+          assert.equal(
+            yield* enrollments.enroll({
+              enrollment: {
+                teamId: "team:exact-primary" as never,
+                environmentId: envId,
+                enrollmentId,
+                relayIssuer: "https://relay.example.com" as never,
+                relaySigningPublicKey:
+                  "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=\n-----END PUBLIC KEY-----" as never,
+                origins: ["https://app.example.com" as never],
+                profile: "trusted-operator",
+                permissions,
+              },
+              challengeDigest: "c".repeat(64),
+              expiresAtSeconds: Math.floor(now.epochMilliseconds / 1000) + 3600,
+            }),
+            "accepted",
+          );
+          const link = yield* enrollments.approveLink({
+            link: {
+              enrollmentId,
+              teamId,
+              approvalId,
+              teamName: "Exact Team" as never,
+              profile: "trusted-operator",
+              permissions,
+              approvedAt: now,
+            },
+            challengeJti: "exact-link",
+            challengeDigest: "d".repeat(64),
+            expiresAtSeconds: Math.floor(now.epochMilliseconds / 1000) + 3600,
+            now,
+          });
+          assert.equal(link.status, "accepted");
+        }
+        yield* authSessions.create(sessionInput);
+        let authQueriesInWriter = 0;
+        const authOverride = {
+          ...authSessions,
+          getById: (request: Parameters<typeof authSessions.getById>[0]) =>
+            Effect.serviceOption(sql.transactionService).pipe(
+              Effect.tap((tx) =>
+                Effect.sync(() => {
+                  assert.isTrue(
+                    Option.isSome(tx),
+                    "the authorization read must have the writer transaction",
+                  );
+                  authQueriesInWriter++;
+                }),
+              ),
+              Effect.andThen(authSessions.getById(request)),
+            ),
+        };
+        const { worker, apply, tid } = yield* openExactAction(
+          fake,
+          `${change}-${winner}`,
+          {
+            sessionId: sessionInput.sessionId,
+            principal: sessionInput.subject,
+            scopes: sessionInput.scopes,
+            audience: change === "link" ? "trusted-operator" : "ordinary",
+          },
+          authOverride,
+        );
+        const operationId = uuid(9900);
+        assert.equal((yield* apply(operationId)).receipt.totals.accepted, 1);
+        const changes = yield* store.subscribeChanges;
+        const atBoundary = yield* Deferred.make<void>();
+        const releaseBoundary = yield* Deferred.make<void>();
+        const barrier = Deferred.succeed(atBoundary, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseBoundary)),
+        );
+        if (winner === "mutation" && change !== "expiry") fake.controls.beforePrepare = barrier;
+        else fake.controls.beforeOffer = barrier;
+        const issuing = yield* worker.runOnce.pipe(Effect.forkScoped);
+        yield* Deferred.await(atBoundary);
+
+        const transition = Effect.gen(function* () {
+          switch (change) {
+            case "deletion":
+              yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = ${DateTime.formatIso(now)}
+                WHERE thread_id = ${tid}`;
+              return;
+            case "replacement":
+              yield* authSessions.createReplacingActive({
+                session: { ...sessionInput, sessionId: AuthSessionId.make("session:replacement") },
+                revokedAt: now,
+                replaceSessionId: sessionInput.sessionId,
+              });
+              return;
+            case "revocation":
+              yield* authSessions.revoke({ sessionId: sessionInput.sessionId, revokedAt: now });
+              return;
+            case "link":
+              yield* enrollments.detachLink({ enrollmentId, teamId, now });
+              return;
+            case "expiry":
+              return;
+          }
+        });
+
+        if (change === "expiry") {
+          yield* TestClock.adjust(1000);
+          yield* Deferred.succeed(releaseBoundary, undefined);
+        } else {
+          const writerEntered = yield* Deferred.make<void>();
+          const releaseWriter = yield* Deferred.make<void>();
+          const mutationStarted = yield* Deferred.make<void>();
+          const mutating = yield* Deferred.succeed(mutationStarted, undefined).pipe(
+            Effect.andThen(
+              sql.withTransaction(
+                Deferred.succeed(writerEntered, undefined).pipe(
+                  Effect.andThen(transition),
+                  Effect.andThen(Deferred.await(releaseWriter)),
+                ),
+              ),
+            ),
+            Effect.forkScoped,
+          );
+          yield* Deferred.await(mutationStarted);
+          if (winner === "mutation") {
+            yield* Deferred.await(writerEntered);
+            yield* Deferred.succeed(releaseBoundary, undefined);
+            assert.lengthOf(fake.offered, 0);
+            yield* Deferred.succeed(releaseWriter, undefined);
+          } else {
+            assert.isFalse(yield* Deferred.isDone(writerEntered));
+            yield* Deferred.succeed(releaseBoundary, undefined);
+            yield* Deferred.await(writerEntered);
+            assert.lengthOf(fake.offered, 1, "offer must precede the competing writer");
+            yield* Deferred.succeed(releaseWriter, undefined);
+          }
+          yield* Fiber.join(mutating);
+        }
+        assert.isTrue(yield* Fiber.join(issuing));
+        if (winner === "offer") {
+          assert.lengthOf(fake.offered, 1);
+          fake.offered[0]!.admission.observe({ kind: "terminal", status: "completed" });
+        } else {
+          assert.lengthOf(fake.offered, 0);
+        }
+        if (change !== "deletion" || winner === "offer") assert.equal(authQueriesInWriter, 1);
+        const settled = yield* changes.pipe(
+          Stream.filter((event) => event.operationId === operationId),
+          Stream.mapEffect(() =>
+            store.getOperation(operationId).pipe(Effect.map(Option.getOrThrow)),
+          ),
+          Stream.filter(({ operation }) => operation.settled),
+          Stream.runHead,
+        );
+        assert.deepEqual(
+          Option.getOrThrow(settled).targets[0]?.outcome,
+          winner === "offer"
+            ? { state: "ended", terminalStatus: "completed" }
+            : {
+                state: "refused",
+                reason: change === "deletion" ? "thread_deleted" : "policy_denied",
+              },
+        );
+      }).pipe(
+        Effect.provide(makeIntegrationHarness({ exactAdapter: fake.adapter, databaseLayer })),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
@@ -4087,29 +4701,15 @@ describe("ThreadTaskStopService integration", () => {
           // providerIssuer, and remoteIssuer without invoking either issuer!
           const revAuth = yield* makeOrdinarySession("sess:ord-rev", 600);
           const bgKey = "b".repeat(64) as ThreadTaskKey;
-          const bgFence = {
-            kind: "provider" as const,
-            handle: {
-              action: "stopBackgroundCommand" as const,
-              threadId: parentId,
-              providerInstanceId: instanceId,
-              providerSessionId: ProviderSessionId.make("session:reauth-bg"),
-              providerThreadId: ProviderThreadId.make("pt:reauth-bg"),
-              runtimeIncarnation: "rt:reauth",
-              bindingIncarnation: "bind:reauth",
-              registrationKey: bgKey,
-              incarnation: "inc:reauth",
-              nativeTaskId: "bg-reauth",
-            },
-          };
+          const bgFence = fixtureForceFence(parentId, "reauth");
           const bgSel = {
             kind: "row" as const,
-            action: "stopBackgroundCommand" as const,
-            locator: { kind: "registration" as const, registrationKey: bgKey },
+            action: "forceStop" as const,
+            locator: { kind: "run" as const, runId: bgFence.runId },
             expectedGeneration: computeThreadTaskGeneration({
               destinationEnvironmentId: envId,
               threadId: parentId,
-              action: "stopBackgroundCommand",
+              action: "forceStop",
               fence: bgFence,
             }),
           };
@@ -4142,8 +4742,7 @@ describe("ThreadTaskStopService integration", () => {
             rows: [
               {
                 key: bgKey,
-                kind: "background",
-                work: "command",
+                kind: "run",
                 status: "running",
                 control: bgSel,
               },
@@ -4708,29 +5307,15 @@ describe("ThreadTaskStopService integration", () => {
           // 5. Revocation winning AFTER early authorize() and BEFORE durable external markIssued
           //    transaction -> never marks issued, never invokes providerIssuer, persists refused/policy_denied.
           const bgKey = "2".repeat(64) as ThreadTaskKey;
-          const bgFence = {
-            kind: "provider" as const,
-            handle: {
-              action: "stopBackgroundCommand" as const,
-              threadId: parentId,
-              providerInstanceId: instanceId,
-              providerSessionId: ProviderSessionId.make("session:ext-race"),
-              providerThreadId: ProviderThreadId.make("pt:ext-race"),
-              runtimeIncarnation: "rt:ext-race",
-              bindingIncarnation: "bind:ext-race",
-              registrationKey: bgKey,
-              incarnation: "inc:ext-race",
-              nativeTaskId: "bg-ext-race",
-            },
-          };
+          const bgFence = fixtureForceFence(parentId, "ext-race");
           const bgSel = {
             kind: "row" as const,
-            action: "stopBackgroundCommand" as const,
-            locator: { kind: "registration" as const, registrationKey: bgKey },
+            action: "forceStop" as const,
+            locator: { kind: "run" as const, runId: bgFence.runId },
             expectedGeneration: computeThreadTaskGeneration({
               destinationEnvironmentId: envId,
               threadId: parentId,
-              action: "stopBackgroundCommand",
+              action: "forceStop",
               fence: bgFence,
             }),
           };
@@ -4738,8 +5323,7 @@ describe("ThreadTaskStopService integration", () => {
             rows: [
               {
                 key: bgKey,
-                kind: "background",
-                work: "command",
+                kind: "run",
                 status: "running",
                 control: bgSel,
               },
@@ -5415,38 +5999,23 @@ describe("ThreadTaskStopService integration", () => {
         const keyPending = "1".repeat(64) as ThreadTaskKey;
         const keyIssued = "2".repeat(64) as ThreadTaskKey;
         const makeBgCandidate = (k: ThreadTaskKey, inc: string) => {
-          const fence = {
-            kind: "provider" as const,
-            handle: {
-              action: "stopBackgroundCommand" as const,
-              threadId: tid,
-              providerInstanceId: instanceId,
-              providerSessionId: ProviderSessionId.make("session:del"),
-              providerThreadId: ProviderThreadId.make("pt:del"),
-              runtimeIncarnation: "rt:del",
-              bindingIncarnation: "bind:del",
-              registrationKey: k,
-              incarnation: inc,
-              nativeTaskId: inc,
-            },
-          };
+          const fence = fixtureForceFence(tid, inc);
           const expectedGeneration = computeThreadTaskGeneration({
             destinationEnvironmentId: envId,
             threadId: tid,
-            action: "stopBackgroundCommand",
+            action: "forceStop",
             fence,
           });
           const selection = {
             kind: "row" as const,
-            action: "stopBackgroundCommand" as const,
-            locator: { kind: "registration" as const, registrationKey: k },
+            action: "forceStop" as const,
+            locator: { kind: "run" as const, runId: fence.runId },
             expectedGeneration,
           };
           return {
             row: {
               key: k,
-              kind: "background" as const,
-              work: "command" as const,
+              kind: "run" as const,
               status: "running" as const,
               control: selection,
             },
@@ -5811,37 +6380,22 @@ describe("ThreadTaskStopService integration", () => {
         const keyRemote = "7".repeat(64) as ThreadTaskKey;
 
         const makeBg = (k: ThreadTaskKey, inc: string) => {
-          const fence = {
-            kind: "provider" as const,
-            handle: {
-              action: "stopBackgroundCommand" as const,
-              threadId: tid,
-              providerInstanceId: instanceId,
-              providerSessionId: ProviderSessionId.make("session:p2-4"),
-              providerThreadId: ProviderThreadId.make("pt:p2-4"),
-              runtimeIncarnation: "rt:p2-4",
-              bindingIncarnation: "bind:p2-4",
-              registrationKey: k,
-              incarnation: inc,
-              nativeTaskId: inc,
-            },
-          };
+          const fence = fixtureForceFence(tid, inc);
           const selection = {
             kind: "row" as const,
-            action: "stopBackgroundCommand" as const,
-            locator: { kind: "registration" as const, registrationKey: k },
+            action: "forceStop" as const,
+            locator: { kind: "run" as const, runId: fence.runId },
             expectedGeneration: computeThreadTaskGeneration({
               destinationEnvironmentId: envId,
               threadId: tid,
-              action: "stopBackgroundCommand",
+              action: "forceStop",
               fence,
             }),
           };
           return {
             row: {
               key: k,
-              kind: "background" as const,
-              work: "command" as const,
+              kind: "run" as const,
               status: "running" as const,
               control: selection,
             },
@@ -6797,35 +7351,21 @@ describe("ThreadTaskStopService integration", () => {
   );
 
   it.effect(
-    "commits delegated native stop confirmation and parent wake suppression atomically across both acceptance and callback paths while preserving natural results",
+    "refuses a parent-side native stop without interrupting the child or suppressing its natural result",
     () =>
       Effect.gen(function* () {
-        const evidenceByOp = new Map<
-          ThreadTaskRequestId,
-          (evidence: ThreadTaskStopTerminalEvidence) => Effect.Effect<void, ThreadTasksError>
-        >();
-        const modeByOp = new Map<ThreadTaskRequestId, "sync_confirm" | "async_callback">();
+        let issueCalls = 0;
         const extraRef = yield* Ref.make<{
           readonly rows: ReadonlyArray<ThreadTaskActiveWork["rows"][number]>;
           readonly candidates: ReadonlyArray<ThreadTaskCandidate>;
         }>({ rows: [], candidates: [] });
 
         const providerIssuer: ThreadTaskProviderStopIssuer["Service"] = {
-          issue: ({ target, recordEvidence }) => {
-            evidenceByOp.set(target.operationId, recordEvidence);
-            if (modeByOp.get(target.operationId) === "sync_confirm") {
-              return Effect.succeed({
-                state: "confirmed",
-                disposition: "interrupted",
-              } as const);
-            }
-            return Effect.succeed({
-              state: "outstanding",
-              reason: "awaiting_provider",
-              canSend: false,
-              canSettle: true,
-            } as const);
-          },
+          issue: () =>
+            Effect.sync(() => {
+              issueCalls++;
+              return { state: "confirmed", disposition: "interrupted" } as const;
+            }),
         };
 
         const harness = makeIntegrationHarness({
@@ -6981,10 +7521,6 @@ describe("ThreadTaskStopService integration", () => {
             });
 
           const delA = yield* spawnRunningDelegate("A");
-          const delB = yield* spawnRunningDelegate("B");
-          const delC = yield* spawnRunningDelegate("C");
-          const delD = yield* spawnRunningDelegate("D");
-
           // Complete parent turn 0 so delegated completion wakes would otherwise queue on parent.
           const setupNow = yield* DateTime.now;
           const parentDone = yield* eventSink.writeIfRunCurrent({
@@ -7024,13 +7560,13 @@ describe("ThreadTaskStopService integration", () => {
           assert.isTrue(parentDone.committed);
 
           yield* Ref.set(extraRef, {
-            rows: [delA, delB, delC, delD].map((d) => ({
+            rows: [delA].map((d) => ({
               key: d.regKey,
               kind: "delegate" as const,
               status: "running" as const,
               control: d.selection,
             })),
-            candidates: [delA, delB, delC, delD].map((d) => ({
+            candidates: [delA].map((d) => ({
               rowKey: d.regKey,
               owner,
               kind: "row" as const,
@@ -7039,10 +7575,7 @@ describe("ThreadTaskStopService integration", () => {
             })),
           });
 
-          // Case A: Issuer confirms synchronously via the acceptance return path (no callback).
-          // Must set parent cancelledRunId atomically with confirmed receipt AND suppress wake!
           const opA = uuid(2901);
-          modeByOp.set(opA, "sync_confirm");
           yield* taskStop.apply({
             owner,
             authority: defaultAuthority,
@@ -7051,55 +7584,11 @@ describe("ThreadTaskStopService integration", () => {
           assert.isTrue(yield* stopWorker.runOnce);
           const storedA = Option.getOrThrow(yield* stopStore.getOperation(opA));
           assert.deepStrictEqual(storedA.targets[0]?.outcome, {
-            state: "confirmed",
-            disposition: "interrupted",
+            state: "unsupported",
+            reason: "phase_unsupported",
           });
-          const parentAfterA = yield* orchestrator.getThreadProjection(parentId);
-          assert.strictEqual(
-            parentAfterA.subagents.find((s) => s.id === delA.task.id)?.cancelledRunId,
-            delA.childRun.id,
-          );
+          assert.strictEqual(issueCalls, 0);
 
-          // Case B: Issuer returns outstanding, then confirms via recordEvidence callback.
-          // Observe stopStore.changes: when the receipt change fires, cancelledRunId MUST ALREADY
-          // be committed (single atomic commit point).
-          const opB = uuid(2902);
-          modeByOp.set(opB, "async_callback");
-          yield* taskStop.apply({
-            owner,
-            authority: defaultAuthority,
-            request: { threadId: parentId, requestId: opB, selection: delB.selection },
-          });
-          assert.isTrue(yield* stopWorker.runOnce);
-
-          const markerSeenOnChange = yield* Ref.make<RunId | undefined>(undefined);
-          const changeReceived = yield* Deferred.make<void>();
-          const changeSub = yield* stopStore.changes.pipe(
-            Stream.filter((evt) => evt.operationId === opB),
-            Stream.take(1),
-            Stream.runForEach(() =>
-              orchestrator.getThreadProjection(parentId).pipe(
-                Effect.flatMap((proj) =>
-                  Ref.set(
-                    markerSeenOnChange,
-                    proj.subagents.find((s) => s.id === delB.task.id)?.cancelledRunId,
-                  ),
-                ),
-                Effect.andThen(Deferred.succeed(changeReceived, undefined)),
-                Effect.asVoid,
-              ),
-            ),
-            Effect.forkScoped,
-          );
-          yield* Effect.yieldNow;
-
-          yield* evidenceByOp.get(opB)!({ state: "confirmed", disposition: "interrupted" });
-          yield* Deferred.await(changeReceived);
-          yield* Fiber.join(changeSub);
-          assert.strictEqual(yield* Ref.get(markerSeenOnChange), delB.childRun.id);
-
-          // Finish child A and child B runs; parent wakes for both MUST be suppressed (disposed),
-          // and unrelated newer follow-up work sent to child A afterwards stays unaffected!
           const finishChildRun = (
             childId: ThreadId,
             runId: RunId,
@@ -7145,81 +7634,14 @@ describe("ThreadTaskStopService integration", () => {
               });
             });
 
-          yield* finishChildRun(delA.childId, delA.childRun.id, "Stopped A", "A");
-          yield* finishChildRun(delB.childId, delB.childRun.id, "Stopped B", "B");
+          yield* finishChildRun(delA.childId, delA.childRun.id, "Natural winner", "A");
           yield* orchestrator.recoverDelegatedTasks;
-          const parentAfterAB = yield* orchestrator.getThreadProjection(parentId);
-          assert.strictEqual(
-            parentAfterAB.subagents.find((s) => s.id === delA.task.id)?.status,
-            "interrupted",
+          const taskAfter = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+            (task) => task.id === delA.task.id,
           );
-          assert.strictEqual(
-            parentAfterAB.subagents.find((s) => s.id === delA.task.id)?.completionDelivery?.state,
-            "disposed",
-          );
-          assert.strictEqual(
-            parentAfterAB.subagents.find((s) => s.id === delB.task.id)?.status,
-            "interrupted",
-          );
-          assert.strictEqual(
-            parentAfterAB.subagents.find((s) => s.id === delB.task.id)?.completionDelivery?.state,
-            "disposed",
-          );
-          assert.strictEqual(parentAfterAB.runs.filter((r) => r.status === "queued").length, 0);
-          // Newer unrelated work sent to child A starts cleanly and is unaffected by the stopped run.
-          yield* sendMessage(delA.childId, "newer-unrelated-child-work", "start_immediately");
-          assert.strictEqual(
-            (yield* orchestrator.getThreadProjection(delA.childId)).runs[1]?.status,
-            "starting",
-          );
-
-          // Case C: Child C finalizes naturally BEFORE late stop confirmation arrives ->
-          // natural result stays preserved (no cancelledRunId overwrite) and receipt settles ended: completed!
-          const opC = uuid(2903);
-          modeByOp.set(opC, "async_callback");
-          yield* taskStop.apply({
-            owner,
-            authority: defaultAuthority,
-            request: { threadId: parentId, requestId: opC, selection: delC.selection },
-          });
-          assert.isTrue(yield* stopWorker.runOnce);
-          yield* finishChildRun(delC.childId, delC.childRun.id, "Natural winner C", "C");
-          yield* orchestrator.recoverDelegatedTasks;
-
-          yield* evidenceByOp.get(opC)!({ state: "confirmed", disposition: "interrupted" });
-          const storedC = Option.getOrThrow(yield* stopStore.getOperation(opC));
-          assert.deepStrictEqual(storedC.targets[0]?.outcome, {
-            state: "ended",
-            terminalStatus: "completed",
-          });
-          const taskCAfter = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
-            (s) => s.id === delC.task.id,
-          );
-          assert.strictEqual(taskCAfter?.status, "completed");
-          assert.strictEqual(taskCAfter?.result, "Natural winner C");
-          assert.isUndefined(taskCAfter?.cancelledRunId);
-
-          // Case D: Target already settled as non-confirmed (`ended`) BEFORE a stray late `confirmed`
-          // callback arrives -> atomic rollback ensures `cancelledRunId` is NOT written on parent!
-          const opD = uuid(2904);
-          modeByOp.set(opD, "async_callback");
-          yield* taskStop.apply({
-            owner,
-            authority: defaultAuthority,
-            request: { threadId: parentId, requestId: opD, selection: delD.selection },
-          });
-          assert.isTrue(yield* stopWorker.runOnce);
-          yield* evidenceByOp.get(opD)!({ state: "ended", terminalStatus: "completed" });
-          yield* evidenceByOp.get(opD)!({ state: "confirmed", disposition: "interrupted" });
-          const storedD = Option.getOrThrow(yield* stopStore.getOperation(opD));
-          assert.deepStrictEqual(storedD.targets[0]?.outcome, {
-            state: "ended",
-            terminalStatus: "completed",
-          });
-          const taskDAfter = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
-            (s) => s.id === delD.task.id,
-          );
-          assert.isUndefined(taskDAfter?.cancelledRunId);
+          assert.strictEqual(taskAfter?.status, "completed");
+          assert.strictEqual(taskAfter?.result, "Natural winner");
+          assert.isUndefined(taskAfter?.cancelledRunId);
         }).pipe(Effect.scoped, Effect.provide(harness));
       }),
   );

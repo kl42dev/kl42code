@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, vi } from "@effect/vitest";
 import {
@@ -123,7 +124,7 @@ it.effect.each(["initial", "waiting"])(
                 archivedThreads: [],
               }),
           }),
-          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ open }),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ ...noExactWork, open }),
           Layer.mock(RuntimePolicy.RuntimePolicyV2)({ resolve: resolveRuntimePolicy }),
         ),
       ),
@@ -312,6 +313,7 @@ it.effect.each([
             getThreadProviderContext: () => Effect.succeed({ providerSessions: [] } as never),
           }),
           Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+            ...noExactWork,
             open: (input) =>
               Effect.gen(function* () {
                 assert.equal(input.runtimePolicy.cwd, worktreePath);
@@ -487,6 +489,7 @@ it.effect.each([{ restoreFiles: true }, { restoreFiles: false }])(
                 }),
             }),
             Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+              ...noExactWork,
               open: () =>
                 Deferred.succeed(openEntered, undefined).pipe(
                   Effect.andThen(Deferred.await(release)),
@@ -868,6 +871,7 @@ const seedRollbackHistory = Effect.gen(function* () {
             write(input).pipe(Effect.tap(() => Effect.sync(() => queued.push(...input.effects)))),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          ...noExactWork,
           open: () =>
             Effect.succeed({
               rollbackThread: (input: ProviderAdapter.ProviderAdapterV2RollbackThreadInput) =>
