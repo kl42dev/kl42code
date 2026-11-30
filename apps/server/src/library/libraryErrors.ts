@@ -1,4 +1,5 @@
 import {
+  LibraryBlockedMcpComponent,
   LibraryComponentId,
   LibraryPackageId,
   LibraryRevisionId,
@@ -182,9 +183,17 @@ export class LibrarySelectionConflictError extends Schema.TaggedError<LibrarySel
   {
     projectId: ProjectId,
     conflicts: Schema.Array(LibrarySelectionConflict),
+    blockedMcp: Schema.optionalKey(Schema.Array(LibraryBlockedMcpComponent)),
   },
 ) {
   override get message(): string {
+    const blocked = this.blockedMcp?.length ?? 0;
+    if (blocked > 0 && this.conflicts.length === 0) {
+      return `The library selection has ${blocked} blocked MCP server component(s).`;
+    }
+    if (blocked > 0) {
+      return `The library selection has ${this.conflicts.length} unresolved conflict(s) and ${blocked} blocked MCP server component(s).`;
+    }
     return `The library selection has ${this.conflicts.length} unresolved conflict(s).`;
   }
 }

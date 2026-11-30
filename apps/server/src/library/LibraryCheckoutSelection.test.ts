@@ -702,4 +702,180 @@ describe("LibraryCheckoutSelection", () => {
       });
     }).pipe(Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "blocks hand-written locks, stale/missing locks, and saved selections referencing broker MCPs until repaired",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const library = yield* PackageLibrary.PackageLibrary;
+        const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
+        const { scratch, r1, root, worktree } = yield* setup();
+
+        // Import a package containing a broker HTTP MCP and a broker stdio MCP.
+        const brokerDir = path.join(scratch, "broker-pkg");
+        yield* writeFiles(brokerDir, {
+          "t3-package.json": JSON.stringify({
+            schemaVersion: 1,
+            packageId: "acme.broker-mcp",
+            version: "1.0.0",
+            components: [
+              { id: "http-srv", kind: "mcp-server", path: "mcp/http.json" },
+              { id: "stdio-srv", kind: "mcp-server", path: "mcp/stdio.json" },
+            ],
+          }),
+          "mcp/http.json": JSON.stringify({
+            type: "http",
+            url: "https://mcp.example.com/v1",
+            auth: "none",
+          }),
+          "mcp/stdio.json": JSON.stringify({
+            type: "stdio",
+            activation: "broker",
+            command: "linear-mcp",
+          }),
+        });
+        const imported = yield* library.importDirectory({ sourcePath: brokerDir });
+        const brokerPkgId = imported.revision.packageId;
+        const brokerRevId = imported.revision.revisionId;
+        const brokerEntries: ReadonlyArray<LibrarySelectionEntry> = [
+          { packageId: brokerPkgId, revisionId: brokerRevId },
+        ];
+        const expectedBlocked = [
+          {
+            packageId: brokerPkgId,
+            revisionId: brokerRevId,
+            componentId: "http-srv",
+            reason: "broker-required",
+          },
+          {
+            packageId: brokerPkgId,
+            revisionId: brokerRevId,
+            componentId: "stdio-srv",
+            reason: "broker-required",
+          },
+        ];
+
+        // 1. Repository declaration with missing lock surfaces conflict + blockedMcp and blocks write.
+        yield* declare(root, brokerEntries);
+        expect(yield* checkouts.inspectCheckout({ projectId: projectA, cwd: root })).toMatchObject({
+          applies: "repository",
+          status: "conflict",
+          blockedMcp: expectedBlocked,
+        });
+        expect(
+          yield* checkouts
+            .writeRepositoryLock({
+              projectId: projectA,
+              cwd: root,
+              expectedGeneration: 0,
+              expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest(brokerEntries),
+            })
+            .pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "LibrarySelectionConflictError",
+          blockedMcp: expectedBlocked,
+        });
+
+        // 2. Hand-written / pre-V1 valid-digest lock still fails resolveForSession and inspectCheckout.
+        const { revision: brokerRevision } = yield* library.getRevision({
+          packageId: brokerPkgId,
+          revisionId: brokerRevId,
+        });
+        const lockedComponents = brokerRevision.components.map((component) => ({
+          packageId: brokerPkgId,
+          revisionId: brokerRevId,
+          componentId: component.id,
+          kind: component.kind,
+          exposedName: component.exposedName,
+          digest: component.digest,
+          via: "selected" as const,
+        }));
+        const handWrittenLock = LibraryCheckoutSelection.makeRepositoryLock({
+          generation: 1,
+          entries: brokerEntries,
+          locked: lockedComponents,
+        });
+        yield* fs.writeFileString(
+          path.join(root, LIBRARY_REPOSITORY_LOCK_FILE),
+          LibraryCheckoutSelection.encodeRepositoryLock(handWrittenLock),
+        );
+        expect(yield* checkouts.inspectCheckout({ projectId: projectA, cwd: root })).toMatchObject({
+          applies: "repository",
+          status: "conflict",
+          lockGeneration: 1,
+          blockedMcp: expectedBlocked,
+        });
+        expect(
+          yield* checkouts.resolveForSession({ projectId: projectA, cwd: root }).pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "LibrarySelectionConflictError",
+          blockedMcp: expectedBlocked,
+        });
+
+        // 3. Stale lock pointing at an older selection while declaration points at broker MCP surfaces conflict.
+        const oldLock = LibraryCheckoutSelection.makeRepositoryLock({
+          generation: 1,
+          entries: [{ packageId: PACKAGE_ID, revisionId: r1 }],
+          locked: [],
+        });
+        yield* fs.writeFileString(
+          path.join(root, LIBRARY_REPOSITORY_LOCK_FILE),
+          LibraryCheckoutSelection.encodeRepositoryLock(oldLock),
+        );
+        expect(yield* checkouts.inspectCheckout({ projectId: projectA, cwd: root })).toMatchObject({
+          applies: "repository",
+          status: "conflict",
+          blockedMcp: expectedBlocked,
+        });
+
+        // 4. Repairing t3.json to remove blocked entries and regenerating the lock succeeds cleanly.
+        const repairedEntries: ReadonlyArray<LibrarySelectionEntry> = [
+          { packageId: PACKAGE_ID, revisionId: r1 },
+        ];
+        yield* declare(root, repairedEntries);
+        const repairedLock = yield* checkouts.writeRepositoryLock({
+          projectId: projectA,
+          cwd: root,
+          expectedGeneration: 1,
+          expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest(repairedEntries),
+        });
+        expect(repairedLock.generation).toBe(2);
+        expect(yield* checkouts.inspectCheckout({ projectId: projectA, cwd: root })).toMatchObject({
+          applies: "repository",
+          status: "valid",
+          lockGeneration: 2,
+        });
+
+        // 5. Absent t3.json with a pre-existing saved environment selection containing a blocked MCP surfaces conflict.
+        yield* library.applyProjectSelection({
+          projectId: projectB,
+          entries: repairedEntries,
+          expectedGeneration: 0,
+        });
+        const selectionFile = `${config.stateDir}/library/selections/${sha256Digest(projectB).slice(7)}.json`;
+        const saved = JSON.parse(yield* fs.readFileString(selectionFile));
+        saved.entries = brokerEntries;
+        saved.locked = lockedComponents;
+        yield* fs.writeFileString(selectionFile, JSON.stringify(saved));
+
+        expect(
+          yield* checkouts.inspectCheckout({ projectId: projectB, cwd: worktree }),
+        ).toMatchObject({
+          applies: "environment",
+          status: "conflict",
+          blockedMcp: expectedBlocked,
+        });
+        expect(
+          yield* checkouts
+            .resolveForSession({ projectId: projectB, cwd: worktree })
+            .pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "LibrarySelectionConflictError",
+          blockedMcp: expectedBlocked,
+        });
+      }).pipe(Effect.provide(testLayer)),
+  );
 });

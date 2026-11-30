@@ -216,8 +216,12 @@ const make = Effect.gen(function* () {
     entries: ReadonlyArray<LibrarySelectionEntry>,
   ) {
     const resolved = yield* library.resolveSelectionEntries({ entries });
-    if (resolved.conflicts.length > 0) {
-      return yield* new LibrarySelectionConflictError({ projectId, conflicts: resolved.conflicts });
+    if (resolved.conflicts.length > 0 || resolved.blockedMcp.length > 0) {
+      return yield* new LibrarySelectionConflictError({
+        projectId,
+        conflicts: resolved.conflicts,
+        ...(resolved.blockedMcp.length > 0 ? { blockedMcp: resolved.blockedMcp } : {}),
+      });
     }
     return resolved.locked;
   });
@@ -290,10 +294,69 @@ const make = Effect.gen(function* () {
         LibraryRepositoryLockError: () => Effect.succeed({ kind: "invalid" } as const),
       }),
     );
+    const blockedMcpOf = Effect.fnUntraced(function* (
+      entries: ReadonlyArray<LibrarySelectionEntry>,
+    ) {
+      return yield* resolveDeclared(projectId, entries).pipe(
+        Effect.as<LibraryCheckoutPin["blockedMcp"]>(undefined),
+        Effect.catchTags({
+          LibrarySelectionConflictError: (error) =>
+            Effect.succeed(
+              error.blockedMcp !== undefined && error.blockedMcp.length > 0
+                ? error.blockedMcp
+                : undefined,
+            ),
+          LibraryRevisionNotFoundError: () => Effect.undefined,
+          LibraryRevisionCorruptError: () => Effect.undefined,
+          LibraryComponentNotFoundError: () => Effect.undefined,
+        }),
+      );
+    });
     if (declared.kind === "absent") {
-      return saved.entries.length === 0
-        ? { ...empty, applies: "none", status: "absent" }
-        : { ...empty, applies: "environment", status: "absent", locked: saved.locked };
+      if (saved.entries.length === 0) {
+        return { ...empty, applies: "none", status: "absent" };
+      }
+      return yield* resolveDeclared(projectId, saved.entries).pipe(
+        Effect.map((locked): LibraryCheckoutPin => ({
+          ...empty,
+          applies: "environment",
+          status: "absent",
+          locked,
+        })),
+        Effect.catchTags({
+          LibrarySelectionConflictError: (error) =>
+            Effect.succeed<LibraryCheckoutPin>({
+              ...empty,
+              applies: "environment",
+              status: "conflict",
+              locked: saved.locked,
+              ...(error.blockedMcp !== undefined && error.blockedMcp.length > 0
+                ? { blockedMcp: error.blockedMcp }
+                : {}),
+            }),
+          LibraryRevisionNotFoundError: () =>
+            Effect.succeed<LibraryCheckoutPin>({
+              ...empty,
+              applies: "environment",
+              status: "unavailable",
+              locked: saved.locked,
+            }),
+          LibraryRevisionCorruptError: () =>
+            Effect.succeed<LibraryCheckoutPin>({
+              ...empty,
+              applies: "environment",
+              status: "unavailable",
+              locked: saved.locked,
+            }),
+          LibraryComponentNotFoundError: () =>
+            Effect.succeed<LibraryCheckoutPin>({
+              ...empty,
+              applies: "environment",
+              status: "unavailable",
+              locked: saved.locked,
+            }),
+        }),
+      );
     }
     if (declared.kind !== "declared") {
       return {
@@ -311,31 +374,63 @@ const make = Effect.gen(function* () {
     } as const;
     const read = yield* readLock(checkout).pipe(Effect.option);
     if (Option.isNone(read)) return { ...base, status: "invalid", lockGeneration: null };
-    if (Option.isNone(read.value)) return { ...base, status: "missing" };
+    if (Option.isNone(read.value)) {
+      const blockedMcp = yield* blockedMcpOf(declared.selection);
+      return blockedMcp !== undefined
+        ? { ...base, status: "conflict", blockedMcp }
+        : { ...base, status: "missing" };
+    }
     const lock = read.value.value;
     const lockGeneration = lock.generation;
-    const status = yield* verifyLock(projectId, declared.selection, lock).pipe(
-      Effect.map((resolved) => ({ resolved })),
+    const outcome = yield* verifyLock(projectId, declared.selection, lock).pipe(
+      Effect.map((resolved) => ({ kind: "valid" as const, resolved })),
       Effect.catchTags({
         LibraryRepositoryLockError: (error) =>
-          Effect.succeed(
-            error.reason === "lock-stale" || error.reason === "lock-mismatch"
-              ? ("stale" as const)
-              : ("invalid" as const),
-          ),
-        LibrarySelectionConflictError: () => Effect.succeed("conflict" as const),
-        LibraryRevisionNotFoundError: () => Effect.succeed("unavailable" as const),
-        LibraryRevisionCorruptError: () => Effect.succeed("unavailable" as const),
-        LibraryComponentNotFoundError: () => Effect.succeed("unavailable" as const),
+          Effect.succeed({
+            kind: "status" as const,
+            status:
+              error.reason === "lock-stale" || error.reason === "lock-mismatch"
+                ? ("stale" as const)
+                : ("invalid" as const),
+          }),
+        LibrarySelectionConflictError: (error) =>
+          Effect.succeed({
+            kind: "conflict" as const,
+            ...(error.blockedMcp !== undefined && error.blockedMcp.length > 0
+              ? { blockedMcp: error.blockedMcp }
+              : {}),
+          }),
+        LibraryRevisionNotFoundError: () =>
+          Effect.succeed({ kind: "status" as const, status: "unavailable" as const }),
+        LibraryRevisionCorruptError: () =>
+          Effect.succeed({ kind: "status" as const, status: "unavailable" as const }),
+        LibraryComponentNotFoundError: () =>
+          Effect.succeed({ kind: "status" as const, status: "unavailable" as const }),
       }),
     );
-    if (typeof status === "string") return { ...base, status, lockGeneration };
+    if (outcome.kind === "conflict") {
+      return {
+        ...base,
+        status: "conflict",
+        lockGeneration,
+        ...(outcome.blockedMcp === undefined ? {} : { blockedMcp: outcome.blockedMcp }),
+      };
+    }
+    if (outcome.kind === "status") {
+      if (outcome.status === "stale") {
+        const blockedMcp = yield* blockedMcpOf(declared.selection);
+        if (blockedMcp !== undefined) {
+          return { ...base, status: "conflict", lockGeneration, blockedMcp };
+        }
+      }
+      return { ...base, status: outcome.status, lockGeneration };
+    }
     return {
       ...base,
       status: "valid",
       lockGeneration,
-      lockDigest: status.resolved.digest,
-      locked: status.resolved.locked,
+      lockDigest: outcome.resolved.digest,
+      locked: outcome.resolved.locked,
     };
   });
 

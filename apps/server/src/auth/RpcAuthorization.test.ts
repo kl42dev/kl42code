@@ -1092,6 +1092,7 @@ it.effect("separates Library directory reads, imports and project writes before 
       WS_METHODS.libraryWriteCheckoutLock,
       WS_METHODS.libraryInspectSource,
       WS_METHODS.libraryImportSource,
+      WS_METHODS.libraryAuthorMcpPackage,
     ] as const;
     const group = WsRpcGroup.omit(
       ...[...WsRpcGroup.requests.keys()].filter(
@@ -1125,6 +1126,9 @@ it.effect("separates Library directory reads, imports and project writes before 
       ),
       group.toLayerHandler(WS_METHODS.libraryImportSource, () =>
         Effect.sync(() => handled.push("import-source")).pipe(Effect.andThen(Effect.never)),
+      ),
+      group.toLayerHandler(WS_METHODS.libraryAuthorMcpPackage, () =>
+        Effect.sync(() => handled.push("author-mcp")).pipe(Effect.andThen(Effect.never)),
       ),
     );
     const reader = yield* RpcTest.makeClient(group).pipe(
@@ -1219,6 +1223,43 @@ it.effect("separates Library directory reads, imports and project writes before 
           confirmed: true,
         }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+      expect(
+        yield* client[WS_METHODS.libraryAuthorMcpPackage]({
+          packageId: "acme.remote" as import("@t3tools/contracts/library").LibraryPackageId,
+          name: "Remote",
+          componentId: "remote" as import("@t3tools/contracts/library").LibraryComponentId,
+          definition: {
+            type: "http",
+            url: "https://mcp.example.com/v1",
+            auth: "none",
+          },
+        }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+    }
+    for (const profile of ["viewer", "trusted-operator"] as const) {
+      const teamClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlers,
+            RpcAuthorization.layer(TEAM_HOST_PERMISSIONS[profile], undefined, {
+              profile,
+              isActive: Effect.succeed(true),
+            }),
+          ),
+        ),
+      );
+      expect(
+        yield* teamClient[WS_METHODS.libraryAuthorMcpPackage]({
+          packageId: "acme.remote" as import("@t3tools/contracts/library").LibraryPackageId,
+          name: "Remote",
+          componentId: "remote" as import("@t3tools/contracts/library").LibraryComponentId,
+          definition: {
+            type: "http",
+            url: "https://mcp.example.com/v1",
+            auth: "none",
+          },
+        }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
     }
     expect(handled).toEqual([]);
   }),

@@ -19,6 +19,8 @@ import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
+import { LibrarySelectionConflictError } from "./libraryErrors.ts";
+import { collectBlockedMcpComponents } from "./libraryMcpAdmission.ts";
 import * as LibraryProjection from "./LibraryProjection.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
 import type { LibraryProjectionHarness } from "./libraryProjectionPlan.ts";
@@ -126,6 +128,21 @@ const make = Effect.gen(function* () {
         yield* library
           .openRevision({ packageId: entry.packageId, revisionId: entry.revisionId })
           .pipe(Effect.mapError(fail("revision"))),
+      );
+    }
+    // Re-verify MCP admission on the exact already-opened handles before any staging or projection.
+    const blockedMcp = yield* collectBlockedMcpComponents({
+      candidates: locked.filter((entry) => entry.kind === "mcp-server"),
+      resolveRevision: (ref) => opened.get(revisionKey(ref))!.revision,
+      readDefinitionBytes: (ref, file) =>
+        opened
+          .get(revisionKey(ref))!
+          .readFile(file.path)
+          .pipe(Effect.mapError(fail("revision"))),
+    });
+    if (blockedMcp.length > 0) {
+      return yield* fail("selection")(
+        new LibrarySelectionConflictError({ projectId, conflicts: [], blockedMcp }),
       );
     }
     const handleFor = (ref: {

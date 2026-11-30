@@ -463,4 +463,189 @@ describe("LibrarySessionPreparation", () => {
       });
     }).pipe(Effect.provide(testLayer), Effect.scoped),
   );
+
+  it.effect(
+    "blocks broker MCPs before staging on checkout locks, saved selections, and opened-handle re-verification",
+    () =>
+      Effect.gen(function* () {
+        const preparation = yield* LibrarySessionPreparation.LibrarySessionPreparation;
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+
+        const brokerPkgId = "acme.broker-session" as LibraryPackageId;
+        const brokerRevId = yield* importTree({
+          "t3-package.json": JSON.stringify({
+            schemaVersion: 1,
+            packageId: brokerPkgId,
+            version: "1.0.0",
+            components: [
+              { id: "remote-http", kind: "mcp-server", path: "mcp/http.json" },
+              { id: "broker-stdio", kind: "mcp-server", path: "mcp/stdio.json" },
+            ],
+          }),
+          "mcp/http.json": JSON.stringify({
+            type: "http",
+            url: "https://mcp.example.com/v1",
+            auth: "none",
+          }),
+          "mcp/stdio.json": JSON.stringify({
+            type: "stdio",
+            activation: "broker",
+            command: "linear-mcp",
+          }),
+        });
+
+        // Imported unselected broker revisions have zero effect on launch (and non-Library drivers ignore Library).
+        const legacyRevId = yield* importTree(tree("Review v1."));
+        yield* select(projectA, legacyRevId, componentIds("review"));
+        expect(
+          yield* preparation.prepare({
+            projectId: projectA,
+            cwd: null,
+            driver: ProviderDriverKind.make("cursor"),
+          }),
+        ).toBeUndefined();
+        expect(
+          yield* preparation.prepare({
+            projectId: projectA,
+            cwd: null,
+            driver: ProviderDriverKind.make("pi"),
+          }),
+        ).toBeUndefined();
+        for (const driver of ["codex", "claudeAgent", "omlx", "omp"] as const) {
+          expect(
+            yield* preparation.prepare({
+              projectId: projectA,
+              cwd: null,
+              driver: ProviderDriverKind.make(driver),
+            }),
+          ).toBeDefined();
+        }
+        // Clear projections root so we can assert zero staging on blocked launches.
+        const projRoot = yield* projectionsRoot;
+        if (yield* fileSystem.exists(projRoot)) {
+          yield* fileSystem.remove(projRoot, { recursive: true });
+        }
+
+        const { revision: brokerRev } = yield* library.getRevision({
+          packageId: brokerPkgId,
+          revisionId: brokerRevId,
+        });
+        const brokerLocked = brokerRev.components.map((component) => ({
+          packageId: brokerPkgId,
+          revisionId: brokerRevId,
+          componentId: component.id,
+          kind: component.kind,
+          exposedName: component.exposedName,
+          digest: component.digest,
+          via: "selected" as const,
+        }));
+        const brokerEntries = [{ packageId: brokerPkgId, revisionId: brokerRevId }];
+
+        // 1. Hand-written checkout lock referencing broker MCPs fails without staging anything.
+        const checkout = yield* fileSystem.realPath(
+          yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-library-broker-checkout-" }),
+        );
+        yield* fileSystem.writeFileString(
+          `${checkout}/t3.json`,
+          JSON.stringify({ library: { selection: brokerEntries } }),
+        );
+        yield* fileSystem.writeFileString(
+          `${checkout}/t3.library.lock.json`,
+          LibraryCheckoutSelection.encodeRepositoryLock(
+            LibraryCheckoutSelection.makeRepositoryLock({
+              generation: 1,
+              entries: brokerEntries,
+              locked: brokerLocked,
+            }),
+          ),
+        );
+        const checkoutError = yield* preparation
+          .prepare({ projectId: projectA, cwd: checkout, driver: codex })
+          .pipe(Effect.flip);
+        expect(checkoutError).toMatchObject({
+          _tag: "LibrarySessionPreparationError",
+          stage: "selection",
+          cause: {
+            _tag: "LibrarySelectionConflictError",
+            blockedMcp: [
+              {
+                packageId: brokerPkgId,
+                revisionId: brokerRevId,
+                componentId: "broker-stdio",
+                reason: "broker-required",
+              },
+              {
+                packageId: brokerPkgId,
+                revisionId: brokerRevId,
+                componentId: "remote-http",
+                reason: "broker-required",
+              },
+            ],
+          },
+        });
+        expect(yield* fileSystem.exists(projRoot)).toBe(false);
+
+        // 2. Pre-existing saved selection (cwd === null) referencing broker MCPs fails without staging.
+        const selectionFile = `${config.stateDir}/library/selections/${sha256Digest(projectA).slice(7)}.json`;
+        const saved = JSON.parse(yield* fileSystem.readFileString(selectionFile));
+        saved.entries = brokerEntries;
+        saved.locked = brokerLocked;
+        yield* fileSystem.writeFileString(selectionFile, JSON.stringify(saved));
+        const savedError = yield* preparation
+          .prepare({ projectId: projectA, cwd: null, driver: claudeAgent })
+          .pipe(Effect.flip);
+        expect(savedError).toMatchObject({
+          _tag: "LibrarySessionPreparationError",
+          stage: "selection",
+          cause: { _tag: "LibrarySelectionConflictError" },
+        });
+        expect(yield* fileSystem.exists(projRoot)).toBe(false);
+
+        // 3. Opened-handle re-verification blocks before projection even if selection resolution bypassed admission.
+        const bypassedPrep = yield* LibrarySessionPreparation.LibrarySessionPreparation.pipe(
+          Effect.provide(
+            Layer.fresh(LibrarySessionPreparation.layer).pipe(
+              Layer.provide(
+                Layer.succeed(PackageLibrary.PackageLibrary, {
+                  ...library,
+                  resolveProjectSelection: () =>
+                    Effect.succeed({
+                      projectId: projectA,
+                      generation: 1,
+                      locked: brokerLocked,
+                    }),
+                }),
+              ),
+            ),
+          ),
+        );
+        const reverifyError = yield* bypassedPrep
+          .prepare({ projectId: projectA, cwd: null, driver: codex })
+          .pipe(Effect.flip);
+        expect(reverifyError).toMatchObject({
+          _tag: "LibrarySessionPreparationError",
+          stage: "selection",
+          cause: {
+            _tag: "LibrarySelectionConflictError",
+            blockedMcp: [
+              {
+                packageId: brokerPkgId,
+                revisionId: brokerRevId,
+                componentId: "broker-stdio",
+                reason: "broker-required",
+              },
+              {
+                packageId: brokerPkgId,
+                revisionId: brokerRevId,
+                componentId: "remote-http",
+                reason: "broker-required",
+              },
+            ],
+          },
+        });
+        expect(yield* fileSystem.exists(projRoot)).toBe(false);
+      }).pipe(Effect.provide(testLayer), Effect.scoped),
+  );
 });

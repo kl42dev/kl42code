@@ -2,7 +2,11 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ProjectId } from "@t3tools/contracts";
-import { LIBRARY_REPOSITORY_LOCK_FILE, type LibraryComponentId } from "@t3tools/contracts/library";
+import {
+  LIBRARY_REPOSITORY_LOCK_FILE,
+  type LibraryComponentId,
+  type LibraryPackageId,
+} from "@t3tools/contracts/library";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -337,5 +341,169 @@ describe("LibraryManagement", () => {
         });
       }
     }).pipe(Effect.provide(layer), Effect.scoped),
+  );
+
+  it.effect(
+    "authors canonical portable broker MCP packages idempotently as data only and blocks their selection",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* LibraryManagement.LibraryManagement;
+        const library = yield* PackageLibrary.PackageLibrary;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+
+        const httpInput = {
+          packageId: "acme.linear-mcp" as LibraryPackageId,
+          name: "Linear MCP",
+          version: "1.0.0",
+          componentId: "linear" as LibraryComponentId,
+          definition: {
+            type: "http" as const,
+            url: "https://mcp.linear.app/mcp",
+            auth: "secret" as const,
+            headers: {
+              "x-workspace": { secret: "LINEAR_WORKSPACE" },
+              authorization: { secret: "LINEAR_TOKEN" },
+            },
+          },
+        };
+
+        const first = yield* service.authorMcpPackage(httpInput);
+        const second = yield* service.authorMcpPackage(httpInput);
+        expect(second.summary.revisionId).toBe(first.summary.revisionId);
+        expect(first.repairedFileCount).toBe(0);
+        // Authoring never selects or activates anything.
+        expect((yield* service.getSelection({ projectId: project })).entries).toEqual([]);
+
+        // Verify exact canonical bytes on disk.
+        const pkgBytes = yield* library.readRevisionFile({
+          packageId: first.summary.packageId,
+          revisionId: first.summary.revisionId,
+          path: "t3-package.json",
+        });
+        const mcpBytes = yield* library.readRevisionFile({
+          packageId: first.summary.packageId,
+          revisionId: first.summary.revisionId,
+          path: "t3-mcp.json",
+        });
+        expect(new TextDecoder().decode(pkgBytes)).toBe(
+          '{"components":[{"id":"linear","kind":"mcp-server","name":"Linear MCP","path":"t3-mcp.json","requires":{"secrets":["LINEAR_TOKEN","LINEAR_WORKSPACE"]}}],"name":"Linear MCP","packageId":"acme.linear-mcp","schemaVersion":1,"version":"1.0.0"}\n',
+        );
+        expect(new TextDecoder().decode(mcpBytes)).toBe(
+          '{"auth":"secret","headers":{"authorization":{"secret":"LINEAR_TOKEN"},"x-workspace":{"secret":"LINEAR_WORKSPACE"}},"type":"http","url":"https://mcp.linear.app/mcp"}\n',
+        );
+
+        // Verify `.local.json` uses rollback-safe `source: { kind: "portable" }`.
+        const localRecordPath = `${config.stateDir}/library/revisions/${first.summary.packageId}/${first.summary.revisionId.slice(7)}.local.json`;
+        const localRecord = JSON.parse(yield* fs.readFileString(localRecordPath));
+        expect(localRecord.source).toEqual({ kind: "portable" });
+
+        // Broker HTTP auth: none and broker stdio with args also author cleanly.
+        const openHttp = yield* service.authorMcpPackage({
+          packageId: "acme.docs-mcp" as LibraryPackageId,
+          name: "Docs MCP",
+          componentId: "docs" as LibraryComponentId,
+          definition: {
+            type: "http",
+            url: "https://docs.example.com/",
+            auth: "none",
+          },
+        });
+        expect(
+          new TextDecoder().decode(
+            yield* library.readRevisionFile({
+              packageId: openHttp.summary.packageId,
+              revisionId: openHttp.summary.revisionId,
+              path: "t3-mcp.json",
+            }),
+          ),
+        ).toBe('{"auth":"none","type":"http","url":"https://docs.example.com/"}\n');
+
+        const brokerStdio = yield* service.authorMcpPackage({
+          packageId: "acme.stdio-mcp" as LibraryPackageId,
+          name: "Local Stdio MCP",
+          componentId: "stdio" as LibraryComponentId,
+          definition: {
+            type: "stdio",
+            activation: "broker",
+            command: "linear-mcp",
+            args: ["--readonly"],
+          },
+        });
+        expect(
+          new TextDecoder().decode(
+            yield* library.readRevisionFile({
+              packageId: brokerStdio.summary.packageId,
+              revisionId: brokerStdio.summary.revisionId,
+              path: "t3-mcp.json",
+            }),
+          ),
+        ).toBe(
+          '{"activation":"broker","args":["--readonly"],"command":"linear-mcp","type":"stdio"}\n',
+        );
+
+        // Selecting an authored broker package surfaces blockedMcp in preview and blocks commit.
+        const entries = [
+          { packageId: first.summary.packageId, revisionId: first.summary.revisionId },
+        ];
+        const preview = yield* service.previewSelection({ projectId: project, entries });
+        expect(preview.blockedMcp).toEqual([
+          {
+            packageId: first.summary.packageId,
+            revisionId: first.summary.revisionId,
+            componentId: "linear",
+            reason: "broker-required",
+          },
+        ]);
+        const commitError = yield* service
+          .commitSelection({
+            projectId: project,
+            entries,
+            expectedGeneration: preview.baseGeneration,
+          })
+          .pipe(Effect.flip);
+        expect(commitError).toMatchObject({
+          reason: "conflict",
+          blockedMcp: preview.blockedMcp,
+        });
+        expect((yield* service.getSelection({ projectId: project })).generation).toBe(0);
+
+        // Invalid inputs fail with source-invalid and never echo raw input.
+        const secretSentinel = "SUPER_SECRET_SENTINEL_VALUE";
+        const invalidCases = [
+          {
+            ...httpInput,
+            definition: {
+              type: "http" as const,
+              url: `http://insecure.example/${secretSentinel}`,
+              auth: "none" as const,
+            },
+          },
+          {
+            ...httpInput,
+            definition: {
+              type: "http" as const,
+              url: "https://mcp.linear.app/mcp",
+              auth: "secret" as const,
+              headers: {
+                host: { secret: "LINEAR_TOKEN" },
+              },
+            },
+          },
+          {
+            ...httpInput,
+            definition: {
+              type: "stdio" as const,
+              activation: "broker" as const,
+              command: `/usr/bin/${secretSentinel}`,
+            },
+          },
+        ];
+        for (const bad of invalidCases) {
+          const error = yield* service.authorMcpPackage(bad).pipe(Effect.flip);
+          expect(error).toMatchObject({ reason: "source-invalid" });
+          expect(JSON.stringify(error)).not.toContain(secretSentinel);
+        }
+      }).pipe(Effect.provide(layer)),
   );
 });

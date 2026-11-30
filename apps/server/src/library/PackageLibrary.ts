@@ -4,6 +4,7 @@ import {
   LibraryPackageRevision,
   LibraryProjectSelection,
   LibraryRevisionLocalState,
+  type LibraryBlockedMcpComponent,
   type LibraryIngestResult,
   type LibraryLockedComponent,
   type LibraryPackageSummary,
@@ -45,6 +46,10 @@ import {
   LibraryStorageError,
   type LibraryScanError,
 } from "./libraryErrors.ts";
+import {
+  collectBlockedMcpComponents,
+  type LibraryMcpAdmissionCandidate,
+} from "./libraryMcpAdmission.ts";
 import { buildRevision, computeRevisionId, sha256Digest } from "./libraryRevision.ts";
 import { diffLocks, resolveSelection } from "./librarySelection.ts";
 import {
@@ -200,7 +205,12 @@ export class PackageLibrary extends Context.Service<
     /** Resolves entries not stored here, such as a repository declaration, against local revisions. */
     readonly resolveSelectionEntries: (input: {
       readonly entries: ReadonlyArray<LibrarySelectionEntry>;
-    }) => Effect.Effect<ReturnType<typeof resolveSelection>, SelectionResolveError>;
+    }) => Effect.Effect<
+      ReturnType<typeof resolveSelection> & {
+        readonly blockedMcp: ReadonlyArray<LibraryBlockedMcpComponent>;
+      },
+      SelectionResolveError
+    >;
     /** Replaces the selection only when `expectedGeneration` is current and nothing conflicts. */
     readonly applyProjectSelection: (input: {
       readonly projectId: ProjectId;
@@ -823,13 +833,15 @@ const make = Effect.gen(function* () {
     entries: ReadonlyArray<LibrarySelectionEntry>,
   ) {
     const revisions = new Map<string, LibraryPackageRevision>();
+    const mcpCandidates: Array<LibraryMcpAdmissionCandidate> = [];
     for (const entry of entries) {
       const key = `${entry.packageId}\u0000${entry.revisionId}`;
       const revision =
         revisions.get(key) ?? (yield* loadRevision(entry.packageId, entry.revisionId));
       revisions.set(key, revision);
+      const byId = new Map(revision.components.map((component) => [component.id, component]));
       for (const componentId of entry.componentIds ?? []) {
-        if (!revision.components.some((component) => component.id === componentId)) {
+        if (!byId.has(componentId)) {
           return yield* new LibraryComponentNotFoundError({
             packageId: entry.packageId,
             revisionId: entry.revisionId,
@@ -837,10 +849,40 @@ const make = Effect.gen(function* () {
           });
         }
       }
+      const selectedIds =
+        entry.componentIds ?? revision.components.map((component) => component.id);
+      for (const selectedId of selectedIds) {
+        for (const memberId of byId.get(selectedId)!.closure) {
+          if (byId.get(memberId)?.kind === "mcp-server") {
+            mcpCandidates.push({
+              packageId: revision.packageId,
+              revisionId: revision.revisionId,
+              componentId: memberId,
+            });
+          }
+        }
+      }
     }
-    return resolveSelection(entries, (entry) =>
+    const resolved = resolveSelection(entries, (entry) =>
       revisions.get(`${entry.packageId}\u0000${entry.revisionId}`)!,
     );
+    const blockedMcp = yield* collectBlockedMcpComponents({
+      candidates: mcpCandidates,
+      resolveRevision: (ref) => revisions.get(`${ref.packageId}\u0000${ref.revisionId}`)!,
+      readDefinitionBytes: Effect.fnUntraced(function* (ref, file) {
+        const blob = yield* readStoredBlob(file);
+        if (blob._tag !== "Verified") {
+          return yield* new LibraryRevisionCorruptError({
+            packageId: ref.packageId,
+            revisionId: ref.revisionId,
+            reason: "blob",
+            entryPath: file.path,
+          });
+        }
+        return blob.bytes;
+      }),
+    });
+    return { ...resolved, blockedMcp };
   });
 
   const getProjectSelection: PackageLibrary["Service"]["getProjectSelection"] = Effect.fn(
@@ -854,8 +896,12 @@ const make = Effect.gen(function* () {
   )(function* ({ projectId }) {
     const saved = yield* readSelection(projectId);
     const resolved = yield* resolveEntries(saved.entries);
-    if (resolved.conflicts.length > 0) {
-      return yield* new LibrarySelectionConflictError({ projectId, conflicts: resolved.conflicts });
+    if (resolved.conflicts.length > 0 || resolved.blockedMcp.length > 0) {
+      return yield* new LibrarySelectionConflictError({
+        projectId,
+        conflicts: resolved.conflicts,
+        ...(resolved.blockedMcp.length > 0 ? { blockedMcp: resolved.blockedMcp } : {}),
+      });
     }
     return { projectId, generation: saved.generation, locked: resolved.locked };
   });
@@ -871,6 +917,7 @@ const make = Effect.gen(function* () {
       locked: resolved.locked,
       changes: diffLocks(current.locked, resolved.locked),
       conflicts: resolved.conflicts,
+      ...(resolved.blockedMcp.length > 0 ? { blockedMcp: resolved.blockedMcp } : {}),
     };
   });
 
@@ -886,8 +933,12 @@ const make = Effect.gen(function* () {
       });
     }
     const resolved = yield* resolveEntries(entries);
-    if (resolved.conflicts.length > 0) {
-      return yield* new LibrarySelectionConflictError({ projectId, conflicts: resolved.conflicts });
+    if (resolved.conflicts.length > 0 || resolved.blockedMcp.length > 0) {
+      return yield* new LibrarySelectionConflictError({
+        projectId,
+        conflicts: resolved.conflicts,
+        ...(resolved.blockedMcp.length > 0 ? { blockedMcp: resolved.blockedMcp } : {}),
+      });
     }
     const next: LibraryProjectSelection = {
       schemaVersion: 1,
