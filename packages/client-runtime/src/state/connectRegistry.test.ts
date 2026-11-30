@@ -1204,6 +1204,11 @@ describe("createConnectRegistryWorkflow", () => {
               space: "team",
               authorization: "Bearer token-account-1",
             },
+            {
+              route: `GET ${revisionRoute}`,
+              space: "team",
+              authorization: "Bearer token-account-1",
+            },
           ]);
         }),
       ),
@@ -1555,6 +1560,135 @@ describe("createConnectRegistryWorkflow", () => {
         expect(workflow.getSnapshot()).toMatchObject({ pull: null, error: { kind: "changed" } });
       }),
     ),
+  );
+
+  it.effect(
+    "reauthorizes legacy confirmPull with a fresh pullRevision and imports zero bytes on refusal, outage, or generation mismatch",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "22222222-2222-4222-8222-222222222222",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "member",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          let pullReply: () => Reply = () => json(200, { summary, revision: envelope });
+          const { workflow, signIn, requests, commandCalls, behavior, registry } = yield* harness({
+            ...readyRoutes,
+            "GET /v1/registry": () => json(200, { ...capabilities, teamScopes: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [alphaTeam] }),
+            [`GET ${revisionRoute}`]: () => pullReply(),
+          });
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+
+          // 1. Preview stores descriptors and identity only — no reusable portable bytes.
+          const teamVersion = workflow.getSnapshot().scopeVersion;
+          yield* Effect.promise(() => workflow.previewPull(teamVersion, { packageId, revisionId }));
+          const review = workflow.getSnapshot().pull!;
+          expect(review).not.toBeNull();
+          expect("revision" in review).toBe(false);
+
+          // 2. Offline on Confirm Pull never imports locally.
+          pullReply = () => "transport";
+          yield* Effect.promise(() => workflow.confirmPull(teamVersion, review, destination));
+          expect(workflow.getSnapshot().error).toEqual({ kind: "offline" });
+          expect(commandCalls).toEqual([]);
+
+          // 3. Changed files on fresh Confirm Pull reject and never import locally.
+          const alteredFile: LibraryRevisionFile = {
+            ...manifest,
+            sha256: `sha256:${"f".repeat(64)}`,
+          };
+          pullReply = () =>
+            json(200, {
+              summary,
+              revision: { ...envelope, files: [{ file: alteredFile, contentBase64: "e319" }] },
+            });
+          yield* Effect.promise(() => workflow.confirmPull(teamVersion, review, destination));
+          expect(workflow.getSnapshot()).toMatchObject({ pull: null, error: { kind: "changed" } });
+          expect(commandCalls).toEqual([]);
+
+          // 4. Destination losing portable support while fresh pullRevision is in flight aborts before import.
+          pullReply = () => json(200, { summary, revision: envelope });
+          yield* Effect.promise(() => workflow.previewPull(teamVersion, { packageId, revisionId }));
+          const inflightReview = workflow.getSnapshot().pull!;
+          const freshStarted = Promise.withResolvers<void>();
+          const freshReply = Promise.withResolvers<Response>();
+          pullReply = () => {
+            freshStarted.resolve();
+            return freshReply.promise;
+          };
+          const pendingConfirm = workflow.confirmPull(teamVersion, inflightReview, destination);
+          yield* Effect.promise(() => freshStarted.promise);
+          behavior.portable.delete(destination);
+          freshReply.resolve(json(200, { summary, revision: envelope }));
+          yield* Effect.promise(() => pendingConfirm);
+          expect(workflow.getSnapshot().error).toEqual({ kind: "portable-unsupported" });
+          expect(commandCalls).toEqual([]);
+          behavior.portable.add(destination);
+
+          // 5. Local generation mismatch (account switch while fresh pullRevision is in flight) discards envelope, zero local import.
+          const genStarted = Promise.withResolvers<void>();
+          const genReply = Promise.withResolvers<Response>();
+          pullReply = () => {
+            genStarted.resolve();
+            return genReply.promise;
+          };
+          const pendingGenConfirm = workflow.confirmPull(teamVersion, inflightReview, destination);
+          yield* Effect.promise(() => genStarted.promise);
+          signIn("account-2");
+          genReply.resolve(json(200, { summary, revision: envelope }));
+          yield* Effect.promise(() => pendingGenConfirm);
+          expect(commandCalls).toEqual([]);
+          expect(workflow.getSnapshot().accountId).toBe("account-2");
+
+          // Re-sign in and test revocation (403) between preview and confirm.
+          signIn("account-1");
+          pullReply = () => json(200, { summary, revision: envelope });
+          yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+          const teamVersion2 = workflow.getSnapshot().scopeVersion;
+          yield* Effect.promise(() =>
+            workflow.previewPull(teamVersion2, { packageId, revisionId }),
+          );
+          const revokedReview = workflow.getSnapshot().pull!;
+
+          // 6. Revocation (403) between preview and confirm purges scope data & review, zero local import.
+          pullReply = () =>
+            json(403, {
+              _tag: "ConnectRegistrySpaceForbiddenError",
+              code: "registry_space_forbidden",
+            });
+          yield* Effect.promise(() =>
+            workflow.confirmPull(teamVersion2, revokedReview, destination),
+          );
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            pull: null,
+            error: { kind: "space-forbidden", target: "team" },
+          });
+          expect(getConnectRegistryStore(registry).getSpaceSnapshot(alphaScope)).toMatchObject({
+            availability: { status: "unknown" },
+            packages: null,
+            projects: null,
+          });
+          expect(commandCalls).toEqual([]);
+          expect(
+            requests.filter(
+              ({ route, space }) => route === `GET ${revisionRoute}` && space === alphaScope,
+            ).length,
+          ).toBeGreaterThanOrEqual(5);
+        }),
+      ),
   );
 
   it.effect.each(["private", "team"] as const)(

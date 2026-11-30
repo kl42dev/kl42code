@@ -34,7 +34,6 @@ import type {
   LibraryRevisionId,
   LibrarySelectionEntry,
 } from "@t3tools/contracts/library";
-import type { LibraryPortableRevision } from "@t3tools/contracts/libraryPortable";
 import {
   LibraryOperationError,
   type LibraryImportView,
@@ -253,7 +252,6 @@ export interface ConnectRegistryState {
     readonly files: ReadonlyArray<LibraryRevisionFile>;
     readonly totalBytes: number;
     readonly summary: ConnectRegistryRevisionSummary;
-    readonly revision: LibraryPortableRevision;
   } | null;
   readonly pulled: {
     readonly environmentId: EnvironmentId;
@@ -887,6 +885,10 @@ class ConnectRegistrySharedStore {
     });
     const slot = this.entries.get(key);
     return slot ? { slot, generation: slot.generation } : null;
+  }
+
+  isSlotRefCurrent(ref: SpaceSlotRef | null): boolean {
+    return ref !== null && this.isSlotCurrent(ref.slot, ref.generation);
   }
 
   applySpaceForbidden(
@@ -1838,8 +1840,9 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       list: PaginatedRegistryList,
       load: (pagination: RegistryPagination) => Promise<void>,
     ) => Promise<void>;
-    readonly checkRelay: () => Promise<void>;
     readonly guard: () => void;
+    readonly guardScopeSlot: (slotRef: SpaceSlotRef | null) => void;
+    readonly captureScopeSlot: () => SpaceSlotRef | null;
     readonly environment: <A, E>(
       command: () => Promise<AtomCommandResult<A, E>>,
       mode?: "write",
@@ -1940,10 +1943,18 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       call: scopedCall,
       write: (request) => scopedCall(request, "write"),
       loadPage: (list, load) => sharedStore.loadPage(owner, space, list, load),
-      checkRelay: async () => {
-        await runEffect(currentRelay);
-      },
       guard,
+      captureScopeSlot: () => sharedStore.getSlotRef(owner, space),
+      guardScopeSlot: (slotRef) => {
+        guard();
+        if (
+          !ready() ||
+          !isSelectableScope(selection, space) ||
+          !sharedStore.isSlotRefCurrent(slotRef)
+        ) {
+          throw STALE;
+        }
+      },
       environment: async (command, mode) => {
         guard();
         if (mode === "write") startWrite();
@@ -2277,7 +2288,6 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             files,
             totalBytes: files.reduce((sum, file) => sum + file.size, 0),
             summary: result.summary,
-            revision: result.revision,
           },
         });
       }),
@@ -2294,7 +2304,29 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         if (!options.portableAvailable(destinationEnvironmentId)) {
           throw new InputFailure({ kind: "portable-unsupported" });
         }
-        await context.checkRelay();
+        const expectedSlot = context.captureScopeSlot();
+        const fresh = await context.call((api, headers) =>
+          api.pullRevision({
+            headers,
+            params: { packageId: review.packageId, revisionId: review.revisionId },
+          }),
+        );
+        context.guardScopeSlot(expectedSlot);
+        if (state.pull !== review) return;
+        if (
+          fresh.revision.packageId !== review.packageId ||
+          fresh.revision.revisionId !== review.revisionId ||
+          !sameFiles(
+            fresh.revision.files.map((entry) => entry.file),
+            review.files,
+          )
+        ) {
+          context.update({ pull: null });
+          throw new InputFailure({ kind: "changed" });
+        }
+        if (!options.portableAvailable(destinationEnvironmentId)) {
+          throw new InputFailure({ kind: "portable-unsupported" });
+        }
         const view = await context.environment(
           () =>
             runAtomCommand(
@@ -2305,7 +2337,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
                 input: {
                   packageId: review.packageId,
                   revisionId: review.revisionId,
-                  revision: review.revision,
+                  revision: fresh.revision,
                   confirmed: true,
                 },
               },
