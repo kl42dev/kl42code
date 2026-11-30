@@ -3,6 +3,9 @@ import { EnvironmentId } from "./baseSchemas.ts";
 import * as Schema from "effect/Schema";
 import { NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
+  BrokerMcpDefinition,
+  LibraryBlockedMcpComponent,
+  LibraryComponentId,
   LibraryPackageId,
   LibraryRevisionId,
   LibraryPackageSummary,
@@ -49,6 +52,7 @@ export class LibraryOperationError extends Schema.TaggedError<LibraryOperationEr
     ]),
     actualGeneration: Schema.optionalKey(NonNegativeInt),
     conflicts: Schema.optionalKey(Schema.Array(LibrarySelectionConflict)),
+    blockedMcp: Schema.optionalKey(Schema.Array(LibraryBlockedMcpComponent)),
   },
 ) {
   override get message(): string {
@@ -161,5 +165,15 @@ export const LibraryCheckoutPin = Schema.Struct({
   /** The components sessions receive: the verified lock, or the environment selection. */
   locked: Schema.Array(LibraryLockedComponent),
   environmentGeneration: NonNegativeInt,
+  blockedMcp: Schema.optionalKey(Schema.Array(LibraryBlockedMcpComponent)),
 });
 export type LibraryCheckoutPin = typeof LibraryCheckoutPin.Type;
+
+export const LibraryAuthorMcpPackageInput = Schema.Struct({
+  packageId: LibraryPackageId,
+  componentId: LibraryComponentId,
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  version: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
+  definition: BrokerMcpDefinition,
+});
+export type LibraryAuthorMcpPackageInput = typeof LibraryAuthorMcpPackageInput.Type;

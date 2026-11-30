@@ -432,12 +432,29 @@ export const LibraryLockChange = Schema.Struct({
 });
 export type LibraryLockChange = typeof LibraryLockChange.Type;
 
+export const LibraryBlockedMcpReason = Schema.Literals([
+  "broker-required",
+  "definition-missing",
+  "definition-too-large",
+  "definition-invalid",
+]);
+export type LibraryBlockedMcpReason = typeof LibraryBlockedMcpReason.Type;
+
+export const LibraryBlockedMcpComponent = Schema.Struct({
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+  componentId: LibraryComponentId,
+  reason: Schema.optionalKey(LibraryBlockedMcpReason),
+});
+export type LibraryBlockedMcpComponent = typeof LibraryBlockedMcpComponent.Type;
+
 export const LibrarySelectionPreview = Schema.Struct({
   projectId: ProjectId,
   baseGeneration: NonNegativeInt,
   locked: Schema.Array(LibraryLockedComponent),
   changes: Schema.Array(LibraryLockChange),
   conflicts: Schema.Array(LibrarySelectionConflict),
+  blockedMcp: Schema.optionalKey(Schema.Array(LibraryBlockedMcpComponent)),
 });
 export type LibrarySelectionPreview = typeof LibrarySelectionPreview.Type;
 
@@ -470,3 +487,545 @@ export const LibraryRepositoryLock = Schema.Struct({
   digest: LibraryContentDigest,
 });
 export type LibraryRepositoryLock = typeof LibraryRepositoryLock.Type;
+
+export const LIBRARY_MCP_DEFINITION_FILE = "t3-mcp.json";
+export const LIBRARY_MCP_DEFINITION_MAX_BYTES = 64 * 1024;
+export const LIBRARY_BROKER_MCP_URL_MAX_BYTES = 2048;
+export const LIBRARY_BROKER_MCP_MAX_HEADERS = 8;
+export const LIBRARY_BROKER_MCP_MAX_ARGS = 64;
+export const LIBRARY_BROKER_MCP_ARG_MAX_BYTES = 1024;
+
+const MCP_CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
+const MCP_URL_DISALLOWED_CHAR_PATTERN = /[\u0000-\u0020\u007f-\u009f\\?#]/;
+const BROKER_STDIO_COMMAND_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const BROKER_MCP_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9a-z]{1,64}$/;
+const PERCENT_HEX_PATTERN = /^[0-9A-Fa-f]{2}$/;
+const MAX_UNAMBIGUOUS_JSON_DEPTH = 32;
+
+const compareLibraryCodeUnits = (left: string, right: string) =>
+  left < right ? -1 : left > right ? 1 : 0;
+
+const FORBIDDEN_BROKER_MCP_HEADERS: ReadonlySet<string> = new Set([
+  "accept",
+  "connection",
+  "content-length",
+  "content-type",
+  "cookie",
+  "host",
+  "keep-alive",
+  "origin",
+  "proxy-authorization",
+  "proxy-connection",
+  "set-cookie",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+const FORBIDDEN_BROKER_MCP_HEADER_PREFIXES = ["mcp-", "proxy-", "sec-"] as const;
+
+export function isForbiddenBrokerMcpHeader(name: string): boolean {
+  const folded = name.toLowerCase();
+  return (
+    FORBIDDEN_BROKER_MCP_HEADERS.has(folded) ||
+    FORBIDDEN_BROKER_MCP_HEADER_PREFIXES.some((prefix) => folded.startsWith(prefix))
+  );
+}
+
+export function isValidBrokerMcpHeaderName(name: string): boolean {
+  return BROKER_MCP_HEADER_NAME_PATTERN.test(name) && !isForbiddenBrokerMcpHeader(name);
+}
+
+export type CanonicalBrokerMcpHttpUrl = {
+  readonly href: string;
+  readonly origin: string;
+  readonly hostname: string;
+  readonly port: number;
+  readonly pathname: string;
+};
+
+export type BrokerMcpHttpUrlValidation =
+  | { readonly ok: true; readonly url: CanonicalBrokerMcpHttpUrl }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | "length"
+        | "syntax"
+        | "scheme"
+        | "userinfo"
+        | "query-or-fragment"
+        | "control-or-delimiter"
+        | "port"
+        | "path"
+        | "non-canonical";
+    };
+
+function hasUnsafePathSegments(pathname: string): boolean {
+  if (!pathname.startsWith("/") || pathname.includes("//")) return true;
+  for (let index = 0; index < pathname.length; index += 1) {
+    if (pathname.charCodeAt(index) === 0x25) {
+      if (!PERCENT_HEX_PATTERN.test(pathname.slice(index + 1, index + 3))) return true;
+    }
+  }
+  const segments = pathname.split("/").slice(1);
+  for (const segment of segments) {
+    if (segment === "." || segment === "..") return true;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return true;
+    }
+    if (
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      MCP_CONTROL_CHAR_PATTERN.test(decoded)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Single authoring/admission URL rule for broker HTTP MCP definitions: HTTPS only, DNS name or IP
+ * literal on any valid port (1..65535), explicit normalized path, exact WHATWG canonical bytes,
+ * no userinfo, query, fragment, backslashes, control characters, or dot/encoded-slash segments.
+ * Egress policy is enforced separately at broker connect time.
+ */
+export function validateBrokerMcpHttpUrl(input: string): BrokerMcpHttpUrlValidation {
+  const bytes = utf8ByteLength(input);
+  if (bytes <= 0 || bytes > LIBRARY_BROKER_MCP_URL_MAX_BYTES) {
+    return { ok: false, reason: "length" };
+  }
+  if (input.includes("?") || input.includes("#")) {
+    return { ok: false, reason: "query-or-fragment" };
+  }
+  if (MCP_URL_DISALLOWED_CHAR_PATTERN.test(input)) {
+    return { ok: false, reason: "control-or-delimiter" };
+  }
+  const schemeEnd = input.indexOf("://");
+  if (schemeEnd !== 5 || input.slice(0, 5) !== "https") {
+    return { ok: false, reason: "scheme" };
+  }
+  const authorityEnd = input.indexOf("/", schemeEnd + 3);
+  if (authorityEnd === -1) {
+    return { ok: false, reason: "non-canonical" };
+  }
+  const rawAuthority = input.slice(schemeEnd + 3, authorityEnd);
+  if (rawAuthority.includes("@")) {
+    return { ok: false, reason: "userinfo" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(input);
+  } catch {
+    return { ok: false, reason: "syntax" };
+  }
+  if (parsed.protocol !== "https:") return { ok: false, reason: "scheme" };
+  if (parsed.username !== "" || parsed.password !== "") return { ok: false, reason: "userinfo" };
+  if (parsed.search !== "" || parsed.hash !== "") {
+    return { ok: false, reason: "query-or-fragment" };
+  }
+  if (parsed.hostname.length === 0) return { ok: false, reason: "syntax" };
+  const port = parsed.port === "" ? 443 : Number(parsed.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { ok: false, reason: "port" };
+  }
+  if (hasUnsafePathSegments(parsed.pathname)) {
+    return { ok: false, reason: "path" };
+  }
+  if (parsed.href !== input) {
+    return { ok: false, reason: "non-canonical" };
+  }
+  return {
+    ok: true,
+    url: {
+      href: parsed.href,
+      origin: parsed.origin,
+      hostname: parsed.hostname,
+      port,
+      pathname: parsed.pathname,
+    },
+  };
+}
+
+/**
+ * UI-side normalizer: trims outer whitespace, lowercases scheme/host, punycode-encodes IDN hosts,
+ * strips default `:443`, and appends root `/`, without ever silently rewriting queries, fragments,
+ * userinfo, backslashes, or dot segments.
+ */
+export function normalizeBrokerMcpHttpUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  const bytes = utf8ByteLength(trimmed);
+  if (bytes <= 0 || bytes > LIBRARY_BROKER_MCP_URL_MAX_BYTES) return null;
+  if (MCP_URL_DISALLOWED_CHAR_PATTERN.test(trimmed)) return null;
+  const schemeEnd = trimmed.indexOf("://");
+  if (schemeEnd !== 5 || trimmed.slice(0, 5).toLowerCase() !== "https") return null;
+  const authorityStart = schemeEnd + 3;
+  const pathStart = trimmed.indexOf("/", authorityStart);
+  const rawAuthority =
+    pathStart === -1 ? trimmed.slice(authorityStart) : trimmed.slice(authorityStart, pathStart);
+  if (rawAuthority.includes("@")) return null;
+  if (pathStart !== -1 && hasUnsafePathSegments(trimmed.slice(pathStart))) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const checked = validateBrokerMcpHttpUrl(parsed.href);
+  return checked.ok ? checked.url.href : null;
+}
+
+function isValidBrokerMcpArg(value: string): boolean {
+  const bytes = utf8ByteLength(value);
+  return (
+    bytes >= 0 &&
+    bytes <= LIBRARY_BROKER_MCP_ARG_MAX_BYTES &&
+    !MCP_CONTROL_CHAR_PATTERN.test(value) &&
+    !value.includes("${")
+  );
+}
+
+export const LibraryMcpEnvName = Schema.String.check(Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/));
+
+/** Exact base legacy stdio MCP definition; kept unchanged for existing packages. */
+export const LegacyLibraryMcpDefinition = Schema.Struct({
+  type: Schema.optionalKey(Schema.Literal("stdio")),
+  command: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024)),
+  args: Schema.optionalKey(Schema.Array(Schema.String).check(Schema.isMaxLength(256))),
+  env: Schema.optionalKey(
+    Schema.Record(
+      LibraryMcpEnvName,
+      Schema.Union([Schema.String, Schema.Struct({ secret: LibrarySecretName })]),
+    ),
+  ),
+});
+export type LegacyLibraryMcpDefinition = typeof LegacyLibraryMcpDefinition.Type;
+
+export const BrokerMcpHttpUrl = Schema.String.check(
+  Schema.makeFilter((value: string) => validateBrokerMcpHttpUrl(value).ok, {
+    expected: "a canonical HTTPS URL with an explicit normalized path and no query or fragment",
+  }),
+);
+export type BrokerMcpHttpUrl = typeof BrokerMcpHttpUrl.Type;
+
+export const BrokerMcpHeaderName = Schema.String.check(
+  Schema.makeFilter(isValidBrokerMcpHeaderName, {
+    expected:
+      "a lowercase ASCII HTTP header token name (1-64 bytes) outside reserved transport headers",
+  }),
+);
+export type BrokerMcpHeaderName = typeof BrokerMcpHeaderName.Type;
+
+export const BrokerMcpSecretSlot = Schema.Struct({
+  secret: LibrarySecretName,
+});
+export type BrokerMcpSecretSlot = typeof BrokerMcpSecretSlot.Type;
+
+export const BrokerMcpSecretHeaders = Schema.Record(BrokerMcpHeaderName, BrokerMcpSecretSlot).check(
+  Schema.makeFilter(
+    (headers: Readonly<Record<string, BrokerMcpSecretSlot>>) => {
+      const keys = Object.keys(headers);
+      if (keys.length < 1 || keys.length > LIBRARY_BROKER_MCP_MAX_HEADERS) return false;
+      const folded = new Set<string>();
+      for (const key of keys) {
+        const lower = key.toLowerCase();
+        if (folded.has(lower)) return false;
+        folded.add(lower);
+      }
+      return true;
+    },
+    {
+      expected: "1 to 8 distinct lowercase HTTP header slot bindings",
+    },
+  ),
+);
+export type BrokerMcpSecretHeaders = typeof BrokerMcpSecretHeaders.Type;
+
+export const BrokerHttpNoAuthMcpDefinition = Schema.Struct({
+  type: Schema.Literal("http"),
+  url: BrokerMcpHttpUrl,
+  auth: Schema.Literal("none"),
+});
+export const BrokerHttpSecretMcpDefinition = Schema.Struct({
+  type: Schema.Literal("http"),
+  url: BrokerMcpHttpUrl,
+  auth: Schema.Literal("secret"),
+  headers: BrokerMcpSecretHeaders,
+});
+export const BrokerHttpMcpDefinition = Schema.Union([
+  BrokerHttpNoAuthMcpDefinition,
+  BrokerHttpSecretMcpDefinition,
+]);
+export type BrokerHttpMcpDefinition = typeof BrokerHttpMcpDefinition.Type;
+
+export const BrokerMcpArg = Schema.String.check(
+  Schema.makeFilter(isValidBrokerMcpArg, {
+    expected: "an argument of at most 1,024 UTF-8 bytes without control characters or templates",
+  }),
+);
+
+export const BrokerStdioMcpDefinition = Schema.Struct({
+  type: Schema.Literal("stdio"),
+  activation: Schema.Literal("broker"),
+  command: Schema.String.check(Schema.isPattern(BROKER_STDIO_COMMAND_PATTERN)),
+  args: Schema.optionalKey(
+    Schema.Array(BrokerMcpArg).check(Schema.isMaxLength(LIBRARY_BROKER_MCP_MAX_ARGS)),
+  ),
+});
+export type BrokerStdioMcpDefinition = typeof BrokerStdioMcpDefinition.Type;
+
+export const BrokerMcpDefinition = Schema.Union([
+  BrokerHttpMcpDefinition,
+  BrokerStdioMcpDefinition,
+]);
+export type BrokerMcpDefinition = typeof BrokerMcpDefinition.Type;
+
+export type UnambiguousJsonResult =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly reason: "syntax" | "duplicate-key" | "depth" };
+
+/**
+ * RFC 8259 JSON parser that rejects duplicate object keys (including escaped spellings of the same
+ * key) and excessive nesting, and defines own properties safely so `__proto__` stays a normal key.
+ */
+export function parseUnambiguousJson(text: string): UnambiguousJsonResult {
+  let index = 0;
+  const length = text.length;
+  const skipWs = () => {
+    while (index < length) {
+      const code = text.charCodeAt(index);
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) index += 1;
+      else break;
+    }
+  };
+  const parseString = (): string | null => {
+    if (text.charCodeAt(index) !== 0x22) return null;
+    const start = index;
+    index += 1;
+    while (index < length) {
+      const code = text.charCodeAt(index);
+      if (code === 0x22) {
+        index += 1;
+        try {
+          return JSON.parse(text.slice(start, index)) as string;
+        } catch {
+          return null;
+        }
+      }
+      if (code === 0x5c) {
+        index += 2;
+        if (index > length) return null;
+        continue;
+      }
+      if (code < 0x20) return null;
+      index += 1;
+    }
+    return null;
+  };
+  const parseValue = (depth: number): UnambiguousJsonResult => {
+    if (depth > MAX_UNAMBIGUOUS_JSON_DEPTH) return { ok: false, reason: "depth" };
+    skipWs();
+    if (index >= length) return { ok: false, reason: "syntax" };
+    const code = text.charCodeAt(index);
+    if (code === 0x22) {
+      const parsed = parseString();
+      return parsed === null ? { ok: false, reason: "syntax" } : { ok: true, value: parsed };
+    }
+    if (code === 0x7b) {
+      index += 1;
+      skipWs();
+      const result: Record<string, unknown> = {};
+      const seen = new Set<string>();
+      if (index < length && text.charCodeAt(index) === 0x7d) {
+        index += 1;
+        return { ok: true, value: result };
+      }
+      while (index < length) {
+        skipWs();
+        const key = parseString();
+        if (key === null) return { ok: false, reason: "syntax" };
+        if (seen.has(key)) return { ok: false, reason: "duplicate-key" };
+        seen.add(key);
+        skipWs();
+        if (index >= length || text.charCodeAt(index) !== 0x3a) {
+          return { ok: false, reason: "syntax" };
+        }
+        index += 1;
+        const entry = parseValue(depth + 1);
+        if (!entry.ok) return entry;
+        Object.defineProperty(result, key, {
+          value: entry.value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+        skipWs();
+        if (index >= length) return { ok: false, reason: "syntax" };
+        const next = text.charCodeAt(index);
+        if (next === 0x7d) {
+          index += 1;
+          return { ok: true, value: result };
+        }
+        if (next !== 0x2c) return { ok: false, reason: "syntax" };
+        index += 1;
+      }
+      return { ok: false, reason: "syntax" };
+    }
+    if (code === 0x5b) {
+      index += 1;
+      skipWs();
+      const result: Array<unknown> = [];
+      if (index < length && text.charCodeAt(index) === 0x5d) {
+        index += 1;
+        return { ok: true, value: result };
+      }
+      while (index < length) {
+        const entry = parseValue(depth + 1);
+        if (!entry.ok) return entry;
+        result.push(entry.value);
+        skipWs();
+        if (index >= length) return { ok: false, reason: "syntax" };
+        const next = text.charCodeAt(index);
+        if (next === 0x5d) {
+          index += 1;
+          return { ok: true, value: result };
+        }
+        if (next !== 0x2c) return { ok: false, reason: "syntax" };
+        index += 1;
+      }
+      return { ok: false, reason: "syntax" };
+    }
+    if (text.startsWith("true", index)) {
+      index += 4;
+      return { ok: true, value: true };
+    }
+    if (text.startsWith("false", index)) {
+      index += 5;
+      return { ok: true, value: false };
+    }
+    if (text.startsWith("null", index)) {
+      index += 4;
+      return { ok: true, value: null };
+    }
+    const numberMatch = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(
+      text.slice(index),
+    );
+    if (numberMatch !== null) {
+      const token = numberMatch[0];
+      index += token.length;
+      const parsed = JSON.parse(token) as number;
+      if (!Number.isFinite(parsed)) return { ok: false, reason: "syntax" };
+      return { ok: true, value: parsed };
+    }
+    return { ok: false, reason: "syntax" };
+  };
+  const root = parseValue(0);
+  if (!root.ok) return root;
+  skipWs();
+  return index === length ? root : { ok: false, reason: "syntax" };
+}
+
+function serializeCanonicalJsonValue(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(serializeCanonicalJsonValue).join(",")}]`;
+  }
+  if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    // Emit keys directly in UTF-16 code-unit order so numeric keys (e.g. header names) never reorder.
+    const keys = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort(compareLibraryCodeUnits);
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${serializeCanonicalJsonValue(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** Compact UTF-8 JSON with recursively code-unit-sorted object keys and a single trailing LF. */
+export function serializeCanonicalLibraryJson(value: unknown): string {
+  return `${serializeCanonicalJsonValue(value)}\n`;
+}
+
+export interface CanonicalAuthoredMcpPackageInput {
+  readonly packageId: LibraryPackageId;
+  readonly componentId: LibraryComponentId;
+  readonly name: string;
+  readonly version?: string | undefined;
+  readonly definition: BrokerMcpDefinition;
+}
+
+export type CanonicalAuthoredMcpPackageFiles =
+  | {
+      readonly ok: true;
+      readonly files: readonly [
+        { readonly path: typeof LIBRARY_PACKAGE_MANIFEST_FILE; readonly contents: string },
+        { readonly path: typeof LIBRARY_MCP_DEFINITION_FILE; readonly contents: string },
+      ];
+    }
+  | { readonly ok: false; readonly reason: "definition-too-large" };
+
+/** Builds the exact two canonical UTF-8 files (`t3-package.json`, `t3-mcp.json`) for an authored MCP package. */
+export function buildAuthoredMcpPackageFiles(
+  input: CanonicalAuthoredMcpPackageInput,
+): CanonicalAuthoredMcpPackageFiles {
+  const secrets =
+    input.definition.type === "http" && input.definition.auth === "secret"
+      ? [...new Set(Object.values(input.definition.headers).map((binding) => binding.secret))].sort(
+          compareLibraryCodeUnits,
+        )
+      : [];
+  const manifest: LibraryPackageManifest = {
+    schemaVersion: 1,
+    packageId: input.packageId,
+    name: input.name,
+    ...(input.version !== undefined ? { version: input.version } : {}),
+    components: [
+      {
+        id: input.componentId,
+        kind: "mcp-server",
+        name: input.name,
+        path: LIBRARY_MCP_DEFINITION_FILE,
+        ...(secrets.length > 0 ? { requires: { secrets } } : {}),
+      },
+    ],
+  };
+  const definition: BrokerMcpDefinition =
+    input.definition.type === "http"
+      ? input.definition.auth === "secret"
+        ? {
+            type: "http",
+            url: input.definition.url,
+            auth: "secret",
+            headers: input.definition.headers,
+          }
+        : {
+            type: "http",
+            url: input.definition.url,
+            auth: "none",
+          }
+      : {
+          type: "stdio",
+          activation: "broker",
+          command: input.definition.command,
+          ...(input.definition.args !== undefined && input.definition.args.length > 0
+            ? { args: input.definition.args }
+            : {}),
+        };
+  const manifestContents = serializeCanonicalLibraryJson(manifest);
+  const definitionContents = serializeCanonicalLibraryJson(definition);
+  const definitionBytes = utf8ByteLength(definitionContents);
+  if (definitionBytes < 0 || definitionBytes > LIBRARY_MCP_DEFINITION_MAX_BYTES) {
+    return { ok: false, reason: "definition-too-large" };
+  }
+  return {
+    ok: true,
+    files: [
+      { path: LIBRARY_PACKAGE_MANIFEST_FILE, contents: manifestContents },
+      { path: LIBRARY_MCP_DEFINITION_FILE, contents: definitionContents },
+    ],
+  };
+}
