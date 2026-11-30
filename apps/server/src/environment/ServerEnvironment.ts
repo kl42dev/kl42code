@@ -105,7 +105,13 @@ export const layerThreadTaskActionsEnabled = Layer.effect(
 
 export class PeerComposerStopGate extends Context.Service<
   PeerComposerStopGate,
-  { readonly enabled: Effect.Effect<boolean> }
+  {
+    readonly enabled: Effect.Effect<boolean>;
+    readonly isOpen?: () => boolean;
+    readonly enter?: () => (() => void) | undefined;
+    readonly close?: () => void;
+    readonly drain?: Effect.Effect<void>;
+  }
 >()("t3/environment/ServerEnvironment/PeerComposerStopGate") {}
 
 function platformOs(platform: NodeJS.Platform): ExecutionEnvironmentDescriptor["platform"]["os"] {

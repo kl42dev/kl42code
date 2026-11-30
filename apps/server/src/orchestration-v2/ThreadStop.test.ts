@@ -4175,5 +4175,5 @@ it.effect(
         }),
       );
       assert(Exit.isFailure(legacy));
-    }).pipe(Effect.provide(layerTest), Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(layerTest.pipe(Layer.provideMerge(NodeServices.layer)))),
 );

@@ -11,6 +11,7 @@ import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as SqlError from "effect/sql/SqlError";
 
 import {
@@ -883,6 +884,7 @@ type ClaimFilter = Omit<Parameters<EffectOutbox.EffectOutboxV2Shape["claimNext"]
 
 interface OrchestrationEffectWorkerLane {
   readonly awaitWork: Effect.Effect<void>;
+  readonly runIn?: (scope: Scope.Scope) => Effect.Effect<boolean, OrchestrationEffectWorkerError>;
   readonly runOnce: Effect.Effect<boolean, OrchestrationEffectWorkerError>;
   readonly nextClaimableAt: Effect.Effect<
     Option.Option<DateTime.Utc>,
@@ -1171,6 +1173,16 @@ export const layerWithOptions = (
               (cause) => new OrchestrationEffectWorkerError({ operation: "run", cause }),
             ),
           ),
+          ...(stopWorker.runIn === undefined
+            ? {}
+            : {
+                runIn: (scope: Scope.Scope) =>
+                  stopWorker.runIn!(scope).pipe(
+                    Effect.mapError(
+                      (cause) => new OrchestrationEffectWorkerError({ operation: "run", cause }),
+                    ),
+                  ),
+              }),
           nextClaimableAt: stopWorker.nextClaimableAt.pipe(
             Effect.mapError(
               (cause) =>
@@ -1361,7 +1373,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
           ? []
           : Array.from({ length: stopConcurrency }, () =>
               makeSlotLoop({
-                runOnce: worker.stopLane!.runOnce,
+                runOnce: worker.stopLane!.runIn?.(scope) ?? worker.stopLane!.runOnce,
                 awaitWork: worker.stopLane!.awaitWork,
                 nextClaimableAt: worker.stopLane!.nextClaimableAt,
                 failMessage: "Thread task stop worker failed",

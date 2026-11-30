@@ -37,7 +37,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Tracer from "effect/Tracer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as TestClock from "effect/testing/TestClock";
-import type * as SqlClient from "effect/sql/SqlClient";
+import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
@@ -2600,6 +2600,30 @@ it.effect("a delayed Stop acknowledgement leaves a newer Stop owed", () =>
         message: "Run another check.",
       });
       const followUpId = (sent.structuredContent as { taskId: NodeId }).taskId;
+      const [parentRun] = (yield* a.orchestrator.getThreadProjection(parentThreadId)).runs;
+      const now = yield* DateTime.now;
+      yield* a.sink.write({
+        events: [
+          {
+            type: "run.updated",
+            id: EventId.make("event:guarded-debt-parent-ended"),
+            threadId: parentThreadId,
+            runId: parentRun!.id,
+            occurredAt: now,
+            payload: { ...parentRun!, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      yield* a.orchestrator.dispatchGuardedRemoteComposerStop({
+        threadId: parentThreadId,
+        commandId: CommandId.make("stop:guarded-during-debt"),
+        capture: (plan) =>
+          Effect.sync(() => {
+            expect(plan).toEqual({ kind: "remote", targets: [{ taskId: followUpId }] });
+            return Effect.void;
+          }),
+      });
+      expect(yield* Ref.get(thread.interrupted)).toBe(1);
       yield* a.threads.stopDelegatedTasks({
         threadId: parentThreadId,
         commandId: CommandId.make("command:stop:delayed-second"),
@@ -2784,4 +2808,95 @@ it.effect("a local task runs in this thread's project", () =>
       expect(JSON.stringify(result.content)).toContain("invalid_request");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("refuses a guarded Stop above an unfinished local child with remote work", () =>
+  Effect.gen(function* () {
+    const offers = yield* SubscriptionRef.make<
+      ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+    >([]);
+    const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+    const a = yield* makeLaptop(database, offers);
+    yield* seedParent(a);
+    yield* a.orchestrator.dispatch({
+      type: "delegated_task.request",
+      commandId: CommandId.make("delegate:local-before-remote"),
+      parentThreadId,
+      parentRunId,
+      parentNodeId: parentRootNode,
+      task: "Delegate onward",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const [local] = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+    const localId = local?.childThreadId;
+    if (localId == null) return yield* Effect.die("Expected a local delegated child");
+    const [localRun] = (yield* a.orchestrator.getThreadProjection(localId)).runs;
+    if (localRun?.rootNodeId == null) return yield* Effect.die("Expected a local run");
+    yield* a.orchestrator.dispatch({
+      type: "delegated_task.remote.request",
+      commandId: CommandId.make("delegate:remote-from-local"),
+      parentThreadId: localId,
+      parentRunId: localRun.id,
+      parentNodeId: localRun.rootNodeId,
+      task: "Run on the box",
+      driver,
+      modelSelection,
+      remoteChild: {
+        environmentId: box.environmentId,
+        threadId: ThreadId.make("remote-descendant"),
+        runId: RunId.make("remote-descendant-run"),
+        label: "Box",
+        title: "Descendant",
+      },
+    });
+    const [rootRun] = (yield* a.orchestrator.getThreadProjection(parentThreadId)).runs;
+    if (rootRun === undefined) return yield* Effect.die("Expected a root run");
+    const now = yield* DateTime.now;
+    yield* a.sink.write({
+      events: [
+        {
+          id: EventId.make("event:guarded-root-finished"),
+          type: "run.updated",
+          threadId: parentThreadId,
+          runId: rootRun.id,
+          occurredAt: now,
+          payload: { ...rootRun, status: "completed", completedAt: now },
+        },
+      ],
+    });
+    const stop = CommandId.make("stop:guarded-root");
+    const before = yield* a.orchestrator.getThreadEventSequence(parentThreadId);
+    const result = yield* a.orchestrator.dispatchGuardedRemoteComposerStop({
+      threadId: parentThreadId,
+      commandId: stop,
+      capture: (plan) =>
+        Effect.sync(() => {
+          expect(plan.kind).toBe("mixed");
+          return Effect.void;
+        }),
+    });
+    expect(result.sequence).toBe(before);
+    const sql = Context.get(database, SqlClient.SqlClient);
+    const effects = yield* sql`
+      SELECT effect_type FROM orchestration_v2_effect_outbox WHERE command_id = ${stop}
+    `;
+    expect(effects).toEqual([]);
+    const child = yield* a.orchestrator.getThreadProjection(localId);
+    expect(child.subagents[0]?.result).toBeNull();
+    expect(child.subagents[0]?.remoteChild?.stoppedThere).toBeUndefined();
+    const plain = CommandId.make("stop:plain-root");
+    yield* a.orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: plain,
+      threadId: parentThreadId,
+    });
+    const legacy = yield* sql<{ readonly effect_type: string }>`
+      SELECT effect_type FROM orchestration_v2_effect_outbox WHERE command_id = ${plain}
+    `;
+    expect(legacy.map((row) => row.effect_type)).toContain("delegated-tasks.stop");
+  }).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

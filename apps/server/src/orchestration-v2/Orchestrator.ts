@@ -6,7 +6,7 @@ import {
   runUsesPiDurable,
 } from "@t3tools/provider-pi-durable/server";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
-import { ProviderTurnId, withMessageSenderNote } from "@t3tools/contracts";
+import { ProviderTurnId, ThreadTasksError, withMessageSenderNote } from "@t3tools/contracts";
 import type {
   PiDurableRecoveryOwner,
   PiDurableDeliveryProof,
@@ -60,6 +60,7 @@ import {
   type NodeId,
   type ModelSelection,
   OrchestrationV2Command,
+  REMOTE_COMPOSER_STOP_MAX_TARGETS,
   type OrchestrationV2InternalCommand,
   type OrchestrationV2LimitRecoveryUpdate,
   type OrchestrationV2Notification,
@@ -147,6 +148,7 @@ import {
 import * as Context from "effect/Context";
 import * as Equal from "effect/Equal";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -652,7 +654,6 @@ class NativeDelegateAlreadySettledRollback {
 }
 
 const guardedRemoteStopCommand = "thread.stop.remote-composer";
-export const MAX_REMOTE_COMPOSER_STOP_TARGETS = 8;
 
 export type RemoteComposerStopBinding = {
   readonly taskId: NodeId;
@@ -712,13 +713,7 @@ function planRemoteComposerStop(
   if (unfinished.length === 0) return { kind: "empty" };
   const remoteIds = new Set(remote.map(({ task }) => task.id));
   if (
-    projection.runs.some(
-      (run) =>
-        run.status === "preparing" ||
-        run.status === "starting" ||
-        run.status === "running" ||
-        run.status === "queued",
-    ) ||
+    projection.runs.some((run) => isLiveRun(run) || run.status === "queued") ||
     projection.subagents.some(
       (task) => task.origin === "provider_native" && isOrchestrationV2WorkActive(task.status),
     ) ||
@@ -745,7 +740,7 @@ function planRemoteComposerStop(
   )
     return { kind: "mixed" };
 
-  if (unfinished.length > MAX_REMOTE_COMPOSER_STOP_TARGETS) return { kind: "cohort_exceeded" };
+  if (unfinished.length > REMOTE_COMPOSER_STOP_MAX_TARGETS) return { kind: "cohort_exceeded" };
   return {
     kind: "remote",
     targets: unfinished
@@ -787,6 +782,18 @@ export interface OrchestratorV2Shape {
       thread: OrchestrationV2AppThread,
     ) => Effect.Effect<Effect.Effect<void, ThreadTasksError>, ThreadTasksError>;
   }) => Effect.Effect<{ readonly sequence: number }, OrchestratorV2Error | ThreadTasksError>;
+  readonly withRemoteComposerStopIssue: <A>(
+    parentThreadId: ThreadId,
+    binding: RemoteComposerStopBinding,
+    markIntent: (parent: OrchestrationV2AppThread) => Effect.Effect<boolean, ThreadTasksError>,
+    exchange: Effect.Effect<A, ThreadTasksError>,
+  ) => Effect.Effect<A | undefined, ThreadTasksError>;
+  readonly commitConfirmedRemoteComposerStop: (input: {
+    readonly parentThreadId: ThreadId;
+    readonly binding: RemoteComposerStopBinding;
+    readonly commandId: CommandId;
+    readonly writeSettled: Effect.Effect<boolean, ThreadTasksError>;
+  }) => Effect.Effect<boolean, ThreadTasksError>;
   readonly executeLocalDelegateStop: <E>(
     input: ExecuteLocalDelegateStopInput<E>,
   ) => Effect.Effect<ExecuteLocalDelegateStopResult, E | OrchestratorV2Error>;
@@ -17090,9 +17097,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             projection.subagents.some(
               (task) => task.remoteChild !== undefined && task.result === null,
             ) &&
-            (yield* Effect.forEach(projection.runs, awaitsRestartContinuation).pipe(
-              Effect.mapError(failed),
-            )).some(Boolean);
+            (yield* effectOutbox
+              .hasPendingRestartContinuation(threadId)
+              .pipe(Effect.mapError(failed)));
           const writeComposerStop = yield* capture(
             planRemoteComposerStop(projection, restartPending),
             projection.thread,
@@ -17111,6 +17118,148 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return yield* replay(result.receipt);
         }),
       );
+    });
+
+  // A terminal report can arrive on the independent follower before the POST reply.
+  const composerIssueFences = new Map<string, Set<Deferred.Deferred<void>>>();
+  const fenceKey = (threadId: ThreadId, taskId: NodeId) => JSON.stringify([threadId, taskId]);
+  const matchesComposerBinding = (
+    task: OrchestrationV2Subagent,
+    binding: RemoteComposerStopBinding,
+  ) =>
+    task.id === binding.taskId &&
+    task.origin === "app_owned" &&
+    task.remoteChild?.environmentId === binding.environmentId &&
+    task.remoteChild.threadId === binding.threadId &&
+    task.remoteChild.runId === binding.runId;
+  const composerUnavailable = () => new ThreadTasksError({ reason: "unavailable" });
+
+  const withRemoteComposerStopIssue: OrchestratorV2Shape["withRemoteComposerStopIssue"] = Effect.fn(
+    "Orchestrator.withRemoteComposerStopIssue",
+  )(function* (parentThreadId, binding, markIntent, exchange) {
+    const key = fenceKey(parentThreadId, binding.taskId);
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const fence = yield* Deferred.make<void>();
+        yield* Effect.addFinalizer(() =>
+          Effect.gen(function* () {
+            const pending = composerIssueFences.get(key);
+            pending?.delete(fence);
+            if (pending?.size === 0) composerIssueFences.delete(key);
+            yield* Deferred.succeed(fence, undefined);
+          }),
+        );
+        const marked = yield* threadDispatch.withLock(
+          parentThreadId,
+          Effect.gen(function* () {
+            const { thread, subagents } = yield* projectionStore
+              .getThreadRecords(parentThreadId, ["subagents"])
+              .pipe(Effect.mapError(composerUnavailable));
+            if (
+              thread.deletedAt !== null ||
+              !subagents.some(
+                (task) => task.result === null && matchesComposerBinding(task, binding),
+              ) ||
+              hasRemoteStopDebt(subagents, binding)
+            )
+              return false;
+            if (!(yield* markIntent(thread))) return false;
+            const pending = composerIssueFences.get(key) ?? new Set();
+            pending.add(fence);
+            composerIssueFences.set(key, pending);
+            return true;
+          }),
+        );
+        return marked ? yield* exchange : undefined;
+      }),
+    );
+  });
+
+  const commitConfirmedRemoteComposerStop: OrchestratorV2Shape["commitConfirmedRemoteComposerStop"] =
+    Effect.fn("Orchestrator.commitConfirmedRemoteComposerStop")(function ({
+      parentThreadId,
+      binding,
+      commandId,
+      writeSettled,
+    }) {
+      return threadDispatch
+        .withLock(
+          parentThreadId,
+          Effect.gen(function* () {
+            const { thread, subagents, runs } = yield* projectionStore.getThreadRecords(
+              parentThreadId,
+              ["runs", "subagents"],
+            );
+            const task = subagents.find((candidate) => matchesComposerBinding(candidate, binding));
+            if (thread.deletedAt !== null || task === undefined) return false;
+            const parentRun = runs.find((run) => run.id === task.runId);
+            const cohort = parentRun?.delegatedCompletion;
+            const now = yield* DateTime.now;
+            const events: OrchestrationV2DomainEvent[] = [];
+            if (
+              cohort?.delivery?.taskIds.includes(task.id) === true &&
+              (yield* isProtectedMailboxDelivery(parentThreadId, cohort.delivery.messageId))
+            ) {
+              return false;
+            }
+            if (task.completionDelivery?.state !== "disposed") {
+              events.push(
+                yield* makeSystemEvent({
+                  type: "subagent.updated",
+                  threadId: parentThreadId,
+                  nodeId: task.id,
+                  occurredAt: now,
+                  payload: {
+                    ...task,
+                    completionDelivery: { state: "disposed", observedByRunId: null },
+                    updatedAt: now,
+                  },
+                }),
+              );
+            }
+            if (
+              parentRun !== undefined &&
+              (cohort === undefined || cohort.disposition === "open") &&
+              cohort?.delivery == null &&
+              !subagents.some(
+                (sibling) =>
+                  sibling.id !== task.id &&
+                  sibling.origin === "app_owned" &&
+                  sibling.runId === parentRun.id &&
+                  sibling.completionDelivery?.state !== "disposed" &&
+                  (sibling.result === null ||
+                    sibling.completionDelivery?.state === "pending" ||
+                    sibling.completionDelivery?.state === "claimed"),
+              )
+            ) {
+              events.push(
+                yield* makeSystemEvent({
+                  type: "run.updated",
+                  threadId: parentThreadId,
+                  runId: parentRun.id,
+                  occurredAt: now,
+                  payload: {
+                    ...parentRun,
+                    delegatedCompletion: {
+                      disposition: "disposed",
+                      nextGeneration: cohort?.nextGeneration ?? 1,
+                      delivery: null,
+                    },
+                  },
+                }),
+              );
+            }
+            const committed = yield* eventSink.commitThreadTaskStop({
+              threadId: parentThreadId,
+              commandId,
+              events,
+              cancelPendingStarts: [],
+              writeReceipt: writeSettled.pipe(Effect.filterOrFail(Boolean, composerUnavailable)),
+            });
+            return committed.status === "committed";
+          }),
+        )
+        .pipe(Effect.mapError(composerUnavailable));
     });
 
   const dispatchThreadStop = Effect.fn("Orchestrator.dispatchThreadStop")(function* (
@@ -19543,6 +19692,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       commandThreadId(command),
       dispatchWithReceiptEffect(command),
     );
+    if (command.type === "delegated_task.remote.complete" && command.stoppedThere === "ran-out") {
+      const key = fenceKey(command.parentThreadId, command.taskId);
+      while (true) {
+        const next = yield* threadDispatch.withLock(
+          command.parentThreadId,
+          Effect.gen(function* () {
+            const pending = composerIssueFences.get(key);
+            return pending === undefined
+              ? ({ result: yield* dispatchWithReceiptEffect(command) } as const)
+              : ({ pending: [...pending] } as const);
+          }),
+        );
+        if ("result" in next) return next.result;
+        yield* Effect.forEach(next.pending, Deferred.await, { discard: true });
+      }
+    }
     // A fork holds its source's lock, so a source deletion and its fork never interleave. A
     // parent's lock comes before its side chats' locks. A side chat fork from a side chat or a
     // fork onto an existing thread would invert that order; dispatch rejects both, so they skip it.
@@ -22327,6 +22492,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }),
     dispatch: dispatchWithReceipt,
     dispatchGuardedRemoteComposerStop,
+    withRemoteComposerStopIssue,
+    commitConfirmedRemoteComposerStop,
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,

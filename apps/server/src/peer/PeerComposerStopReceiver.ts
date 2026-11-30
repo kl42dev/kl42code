@@ -54,7 +54,7 @@ type PeerGrant = Effect.Success<ReturnType<VerifyPeer>>;
 
 const METHOD = "composer.stop.receive.v3";
 const MAX_WINDOW_MS = 20_000;
-const CLOCK_SKEW_MS = 5_000;
+const CLOCK_SKEW_MS = 30_000;
 const RECEIPT_HORIZON_MS = 7 * 24 * 60 * 60 * 1_000;
 export const PEER_COMPOSER_STOP_RECEIVE_TIMEOUT_MS = 15_000;
 
