@@ -5,6 +5,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "pending",
     "feedback": {
       "headline": "pending",
@@ -28,6 +29,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "confirmed",
@@ -51,6 +53,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "confirmed",
@@ -74,6 +77,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -101,6 +105,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -128,6 +133,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -155,6 +161,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -178,6 +185,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -201,6 +209,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -228,6 +237,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -251,6 +261,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -274,6 +285,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -297,6 +309,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -320,6 +333,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -343,6 +357,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -378,6 +393,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -401,6 +417,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "pending",
     "feedback": {
       "headline": "pending",
@@ -415,6 +432,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "confirmed",
@@ -429,6 +447,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -443,6 +462,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "pending",
     "feedback": {
       "headline": "pending",
@@ -457,6 +477,7 @@
       "enabled": false,
       "reason": "disconnected"
     },
+    "handlesPress": false,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -471,6 +492,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "cleared",
     "feedback": null,
     "notice": null,
@@ -482,6 +504,7 @@
       "enabled": false,
       "reason": "permission_denied"
     },
+    "handlesPress": false,
     "phase": "cleared",
     "feedback": null,
     "notice": null,
@@ -493,6 +516,7 @@
       "enabled": false,
       "reason": "connect_directly"
     },
+    "handlesPress": false,
     "phase": "cleared",
     "feedback": null,
     "notice": null,
@@ -504,6 +528,7 @@
       "enabled": false,
       "reason": "no_work"
     },
+    "handlesPress": false,
     "phase": "cleared",
     "feedback": null,
     "notice": null,
@@ -515,6 +540,7 @@
       "enabled": true,
       "label": "stop_thread"
     },
+    "handlesPress": true,
     "phase": "settled",
     "feedback": {
       "headline": "unverified",
@@ -523,12 +549,25 @@
     "notice": "unsupported",
     "canDismiss": true
   },
+  "dismissed_local_work": {
+    "action": {
+      "kind": "guarded_remote",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": false,
+    "phase": "cleared",
+    "feedback": null,
+    "notice": null,
+    "canDismiss": false
+  },
   "ordinary_no_capability": {
     "action": {
       "kind": "ordinary",
       "enabled": true,
       "label": "stop_agent"
     },
+    "handlesPress": false,
     "phase": "cleared",
     "feedback": null,
     "notice": null,
@@ -541,6 +580,7 @@
       "enabled": true,
       "label": "stop_agent"
     },
+    "handlesPress": false,
     "phase": "cleared",
     "feedback": null,
     "notice": null,
