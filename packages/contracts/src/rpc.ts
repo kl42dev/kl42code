@@ -1,5 +1,16 @@
 import { ThreadToolsReadError } from "./threadTools.ts";
 import {
+  ContextRescueDetails,
+  ContextRescueDetailsInput,
+  ContextRescueDiscardInput,
+  ContextRescueError,
+  ContextRescuePreflight,
+  ContextRescuePreflightInput,
+  ContextRescueReceipt,
+  ContextRescueStartInput,
+  ContextRescueStatusInput,
+} from "./contextRescue.ts";
+import {
   ThreadContextFilesListError,
   ThreadContextFilesListInput,
   ThreadContextFilesListResult,
@@ -2511,6 +2522,36 @@ const WsOrchestrationV2ReadThreadToolsRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS
   error: Schema.Union([ThreadToolsReadError, EnvironmentAuthorizationError]),
 });
 
+const WsContextRescuePreflightRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescuePreflight, {
+  payload: ContextRescuePreflightInput,
+  success: ContextRescuePreflight,
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueStartRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueStart, {
+  payload: ContextRescueStartInput,
+  success: ContextRescueReceipt,
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueStatusRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueStatus, {
+  payload: ContextRescueStatusInput,
+  success: Schema.NullOr(ContextRescueReceipt),
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueDiscardRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard, {
+  payload: ContextRescueDiscardInput,
+  success: ContextRescueReceipt,
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueDetailsRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueDetails, {
+  payload: ContextRescueDetailsInput,
+  success: Schema.NullOr(ContextRescueDetails),
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
 const WsOrchestrationV2StopWorkflowRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.stopWorkflow, {
   payload: OrchestrationV2RpcSchemas.stopWorkflow.input,
   success: OrchestrationV2RpcSchemas.stopWorkflow.output,
@@ -3023,6 +3064,11 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetOlderSettledThreadsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,
   WsOrchestrationV2ReadThreadToolsRpc,
+  WsContextRescuePreflightRpc,
+  WsContextRescueStartRpc,
+  WsContextRescueStatusRpc,
+  WsContextRescueDiscardRpc,
+  WsContextRescueDetailsRpc,
   WsOrchestrationV2LaunchThreadRpc,
   WsOrchestrationV2SubscribeShellRpc,
   WsOrchestrationV2SubscribeThreadRpc,

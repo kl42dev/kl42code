@@ -157,6 +157,7 @@ function commandThreadIds(command: OrchestrationV2Command): ReadonlyArray<Thread
     case "thread.tag.set":
     case "thread.active-prompts.set":
     case "thread.context-policy.set":
+    case "thread.context-rescue-order.set":
     case "thread.visit":
     case "thread.mark-unread":
     case "thread.metadata.update":

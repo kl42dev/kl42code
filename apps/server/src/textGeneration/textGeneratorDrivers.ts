@@ -1,6 +1,16 @@
 import type { TextGeneratorKind, TextGeneratorModel } from "@t3tools/contracts";
+import type { RescueSummaryReply } from "@t3tools/provider-core/server/textGeneration";
+import {
+  boundedRescueSummaryBytes,
+  RESCUE_SUMMARY_INPUT_BYTES,
+  RESCUE_SUMMARY_OUTPUT_TOKENS,
+  RESCUE_SUMMARY_RESPONSE_BYTES,
+  rescueSummaryNotSent,
+} from "@t3tools/provider-core/server/textGenerationOperations";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import {
   FetchHttpClient,
   HttpClient,
@@ -37,6 +47,8 @@ export interface TextGeneratorDriver {
     HttpClient.HttpClient
   >;
 }
+
+export type RescueCompletionLimitField = "max_tokens" | "max_completion_tokens";
 
 const GENERATE_TIMEOUT = "2 minutes";
 const LIST_MODELS_TIMEOUT = "25 seconds";
@@ -190,6 +202,85 @@ const anthropicRequest = (request: HttpClientRequest.HttpClientRequest, apiKey: 
     HttpClientRequest.setHeader("x-api-key", apiKey),
     HttpClientRequest.setHeader("anthropic-version", ANTHROPIC_VERSION),
   );
+
+const decodeRescueReply = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      model: Schema.String,
+      stop_reason: Schema.optional(Schema.NullOr(Schema.String)),
+      content: Schema.optional(AnthropicMessage.fields.content),
+      choices: Schema.optional(ChatCompletion.fields.choices),
+    }),
+  ),
+);
+
+export const generateStandaloneRescueSummary = Effect.fnUntraced(
+  function* (input: {
+    readonly kind: TextGeneratorKind;
+    readonly connection: TextGeneratorConnection;
+    readonly model: string;
+    readonly completionLimitField: RescueCompletionLimitField;
+    readonly prompt: string;
+  }): Effect.fn.Return<RescueSummaryReply, never, HttpClient.HttpClient> {
+    const { kind, connection, model, prompt, completionLimitField } = input;
+    if (
+      !prompt.isWellFormed() ||
+      Buffer.byteLength(prompt) > RESCUE_SUMMARY_INPUT_BYTES ||
+      (kind === "anthropic" && completionLimitField !== "max_tokens")
+    ) {
+      return rescueSummaryNotSent;
+    }
+    const http = yield* HttpClient.HttpClient;
+    const path = kind === "anthropic" ? "/messages" : "/chat/completions";
+    let request = HttpClientRequest.post(endpoint(connection, path)).pipe(
+      HttpClientRequest.bodyJsonUnsafe({
+        model,
+        [completionLimitField]: RESCUE_SUMMARY_OUTPUT_TOKENS,
+        messages: [{ role: "user", content: prompt }],
+      }),
+    );
+    if (kind === "anthropic") request = anthropicRequest(request, connection.apiKey);
+    else if (connection.apiKey) request = HttpClientRequest.bearerToken(request, connection.apiKey);
+
+    const response = yield* http
+      .execute(request)
+      .pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+        Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+        Effect.option,
+      );
+    if (Option.isNone(response)) return { type: "unknown" };
+    if ([400, 401, 403, 404, 413, 415, 422, 429].includes(response.value.status))
+      return { type: "refused", reason: "destination-rejected", transfer: "rejected" };
+    if (response.value.status < 200 || response.value.status >= 300) return { type: "unknown" };
+
+    const reply = yield* boundedRescueSummaryBytes(response.value.stream, {
+      remaining: RESCUE_SUMMARY_RESPONSE_BYTES,
+    }).pipe(Stream.decodeText(), Stream.mkString, Effect.option);
+    if (Option.isNone(reply)) return { type: "accepted" };
+    const body = Option.getOrUndefined(decodeRescueReply(reply.value));
+    if (body?.model !== model) return { type: "accepted" };
+    const choice = body.choices?.[0];
+    const text =
+      kind === "anthropic"
+        ? body.stop_reason === "end_turn" && body.content?.every((part) => part.type === "text")
+          ? body.content.map((part) => part.text ?? "").join("")
+          : undefined
+        : body.choices?.length === 1 && choice?.finish_reason === "stop"
+          ? (choice.message.content ?? undefined)
+          : undefined;
+    return text === undefined ? { type: "accepted" } : { type: "accepted", text };
+  },
+  Effect.scoped,
+  (effect) =>
+    effect.pipe(
+      Effect.withTracerEnabled(false),
+      Effect.timeoutOrElse({
+        duration: GENERATE_TIMEOUT,
+        orElse: () => Effect.succeed({ type: "unknown" } as const),
+      }),
+    ),
+);
 
 const anthropic: TextGeneratorDriver = {
   kind: "anthropic",

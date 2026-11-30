@@ -309,6 +309,7 @@ export function computeThreadTaskActionSetStamp(input: {
   readonly targets: ReadonlyArray<PlannedTarget>;
   readonly excludedCount: number;
   readonly sources?: ReadonlyArray<ThreadTasksSourceV1>;
+  readonly contextRescueStop?: ThreadTaskActiveWork["contextRescueStop"];
 }): ThreadTaskGeneration {
   const canonicalSources = (input.sources ?? [])
     .map((source) => ({
@@ -347,6 +348,9 @@ export function computeThreadTaskActionSetStamp(input: {
       excludedCount: input.excludedCount,
       sources: canonicalSources,
       targets: canonicalTargets,
+      ...(input.contextRescueStop === undefined
+        ? {}
+        : { contextRescueStop: input.contextRescueStop }),
     }),
   ) as ThreadTaskGeneration;
 }
@@ -369,7 +373,7 @@ export type ThreadTaskStopAllPlan =
 /**
  * @public Single picker classifying active-work candidates for Stop all under the resolved policy
  * and caller audience. Excludes schedules, Force escalations, unauthorized actions, and already-held
- * durable queues under the hold policy.
+ * durable queues under the hold policy unless a rescue hold lacks the Tasks hold.
  */
 export function planThreadTasksStopAll(input: {
   readonly owner: ThreadTaskOwner;
@@ -388,7 +392,8 @@ export function planThreadTasksStopAll(input: {
 
   const plannedTargets: Array<PlannedTarget> = [];
   for (const candidate of input.work.candidates) {
-    const sourceKey = rowByKey.get(candidate.rowKey)?.sourceKey;
+    const row = rowByKey.get(candidate.rowKey);
+    const sourceKey = row?.sourceKey;
     if (
       !isCompleteThreadTaskSource(
         sourceKey,
@@ -418,7 +423,11 @@ export function planThreadTasksStopAll(input: {
       if (isWakeOrNotification) {
         plannedTargets.push({ candidate, disposition: "apply" });
       } else if (queuePolicy === "hold") {
-        if (!candidate.fence.held) {
+        const holdReasons = row?.kind === "queue" ? row.holdReasons : undefined;
+        if (
+          !candidate.fence.held ||
+          (holdReasons?.includes("context_rescue") && !holdReasons.includes("tasks_stop"))
+        ) {
           plannedTargets.push({ candidate, disposition: "hold" });
         }
       } else {
@@ -503,6 +512,7 @@ export function planThreadTasksStopAll(input: {
     targets: plannedTargets,
     excludedCount,
     sources: input.work.sources,
+    contextRescueStop: input.work.contextRescueStop,
   });
 
   return {

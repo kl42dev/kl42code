@@ -84,6 +84,8 @@ import {
   threadTaskPermissionFor,
   ThreadTasksPolicyService,
 } from "./ThreadTaskStopPlanning.ts";
+import * as ContextRescueStore from "./ContextRescueStore.ts";
+import { queueHoldReasons } from "./QueueHolds.ts";
 
 export interface ThreadTaskOwner {
   readonly environmentId: EnvironmentId;
@@ -103,6 +105,7 @@ export interface ThreadTaskActiveWork {
   readonly sources: ReadonlyArray<ThreadTasksSourceV1>;
   readonly rows: ReadonlyArray<ThreadTasksRowV1>;
   readonly candidates: ReadonlyArray<ThreadTaskCandidate>;
+  readonly contextRescueStop?: ContextRescueStore.ContextRescueStopCut;
   readonly backgroundOwners: ReadonlyArray<{
     readonly rowKey: ThreadTaskKey;
     readonly providerThreadId: ProviderThreadId | null;
@@ -112,7 +115,7 @@ export interface ThreadTaskActiveWork {
 
 export interface ThreadTasksSnapshot extends Omit<
   ThreadTaskActiveWork,
-  "candidates" | "backgroundOwners"
+  "candidates" | "backgroundOwners" | "contextRescueStop"
 > {
   readonly receipts: ReadonlyArray<ThreadTaskStopSummaryV1>;
   readonly stopAll?: ThreadTasksStopAllV1;
@@ -396,6 +399,9 @@ const make = Effect.gen(function* () {
     yield* Effect.serviceOption(ThreadTasksPolicyService),
     () => DEFAULT_THREAD_TASKS_POLICY,
   );
+  const rescueStore = Option.getOrUndefined(
+    yield* Effect.serviceOption(ContextRescueStore.ContextRescueStore),
+  );
 
   const peekSessions = Effect.fnUntraced(function* (
     providerSessionIds: ReadonlyArray<ProviderSessionId>,
@@ -526,6 +532,12 @@ const make = Effect.gen(function* () {
             includeChildren: targets.some((t) => t.kind === "subagent"),
           };
     const needSchedules = targets === undefined || targets.some((t) => t.kind === "schedule");
+    const contextRescueStop = yield* (
+      rescueStore
+        ?.readStopCut(owner.threadId)
+        .pipe(Effect.mapError(() => new ThreadTasksError({ reason: "unavailable" }))) ??
+        Effect.succeed(null)
+    );
 
     const readProjection = projections
       .getThreadActiveWork(owner.threadId, activeWorkOptions)
@@ -637,6 +649,7 @@ const make = Effect.gen(function* () {
 
     return {
       activeWork,
+      contextRescueStop,
       liveRuntimes,
       exact,
       needSchedules,
@@ -659,7 +672,15 @@ const make = Effect.gen(function* () {
     peerStates?: ReadonlyMap<EnvironmentId, RemotePeerState>,
   ): ThreadTaskActiveWork => {
     const { owner, authority } = input;
-    const { activeWork, liveRuntimes, exact, needSchedules, boundSchedules, stopFences } = local;
+    const {
+      activeWork,
+      liveRuntimes,
+      exact,
+      needSchedules,
+      boundSchedules,
+      stopFences,
+      contextRescueStop,
+    } = local;
     const redact = isTeamHostAudience(authority.audience);
 
     const rows: Array<ThreadTasksRowV1> = [];
@@ -834,7 +855,13 @@ const make = Effect.gen(function* () {
       runIdByRowKey.set(key, run.id);
       const runLocator: ThreadTaskLocator = { kind: "run", runId: run.id };
       const canAddressRun = locatorFits(runLocator);
-      const held = run.queueHeld === true;
+      const rescueHeld = contextRescueStop?.queueHeld === true;
+      const held = run.queueHeld || rescueHeld;
+      const reasons = queueHoldReasons(run, rescueHeld);
+      const effectiveReasons =
+        rescueHeld && !reasons.includes("context_rescue")
+          ? [...reasons, "context_rescue" as const]
+          : reasons;
 
       const queueGeneration = stopFences?.queueGenerations.get(run.id);
       if (canAddressRun && queueGeneration !== undefined) {
@@ -871,6 +898,7 @@ const make = Effect.gen(function* () {
         key,
         kind: "queue",
         status: held ? "held" : "waiting",
+        ...(effectiveReasons.includes("context_rescue") ? { holdReasons: effectiveReasons } : {}),
         origin,
         ordinal: run.ordinal,
         queuePosition: run.queuePosition ?? null,
@@ -1840,6 +1868,7 @@ const make = Effect.gen(function* () {
       rows: filtered.rows,
       candidates,
       backgroundOwners,
+      ...(contextRescueStop === null ? {} : { contextRescueStop }),
     } satisfies ThreadTaskActiveWork;
   };
 

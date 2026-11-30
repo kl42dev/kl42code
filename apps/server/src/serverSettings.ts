@@ -24,6 +24,9 @@ import {
   ServerSettingsError,
   type ServerSettingsPatch,
   type ManagedPolicySummary,
+  type ContextRescueGeneratorChoice,
+  type TextGeneratorConfig,
+  textGeneratorForSelection,
   globalIdleCompaction,
   isSecretReference,
   type SecretReference,
@@ -72,6 +75,7 @@ import {
 } from "@t3tools/shared/serverSettings";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
+import { knownDriverLabels } from "./policy/managedProviders.ts";
 import * as PiDurableRecovery from "./provider/PiDurableRecovery.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
@@ -609,6 +613,73 @@ function refusedPiDurableWrite(
   return undefined;
 }
 
+interface RescueGeneratorSelectionInput {
+  readonly projectId: ProjectId;
+  readonly choice?: ContextRescueGeneratorChoice | undefined;
+}
+
+type ConfiguredRescueGenerator =
+  | { readonly type: "unset" }
+  | {
+      readonly type: "unavailable";
+      readonly reason:
+        | "managed-policy"
+        | "missing-generator"
+        | "disabled-generator"
+        | "invalid-selection";
+    }
+  | {
+      readonly type: "configured";
+      readonly selection: ModelSelection;
+      readonly config: TextGeneratorConfig;
+    };
+
+const builtInProviderIds = new Set(
+  knownDriverLabels().map(({ driver }) => defaultInstanceIdForDriver(driver)),
+);
+const decodeGeneratorId = Schema.decodeUnknownOption(ProviderInstanceId);
+
+function configuredRescueGenerator(
+  settings: ServerSettings,
+  input: RescueGeneratorSelectionInput,
+  standaloneDisallowed: boolean,
+): ConfiguredRescueGenerator {
+  const standalone = (selection: ModelSelection | undefined) =>
+    selection !== undefined &&
+    (textGeneratorForSelection(settings, selection.instanceId) !== undefined ||
+      (!Object.hasOwn(settings.providerInstances, selection.instanceId) &&
+        !builtInProviderIds.has(selection.instanceId)));
+  const project = settings.projectSettingsOverrides[input.projectId]?.textGenerationModelSelection;
+  const environment = settings.textGenerationModelSelection;
+  const explicit =
+    input.choice === undefined
+      ? undefined
+      : Option.getOrUndefined(decodeGeneratorId(input.choice.generatorId));
+  if (input.choice !== undefined && explicit === undefined)
+    return { type: "unavailable", reason: "invalid-selection" };
+
+  const configured = project ?? environment;
+  const selection =
+    explicit !== undefined && input.choice !== undefined
+      ? { instanceId: explicit, model: input.choice.model }
+      : standalone(configured)
+        ? configured
+        : undefined;
+  if (selection === undefined) return { type: "unset" };
+  if (standaloneDisallowed) return { type: "unavailable", reason: "managed-policy" };
+  const config = textGeneratorForSelection(settings, selection.instanceId);
+  if (config === undefined) return { type: "unavailable", reason: "missing-generator" };
+  if (!config.enabled) return { type: "unavailable", reason: "disabled-generator" };
+  if (
+    selection.model.length > 256 ||
+    !/^[^\s\u0000-\u001f\u007f]+$/u.test(selection.model) ||
+    (selection.options?.length ?? 0) !== 0
+  ) {
+    return { type: "unavailable", reason: "invalid-selection" };
+  }
+  return { type: "configured", selection, config };
+}
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -624,6 +695,11 @@ export class ServerSettingsService extends Context.Service<
     readonly peekAgentToolSettings: (
       projectId: ProjectId | null,
     ) => Effect.Effect<ReturnType<typeof resolveAgentToolSettings> | undefined>;
+
+    /** Resolve the committed standalone selection before metadata-provider fallback. */
+    readonly readConfiguredRescueGenerator?: (
+      input: RescueGeneratorSelectionInput,
+    ) => Effect.Effect<ConfiguredRescueGenerator, ServerSettingsError>;
 
     readonly getWsConnectClientConfig: Effect.Effect<WsConnectClientConfig>;
 
@@ -784,6 +860,16 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       Ref.get(currentSettingsRef).pipe(
         Effect.map((settings) =>
           resolveAgentToolSettings(selectAgentToolSettings(settings), projectId),
+        ),
+      ),
+    readConfiguredRescueGenerator: (input) =>
+      Ref.get(currentSettingsRef).pipe(
+        Effect.map((settings) =>
+          configuredRescueGenerator(
+            settings,
+            input,
+            managedPolicy?.limits?.providers?.allowedDrivers !== undefined,
+          ),
         ),
       ),
     getWsConnectClientConfig: yield* makeWsConnectClientConfig(getSettings),
@@ -1538,8 +1624,8 @@ const make = Effect.gen(function* () {
     secretWriteGeneration++;
     materialized = null;
   });
-  const getMaterializedSettings = getSettingsFromCache.pipe(
-    Effect.flatMap((source) => {
+  const materializeEffective = (source: ServerSettings) =>
+    Effect.suspend(() => {
       if (materialized?.source === source) return Effect.succeed(materialized.value);
       const generation = secretWriteGeneration;
       return materializeSettingsSecrets(source).pipe(
@@ -1550,7 +1636,25 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
-    }),
+    });
+  const getMaterializedSettings = getSettingsFromCache.pipe(Effect.flatMap(materializeEffective));
+
+  const readConfiguredRescueGenerator = Effect.fn("ServerSettings.readConfiguredRescueGenerator")(
+    function* (input: RescueGeneratorSelectionInput) {
+      const saved = yield* getSettingsFromCache;
+      const locked = managed.applyLocks(saved);
+      const selected = configuredRescueGenerator(
+        locked,
+        input,
+        managedPolicy?.limits?.providers?.allowedDrivers !== undefined,
+      );
+      if (selected.type !== "configured") return selected;
+      const effective = yield* materializeEffective(saved);
+      const config = textGeneratorForSelection(effective, selected.selection.instanceId);
+      return config !== undefined && config.enabled
+        ? { ...selected, config }
+        : ({ type: "unavailable", reason: "managed-policy" } as const);
+    },
   );
 
   const materializeChanges = (changes: Stream.Stream<ServerSettings>) =>
@@ -2087,6 +2191,7 @@ const make = Effect.gen(function* () {
             : undefined,
         ),
       ),
+    readConfiguredRescueGenerator,
     getWsConnectClientConfig: yield* makeWsConnectClientConfig(
       getSettingsFromCache.pipe(Effect.map(managed.applyLocks)),
     ),

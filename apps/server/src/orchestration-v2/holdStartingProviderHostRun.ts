@@ -8,6 +8,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as EventSink from "./EventSink.ts";
 import type { PiDurableClaim } from "./PiDurableDeliveryStore.ts";
+import { addQueueHold } from "./QueueHolds.ts";
 
 export const holdStartingProviderHostRun = Effect.fn("holdStartingProviderHostRun")(function* (
   run: OrchestrationV2Run,
@@ -29,7 +30,7 @@ export const holdStartingProviderHostRun = Effect.fn("holdStartingProviderHostRu
       ...base,
       id: yield* ids.allocate.event({ threadId: run.threadId }),
       type: "run.updated",
-      payload: { ...run, status: "queued", queueHeld: true, queuePosition: 1 },
+      payload: addQueueHold({ ...run, status: "queued", queuePosition: 1 }, "automatic"),
     },
   ];
   for (const item of turnItems) {
