@@ -1337,6 +1337,21 @@ describe("Skills Local revision details", () => {
     await h.adapter.previewSelection([{ packageId, revisionId, componentIds: [componentId] }]);
     await expect(h.adapter.commitSelection()).resolves.toMatchObject({ ok: false });
     expect(h.names()).not.toContain("commitSelection");
+    const calls = h.names();
+    const environment = h.envs(host);
+    h.registry.set(environment, { ...h.registry.get(environment), authorization: null });
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "local",
+      review: expect.anything(),
+    });
+    h.adapter.discardSelectionReview();
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "local",
+      selection: { generation: 7 },
+      checkout: { applies: "repository" },
+    });
+    expect(h.adapter.getSnapshot().detail).not.toHaveProperty("review");
+    expect(h.names()).toEqual(calls);
   });
 
   it("does not substitute an older server's registered lock for a worktree", async () => {

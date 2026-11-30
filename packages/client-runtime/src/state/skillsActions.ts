@@ -713,12 +713,20 @@ export function createSkillsActions(
         const preview = await auth.call("previewSelection", { projectId, entries: submitted }, s);
         if (
           s.aborted ||
+          p.detail !== value ||
           preview.projectId !== projectId ||
           preview.baseGeneration !== value.selection?.generation
         )
           throw stale;
         p.detail = { ...value, review: { entries: submitted, preview } };
       });
+    },
+    discardSelectionReview() {
+      const p = panel;
+      if (!read().visible || p?.detail.kind !== "local" || !p.detail.review) return;
+      const { review: _review, ...detail } = p.detail;
+      p.detail = detail;
+      changed();
     },
     commitSelection() {
       const p = panel;
@@ -869,6 +877,7 @@ export function createSkillsActions(
     | "saveFile"
     | "deleteFile"
     | "previewSelection"
+    | "discardSelectionReview"
     | "commitSelection"
     | "writeLock"
     | "previewPull"

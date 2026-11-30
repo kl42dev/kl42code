@@ -292,6 +292,7 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
     driver?: ProviderDriverKind,
   ): Promise<SkillsResult<ActivePromptDeleteSkillResult & { readonly pinError?: string }>>;
   previewSelection(entries: readonly LibrarySelectionEntry[]): Promise<SkillsResult>;
+  discardSelectionReview(): void;
   commitSelection(): Promise<SkillsResult>;
   writeLock(): Promise<SkillsResult>;
   previewPull(ref: ConnectSkillsActionRef, destination: EnvironmentId): Promise<SkillsResult>;
@@ -541,9 +542,8 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         previous?.environment.config?.providers !== next.environment.config?.providers;
       previous = next;
       if (changed) {
-        const keptLaunch = kept()?.launch;
-        if (!keptLaunch || (launch.inventoryTarget && !sameTarget(keptLaunch, launch)))
-          actions.close();
+        const boundLaunch = kept()?.launch ?? before;
+        if (launch.inventoryTarget && !sameTarget(boundLaunch, launch)) actions.close();
         sources.start();
       } else if (providersChanged && sources.snapshot().sourceProgress.inventory?.mode === "held")
         sources.start("inventory");
