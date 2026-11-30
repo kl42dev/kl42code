@@ -47,6 +47,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   TeamHostApprovalId,
@@ -81,6 +82,7 @@ import * as EventStore from "./EventStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
@@ -2253,6 +2255,69 @@ const layerOrchestratorFixture = (
   );
   return ThreadManagementService.layer.pipe(Layer.provideMerge(Layer.mergeAll(rescueDeps, rescue)));
 };
+
+effectIt.effect("startup recovery requeues an unstarted rescue claim with the receipt hold", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const service = yield* ContextRescue.ContextRescueService;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+    const { threadId, events } = yield* makeThread("recover-claimed-queue");
+    yield* sink.write({ events });
+    const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+    yield* service.start(
+      { threadId, cut, requestId: CommandId.make("start-recovery-claim") },
+      human,
+    );
+    expect(yield* service.runOne()).toBe(true);
+    yield* orchestrator.dispatch({
+      type: "queue.resume",
+      holdReason: "context_rescue",
+      commandId: CommandId.make("resume-before-claim"),
+      threadId,
+    });
+    yield* orchestrator.dispatch({ ...prompt, threadId });
+    const claim = yield* service.status({ threadId }, human);
+    expect(claim).toMatchObject({ phase: "claimed", queueHeld: false });
+    const followUp = MessageId.make("message-after-claim");
+    yield* orchestrator.dispatch({
+      ...prompt,
+      threadId,
+      commandId: CommandId.make("queue-after-claim"),
+      messageId: followUp,
+      dispatchMode: { type: "queue_after_active" },
+    });
+    expect(yield* projections.getRun(threadId, claim!.runId!)).toMatchObject({
+      status: "starting",
+      startedAt: null,
+    });
+
+    yield* recovery.reconcile("startup");
+
+    expect(yield* service.status({ threadId }, human)).toMatchObject({
+      phase: "prepared",
+      queueHeld: true,
+    });
+    const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {
+      runStatuses: ["queued"],
+    });
+    expect(runs.find((run) => run.id === claim!.runId)).toMatchObject({
+      queuePosition: 1,
+      queueHeld: true,
+      queueHoldReasons: ["context_rescue"],
+    });
+    expect(runs.find((run) => run.userMessageId === followUp)).toMatchObject({
+      queuePosition: 2,
+      queueHeld: true,
+      queueHoldReasons: ["context_rescue"],
+    });
+  }).pipe(
+    Effect.provide(ProviderRuntimeRecoveryService.layer),
+    Effect.provide(IdAllocator.layer),
+    Effect.provide(layerOrchestratorFixture()),
+  ),
+);
 
 effectIt.effect.each([
   { case: "Tasks first, ordinary Resume first", tasksFirst: true },

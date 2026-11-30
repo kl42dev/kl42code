@@ -460,6 +460,7 @@ const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.laye
     Layer.mergeAll(
       layerEffectWorkerProvided,
       layerContextRescueProvided,
+      ContextRescueStore.layer,
       layerStores,
       layerEventSink,
       IdAllocator.layer,
