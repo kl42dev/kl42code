@@ -267,8 +267,10 @@ const operations = {
     if (preStat.isSymbolicLink()) return { status: "invalid", reason: "symlink" };
     if (!preStat.isFile()) return { status: "invalid", reason: "not-file" };
     if (preStat.uid !== uid) return { status: "invalid", reason: "foreign-owner" };
+    const preMode = Number(preStat.mode) & 0o7777;
+    if ((preMode & 0o400) === 0) return { status: "invalid", reason: "unreadable" };
     if (preStat.nlink !== 1n) return { status: "invalid", reason: "hard-link" };
-    if ((Number(preStat.mode) & 0o7777) !== 0o400) return { status: "invalid", reason: "wrong-mode" };
+    if (preMode !== 0o400) return { status: "invalid", reason: "wrong-mode" };
     if (preStat.size > 256n) return { status: "invalid", reason: "too-large" };
     let fd;
     try {
@@ -284,6 +286,7 @@ const operations = {
       const mode = Number(stat.mode) & 0o7777;
       if (!stat.isFile()) return { status: "invalid", reason: "not-file" };
       if (stat.uid !== uid) return { status: "invalid", reason: "foreign-owner" };
+      if ((mode & 0o400) === 0) return { status: "invalid", reason: "unreadable" };
       if (stat.nlink !== 1n) return { status: "invalid", reason: "hard-link" };
       if (mode !== 0o400) return { status: "invalid", reason: "wrong-mode" };
       if (stat.size > 256n) return { status: "invalid", reason: "too-large" };
@@ -317,7 +320,14 @@ const operations = {
       fs.renameSync(source, target);
       return true;
     } catch (cause) {
-      if (cause.code === "EEXIST" || cause.code === "ENOTEMPTY" || cause.code === "ENOTDIR") return false;
+      if (
+        cause.code === "EEXIST" ||
+        cause.code === "ENOTEMPTY" ||
+        cause.code === "ENOTDIR" ||
+        cause.code === "EISDIR"
+      ) {
+        return false;
+      }
       throw cause;
     }
   },

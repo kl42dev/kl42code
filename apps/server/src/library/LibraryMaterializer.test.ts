@@ -36,12 +36,22 @@ import { LIBRARY_STAGING_HELPER_SOURCE } from "./libraryStagingHelper.ts";
 
 const spawnHook = vi.hoisted(() => ({
   current: undefined as ((child: NodeChildProcess.ChildProcess) => void) | undefined,
+  sourcePrefix: undefined as string | undefined,
 }));
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeChildProcess>();
   const spawn = (...args: Parameters<typeof actual.spawn>) => {
-    const child = actual.spawn(...args);
+    const nextArgs = [...args] as Parameters<typeof actual.spawn>;
+    if (
+      spawnHook.sourcePrefix !== undefined &&
+      Array.isArray(nextArgs[1]) &&
+      nextArgs[1][0] === "-e" &&
+      typeof nextArgs[1][1] === "string"
+    ) {
+      nextArgs[1] = ["-e", `${spawnHook.sourcePrefix}${nextArgs[1][1]}`];
+    }
+    const child = actual.spawn(...nextArgs);
     spawnHook.current?.(child);
     return child;
   };
@@ -655,8 +665,40 @@ describe("LibraryMaterializer", () => {
         expect(exists(orphan)).toBe(true);
         expect((yield* materializer.materialize(fooRef)).reused).toBe(true);
 
-        // FP-4 (R-2): SIGKILL between rename and .ready.foo.ready -> next call verifies and adopts.
-        yield* killAt(dotRef, "create", (msg) => msg.name === ".ready.foo.ready");
+        // FP-4 (R-2a): SIGKILL inside receipt creation (after open before write; after write before fchmod; before rename) -> retry adopts cleanly.
+        const killInsideReceiptCreate = Effect.fn("killInsideReceiptCreate")(function* (
+          componentId: string,
+          pkgId: string,
+          killBefore: "writeSync" | "fchmodSync",
+        ) {
+          const ref = refOf(
+            yield* importFixture(singleSkillTree(componentId, {}, pkgId)),
+            componentId,
+            pkgId as LibraryPackageId,
+          );
+          const dir = revDirOf(config.stateDir, ref);
+          const rcpt = join(dir, `.ready.${componentId}`);
+          spawnHook.sourcePrefix = `(()=>{const _fs=process.getBuiltinModule("node:fs"),_o=_fs.openSync,_t=_fs.${killBefore};let _fd=-1;_fs.openSync=(p,f,m)=>{const r=_o(p,f,m);if(typeof p==="string"&&(p.startsWith(".ready.")||p.startsWith(".ready-tmp-"))&&(f&_fs.constants.O_CREAT))_fd=r;return r;};_fs.${killBefore}=(fd,...a)=>{if(fd===_fd){_fd=-1;process.kill(process.pid,"SIGKILL");}return _t(fd,...a);};})();`;
+          try {
+            expect((yield* materializer.materialize(ref).pipe(Effect.flip)).reason).toBe("io");
+          } finally {
+            spawnHook.sourcePrefix = undefined;
+          }
+          const compDir = join(dir, componentId);
+          expect([exists(compDir), exists(rcpt)]).toEqual([true, false]);
+          const compIno = lstat(compDir).ino;
+          const adopted = yield* materializer.materialize(ref);
+          expect([adopted.reused, lstat(compDir).ino, modeOf(rcpt)]).toEqual([
+            true,
+            compIno,
+            0o400,
+          ]);
+          expect(readText(rcpt, "utf8")).toBe(`v1 ${adopted.treeDigest}\n`);
+        });
+        yield* killInsideReceiptCreate("rcpt-open", "acme.rcpt-open", "writeSync");
+        yield* killInsideReceiptCreate("rcpt-mode", "acme.rcpt-mode", "fchmodSync");
+
+        yield* killAt(dotRef, "rename", (msg) => msg.to === ".ready.foo.ready");
         const dotDir = join(revDir, "foo.ready");
         const dotReceipt = join(revDir, ".ready.foo.ready");
         expect([exists(dotDir), exists(dotReceipt)]).toEqual([true, false]);
@@ -667,6 +709,36 @@ describe("LibraryMaterializer", () => {
         expect(lstat(dotDir).ino).toBe(dotIno);
         expect(modeOf(dotReceipt)).toBe(0o400);
         expect(readText(dotReceipt, "utf8")).toBe(`v1 ${adopted.treeDigest}\n`);
+
+        // R-2a: Two receipt writers overlapping deterministically at rename -> both succeed, winner kept, no tmp left.
+        {
+          const raceRef = refOf(
+            yield* importFixture(singleSkillTree("rcpt-race", {}, "acme.rcpt-race")),
+            "rcpt-race",
+            "acme.rcpt-race" as LibraryPackageId,
+          );
+          const raceRevDir = revDirOf(config.stateDir, raceRef);
+          const raceReceipt = join(raceRevDir, ".ready.rcpt-race");
+          using gate = pauseStaging("rename", (msg) => msg.to === ".ready.rcpt-race");
+          const writer1 = yield* Effect.forkChild(materializer.materialize(raceRef));
+          yield* Effect.promise(() => gate.entered);
+
+          const other = Context.get(
+            yield* Layer.build(Layer.fresh(makeMaterializerEnv(config.baseDir))),
+            LibraryMaterializer.LibraryMaterializer,
+          );
+          const writer2 = yield* other.materialize(raceRef);
+          expect(writer2.reused).toBe(true);
+          const winnerIno = lstat(raceReceipt).ino;
+
+          gate.release();
+          yield* Effect.promise(() => gate.answered);
+          const r1 = yield* Fiber.join(writer1);
+          expect(r1).toEqual({ ...writer2, reused: false });
+          expect(lstat(raceReceipt).ino).toBe(winnerIno);
+          expect(modeOf(raceReceipt)).toBe(0o400);
+          expect(readdir(raceRevDir).filter((n) => n.startsWith(".ready-tmp-"))).toEqual([]);
+        }
 
         // R-2: Sole waiter interrupted after rename and before receipt -> retry adopts cleanly.
         const cancelRef = refOf(
@@ -681,6 +753,29 @@ describe("LibraryMaterializer", () => {
         expect([exists(cancelDir), exists(cancelReceipt)]).toEqual([true, false]);
         expect((yield* materializer.materialize(cancelRef)).reused).toBe(true);
         expect(exists(cancelReceipt)).toBe(true);
+
+        // R-2a: Wrong-mode, partial, oversized, hard-linked, and disagreeing receipts beside a good tree are replaced.
+        const replaceableReceipts: ReadonlyArray<
+          readonly [string, (r: string, d: string) => void]
+        > = [
+          ["wrong mode (0600)", (r) => chmod(r, 0o600)],
+          ["wrong mode (0444)", (r) => chmod(r, 0o444)],
+          ["partial bytes", (r) => rewriteReadOnlyFile(r, "v1 sha256:dead")],
+          ["oversized (> 256 bytes)", (r) => rewriteReadOnlyFile(r, "x".repeat(300))],
+          ["disagreeing digest", (r) => rewriteReadOnlyFile(r, `v1 sha256:${"f".repeat(64)}\n`)],
+          ["hard-linked (nlink > 1)", (r, d) => NodeFS.linkSync(r, join(d, "hl-rcpt"))],
+        ];
+        for (const [label, corrupt] of replaceableReceipts) {
+          const prev = yield* materializer.materialize(fooRef);
+          const rcpt = join(revDir, ".ready.foo");
+          corrupt(rcpt, revDir);
+          const repaired = yield* materializer.materialize(fooRef);
+          expect(repaired.reused, label).toBe(true);
+          expect(modeOf(rcpt), label).toBe(0o400);
+          expect(lstat(rcpt).nlink, label).toBe(1);
+          expect(readText(rcpt, "utf8"), label).toBe(`v1 ${prev.treeDigest}\n`);
+          if (exists(join(revDir, "hl-rcpt"))) unlink(join(revDir, "hl-rcpt"));
+        }
       }).pipe(Effect.provide(makeMaterializerEnv())),
   );
 
@@ -987,10 +1082,6 @@ describe("LibraryMaterializer", () => {
       "hard-linked skill file (nlink > 1)",
       (c) => NodeFS.linkSync(c.skill, join(c.revDir, "hl-skill")),
     ],
-    [
-      "hard-linked receipt (nlink > 1)",
-      (c) => NodeFS.linkSync(c.receipt, join(c.revDir, "hl-rcpt")),
-    ],
     ["extra unexpected file inside tree", addStray],
     [
       "extra empty directory inside tree",
@@ -1003,13 +1094,14 @@ describe("LibraryMaterializer", () => {
     ["receiptless tree differing by one byte", flipSkill, true],
     ["receiptless tree differing by one mode", (c) => chm(c.dir, c.skill, 0o444), true],
     ["receiptless tree with one extra entry", addStray, true],
-    ["orphaned receipt without component dir", (c) => rmDir(c.dir)],
     [
-      "corrupt receipt digest",
-      (c) => rewriteReadOnlyFile(c.receipt, `v1 sha256:${"f".repeat(64)}\n`),
+      "tampered tree with disagreeing receipt",
+      (c) => {
+        flipSkill(c);
+        rewriteReadOnlyFile(c.receipt, `v1 sha256:${"f".repeat(64)}\n`);
+      },
     ],
-    ["oversized receipt (> 256 bytes)", (c) => rewriteReadOnlyFile(c.receipt, "x".repeat(300))],
-    ["wrong receipt mode (0444)", (c) => chmod(c.receipt, 0o444)],
+    ["orphaned receipt without component dir", (c) => rmDir(c.dir)],
     ["unreadable receipt (0000)", (c) => chmod(c.receipt, 0)],
     ["unreadable published root (0000)", (c) => chmod(c.dir, 0)],
     ["unreadable cached SKILL.md (0000)", (c) => chm(c.dir, c.skill, 0)],
@@ -1045,10 +1137,18 @@ describe("LibraryMaterializer", () => {
         receipt,
         skill: published.skillFile,
       });
+      const receiptBefore =
+        !unlinkReceipt &&
+        exists(receipt) &&
+        lstat(receipt).isFile() &&
+        (modeOf(receipt) & 0o400) !== 0
+          ? readText(receipt, "utf8")
+          : null;
       expect((yield* materializer.materialize(fooRef).pipe(Effect.flip)).reason).toBe(
         "cache-conflict",
       );
       if (unlinkReceipt) expect(exists(receipt)).toBe(false);
+      if (receiptBefore !== null) expect(readText(receipt, "utf8")).toBe(receiptBefore);
     }).pipe(Effect.provide(makeMaterializerEnv())),
   );
 
