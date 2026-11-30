@@ -193,6 +193,20 @@
       }
     ]
   },
+  "local_work": {
+    "version": 1,
+    "threadId": "parent",
+    "commandId": "guarded-press",
+    "settled": true,
+    "presentationState": "unverified",
+    "audience": "ordinary",
+    "entries": [
+      {
+        "presentationState": "unverified",
+        "reason": "local_work"
+      }
+    ]
+  },
   "unverified": {
     "version": 1,
     "threadId": "parent",

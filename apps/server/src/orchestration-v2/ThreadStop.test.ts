@@ -50,7 +50,10 @@ import * as Stream from "effect/Stream";
 import * as EventStore from "./EventStore.ts";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as SessionStore from "../auth/SessionStore.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -63,6 +66,8 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as RemoteComposerStop from "./RemoteComposerStopService.ts";
+import { RemoteComposerStopWorker } from "./RemoteComposerStopWorker.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   ThreadTaskStopService,
@@ -4226,6 +4231,7 @@ it.effect.each([
         break;
       case "restart continuation": {
         const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const idle = yield* orchestrator.getThreadProjection(threadId);
         yield* outbox.enqueue([
           {
             id: "effect:guarded-restart-continuation",
@@ -4234,7 +4240,78 @@ it.effect.each([
             request: { type: "provider-runtime.continue", sourceRunId: run.id },
           },
         ]);
-        break;
+        assert.deepEqual(yield* orchestrator.getThreadProjection(threadId), idle);
+        const session = {
+          sessionId: AuthSessionId.make("composer-feedback"),
+          subject: "test-operator",
+          method: "bearer-access-token",
+          scopes: [AuthOrchestrationOperateScope],
+        } as const;
+        const service = yield* RemoteComposerStop.RemoteComposerStopService.pipe(
+          Effect.provide(
+            RemoteComposerStop.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.mock(RemoteComposerStopWorker)({
+                    environmentId: EnvironmentId.make("env:guarded-stop"),
+                    bootId: "test",
+                    canIssue: () => true,
+                    parentModesAllowed: () => true,
+                    authorize: () =>
+                      Effect.succeed({
+                        ...session,
+                        issuedAt: now,
+                        expiresAt: DateTime.add(now, { hours: 1 }),
+                        lastConnectedAt: null,
+                        revokedAt: null,
+                        teamEnrollmentId: null,
+                        teamId: null,
+                        teamApprovalId: null,
+                        proofKeyThumbprint: null,
+                        client: {
+                          label: null,
+                          deviceType: "desktop",
+                          ipAddress: null,
+                          userAgent: null,
+                          os: null,
+                          browser: null,
+                        },
+                      }),
+                  }),
+                  Layer.mock(SessionStore.SessionStore)({
+                    cookieName: "composer-feedback-test",
+                    legacyCookieName: undefined,
+                    streamChanges: Stream.empty,
+                  }),
+                  Layer.mock(TeamHostEnrollments.TeamHostEnrollments)({ changes: Stream.empty }),
+                  Layer.mock(PeerLinks.PeerLinks)({}),
+                ),
+              ),
+            ),
+          ),
+        );
+        const input = {
+          threadId,
+          commandId: CommandId.make("command:guarded-continuation-feedback"),
+          type: "thread.stop",
+          remoteStopMode: "guarded",
+        } as const;
+        const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+        assert.deepEqual(yield* service.dispatch(input, session), { sequence });
+        assert.deepEqual(yield* service.subscribe(input, session).pipe(Stream.runCollect), [
+          {
+            version: 1,
+            threadId,
+            commandId: input.commandId,
+            settled: true,
+            presentationState: "unverified",
+            audience: "ordinary",
+            entries: [{ presentationState: "unverified", reason: "local_work" }],
+          },
+        ]);
+        assert.deepEqual(yield* orchestrator.getThreadProjection(threadId), idle);
+        assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+        return;
       }
       case "pull request watch":
         yield* watch(threadId, 87);

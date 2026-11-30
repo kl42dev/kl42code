@@ -161,9 +161,11 @@ const make = Effect.gen(function* () {
                 const composerReason =
                   plan.kind === "cohort_exceeded"
                     ? ("cohort_exceeded" as const)
-                    : binding !== undefined && generation === undefined
-                      ? ("access_lost" as const)
-                      : undefined;
+                    : plan.kind === "mixed"
+                      ? ("local_work" as const)
+                      : binding !== undefined && generation === undefined
+                        ? ("access_lost" as const)
+                        : undefined;
                 return {
                   ordinal,
                   rowKey: ThreadTaskKey.make(composerStopDigest([operationId, entry.taskId])),

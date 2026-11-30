@@ -49,6 +49,7 @@ const remoteStopReason = Schema.Literals([
   "peer_offline",
   "peer_unsupported",
   "cohort_exceeded",
+  "local_work",
   "unverified",
 ]);
 const remoteStopKey = { threadId: ThreadId, commandId: CommandId };
