@@ -9360,25 +9360,38 @@
         }
       ],
       [
-        "/pinEditors/0/open",
-        {
-          "enabled": false,
-          "reason": "suspended"
-        }
-      ],
-      [
-        "/pinEditors/1/open",
-        {
-          "enabled": false,
-          "reason": "suspended"
-        }
-      ],
-      [
-        "/pinEditors/2/open",
-        {
-          "enabled": false,
-          "reason": "suspended"
-        }
+        "/pinEditors",
+        [
+          {
+            "scope": "thread",
+            "open": {
+              "enabled": false,
+              "reason": "suspended"
+            }
+          },
+          {
+            "scope": "project",
+            "open": {
+              "enabled": false,
+              "reason": "suspended"
+            }
+          },
+          {
+            "scope": "environment",
+            "open": {
+              "enabled": false,
+              "reason": "suspended"
+            }
+          },
+          {
+            "scope": "driver",
+            "driver": "codex",
+            "open": {
+              "enabled": false,
+              "reason": "suspended"
+            }
+          }
+        ]
       ],
       ["/pinEdits/add/reason", "suspended"],
       ["/pinEdits/turnOff/reason", "suspended"],

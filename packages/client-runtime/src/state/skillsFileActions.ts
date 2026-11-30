@@ -90,9 +90,8 @@ export function createSkillsFileActions({
     return result;
   }
   const pinAfterCreate = (driver: ProviderDriverKind) => {
-    const { tab } = read();
     const scope = pins.current();
-    if (!scope || tab === "library" || tab === "connect") return skillCapability("needs-pin-scope");
+    if (!scope) return skillCapability("needs-pin-scope");
     if (scope.driver && scope.driver !== driver) return skillCapability("driver-mismatch");
     return pins.edits(scope, panel()?.detail.kind === "pins" ? blocked() : null).add;
   };
