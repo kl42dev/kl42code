@@ -199,6 +199,7 @@ export type ComposerStopAction =
 /** @public */
 export interface ComposerStopSnapshot {
   readonly action: ComposerStopAction;
+  readonly handlesPress: boolean;
   readonly phase: "pending" | "settled" | "cleared";
   readonly feedback: ComposerStopPresentation | null;
   readonly notice: "local_work" | "unsupported" | "disconnected" | null;
@@ -263,4 +264,18 @@ export function presentComposerStopAction<C>(
         ? "stop_thread"
         : "stop_agent",
   };
+}
+
+export function composerStopHandlesPress(input: {
+  readonly action: ComposerStopAction;
+  readonly guarded: boolean;
+  readonly notice: ComposerStopSnapshot["notice"];
+  readonly dismissedLocalWork: boolean;
+}): boolean {
+  if (!input.guarded) return false;
+  if (input.action.kind === "guarded_remote") return !input.dismissedLocalWork;
+  return (
+    input.action.kind === "ordinary" &&
+    (input.notice === "local_work" || input.notice === "unsupported")
+  );
 }

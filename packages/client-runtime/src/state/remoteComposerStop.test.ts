@@ -483,6 +483,7 @@ it("replaces a guarded press before dispatch and drops its late frames", async (
     enabled: true,
     label: "stop_thread",
   });
+  expect(view.getSnapshot().handlesPress).toBe(true);
   expect(view.mutations).toEqual([]);
   expect(view.reads).toEqual([]);
   await view.press();
@@ -679,6 +680,7 @@ it.each(["work changes", "dismissed", "an ordinary Stop is pressed"] as const)(
     view.update({ work });
     expect(view.getSnapshot()).toMatchObject({
       action: { kind: "ordinary", enabled: true },
+      handlesPress: true,
       notice: "local_work",
     });
     expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
@@ -701,6 +703,13 @@ it.each(["work changes", "dismissed", "an ordinary Stop is pressed"] as const)(
     }
     expect(view.getSnapshot().action.kind).toBe("guarded_remote");
     expect(view.getSnapshot().notice).toBeNull();
+    expect(view.getSnapshot().handlesPress).toBe(reset !== "dismissed");
+    if (reset === "dismissed") {
+      view.update({ work });
+      expect(view.getSnapshot().handlesPress).toBe(false);
+      view.update({ work: { ...work } });
+      expect(view.getSnapshot().handlesPress).toBe(true);
+    }
     view.unmount();
   },
 );
@@ -744,20 +753,44 @@ it("offers legacy Stop on a later press when guarded dispatch is unsupported", a
   await view.press();
   expect(view.getSnapshot()).toMatchObject({
     action: { kind: "ordinary" },
+    handlesPress: true,
     phase: "settled",
     feedback: { headline: "unverified", entries: [] },
     notice: "unsupported",
   });
   expect(view.mutations).toHaveLength(1);
   expect(view.reads).toEqual([]);
+  view.update({ guarded: false });
+  expect(view.getSnapshot().handlesPress).toBe(false);
+  view.update({ guarded: true });
+  expect(view.getSnapshot().handlesPress).toBe(true);
   await view.press();
   expect(view.mutations[1]).toEqual({ kind: "legacy", runId: undefined });
-  expect(view.getSnapshot()).toMatchObject({ feedback: null, notice: null, canDismiss: false });
+  expect(view.getSnapshot()).toMatchObject({
+    handlesPress: false,
+    feedback: null,
+    notice: null,
+    canDismiss: false,
+  });
   view.unmount();
 });
 
 it.each([
   ["gate off", { guarded: false }, { client: "web", access: "direct" }, "ordinary", undefined],
+  [
+    "older server",
+    { guarded: false, threadStop: false },
+    { client: "web", access: "direct" },
+    "ordinary",
+    undefined,
+  ],
+  [
+    "visible local work",
+    { work: { ...work, remoteOnly: false } },
+    { client: "web", access: "direct" },
+    "ordinary",
+    undefined,
+  ],
   [
     "known mobile run",
     { work: { ...work, runId: RunId.make("live") } },
@@ -768,11 +801,13 @@ it.each([
   ["viewer", { canOperate: false }, { client: "web", access: "direct" }, "none", undefined],
   ["linked view", {}, { client: "mobile", access: "linked" }, "none", undefined],
   ["guest view", {}, { client: "web", access: "guest" }, "none", undefined],
+  ["disconnected", { connection: null }, { client: "web", access: "direct" }, "none", undefined],
+  ["idle", { work: null }, { client: "web", access: "direct" }, "none", undefined],
 ] as const)(
   "publishes and executes the same action for %s",
   async (_name, facts, options, kind, runId) => {
     const view = setup({ facts, options });
-    expect(view.getSnapshot().action.kind).toBe(kind);
+    expect(view.getSnapshot()).toMatchObject({ action: { kind }, handlesPress: false });
     await view.press();
     expect(view.mutations).toEqual(kind === "none" ? [] : [{ kind: "legacy", runId }]);
     expect(view.reads).toEqual([]);
@@ -807,6 +842,10 @@ it("pins the complete composer presentation fixture", async () => {
   const olderServer = setup({ facts: { guarded: false, threadStop: false } });
   const unsupported = setup({ guarded: async () => "unsupported" });
   await unsupported.press();
+  const mixed = setup();
+  await mixed.press();
+  mixed.reads[0]!.emit(decode(wire.local_work));
+  mixed.dismiss();
   const knownRun = setup({
     options: { client: "mobile", access: "direct" },
     facts: { work: { ...work, runId: RunId.make("live") } },
@@ -820,6 +859,7 @@ it("pins the complete composer presentation fixture", async () => {
     connect_directly: linked.getSnapshot(),
     no_work: idle.getSnapshot(),
     unsupported_dispatch: unsupported.getSnapshot(),
+    dismissed_local_work: mixed.getSnapshot(),
     ordinary_no_capability: olderServer.getSnapshot(),
     known_mobile_run: knownRun.getSnapshot(),
   };
@@ -827,6 +867,7 @@ it("pins the complete composer presentation fixture", async () => {
   linked.unmount();
   idle.unmount();
   unsupported.unmount();
+  mixed.unmount();
   olderServer.unmount();
   knownRun.unmount();
   expect(actual).toEqual(presentation);

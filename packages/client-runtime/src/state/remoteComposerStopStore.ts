@@ -5,6 +5,7 @@ import {
 } from "@t3tools/contracts";
 import type { ComposerStopDispatchOutcome, ComposerStopRpc } from "../operations/commands.ts";
 import {
+  composerStopHandlesPress,
   presentRemoteComposerStop,
   presentComposerStopAction,
   type ComposerStopSnapshot,
@@ -52,6 +53,7 @@ export function createComposerStopStore<C extends object, Legacy>(
 ): ComposerStopController<Legacy> {
   let press: Press<C> | null = null;
   let localWork: ComposerStopWork | null = null;
+  let dismissedLocalWork: ComposerStopWork | null = null;
   let unsupported: C | null = null;
   let connection: C | null = null;
   let reader: AbortController | null = null;
@@ -68,31 +70,42 @@ export function createComposerStopStore<C extends object, Legacy>(
   const buildSnapshot = (): ComposerStopSnapshot => {
     const facts = transport.read();
     const action = actionFor(facts);
-    if (press === null) {
-      return { action, phase: "cleared", feedback: null, notice: null, canDismiss: false };
-    }
-    const mixed = localWork !== null && localWork === facts.work && action.kind === "ordinary";
-    const live =
-      facts.canOperate &&
-      facts.guarded &&
-      facts.connection !== null &&
-      facts.connection === connection;
-    let feedback: NonNullable<ComposerStopSnapshot["feedback"]> = unverified;
-    if (live) {
-      if (press.frame !== null) feedback = presentRemoteComposerStop(press.frame);
-      else if (press.phase === "pending") feedback = pending;
-    }
+    let feedback: ComposerStopSnapshot["feedback"] = null;
     let notice: ComposerStopSnapshot["notice"] = null;
-    if (facts.connection === null) notice = "disconnected";
-    else if (mixed) notice = "local_work";
-    else if (press.outcome === "unsupported" && action.enabled && unsupported === facts.connection)
-      notice = "unsupported";
+    if (press !== null) {
+      const live =
+        facts.canOperate &&
+        facts.guarded &&
+        facts.connection !== null &&
+        facts.connection === connection;
+      feedback = unverified;
+      if (live) {
+        if (press.frame !== null) feedback = presentRemoteComposerStop(press.frame);
+        else if (press.phase === "pending") feedback = pending;
+      }
+      if (facts.connection === null) notice = "disconnected";
+      else if (localWork !== null && localWork === facts.work && action.kind === "ordinary")
+        notice = "local_work";
+      else if (
+        press.outcome === "unsupported" &&
+        action.enabled &&
+        unsupported === facts.connection
+      )
+        notice = "unsupported";
+    }
     return {
       action,
-      phase: feedback.headline === "pending" ? "pending" : "settled",
+      handlesPress: composerStopHandlesPress({
+        action,
+        guarded: facts.guarded,
+        notice,
+        dismissedLocalWork: dismissedLocalWork === facts.work,
+      }),
+      phase:
+        feedback === null ? "cleared" : feedback.headline === "pending" ? "pending" : "settled",
       feedback,
       notice,
-      canDismiss: true,
+      canDismiss: press !== null,
     };
   };
   let snapshot = buildSnapshot();
@@ -156,6 +169,7 @@ export function createComposerStopStore<C extends object, Legacy>(
     if (moved) unsupported = null;
     const lost = moved || !facts.guarded || !facts.canOperate;
     if (lost || localWork !== facts.work) localWork = null;
+    if (lost || dismissedLocalWork !== facts.work) dismissedLocalWork = null;
     if (press !== null && (lost || facts.work === null)) {
       stopReading();
       press.readOn = null;
@@ -180,7 +194,7 @@ export function createComposerStopStore<C extends object, Legacy>(
     notify();
   };
 
-  const dismiss = () => {
+  const clearPress = () => {
     stopReading();
     press = null;
     localWork = null;
@@ -198,18 +212,22 @@ export function createComposerStopStore<C extends object, Legacy>(
         if (!listeners.delete(entry) || listeners.size !== 0) return;
         unwatch?.();
         unwatch = null;
-        dismiss();
+        dismissedLocalWork = null;
+        clearPress();
         onUnused?.();
       };
     },
-    dismiss,
+    dismiss: () => {
+      dismissedLocalWork = localWork ?? dismissedLocalWork;
+      clearPress();
+    },
     async press() {
       if (unwatch === null) return { kind: "ignored" } as const;
       const facts = transport.read();
       const action = actionFor(facts);
       if (!action.enabled || facts.connection === null) return { kind: "ignored" } as const;
       if (action.kind !== "guarded_remote") {
-        dismiss();
+        clearPress();
         return {
           kind: "legacy" as const,
           result: await transport.legacy(
