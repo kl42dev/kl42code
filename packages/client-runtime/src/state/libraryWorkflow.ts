@@ -85,6 +85,10 @@ const decodeAuthorInput = Schema.decodeUnknownOption(LibraryAuthorMcpPackageInpu
   onExcessProperty: "error",
 });
 
+export function canCommitLibrarySelection(preview: LibrarySelectionPreview): boolean {
+  return preview.conflicts.length === 0 && (preview.blockedMcp?.length ?? 0) === 0;
+}
+
 export function createLibraryWorkflow({
   commands,
   registry,
@@ -309,13 +313,7 @@ export function createLibraryWorkflow({
     commit: () =>
       run(async () => {
         const review = state.review;
-        if (
-          !review ||
-          review.preview.conflicts.length > 0 ||
-          (review.preview.blockedMcp?.length ?? 0) > 0
-        ) {
-          return;
-        }
+        if (!review || !canCommitLibrarySelection(review.preview)) return;
         const selection = value(
           await runAtomCommand(
             registry,

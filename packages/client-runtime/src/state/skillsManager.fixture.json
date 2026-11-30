@@ -1,0 +1,4054 @@
+{
+  "savedWorktree": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "thread",
+    "visible": true,
+    "query": "",
+    "detail": null,
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      },
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "displayName": "QA Team",
+        "role": "member",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "rows": [
+      {
+        "id": "[\"inventory\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]",
+        "ref": {
+          "kind": "inventory",
+          "environmentId": "host",
+          "target": {
+            "kind": "thread",
+            "threadId": "thread"
+          },
+          "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "name": "Review",
+        "description": null,
+        "badges": ["workspace"],
+        "chips": []
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "loading": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "thread",
+    "visible": true,
+    "query": "",
+    "detail": {
+      "kind": "loading"
+    },
+    "busy": true,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      },
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "displayName": "QA Team",
+        "role": "member",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"inventory\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]",
+        "ref": {
+          "kind": "inventory",
+          "environmentId": "host",
+          "target": {
+            "kind": "thread",
+            "threadId": "thread"
+          },
+          "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "name": "Review",
+        "description": null,
+        "badges": ["workspace"],
+        "chips": []
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "inventory": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "thread",
+    "visible": true,
+    "query": "",
+    "detail": {
+      "kind": "inventory",
+      "row": {
+        "id": "[\"inventory\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]",
+        "ref": {
+          "kind": "inventory",
+          "environmentId": "host",
+          "target": {
+            "kind": "thread",
+            "threadId": "thread"
+          },
+          "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "name": "Review",
+        "description": null,
+        "badges": ["workspace"],
+        "chips": []
+      },
+      "content": "# Review\n",
+      "truncated": false,
+      "binding": {
+        "instanceId": "codex",
+        "skillName": "review",
+        "cwd": "/example/task",
+        "fileId": "file-fixture",
+        "revision": "revision-fixture",
+        "canEdit": true,
+        "canDelete": true
+      },
+      "validUtf8": true,
+      "observations": [
+        {
+          "instanceId": "codex",
+          "driver": "codex",
+          "nativeName": "review",
+          "pinKey": "review",
+          "enabled": true,
+          "observationKind": "native",
+          "provenance": "workspace",
+          "deliveryChannels": ["native"],
+          "listingOrder": 0,
+          "resolution": "winner"
+        }
+      ],
+      "status": "found"
+    },
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      },
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "displayName": "QA Team",
+        "role": "member",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"inventory\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]",
+        "ref": {
+          "kind": "inventory",
+          "environmentId": "host",
+          "target": {
+            "kind": "thread",
+            "threadId": "thread"
+          },
+          "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "name": "Review",
+        "description": null,
+        "badges": ["workspace"],
+        "chips": []
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": true,
+      "deleteFile": true,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "instructions": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "thread",
+    "visible": true,
+    "query": "",
+    "detail": {
+      "kind": "instructions",
+      "value": {
+        "driver": "codex",
+        "source": "fixture",
+        "sections": []
+      }
+    },
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      },
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "displayName": "QA Team",
+        "role": "member",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"inventory\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]",
+        "ref": {
+          "kind": "inventory",
+          "environmentId": "host",
+          "target": {
+            "kind": "thread",
+            "threadId": "thread"
+          },
+          "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "name": "Review",
+        "description": null,
+        "badges": ["workspace"],
+        "chips": []
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "checkout": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "thread",
+    "visible": true,
+    "query": "",
+    "detail": {
+      "kind": "checkout",
+      "registered": false,
+      "path": "/worktree",
+      "pin": {
+        "applies": "repository",
+        "status": "missing",
+        "selection": [],
+        "selectionDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "lockGeneration": 0,
+        "lockDigest": null,
+        "locked": [],
+        "environmentGeneration": 1
+      }
+    },
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      },
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "displayName": "QA Team",
+        "role": "member",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"inventory\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]",
+        "ref": {
+          "kind": "inventory",
+          "environmentId": "host",
+          "target": {
+            "kind": "thread",
+            "threadId": "thread"
+          },
+          "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "name": "Review",
+        "description": null,
+        "badges": ["workspace"],
+        "chips": []
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "coalesced": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "connect",
+    "visible": true,
+    "query": "",
+    "detail": null,
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": ["team:00000000-0000-4000-8000-000000000001"],
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "team:00000000-0000-4000-8000-000000000001",
+        "status": "ready",
+        "label": "QA Team",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      },
+      "team:00000000-0000-4000-8000-000000000001": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      },
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "displayName": "QA Team",
+        "role": "member",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "rows": [
+      {
+        "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\"]",
+        "ref": {
+          "kind": "connect",
+          "actions": [
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "team:00000000-0000-4000-8000-000000000001",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "componentId": "skill"
+        },
+        "name": "Remote Review",
+        "description": null,
+        "badges": [],
+        "chips": [
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "Personal",
+            "role": "owner",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": true,
+            "skillsNextCursor": null,
+            "summaryStatus": "ok"
+          },
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "team:00000000-0000-4000-8000-000000000001",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "QA Team",
+            "role": "member",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": true,
+            "skillsNextCursor": null,
+            "summaryStatus": "ok"
+          }
+        ]
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "connect": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "connect",
+    "visible": true,
+    "query": "",
+    "detail": {
+      "kind": "connect",
+      "row": {
+        "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\"]",
+        "ref": {
+          "kind": "connect",
+          "actions": [
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "team:00000000-0000-4000-8000-000000000001",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "componentId": "skill"
+        },
+        "name": "Remote Review",
+        "description": null,
+        "badges": [],
+        "chips": [
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "Personal",
+            "role": "owner",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": true,
+            "skillsNextCursor": null,
+            "summaryStatus": "ok"
+          },
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "team:00000000-0000-4000-8000-000000000001",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "QA Team",
+            "role": "member",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": true,
+            "skillsNextCursor": null,
+            "summaryStatus": "ok"
+          }
+        ]
+      },
+      "action": {
+        "source": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "packageId": "review-kit",
+        "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": ["team:00000000-0000-4000-8000-000000000001"],
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      },
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "displayName": "QA Team",
+        "role": "member",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "team:00000000-0000-4000-8000-000000000001",
+        "status": "ready",
+        "label": "QA Team",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      },
+      "team:00000000-0000-4000-8000-000000000001": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\"]",
+        "ref": {
+          "kind": "connect",
+          "actions": [
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "team:00000000-0000-4000-8000-000000000001",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "componentId": "skill"
+        },
+        "name": "Remote Review",
+        "description": null,
+        "badges": [],
+        "chips": [
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "Personal",
+            "role": "owner",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": true,
+            "skillsNextCursor": null,
+            "summaryStatus": "ok"
+          },
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "team:00000000-0000-4000-8000-000000000001",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "QA Team",
+            "role": "member",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": true,
+            "skillsNextCursor": null,
+            "summaryStatus": "ok"
+          }
+        ]
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "scopedEviction": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "connect",
+    "visible": true,
+    "query": "",
+    "detail": null,
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": ["team:00000000-0000-4000-8000-000000000001"],
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "team:00000000-0000-4000-8000-000000000001",
+        "status": "denied",
+        "label": "QA Team",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      },
+      "team:00000000-0000-4000-8000-000000000001": {
+        "mode": "skills",
+        "reason": "denied"
+      }
+    },
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      },
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "generation": 2
+        },
+        "displayName": "QA Team",
+        "role": null,
+        "status": "denied"
+      }
+    ],
+    "teamsStatus": "ready",
+    "rows": [
+      {
+        "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\"]",
+        "ref": {
+          "kind": "connect",
+          "actions": [
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "componentId": "skill"
+        },
+        "name": "Remote Review",
+        "description": null,
+        "badges": [],
+        "chips": [
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "Personal",
+            "role": "owner",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": true,
+            "skillsNextCursor": null,
+            "summaryStatus": "ok"
+          }
+        ]
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "pull": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "connect",
+    "visible": true,
+    "query": "",
+    "detail": {
+      "kind": "pull",
+      "destination": "linked",
+      "review": {
+        "ref": {
+          "source": {
+            "origin": "https://relay.example.test",
+            "accountId": "account",
+            "epoch": 1,
+            "scope": "private",
+            "generation": 1
+          },
+          "packageId": "review-kit",
+          "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "reviewId": "fixture-pull",
+        "files": [],
+        "totalBytes": 0,
+        "summary": {
+          "packageId": "review-kit",
+          "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "name": "Review Kit",
+          "version": null,
+          "publishedAt": "2026-01-01T00:00:00.000Z",
+          "sourceEnvironmentId": null,
+          "fileCount": 0,
+          "totalBytes": 0
+        }
+      }
+    },
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": ["team:00000000-0000-4000-8000-000000000001"],
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      },
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "generation": 2
+        },
+        "displayName": "QA Team",
+        "role": null,
+        "status": "denied"
+      }
+    ],
+    "teamsStatus": "ready",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "team:00000000-0000-4000-8000-000000000001",
+        "status": "denied",
+        "label": "QA Team",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      },
+      "team:00000000-0000-4000-8000-000000000001": {
+        "mode": "skills",
+        "reason": "denied"
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\"]",
+        "ref": {
+          "kind": "connect",
+          "actions": [
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "componentId": "skill"
+        },
+        "name": "Remote Review",
+        "description": null,
+        "badges": [],
+        "chips": [
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "Personal",
+            "role": "owner",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": true,
+            "skillsNextCursor": null,
+            "summaryStatus": "ok"
+          }
+        ]
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": true,
+      "confirmPublish": false
+    }
+  },
+  "package": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "connect",
+    "visible": true,
+    "query": "",
+    "detail": {
+      "kind": "package",
+      "target": {
+        "kind": "connect",
+        "source": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "packageId": "review-kit"
+      },
+      "revisions": [],
+      "actions": [],
+      "nextCursor": null,
+      "error": null
+    },
+    "busy": false,
+    "packageTools": true,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": ["team:00000000-0000-4000-8000-000000000001"],
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      },
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "generation": 2
+        },
+        "displayName": "QA Team",
+        "role": null,
+        "status": "denied"
+      }
+    ],
+    "teamsStatus": "ready",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "team:00000000-0000-4000-8000-000000000001",
+        "status": "denied",
+        "label": "QA Team",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      },
+      "team:00000000-0000-4000-8000-000000000001": {
+        "mode": "skills",
+        "reason": "denied"
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\"]",
+        "ref": {
+          "kind": "connect",
+          "actions": [
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "componentId": "skill"
+        },
+        "name": "Remote Review",
+        "description": null,
+        "badges": [],
+        "chips": [
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "Personal",
+            "role": "owner",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": true,
+            "skillsNextCursor": null,
+            "summaryStatus": "ok"
+          }
+        ]
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "globalEviction": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "connect",
+    "visible": true,
+    "query": "",
+    "detail": null,
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "unavailable",
+        "label": "private",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "teams": [],
+    "teamsStatus": "idle",
+    "rows": [],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "draft": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": null,
+      "draftProjectId": "project",
+      "isScratch": false
+    },
+    "launch": {
+      "thread": null,
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "project",
+        "projectId": "project"
+      },
+      "cwd": "/registered",
+      "checkout": "registered",
+      "kind": "project"
+    },
+    "tab": "project",
+    "visible": true,
+    "query": "",
+    "detail": null,
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "unavailable",
+        "label": "private",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "teams": [],
+    "teamsStatus": "idle",
+    "rows": [
+      {
+        "id": "[\"inventory\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]",
+        "ref": {
+          "kind": "inventory",
+          "environmentId": "host",
+          "target": {
+            "kind": "project",
+            "projectId": "project"
+          },
+          "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "name": "Review",
+        "description": null,
+        "badges": ["workspace"],
+        "chips": []
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": false,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": false,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "scratch": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": true
+    },
+    "launch": {
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": null,
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": null,
+      "checkout": null,
+      "instanceId": "codex",
+      "kind": "scratch"
+    },
+    "tab": "thread",
+    "visible": true,
+    "query": "",
+    "detail": null,
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "unavailable",
+        "label": "private",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "environment",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "teams": [],
+    "teamsStatus": "idle",
+    "rows": [],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": false,
+      "setProjectHarnessPins": false,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": false,
+      "previewSelection": false,
+      "commitSelection": false,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": false,
+      "writeCheckoutLock": false,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "groupPicker": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": null,
+      "draftProjectId": null,
+      "isScratch": false,
+      "requestedTab": "project"
+    },
+    "launch": {
+      "thread": null,
+      "project": null,
+      "choices": [
+        {
+          "environmentId": "host",
+          "projectId": "project",
+          "workspaceRoot": "/registered"
+        },
+        {
+          "environmentId": "host",
+          "projectId": "second-checkout",
+          "workspaceRoot": "/second"
+        }
+      ],
+      "inventoryTarget": null,
+      "cwd": null,
+      "checkout": null,
+      "kind": "group"
+    },
+    "tab": "project",
+    "visible": true,
+    "query": "",
+    "detail": null,
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "unavailable",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "unavailable",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "unavailable",
+        "label": "private",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": null
+      },
+      "local": {
+        "mode": "skills",
+        "reason": null
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "teams": [],
+    "teamsStatus": "idle",
+    "rows": [],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": false,
+      "readSkillInventoryFile": false,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": false,
+      "deleteActivePromptSkill": false,
+      "createActivePromptSkill": false,
+      "setActivePrompts": false,
+      "updateSettings": false,
+      "getProjectHarnessPins": false,
+      "setProjectHarnessPins": false,
+      "readThreadInstructions": false,
+      "listLibrarySkillSummaries": false,
+      "list": false,
+      "readRevision": false,
+      "inspect": false,
+      "import": false,
+      "getSelection": false,
+      "previewSelection": false,
+      "commitSelection": false,
+      "previewExport": false,
+      "exportRevision": false,
+      "importRevision": false,
+      "previewTransfer": false,
+      "transfer": false,
+      "inspectSource": false,
+      "importSource": false,
+      "inspectCheckout": false,
+      "writeCheckoutLock": false,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "heldOfflineQuery": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "thread",
+    "visible": true,
+    "query": "review",
+    "detail": null,
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "error"
+      }
+    ],
+    "teamsStatus": "error",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "error",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": true
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "held",
+        "reason": "held"
+      },
+      "local": {
+        "mode": "packages",
+        "reason": null
+      },
+      "private": {
+        "mode": "skills",
+        "reason": "offline"
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"inventory\",\"review-helper\",\"file:/user/review-helper/SKILL.md\"]",
+        "ref": {
+          "kind": "inventory",
+          "environmentId": "host",
+          "target": {
+            "kind": "thread",
+            "threadId": "thread"
+          },
+          "snapshotId": "held",
+          "copyId": "file:/user/review-helper/SKILL.md"
+        },
+        "name": "review-helper",
+        "description": null,
+        "badges": ["held"],
+        "chips": []
+      },
+      {
+        "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\"]",
+        "ref": {
+          "kind": "connect",
+          "actions": [
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "componentId": "skill"
+        },
+        "name": "Remote Review",
+        "description": null,
+        "badges": [],
+        "chips": [
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "Personal",
+            "role": "owner",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": true,
+            "skillsNextCursor": null,
+            "summaryStatus": "ok"
+          }
+        ]
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": false,
+      "readSkillInventoryFile": false,
+      "readActivePromptSkill": true,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": false,
+      "setProjectHarnessPins": false,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": false,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": false,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "truncatedHead": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "connect",
+    "visible": true,
+    "query": "",
+    "detail": null,
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "truncated",
+        "label": "Personal",
+        "hasMore": true,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "rows": [
+      {
+        "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\"]",
+        "ref": {
+          "kind": "connect",
+          "actions": [
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "componentId": "skill"
+        },
+        "name": "Remote Review",
+        "description": null,
+        "badges": [],
+        "chips": [
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "Personal",
+            "role": "owner",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": false,
+            "skillsNextCursor": "opaque-head-cursor",
+            "summaryStatus": "ok"
+          }
+        ]
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "nextResultWindow": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "connect",
+    "visible": true,
+    "query": "",
+    "detail": null,
+    "busy": false,
+    "packageTools": false,
+    "window": 1,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "rows": [
+      {
+        "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"fixture-1000\"]",
+        "ref": {
+          "kind": "connect",
+          "actions": [
+            {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "componentId": "fixture-1000"
+        },
+        "name": "Skill 1000",
+        "description": null,
+        "badges": [],
+        "chips": [
+          {
+            "ref": {
+              "source": {
+                "origin": "https://relay.example.test",
+                "accountId": "account",
+                "epoch": 1,
+                "scope": "private",
+                "generation": 1
+              },
+              "packageId": "review-kit",
+              "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "displayName": "Personal",
+            "role": "owner",
+            "publisher": null,
+            "publishedAt": "2026-01-01T00:00:00.000Z",
+            "skillsComplete": true,
+            "skillsNextCursor": null,
+            "summaryStatus": "ok"
+          }
+        ]
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "policyClear": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "thread",
+    "visible": true,
+    "query": "",
+    "detail": {
+      "kind": "pins",
+      "scope": "driver",
+      "driver": "codex",
+      "stored": ["review"],
+      "lockedByPolicy": {
+        "path": "activePromptsEnabled",
+        "organization": "Fixture"
+      }
+    },
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "teams": [],
+    "teamsStatus": "idle",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "unavailable",
+        "label": "private",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"inventory\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]",
+        "ref": {
+          "kind": "inventory",
+          "environmentId": "host",
+          "target": {
+            "kind": "thread",
+            "threadId": "thread"
+          },
+          "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "name": "Review",
+        "description": null,
+        "badges": ["workspace"],
+        "chips": []
+      }
+    ],
+    "paused": true,
+    "locked": true,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "local": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "library",
+    "visible": true,
+    "query": "",
+    "detail": {
+      "kind": "local",
+      "ref": {
+        "kind": "local",
+        "environmentId": "host",
+        "packageId": "review-kit",
+        "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "componentId": "skill"
+      },
+      "revision": {
+        "summary": {
+          "packageId": "review-kit",
+          "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "componentCount": 1,
+          "name": "Review Kit",
+          "version": null,
+          "fileCount": 0,
+          "totalBytes": 0,
+          "importedAt": null
+        },
+        "components": []
+      },
+      "selection": {
+        "projectId": "project",
+        "schemaVersion": 1,
+        "entries": [],
+        "locked": [],
+        "generation": 0,
+        "updatedAt": null
+      },
+      "checkout": {
+        "applies": "repository",
+        "status": "missing",
+        "selection": [],
+        "selectionDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "lockGeneration": 0,
+        "lockDigest": null,
+        "locked": [],
+        "environmentGeneration": 1
+      }
+    },
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"local\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\",\"Review Kit\"]",
+        "ref": {
+          "kind": "local",
+          "environmentId": "host",
+          "packageId": "review-kit",
+          "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "componentId": "skill"
+        },
+        "name": "Review",
+        "description": "A fixture",
+        "badges": [],
+        "chips": []
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  },
+  "publish": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "library",
+    "visible": true,
+    "query": "",
+    "detail": {
+      "kind": "publish",
+      "review": {
+        "destination": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "environmentId": "host",
+        "packageId": "review-kit",
+        "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "reviewId": "fixture-publish",
+        "files": [],
+        "totalBytes": 0,
+        "tooLarge": false
+      }
+    },
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"local\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\",\"Review Kit\"]",
+        "ref": {
+          "kind": "local",
+          "environmentId": "host",
+          "packageId": "review-kit",
+          "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "componentId": "skill"
+        },
+        "name": "Review",
+        "description": "A fixture",
+        "badges": [],
+        "chips": []
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": true
+    }
+  },
+  "error": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "library",
+    "visible": true,
+    "query": "",
+    "detail": {
+      "kind": "error",
+      "reason": "offline"
+    },
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "teams": [
+      {
+        "ref": {
+          "origin": "https://relay.example.test",
+          "accountId": "account",
+          "epoch": 1,
+          "scope": "private",
+          "generation": 1
+        },
+        "displayName": "Personal",
+        "role": "owner",
+        "status": "ready"
+      }
+    ],
+    "teamsStatus": "ready",
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "ready",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "ready",
+        "label": "Personal",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": "ready"
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "rows": [
+      {
+        "id": "[\"local\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\",\"Review Kit\"]",
+        "ref": {
+          "kind": "local",
+          "environmentId": "host",
+          "packageId": "review-kit",
+          "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "componentId": "skill"
+        },
+        "name": "Review",
+        "description": "A fixture",
+        "badges": [],
+        "chips": []
+      }
+    ],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": true,
+      "readSkillInventoryFile": true,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": true,
+      "deleteActivePromptSkill": true,
+      "createActivePromptSkill": true,
+      "setActivePrompts": true,
+      "updateSettings": true,
+      "getProjectHarnessPins": true,
+      "setProjectHarnessPins": true,
+      "readThreadInstructions": true,
+      "listLibrarySkillSummaries": true,
+      "list": true,
+      "readRevision": true,
+      "inspect": true,
+      "import": true,
+      "getSelection": true,
+      "previewSelection": true,
+      "commitSelection": true,
+      "previewExport": true,
+      "exportRevision": true,
+      "importRevision": true,
+      "previewTransfer": true,
+      "transfer": true,
+      "inspectSource": true,
+      "importSource": true,
+      "inspectCheckout": true,
+      "writeCheckoutLock": true,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
+  }
+}

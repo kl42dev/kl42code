@@ -2120,6 +2120,26 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId }) => environmentId,
       },
     }),
+    listSkillInventory: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:list-inventory",
+      tag: WS_METHODS.skillsListInventory,
+    }),
+    readSkillInventoryFile: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:read-file",
+      tag: WS_METHODS.skillsReadFile,
+    }),
+    listLibrarySkillSummaries: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:list-library-summaries",
+      tag: WS_METHODS.libraryListSkillSummaries,
+    }),
+    getProjectHarnessPins: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:get-project-harness-pins",
+      tag: WS_METHODS.activePromptsGetProjectHarnessPins,
+    }),
+    setProjectHarnessPins: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:set-project-harness-pins",
+      tag: WS_METHODS.activePromptsSetProjectHarnessPins,
+    }),
     listActivePromptSkills: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:active-prompts:list-skills",
       tag: WS_METHODS.activePromptsListSkills,

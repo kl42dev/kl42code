@@ -1,5 +1,8 @@
 import {
   EnvironmentId,
+  AuthFilesystemReadScope,
+  AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
   GatewayMutation,
   type AuthEnvironmentScope,
   ProviderDriverKind,
@@ -277,6 +280,25 @@ describe("gateway preset configuration commands", () => {
       expect(writes).toEqual(["allowed", "plaintext", "plaintext"]);
     }),
   );
+});
+
+it("declares independent grants for Skills commands", () => {
+  const runtime = Atom.runtime(
+    Layer.empty as Layer.Layer<
+      EnvironmentRegistry.EnvironmentRegistry | Persistence.EnvironmentCacheStore
+    >,
+  );
+  const commands = createServerEnvironmentAtoms(runtime, {
+    initialConfigValueAtom: () => Atom.make(null),
+  });
+  expect(commands.listSkillInventory.requiredScopes()).toEqual([AuthOrchestrationReadScope]);
+  expect(commands.readSkillInventoryFile.requiredScopes()).toEqual([
+    AuthOrchestrationReadScope,
+    AuthFilesystemReadScope,
+  ]);
+  expect(commands.listLibrarySkillSummaries.requiredScopes()).toEqual([AuthFilesystemReadScope]);
+  expect(commands.getProjectHarnessPins.requiredScopes()).toEqual([AuthSettingsWriteScope]);
+  expect(commands.setProjectHarnessPins.requiredScopes()).toEqual([AuthSettingsWriteScope]);
 });
 
 function session(client: WsRpcProtocolClient): RpcSession {
