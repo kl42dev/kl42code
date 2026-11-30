@@ -5,9 +5,17 @@ import type {
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { skillsManagerFixture } from "@t3tools/client-runtime/state/skillsManager.fixture";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
+import type { ConnectRegistryScope } from "@t3tools/contracts/connectRegistry";
+import { LibraryComponentId, LibraryPackageId } from "@t3tools/contracts/library";
 import { AtomRegistry } from "effect/reactivity";
-import { act, type ReactNode } from "react";
+import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -28,6 +36,7 @@ const { mocks } = vi.hoisted(() => {
         readonly connection: { readonly phase: string };
       }>,
       horizontalScrollUsed: false,
+      screenScrollViewUsed: false,
     },
   };
 });
@@ -186,30 +195,64 @@ vi.mock("../../components/ui/Button", () => ({
 vi.mock("../../components/ui/Pane", () => ({
   usePaneRole: () => mocks.paneRole,
 }));
+vi.mock("../../components/ui/ScreenScrollView", () => ({
+  ScreenScrollView: ({ children, horizontal }: { children?: ReactNode; horizontal?: boolean }) => {
+    mocks.screenScrollViewUsed = true;
+    if (horizontal) mocks.horizontalScrollUsed = true;
+    return <div data-screen-scroll="vertical">{children}</div>;
+  },
+}));
 vi.mock("../../components/ui/Sheet", () => ({
-  Sheet: ({
-    title,
-    children,
-    dismissDisabled,
-    onClose,
-  }: {
+  Sheet: (props: {
     title: string;
     children?: ReactNode;
     dismissDisabled?: boolean;
+    onRequestClose?: (() => void) | undefined;
     onClose: () => void;
-  }) => (
-    <section
-      data-sheet="true"
-      data-dismiss-disabled={dismissDisabled ? "true" : "false"}
-      aria-label={title}
-    >
-      <h1>{title}</h1>
-      <button aria-label={`Close ${title}`} onClick={onClose}>
-        Close sheet
-      </button>
-      {children}
-    </section>
-  ),
+  }) => {
+    const [isOpen, setIsOpen] = useState(true);
+    const intercepted = Boolean(props.onRequestClose);
+    const preventNativeDismiss = Boolean(props.dismissDisabled || intercepted);
+    const handleHeaderClose = () => {
+      if (props.dismissDisabled) return;
+      if (props.onRequestClose) {
+        props.onRequestClose();
+        return;
+      }
+      setIsOpen(false);
+      props.onClose();
+    };
+    const handleNativeDismiss = () => {
+      if (preventNativeDismiss) {
+        if (intercepted && !props.dismissDisabled) props.onRequestClose?.();
+        return;
+      }
+      setIsOpen(false);
+      props.onClose();
+    };
+    return (
+      <section
+        data-sheet="true"
+        data-is-open={isOpen ? "true" : "false"}
+        data-dismiss-disabled={props.dismissDisabled ? "true" : "false"}
+        data-prevent-native-dismiss={preventNativeDismiss ? "true" : "false"}
+        aria-label={props.title}
+      >
+        <h1>{props.title}</h1>
+        <button
+          aria-label={`Close ${props.title}`}
+          disabled={Boolean(props.dismissDisabled)}
+          onClick={handleHeaderClose}
+        >
+          Close sheet
+        </button>
+        <button aria-label={`Native dismiss ${props.title}`} onClick={handleNativeDismiss}>
+          Native dismiss
+        </button>
+        {props.children}
+      </section>
+    );
+  },
 }));
 vi.mock("../../components/ui/ThemedSwitch", () => ({
   ThemedSwitch: ({
@@ -322,20 +365,20 @@ function makeStubAdapter(initial: SkillsManagerSnapshot) {
     loadMore: vi.fn(),
     backToFirstResults: vi.fn(),
     continueHead: vi.fn(),
-    compareHead: vi.fn(() => "unknown" as const),
+    compareHead: vi.fn<SkillsManagerAdapter["compareHead"]>(() => "unknown"),
     loadPackageHistory: vi.fn(() => ok),
     openPins: vi.fn(() => ok),
     openInstructions: vi.fn(() => ok),
     openCheckout: vi.fn(() => ok),
     setPins: vi.fn(() => ok),
-    createSkill: vi.fn(() =>
+    createSkill: vi.fn<SkillsManagerAdapter["createSkill"]>(() =>
       Promise.resolve({
         ok: true as const,
         value: { name: "new-skill", discovered: true, pinned: true },
       }),
     ),
-    saveFile: vi.fn(() => ok),
-    deleteFile: vi.fn(() =>
+    saveFile: vi.fn<SkillsManagerAdapter["saveFile"]>(() => ok),
+    deleteFile: vi.fn<SkillsManagerAdapter["deleteFile"]>(() =>
       Promise.resolve({
         ok: true as const,
         value: { deleted: true, filePath: "/repo/SKILL.md", remaining: "none" as const },
@@ -369,6 +412,7 @@ function mountView(snapshot: SkillsManagerSnapshot, onOpenLabs?: () => void) {
   mocks.backListeners.clear();
   mocks.alert.mockReset();
   mocks.horizontalScrollUsed = false;
+  mocks.screenScrollViewUsed = false;
   const stub = makeStubAdapter(snapshot);
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -437,7 +481,7 @@ describe("SkillsManagerView shared 21-entry fixture coverage", () => {
     inventory(screen) {
       const sheet = screen.container.querySelector('[data-sheet="true"]');
       expect(sheet?.textContent).toContain("# Review");
-      expect(sheet?.textContent).toContain("codex (codex) · review · winner");
+      expect(sheet?.textContent).toContain("codex (codex) · review · Active");
       expect(sheet?.textContent).toContain("Pin key: review");
       expect(screen.button("Edit")?.disabled).toBe(false);
       expect(screen.button("Delete")?.disabled).toBe(false);
@@ -447,13 +491,17 @@ describe("SkillsManagerView shared 21-entry fixture coverage", () => {
       expect(sheet?.textContent).toContain("T3 instructions");
       expect(sheet?.textContent).toContain("codex");
       expect(sheet?.textContent).toContain("No T3 instructions for this thread.");
+      expect(screen.button("Refresh")?.disabled).toBe(false);
     },
     checkout(screen) {
       const sheet = screen.container.querySelector('[data-sheet="true"]');
       expect(sheet?.textContent).toContain("Active checkout (read-only)");
       expect(sheet?.textContent).toContain("/worktree");
-      expect(sheet?.textContent).toContain("Status: missing");
-      const writeButton = screen.button("Write lock");
+      expect(sheet?.textContent).toContain("Applies: checkout declaration (t3.json)");
+      expect(sheet?.textContent).toContain(
+        "Lock missing. Sessions in this checkout fail until it is generated.",
+      );
+      const writeButton = screen.button("Generate lock");
       expect(writeButton?.disabled).toBe(true);
       expect(writeButton?.getAttribute("aria-description")).toContain("read-only");
     },
@@ -461,6 +509,7 @@ describe("SkillsManagerView shared 21-entry fixture coverage", () => {
       expect(screen.container.textContent).toContain("Remote Review");
       expect(screen.container.textContent).toContain("Personal");
       expect(screen.container.textContent).toContain("QA Team");
+      expect(screen.container.textContent).toContain("Head revision status unknown");
       expect(screen.button("Inspect Remote Review from Personal")).toBeDefined();
       expect(screen.button("Inspect Remote Review from QA Team")).toBeDefined();
     },
@@ -557,7 +606,10 @@ describe("SkillsManagerView shared 21-entry fixture coverage", () => {
       const sheet = screen.container.querySelector('[data-sheet="true"]');
       expect(sheet?.textContent).toContain("Review Kit");
       expect(sheet?.textContent).toContain("Project selection");
-      expect(sheet?.textContent).toContain("Status: missing");
+      expect(sheet?.textContent).toContain("Applies: checkout declaration (t3.json)");
+      expect(sheet?.textContent).toContain(
+        "Lock missing. Sessions in this checkout fail until it is generated.",
+      );
       expect(screen.button("Preview selection")?.disabled).toBe(false);
       expect(screen.button("Publish to Personal")?.disabled).toBe(false);
       expect(sheet?.querySelector('[data-selectable="true"]')).not.toBeNull();
@@ -565,7 +617,7 @@ describe("SkillsManagerView shared 21-entry fixture coverage", () => {
     publish(screen) {
       const sheet = screen.container.querySelector('[data-sheet="true"]');
       expect(sheet?.textContent).toContain("Review publish");
-      expect(sheet?.textContent).toContain("Source: host · Space: private");
+      expect(sheet?.textContent).toContain("Source: host · Space: Personal");
       expect(screen.button("Confirm publish")?.disabled).toBe(false);
       expect(screen.button("Dismiss")?.disabled).toBe(false);
     },
@@ -582,6 +634,7 @@ describe("SkillsManagerView shared 21-entry fixture coverage", () => {
     (key) => {
       using screen = mountView(skillsManagerFixture[key], vi.fn());
       assertions[key](screen);
+      expect(mocks.screenScrollViewUsed).toBe(true);
       expect(mocks.horizontalScrollUsed).toBe(false);
     },
   );
@@ -628,7 +681,7 @@ describe("SkillsManagerView reverse states and native back", () => {
     );
   });
 
-  it("supports pin/unpin on unlocked pins detail, Local Package tools reuse, and Create skill back dismissal", async () => {
+  it("supports pin/unpin, environment Turn all off, Local Package tools without duplicate MCP author, Connect Package tools with 0 revisions, and Create skill back dismissal", async () => {
     const unlockedPins: SkillsManagerSnapshot = {
       ...skillsManagerFixture.savedWorktree,
       detail: {
@@ -643,6 +696,20 @@ describe("SkillsManagerView reverse states and native back", () => {
     await pinsScreen.press("Reset override");
     expect(pinsScreen.adapter.setPins).toHaveBeenCalledWith(null);
 
+    // Item 11: Environment pins offer one-step "Turn all off"
+    const envPins: SkillsManagerSnapshot = {
+      ...skillsManagerFixture.savedWorktree,
+      detail: {
+        kind: "pins",
+        scope: "environment",
+        stored: ["review", "lint"],
+      },
+    };
+    using envPinsScreen = mountView(envPins);
+    await envPinsScreen.press("Turn all off");
+    expect(envPinsScreen.adapter.setPins).toHaveBeenCalledWith([]);
+
+    // Item 7: Local Package tools with project does NOT duplicate LibraryMcpAuthor
     const localTools: SkillsManagerSnapshot = {
       ...skillsManagerFixture.local,
       detail: null,
@@ -652,30 +719,57 @@ describe("SkillsManagerView reverse states and native back", () => {
     const sheet = localToolsScreen.container.querySelector('[data-sheet="true"]');
     expect(sheet?.querySelector('[data-package-tool="project-library"]')).not.toBeNull();
     expect(sheet?.querySelector('[data-package-tool="checkout-pin"]')).not.toBeNull();
-    expect(sheet?.querySelector('[data-package-tool="mcp-author"]')).not.toBeNull();
+    expect(sheet?.querySelector('[data-package-tool="mcp-author"]')).toBeNull();
+    expect(sheet?.querySelector('[data-package-tool="registry-publish"]')).toBeNull();
     expect(localToolsScreen.triggerBack()).toBe(true);
     expect(localToolsScreen.adapter.closePackageTools).toHaveBeenCalledTimes(1);
 
-    const localRef =
-      skillsManagerFixture.local.detail?.kind === "local"
-        ? skillsManagerFixture.local.detail.ref
-        : null;
-    const localPackageDetail: SkillsManagerSnapshot = {
-      ...skillsManagerFixture.local,
-      packageTools: true,
-      detail: {
-        kind: "package",
-        target: { kind: "local", ref: localRef },
-        revisions: [],
-        actions: [],
-        nextCursor: null,
-        error: null,
+    // Without a project, Local Package tools renders the single LibraryMcpAuthor
+    const localToolsNoProject: SkillsManagerSnapshot = {
+      ...localTools,
+      launch: { ...localTools.launch, project: null },
+    };
+    using localNoProjScreen = mountView(localToolsNoProject);
+    expect(
+      localNoProjScreen.container.querySelector('[data-package-tool="mcp-author"]'),
+    ).not.toBeNull();
+
+    // Item 7: Connect tab opens Connect Package tools even with 0 rows and no Local Library grants
+    const privateTeam = skillsManagerFixture.coalesced.teams.find(
+      (team) => team.ref.scope === "private",
+    )!;
+    const namedTeam = skillsManagerFixture.coalesced.teams.find(
+      (team) => team.ref.scope !== "private",
+    )!;
+    const connectEmptyNoLocal: SkillsManagerSnapshot = {
+      ...skillsManagerFixture.coalesced,
+      tab: "connect",
+      rows: [],
+      permissions: {
+        ...skillsManagerFixture.coalesced.permissions,
+        list: false,
+        readRevision: false,
+        inspect: false,
+        inspectCheckout: false,
+        exportRevision: false,
+        importRevision: false,
       },
     };
-    using localRefToolsScreen = mountView(localPackageDetail);
-    expect(
-      localRefToolsScreen.container.querySelector('[data-package-tool="registry-publish"]'),
-    ).not.toBeNull();
+    using connectToolsScreen = mountView(connectEmptyNoLocal);
+    const pkgBtn = connectToolsScreen.button("Package tools");
+    expect(pkgBtn?.disabled).toBe(false);
+    await connectToolsScreen.press("Package tools");
+    expect(connectToolsScreen.adapter.openPackageTools).toHaveBeenCalledWith(
+      undefined,
+      namedTeam.ref,
+    );
+    // With no named teams selected, Connect Package tools targets Personal ("private")
+    act(() => connectToolsScreen.publish({ ...connectEmptyNoLocal, teamScopes: [] }));
+    await connectToolsScreen.press("Package tools");
+    expect(connectToolsScreen.adapter.openPackageTools).toHaveBeenLastCalledWith(
+      undefined,
+      privateTeam.ref,
+    );
 
     using createScreen = mountView(skillsManagerFixture.savedWorktree);
     await createScreen.press("New skill");
@@ -686,7 +780,7 @@ describe("SkillsManagerView reverse states and native back", () => {
     expect(createScreen.container.querySelector('[data-sheet="true"]')).toBeNull();
   });
 
-  it("asks before discarding unsaved text on system back for both file edit and Create skill sheets", async () => {
+  it("intercepts dirty native dismissal on header Close, swipe/Back, de-duplicates, guards stale Alerts, and clears dirty flag on clean reopen", async () => {
     const typeValue = (input: HTMLInputElement, value: string) => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
       act(() => {
@@ -695,19 +789,24 @@ describe("SkillsManagerView reverse states and native back", () => {
       });
     };
 
-    // 1. Inventory skill file editor with unsaved edits
+    // 1. Inventory skill file editor: header Close + native swipe/Back both ask (button stays enabled!)
     using editScreen = mountView(skillsManagerFixture.inventory);
     await editScreen.press("Edit");
     const contentInput = editScreen.container.querySelector<HTMLInputElement>(
       'input[aria-label="Skill file content"]',
     )!;
     typeValue(contentInput, "# Review - unsaved edits");
-    expect(
-      editScreen.container
-        .querySelector('[data-sheet="true"]')
-        ?.getAttribute("data-dismiss-disabled"),
-    ).toBe("true");
-    expect(editScreen.triggerBack()).toBe(true);
+    const editSheet = editScreen.container.querySelector('[data-sheet="true"]')!;
+    expect(editSheet.getAttribute("data-dismiss-disabled")).toBe("false");
+    expect(editSheet.getAttribute("data-prevent-native-dismiss")).toBe("true");
+    expect(editScreen.button("Close Review")?.disabled).toBe(false);
+
+    // Native prevented dismissal (iOS swipe / Android FormSheet Back) + Activity BackHandler in same tick -> 1 Alert
+    act(() => {
+      editScreen.button("Native dismiss Review")!.click();
+      editScreen.triggerBack();
+    });
+    expect(editSheet.getAttribute("data-is-open")).toBe("true");
     expect(editScreen.adapter.closeDetail).not.toHaveBeenCalled();
     expect(mocks.alert).toHaveBeenCalledTimes(1);
     const [editTitle, , editButtons] = mocks.alert.mock.calls[0] as [
@@ -716,25 +815,47 @@ describe("SkillsManagerView reverse states and native back", () => {
       Array<{ text: string; style?: string; onPress?: () => void }>,
     ];
     expect(editTitle).toBe("Discard unsaved changes?");
-    // Choosing "Keep editing" preserves the draft and keeps the detail open
     expect(contentInput.value).toBe("# Review - unsaved edits");
-    // Choosing "Discard" closes the detail
+
+    // Stale Alert guard: if the detail changes before "Discard" is pressed, stale Discard does nothing
+    const otherDetail: SkillsManagerSnapshot = {
+      ...skillsManagerFixture.inventory,
+      detail:
+        skillsManagerFixture.inventory.detail?.kind === "inventory"
+          ? {
+              ...skillsManagerFixture.inventory.detail,
+              binding: {
+                ...skillsManagerFixture.inventory.detail.binding!,
+                revision: "rev-2",
+              },
+            }
+          : skillsManagerFixture.inventory.detail,
+    };
+    act(() => editScreen.publish(otherDetail));
     act(() => editButtons.find((b) => b.style === "destructive")?.onPress?.());
+    expect(editScreen.adapter.closeDetail).not.toHaveBeenCalled();
+
+    // Reopen exact same inventory detail cleanly (Item 5: no stale dirty flag)
+    act(() => editScreen.publish({ ...skillsManagerFixture.inventory, detail: null }));
+    act(() => editScreen.publish(skillsManagerFixture.inventory));
+    const reopenedSheet = editScreen.container.querySelector('[data-sheet="true"]')!;
+    expect(reopenedSheet.getAttribute("data-prevent-native-dismiss")).toBe("false");
+    await editScreen.press("Native dismiss Review");
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
     expect(editScreen.adapter.closeDetail).toHaveBeenCalledTimes(1);
 
-    // 2. Create skill sheet with unsaved text
+    // 2. Create skill sheet: header Close / native swipe prompts with enabled header Close
+    mocks.alert.mockReset();
     using createScreen = mountView(skillsManagerFixture.savedWorktree);
     await createScreen.press("New skill");
     const nameInput = createScreen.container.querySelector<HTMLInputElement>(
       'input[aria-label="Skill name"]',
     )!;
     typeValue(nameInput, "my-unsaved-skill");
-    expect(
-      createScreen.container
-        .querySelector('[data-sheet="true"]')
-        ?.getAttribute("data-dismiss-disabled"),
-    ).toBe("true");
-    expect(createScreen.triggerBack()).toBe(true);
+    const createSheet = createScreen.container.querySelector('[data-sheet="true"]')!;
+    expect(createSheet.getAttribute("data-dismiss-disabled")).toBe("false");
+    expect(createSheet.getAttribute("data-prevent-native-dismiss")).toBe("true");
+    await createScreen.press("Close New skill");
     expect(createScreen.container.querySelector('[data-sheet="true"]')).not.toBeNull();
     expect(mocks.alert).toHaveBeenCalledTimes(1);
     const [createTitle, , createButtons] = mocks.alert.mock.calls[0] as [
@@ -747,10 +868,334 @@ describe("SkillsManagerView reverse states and native back", () => {
     act(() => createButtons.find((b) => b.style === "destructive")?.onPress?.());
     expect(createScreen.container.querySelector('[data-sheet="true"]')).toBeNull();
   });
+
+  it("shows above-detail receipts for Save and all Delete outcomes, freezes Save while in flight, and transitions Create to Result view with opt-in pin", async () => {
+    const typeValue = (input: HTMLInputElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      act(() => {
+        setter?.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+
+    // 1. Save in-flight freeze + receipt surviving detail teardown
+    let resolveSave!: (res: { ok: true; value: undefined }) => void;
+    using saveScreen = mountView(skillsManagerFixture.inventory);
+    saveScreen.adapter.saveFile.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    await saveScreen.press("Edit");
+    const editor = saveScreen.container.querySelector<HTMLInputElement>(
+      'input[aria-label="Skill file content"]',
+    )!;
+    typeValue(editor, "# Review updated");
+    act(() => {
+      saveScreen.button("Save")!.click();
+    });
+    expect(editor.disabled).toBe(true);
+    expect(
+      saveScreen.container
+        .querySelector('[data-sheet="true"]')
+        ?.getAttribute("data-dismiss-disabled"),
+    ).toBe("true");
+    // Attempted dismiss while in flight is ignored
+    expect(saveScreen.triggerBack()).toBe(true);
+    expect(mocks.alert).not.toHaveBeenCalled();
+    expect(saveScreen.adapter.closeDetail).not.toHaveBeenCalled();
+    await act(async () => {
+      resolveSave({ ok: true, value: undefined });
+      await Promise.resolve();
+      saveScreen.publish({ ...skillsManagerFixture.inventory, detail: null });
+    });
+    expect(saveScreen.container.textContent).toContain("Saved Review.");
+
+    // 2. All 5 Delete result receipts survive detail close
+    const deleteCases = [
+      {
+        value: { deleted: false, filePath: "/repo/SKILL.md", remaining: "none" as const },
+        expected: "Review was not deleted.",
+      },
+      {
+        value: {
+          deleted: true,
+          filePath: "/repo/SKILL.md",
+          remaining: "none" as const,
+          pinError: "conflict",
+        },
+        expected: "Deleted file on disk, but pins were not updated",
+      },
+      {
+        value: { deleted: true, filePath: "/repo/SKILL.md", remaining: "some" as const },
+        expected: "Deleted Review. Pin kept because another copy remains.",
+      },
+      {
+        value: { deleted: true, filePath: "/repo/SKILL.md", remaining: "unknown" as const },
+        expected: "Deleted Review. Pin kept because remaining copies could not be confirmed.",
+      },
+      {
+        value: { deleted: true, filePath: "/repo/SKILL.md", remaining: "none" as const },
+        expected: "Deleted Review.",
+      },
+    ];
+    for (const deleteCase of deleteCases) {
+      using delScreen = mountView(skillsManagerFixture.inventory);
+      delScreen.adapter.deleteFile.mockResolvedValue({ ok: true, value: deleteCase.value });
+      await delScreen.press("Delete");
+      await delScreen.press("Confirm delete");
+      act(() => delScreen.publish({ ...skillsManagerFixture.inventory, detail: null }));
+      expect(delScreen.container.textContent).toContain(deleteCase.expected);
+    }
+
+    // 3. Create sheet: pin starts false (opt-in), freezes while submitting, moves to ResultView on !discovered, and re-arms dirty guard on Create another
+    mocks.serverConfig = {
+      providers: [
+        {
+          instanceId: ProviderInstanceId.make("codex"),
+          driver: "codex",
+          enabled: true,
+          displayName: "Codex",
+        },
+      ],
+    };
+    let resolveCreate!: (res: {
+      ok: true;
+      value: { name: string; discovered: boolean; pinned: boolean };
+    }) => void;
+    using createScreen = mountView(skillsManagerFixture.savedWorktree);
+    createScreen.adapter.createSkill.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+    await createScreen.press("New skill");
+    const pinSwitch = createScreen.container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Pin after creating"]',
+    )!;
+    expect(pinSwitch.getAttribute("aria-checked")).toBe("false");
+    const nameField = createScreen.container.querySelector<HTMLInputElement>(
+      'input[aria-label="Skill name"]',
+    )!;
+    typeValue(nameField, "draft-skill");
+    act(() => {
+      createScreen.button("Create skill")!.click();
+    });
+    expect(nameField.disabled).toBe(true);
+    expect(createScreen.container.textContent).toContain("Creating skill…");
+    expect(
+      createScreen.container
+        .querySelector('[data-sheet="true"]')
+        ?.getAttribute("data-dismiss-disabled"),
+    ).toBe("true");
+    await act(async () => {
+      resolveCreate({
+        ok: true,
+        value: { name: "draft-skill", discovered: false, pinned: false },
+      });
+      await Promise.resolve();
+    });
+    expect(createScreen.adapter.createSkill).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "draft-skill" }),
+      false,
+    );
+    expect(createScreen.container.textContent).toContain(
+      "Created draft-skill, but the provider does not list it yet.",
+    );
+    expect(createScreen.button("Done")).toBeDefined();
+    await createScreen.press("Create another");
+    const freshNameField = createScreen.container.querySelector<HTMLInputElement>(
+      'input[aria-label="Skill name"]',
+    )!;
+    expect(freshNameField.value).toBe("");
+    typeValue(freshNameField, "second-skill");
+    await createScreen.press("Close New skill");
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    mocks.serverConfig = null;
+  });
+
+  it("keeps the Sheet presented when stepping back from Registered checkout or T3 instructions section, and supports Refresh/Retry, Local review details, and typed labels", async () => {
+    // Item 6: Registered checkout opened from Package tools keeps Sheet isOpen="true" on header Close / native dismiss / Back
+    const checkoutDetail =
+      skillsManagerFixture.checkout.detail?.kind === "checkout"
+        ? skillsManagerFixture.checkout.detail
+        : null;
+    const registeredCheckoutFromTools: SkillsManagerSnapshot = {
+      ...skillsManagerFixture.local,
+      packageTools: true,
+      detail: {
+        kind: "checkout",
+        registered: true,
+        path: "/repo",
+        pin: checkoutDetail!.pin,
+      },
+    };
+    using regScreen = mountView(registeredCheckoutFromTools);
+    await regScreen.press("Close Registered checkout");
+    expect(regScreen.adapter.closeDetail).toHaveBeenCalledTimes(1);
+    expect(regScreen.adapter.closePackageTools).not.toHaveBeenCalled();
+    expect(
+      regScreen.container.querySelector('[data-sheet="true"]')?.getAttribute("data-is-open"),
+    ).toBe("true");
+    act(() => regScreen.publish({ ...registeredCheckoutFromTools, detail: null }));
+    expect(
+      regScreen.container.querySelector('[data-sheet="true"]')?.getAttribute("data-is-open"),
+    ).toBe("true");
+    expect(regScreen.container.querySelector('[data-sheet="true"]')?.textContent).toContain(
+      "Local Package tools",
+    );
+    await regScreen.press("Close Package tools");
+    expect(regScreen.adapter.closePackageTools).toHaveBeenCalledTimes(1);
+
+    // Item 10: T3 instructions section Back returns to sections list without closing Sheet, plus Refresh & error Retry
+    const instructionsWithSection: SkillsManagerSnapshot = {
+      ...skillsManagerFixture.instructions,
+      detail: {
+        kind: "instructions",
+        value: {
+          driver: ProviderDriverKind.make("codex"),
+          source: "live",
+          sections: [
+            {
+              id: "base",
+              channel: "system",
+              conditions: [],
+              text: "Follow strict rules",
+              utf8Bytes: 19,
+            },
+          ],
+        },
+      },
+    };
+    using instrScreen = mountView(instructionsWithSection);
+    const sheetRefreshBtn = [
+      ...instrScreen.container.querySelectorAll('[data-sheet="true"] button'),
+    ].find((b) => b.textContent?.trim() === "Refresh") as HTMLButtonElement | undefined;
+    expect(sheetRefreshBtn).toBeDefined();
+    await act(async () => sheetRefreshBtn!.click());
+    expect(instrScreen.adapter.openInstructions).toHaveBeenCalledTimes(1);
+    const sectionBtn = [...instrScreen.container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("19"),
+    );
+    expect(sectionBtn).toBeDefined();
+    act(() => sectionBtn!.click());
+    expect(instrScreen.container.textContent).toContain("Follow strict rules");
+    await instrScreen.press("Native dismiss T3 instructions");
+    expect(instrScreen.adapter.closeDetail).not.toHaveBeenCalled();
+    expect(
+      instrScreen.container.querySelector('[data-sheet="true"]')?.getAttribute("data-is-open"),
+    ).toBe("true");
+    expect(instrScreen.container.textContent).not.toContain("Follow strict rules");
+
+    // Instructions error Retry
+    using retryInstrScreen = mountView(skillsManagerFixture.savedWorktree);
+    await retryInstrScreen.press("T3 instructions");
+    act(() => retryInstrScreen.publish(skillsManagerFixture.error));
+    await retryInstrScreen.press("Retry");
+    expect(retryInstrScreen.adapter.openInstructions).toHaveBeenCalledTimes(2);
+
+    // Item 8: Local selection review renders changes, conflicts, blockedMcp, and Discard review
+    const localDetail =
+      skillsManagerFixture.local.detail?.kind === "local"
+        ? skillsManagerFixture.local.detail
+        : null;
+    const localWithReview: SkillsManagerSnapshot = {
+      ...skillsManagerFixture.local,
+      detail: {
+        ...localDetail!,
+        review: {
+          entries: [
+            {
+              packageId: localDetail!.ref.packageId,
+              revisionId: localDetail!.ref.revisionId,
+            },
+          ],
+          preview: {
+            projectId: ProjectId.make("project-1"),
+            baseGeneration: 1,
+            changes: [
+              {
+                change: "added",
+                packageId: localDetail!.ref.packageId,
+                componentId: LibraryComponentId.make("review"),
+                fromRevisionId: null,
+                toRevisionId: localDetail!.ref.revisionId,
+              },
+            ],
+            conflicts: [
+              {
+                _tag: "ExposedNameCollision",
+                kind: "skill",
+                exposedName: "review",
+                components: [
+                  {
+                    packageId: localDetail!.ref.packageId,
+                    componentId: LibraryComponentId.make("review"),
+                  },
+                ],
+              },
+            ],
+            blockedMcp: [
+              {
+                packageId: localDetail!.ref.packageId,
+                revisionId: localDetail!.ref.revisionId,
+                componentId: LibraryComponentId.make("mcp-a"),
+                reason: "broker-required",
+              },
+            ],
+            locked: [],
+          },
+        },
+      },
+    };
+    using reviewScreen = mountView(localWithReview);
+    expect(reviewScreen.container.textContent).toContain("Added · review-kit/review");
+    expect(reviewScreen.container.textContent).toContain("skill/review: review-kit/review");
+    expect(reviewScreen.container.textContent).toContain(
+      "Requires MCP broker (off in this release)",
+    );
+    expect(reviewScreen.button("Save selection")?.disabled).toBe(true);
+    await reviewScreen.press("Discard review");
+    expect(reviewScreen.adapter.openDetail).toHaveBeenCalledWith(localDetail!.ref);
+
+    // Item 12: Typed file status, truncated without hasMore ("Limited results"), and compareHead="removed"
+    const forbiddenInventory: SkillsManagerSnapshot = {
+      ...skillsManagerFixture.inventory,
+      sources: [
+        {
+          id: "inventory",
+          label: "Inventory",
+          status: "truncated",
+          hasMore: false,
+          stale: false,
+        },
+      ],
+      detail:
+        skillsManagerFixture.inventory.detail?.kind === "inventory"
+          ? {
+              ...skillsManagerFixture.inventory.detail,
+              content: null,
+              status: "forbidden",
+            }
+          : skillsManagerFixture.inventory.detail,
+    };
+    using labelsScreen = mountView(forbiddenInventory);
+    expect(labelsScreen.container.textContent).toContain("Limited results");
+    expect(labelsScreen.container.textContent).toContain(
+      "Filesystem read permission is required to view this file.",
+    );
+
+    using removedHeadScreen = mountView(skillsManagerFixture.coalesced);
+    removedHeadScreen.adapter.compareHead.mockReturnValue("removed");
+    act(() => removedHeadScreen.publish({ ...skillsManagerFixture.coalesced }));
+    expect(removedHeadScreen.container.textContent).toContain("Removed in head revision");
+  });
 });
 
-describe("useSkillsManager closed-means-silent visibility accounting", () => {
-  it("tracks exact adapter calls across focus, blur, background, foreground, split pane visibility, open detail, and unmount", () => {
+describe("useSkillsManager three-state visibility and deep-link intent", () => {
+  it("keeps editable subtrees mounted on suspended transitions and tracks visibility, context, and deep-link re-seeding", () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const stub = makeStubAdapter(skillsManagerFixture.savedWorktree);
     mocks.createSkillsManager.mockReset().mockReturnValue(stub.adapter);
@@ -765,14 +1210,29 @@ describe("useSkillsManager closed-means-silent visibility accounting", () => {
       isScratch: false,
     };
 
-    function Host(props: { readonly context: typeof baseContext; readonly visible?: boolean }) {
-      const { snapshot, setCreateSheetOpen } = useSkillsManager({
+    function Host(props: {
+      readonly context: typeof baseContext;
+      readonly visible?: boolean;
+      readonly localPackageFilter?: LibraryPackageId | null;
+      readonly teamScope?: ConnectRegistryScope;
+    }) {
+      const { snapshot, visibility, setCreateSheetOpen } = useSkillsManager({
         context: props.context,
         visible: props.visible,
+        localPackageFilter: props.localPackageFilter,
+        teamScope: props.teamScope,
       });
+      const [draftText, setDraftText] = useState("");
       return (
-        <div>
+        <div data-visibility={visibility}>
           <span>{snapshot.tab}</span>
+          {snapshot.detail !== null ? (
+            <input
+              aria-label="Retained draft"
+              value={draftText}
+              onChange={(e) => setDraftText(e.target.value)}
+            />
+          ) : null}
           <button data-create-toggle="open" onClick={() => setCreateSheetOpen(true)} />
           <button data-create-toggle="close" onClick={() => setCreateSheetOpen(false)} />
         </div>
@@ -789,6 +1249,8 @@ describe("useSkillsManager closed-means-silent visibility accounting", () => {
       inspectorVisible?: boolean;
       visible?: boolean;
       context?: typeof baseContext;
+      localPackageFilter?: LibraryPackageId | null;
+      teamScope?: ConnectRegistryScope;
     }) => {
       mocks.focused = state.focused ?? true;
       mocks.appActive = state.appActive ?? true;
@@ -820,7 +1282,12 @@ describe("useSkillsManager closed-means-silent visibility accounting", () => {
                     sheetOpen: false,
                   }}
                 >
-                  <Host context={state.context ?? baseContext} visible={state.visible} />
+                  <Host
+                    context={state.context ?? baseContext}
+                    visible={state.visible}
+                    localPackageFilter={state.localPackageFilter}
+                    teamScope={state.teamScope}
+                  />
                 </NativeWorkspaceInspectorContext>
               </NativePrimaryColumnContext>
             </NativeWorkspaceTabActivityContext>
@@ -834,70 +1301,72 @@ describe("useSkillsManager closed-means-silent visibility accounting", () => {
     expect(mocks.createSkillsManager).toHaveBeenCalledTimes(1);
     expect(stub.adapter.setVisible.mock.calls).toEqual([[false]]);
 
-    // 2. Focuses on screen -> visible.
-    renderState({ focused: true });
+    // 2. Focuses on screen -> visible; deep-link localPackageFilter applied once.
+    const pkgFilter = LibraryPackageId.make("review-kit");
+    renderState({ focused: true, localPackageFilter: pkgFilter });
     expect(stub.adapter.setVisible.mock.calls).toEqual([[false], [true]]);
+    expect(stub.adapter.setLocalPackageFilter).toHaveBeenCalledTimes(1);
+    expect(stub.adapter.setLocalPackageFilter).toHaveBeenCalledWith(pkgFilter);
 
-    // 3. App backgrounds with NO detail open -> hidden (withdraws demand).
-    renderState({ focused: true, appActive: false });
-    expect(stub.adapter.setVisible.mock.calls).toEqual([[false], [true], [false]]);
+    // 3. App backgrounds with NO detail open -> suspended, withdraws demand; resumes and preserves route filter if cleared.
+    renderState({ focused: true, appActive: false, localPackageFilter: pkgFilter });
+    expect(container.querySelector("[data-visibility]")?.getAttribute("data-visibility")).toBe(
+      "suspended",
+    );
+    expect(stub.adapter.setVisible.mock.calls.at(-1)).toEqual([false]);
+    renderState({ focused: true, appActive: true, localPackageFilter: pkgFilter });
+    expect(stub.adapter.setVisible.mock.calls.at(-1)).toEqual([true]);
+    expect(stub.adapter.setLocalPackageFilter).toHaveBeenCalledTimes(2);
 
-    // 4. App foregrounds -> visible.
-    renderState({ focused: true, appActive: true });
-    expect(stub.adapter.setVisible.mock.calls).toEqual([[false], [true], [false], [true]]);
-
-    // 5. Hidden in split pane sidebar with NO detail open -> hidden.
-    renderState({ focused: true, appActive: true, paneRole: "sidebar", primaryPresented: false });
-    expect(stub.adapter.setVisible.mock.calls).toEqual([[false], [true], [false], [true], [false]]);
-
-    // 6. Shown in split pane sidebar -> visible.
-    renderState({ focused: true, appActive: true, paneRole: "sidebar", primaryPresented: true });
-    expect(stub.adapter.setVisible.mock.calls).toEqual([
-      [false],
-      [true],
-      [false],
-      [true],
-      [false],
-      [true],
-    ]);
-
-    // 7. Open an inventory detail: backgrounding or split-pane hiding must NOT call setVisible(false).
+    // 4. Open an inventory detail and type in the editable subtree: blur, inactive tab, temporary headerOnly, background, and split-pane collapse ALL suspend without closing or unmounting the draft!
     act(() => stub.publish(skillsManagerFixture.inventory));
-    const countWithDetailOpen = stub.adapter.setVisible.mock.calls.length;
-    renderState({ focused: true, appActive: false });
-    renderState({ focused: true, appActive: false, paneRole: "sidebar", primaryPresented: false });
+    const draftInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Retained draft"]',
+    )!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    act(() => {
+      setter?.call(draftInput, "keep-me-across-suspend");
+      draftInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const callsBeforeSuspend = stub.adapter.setVisible.mock.calls.length;
+    renderState({ focused: false, appActive: true, localPackageFilter: pkgFilter });
+    expect(container.querySelector("[data-visibility]")?.getAttribute("data-visibility")).toBe(
+      "suspended",
+    );
+    renderState({ focused: true, tabActive: false, localPackageFilter: pkgFilter });
+    renderState({ focused: true, headerOnly: true, localPackageFilter: pkgFilter });
+    renderState({ focused: true, appActive: false, localPackageFilter: pkgFilter });
     renderState({
       focused: true,
-      appActive: false,
-      paneRole: "inspector",
-      inspectorVisible: false,
+      appActive: true,
+      paneRole: "sidebar",
+      primaryPresented: false,
+      localPackageFilter: pkgFilter,
     });
-    expect(stub.adapter.setVisible.mock.calls).toHaveLength(countWithDetailOpen);
+    expect(stub.adapter.setVisible.mock.calls).toHaveLength(callsBeforeSuspend);
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="Retained draft"]')).toBe(
+      draftInput,
+    );
+    expect(draftInput.value).toBe("keep-me-across-suspend");
 
-    // 8. Leaving navigation focus while detail is open DOES hide.
-    renderState({ focused: false, appActive: true });
+    // 5. Explicit close (sheetOpen=false) -> hidden and calls setVisible(false).
+    renderState({ visible: false, localPackageFilter: pkgFilter });
+    expect(container.querySelector("[data-visibility]")?.getAttribute("data-visibility")).toBe(
+      "hidden",
+    );
     expect(stub.adapter.setVisible.mock.calls.at(-1)).toEqual([false]);
 
-    // 9. Refocusing with Create sheet open also protects against app backgrounding.
+    // 6. Create sheet open also survives app backgrounding.
     act(() => stub.publish(skillsManagerFixture.savedWorktree));
-    renderState({ focused: true, appActive: true });
+    renderState({ focused: true, appActive: true, visible: true });
     act(() => container.querySelector<HTMLButtonElement>('[data-create-toggle="open"]')!.click());
-    const countWithCreateOpen = stub.adapter.setVisible.mock.calls.length;
-    renderState({ focused: true, appActive: false });
-    expect(stub.adapter.setVisible.mock.calls).toHaveLength(countWithCreateOpen);
+    const callsWithCreateOpen = stub.adapter.setVisible.mock.calls.length;
+    renderState({ focused: true, appActive: false, visible: true });
+    expect(stub.adapter.setVisible.mock.calls).toHaveLength(callsWithCreateOpen);
     act(() => container.querySelector<HTMLButtonElement>('[data-create-toggle="close"]')!.click());
     expect(stub.adapter.setVisible.mock.calls.at(-1)).toEqual([false]);
 
-    // 10. Inactive workspace tab -> stays hidden (no redundant true).
-    const trueCallsBeforeInactiveTab = stub.adapter.setVisible.mock.calls.filter(
-      ([v]) => v === true,
-    ).length;
-    renderState({ focused: true, appActive: true, tabActive: false });
-    expect(stub.adapter.setVisible.mock.calls.filter(([v]) => v === true)).toHaveLength(
-      trueCallsBeforeInactiveTab,
-    );
-
-    // 11. Context update forwards setContext once; identical context does not re-fire.
+    // 7. Context update forwards setContext once; identical context does not re-fire.
     const nextContext = {
       ...baseContext,
       savedThreadId: null,
@@ -907,15 +1376,100 @@ describe("useSkillsManager closed-means-silent visibility accounting", () => {
     renderState({ focused: true, appActive: true, context: { ...nextContext } });
     expect(stub.adapter.setContext).toHaveBeenCalledTimes(1);
 
-    // 12. Unmount disposes cleanly.
+    // 8. Unmount disposes cleanly.
     act(() => root.unmount());
     expect(stub.adapter.dispose).toHaveBeenCalledTimes(1);
     registry.dispose();
   });
 
-  it("maps (focused, appActive, split-pane placement, sheetOpen, detailOpen) cleanly in computeSkillsVisibility", () => {
+  it.each([
+    ["sheetOpen=false -> hidden", { sheetOpen: false }, "hidden"],
+    ["mounted focused=false -> suspended", { focused: false }, "suspended"],
+    [
+      "mounted focused=false with native overlayPresented -> visible",
+      { focused: false, overlayPresented: true },
+      "visible",
+    ],
+    ["mounted tabActive=false -> suspended", { tabActive: false }, "suspended"],
+    [
+      "headerOnly prewarm (hasOpened=false) -> hidden",
+      { headerOnly: true, hasOpened: false },
+      "hidden",
+    ],
+    [
+      "headerOnly retained (hasOpened=true) -> suspended",
+      { headerOnly: true, hasOpened: true },
+      "suspended",
+    ],
+    [
+      "detail open + appActive=false -> suspended",
+      { detailOpen: true, appActive: false, hasOpened: true },
+      "suspended",
+    ],
+    [
+      "detail open + split hidden (no overlay) -> suspended",
+      { detailOpen: true, paneRole: "sidebar" as const, primaryColumnPresented: false },
+      "suspended",
+    ],
+    [
+      "detail open + split hidden (overlayPresented) -> visible",
+      {
+        detailOpen: true,
+        paneRole: "sidebar" as const,
+        primaryColumnPresented: false,
+        overlayPresented: true,
+      },
+      "visible",
+    ],
+    [
+      "no detail + appActive=false (hasOpened=false) -> hidden",
+      { appActive: false, hasOpened: false },
+      "hidden",
+    ],
+    [
+      "no detail + appActive=false (hasOpened=true) -> suspended",
+      { appActive: false, hasOpened: true },
+      "suspended",
+    ],
+    [
+      "sidebar primaryColumnPresented=false -> suspended",
+      { paneRole: "sidebar" as const, primaryColumnPresented: false },
+      "suspended",
+    ],
+    [
+      "sidebar primaryColumnPresented=true even if nav unfocused -> visible",
+      { focused: false, paneRole: "sidebar" as const, primaryColumnPresented: true },
+      "visible",
+    ],
+    [
+      "sidebar primaryColumnPresented=null -> visible",
+      { paneRole: "sidebar" as const, primaryColumnPresented: null },
+      "visible",
+    ],
+    [
+      "inspector hidden (retained) -> suspended",
+      { paneRole: "inspector" as const, inspectorVisible: false, hasOpened: true },
+      "suspended",
+    ],
+    [
+      "inspector hidden (unopened) -> hidden",
+      { paneRole: "inspector" as const, inspectorVisible: false, hasOpened: false },
+      "hidden",
+    ],
+    [
+      "inspector visible -> visible",
+      { paneRole: "inspector" as const, inspectorVisible: true },
+      "visible",
+    ],
+    [
+      "content/null pane visible even when inspector closed -> visible",
+      { paneRole: "content" as const, inspectorVisible: false },
+      "visible",
+    ],
+  ] as const)("computeSkillsVisibility truth table: %s", (_label, overrides, expected) => {
     const base = {
       sheetOpen: true,
+      hasOpened: true,
       focused: true,
       appActive: true,
       tabActive: true,
@@ -923,52 +1477,15 @@ describe("useSkillsManager closed-means-silent visibility accounting", () => {
       paneRole: null as "sidebar" | "content" | "inspector" | null,
       primaryColumnPresented: null as boolean | null,
       inspectorVisible: false,
+      overlayPresented: false,
       detailOpen: false,
     };
-
-    // With no detail open: focus, sheetOpen, tabActive, headerOnly, appActive, and split-pane visibility all gate demand.
-    expect(computeSkillsVisibility(base)).toBe(true);
-    expect(computeSkillsVisibility({ ...base, sheetOpen: false })).toBe(false);
-    expect(computeSkillsVisibility({ ...base, focused: false })).toBe(false);
-    expect(computeSkillsVisibility({ ...base, tabActive: false })).toBe(false);
-    expect(computeSkillsVisibility({ ...base, headerOnly: true })).toBe(false);
-    expect(computeSkillsVisibility({ ...base, appActive: false })).toBe(false);
-    expect(
-      computeSkillsVisibility({ ...base, paneRole: "sidebar", primaryColumnPresented: false }),
-    ).toBe(false);
-    expect(
-      computeSkillsVisibility({ ...base, paneRole: "sidebar", primaryColumnPresented: true }),
-    ).toBe(true);
-    expect(
-      computeSkillsVisibility({ ...base, paneRole: "inspector", inspectorVisible: false }),
-    ).toBe(false);
-    expect(
-      computeSkillsVisibility({ ...base, paneRole: "inspector", inspectorVisible: true }),
-    ).toBe(true);
-
-    // With a detail open: background/inactive and split-pane placement changes stay visible so unsaved input survives.
-    const withDetail = { ...base, detailOpen: true };
-    expect(computeSkillsVisibility({ ...withDetail, appActive: false })).toBe(true);
-    expect(
-      computeSkillsVisibility({
-        ...withDetail,
-        paneRole: "sidebar",
-        primaryColumnPresented: false,
-      }),
-    ).toBe(true);
-    expect(
-      computeSkillsVisibility({ ...withDetail, paneRole: "inspector", inspectorVisible: false }),
-    ).toBe(true);
-    // Navigation blur, closing the hosting sheet, inactive tab, or headerOnly still hide.
-    expect(computeSkillsVisibility({ ...withDetail, focused: false })).toBe(false);
-    expect(computeSkillsVisibility({ ...withDetail, sheetOpen: false })).toBe(false);
-    expect(computeSkillsVisibility({ ...withDetail, tabActive: false })).toBe(false);
-    expect(computeSkillsVisibility({ ...withDetail, headerOnly: true })).toBe(false);
+    expect(computeSkillsVisibility({ ...base, ...overrides })).toBe(expected);
   });
 });
 
 describe("resolveLibraryDeepLinkParams", () => {
-  it("routes bare Library links to Local Package tools and preserves tab/scope/package overrides", () => {
+  it("routes bare Library links to Local Package tools and maps legacy tab=skills&packageId to library", () => {
     expect(resolveLibraryDeepLinkParams(undefined)).toEqual({
       environmentId: undefined,
       draftProjectId: undefined,
@@ -988,7 +1505,7 @@ describe("resolveLibraryDeepLinkParams", () => {
       teamScope: "team:00000000-0000-4000-8000-000000000001",
     });
     expect(resolveLibraryDeepLinkParams({ tab: "skills", packageId: "review-kit" })).toMatchObject({
-      requestedTab: undefined,
+      requestedTab: "library",
       packageTools: false,
       localPackageFilter: "review-kit",
     });

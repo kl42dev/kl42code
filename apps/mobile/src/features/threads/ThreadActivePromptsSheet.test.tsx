@@ -36,23 +36,6 @@ vi.mock("react-native", () => ({
 vi.mock("../../components/ui/ScreenContent", () => ({
   ScreenContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
-vi.mock("../../components/ui/Sheet", () => ({
-  Sheet: ({
-    children,
-    title,
-    onClose,
-  }: {
-    children?: ReactNode;
-    title: string;
-    onClose: () => void;
-  }) => (
-    <div data-sheet="true">
-      <h1>{title}</h1>
-      <button onClick={onClose}>Close sheet</button>
-      {children}
-    </div>
-  ),
-}));
 vi.mock("../../components/ui/SheetHeader", () => ({
   SheetHeader: ({ title, onClose }: { title: string; onClose: () => void }) => (
     <header>
@@ -81,7 +64,7 @@ vi.mock("../skills/SkillsManagerView", () => ({
   ),
 }));
 
-import { SkillsRouteScreen, ThreadActivePromptsSheet } from "./ThreadActivePromptsSheet";
+import { SkillsRouteScreen } from "./ThreadActivePromptsSheet";
 import { useThreadActivePromptsControl } from "./useThreadActivePromptsMenu";
 
 const environmentId = EnvironmentId.make("env-1");
@@ -142,7 +125,7 @@ describe("useThreadActivePromptsControl", () => {
     } as unknown as EnvironmentThreadShell;
 
     function Probe(props: Parameters<typeof useThreadActivePromptsControl>[0]) {
-      const { action, sheet } = useThreadActivePromptsControl(props);
+      const action = useThreadActivePromptsControl(props);
       return (
         <div>
           {action ? (
@@ -150,7 +133,6 @@ describe("useThreadActivePromptsControl", () => {
               {action.accessibilityLabel}
             </button>
           ) : null}
-          {sheet}
         </div>
       );
     }
@@ -276,13 +258,14 @@ describe("useThreadActivePromptsControl", () => {
   });
 });
 
-describe("SkillsRouteScreen and ThreadActivePromptsSheet", () => {
+describe("SkillsRouteScreen", () => {
   it("forwards explicit launch context even without a saved shell and wires close + Labs actions", () => {
     mocks.goBack.mockReset();
     mocks.openSettings.mockReset();
     mocks.useSkillsManager.mockReset().mockReturnValue({
       adapter: {},
       snapshot: skillsManagerFixture.draft,
+      visibility: "visible",
       setCreateSheetOpen: vi.fn(),
     });
     mocks.environments = [{ environmentId }];
@@ -324,18 +307,5 @@ describe("SkillsRouteScreen and ThreadActivePromptsSheet", () => {
     expect(mocks.goBack).toHaveBeenCalledTimes(1);
     act(() => buttons.find((b) => b.textContent === "Open Labs")!.click());
     expect(mocks.openSettings).toHaveBeenCalledWith(expect.anything(), "SettingsLabs");
-
-    const onClose = vi.fn();
-    using sheetScreen = renderTree(
-      <ThreadActivePromptsSheet
-        environmentId={environmentId}
-        projectId={projectId}
-        initialScope="project"
-        onClose={onClose}
-      />,
-    );
-    const sheetButtons = [...sheetScreen.container.querySelectorAll("button")];
-    act(() => sheetButtons.find((b) => b.textContent === "Close sheet")!.click());
-    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
