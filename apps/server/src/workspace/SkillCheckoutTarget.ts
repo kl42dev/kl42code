@@ -89,10 +89,13 @@ function splitSegments(value: string, path: Path.Path): Array<string> {
   return value.split(path.sep === "\\" ? /[\\/]+/u : /\/+/u).filter(Boolean);
 }
 
+const isContainedRelativePath = (path: Path.Path, relative: string) =>
+  relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+
 function persistedRelativeWithin(path: Path.Path, root: string, child: string): string | null {
   if (!path.isAbsolute(root) || !path.isAbsolute(child)) return null;
   const rel = path.relative(path.resolve(root), path.resolve(child));
-  return rel.startsWith("..") || path.isAbsolute(rel) ? null : rel;
+  return isContainedRelativePath(path, rel) ? rel : null;
 }
 
 // Covered by resolvePathBounded and the enclosing SkillCheckoutTarget spans.
@@ -423,10 +426,7 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path) 
   ): Effect.fn.Return<boolean, "exhausted" | "unreadable"> {
     if (projectGit === null) return false;
     const projectSubdir = path.relative(projectGit.repoRoot, canonicalWorkspaceRoot);
-    const hasSubdir =
-      projectSubdir.length > 0 &&
-      !projectSubdir.startsWith("..") &&
-      !path.isAbsolute(projectSubdir);
+    const hasSubdir = projectSubdir.length > 0 && isContainedRelativePath(path, projectSubdir);
     const worktreesDir = path.join(projectGit.commonDir, "worktrees");
     const stat = yield* fileSystem.lstat(worktreesDir).pipe(Effect.result);
     if (stat._tag === "Failure") {

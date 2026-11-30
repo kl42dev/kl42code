@@ -986,6 +986,69 @@ it.layer(NodeServices.layer)("SkillCheckoutTarget", (it) => {
           }),
         );
         assert.deepStrictEqual(seenTargets, [realDir]);
+
+        const layout = path.join(root, "sibling-projects");
+        const project = path.join(layout, "..client");
+        const task = path.join(root, "task-leading-dot");
+        const projectPlacement = path.join(task, "..client");
+        const trackedPlacement = path.join(task, "tracked");
+        yield* fs.makeDirectory(project, { recursive: true });
+        yield* fs.makeDirectory(projectPlacement, { recursive: true });
+        const { repoDir: tracked } = yield* createGitWorktreeFixture({
+          root: layout,
+          repoName: "tracked",
+          worktreeName: "task-tracked",
+          worktreeDir: trackedPlacement,
+        });
+        const resolveTask = yield* makeResolveSkillCheckout.pipe(
+          Effect.provide(
+            taskFolderStoreWith([
+              {
+                root: task,
+                projectId: PROJECT_ID,
+                projectRoot: project,
+                anchor: layout,
+                projectPath: projectPlacement,
+                projectIsWorktree: false,
+                repositories: [
+                  { name: "tracked", repositoryPath: tracked, worktreePath: trackedPlacement },
+                ],
+              },
+            ]),
+          ),
+        );
+        const taskCheckout = yield* resolveTask({
+          projectId: PROJECT_ID,
+          workspaceRoot: project,
+          worktreePath: projectPlacement,
+        }).pipe(Effect.result);
+
+        const subdir = path.join(tracked, "..client");
+        const missing = path.join(root, "missing-leading-dot-worktree");
+        yield* fs.makeDirectory(subdir);
+        yield* createGitWorktreeFixture({
+          root: layout,
+          repoName: "tracked",
+          worktreeName: "removed-tracked",
+          worktreeDir: missing,
+          createWorktreeDir: false,
+          writeT3Marker: true,
+        });
+        const missingCheckout = yield* resolve({
+          projectId: PROJECT_ID,
+          workspaceRoot: subdir,
+          worktreePath: path.join(missing, "..client"),
+        }).pipe(Effect.result);
+
+        assert.deepStrictEqual(
+          [taskCheckout, missingCheckout].map((result) =>
+            result._tag === "Success" ? result.success : result.failure.reason,
+          ),
+          [
+            { kind: "worktree", cwd: projectPlacement },
+            { kind: "worktree-missing", registeredCwd: subdir },
+          ],
+        );
       }),
   );
 });
