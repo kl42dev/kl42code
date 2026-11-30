@@ -1,3 +1,4 @@
+import * as NodeChildProcess from "node:child_process";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ProjectId, type TaskFolder } from "@t3tools/contracts";
@@ -13,12 +14,28 @@ import {
   resolvePathBounded,
   SKILL_CHECKOUT_MAX_GIT_METADATA_BYTES,
   SKILL_CHECKOUT_MAX_PARENT_STEPS,
+  SKILL_CHECKOUT_MAX_PATH_SEGMENTS,
   SKILL_CHECKOUT_MAX_SYMLINK_STEPS,
   SKILL_CHECKOUT_MAX_WORKTREE_REGISTRATIONS,
   SKILL_TRACKED_FOLDERS_MAX,
   SkillCheckoutTargetError,
 } from "./SkillCheckoutTarget.ts";
 import { TaskFolderStore } from "./TaskFolderStore.ts";
+
+const runLocalGit = (cwd: string, args: ReadonlyArray<string>): string =>
+  NodeChildProcess.execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.test",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.test",
+    },
+  }).trim();
 
 const PROJECT_ID = ProjectId.make("project-a");
 const OTHER_PROJECT_ID = ProjectId.make("project-b");
@@ -497,9 +514,21 @@ it.layer(NodeServices.layer)("SkillCheckoutTarget", (it) => {
         const taskProject = path.join(taskRoot, "repo-a");
         const placedA = path.join(taskRoot, "lib-a");
         const escapedB = path.join(taskRoot, "lib-b-link");
-        for (const dir of [repoDir, trackedA, trackedB, outsideEscape, taskProject, placedA]) {
+        for (const dir of [trackedB, outsideEscape]) {
           yield* fs.makeDirectory(dir, { recursive: true });
         }
+        yield* createGitWorktreeFixture({
+          root,
+          repoName: "repo-a",
+          worktreeName: "wt-repo-a",
+          worktreeDir: taskProject,
+        });
+        yield* createGitWorktreeFixture({
+          root,
+          repoName: "lib-a",
+          worktreeName: "wt-lib-a",
+          worktreeDir: placedA,
+        });
         yield* fs.symlink(outsideEscape, escapedB);
 
         const taskFolder: TaskFolder = {
@@ -551,6 +580,411 @@ it.layer(NodeServices.layer)("SkillCheckoutTarget", (it) => {
           );
           assert.isFalse(resolvedMissing.traversedLeafSymlink);
         }
+      }),
+  );
+
+  it.effect(
+    "P1-2: rejects replaced Git task-folder checkout, repointed task symlink, and plain task replaced by foreign repo",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-target-p1-2-" }),
+        );
+
+        // 1) Recorded Git worktree task folder (projectIsWorktree: true) replaced by an ordinary directory.
+        const gitRepo = path.join(root, "repo-git");
+        yield* fs.makeDirectory(path.join(gitRepo, ".git", "worktrees"), { recursive: true });
+        const replacedTaskRoot = path.join(root, "task-replaced");
+        const replacedProjectPath = path.join(replacedTaskRoot, "repo-git");
+        yield* fs.makeDirectory(replacedProjectPath, { recursive: true });
+        const replacedGitTaskFolder: TaskFolder = {
+          root: replacedTaskRoot,
+          projectId: PROJECT_ID,
+          projectRoot: gitRepo,
+          anchor: root,
+          projectPath: replacedProjectPath,
+          projectIsWorktree: true,
+          repositories: [],
+        };
+
+        // 2) Recorded task folder whose projectPath was repointed by a symlink outside taskFolder.root.
+        const outsideDir = path.join(root, "outside-target");
+        yield* fs.makeDirectory(outsideDir, { recursive: true });
+        const repointedTaskRoot = path.join(root, "task-repointed");
+        const repointedProjectPath = path.join(repointedTaskRoot, "repo-plain");
+        const plainProject = path.join(root, "repo-plain");
+        yield* fs.makeDirectory(repointedTaskRoot, { recursive: true });
+        yield* fs.makeDirectory(plainProject, { recursive: true });
+        yield* fs.symlink(outsideDir, repointedProjectPath);
+        const repointedTaskFolder: TaskFolder = {
+          root: repointedTaskRoot,
+          projectId: PROJECT_ID,
+          projectRoot: plainProject,
+          anchor: root,
+          projectPath: repointedProjectPath,
+          projectIsWorktree: false,
+          repositories: [],
+        };
+
+        // 3) Plain multi-repo task folder whose projectPath was replaced by a foreign Git repo.
+        const foreignRepoTaskRoot = path.join(root, "task-foreign-repo");
+        const foreignRepoProjectPath = path.join(foreignRepoTaskRoot, "repo-plain");
+        yield* fs.makeDirectory(path.join(foreignRepoProjectPath, ".git"), { recursive: true });
+        const foreignRepoTaskFolder: TaskFolder = {
+          root: foreignRepoTaskRoot,
+          projectId: PROJECT_ID,
+          projectRoot: plainProject,
+          anchor: root,
+          projectPath: foreignRepoProjectPath,
+          projectIsWorktree: false,
+          repositories: [],
+        };
+
+        // 4) Plain multi-repo task folder whose recorded repo worktrees were replaced by plain dirs,
+        //    vs one with a genuine live Git worktree placement.
+        const trackedRepo = path.join(root, "tracked-repo");
+        const validMultiTaskRoot = path.join(root, "task-multi-valid");
+        const validMultiProjectPath = path.join(validMultiTaskRoot, "repo-plain");
+        const validTrackedPlacement = path.join(validMultiTaskRoot, "tracked-repo");
+        yield* fs.makeDirectory(validMultiProjectPath, { recursive: true });
+        yield* createGitWorktreeFixture({
+          root,
+          repoName: "tracked-repo",
+          worktreeName: "wt-tracked",
+          worktreeDir: validTrackedPlacement,
+        });
+        const validMultiTaskFolder: TaskFolder = {
+          root: validMultiTaskRoot,
+          projectId: PROJECT_ID,
+          projectRoot: plainProject,
+          anchor: root,
+          projectPath: validMultiProjectPath,
+          projectIsWorktree: false,
+          repositories: [
+            {
+              name: "tracked-repo",
+              repositoryPath: trackedRepo,
+              worktreePath: validTrackedPlacement,
+            },
+          ],
+        };
+
+        const replacedMultiTaskRoot = path.join(root, "task-multi-replaced");
+        const replacedMultiProjectPath = path.join(replacedMultiTaskRoot, "repo-plain");
+        const replacedTrackedPlacement = path.join(replacedMultiTaskRoot, "tracked-repo");
+        yield* fs.makeDirectory(replacedMultiProjectPath, { recursive: true });
+        yield* fs.makeDirectory(replacedTrackedPlacement, { recursive: true });
+        const replacedMultiTaskFolder: TaskFolder = {
+          root: replacedMultiTaskRoot,
+          projectId: PROJECT_ID,
+          projectRoot: plainProject,
+          anchor: root,
+          projectPath: replacedMultiProjectPath,
+          projectIsWorktree: false,
+          repositories: [
+            {
+              name: "tracked-repo",
+              repositoryPath: trackedRepo,
+              worktreePath: replacedTrackedPlacement,
+            },
+          ],
+        };
+
+        const storeLayer = taskFolderStoreWith([
+          replacedGitTaskFolder,
+          repointedTaskFolder,
+          foreignRepoTaskFolder,
+          validMultiTaskFolder,
+          replacedMultiTaskFolder,
+        ]);
+        const resolve = yield* makeResolveSkillCheckout.pipe(Effect.provide(storeLayer));
+
+        assert.strictEqual(
+          (yield* Effect.flip(
+            resolve({
+              projectId: PROJECT_ID,
+              workspaceRoot: gitRepo,
+              worktreePath: replacedProjectPath,
+            }),
+          )).reason,
+          "unverified",
+        );
+
+        assert.strictEqual(
+          (yield* Effect.flip(
+            resolve({
+              projectId: PROJECT_ID,
+              workspaceRoot: plainProject,
+              worktreePath: repointedProjectPath,
+            }),
+          )).reason,
+          "unverified",
+        );
+
+        assert.strictEqual(
+          (yield* Effect.flip(
+            resolve({
+              projectId: PROJECT_ID,
+              workspaceRoot: plainProject,
+              worktreePath: foreignRepoProjectPath,
+            }),
+          )).reason,
+          "wrong-project",
+        );
+
+        assert.deepStrictEqual(
+          yield* resolve({
+            projectId: PROJECT_ID,
+            workspaceRoot: plainProject,
+            worktreePath: validMultiProjectPath,
+          }),
+          { kind: "worktree", cwd: validMultiProjectPath },
+        );
+
+        assert.strictEqual(
+          (yield* Effect.flip(
+            resolve({
+              projectId: PROJECT_ID,
+              workspaceRoot: plainProject,
+              worktreePath: replacedMultiProjectPath,
+            }),
+          )).reason,
+          "unverified",
+        );
+
+        // Tracked-folder helper must also refuse a replaced plain directory at a recorded Git placement.
+        const resolveTracked = yield* makeResolveSkillTrackedFolders.pipe(
+          Effect.provide(storeLayer),
+        );
+        const trackedFallback = yield* resolveTracked({
+          projectId: PROJECT_ID,
+          workspaceRoot: plainProject,
+          resolvedCheckout: { kind: "worktree", cwd: replacedMultiProjectPath },
+          worktreePath: replacedMultiProjectPath,
+          trackedFolders: [{ path: trackedRepo }],
+        });
+        assert.deepStrictEqual(trackedFallback.directories, [trackedRepo]);
+      }),
+  );
+
+  it.effect(
+    "P2-2: real Git subdirectory, nested .git directory, bare common dir, and hardened missing registrations",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-target-p2-2-" }),
+        );
+        const resolve = yield* makeResolveSkillCheckout.pipe(Effect.provide(emptyTaskFolderStore));
+
+        // 1) Real local Git repo with a registered subdirectory + linked worktree + nested .git directory.
+        const monoRepo = path.join(root, "mono");
+        const monoSubdir = path.join(monoRepo, "packages", "app");
+        yield* fs.makeDirectory(monoSubdir, { recursive: true });
+        runLocalGit(monoRepo, ["init", "-b", "main"]);
+        yield* fs.writeFileString(path.join(monoSubdir, "README.md"), "app\n");
+        runLocalGit(monoRepo, ["add", "."]);
+        runLocalGit(monoRepo, ["commit", "-m", "init"]);
+
+        const linkedWt = path.join(root, "mono-wt");
+        runLocalGit(monoRepo, ["worktree", "add", "-b", "feature", linkedWt, "HEAD"]);
+        const linkedSubdir = path.join(linkedWt, "packages", "app");
+
+        // Clean matching subdirectory resolves to worktree.
+        assert.deepStrictEqual(
+          yield* resolve({
+            projectId: PROJECT_ID,
+            workspaceRoot: monoSubdir,
+            worktreePath: linkedSubdir,
+          }),
+          { kind: "worktree", cwd: linkedSubdir },
+        );
+
+        // Turn the linked subdirectory into a separate nested repo with a .git directory -> wrong-project!
+        runLocalGit(linkedSubdir, ["init", "-b", "main"]);
+        assert.strictEqual(
+          (yield* Effect.flip(
+            resolve({
+              projectId: PROJECT_ID,
+              workspaceRoot: monoSubdir,
+              worktreePath: linkedSubdir,
+            }),
+          )).reason,
+          "wrong-project",
+        );
+
+        // 2) Real local bare repository + linked worktree -> resolves to worktree.
+        const bareRepo = path.join(root, "bare.git");
+        yield* fs.makeDirectory(bareRepo, { recursive: true });
+        runLocalGit(bareRepo, ["init", "--bare", "-b", "main"]);
+        runLocalGit(monoRepo, ["push", bareRepo, "main"]);
+        const bareWt = path.join(root, "bare-wt");
+        runLocalGit(bareRepo, ["worktree", "add", bareWt, "main"]);
+        assert.deepStrictEqual(
+          yield* resolve({
+            projectId: PROJECT_ID,
+            workspaceRoot: bareRepo,
+            worktreePath: bareWt,
+          }),
+          { kind: "worktree", cwd: bareWt },
+        );
+
+        // 3) Hardened missing registration checks:
+        //    (a) bad gitdir basename (not .git)
+        //    (b) bad commondir pointing elsewhere
+        //    (c) symlinked worktrees registrations directory
+        const badMissingRepo = path.join(root, "repo-bad-missing");
+        const otherDir = path.join(root, "other-common");
+        yield* fs.makeDirectory(otherDir, { recursive: true });
+        const badBasenameWt = path.join(root, "wt-bad-basename");
+        const badCommonWt = path.join(root, "wt-bad-common");
+
+        const regA = path.join(badMissingRepo, ".git", "worktrees", "reg-a");
+        yield* fs.makeDirectory(regA, { recursive: true });
+        yield* fs.writeFileString(path.join(regA, "commondir"), "../..\n");
+        yield* fs.writeFileString(
+          path.join(regA, "gitdir"),
+          `${path.join(badBasenameWt, "not-git")}\n`,
+        );
+        yield* fs.writeFileString(path.join(regA, T3_WORKTREE_MARKER), "t3\n");
+
+        const regB = path.join(badMissingRepo, ".git", "worktrees", "reg-b");
+        yield* fs.makeDirectory(regB, { recursive: true });
+        yield* fs.writeFileString(path.join(regB, "commondir"), `${otherDir}\n`);
+        yield* fs.writeFileString(path.join(regB, "gitdir"), `${path.join(badCommonWt, ".git")}\n`);
+        yield* fs.writeFileString(path.join(regB, T3_WORKTREE_MARKER), "t3\n");
+
+        assert.strictEqual(
+          (yield* Effect.flip(
+            resolve({
+              projectId: PROJECT_ID,
+              workspaceRoot: badMissingRepo,
+              worktreePath: badBasenameWt,
+            }),
+          )).reason,
+          "unverified",
+        );
+        assert.strictEqual(
+          (yield* Effect.flip(
+            resolve({
+              projectId: PROJECT_ID,
+              workspaceRoot: badMissingRepo,
+              worktreePath: badCommonWt,
+            }),
+          )).reason,
+          "unverified",
+        );
+
+        const symlinkRegRepo = path.join(root, "repo-symlink-worktrees");
+        const externalRegs = path.join(root, "external-worktrees");
+        const symlinkMissingWt = path.join(root, "wt-symlink-reg");
+        yield* fs.makeDirectory(path.join(symlinkRegRepo, ".git"), { recursive: true });
+        yield* fs.makeDirectory(path.join(externalRegs, "wt-ext"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(externalRegs, "wt-ext", "commondir"),
+          `${path.join(symlinkRegRepo, ".git")}\n`,
+        );
+        yield* fs.writeFileString(
+          path.join(externalRegs, "wt-ext", "gitdir"),
+          `${path.join(symlinkMissingWt, ".git")}\n`,
+        );
+        yield* fs.writeFileString(path.join(externalRegs, "wt-ext", T3_WORKTREE_MARKER), "t3\n");
+        yield* fs.symlink(externalRegs, path.join(symlinkRegRepo, ".git", "worktrees"));
+
+        assert.strictEqual(
+          (yield* Effect.flip(
+            resolve({
+              projectId: PROJECT_ID,
+              workspaceRoot: symlinkRegRepo,
+              worktreePath: symlinkMissingWt,
+            }),
+          )).reason,
+          "unverified",
+        );
+      }),
+  );
+
+  it.effect(
+    "P2-3: preserves POSIX backslash filenames, bounds existing path depth, and passes canonical bounded paths to TaskFolderStore",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-target-p2-3-" }),
+        );
+
+        // 1) On POSIX, literal backslash in a directory name is NOT a path separator.
+        if (path.sep === "/") {
+          const backslashDir = path.join(root, "foo\\bar");
+          yield* fs.makeDirectory(backslashDir, { recursive: true });
+          const resolve = yield* makeResolveSkillCheckout.pipe(
+            Effect.provide(emptyTaskFolderStore),
+          );
+          assert.deepStrictEqual(
+            yield* resolve({
+              projectId: PROJECT_ID,
+              workspaceRoot: backslashDir,
+              worktreePath: null,
+            }),
+            { kind: "registered", cwd: backslashDir },
+          );
+        }
+
+        // 2) An existing directory deeper than the path segment cap fails as exhausted/unverified
+        //    without calling TaskFolderStore.findContaining.
+        let deepExisting = root;
+        for (let i = 0; i < SKILL_CHECKOUT_MAX_PATH_SEGMENTS + 6; i += 1) {
+          deepExisting = path.join(deepExisting, `s${i}`);
+        }
+        yield* fs.makeDirectory(deepExisting, { recursive: true });
+
+        const seenTargets: Array<string> = [];
+        const spyStore = Layer.succeed(
+          TaskFolderStore,
+          TaskFolderStore.of({
+            findContaining: (target) =>
+              Effect.sync(() => {
+                seenTargets.push(target);
+                return null;
+              }),
+            list: Effect.succeed([]),
+            put: () => Effect.void,
+            remove: () => Effect.void,
+          }),
+        );
+        const repoDir = path.join(root, "repo-a");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        const resolve = yield* makeResolveSkillCheckout.pipe(Effect.provide(spyStore));
+
+        assert.strictEqual(
+          (yield* Effect.flip(
+            resolve({
+              projectId: PROJECT_ID,
+              workspaceRoot: repoDir,
+              worktreePath: deepExisting,
+            }),
+          )).reason,
+          "unverified",
+        );
+        assert.deepStrictEqual(seenTargets, []);
+
+        // 3) Symlinked worktreePath passes its already-canonicalized target to TaskFolderStore.findContaining.
+        const realDir = path.join(root, "real-wt");
+        const linkDir = path.join(root, "link-wt");
+        yield* fs.makeDirectory(realDir, { recursive: true });
+        yield* fs.symlink(realDir, linkDir);
+        yield* Effect.flip(
+          resolve({
+            projectId: PROJECT_ID,
+            workspaceRoot: repoDir,
+            worktreePath: linkDir,
+          }),
+        );
+        assert.deepStrictEqual(seenTargets, [realDir]);
       }),
   );
 });
