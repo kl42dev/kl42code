@@ -530,6 +530,14 @@ describe("canonicalizePiDurableHttpsBase", () => {
     { label: "empty '//' mid-path", raw: "https://example.com/v1//v2" },
     { label: "empty host after scheme", raw: "https://" },
     { label: "invalid port", raw: "https://example.com:99999/v1" },
+    {
+      label: "canonical length 513 after Unicode expansion",
+      raw: `https://example.com/${"é".repeat(82)}a`,
+    },
+    {
+      label: "canonical length 620 after Unicode expansion",
+      raw: `https://example.com/${"é".repeat(100)}`,
+    },
   ])("rejects $label", ({ raw }) => {
     const result = canonicalizePiDurableHttpsBase(raw);
     expect(result.ok).toBe(false);
@@ -595,6 +603,11 @@ describe("canonicalizePiDurableHttpsBase", () => {
       label: "accepts exact 512-character HTTPS URL",
       raw: `https://example.com/${"a".repeat(492)}`,
       expected: `https://example.com/${"a".repeat(492)}`,
+    },
+    {
+      label: "accepts exact 512-unit canonical URL after Unicode expansion",
+      raw: `https://example.com/${"é".repeat(82)}`,
+      expected: `https://example.com/${"%C3%A9".repeat(82)}`,
     },
   ])("canonicalizes $label", ({ raw, expected }) => {
     expect(canonicalizePiDurableHttpsBase(raw)).toEqual({
