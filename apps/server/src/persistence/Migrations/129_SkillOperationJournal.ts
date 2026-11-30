@@ -8,7 +8,8 @@ export default Effect.gen(function* () {
     CREATE TABLE skill_operations (
       op_id TEXT PRIMARY KEY NOT NULL
         CHECK (length(op_id) = 32 AND op_id NOT GLOB '*[^a-f0-9]*'),
-      issuer_session_id TEXT NOT NULL,
+      issuer_session_id TEXT NOT NULL
+        CHECK (length(trim(issuer_session_id, char(9, 10, 11, 12, 13, 32))) > 0 AND instr(issuer_session_id, char(0)) = 0),
       request_id TEXT NOT NULL CHECK (length(request_id) BETWEEN 1 AND 128),
       target_identity TEXT NOT NULL CHECK (length(target_identity) BETWEEN 1 AND 1024),
       operation_kind TEXT NOT NULL CHECK (operation_kind IN (
@@ -16,7 +17,7 @@ export default Effect.gen(function* () {
         'setup', 'add-to-library', 'move', 'move-into-library', 'remove-local-revision', 'apply-migration'
       )),
       schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
-      status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'conflict', 'partial', 'repair-required')),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'conflict', 'partial', 'repair-required', 'retired')),
       precondition_digest TEXT NOT NULL,
       plan_json TEXT NOT NULL CHECK (json_valid(plan_json)),
       preimage_ref TEXT CHECK (preimage_ref = op_id),
@@ -36,8 +37,6 @@ export default Effect.gen(function* () {
       expected_preimage TEXT NOT NULL CHECK (json_valid(expected_preimage)),
       expected_postimage TEXT NOT NULL,
       state TEXT NOT NULL CHECK (state IN ('pending', 'done')),
-      outcome TEXT CHECK (outcome IN ('applied', 'conflict', 'partial', 'repair-required')),
-      CHECK ((state = 'pending') = (outcome IS NULL)),
       PRIMARY KEY (op_id, ordinal)
     )
   `;
@@ -50,6 +49,6 @@ export default Effect.gen(function* () {
   yield* sql`
     CREATE INDEX skill_operations_finished_at_idx
     ON skill_operations (finished_at DESC, op_id DESC)
-    WHERE status IN ('applied', 'conflict', 'partial')
+    WHERE status IN ('applied', 'conflict', 'partial', 'retired')
   `;
 });

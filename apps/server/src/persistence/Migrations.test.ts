@@ -145,6 +145,16 @@ describe("runMigrations", () => {
               yield* sql`SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'skill_%' ORDER BY name`,
               [{ name: "skill_operation_steps" }, { name: "skill_operations" }],
             );
+            if (!restart) {
+              const invalidIssuer = yield* Effect.exit(sql`
+                INSERT INTO skill_operations (
+                  op_id, issuer_session_id, request_id, target_identity, operation_kind,
+                  schema_version, status, precondition_digest, plan_json, reserved_bytes, created_at
+                ) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', char(9), 'req', 'target',
+                  'update', 1, 'pending', 'fixture', '{}', 0, 0)
+              `);
+              assert.isTrue(Exit.isFailure(invalidIssuer));
+            }
             if (restart) {
               assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 128 }), []);
               assert.deepStrictEqual(yield* history, migrationManifest);

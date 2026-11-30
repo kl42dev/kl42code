@@ -6,7 +6,9 @@ import {
   SkillOperationTargetIdentity,
 } from "@t3tools/contracts/skillOperations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -69,7 +71,7 @@ const fixture = Effect.fn("SkillOperationJournal.testFixture")(function* (
       Effect.provideService(FileSystem.FileSystem, fileSystem),
     );
   const root = path.join(stateDir, "library", "undo", "v1");
-  return { fs, path, root, stateDir, use };
+  return { dbPath, fs, path, root, stateDir, use };
 });
 
 const { SkillOperationJournal } = Journal;
@@ -107,7 +109,7 @@ it.effect.each([
           const { operation } = yield* write(journal.reserve(prepared));
           for (const [ordinal, step] of threeSteps.entries()) {
             yield* write(writeVisible(paths[ordinal]!, step.postimage));
-            yield* write(journal.markStepDone(operation.opId, ordinal, "applied"));
+            yield* write(journal.markStepDone(operation.opId, ordinal));
           }
           yield* write(journal.finish(operation.opId, "applied"));
           yield* write(Effect.void);
@@ -146,7 +148,8 @@ it.effect.each([
               Math.floor((cut - 1) / 2),
             );
             assert.deepEqual(
-              (yield* journal.readUndo(recovery.operation.opId, "continuation")).preimages,
+              (yield* journal.readUndo(recovery.operation.opId, "filesystem", "continuation"))
+                .preimages,
               [payload, payload, payload],
             );
           } else {
@@ -262,7 +265,7 @@ it.effect("only the issuing session's request key replays its existing operation
           const prepared = input();
           const first = yield* journal.reserve(prepared);
           assert.equal(first.kind, "reserved");
-          const retry = yield* journal.reserve(input("request", "/different"));
+          const retry = yield* journal.reserve(prepared);
           assert.equal(retry.kind, "existing");
           assert.equal(retry.operation.opId, first.operation.opId);
           yield* journal.finish(first.operation.opId, "conflict");
@@ -273,14 +276,17 @@ it.effect("only the issuing session's request key replays its existing operation
           assert.equal(other.kind, "reserved");
           assert.notEqual(other.operation.opId, first.operation.opId);
 
-          const hidden = yield* journal.listHistory(false);
+          const hidden = yield* journal.listHistory({ includePaths: false });
           assert.sameMembers(
             hidden.map(({ opId }) => opId),
             [first.operation.opId, other.operation.opId],
           );
           assert.notInclude(JSON.stringify(hidden), "private");
           assert.notInclude(JSON.stringify(hidden), "session-a");
-          assert.include(JSON.stringify(yield* journal.listHistory(true)), "/private/target");
+          assert.include(
+            JSON.stringify(yield* journal.listHistory({ includePaths: true })),
+            "/private/target",
+          );
         }),
       ),
     );
@@ -315,7 +321,7 @@ it.effect("step and finish markers can commit with the caller's SQLite writes", 
         const prepared = input();
         const { operation } = yield* journal.reserve(prepared);
         assert.propertyVal(
-          yield* journal.markStepDone(operation.opId, 1, "applied").pipe(Effect.flip),
+          yield* journal.markStepDone(operation.opId, 1).pipe(Effect.flip),
           "reason",
           "invalid-transition",
         );
@@ -328,20 +334,21 @@ it.effect("step and finish markers can commit with the caller's SQLite writes", 
         yield* sql`CREATE TABLE fixture_placement (id TEXT PRIMARY KEY)`;
         const publish = Effect.gen(function* () {
           yield* sql`INSERT INTO fixture_placement VALUES ('placement')`;
-          yield* journal.markStepDone(operation.opId, 0, "applied");
+          yield* journal.markStepDone(operation.opId, 0);
           yield* journal.finish(operation.opId, "partial");
         });
-        const rolledBack = yield* sql
-          .withTransaction(publish.pipe(Effect.andThen(Effect.fail("caller aborted"))))
-          .pipe(Effect.flip);
+        const durable = NodeSqliteClient.withDurableTransaction(sql);
+        const rolledBack = yield* durable(
+          publish.pipe(Effect.andThen(Effect.fail("caller aborted"))),
+        ).pipe(Effect.flip);
         assert.equal(rolledBack, "caller aborted");
         assert.deepEqual(yield* sql`SELECT id FROM fixture_placement`, []);
         const pending = yield* journal.findByRequest(prepared.issuerSessionId, prepared.requestId);
         assert.equal(pending?.status, "pending");
         assert.equal(pending?.steps[0]?.state, "pending");
-        yield* sql.withTransaction(publish);
+        yield* durable(publish);
         assert.deepEqual(yield* sql`SELECT id FROM fixture_placement`, [{ id: "placement" }]);
-        const { operation: done } = yield* journal.readUndo(operation.opId);
+        const { operation: done } = yield* journal.readUndo(operation.opId, "filesystem");
         assert.equal(done.status, "partial");
         assert.equal(done.steps[0]?.state, "done");
       }),
@@ -419,7 +426,7 @@ it.effect(
               });
               yield* journal.finish(operation.opId, "conflict");
             }
-            assert.lengthOf(yield* journal.listHistory(false), 102);
+            assert.lengthOf(yield* journal.listHistory({ includePaths: false }), 102);
             assert.isUndefined(
               yield* journal.findByRequest(old.operation.issuerSessionId, old.operation.requestId),
             );
@@ -431,7 +438,7 @@ it.effect(
               repair.operation.opId,
             ]);
             assert.isTrue(yield* fs.exists(path.join(root, repair.operation.opId, "0.bin")));
-            assert.lengthOf(yield* journal.listHistory(false), 2);
+            assert.lengthOf(yield* journal.listHistory({ includePaths: false }), 2);
           }),
         ),
       );
@@ -468,7 +475,7 @@ it.effect("a reservation makes room by evicting completed bytes before its undo 
       `,
           [{ count: 0 }],
         );
-        assert.lengthOf(yield* journal.listHistory(false), 16);
+        assert.lengthOf(yield* journal.listHistory({ includePaths: false }), 16);
       }),
     );
   }).pipe(Effect.provide(setup)),
@@ -485,7 +492,7 @@ it.effect.each(["missing store", "changed hash"] as const)(
           Effect.gen(function* () {
             const { operation } = yield* journal.reserve(prepared);
             for (const ordinal of [0, 1, 2]) {
-              yield* journal.markStepDone(operation.opId, ordinal, "applied");
+              yield* journal.markStepDone(operation.opId, ordinal);
             }
             yield* journal.finish(operation.opId, "applied");
 
@@ -493,7 +500,7 @@ it.effect.each(["missing store", "changed hash"] as const)(
             const file = path.join(directory, "0.bin");
             assert.equal((yield* fs.stat(directory)).mode & 0o777, 0o700);
             assert.equal((yield* fs.stat(file)).mode & 0o777, 0o600);
-            assert.deepEqual((yield* journal.readUndo(operation.opId)).preimages, [
+            assert.deepEqual((yield* journal.readUndo(operation.opId, "filesystem")).preimages, [
               payload,
               payload,
               payload,
@@ -515,11 +522,11 @@ it.effect.each(["missing store", "changed hash"] as const)(
               [],
             );
             assert.deepEqual(
-              (yield* journal.listHistory(false)).map((record) => record.opId),
+              (yield* journal.listHistory({ includePaths: false })).map((record) => record.opId),
               [opId],
             );
             assert.propertyVal(
-              yield* journal.readUndo(opId).pipe(Effect.flip),
+              yield* journal.readUndo(opId, "filesystem").pipe(Effect.flip),
               "reason",
               "undo-unavailable",
             );
@@ -555,15 +562,242 @@ it.effect.each([
   }).pipe(Effect.provide(setup)),
 );
 
-it.effect("requires a connection that syncs every journal commit", () =>
+it.effect("undo writes leave SQLite available for another writer", () =>
+  Effect.gen(function* () {
+    const { dbPath, fs, use: open } = yield* fixture();
+    const entered = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const fileSystem = FileSystem.make({
+      ...fs,
+      open: (target, options) =>
+        options?.flag === "wx"
+          ? Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(resume)),
+              Effect.andThen(fs.open(target, options)),
+            )
+          : fs.open(target, options),
+    });
+    const reservation = yield* open(
+      SkillOperationJournal.use((journal) => journal.reserve(input())),
+      fileSystem,
+    ).pipe(Effect.forkScoped);
+    yield* Deferred.await(entered);
+    const ordinary = yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql.withTransaction(sql`CREATE TABLE fixture_ordinary (id INTEGER)`);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })), Effect.exit);
+    yield* Deferred.succeed(resume, undefined);
+    yield* Fiber.join(reservation);
+    assert.isTrue(Exit.isSuccess(ordinary), String(ordinary));
+  }).pipe(Effect.provide(setup)),
+);
+
+it.effect("reserves on the ordinary NORMAL SQLite writer", () =>
   Effect.gen(function* () {
     const { use: open } = yield* fixture(false, "NORMAL");
-    assert.propertyVal(
-      yield* open(SkillOperationJournal.use((journal) => journal.listHistory(false))).pipe(
-        Effect.flip,
-      ),
-      "reason",
-      "durability-required",
+    const { kind } = yield* open(SkillOperationJournal.use((journal) => journal.reserve(input())));
+    assert.equal(kind, "reserved");
+  }).pipe(Effect.provide(setup)),
+);
+
+it.effect.each([1999, 2000])(
+  "finish retains its receipt when 100 rows finished at 2000 and now is %s",
+  (now) =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const journal = yield* SkillOperationJournal;
+          const prepared = input();
+          const { operation } = yield* journal.reserve(prepared);
+          yield* sql`
+        WITH RECURSIVE entries(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM entries WHERE i < 100)
+        INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+          operation_kind, schema_version, status, precondition_digest, plan_json, reserved_bytes, created_at, finished_at)
+        SELECT replace(printf('%032d', i), '0', 'f'), 'fixture', 'seed:' || i, 'target:' || i,
+          'update', 1, 'conflict', 'fixture', '{}', 0, 0, 2000 FROM entries
+      `;
+          for (const step of operation.steps)
+            yield* journal.markStepDone(operation.opId, step.ordinal);
+          yield* TestClock.setTime(now);
+          yield* journal.finish(operation.opId, "applied");
+          assert.equal(
+            (yield* journal.findByRequest(prepared.issuerSessionId, prepared.requestId))?.opId,
+            operation.opId,
+          );
+          assert.equal((yield* journal.reserve(prepared)).kind, "existing");
+          assert.deepEqual(yield* sql`SELECT COUNT(*) AS count FROM skill_operations`, [
+            { count: 100 },
+          ]);
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect("records a durable step without a separate outcome", () =>
+  Effect.gen(function* () {
+    const { use: open } = yield* fixture();
+    yield* open(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const journal = yield* SkillOperationJournal;
+        const prepared = input();
+        const { operation } = yield* journal.reserve(prepared);
+        assert.deepEqual(
+          yield* sql`SELECT name FROM pragma_table_info('skill_operation_steps') WHERE name = 'outcome'`,
+          [],
+        );
+        yield* journal.markStepDone(operation.opId, 0);
+        yield* journal.finish(operation.opId, "partial");
+        const found = yield* journal.findByRequest(prepared.issuerSessionId, prepared.requestId);
+        assert.deepEqual(
+          found?.steps.map((step) => step.state),
+          ["done", "pending", "pending"],
+        );
+      }),
     );
   }).pipe(Effect.provide(setup)),
+);
+
+it.effect("a wrong Undo class touches no undo file", () =>
+  Effect.gen(function* () {
+    const { fs, use: open } = yield* fixture();
+    let touches = 0;
+    const store = FileSystem.make({
+      ...fs,
+      stat: (file) =>
+        Effect.sync(() => {
+          touches++;
+        }).pipe(Effect.andThen(fs.stat(file))),
+      readFile: (file) =>
+        Effect.sync(() => {
+          touches++;
+        }).pipe(Effect.andThen(fs.readFile(file))),
+    });
+    yield* open(
+      SkillOperationJournal.use((journal) =>
+        Effect.gen(function* () {
+          const { operation } = yield* journal.reserve(input());
+          for (const step of operation.steps)
+            yield* journal.markStepDone(operation.opId, step.ordinal);
+          yield* journal.finish(operation.opId, "applied");
+          const denied = yield* Effect.exit(journal.readUndo(operation.opId, "library"));
+          assert.equal(touches, 0);
+          assert.isTrue(Exit.isFailure(denied));
+        }),
+      ),
+      store,
+    );
+  }).pipe(Effect.provide(setup)),
+);
+
+it.effect("inspects and retires repair while releasing its target and capacity", () =>
+  Effect.gen(function* () {
+    const { fs, path, root, use: open } = yield* fixture();
+    yield* open(
+      SkillOperationJournal.use((journal) =>
+        Effect.gen(function* () {
+          const { operation } = yield* journal.reserve(input());
+          yield* journal.classifyOnStart(() => Effect.succeed(null));
+          const hidden = yield* journal.findById(operation.opId, { includePaths: false });
+          assert.equal(hidden?.operationClass, "filesystem");
+          assert.equal(hidden?.status, "repair-required");
+          assert.notInclude(JSON.stringify(hidden), "private");
+          const detail = yield* journal.findById(operation.opId, { includePaths: true });
+          assert.equal(detail?.targetIdentity, operation.targetIdentity);
+          assert.deepEqual(
+            detail?.details?.steps.map((step) => step.preimage),
+            operation.steps.map((step) => step.preimage),
+          );
+          assert.deepEqual(
+            (yield* journal.readUndo(operation.opId, "filesystem", "repair")).preimages,
+            [payload, payload, payload],
+          );
+          const sql = yield* SqlClient.SqlClient;
+          const rolledBack = yield* NodeSqliteClient.withDurableTransaction(sql)(
+            journal
+              .retireRepair(operation.opId)
+              .pipe(Effect.andThen(Effect.fail("rollback repair"))),
+          ).pipe(Effect.flip);
+          assert.equal(rolledBack, "rollback repair");
+          const directory = path.join(root, operation.opId);
+          assert.isTrue(yield* fs.exists(directory));
+          yield* journal.retireRepair(operation.opId);
+          const retired = yield* journal.findById(operation.opId, { includePaths: true });
+          assert.equal(retired?.status, "retired");
+          assert.equal(retired?.details?.reservedBytes, 0);
+          assert.isFalse(yield* fs.exists(directory));
+          yield* fs.makeDirectory(directory);
+          assert.equal((yield* journal.reserve(input("next"))).kind, "reserved");
+          assert.isTrue(yield* fs.exists(directory));
+          yield* journal.classifyOnStart(() => Effect.succeed(null));
+          assert.isFalse(yield* fs.exists(directory));
+        }),
+      ),
+    );
+  }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "rejects an invalid issuer or changed replay without disclosing the retained operation",
+  () =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        SkillOperationJournal.use((journal) =>
+          Effect.gen(function* () {
+            const prepared = input();
+            assert.propertyVal(
+              yield* journal
+                .reserve({ ...prepared, issuerSessionId: "" as AuthSessionId })
+                .pipe(Effect.flip),
+              "reason",
+              "invalid-plan",
+            );
+            yield* journal.reserve(prepared);
+            for (const changed of [
+              { ...prepared, kind: "add-to-library" as const },
+              input("request", "/other"),
+              { ...prepared, preconditionDigest: "b".repeat(64) },
+            ]) {
+              assert.propertyVal(
+                yield* journal.reserve(changed).pipe(Effect.flip),
+                "reason",
+                "request-conflict",
+              );
+            }
+            const rows = yield* journal.listHistory({ includePaths: false });
+            assert.notInclude(JSON.stringify(rows), "private");
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect.each(["missing inverse", "done still at preimage", "no observation"] as const)(
+  "classifies %s as repair-required",
+  (caseName) =>
+    Effect.gen(function* () {
+      const { fs, path, root, use: open } = yield* fixture();
+      yield* open(
+        SkillOperationJournal.use((journal) =>
+          Effect.gen(function* () {
+            const { operation } = yield* journal.reserve(input());
+            const directory = path.join(root, operation.opId);
+            if (caseName === "done still at preimage")
+              yield* journal.markStepDone(operation.opId, 0);
+            if (caseName === "missing inverse") yield* fs.remove(path.join(directory, "0.bin"));
+            const observations =
+              caseName === "no observation"
+                ? null
+                : [caseName === "missing inverse" ? "after:0" : "before:0", "before:1", "before:2"];
+            assert.deepEqual(yield* journal.classifyOnStart(() => Effect.succeed(observations)), [
+              { kind: "repair-required", opId: operation.opId },
+            ]);
+            assert.isTrue(yield* fs.exists(path.join(directory, "1.bin")));
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(setup)),
 );

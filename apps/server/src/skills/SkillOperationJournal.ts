@@ -1,16 +1,19 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Persisted identifiers and file checksums use Node crypto.
 import * as NodeCrypto from "node:crypto";
-import type { AuthSessionId } from "@t3tools/contracts";
+import { AuthSessionId } from "@t3tools/contracts";
 import {
-  SkillOperationFinishedStatus,
+  type SkillOperationFinishedStatus,
   SkillOperationId,
   SkillOperationKind,
   SkillOperationRefusalReason,
   SkillOperationRequestId,
   SkillOperationTargetIdentity,
+  skillOperationClass,
+  type SkillOperationClass,
   type SkillOperationStatus,
   type SkillOperationStepState,
 } from "@t3tools/contracts/skillOperations";
+import * as NodeSqlite from "@t3tools/shared/nodeSqliteClient";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -21,6 +24,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
@@ -50,12 +54,15 @@ const StoredPreimage = Schema.fromJsonString(
 const decodePreimage = Schema.decodeUnknownEffect(StoredPreimage);
 const encodePreimage = Schema.encodeEffect(StoredPreimage);
 const encodePlan = Schema.encodeEffect(Schema.fromJsonString(Schema.Json));
-const isDigest = Schema.is(Digest);
 const isOpId = Schema.is(SkillOperationId);
-const isRequestId = Schema.is(SkillOperationRequestId);
-const isTargetIdentity = Schema.is(SkillOperationTargetIdentity);
-const isKind = Schema.is(SkillOperationKind);
-const isFinishedStatus = Schema.is(SkillOperationFinishedStatus);
+const ReservationIdentity = Schema.Struct({
+  issuerSessionId: AuthSessionId.check(Schema.isPattern(/^[^\0]+$/u)),
+  requestId: SkillOperationRequestId,
+  targetIdentity: SkillOperationTargetIdentity,
+  kind: SkillOperationKind,
+  preconditionDigest: Digest,
+});
+const isReservationIdentity = Schema.is(ReservationIdentity);
 
 class SkillOperationJournalRefused extends Schema.TaggedError<
   SkillOperationJournalRefused,
@@ -72,19 +79,14 @@ class SkillOperationJournalRefused extends Schema.TaggedError<
 type Failure = SkillOperationJournalRefused | SqlError.SqlError;
 type UndoRef = NonNullable<(typeof StoredPreimage.Type)["undo"]>;
 
-interface Reservation {
-  readonly issuerSessionId: AuthSessionId;
-  readonly requestId: SkillOperationRequestId;
-  readonly targetIdentity: SkillOperationTargetIdentity;
-  readonly kind: SkillOperationKind;
-  readonly preconditionDigest: string;
+type Reservation = typeof ReservationIdentity.Type & {
   readonly plan: Schema.Json;
   readonly steps: ReadonlyArray<{
     readonly preimage: string;
     readonly postimage: string;
     readonly undo: Uint8Array | null;
   }>;
-}
+};
 
 interface OperationHistory {
   readonly opId: SkillOperationId;
@@ -112,54 +114,14 @@ interface JournalStep {
   readonly postimage: string;
   readonly undo: UndoRef | null;
   readonly state: SkillOperationStepState;
-  readonly outcome: SkillOperationFinishedStatus | null;
 }
 type Operation = OperationRow & { readonly steps: ReadonlyArray<JournalStep> };
-type ReservationResult = {
-  readonly kind: "reserved" | "existing";
-  readonly operation: Operation;
-};
+type HistoryOptions = { readonly includePaths: boolean };
+type UndoPurpose = "undo" | "continuation" | "repair";
 type StartClassification =
   | { readonly kind: "closed" | "repair-required"; readonly opId: SkillOperationId }
   | { readonly kind: "continuable"; readonly operation: Operation; readonly visibleSteps: number };
 type Observe = (operation: Operation) => Effect.Effect<ReadonlyArray<string | null> | null>;
-
-export class SkillOperationJournal extends Context.Service<
-  SkillOperationJournal,
-  {
-    readonly reserve: (input: Reservation) => Effect.Effect<ReservationResult, Failure>;
-    readonly findByRequest: (
-      issuerSessionId: AuthSessionId,
-      requestId: SkillOperationRequestId,
-    ) => Effect.Effect<Operation | undefined, Failure>;
-    readonly markStepDone: (
-      opId: SkillOperationId,
-      ordinal: number,
-      outcome: SkillOperationFinishedStatus,
-    ) => Effect.Effect<void, Failure>;
-    readonly finish: (
-      opId: SkillOperationId,
-      status: SkillOperationFinishedStatus,
-    ) => Effect.Effect<void, Failure>;
-    readonly listHistory: (
-      includePaths: boolean,
-    ) => Effect.Effect<ReadonlyArray<OperationHistory>, Failure>;
-    readonly readUndo: (
-      opId: SkillOperationId,
-      purpose?: "undo" | "continuation",
-    ) => Effect.Effect<
-      {
-        readonly operation: Operation;
-        readonly preimages: ReadonlyArray<Uint8Array | null>;
-      },
-      Failure
-    >;
-    /** Call once under server ownership before admitting mutation callers. */
-    readonly classifyOnStart: (
-      observe: Observe,
-    ) => Effect.Effect<ReadonlyArray<StartClassification>, Failure>;
-  }
->()("t3/skills/SkillOperationJournal") {}
 
 const sha256 = (bytes: Uint8Array) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 const undoError = (cause: PlatformError.PlatformError) =>
@@ -196,43 +158,17 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
   const stateDir = path.resolve(config.stateDir);
-  const [settings] = yield* sql<{ synchronous: number; foreignKeys: number; journalMode: string }>`
-    SELECT (SELECT synchronous FROM pragma_synchronous) AS synchronous,
-      (SELECT foreign_keys FROM pragma_foreign_keys) AS foreignKeys,
-      (SELECT journal_mode FROM pragma_journal_mode) AS journalMode
-  `;
-  if (
-    !settings ||
-    settings.synchronous < 2 ||
-    settings.foreignKeys !== 1 ||
-    settings.journalMode === "off" ||
-    settings.journalMode === "memory"
-  ) {
-    return yield* new SkillOperationJournalRefused({ reason: "durability-required" });
-  }
+  const durable = NodeSqlite.withDurableTransaction(sql);
+  const reservations = yield* Semaphore.make(1);
+  const snapshot: typeof sql.withTransaction = (effect) =>
+    NodeSqlite.readOnly(sql.withTransaction(effect));
 
   const undoRoot = path.join(stateDir, "library", "undo", "v1");
   const directoryFor = (opId: SkillOperationId) => path.join(undoRoot, opId);
   const fileFor = (opId: SkillOperationId, ordinal: number) =>
     path.join(directoryFor(opId), `${ordinal}.bin`);
-  const removeDirectory = (directory: string) =>
-    fs.remove(directory, { recursive: true, force: true });
-  const syncDirectory = Effect.fn("SkillOperationJournal.syncUndoDirectory")(function* (
-    directory: string,
-  ) {
-    yield* (yield* fs.open(directory, { flag: "r" })).sync;
-  }, Effect.scoped);
-  const writeFile = Effect.fn("SkillOperationJournal.writeUndoFile")(function* (
-    filePath: string,
-    bytes: Uint8Array,
-  ) {
-    const file = yield* fs.open(filePath, { flag: "wx", mode: 0o600 });
-    yield* file.writeAll(bytes);
-    yield* file.sync;
-  }, Effect.scoped);
-
   const activeStatus = sql`status IN ('pending', 'repair-required')`;
-  const evictableStatus = sql`status IN ('applied', 'conflict', 'partial')`;
+  const evictableStatus = sql`status IN ('applied', 'conflict', 'partial', 'retired')`;
   const historyColumns = sql`
     op_id AS opId, operation_kind AS kind, status, created_at AS createdAt, finished_at AS finishedAt
   `;
@@ -259,7 +195,7 @@ const make = Effect.gen(function* () {
       return yield* new SkillOperationJournalRefused({ reason: "invalid-plan" });
     }
     const records = yield* sql<Omit<JournalStep, "preimage" | "undo"> & { preimageJson: string }>`
-      SELECT ordinal, expected_preimage AS preimageJson, expected_postimage AS postimage, state, outcome
+      SELECT ordinal, expected_preimage AS preimageJson, expected_postimage AS postimage, state
       FROM skill_operation_steps WHERE op_id = ${row.opId} ORDER BY ordinal
     `;
     if (records.length === 0 || records.length > stepLimit) {
@@ -278,9 +214,10 @@ const make = Effect.gen(function* () {
     return { ...row, steps } satisfies Operation;
   });
 
-  const prune = Effect.fn("SkillOperationJournal.prune")(function* (
+  const evictionPlan = Effect.fn("SkillOperationJournal.evictionPlan")(function* (
     now: number,
     incoming?: number,
+    protectedId?: SkillOperationId,
   ) {
     const [usage] = yield* sql<{ bytes: number }>`
       SELECT COALESCE(SUM(reserved_bytes), 0) AS bytes FROM skill_operations
@@ -292,6 +229,7 @@ const make = Effect.gen(function* () {
     `;
     const evicted: SkillOperationId[] = [];
     for (const row of terminal) {
+      if (row.opId === protectedId) continue;
       if (
         row.finishedAt > now - historyAgeMs &&
         total <= undoBytesTotal &&
@@ -304,12 +242,28 @@ const make = Effect.gen(function* () {
     if (incoming !== undefined && total > undoBytesTotal) {
       return yield* new SkillOperationJournalRefused({ reason: "undo-capacity" });
     }
-    if (evicted.length === 0) return false;
-    yield* sql`DELETE FROM skill_operations WHERE ${sql.in("op_id", evicted)}`;
-    return true;
+    return evicted;
   });
 
-  // The SQLite writer excludes reservations while any unreferenced directory is removed.
+  const removeUndo = Effect.fn("SkillOperationJournal.removeUndo")(function* (
+    opId: SkillOperationId,
+  ) {
+    yield* fs.remove(directoryFor(opId), { recursive: true, force: true }).pipe(
+      Effect.catchTags({
+        PlatformError: () => Effect.logWarning("Could not reclaim skill undo data."),
+      }),
+    );
+  });
+
+  const evict = Effect.fn("SkillOperationJournal.evict")(function* (
+    ids: ReadonlyArray<SkillOperationId>,
+  ) {
+    if (ids.length === 0) return;
+    yield* sql`DELETE FROM skill_operations WHERE ${sql.in("op_id", ids)}`;
+    yield* sql.afterCommit(Effect.forEach(ids, removeUndo, { discard: true }));
+  });
+
+  // Startup runs before reservation admission, so unreferenced directories cannot be in flight.
   const reclaimUndo = Effect.fn("SkillOperationJournal.reclaimUndo")(function* () {
     const entries = yield* fs.readDirectory(undoRoot).pipe(
       Effect.catchTags({
@@ -318,13 +272,13 @@ const make = Effect.gen(function* () {
       }),
     );
     if (entries.length === 0) return;
-    const retained = yield* sql<{
-      opId: SkillOperationId;
-    }>`SELECT op_id AS opId FROM skill_operations`;
+    const retained = yield* sql<{ opId: SkillOperationId }>`
+      SELECT op_id AS opId FROM skill_operations WHERE status <> 'retired'
+    `;
     const referenced = new Set(retained.map(({ opId }) => opId));
-    const orphans = entries.filter((entry) => isOpId(entry) && !referenced.has(entry));
-    for (const orphan of orphans) yield* removeDirectory(path.join(undoRoot, orphan));
-    if (orphans.length > 0) yield* syncDirectory(undoRoot);
+    for (const entry of entries) {
+      if (isOpId(entry) && !referenced.has(entry)) yield* removeUndo(entry);
+    }
   });
 
   const writeUndo = Effect.fn("SkillOperationJournal.writeUndo")(function* (
@@ -336,36 +290,32 @@ const make = Effect.gen(function* () {
     yield* fs.makeDirectory(directory, { mode: 0o700 });
     yield* Effect.gen(function* () {
       for (const [ordinal, bytes] of preimages.entries()) {
-        if (bytes !== null) yield* writeFile(fileFor(opId, ordinal), bytes);
+        if (bytes === null) continue;
+        yield* fs.open(fileFor(opId, ordinal), { flag: "wx", mode: 0o600 }).pipe(
+          Effect.flatMap((file) => file.writeAll(bytes).pipe(Effect.andThen(file.sync))),
+          Effect.scoped,
+        );
       }
-      for (let ancestor = directory; ancestor !== stateDir; ancestor = path.dirname(ancestor)) {
-        yield* syncDirectory(ancestor);
+      for (let ancestor = directory; ; ancestor = path.dirname(ancestor)) {
+        yield* fs.open(ancestor, { flag: "r" }).pipe(
+          Effect.flatMap((file) => file.sync),
+          Effect.scoped,
+        );
+        if (ancestor === stateDir) break;
       }
-      yield* syncDirectory(stateDir);
     }).pipe(
       Effect.catchTags({
-        PlatformError: (cause) =>
-          removeDirectory(directory).pipe(
-            Effect.andThen(syncDirectory(undoRoot)),
-            Effect.catchTags({
-              PlatformError: () => Effect.logWarning("Could not reclaim aborted skill undo data."),
-            }),
-            Effect.andThen(Effect.fail(cause)),
-          ),
+        PlatformError: (cause) => removeUndo(opId).pipe(Effect.andThen(Effect.fail(cause))),
       }),
     );
-  }, Effect.uninterruptible);
+  });
 
   const verifyUndo = Effect.fn("SkillOperationJournal.verifyUndo")(function* (
     operation: Operation,
   ) {
-    const refs = operation.steps.flatMap((step) => (step.undo === null ? [] : [step.undo]));
-    if (
-      (refs.length > 0
-        ? operation.preimageRef !== operation.opId
-        : operation.preimageRef !== null) ||
-      refs.reduce((sum, ref) => sum + ref.size, 0) !== operation.reservedBytes
-    ) {
+    const bytes = operation.steps.reduce((sum, step) => sum + (step.undo?.size ?? 0), 0);
+    const reference = operation.steps.some((step) => step.undo !== null) ? operation.opId : null;
+    if (operation.preimageRef !== reference || bytes !== operation.reservedBytes) {
       return yield* new SkillOperationJournalRefused({ reason: "undo-unavailable" });
     }
     const preimages: Array<Uint8Array | null> = [];
@@ -394,17 +344,33 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const reserveOnce = Effect.fn("SkillOperationJournal.reserveOnce")(function* (
+  const checkReservation = Effect.fn("SkillOperationJournal.checkReservation")(function* (
     input: Reservation,
     now: number,
+    reservedBytes: number,
   ) {
     const existing = yield* lookupRequest(input.issuerSessionId, input.requestId);
-    if (existing) return { kind: "existing", operation: yield* loadOperation(existing) } as const;
+    if (existing) {
+      if (
+        existing.kind !== input.kind ||
+        existing.targetIdentity !== input.targetIdentity ||
+        existing.preconditionDigest !== input.preconditionDigest
+      ) {
+        return yield* new SkillOperationJournalRefused({ reason: "request-conflict" });
+      }
+      return { kind: "existing", operation: yield* loadOperation(existing) } as const;
+    }
+    const [active] = yield* sql`
+      SELECT 1 FROM skill_operations WHERE target_identity = ${input.targetIdentity} AND ${activeStatus}
+    `;
+    if (active) return yield* new SkillOperationJournalRefused({ reason: "target-conflict" });
+    return { kind: "admit", evictions: yield* evictionPlan(now, reservedBytes) } as const;
+  });
+
+  const reserve = Effect.fn("SkillOperationJournal.reserve")(function* (input: Reservation) {
+    yield* requireStandalone();
     if (
-      !isKind(input.kind) ||
-      !isRequestId(input.requestId) ||
-      !isTargetIdentity(input.targetIdentity) ||
-      !isDigest(input.preconditionDigest) ||
+      !isReservationIdentity(input) ||
       !Arr.isReadonlyArrayNonEmpty(input.steps) ||
       input.steps.length > stepLimit ||
       input.steps.some(
@@ -426,22 +392,15 @@ const make = Effect.gen(function* () {
     if (reservedBytes > undoBytesPerOperation) {
       return yield* new SkillOperationJournalRefused({ reason: "undo-capacity" });
     }
-    const [active] = yield* sql`
-      SELECT 1 FROM skill_operations WHERE target_identity = ${input.targetIdentity} AND ${activeStatus}
-    `;
-    if (active) return yield* new SkillOperationJournalRefused({ reason: "target-conflict" });
+    const now = yield* Clock.currentTimeMillis;
+    const admission = yield* NodeSqlite.readOnly(checkReservation(input, now, reservedBytes));
+    if (admission.kind === "existing") return admission;
 
-    // Commit eviction before reclaiming files, so a rollback can never resurrect a row whose undo was removed.
-    if (yield* prune(now, reservedBytes)) return { kind: "pruned" } as const;
     const opId = SkillOperationId.make(NodeCrypto.randomBytes(16).toString("hex"));
     const preimages = input.steps.map((step) =>
       step.undo === null ? null : new Uint8Array(step.undo),
     );
     const preimageRef = preimages.some((bytes) => bytes !== null) ? opId : null;
-    if (preimageRef)
-      yield* reclaimUndo().pipe(
-        Effect.mapError((cause) => (cause._tag === "PlatformError" ? undoError(cause) : cause)),
-      );
     const steps = Arr.map(input.steps, (step, ordinal): JournalStep => {
       const bytes = preimages[ordinal]!;
       return {
@@ -450,7 +409,6 @@ const make = Effect.gen(function* () {
         postimage: step.postimage,
         undo: bytes === null ? null : { sha256: sha256(bytes), size: bytes.byteLength },
         state: "pending",
-        outcome: null,
       };
     });
     const operation = {
@@ -469,14 +427,6 @@ const make = Effect.gen(function* () {
       finishedAt: null,
       steps,
     } satisfies Operation;
-    yield* sql`
-      INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
-        operation_kind, schema_version, status, precondition_digest, plan_json, preimage_ref,
-        reserved_bytes, created_at)
-      VALUES (${opId}, ${input.issuerSessionId}, ${input.requestId}, ${input.targetIdentity},
-        ${input.kind}, ${schemaVersion}, 'pending', ${input.preconditionDigest}, ${planJson}, ${preimageRef},
-        ${reservedBytes}, ${now})
-    `;
     const records = yield* Effect.forEach(steps, (step) =>
       encodePreimage({ fingerprint: step.preimage, undo: step.undo }).pipe(
         Effect.mapError(planError),
@@ -489,18 +439,36 @@ const make = Effect.gen(function* () {
         })),
       ),
     );
-    yield* sql`INSERT INTO skill_operation_steps ${sql.insert(records)}`;
-    if (preimageRef) yield* writeUndo(opId, preimages).pipe(Effect.mapError(undoError));
-    return { kind: "reserved", operation } as const;
-  }, sql.withTransaction);
-
-  const reserve = Effect.fn("SkillOperationJournal.reserve")(function* (input: Reservation) {
-    yield* requireStandalone();
-    const now = yield* Clock.currentTimeMillis;
-    let result = yield* reserveOnce(input, now);
-    while (result.kind === "pruned") result = yield* reserveOnce(input, now);
-    return result;
-  });
+    const commit = durable(
+      Effect.gen(function* () {
+        const checked = yield* checkReservation(input, now, reservedBytes);
+        if (checked.kind === "existing") return checked;
+        yield* evict(checked.evictions);
+        yield* sql`
+        INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+          operation_kind, schema_version, status, precondition_digest, plan_json, preimage_ref,
+          reserved_bytes, created_at)
+        VALUES (${opId}, ${operation.issuerSessionId}, ${operation.requestId}, ${operation.targetIdentity},
+          ${operation.kind}, ${schemaVersion}, 'pending', ${operation.preconditionDigest}, ${planJson},
+          ${preimageRef}, ${reservedBytes}, ${now})
+      `;
+        yield* sql`INSERT INTO skill_operation_steps ${sql.insert(records)}`;
+        return { kind: "reserved", operation } as const;
+      }),
+    );
+    if (!preimageRef) return yield* commit;
+    // Keep staged files paired with their commit or cleanup on caller interruption.
+    return yield* writeUndo(opId, preimages).pipe(
+      Effect.mapError(undoError),
+      Effect.andThen(
+        commit.pipe(
+          Effect.tapError(() => removeUndo(opId)),
+          Effect.tap((result) => (result.kind === "existing" ? removeUndo(opId) : Effect.void)),
+        ),
+      ),
+      Effect.uninterruptible,
+    );
+  }, reservations.withPermit);
 
   const findByRequest = Effect.fn("SkillOperationJournal.findByRequest")(function* (
     issuerSessionId: AuthSessionId,
@@ -508,44 +476,58 @@ const make = Effect.gen(function* () {
   ) {
     const row = yield* lookupRequest(issuerSessionId, requestId);
     return row ? yield* loadOperation(row) : undefined;
-  }, sql.withTransaction);
+  }, snapshot);
+
+  const findById = Effect.fn("SkillOperationJournal.findById")(function* (
+    opId: SkillOperationId,
+    { includePaths }: HistoryOptions,
+  ) {
+    const [row] = yield* sql<OperationRow>`
+      SELECT ${operationColumns} FROM skill_operations WHERE op_id = ${opId}
+    `;
+    if (!row) return undefined;
+    const { kind, status, createdAt, finishedAt, targetIdentity } = row;
+    return {
+      opId,
+      kind,
+      status,
+      createdAt,
+      finishedAt,
+      operationClass: skillOperationClass(kind),
+      targetIdentity: includePaths ? targetIdentity : null,
+      details: includePaths ? yield* loadOperation(row) : null,
+    };
+  }, snapshot);
 
   const markStepDone = Effect.fn("SkillOperationJournal.markStepDone")(function* (
     opId: SkillOperationId,
     ordinal: number,
-    outcome: SkillOperationFinishedStatus,
   ) {
     const [step] = yield* sql<{
       status: SkillOperationStatus;
       state: SkillOperationStepState;
-      outcome: SkillOperationFinishedStatus | null;
       earlierPending: number;
     }>`
-      SELECT op.status, step.state, step.outcome, EXISTS (
+      SELECT op.status, step.state, EXISTS (
         SELECT 1 FROM skill_operation_steps
         WHERE op_id = ${opId} AND ordinal < ${ordinal} AND state = 'pending'
       ) AS earlierPending
       FROM skill_operation_steps step JOIN skill_operations op USING (op_id)
       WHERE step.op_id = ${opId} AND step.ordinal = ${ordinal}
     `;
-    if (step?.state === "done" && step.outcome === outcome) return;
-    if (
-      step?.status !== "pending" ||
-      step.state !== "pending" ||
-      step.earlierPending ||
-      !isFinishedStatus(outcome)
-    ) {
+    if (step?.state === "done") return;
+    if (step?.status !== "pending" || step.state !== "pending" || step.earlierPending) {
       return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
     }
     yield* sql`
-      UPDATE skill_operation_steps SET state = 'done', outcome = ${outcome}
+      UPDATE skill_operation_steps SET state = 'done'
       WHERE op_id = ${opId} AND ordinal = ${ordinal}
     `;
-  }, sql.withTransaction);
+  }, durable);
 
-  const finish = Effect.fn("SkillOperationJournal.finish")(function* (
+  const transition = Effect.fn("SkillOperationJournal.transition")(function* (
     opId: SkillOperationId,
-    status: SkillOperationFinishedStatus,
+    status: SkillOperationFinishedStatus | "retired",
   ) {
     const now = yield* Clock.currentTimeMillis;
     const [current] = yield* sql<{ status: SkillOperationStatus; total: number; done: number }>`
@@ -553,24 +535,30 @@ const make = Effect.gen(function* () {
       FROM skill_operations op LEFT JOIN skill_operation_steps step USING (op_id)
       WHERE op.op_id = ${opId} GROUP BY op.op_id
     `;
-    if (isFinishedStatus(status) && current?.status === status) return;
-    if (
-      !current ||
-      current.status !== "pending" ||
-      !isFinishedStatus(status) ||
-      (status === "conflict" && current.done !== 0) ||
-      (status === "applied" && (current.total === 0 || current.done !== current.total)) ||
-      (status === "partial" && (current.done === 0 || current.done === current.total))
-    ) {
-      return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
-    }
-    yield* sql`UPDATE skill_operations SET status = ${status}, finished_at = ${now} WHERE op_id = ${opId}`;
-    yield* prune(now);
-  }, sql.withTransaction);
+    if (current?.status !== "pending" && current?.status === status) return;
+    const progress =
+      current?.done === 0 ? "conflict" : current?.done === current?.total ? "applied" : "partial";
+    const allowed =
+      status === "retired"
+        ? current?.status === "repair-required"
+        : current?.status === "pending" && (status === "repair-required" || status === progress);
+    if (!allowed) return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
+    yield* sql`
+      UPDATE skill_operations SET status = ${status}, finished_at = ${now}
+        ${status === "retired" ? sql`, preimage_ref = NULL, reserved_bytes = 0` : sql``}
+      WHERE op_id = ${opId}
+    `;
+    if (status === "retired") yield* sql.afterCommit(removeUndo(opId));
+    yield* evict(yield* evictionPlan(now, undefined, opId));
+  }, durable);
 
-  const listHistory = Effect.fn("SkillOperationJournal.listHistory")(function* (
-    includePaths: boolean,
-  ) {
+  const finish = (opId: SkillOperationId, status: SkillOperationFinishedStatus) =>
+    transition(opId, status);
+  const retireRepair = (opId: SkillOperationId) => transition(opId, "retired");
+
+  const listHistory = Effect.fn("SkillOperationJournal.listHistory")(function* ({
+    includePaths,
+  }: HistoryOptions) {
     const now = yield* Clock.currentTimeMillis;
     return yield* sql<OperationHistory>`
       SELECT ${historyColumns}, ${includePaths ? sql`target_identity` : sql`NULL`} AS targetIdentity
@@ -579,28 +567,43 @@ const make = Effect.gen(function* () {
     `;
   });
 
-  const readUndo = Effect.fn("SkillOperationJournal.readUndo")(function* (
+  const lookupUndo = Effect.fn("SkillOperationJournal.lookupUndo")(function* (
     opId: SkillOperationId,
-    purpose: "undo" | "continuation" = "undo",
+    expectedClass: SkillOperationClass,
+    purpose: UndoPurpose,
   ) {
     const now = yield* Clock.currentTimeMillis;
     const eligible =
-      purpose === "continuation"
-        ? sql`status = 'pending'`
-        : sql`status IN ('applied', 'partial') AND finished_at > ${now - historyAgeMs}`;
+      purpose === "repair"
+        ? sql`status = 'repair-required'`
+        : purpose === "continuation"
+          ? sql`status = 'pending'`
+          : sql`status IN ('applied', 'partial') AND finished_at > ${now - historyAgeMs}`;
+    const kinds = SkillOperationKind.literals.filter(
+      (kind) => skillOperationClass(kind) === expectedClass,
+    );
     const [row] = yield* sql<OperationRow>`
-      SELECT ${operationColumns} FROM skill_operations WHERE op_id = ${opId} AND ${eligible}
+      SELECT ${operationColumns} FROM skill_operations
+      WHERE op_id = ${opId} AND ${eligible} AND ${sql.in("operation_kind", kinds)}
     `;
     if (!row) return yield* new SkillOperationJournalRefused({ reason: "undo-unavailable" });
-    const operation = yield* loadOperation(row).pipe(
-      Effect.mapError((cause) =>
-        cause._tag === "SkillOperationJournalRefused"
-          ? new SkillOperationJournalRefused({ reason: "undo-unavailable", cause })
-          : cause,
-      ),
+    return yield* loadOperation(row).pipe(
+      Effect.catchTags({
+        SkillOperationJournalRefused: (cause) =>
+          new SkillOperationJournalRefused({ reason: "undo-unavailable", cause }),
+      }),
     );
+  }, snapshot);
+
+  const readUndo = Effect.fn("SkillOperationJournal.readUndo")(function* (
+    opId: SkillOperationId,
+    expectedClass: SkillOperationClass,
+    purpose: UndoPurpose = "undo",
+  ) {
+    yield* requireStandalone();
+    const operation = yield* lookupUndo(opId, expectedClass, purpose);
     return { operation, preimages: yield* verifyUndo(operation) };
-  }, sql.withTransaction);
+  });
 
   const classify = Effect.fn("SkillOperationJournal.classify")(function* (
     row: OperationRow,
@@ -609,37 +612,36 @@ const make = Effect.gen(function* () {
     const operation = yield* loadOperation(row).pipe(
       Effect.catchTags({ SkillOperationJournalRefused: () => Effect.undefined }),
     );
-    if (operation) {
-      const observed = yield* observe(operation);
-      if (observed !== null) {
-        const visibleSteps = visiblePrefix(operation, observed);
-        if (visibleSteps === 0) {
-          yield* finish(row.opId, "conflict");
-          return { kind: "closed", opId: row.opId };
-        }
-        if (
-          visibleSteps !== undefined &&
-          (yield* Effect.option(verifyUndo(operation)))._tag === "Some"
-        ) {
-          return { kind: "continuable", operation, visibleSteps };
-        }
+    const observed = operation ? yield* observe(operation) : null;
+    if (operation && observed !== null) {
+      const visibleSteps = visiblePrefix(operation, observed);
+      if (visibleSteps === 0) {
+        yield* finish(row.opId, "conflict");
+        return { kind: "closed", opId: row.opId };
+      }
+      if (
+        visibleSteps !== undefined &&
+        (yield* Effect.option(verifyUndo(operation)))._tag === "Some"
+      ) {
+        return { kind: "continuable", operation, visibleSteps };
       }
     }
     yield* finish(row.opId, "repair-required");
     return { kind: "repair-required", opId: row.opId };
   });
 
+  // The server owner calls this before admitting mutations.
   const classifyOnStart = Effect.fn("SkillOperationJournal.classifyOnStart")(function* (
     observe: Observe,
   ) {
     yield* requireStandalone();
     const now = yield* Clock.currentTimeMillis;
-    yield* sql.withTransaction(prune(now));
+    yield* durable(Effect.flatMap(evictionPlan(now), evict));
     const pending = yield* sql<OperationRow>`
       SELECT ${operationColumns} FROM skill_operations WHERE status = 'pending' ORDER BY created_at, op_id
     `;
     const reports = yield* Effect.forEach(pending, (row) => classify(row, observe));
-    yield* sql.withTransaction(reclaimUndo()).pipe(
+    yield* reclaimUndo().pipe(
       Effect.catchTags({
         PlatformError: () => Effect.logWarning("Could not reclaim orphaned skill undo data."),
       }),
@@ -647,15 +649,22 @@ const make = Effect.gen(function* () {
     return reports;
   });
 
-  return SkillOperationJournal.of({
+  return {
     reserve,
     findByRequest,
+    findById,
+    retireRepair,
     markStepDone,
     finish,
     listHistory,
     readUndo,
     classifyOnStart,
-  });
+  };
 });
 
-export const layer = Layer.effect(SkillOperationJournal, make);
+export class SkillOperationJournal extends Context.Service<SkillOperationJournal>()(
+  "t3/skills/SkillOperationJournal",
+  { make },
+) {}
+
+export const layer = Layer.effect(SkillOperationJournal, SkillOperationJournal.make);

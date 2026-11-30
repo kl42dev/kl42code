@@ -70,6 +70,7 @@ export type SkillOperationFinishedStatus = typeof SkillOperationFinishedStatus.T
 export const SkillOperationStatus = Schema.Literals([
   "pending",
   ...SkillOperationFinishedStatus.literals,
+  "retired",
 ]);
 export type SkillOperationStatus = typeof SkillOperationStatus.Type;
 
@@ -90,6 +91,6 @@ export const SkillOperationRefusalReason = Schema.Literals([
   "undo-capacity",
   "undo-unavailable",
   "invalid-transition",
-  "durability-required",
+  "request-conflict",
 ]);
 export type SkillOperationRefusalReason = typeof SkillOperationRefusalReason.Type;
