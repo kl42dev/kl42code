@@ -401,6 +401,12 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       fx.swap();
       const before = diskImage(fx.root);
       const decoy = diskImage(fx.decoy);
+      if (action === "discard") {
+        const image = yield* run.pipe(Effect.provide(Tree.layer));
+        checkHeldAction(action, fx, image);
+        expect(diskImage(fx.decoy)).toEqual(decoy);
+        return;
+      }
       const error = yield* Effect.flip(run.pipe(Effect.provide(Tree.layer), Effect.asVoid));
       expect(error.reason).toBe("conflict");
       expect(diskImage(fx.root)).toEqual(before);
@@ -524,6 +530,123 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
         );
         expect(diskImage(fx.root)).toEqual(expected);
       }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect.each(["native bytes", "injected bytes"] as const)(
+    "lists root slots despite an unrelated invalid filename via %s",
+    (source) =>
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        if (!(yield* isPosix)) return;
+        // Only Linux admits this non-UTF-8 filename on the fixture volume.
+        if (source === "native bytes" && platform !== "linux") return;
+        const fx = yield* fixture();
+        NodeFS.mkdirSync(fx.path.join(fx.root, stage));
+        const invalid = Buffer.concat([Buffer.from(fx.root + "/"), Buffer.from([255])]);
+        if (source === "native bytes") NodeFS.writeFileSync(invalid, "");
+        else NodeFS.writeFileSync(fx.path.join(fx.root, "unique-unrelated"), "");
+        const load = nativeProbe((call, invoke) => {
+          const result = invoke();
+          if (
+            source === "injected bytes" &&
+            (call.funcName === "__getdirentries64" || call.funcName === "syscall")
+          ) {
+            const bytes = call.paramsValue[platform === "darwin" ? 1 : 2];
+            if (Buffer.isBuffer(bytes)) {
+              const offset = bytes.subarray(0, result.value).indexOf("unique-unrelated");
+              if (offset >= 0) bytes[offset] = 255;
+            }
+          }
+          return result;
+        });
+        try {
+          const slots = yield* onTree((tree) => tree.listLeftovers(fx.setupProof())).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, load),
+          );
+          expect(slots).toEqual([{ kind: "stage", operationId: opId }]);
+        } finally {
+          if (source === "native bytes") NodeFS.unlinkSync(invalid);
+        }
+      }),
+  );
+
+  it.effect("refuses a duplicate entry emitted by directory enumeration", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      makeTree(fx);
+      const load: typeof openSkillTreeNative = (...args) => {
+        const library = openSkillTreeNative(...args);
+        return {
+          ...library,
+          native: {
+            ...library.native,
+            *names(fd) {
+              for (const name of library.native.names(fd)) {
+                yield name;
+                yield name;
+              }
+            },
+          },
+        };
+      };
+      const result = yield* Effect.result(
+        onTree((tree) => tree.observe(fx.proof())).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, load),
+        ),
+      );
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { reason: "conflict", cause: { reason: "changed" } },
+      });
+    }),
+  );
+
+  it.effect("observes and discards a root slot after the neutral parent disappears", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      makeTree(fx);
+      const tree = yield* Tree.SkillMutationTree;
+      const source = fx.proof();
+      const image = yield* treeImage(source);
+      yield* tree.quarantine(source, image, opId);
+      const setup = fx.setupProof();
+      yield* fx.fs.rename(fx.agents, fx.heldAgents);
+      const slot = { kind: "quarantine", operationId: opId } as const;
+      expect(yield* tree.observe(setup, slot)).toMatchObject({
+        kind: "tree",
+        digest: image.digest,
+      });
+      expect(yield* tree.discard(fx.setupProof(), image, opId)).toEqual(absent);
+      expect(yield* fx.fs.exists(fx.path.join(fx.root, quarantine))).toBe(false);
+    }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect("discards a verified read-only quarantined subtree", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      makeTree(fx);
+      const directory = fx.path.join(fx.location, "read-only");
+      const parked = fx.path.join(fx.root, quarantine, "read-only");
+      NodeFS.mkdirSync(directory);
+      NodeFS.writeFileSync(fx.path.join(directory, "child"), "preserved until discard");
+      NodeFS.chmodSync(directory, 0o500);
+      try {
+        const tree = yield* Tree.SkillMutationTree;
+        const proof = fx.proof();
+        const image = yield* treeImage(proof);
+        yield* tree.quarantine(proof, image, opId);
+        expect(yield* tree.discard(fx.proof(), image, opId)).toEqual(absent);
+      } finally {
+        for (const name of [directory, parked]) {
+          if (NodeFS.existsSync(name)) NodeFS.chmodSync(name, 0o700);
+        }
+      }
+    }).pipe(Effect.provide(Tree.layer)),
   );
 
   it.effect("repairs neither a foreign quarantined tree nor a mismatched definition proof", () =>

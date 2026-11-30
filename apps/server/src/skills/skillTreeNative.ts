@@ -201,7 +201,7 @@ export function openSkillTreeNative(
     return decodeStat(raw, darwin);
   };
 
-  function* names(fd: number) {
+  function* names(fd: number, options?: { readonly asciiOnly: true }) {
     // A separate open file description keeps enumeration from consuming the held fd's offset.
     const cursor = openDirectory(fd, ".");
     try {
@@ -232,9 +232,11 @@ export function openSkillTreeNative(
           if (end > size || nul < start || nul >= end) {
             throw new SkillTreeNativeError({ call: "readdir", reason: "io" });
           }
-          const name = decodeName(bytes.subarray(start, nul), "readdir");
-          if (name !== "." && name !== "..") yield leaf(name);
+          const entry = bytes.subarray(start, nul);
           offset = end;
+          if (options?.asciiOnly && entry.some((byte) => byte > 127)) continue;
+          const name = decodeName(entry, "readdir");
+          if (name !== "." && name !== "..") yield leaf(name);
         }
       }
     } finally {

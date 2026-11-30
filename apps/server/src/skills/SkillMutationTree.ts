@@ -70,6 +70,8 @@ type Slot = {
   readonly operationId: SkillOperationId;
   readonly kind: "stage" | "quarantine" | "swap";
 };
+type RootSlot = Slot & { readonly kind: "stage" | "quarantine" };
+type ObserveArgs = [proof: ProvedTarget, slot?: Slot] | [proof: ProvedSetupParents, slot: RootSlot];
 type Mutation<A> = Effect.Effect<A, SkillMutationTreeError>;
 
 /** @public Consumed by S2-C when the operation handlers land. */
@@ -92,7 +94,7 @@ export class SkillMutationTree extends Context.Service<
       operationId: SkillOperationId,
     ) => Mutation<Link>;
     readonly removeLink: (proof: ProvedTarget, expected: Link) => Mutation<Absent>;
-    readonly observe: (proof: ProvedTarget, slot?: Slot) => Mutation<Entry | SkillTreeImage>;
+    readonly observe: (...args: ObserveArgs) => Mutation<Entry | SkillTreeImage>;
     readonly publishCopy: (
       proof: ProvedTarget,
       expected: Absent,
@@ -111,7 +113,7 @@ export class SkillMutationTree extends Context.Service<
       quarantined: TreePreimage,
     ) => Mutation<SkillTreeImage>;
     readonly discard: (
-      proof: ProvedTarget,
+      proof: ProvedTarget | ProvedSetupParents,
       expected: TreePreimage,
       operationId: SkillOperationId,
     ) => Mutation<Absent>;
@@ -405,6 +407,10 @@ function discardTree(held: Held, parent: number, slot: string, image: SkillTreeI
       using scope = new DisposableStack();
       const fd = holdDescriptor(native, native.openDirectory(dir, name), scope);
       if (!sameStat(item, native.stat(fd))) conflict();
+      if ((item.mode & 0o700) !== 0o700) {
+        native.chmod(fd, item.mode | 0o700);
+        held.changed = true;
+      }
       for (const child of children.get(item.path) ?? []) remove(fd, child.name, child.item);
       native.sync(fd);
       const current = native.statAt(dir, name);
@@ -447,6 +453,14 @@ const make = Effect.gen(function* () {
         }),
       (held) => checked(held, () => held.scope.dispose()),
     );
+  const atBoundary = <A>(
+    proof: ProvedTarget | ProvedSetupParents,
+    act: (held: Held, root: number) => A,
+  ) =>
+    run((held) => {
+      const root = holdBoundary(held, proof.boundary);
+      return () => act(held, root);
+    });
   const atRoot = <A>(
     proof: ProvedTarget | ProvedSetupParents,
     act: (held: Held, root: number, parent: number) => A,
@@ -616,21 +630,22 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const observe = Effect.fn("SkillMutationTree.observe")(function* (
-    proof: ProvedTarget,
-    slot?: Slot,
-  ) {
-    return yield* atRoot(proof, ({ native }, root, parent) => {
-      if (slot === undefined) {
-        const entry = readTarget(native, parent, proof);
-        return entry.kind === "directory" ? readTree(native, parent, proof) : entry;
-      }
-      const dir = slot.kind === "swap" ? parent : root;
-      const name = slotName(slot.kind, slot.operationId);
+  const observe = Effect.fn("SkillMutationTree.observe")(function* (...[proof, slot]: ObserveArgs) {
+    const observeSlot = ({ native }: Held, dir: number, target: Slot) => {
+      const name = slotName(target.kind, target.operationId);
       const entry = readEntry(native, dir, name);
       return entry.kind === "directory"
         ? observeSkillTree(native, dir, name, proof.boundary.identity.dev)
         : entry;
+    };
+    if (slot !== undefined && slot.kind !== "swap") {
+      return yield* atBoundary(proof, (held, root) => observeSlot(held, root, slot));
+    }
+    if (!("rootKind" in proof)) return yield* new SkillMutationTreeError({ reason: "conflict" });
+    return yield* atRoot(proof, (held, _root, parent) => {
+      if (slot !== undefined) return observeSlot(held, parent, slot);
+      const entry = readTarget(held.native, parent, proof);
+      return entry.kind === "directory" ? readTree(held.native, parent, proof) : entry;
     });
   });
 
@@ -728,11 +743,11 @@ const make = Effect.gen(function* () {
   });
 
   const discard = Effect.fn("SkillMutationTree.discard")(function* (
-    proof: ProvedTarget,
+    proof: ProvedTarget | ProvedSetupParents,
     expected: TreePreimage,
     operationId: SkillOperationId,
   ) {
-    return yield* atRoot(proof, (held, root) => {
+    return yield* atBoundary(proof, (held, root) => {
       const slot = slotName("quarantine", operationId);
       try {
         const tree = expectTree(
@@ -752,7 +767,7 @@ const make = Effect.gen(function* () {
     return yield* atRoot(proof, ({ native }, root, parent) => {
       const slots: Slot[] = [];
       function collect(fd: number, swap: boolean) {
-        for (const name of native.names(fd)) {
+        for (const name of native.names(fd, { asciiOnly: true })) {
           const [, kind, operationId] = slotNamePattern.exec(name) ?? [];
           if (kind !== "stage" && kind !== "quarantine" && kind !== "swap") continue;
           if ((kind === "swap") === swap && isOperationId(operationId)) {

@@ -92,7 +92,10 @@ export function observeSkillTree(
     if (observed.kind === "directory") {
       if (depth > limits.maxDepth) throw new SkillTreeObservationError({ reason: "limit" });
       entries.push({ ...observed, path, kind: "directory", sha256: null });
+      const seen = new Set<string>();
       for (const child of native.names(fd)) {
+        if (seen.has(child)) throw new SkillTreeObservationError({ reason: "changed" });
+        seen.add(child);
         walk(fd, child, path === "" ? child : `${path}/${child}`, depth + 1);
       }
     } else {
