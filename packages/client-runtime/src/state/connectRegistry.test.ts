@@ -4533,13 +4533,33 @@ describe("createConnectSkillsWorkflow", () => {
             relayFixture.verifiedSkillFreeHead,
           );
 
-          // 4b. openPackage accepts a non-exact rich history page whose last revision has
-          // skillsComplete: false with nextCursor: null (no more revisions), and refreshes on 404.
+          // 4b. openPackage enforces the WP3 history invariant: an ok partial must end the page
+          // with a non-null cursor, a final non-ok item may end with nextCursor: null, and an empty
+          // first history for a listed package refreshes the first package page.
           revisionsReply = () =>
             json(200, {
               revisions: [
                 {
                   ...relayFixture.finalExactChunk.revisions[0]!,
+                  summaryStatus: "ok",
+                  skillsComplete: false,
+                },
+              ],
+              nextCursor: null,
+            });
+          expect(
+            yield* Effect.promise(() =>
+              skills.openPackage(skills.getSnapshot().spaces[0]!.ref, reviewKitId),
+            ),
+          ).toEqual({ ok: false, error: "incompatible" });
+
+          revisionsReply = () =>
+            json(200, {
+              revisions: [
+                {
+                  ...relayFixture.finalExactChunk.revisions[0]!,
+                  summaryStatus: "manifest-invalid",
+                  skills: [],
                   skillsComplete: false,
                 },
               ],
@@ -4551,21 +4571,23 @@ describe("createConnectSkillsWorkflow", () => {
           expect(openedHistory.ok).toBe(true);
           if (openedHistory.ok) {
             expect(openedHistory.value.nextCursor).toBeNull();
+            expect(openedHistory.value.revisions[0]?.summaryStatus).toBe("manifest-invalid");
             expect(openedHistory.value.revisions[0]?.skillsComplete).toBe(false);
           }
-          const pkgCallsBeforeOpenGone = requests.filter(
+
+          const pkgCallsBeforeOpenEmpty = requests.filter(
             ({ route }) => route === "GET /v1/registry/packages",
           ).length;
-          revisionsReply = () => json(404, relayFixture.exactGone);
+          revisionsReply = () => json(200, { revisions: [], nextCursor: null });
           expect(
             yield* Effect.promise(() =>
               skills.openPackage(skills.getSnapshot().spaces[0]!.ref, reviewKitId),
             ),
-          ).toEqual({ ok: false, error: "revision-gone" });
+          ).toEqual({ ok: true, value: { revisions: [], nextCursor: null } });
           yield* Effect.promise(() => waitForActiveRuns());
           expect(
             requests.filter(({ route }) => route === "GET /v1/registry/packages").length,
-          ).toBeGreaterThan(pkgCallsBeforeOpenGone);
+          ).toBeGreaterThan(pkgCallsBeforeOpenEmpty);
 
           // 5. Corrupt and oversized heads remain valid ready entries with explicit status.
           packagesReply = () =>

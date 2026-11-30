@@ -228,15 +228,6 @@ function sameTeams(
   });
 }
 
-function findTeamForScope(
-  teams: ReadonlyArray<WsConnectMyTeam>,
-  scope: ConnectRegistryScope,
-): WsConnectMyTeam | null {
-  if (!scope.startsWith("team:")) return null;
-  const teamId = scope.slice("team:".length);
-  return teams.find((team) => team.id === teamId) ?? null;
-}
-
 function sameFiles(
   left: ReadonlyArray<LibraryRevisionFile>,
   right: ReadonlyArray<LibraryRevisionFile>,
@@ -411,6 +402,13 @@ const CANCELLED = Symbol("connect-skills-cancelled");
 const BUSY = Symbol("connect-skills-busy");
 const INCOMPATIBLE = Symbol("connect-skills-incompatible");
 
+class DispatchRejectedError {
+  readonly failure: ConnectSkillsFailure;
+  constructor(failure: ConnectSkillsFailure) {
+    this.failure = failure;
+  }
+}
+
 function skillsOk<A>(value: A): ConnectSkillsResult<A> {
   return { ok: true, value };
 }
@@ -449,9 +447,16 @@ function isValidRichRevisionItem(revision: ConnectRegistryRevisionSummary): bool
 
 function isValidRichRevisionsPage(
   page: ConnectRegistryListRevisionsResponse,
+  expectedPackageId: LibraryPackageId,
   exactRevisionId?: LibraryRevisionId,
 ): boolean {
-  if (!page.revisions.every(isValidRichRevisionItem)) return false;
+  if (
+    !page.revisions.every(
+      (revision) => revision.packageId === expectedPackageId && isValidRichRevisionItem(revision),
+    )
+  ) {
+    return false;
+  }
   if (exactRevisionId !== undefined) {
     if (page.revisions.length !== 1) return false;
     const [revision] = page.revisions;
@@ -461,6 +466,14 @@ function isValidRichRevisionsPage(
     }
     return page.nextCursor === null;
   }
+  for (let index = 0; index < page.revisions.length; index += 1) {
+    const revision = page.revisions[index]!;
+    if (revision.summaryStatus === "ok" && revision.skillsComplete === false) {
+      if (index !== page.revisions.length - 1 || page.nextCursor === null) {
+        return false;
+      }
+    }
+  }
   return true;
 }
 
@@ -468,6 +481,7 @@ function classifySkillsFailure(
   error: unknown,
   context: { readonly allowRevisionNotFound?: boolean } = {},
 ): ConnectSkillsFailure {
+  if (error instanceof DispatchRejectedError) return error.failure;
   if (error === CANCELLED) return "cancelled";
   if (error === BUSY) return "busy";
   if (error === STALE || error === ORIGIN_CHANGED) return "stale";
@@ -511,19 +525,32 @@ function classifySkillsFailure(
   return "operation-failed";
 }
 
+type ScheduledTaskKind = "probe" | "teams" | "first-page" | "read" | "confirm";
+type ScheduledTaskPriority = "confirm" | "normal";
+
 interface ScheduledHttpTask<A> {
   readonly key: string;
+  readonly kind: ScheduledTaskKind;
+  readonly priority: ScheduledTaskPriority;
+  readonly reviewId: string | null;
   readonly epoch: number;
   readonly scope: ConnectRegistryScope | null;
   readonly demandScope: ConnectRegistryScope | null;
   readonly cancellableOnHide: boolean;
   readonly cancelDeferred: Deferred.Deferred<never, typeof CANCELLED>;
-  readonly execute: (cancel: Deferred.Deferred<never, typeof CANCELLED>) => Promise<A>;
+  readonly beforeDispatch: (() => ConnectSkillsFailure | null) | undefined;
+  readonly execute: (
+    cancel: Deferred.Deferred<never, typeof CANCELLED>,
+    markDispatched: () => void,
+    isCancelled: () => boolean,
+  ) => Promise<A>;
   readonly resolve: (value: A) => void;
   readonly reject: (error: unknown) => void;
   readonly promise: Promise<A>;
+  state: "pending" | "running" | "settled";
+  dispatched: boolean;
   cancelled: boolean;
-  running: boolean;
+  cancelReason: unknown;
 }
 
 class ConnectSkillsScheduler {
@@ -532,65 +559,108 @@ class ConnectSkillsScheduler {
   private readonly pending: Array<ScheduledHttpTask<unknown>> = [];
   private readonly pendingByKey = new Map<string, ScheduledHttpTask<unknown>>();
 
+  hasCapacity(): boolean {
+    return (
+      this.running.size < CONNECT_SKILLS_MAX_RUNNING_HTTP ||
+      this.pending.length < CONNECT_SKILLS_MAX_PENDING_HTTP
+    );
+  }
+
   schedule<A>(input: {
     readonly key: string;
+    readonly kind: ScheduledTaskKind;
+    readonly priority?: ScheduledTaskPriority;
+    readonly reviewId?: string | null;
     readonly epoch: number;
     readonly scope: ConnectRegistryScope | null;
     readonly demandScope: ConnectRegistryScope | null;
     readonly cancellableOnHide: boolean;
-    readonly execute: (cancel: Deferred.Deferred<never, typeof CANCELLED>) => Promise<A>;
+    readonly beforeDispatch?: () => ConnectSkillsFailure | null;
+    readonly execute: (
+      cancel: Deferred.Deferred<never, typeof CANCELLED>,
+      markDispatched: () => void,
+      isCancelled: () => boolean,
+    ) => Promise<A>;
   }): Promise<A> {
     const existing = this.runningByKey.get(input.key) ?? this.pendingByKey.get(input.key);
     if (existing && !existing.cancelled) {
       return existing.promise as Promise<A>;
     }
-    if (
-      this.running.size >= CONNECT_SKILLS_MAX_RUNNING_HTTP &&
-      this.pending.length >= CONNECT_SKILLS_MAX_PENDING_HTTP
-    ) {
+    if (!this.hasCapacity()) {
       return Promise.reject(BUSY);
     }
     const deferred = Promise.withResolvers<A>();
     const task: ScheduledHttpTask<A> = {
       key: input.key,
+      kind: input.kind,
+      priority: input.priority ?? "normal",
+      reviewId: input.reviewId ?? null,
       epoch: input.epoch,
       scope: input.scope,
       demandScope: input.demandScope,
       cancellableOnHide: input.cancellableOnHide,
       cancelDeferred: Deferred.makeUnsafe<never, typeof CANCELLED>(),
+      beforeDispatch: input.beforeDispatch,
       execute: input.execute,
       resolve: deferred.resolve,
       reject: deferred.reject,
       promise: deferred.promise,
+      state: "pending",
+      dispatched: false,
       cancelled: false,
-      running: false,
+      cancelReason: CANCELLED,
     };
     const erased = task as ScheduledHttpTask<unknown>;
     if (this.running.size < CONNECT_SKILLS_MAX_RUNNING_HTTP) {
       this.startTask(erased);
     } else {
-      this.pending.push(erased);
+      if (task.priority === "confirm") {
+        const insertIndex = this.pending.findIndex((entry) => entry.priority !== "confirm");
+        if (insertIndex === -1) {
+          this.pending.push(erased);
+        } else {
+          this.pending.splice(insertIndex, 0, erased);
+        }
+      } else {
+        this.pending.push(erased);
+      }
       this.pendingByKey.set(task.key, erased);
     }
     return task.promise;
   }
 
   private startTask(task: ScheduledHttpTask<unknown>): void {
-    task.running = true;
+    if (task.cancelled) {
+      task.state = "settled";
+      task.reject(task.cancelReason);
+      return;
+    }
+    const rejected = task.beforeDispatch?.() ?? null;
+    if (rejected !== null) {
+      task.state = "settled";
+      task.reject(new DispatchRejectedError(rejected));
+      return;
+    }
+    task.state = "running";
     this.running.add(task);
     this.runningByKey.set(task.key, task);
+    const markDispatched = () => {
+      task.dispatched = true;
+    };
+    const isCancelled = () => task.cancelled;
     void (async () => {
       try {
-        const result = await task.execute(task.cancelDeferred);
+        const result = await task.execute(task.cancelDeferred, markDispatched, isCancelled);
         if (task.cancelled) {
-          task.reject(CANCELLED);
+          task.reject(task.cancelReason);
         } else {
           task.resolve(result);
         }
       } catch (error) {
-        task.reject(task.cancelled ? CANCELLED : error);
+        task.reject(task.cancelled ? task.cancelReason : error);
       } finally {
         // Permits release only after the transport fiber has actually settled.
+        task.state = "settled";
         this.running.delete(task);
         if (this.runningByKey.get(task.key) === task) {
           this.runningByKey.delete(task.key);
@@ -611,7 +681,24 @@ class ConnectSkillsScheduler {
     }
   }
 
-  cancelMatching(predicate: (task: ScheduledHttpTask<unknown>) => boolean): void {
+  prunePending(): void {
+    for (let i = this.pending.length - 1; i >= 0; i -= 1) {
+      const task = this.pending[i]!;
+      const rejected = task.beforeDispatch?.() ?? null;
+      if (rejected === null) continue;
+      this.pending.splice(i, 1);
+      if (this.pendingByKey.get(task.key) === task) {
+        this.pendingByKey.delete(task.key);
+      }
+      task.state = "settled";
+      task.reject(new DispatchRejectedError(rejected));
+    }
+  }
+
+  cancelMatching(
+    predicate: (task: ScheduledHttpTask<unknown>) => boolean,
+    reason: unknown = CANCELLED,
+  ): void {
     for (let i = this.pending.length - 1; i >= 0; i -= 1) {
       const task = this.pending[i]!;
       if (!predicate(task)) continue;
@@ -620,12 +707,15 @@ class ConnectSkillsScheduler {
         this.pendingByKey.delete(task.key);
       }
       task.cancelled = true;
+      task.cancelReason = reason;
+      task.state = "settled";
       Deferred.doneUnsafe(task.cancelDeferred, Exit.fail(CANCELLED));
-      task.reject(CANCELLED);
+      task.reject(reason);
     }
     for (const task of this.running) {
       if (!predicate(task)) continue;
       task.cancelled = true;
+      task.cancelReason = reason;
       if (this.runningByKey.get(task.key) === task) {
         this.runningByKey.delete(task.key);
       }
@@ -673,12 +763,14 @@ type ActiveSkillsReview =
       readonly reviewId: string;
       readonly createdAt: number;
       readonly review: ConnectSkillsPullReview;
+      claiming: boolean;
     }
   | {
       readonly kind: "publish";
       readonly reviewId: string;
       readonly createdAt: number;
       readonly review: ConnectSkillsPublishReview;
+      claiming: boolean;
     };
 
 export class ConnectSkillsCoordinator {
@@ -697,9 +789,15 @@ export class ConnectSkillsCoordinator {
   private evictionGeneration = 0;
   private terminalSignedOut = false;
   private capabilitiesState: SkillsCapabilitiesState = { status: "unknown" };
+  private activeProbeSequence: number | null = null;
   private teamsStatus: "idle" | "loading" | "ready" | "error" = "idle";
+  private activeTeamsSequence: number | null = null;
   private teams: ReadonlyArray<WsConnectMyTeam> = EMPTY_TEAMS;
   private teamChoices: ReadonlyArray<ConnectRegistryTeamChoice> = EMPTY_TEAM_CHOICES;
+  private readonly teamMetaByScope = new Map<
+    ConnectRegistryScope,
+    { readonly team: WsConnectMyTeam; readonly displayName: string }
+  >();
   private lastTeamsVerifiedAt: number | null = null;
   private useSeq = 0;
   private wasAnyVisible = false;
@@ -725,6 +823,29 @@ export class ConnectSkillsCoordinator {
   private deleteSlot(scope: ConnectRegistryScope): void {
     this.slots.delete(scope);
     this.cachedScopeRefs.delete(scope);
+  }
+
+  private rebuildTeamIndex(): void {
+    this.teamMetaByScope.clear();
+    const displayByScope = new Map<ConnectRegistryScope, string>();
+    for (const choice of this.teamChoices) {
+      displayByScope.set(choice.scope, choice.displayName);
+    }
+    for (const team of this.teams) {
+      const scope = connectRegistryTeamScope(team.id);
+      this.teamMetaByScope.set(scope, {
+        team,
+        displayName: displayByScope.get(scope) ?? scope,
+      });
+    }
+  }
+
+  private cancelScopeWorkOnGenerationChange(scope: ConnectRegistryScope): void {
+    this.scheduler.cancelMatching((task) => task.scope === scope && task.cancellableOnHide);
+    this.scheduler.cancelMatching(
+      (task) => task.scope === scope && task.kind === "confirm" && !task.dispatched,
+      STALE,
+    );
   }
 
   private ensureAttached(): void {
@@ -853,14 +974,14 @@ export class ConnectSkillsCoordinator {
     if (this.capabilitiesState.status === "ready") {
       const caps = this.capabilitiesState.capabilities;
       if (caps.teamScopes === true) {
-        return scope.startsWith("team:") && findTeamForScope(this.teams, scope) !== null;
+        return scope.startsWith("team:") && this.teamMetaByScope.has(scope);
       }
       if (caps.teamLibrary === true) {
         return scope === "team";
       }
       return false;
     }
-    return scope.startsWith("team:") && findTeamForScope(this.teams, scope) !== null;
+    return scope.startsWith("team:") && this.teamMetaByScope.has(scope);
   }
 
   private roleForScope(scope: ConnectRegistryScope): WsConnectTeamRole | "owner" | null {
@@ -874,13 +995,13 @@ export class ConnectSkillsCoordinator {
       if (role === "admin" || role === "member") return role;
       return this.account?.teamAdmin === true ? "admin" : null;
     }
-    return findTeamForScope(this.teams, scope)?.role ?? null;
+    return this.teamMetaByScope.get(scope)?.team.role ?? null;
   }
 
   private displayNameForScope(scope: ConnectRegistryScope): string {
     if (scope === "private") return mFallback(msg("Personal"));
     if (scope === "team") return mFallback(msg("Team"));
-    return this.teamChoices.find((choice) => choice.scope === scope)?.displayName ?? scope;
+    return this.teamMetaByScope.get(scope)?.displayName ?? scope;
   }
 
   private activeOrderedSpaces(): ReadonlyArray<ConnectRegistryScope> {
@@ -953,9 +1074,12 @@ export class ConnectSkillsCoordinator {
     this.evictionGeneration += 1;
     this.terminalSignedOut = terminalSignedOut;
     this.capabilitiesState = { status: "unknown" };
+    this.activeProbeSequence = null;
     this.teamsStatus = "idle";
+    this.activeTeamsSequence = null;
     this.teams = EMPTY_TEAMS;
     this.teamChoices = EMPTY_TEAM_CHOICES;
+    this.teamMetaByScope.clear();
     this.lastTeamsVerifiedAt = null;
     this.slots.clear();
     this.activeReviews.clear();
@@ -978,6 +1102,7 @@ export class ConnectSkillsCoordinator {
         if (sharedProbe.capabilities.teamScopes === true && sharedTeams) {
           this.teams = sharedTeams.teams;
           this.teamChoices = sharedTeams.teamChoices;
+          this.rebuildTeamIndex();
           this.teamsStatus = sharedTeams.status;
           this.lastTeamsVerifiedAt = sharedTeams.verifiedAt;
         }
@@ -1105,7 +1230,7 @@ export class ConnectSkillsCoordinator {
     slot.lastVerifiedAt = null;
     slot.stale = true;
     this.purgeReviewsForScope(scope);
-    this.scheduler.cancelMatching((task) => task.scope === scope && task.cancellableOnHide);
+    this.cancelScopeWorkOnGenerationChange(scope);
     if (slot.status !== "denied" && slot.status !== "unavailable") {
       slot.status = "idle";
       slot.error = null;
@@ -1119,13 +1244,20 @@ export class ConnectSkillsCoordinator {
 
   private applyRegistryUnavailable(): void {
     this.capabilitiesState = { status: "unavailable" };
+    this.activeProbeSequence = null;
     this.teamsStatus = "idle";
+    this.activeTeamsSequence = null;
     this.teams = EMPTY_TEAMS;
     this.teamChoices = EMPTY_TEAM_CHOICES;
+    this.teamMetaByScope.clear();
     this.lastTeamsVerifiedAt = null;
     this.evictionGeneration += 1;
     this.activeReviews.clear();
     this.scheduler.cancelMatching((task) => task.cancellableOnHide);
+    this.scheduler.cancelMatching(
+      (task) => task.kind === "confirm" && !task.dispatched,
+      new DispatchRejectedError("unavailable"),
+    );
     for (const [scope, slot] of this.slots) {
       if (scope !== "private") {
         this.deleteSlot(scope);
@@ -1164,13 +1296,16 @@ export class ConnectSkillsCoordinator {
       capabilities,
       verifiedAt,
     };
+    this.activeProbeSequence = null;
     let evictedAny = false;
     const teamScopes = capabilities.teamScopes === true;
     const teamLibrary = capabilities.teamLibrary === true;
     if (!teamScopes) {
       this.teamsStatus = "idle";
+      this.activeTeamsSequence = null;
       this.teams = EMPTY_TEAMS;
       this.teamChoices = EMPTY_TEAM_CHOICES;
+      this.teamMetaByScope.clear();
       this.lastTeamsVerifiedAt = null;
       for (const [scope] of this.slots) {
         if (scope === "private") continue;
@@ -1210,9 +1345,7 @@ export class ConnectSkillsCoordinator {
           slot.error = null;
         }
         this.purgeReviewsForScope(slot.scope);
-        this.scheduler.cancelMatching(
-          (task) => task.scope === slot.scope && task.cancellableOnHide,
-        );
+        this.cancelScopeWorkOnGenerationChange(slot.scope);
       } else {
         slot.mode = nextMode;
       }
@@ -1241,8 +1374,10 @@ export class ConnectSkillsCoordinator {
     if (!unchanged) {
       this.teams = teams;
       this.teamChoices = this.sharedStore.formatTeamChoices(teams);
+      this.rebuildTeamIndex();
     }
     this.teamsStatus = "ready";
+    this.activeTeamsSequence = null;
     this.lastTeamsVerifiedAt = verifiedAt;
     const now = this.nowMs();
     for (const choice of this.teamChoices) {
@@ -1254,6 +1389,9 @@ export class ConnectSkillsCoordinator {
       ) {
         slot.stale = false;
       }
+    }
+    if (!unchanged) {
+      this.scheduler.prunePending();
     }
     if (evictedAny) {
       this.evictionGeneration += 1;
@@ -1300,7 +1438,7 @@ export class ConnectSkillsCoordinator {
       this.capabilitiesState.status === "ready" &&
       this.capabilitiesState.capabilities.teamScopes === true
     ) {
-      this.scheduler.cancelMatching((task) => task.key.includes(":teams:"));
+      this.scheduler.cancelMatching((task) => task.kind === "teams");
       if (fromSkills) {
         const runnerOptions = options ?? this.anyVisibleObserverOptions();
         if (runnerOptions) {
@@ -1441,8 +1579,12 @@ export class ConnectSkillsCoordinator {
 
   private cancelOnHide(activeScopes: ReadonlySet<ConnectRegistryScope> | null): void {
     if (activeScopes === null) {
-      this.scheduler.cancelMatching((task) => task.cancellableOnHide);
+      this.scheduler.cancelMatching(
+        (task) => task.cancellableOnHide || (task.kind === "confirm" && !task.dispatched),
+      );
       let changed = false;
+      this.activeProbeSequence = null;
+      this.activeTeamsSequence = null;
       if (this.capabilitiesState.status === "loading") {
         this.capabilitiesState = { status: "unknown" };
         changed = true;
@@ -1453,7 +1595,9 @@ export class ConnectSkillsCoordinator {
       }
       for (const slot of this.slots.values()) {
         if (slot.status === "loading") {
-          slot.status = slot.first !== null ? "ready" : "idle";
+          slot.loadSeq += 1;
+          slot.status =
+            slot.first !== null ? "ready" : slot.refusedAtSeq !== null ? "denied" : "idle";
           if (slot.first === null) slot.admitted = false;
           changed = true;
         } else if (slot.status === "admission-refused") {
@@ -1473,7 +1617,9 @@ export class ConnectSkillsCoordinator {
     for (const slot of this.slots.values()) {
       if (activeScopes.has(slot.scope)) continue;
       if (slot.status === "loading") {
-        slot.status = slot.first !== null ? "ready" : "idle";
+        slot.loadSeq += 1;
+        slot.status =
+          slot.first !== null ? "ready" : slot.refusedAtSeq !== null ? "denied" : "idle";
         if (slot.first === null) slot.admitted = false;
         changed = true;
       } else if (slot.status === "admission-refused") {
@@ -1488,15 +1634,16 @@ export class ConnectSkillsCoordinator {
   private admitSlotForDemand(
     slot: SkillsSpaceSlot,
     activeDemanded: ReadonlySet<ConnectRegistryScope>,
-  ): boolean {
+  ): { readonly admitted: boolean; readonly changed: boolean } {
     if (slot.admitted) {
       slot.lastUsedSeq = ++this.useSeq;
-      return true;
+      return { admitted: true, changed: false };
     }
     let admittedCount = 0;
     for (const entry of this.slots.values()) {
       if (entry.admitted) admittedCount += 1;
     }
+    let changed = false;
     if (admittedCount >= CONNECT_SKILLS_MAX_RETAINED_FIRST_PAGES) {
       let victim: SkillsSpaceSlot | null = null;
       for (const entry of this.slots.values()) {
@@ -1506,14 +1653,15 @@ export class ConnectSkillsCoordinator {
         }
       }
       if (!victim) {
-        if (slot.status !== "admission-refused" || slot.error !== "busy") {
+        if (slot.status !== "admission-refused" || slot.error !== "busy" || slot.first !== null) {
           slot.status = "admission-refused";
           slot.error = "busy";
           slot.first = null;
           slot.admitted = false;
           this.markDirty();
+          return { admitted: false, changed: true };
         }
-        return false;
+        return { admitted: false, changed: false };
       }
       victim.admitted = false;
       victim.first = null;
@@ -1526,18 +1674,18 @@ export class ConnectSkillsCoordinator {
         victim.error = null;
       }
       this.purgeReviewsForScope(victim.scope);
-      this.scheduler.cancelMatching(
-        (task) => task.scope === victim!.scope && task.cancellableOnHide,
-      );
+      this.cancelScopeWorkOnGenerationChange(victim.scope);
       this.markDirty();
+      changed = true;
     }
     slot.admitted = true;
     slot.lastUsedSeq = ++this.useSeq;
     if (slot.status === "admission-refused") {
       slot.status = "idle";
       slot.error = null;
+      changed = true;
     }
-    return true;
+    return { admitted: true, changed };
   }
 
   private reconcileDemand(focusRecheck: boolean): void {
@@ -1628,16 +1776,18 @@ export class ConnectSkillsCoordinator {
           slot.lastRefusedAt !== null &&
           now - slot.lastRefusedAt >= CONNECT_SKILLS_FOCUS_RECHECK_MS);
       if (!needsLoad) continue;
-      if (!this.admitSlotForDemand(slot, activeDemanded)) {
-        dirty = true;
+      const admission = this.admitSlotForDemand(slot, activeDemanded);
+      if (!admission.admitted) {
+        if (admission.changed) dirty = true;
         continue;
       }
+      if (admission.changed) dirty = true;
       if (slot.status === "ready") {
         slot.stale = true;
       }
-      void this.runFirstPageLoad(scopeOptions, scope, { force: focusRecheck });
+      void this.runFirstPageLoad(scopeOptions, scope, { force: focusRecheck, preAdmitted: true });
     }
-    if (dirty || this.cachedSnapshot === null) {
+    if (dirty) {
       this.emit();
     }
   }
@@ -1653,7 +1803,12 @@ export class ConnectSkillsCoordinator {
       headers: RegistryHeaders,
       relay: ManagedRelay.ManagedRelayClient["Service"],
     ) => Effect.Effect<A, E>,
-    scopedSpace?: ConnectRegistryScope,
+    config: {
+      readonly scopedSpace?: ConnectRegistryScope;
+      readonly isCancelled?: () => boolean;
+      readonly beforeRequest?: () => ConnectSkillsFailure | null;
+      readonly markDispatched?: () => void;
+    } = {},
   ): Promise<{ readonly origin: string; readonly value: A }> {
     const registry = this.registry;
     const isEpochCurrent = () =>
@@ -1662,6 +1817,7 @@ export class ConnectSkillsCoordinator {
       sameAccountIdentity(this.account, expectedAccount);
     const effect = Effect.gen(function* () {
       if (!isEpochCurrent()) return yield* Effect.fail(STALE);
+      if (config.isCancelled?.()) return yield* Effect.fail(CANCELLED);
       const relay = yield* ManagedRelay.ManagedRelayClient;
       if (expectedOrigin !== null && relay.relayUrl !== expectedOrigin) {
         return yield* Effect.fail(ORIGIN_CHANGED);
@@ -1672,9 +1828,13 @@ export class ConnectSkillsCoordinator {
         registry,
         expectedAccount.id,
         (api, bearer, relayService) =>
-          Effect.suspend((): Effect.Effect<A, E | typeof STALE> => {
-            if (!isEpochCurrent()) return Effect.fail(STALE);
-            return request(api, headersForScope(bearer, scopedSpace), relayService);
+          Effect.gen(function* () {
+            if (!isEpochCurrent()) return yield* Effect.fail(STALE);
+            if (config.isCancelled?.()) return yield* Effect.fail(CANCELLED);
+            const rejected = config.beforeRequest?.() ?? null;
+            if (rejected !== null) return yield* Effect.fail(new DispatchRejectedError(rejected));
+            config.markDispatched?.();
+            return yield* request(api, headersForScope(bearer, config.scopedSpace), relayService);
           }),
       );
       return { origin, value };
@@ -1742,6 +1902,10 @@ export class ConnectSkillsCoordinator {
     const expectedEpoch = this.epoch;
     const probeToken = this.sharedStore.beginProbe(account);
     if (!probeToken) return skillsFail("stale");
+    if (force) {
+      this.scheduler.cancelMatching((task) => task.kind === "probe");
+    }
+    this.activeProbeSequence = probeToken.sequence;
     const expectedOrigin = probeToken.expectedOrigin;
     const wasReady = this.capabilitiesState.status === "ready";
     if (!wasReady) {
@@ -1751,11 +1915,12 @@ export class ConnectSkillsCoordinator {
     try {
       const { origin, value: capabilities } = await this.scheduler.schedule({
         key: `${expectedEpoch}:probe:${force ? probeToken.sequence : "ensure"}`,
+        kind: "probe",
         epoch: expectedEpoch,
         scope: null,
         demandScope: null,
-        cancellableOnHide: !force,
-        execute: (cancel) =>
+        cancellableOnHide: true,
+        execute: (cancel, markDispatched, isCancelled) =>
           this.runWithAccount(
             options,
             expectedEpoch,
@@ -1763,6 +1928,7 @@ export class ConnectSkillsCoordinator {
             expectedOrigin,
             cancel,
             (api, headers) => api.getCapabilities({ headers }),
+            { isCancelled, markDispatched },
           ),
       });
       if (expectedEpoch !== this.epoch) {
@@ -1784,8 +1950,13 @@ export class ConnectSkillsCoordinator {
       }
       return skillsOk(capabilities);
     } catch (error) {
+      if (error instanceof DispatchRejectedError) return skillsFail(error.failure);
       if (error === CANCELLED) {
-        if (this.capabilitiesState.status === "loading") {
+        if (
+          this.activeProbeSequence === probeToken.sequence &&
+          this.capabilitiesState.status === "loading"
+        ) {
+          this.activeProbeSequence = null;
           this.capabilitiesState = { status: "unknown" };
           this.emit();
         }
@@ -1795,6 +1966,9 @@ export class ConnectSkillsCoordinator {
       if (terminal !== null) return skillsFail(terminal);
       if (expectedEpoch !== this.epoch) {
         return skillsFail("stale");
+      }
+      if (this.activeProbeSequence === probeToken.sequence) {
+        this.activeProbeSequence = null;
       }
       const failure = classifySkillsFailure(error);
       if (!wasReady && this.capabilitiesState.status === "loading") {
@@ -1812,6 +1986,15 @@ export class ConnectSkillsCoordinator {
           }
         }
         this.emit();
+      } else if (wasReady && force) {
+        let markedStale = false;
+        for (const slot of this.slots.values()) {
+          if (slot.first !== null && !slot.stale) {
+            slot.stale = true;
+            markedStale = true;
+          }
+        }
+        if (markedStale) this.emit();
       }
       return skillsFail(failure);
     }
@@ -1835,6 +2018,10 @@ export class ConnectSkillsCoordinator {
     const expectedEpoch = this.epoch;
     const teamsToken = this.sharedStore.beginTeamsLoad(account);
     if (!teamsToken) return skillsFail("stale");
+    if (input.force) {
+      this.scheduler.cancelMatching((task) => task.kind === "teams");
+    }
+    this.activeTeamsSequence = teamsToken.sequence;
     const expectedOrigin = teamsToken.expectedOrigin;
 
     if (this.teamsStatus !== "loading") {
@@ -1854,11 +2041,12 @@ export class ConnectSkillsCoordinator {
     try {
       const { origin, value } = await this.scheduler.schedule({
         key: `${expectedEpoch}:teams:${input.force ? `force:${teamsToken.sequence}` : "ensure"}`,
+        kind: "teams",
         epoch: expectedEpoch,
         scope: null,
         demandScope: null,
-        cancellableOnHide: !input.force,
-        execute: (cancel) =>
+        cancellableOnHide: true,
+        execute: (cancel, markDispatched, isCancelled) =>
           this.runWithAccount(
             options,
             expectedEpoch,
@@ -1879,6 +2067,7 @@ export class ConnectSkillsCoordinator {
                 if (!relayService.listMyTeams) return yield* Effect.fail(CLIENT_MISSING);
                 return yield* relayService.listMyTeams({ headers: bearer });
               }),
+            { isCancelled, markDispatched },
           ),
       });
       if (
@@ -1904,8 +2093,10 @@ export class ConnectSkillsCoordinator {
       }
       return skillsOk(activeTeams);
     } catch (error) {
+      if (error instanceof DispatchRejectedError) return skillsFail(error.failure);
       if (error === CANCELLED) {
-        if (this.teamsStatus === "loading") {
+        if (this.activeTeamsSequence === teamsToken.sequence && this.teamsStatus === "loading") {
+          this.activeTeamsSequence = null;
           this.teamsStatus = this.lastTeamsVerifiedAt !== null ? "ready" : "idle";
           this.emit();
         }
@@ -1917,6 +2108,9 @@ export class ConnectSkillsCoordinator {
         this.sharedStore.applyOriginChanged(account, undefined, true);
         this.emit();
         return skillsFail("stale");
+      }
+      if (this.activeTeamsSequence === teamsToken.sequence) {
+        this.activeTeamsSequence = null;
       }
       const failure = classifySkillsFailure(error);
       if (failure === "signed-out") {
@@ -1938,7 +2132,7 @@ export class ConnectSkillsCoordinator {
   private async runFirstPageLoad(
     options: ConnectRegistryWorkflowOptions,
     scope: ConnectRegistryScope,
-    input: { readonly force: boolean },
+    input: { readonly force: boolean; readonly preAdmitted?: boolean },
   ): Promise<ConnectSkillsResult<void>> {
     const account = this.account;
     if (!account || this.terminalSignedOut) return skillsFail("signed-out");
@@ -1950,10 +2144,13 @@ export class ConnectSkillsCoordinator {
     if (!this.isScopeEligible(scope)) return skillsFail("denied");
 
     const slot = this.getOrCreateSlot(scope);
-    const activeDemanded = new Set(this.visibleDemandedScopesWithOptions().keys());
-    if (!this.admitSlotForDemand(slot, activeDemanded)) {
-      this.emit();
-      return skillsFail("busy");
+    if (!input.preAdmitted) {
+      const activeDemanded = new Set(this.visibleDemandedScopesWithOptions().keys());
+      const admission = this.admitSlotForDemand(slot, activeDemanded);
+      if (!admission.admitted) {
+        if (admission.changed) this.emit();
+        return skillsFail("busy");
+      }
     }
 
     const expectedEpoch = this.epoch;
@@ -1963,9 +2160,7 @@ export class ConnectSkillsCoordinator {
     slot.mode = mode;
     if (input.force) {
       slot.loadSeq += 1;
-      this.scheduler.cancelMatching(
-        (task) => task.scope === scope && task.demandScope === scope && task.cancellableOnHide,
-      );
+      this.scheduler.cancelMatching((task) => task.kind === "first-page" && task.scope === scope);
     }
     const loadSeq = slot.loadSeq;
     const wasDenied = slot.refusedAtSeq !== null;
@@ -1978,14 +2173,32 @@ export class ConnectSkillsCoordinator {
     slot.error = null;
     this.emit();
 
+    const validateFirstPageDispatch = (): ConnectSkillsFailure | null => {
+      if (!this.account || this.terminalSignedOut) return "signed-out";
+      if (
+        expectedEpoch !== this.epoch ||
+        this.slots.get(scope) !== slot ||
+        slot.generation !== expectedGeneration ||
+        slot.mode !== mode ||
+        effectiveLoadSeq !== slot.loadSeq
+      ) {
+        return "stale";
+      }
+      if (!this.isScopeEligible(scope)) return "denied";
+      if (!slot.admitted && !this.hasVisibleDemandFor(scope)) return "cancelled";
+      return null;
+    };
+
     try {
       const { value: page } = await this.scheduler.schedule({
         key: `${expectedEpoch}:first:${scope}:${expectedGeneration}:${mode}:${effectiveLoadSeq}`,
+        kind: "first-page",
         epoch: expectedEpoch,
         scope,
         demandScope: scope,
-        cancellableOnHide: !input.force,
-        execute: (cancel) =>
+        cancellableOnHide: true,
+        beforeDispatch: validateFirstPageDispatch,
+        execute: (cancel, markDispatched, isCancelled) =>
           this.runWithAccount(
             options,
             expectedEpoch,
@@ -2000,7 +2213,12 @@ export class ConnectSkillsCoordinator {
                     ? { limit: CONNECT_SKILLS_DEFAULT_PAGE_LIMIT, includeSkills: "true" }
                     : { limit: CONNECT_SKILLS_DEFAULT_PAGE_LIMIT },
               }),
-            scope,
+            {
+              scopedSpace: scope,
+              isCancelled,
+              beforeRequest: validateFirstPageDispatch,
+              markDispatched,
+            },
           ),
       });
 
@@ -2008,12 +2226,19 @@ export class ConnectSkillsCoordinator {
         expectedEpoch !== this.epoch ||
         this.slots.get(scope) !== slot ||
         slot.generation !== expectedGeneration ||
-        slot.mode !== mode
+        slot.mode !== mode ||
+        effectiveLoadSeq !== slot.loadSeq
       ) {
         return skillsFail("stale");
       }
       if (slot.refusedAtSeq !== null && effectiveLoadSeq <= slot.refusedAtSeq) {
         return skillsFail("stale");
+      }
+      if (!slot.admitted) {
+        const activeDemanded = new Set(this.visibleDemandedScopesWithOptions().keys());
+        if (!activeDemanded.has(scope) || !this.admitSlotForDemand(slot, activeDemanded).admitted) {
+          return skillsFail("cancelled");
+        }
       }
       if (mode === "skills" && !isValidRichPackagesPage(page)) {
         slot.first = null;
@@ -2042,8 +2267,14 @@ export class ConnectSkillsCoordinator {
       this.emit();
       return skillsOk(undefined);
     } catch (error) {
+      if (error instanceof DispatchRejectedError) return skillsFail(error.failure);
       if (error === CANCELLED) {
-        if (this.slots.get(scope) === slot && slot.generation === expectedGeneration) {
+        if (
+          expectedEpoch === this.epoch &&
+          this.slots.get(scope) === slot &&
+          slot.generation === expectedGeneration &&
+          effectiveLoadSeq === slot.loadSeq
+        ) {
           slot.status =
             slot.first !== null ? "ready" : slot.refusedAtSeq !== null ? "denied" : "idle";
           if (slot.first === null) slot.admitted = false;
@@ -2056,7 +2287,8 @@ export class ConnectSkillsCoordinator {
       if (
         expectedEpoch !== this.epoch ||
         this.slots.get(scope) !== slot ||
-        slot.generation !== expectedGeneration
+        slot.generation !== expectedGeneration ||
+        effectiveLoadSeq !== slot.loadSeq
       ) {
         return skillsFail("stale");
       }
@@ -2232,16 +2464,39 @@ export class ConnectSkillsCoordinator {
     const expectedEpoch = this.epoch;
     const expectedOrigin = this.resolvedOrigin ?? account.origin;
     const expectedGeneration = scopeRef.generation;
+    const validateLoadMoreDispatch = (): ConnectSkillsFailure | null => {
+      if (!this.account || this.terminalSignedOut) return "signed-out";
+      if (!this.isScopeRefCurrent(scopeRef)) return "stale";
+      if (!this.hasVisibleDemandFor(scopeRef.scope)) return "cancelled";
+      if (this.capabilitiesState.status !== "ready") {
+        return this.capabilitiesState.status === "unavailable" ? "unavailable" : "offline";
+      }
+      const currentSlot = this.slots.get(scopeRef.scope);
+      if (
+        !currentSlot ||
+        currentSlot.status === "denied" ||
+        !this.isScopeEligible(scopeRef.scope)
+      ) {
+        return "denied";
+      }
+      if (currentSlot.status === "admission-refused") return "busy";
+      if (continuation.kind === "head-skills" && currentSlot.mode !== "skills") {
+        return "unavailable";
+      }
+      return null;
+    };
 
     try {
       if (continuation.kind === "packages") {
         const { value: page } = await this.scheduler.schedule({
           key: `${expectedEpoch}:packages-more:${scopeRef.scope}:${expectedGeneration}:${continuation.cursor}`,
+          kind: "read",
           epoch: expectedEpoch,
           scope: scopeRef.scope,
           demandScope: scopeRef.scope,
           cancellableOnHide: true,
-          execute: (cancel) =>
+          beforeDispatch: validateLoadMoreDispatch,
+          execute: (cancel, markDispatched, isCancelled) =>
             this.runWithAccount(
               options,
               expectedEpoch,
@@ -2263,7 +2518,12 @@ export class ConnectSkillsCoordinator {
                           cursor: continuation.cursor,
                         },
                 }),
-              scopeRef.scope,
+              {
+                scopedSpace: scopeRef.scope,
+                isCancelled,
+                beforeRequest: validateLoadMoreDispatch,
+                markDispatched,
+              },
             ),
         });
         if (!this.isScopeRefCurrent(scopeRef)) return skillsFail("stale");
@@ -2279,11 +2539,13 @@ export class ConnectSkillsCoordinator {
 
       const { value: page } = await this.scheduler.schedule({
         key: `${expectedEpoch}:head-skills:${scopeRef.scope}:${expectedGeneration}:${continuation.packageId}:${continuation.revisionId}:${continuation.cursor}`,
+        kind: "read",
         epoch: expectedEpoch,
         scope: scopeRef.scope,
         demandScope: scopeRef.scope,
         cancellableOnHide: true,
-        execute: (cancel) =>
+        beforeDispatch: validateLoadMoreDispatch,
+        execute: (cancel, markDispatched, isCancelled) =>
           this.runWithAccount(
             options,
             expectedEpoch,
@@ -2300,11 +2562,16 @@ export class ConnectSkillsCoordinator {
                   cursor: continuation.cursor,
                 },
               }),
-            scopeRef.scope,
+            {
+              scopedSpace: scopeRef.scope,
+              isCancelled,
+              beforeRequest: validateLoadMoreDispatch,
+              markDispatched,
+            },
           ),
       });
       if (!this.isScopeRefCurrent(scopeRef)) return skillsFail("stale");
-      if (!isValidRichRevisionsPage(page, continuation.revisionId)) {
+      if (!isValidRichRevisionsPage(page, continuation.packageId, continuation.revisionId)) {
         return skillsFail("incompatible");
       }
       return skillsOk({
@@ -2315,6 +2582,7 @@ export class ConnectSkillsCoordinator {
         nextCursor: page.nextCursor,
       });
     } catch (error) {
+      if (error instanceof DispatchRejectedError) return skillsFail(error.failure);
       if (error === CANCELLED) return skillsFail("cancelled");
       const terminal = this.handleTerminalRelayError(error, expectedEpoch, account, true);
       if (terminal !== null) return skillsFail(terminal);
@@ -2347,6 +2615,7 @@ export class ConnectSkillsCoordinator {
     const account = this.account;
     if (!account || this.terminalSignedOut) return skillsFail("signed-out");
     if (!this.isScopeRefCurrent(scopeRef)) return skillsFail("stale");
+    if (!this.hasVisibleObservers()) return skillsFail("cancelled");
     if (this.capabilitiesState.status !== "ready") {
       return skillsFail(
         this.capabilitiesState.status === "unavailable" ? "unavailable" : "offline",
@@ -2361,15 +2630,34 @@ export class ConnectSkillsCoordinator {
     const expectedEpoch = this.epoch;
     const expectedOrigin = this.resolvedOrigin ?? account.origin;
     const expectedGeneration = scopeRef.generation;
+    const validateOpenPackageDispatch = (): ConnectSkillsFailure | null => {
+      if (!this.account || this.terminalSignedOut) return "signed-out";
+      if (!this.isScopeRefCurrent(scopeRef)) return "stale";
+      if (!this.hasVisibleObservers()) return "cancelled";
+      if (this.capabilitiesState.status !== "ready") {
+        return this.capabilitiesState.status === "unavailable" ? "unavailable" : "offline";
+      }
+      const currentSlot = this.slots.get(scopeRef.scope);
+      if (
+        !currentSlot ||
+        currentSlot.status === "denied" ||
+        !this.isScopeEligible(scopeRef.scope)
+      ) {
+        return "denied";
+      }
+      return null;
+    };
 
     try {
       const { value: page } = await this.scheduler.schedule({
         key: `${expectedEpoch}:open-package:${scopeRef.scope}:${expectedGeneration}:${packageId}:${cursor ?? ""}`,
+        kind: "read",
         epoch: expectedEpoch,
         scope: scopeRef.scope,
         demandScope: scopeRef.scope,
         cancellableOnHide: true,
-        execute: (cancel) =>
+        beforeDispatch: validateOpenPackageDispatch,
+        execute: (cancel, markDispatched, isCancelled) =>
           this.runWithAccount(
             options,
             expectedEpoch,
@@ -2392,15 +2680,36 @@ export class ConnectSkillsCoordinator {
                         ...(cursor !== undefined ? { cursor } : {}),
                       },
               }),
-            scopeRef.scope,
+            {
+              scopedSpace: scopeRef.scope,
+              isCancelled,
+              beforeRequest: validateOpenPackageDispatch,
+              markDispatched,
+            },
           ),
       });
       if (!this.isScopeRefCurrent(scopeRef)) return skillsFail("stale");
-      if (mode === "skills" && !isValidRichRevisionsPage(page)) {
+      if (mode === "skills") {
+        if (!isValidRichRevisionsPage(page, packageId)) {
+          return skillsFail("incompatible");
+        }
+      } else if (!page.revisions.every((revision) => revision.packageId === packageId)) {
         return skillsFail("incompatible");
+      }
+      if (
+        cursor === undefined &&
+        page.revisions.length === 0 &&
+        page.nextCursor === null &&
+        this.slots
+          .get(scopeRef.scope)
+          ?.first?.packages.some((pkg) => pkg.packageId === packageId) &&
+        this.hasVisibleDemandFor(scopeRef.scope)
+      ) {
+        void this.runFirstPageLoad(options, scopeRef.scope, { force: true });
       }
       return skillsOk({ revisions: page.revisions, nextCursor: page.nextCursor });
     } catch (error) {
+      if (error instanceof DispatchRejectedError) return skillsFail(error.failure);
       if (error === CANCELLED) return skillsFail("cancelled");
       const terminal = this.handleTerminalRelayError(error, expectedEpoch, account, true);
       if (terminal !== null) return skillsFail(terminal);
@@ -2424,6 +2733,7 @@ export class ConnectSkillsCoordinator {
     const account = this.account;
     if (!account || this.terminalSignedOut) return skillsFail("signed-out");
     if (!this.isScopeRefCurrent(ref.source)) return skillsFail("stale");
+    if (!this.hasVisibleObservers()) return skillsFail("cancelled");
     if (this.capabilitiesState.status !== "ready") {
       return skillsFail(
         this.capabilitiesState.status === "unavailable" ? "unavailable" : "offline",
@@ -2437,15 +2747,34 @@ export class ConnectSkillsCoordinator {
     const expectedEpoch = this.epoch;
     const expectedOrigin = this.resolvedOrigin ?? account.origin;
     const expectedGeneration = ref.source.generation;
+    const validatePreviewPullDispatch = (): ConnectSkillsFailure | null => {
+      if (!this.account || this.terminalSignedOut) return "signed-out";
+      if (!this.isScopeRefCurrent(ref.source)) return "stale";
+      if (!this.hasVisibleObservers()) return "cancelled";
+      if (this.capabilitiesState.status !== "ready") {
+        return this.capabilitiesState.status === "unavailable" ? "unavailable" : "offline";
+      }
+      const currentSlot = this.slots.get(ref.source.scope);
+      if (
+        !currentSlot ||
+        currentSlot.status === "denied" ||
+        !this.isScopeEligible(ref.source.scope)
+      ) {
+        return "denied";
+      }
+      return null;
+    };
 
     try {
       const { value: result } = await this.scheduler.schedule({
         key: `${expectedEpoch}:preview-pull:${ref.source.scope}:${expectedGeneration}:${ref.packageId}:${ref.revisionId}`,
+        kind: "read",
         epoch: expectedEpoch,
         scope: ref.source.scope,
         demandScope: null,
-        cancellableOnHide: false,
-        execute: (cancel) =>
+        cancellableOnHide: true,
+        beforeDispatch: validatePreviewPullDispatch,
+        execute: (cancel, markDispatched, isCancelled) =>
           this.runWithAccount(
             options,
             expectedEpoch,
@@ -2457,7 +2786,12 @@ export class ConnectSkillsCoordinator {
                 headers,
                 params: { packageId: ref.packageId, revisionId: ref.revisionId },
               }),
-            ref.source.scope,
+            {
+              scopedSpace: ref.source.scope,
+              isCancelled,
+              beforeRequest: validatePreviewPullDispatch,
+              markDispatched,
+            },
           ),
       });
       if (!this.isScopeRefCurrent(ref.source)) return skillsFail("stale");
@@ -2480,9 +2814,11 @@ export class ConnectSkillsCoordinator {
         reviewId: review.reviewId,
         createdAt: this.nowMs(),
         review,
+        claiming: false,
       });
       return skillsOk(review);
     } catch (error) {
+      if (error instanceof DispatchRejectedError) return skillsFail(error.failure);
       if (error === CANCELLED) return skillsFail("cancelled");
       const terminal = this.handleTerminalRelayError(error, expectedEpoch, account, true);
       if (terminal !== null) return skillsFail(terminal);
@@ -2518,6 +2854,9 @@ export class ConnectSkillsCoordinator {
     if (!stored || stored.kind !== "pull" || stored.review !== review) {
       return skillsFail("stale");
     }
+    if (stored.claiming) {
+      return skillsFail("busy");
+    }
     if (!this.isScopeRefCurrent(review.ref.source)) {
       this.activeReviews.delete(review.reviewId);
       return skillsFail("stale");
@@ -2530,111 +2869,156 @@ export class ConnectSkillsCoordinator {
     if (!options.portableAvailable(destination)) {
       return skillsFail("unavailable");
     }
+    if (!this.scheduler.hasCapacity()) {
+      return skillsFail("busy");
+    }
 
     const expectedEpoch = this.epoch;
     const expectedOrigin = this.resolvedOrigin ?? account.origin;
     const expectedGeneration = review.ref.source.generation;
-
-    let fresh: { readonly origin: string; readonly value: ConnectRegistryPullResponse };
-    try {
-      fresh = await this.scheduler.schedule({
-        key: `${expectedEpoch}:confirm-pull:${review.reviewId}`,
-        epoch: expectedEpoch,
-        scope: review.ref.source.scope,
-        demandScope: null,
-        cancellableOnHide: false,
-        execute: (cancel) =>
-          this.runWithAccount(
-            options,
-            expectedEpoch,
-            account,
-            expectedOrigin,
-            cancel,
-            (api, headers) =>
-              api.pullRevision({
-                headers,
-                params: {
-                  packageId: review.ref.packageId,
-                  revisionId: review.ref.revisionId,
-                },
-              }),
-            review.ref.source.scope,
-          ),
-      });
-    } catch (error) {
-      if (error === CANCELLED) return skillsFail("cancelled");
-      const terminal = this.handleTerminalRelayError(error, expectedEpoch, account, true);
-      if (terminal !== null) return skillsFail(terminal);
-      const failure = classifySkillsFailure(error, { allowRevisionNotFound: true });
-      if (failure === "denied") {
-        this.applyScopedRefusal(
-          review.ref.source.scope,
-          expectedEpoch,
-          expectedGeneration,
-          options,
-          true,
-        );
-        return skillsFail("denied");
+    const validatePullDispatch = (): ConnectSkillsFailure | null => {
+      if (!this.account || this.terminalSignedOut) return "signed-out";
+      this.pruneExpiredReviews();
+      const currentStored = this.activeReviews.get(review.reviewId);
+      if (!currentStored || currentStored.kind !== "pull" || currentStored.review !== review) {
+        return "stale";
       }
-      if (failure === "revision-gone") {
+      if (!this.isScopeRefCurrent(review.ref.source)) {
         this.activeReviews.delete(review.reviewId);
-        if (this.hasVisibleDemandFor(review.ref.source.scope)) {
-          void this.runFirstPageLoad(options, review.ref.source.scope, { force: true });
-        }
+        return "stale";
       }
-      return skillsFail(failure);
-    }
+      const currentSlot = this.slots.get(review.ref.source.scope);
+      if (
+        !currentSlot ||
+        currentSlot.status === "denied" ||
+        !this.isScopeEligible(review.ref.source.scope)
+      ) {
+        this.activeReviews.delete(review.reviewId);
+        return "denied";
+      }
+      if (!options.portableAvailable(destination)) {
+        return "unavailable";
+      }
+      return null;
+    };
 
-    // Revalidate authority, generation, review lifetime, files, and destination before local import.
-    this.pruneExpiredReviews();
-    const stillStored = this.activeReviews.get(review.reviewId);
-    if (
-      !stillStored ||
-      stillStored.kind !== "pull" ||
-      stillStored.review !== review ||
-      !this.isScopeRefCurrent(review.ref.source) ||
-      !this.isScopeEligible(review.ref.source.scope)
-    ) {
-      this.activeReviews.delete(review.reviewId);
-      return skillsFail("stale");
-    }
-    if (
-      fresh.value.revision.packageId !== review.ref.packageId ||
-      fresh.value.revision.revisionId !== review.ref.revisionId ||
-      !sameFiles(
-        fresh.value.revision.files.map((entry) => entry.file),
-        review.files,
-      )
-    ) {
-      this.activeReviews.delete(review.reviewId);
-      return skillsFail("stale");
-    }
-    if (!options.portableAvailable(destination)) {
-      return skillsFail("unavailable");
-    }
+    stored.claiming = true;
+    try {
+      let fresh: { readonly origin: string; readonly value: ConnectRegistryPullResponse };
+      try {
+        fresh = await this.scheduler.schedule({
+          key: `${expectedEpoch}:confirm-pull:${review.reviewId}`,
+          kind: "confirm",
+          priority: "confirm",
+          reviewId: review.reviewId,
+          epoch: expectedEpoch,
+          scope: review.ref.source.scope,
+          demandScope: null,
+          cancellableOnHide: false,
+          beforeDispatch: validatePullDispatch,
+          execute: (cancel, markDispatched, isCancelled) =>
+            this.runWithAccount(
+              options,
+              expectedEpoch,
+              account,
+              expectedOrigin,
+              cancel,
+              (api, headers) =>
+                api.pullRevision({
+                  headers,
+                  params: {
+                    packageId: review.ref.packageId,
+                    revisionId: review.ref.revisionId,
+                  },
+                }),
+              {
+                scopedSpace: review.ref.source.scope,
+                isCancelled,
+                beforeRequest: validatePullDispatch,
+                markDispatched,
+              },
+            ),
+        });
+      } catch (error) {
+        if (error instanceof DispatchRejectedError) return skillsFail(error.failure);
+        if (error === CANCELLED) return skillsFail("cancelled");
+        const terminal = this.handleTerminalRelayError(error, expectedEpoch, account, true);
+        if (terminal !== null) return skillsFail(terminal);
+        const failure = classifySkillsFailure(error, { allowRevisionNotFound: true });
+        if (failure === "denied") {
+          this.applyScopedRefusal(
+            review.ref.source.scope,
+            expectedEpoch,
+            expectedGeneration,
+            options,
+            true,
+          );
+          return skillsFail("denied");
+        }
+        if (failure === "revision-gone") {
+          this.activeReviews.delete(review.reviewId);
+          if (this.hasVisibleDemandFor(review.ref.source.scope)) {
+            void this.runFirstPageLoad(options, review.ref.source.scope, { force: true });
+          }
+        }
+        return skillsFail(failure);
+      }
 
-    this.activeReviews.delete(review.reviewId);
-    const importResult = await this.withAccountWriteLock(account, () =>
-      runAtomCommand(
-        this.registry,
-        options.commands.importRevision,
-        {
-          environmentId: destination,
-          input: {
-            packageId: review.ref.packageId,
-            revisionId: review.ref.revisionId,
-            revision: fresh.value.revision,
-            confirmed: true,
+      // Revalidate authority, generation, review lifetime, files, and destination before local import.
+      this.pruneExpiredReviews();
+      const stillStored = this.activeReviews.get(review.reviewId);
+      if (
+        !stillStored ||
+        stillStored.kind !== "pull" ||
+        stillStored.review !== review ||
+        !this.isScopeRefCurrent(review.ref.source) ||
+        !this.isScopeEligible(review.ref.source.scope)
+      ) {
+        this.activeReviews.delete(review.reviewId);
+        return skillsFail("stale");
+      }
+      if (
+        fresh.value.revision.packageId !== review.ref.packageId ||
+        fresh.value.revision.revisionId !== review.ref.revisionId ||
+        !sameFiles(
+          fresh.value.revision.files.map((entry) => entry.file),
+          review.files,
+        )
+      ) {
+        this.activeReviews.delete(review.reviewId);
+        return skillsFail("stale");
+      }
+      if (!options.portableAvailable(destination)) {
+        return skillsFail("unavailable");
+      }
+
+      this.activeReviews.delete(review.reviewId);
+      const importResult = await this.withAccountWriteLock(account, () =>
+        runAtomCommand(
+          this.registry,
+          options.commands.importRevision,
+          {
+            environmentId: destination,
+            input: {
+              packageId: review.ref.packageId,
+              revisionId: review.ref.revisionId,
+              revision: fresh.value.revision,
+              confirmed: true,
+            },
           },
-        },
-        { reportFailure: false },
-      ),
-    );
-    if (importResult._tag === "Success") {
-      return skillsOk(undefined);
+          { reportFailure: false },
+        ),
+      );
+      if (importResult._tag === "Success") {
+        return skillsOk(undefined);
+      }
+      const importError = squashAtomCommandFailure(importResult);
+      return skillsFail(classifySkillsFailure(importError));
+    } finally {
+      if (this.activeReviews.get(review.reviewId) === stored) {
+        stored.claiming = false;
+      }
     }
-    const importError = squashAtomCommandFailure(importResult);
-    return skillsFail(classifySkillsFailure(importError));
   }
 
   async previewPublish(
@@ -2695,6 +3079,7 @@ export class ConnectSkillsCoordinator {
       reviewId: review.reviewId,
       createdAt: this.nowMs(),
       review,
+      claiming: false,
     });
     return skillsOk(review);
   }
@@ -2711,6 +3096,9 @@ export class ConnectSkillsCoordinator {
     if (!stored || stored.kind !== "publish" || stored.review !== review) {
       return skillsFail("stale");
     }
+    if (stored.claiming) {
+      return skillsFail("busy");
+    }
     if (!this.isScopeRefCurrent(review.destination)) {
       this.activeReviews.delete(review.reviewId);
       return skillsFail("stale");
@@ -2724,102 +3112,138 @@ export class ConnectSkillsCoordinator {
     if (!options.portableAvailable(review.environmentId)) {
       return skillsFail("unavailable");
     }
+    if (!this.scheduler.hasCapacity()) {
+      return skillsFail("busy");
+    }
 
     const expectedEpoch = this.epoch;
     const expectedOrigin = this.resolvedOrigin ?? account.origin;
     const expectedGeneration = review.destination.generation;
-
-    const exportResult = await runAtomCommand(
-      this.registry,
-      options.commands.exportRevision,
-      {
-        environmentId: review.environmentId,
-        input: {
-          packageId: review.packageId,
-          revisionId: review.revisionId,
-          confirmed: true,
-        },
-      },
-      { reportFailure: false },
-    );
-    if (exportResult._tag !== "Success") {
-      return skillsFail(classifySkillsFailure(squashAtomCommandFailure(exportResult)));
-    }
-
-    this.pruneExpiredReviews();
-    const stillStored = this.activeReviews.get(review.reviewId);
-    if (
-      !stillStored ||
-      stillStored.kind !== "publish" ||
-      stillStored.review !== review ||
-      !this.isScopeRefCurrent(review.destination) ||
-      !this.isScopeEligible(review.destination.scope)
-    ) {
-      this.activeReviews.delete(review.reviewId);
-      return skillsFail("stale");
-    }
-
-    const revision = exportResult.value;
-    if (
-      revision.packageId !== review.packageId ||
-      revision.revisionId !== review.revisionId ||
-      !sameFiles(
-        revision.files.map((entry) => entry.file),
-        review.files,
-      )
-    ) {
-      this.activeReviews.delete(review.reviewId);
-      return skillsFail("stale");
-    }
-
-    this.activeReviews.delete(review.reviewId);
-    try {
-      await this.withAccountWriteLock(account, () =>
-        this.scheduler.schedule({
-          key: `${expectedEpoch}:confirm-publish:${review.reviewId}`,
-          epoch: expectedEpoch,
-          scope: review.destination.scope,
-          demandScope: null,
-          cancellableOnHide: false,
-          execute: (cancel) =>
-            this.runWithAccount(
-              options,
-              expectedEpoch,
-              account,
-              expectedOrigin,
-              cancel,
-              (api, headers) =>
-                api.publishRevision({
-                  headers,
-                  params: { packageId: review.packageId },
-                  payload: { revision, sourceEnvironmentId: review.environmentId },
-                }),
-              review.destination.scope,
-            ),
-        }),
-      );
-    } catch (error) {
-      if (error === CANCELLED) return skillsFail("cancelled");
-      const terminal = this.handleTerminalRelayError(error, expectedEpoch, account, true);
-      if (terminal !== null) return skillsFail(terminal);
-      const failure = classifySkillsFailure(error);
-      if (failure === "denied") {
-        this.applyScopedRefusal(
-          review.destination.scope,
-          expectedEpoch,
-          expectedGeneration,
-          options,
-          true,
-        );
-        return skillsFail("denied");
+    const validatePublishDispatch = (): ConnectSkillsFailure | null => {
+      if (!this.account || this.terminalSignedOut) return "signed-out";
+      this.pruneExpiredReviews();
+      const currentStored = this.activeReviews.get(review.reviewId);
+      if (!currentStored || currentStored.kind !== "publish" || currentStored.review !== review) {
+        return "stale";
       }
-      return skillsFail(failure);
-    }
+      if (!this.isScopeRefCurrent(review.destination)) {
+        this.activeReviews.delete(review.reviewId);
+        return "stale";
+      }
+      const currentSlot = this.slots.get(review.destination.scope);
+      if (
+        !currentSlot ||
+        currentSlot.status === "denied" ||
+        !this.isScopeEligible(review.destination.scope)
+      ) {
+        this.activeReviews.delete(review.reviewId);
+        return "denied";
+      }
+      return null;
+    };
 
-    if (expectedEpoch === this.epoch && sameAccountIdentity(this.account, account)) {
-      this.invalidateMutatedScope(account, review.destination.scope, options);
+    stored.claiming = true;
+    try {
+      const exportResult = await runAtomCommand(
+        this.registry,
+        options.commands.exportRevision,
+        {
+          environmentId: review.environmentId,
+          input: {
+            packageId: review.packageId,
+            revisionId: review.revisionId,
+            confirmed: true,
+          },
+        },
+        { reportFailure: false },
+      );
+      if (exportResult._tag !== "Success") {
+        return skillsFail(classifySkillsFailure(squashAtomCommandFailure(exportResult)));
+      }
+
+      const preScheduleFailure = validatePublishDispatch();
+      if (preScheduleFailure !== null) return skillsFail(preScheduleFailure);
+
+      const revision = exportResult.value;
+      if (
+        revision.packageId !== review.packageId ||
+        revision.revisionId !== review.revisionId ||
+        !sameFiles(
+          revision.files.map((entry) => entry.file),
+          review.files,
+        )
+      ) {
+        this.activeReviews.delete(review.reviewId);
+        return skillsFail("stale");
+      }
+
+      try {
+        await this.withAccountWriteLock(account, () =>
+          this.scheduler.schedule({
+            key: `${expectedEpoch}:confirm-publish:${review.reviewId}`,
+            kind: "confirm",
+            priority: "confirm",
+            reviewId: review.reviewId,
+            epoch: expectedEpoch,
+            scope: review.destination.scope,
+            demandScope: null,
+            cancellableOnHide: false,
+            beforeDispatch: validatePublishDispatch,
+            execute: (cancel, markDispatched, isCancelled) =>
+              this.runWithAccount(
+                options,
+                expectedEpoch,
+                account,
+                expectedOrigin,
+                cancel,
+                (api, headers) =>
+                  api.publishRevision({
+                    headers,
+                    params: { packageId: review.packageId },
+                    payload: { revision, sourceEnvironmentId: review.environmentId },
+                  }),
+                {
+                  scopedSpace: review.destination.scope,
+                  isCancelled,
+                  beforeRequest: () => {
+                    const failure = validatePublishDispatch();
+                    if (failure !== null) return failure;
+                    this.activeReviews.delete(review.reviewId);
+                    return null;
+                  },
+                  markDispatched,
+                },
+              ),
+          }),
+        );
+      } catch (error) {
+        if (error instanceof DispatchRejectedError) return skillsFail(error.failure);
+        if (error === CANCELLED) return skillsFail("cancelled");
+        const terminal = this.handleTerminalRelayError(error, expectedEpoch, account, true);
+        if (terminal !== null) return skillsFail(terminal);
+        const failure = classifySkillsFailure(error);
+        if (failure === "denied") {
+          this.applyScopedRefusal(
+            review.destination.scope,
+            expectedEpoch,
+            expectedGeneration,
+            options,
+            true,
+          );
+          return skillsFail("denied");
+        }
+        return skillsFail(failure);
+      }
+
+      if (expectedEpoch === this.epoch && sameAccountIdentity(this.account, account)) {
+        this.invalidateMutatedScope(account, review.destination.scope, options);
+      }
+      return skillsOk(undefined);
+    } finally {
+      if (this.activeReviews.get(review.reviewId) === stored) {
+        stored.claiming = false;
+      }
     }
-    return skillsOk(undefined);
   }
 
   async removeRevision(
@@ -2847,16 +3271,39 @@ export class ConnectSkillsCoordinator {
     const expectedEpoch = this.epoch;
     const expectedOrigin = this.resolvedOrigin ?? account.origin;
     const expectedGeneration = ref.source.generation;
+    const validateRemoveDispatch = (): ConnectSkillsFailure | null => {
+      if (!this.account || this.terminalSignedOut) return "signed-out";
+      if (!this.isScopeRefCurrent(ref.source)) return "stale";
+      if (this.capabilitiesState.status !== "ready") {
+        return this.capabilitiesState.status === "unavailable" ? "unavailable" : "offline";
+      }
+      const currentSlot = this.slots.get(ref.source.scope);
+      if (
+        !currentSlot ||
+        currentSlot.status === "denied" ||
+        !this.isScopeEligible(ref.source.scope)
+      ) {
+        return "denied";
+      }
+      const currentRole = this.roleForScope(ref.source.scope);
+      if (currentRole !== "owner" && currentRole !== "admin") {
+        return "denied";
+      }
+      return null;
+    };
 
     try {
       await this.withAccountWriteLock(account, () =>
         this.scheduler.schedule({
           key: `${expectedEpoch}:remove-revision:${ref.source.scope}:${expectedGeneration}:${ref.packageId}:${ref.revisionId}`,
+          kind: "confirm",
+          priority: "confirm",
           epoch: expectedEpoch,
           scope: ref.source.scope,
           demandScope: null,
           cancellableOnHide: false,
-          execute: (cancel) =>
+          beforeDispatch: validateRemoveDispatch,
+          execute: (cancel, markDispatched, isCancelled) =>
             this.runWithAccount(
               options,
               expectedEpoch,
@@ -2868,11 +3315,17 @@ export class ConnectSkillsCoordinator {
                   headers,
                   params: { packageId: ref.packageId, revisionId: ref.revisionId },
                 }),
-              ref.source.scope,
+              {
+                scopedSpace: ref.source.scope,
+                isCancelled,
+                beforeRequest: validateRemoveDispatch,
+                markDispatched,
+              },
             ),
         }),
       );
     } catch (error) {
+      if (error instanceof DispatchRejectedError) return skillsFail(error.failure);
       if (error === CANCELLED) return skillsFail("cancelled");
       const terminal = this.handleTerminalRelayError(error, expectedEpoch, account, true);
       if (terminal !== null) return skillsFail(terminal);
@@ -2911,7 +3364,7 @@ export class ConnectSkillsCoordinator {
         slot.admitted = false;
       }
       this.purgeReviewsForScope(scope);
-      this.scheduler.cancelMatching((task) => task.scope === scope && task.cancellableOnHide);
+      this.cancelScopeWorkOnGenerationChange(scope);
     }
     this.sharedStore.invalidateScopePackages(account, scope);
     this.emit();
@@ -2922,5 +3375,6 @@ export class ConnectSkillsCoordinator {
 
   cancelReview(reviewId: string): void {
     this.activeReviews.delete(reviewId);
+    this.scheduler.cancelMatching((task) => task.reviewId === reviewId && !task.dispatched, STALE);
   }
 }
