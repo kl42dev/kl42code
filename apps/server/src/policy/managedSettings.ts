@@ -2,7 +2,10 @@ import {
   DEFAULT_SERVER_SETTINGS,
   isRuntimeModeAbove,
   type ManagedPolicySetting,
+  type ProjectHarnessPinsLock,
+  type ProjectId,
   ProjectSettingsOverrides,
+  type ProviderDriverKind,
   type RuntimeMode,
   ServerSettings,
   withIdleCompaction,
@@ -129,6 +132,37 @@ const addsKeys = (existing: unknown, value: unknown): boolean =>
     key in existing ? addsKeys(existing[key], child) : true,
   );
 
+export type ManagedSettingsWriteOperation = {
+  readonly kind: "project-harness-pins";
+  readonly projectId: ProjectId;
+  readonly driver: ProviderDriverKind;
+  readonly clearing: boolean;
+};
+
+function formatProjectHarnessPinsLock(
+  path: ProjectHarnessPinsLock["path"],
+  organization?: string,
+): ProjectHarnessPinsLock {
+  const trimmed = organization?.trim();
+  return trimmed !== undefined && trimmed.length > 0 && trimmed.length <= 256
+    ? { path, organization: trimmed }
+    : { path };
+}
+
+export function resolveProjectHarnessPinsLock(input: {
+  readonly lockedPaths: ReadonlyArray<string>;
+  readonly activePromptsEnabled: boolean;
+  readonly organization?: string | undefined;
+}): ProjectHarnessPinsLock | null {
+  const path: ProjectHarnessPinsLock["path"] | undefined =
+    input.lockedPaths.includes("activePromptsEnabled") && !input.activePromptsEnabled
+      ? "activePromptsEnabled"
+      : input.lockedPaths.includes("defaultActivePromptSkills")
+        ? "defaultActivePromptSkills"
+        : undefined;
+  return path === undefined ? null : formatProjectHarnessPinsLock(path, input.organization);
+}
+
 /**
  * How a policy's `settings` shape the server's settings. Policy values are never written to
  * the user's settings file: defaults fill keys the file leaves out, and locks are laid over the
@@ -154,6 +188,7 @@ export interface ManagedSettings {
     current: ServerSettings,
     next: ServerSettings,
     patch: unknown,
+    operation?: ManagedSettingsWriteOperation,
   ) =>
     | { readonly _tag: "Allowed"; readonly settings: ServerSettings }
     | { readonly _tag: "Locked"; readonly path: string };
@@ -417,7 +452,34 @@ export function makeManagedSettings(
   }));
   const lockedPaths = locks.map((entry) => entry.path);
   const idleCompactionLocked = lockedPaths.includes("idleCompaction");
+  const projectHarnessPinsLockPath: ProjectHarnessPinsLock["path"] | undefined = lockEntries.some(
+    (entry) => entry.path === "activePromptsEnabled" && entry.decodedValue === false,
+  )
+    ? "activePromptsEnabled"
+    : lockedPaths.includes("defaultActivePromptSkills")
+      ? "defaultActivePromptSkills"
+      : undefined;
   const lockCache = new WeakMap<ServerSettings, ServerSettings>();
+
+  const stripLockedDriverPins = (tree: unknown): unknown => {
+    if (projectHarnessPinsLockPath === undefined) return tree;
+    const projects = getPath(tree, ["projectSettingsOverrides"]);
+    if (!isRecord(projects)) return tree;
+    let changed = false;
+    const nextProjects: Record<string, unknown> = {};
+    for (const [projectId, overrides] of Object.entries(projects)) {
+      if (isRecord(overrides) && "activePromptSkillsByDriver" in overrides) {
+        changed = true;
+        const { activePromptSkillsByDriver: _hidden, ...rest } = overrides;
+        if (Object.values(rest).some((value) => value !== undefined)) {
+          nextProjects[projectId] = rest;
+        }
+      } else {
+        nextProjects[projectId] = overrides;
+      }
+    }
+    return changed ? setPath(tree, ["projectSettingsOverrides"], nextProjects) : tree;
+  };
 
   const applyLocks = (current: ServerSettings): ServerSettings => {
     if (locks.length === 0 && maxRuntimeMode === undefined) return current;
@@ -428,13 +490,15 @@ export function makeManagedSettings(
         ? current
         : // Validated against the built-in defaults above, so a failure here is a bug, not bad input.
           decodeSettings(
-            locks.reduce<unknown>(
-              (tree, entry) =>
-                lockTargets(tree, entry).reduce<unknown>(
-                  (next, target) => setPath(next, target, entry.value),
-                  tree,
-                ),
-              encodeSettings(current),
+            stripLockedDriverPins(
+              locks.reduce<unknown>(
+                (tree, entry) =>
+                  lockTargets(tree, entry).reduce<unknown>(
+                    (next, target) => setPath(next, target, entry.value),
+                    tree,
+                  ),
+                encodeSettings(current),
+              ),
             ),
           );
     const derived = idleCompactionLocked ? syncIdleCompaction(locked) : locked;
@@ -444,8 +508,15 @@ export function makeManagedSettings(
     return result;
   };
 
-  const vetWrite: ManagedSettings["vetWrite"] = (current, next, patch) => {
+  const vetWrite: ManagedSettings["vetWrite"] = (current, next, patch, operation) => {
     if (locks.length === 0) return { _tag: "Allowed", settings: next };
+    if (
+      operation?.kind === "project-harness-pins" &&
+      projectHarnessPinsLockPath !== undefined &&
+      !operation.clearing
+    ) {
+      return { _tag: "Locked", path: projectHarnessPinsLockPath };
+    }
     const before = encodeSettings(current);
     const after = encodeSettings(next);
     const changed = lockEntries.find(

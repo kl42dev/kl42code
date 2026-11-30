@@ -32,6 +32,11 @@ import {
   ActivePromptSkillError,
   ActivePromptWriteSkillInput,
   ActivePromptWriteSkillResult,
+  GetProjectHarnessPinsInput,
+  ProjectHarnessPinsError,
+  ProjectHarnessPinsView,
+  SetProjectHarnessPinsInput,
+  SetProjectHarnessPinsResult,
 } from "./activePrompts.ts";
 import {
   GatewayConfigurationError,
@@ -568,6 +573,7 @@ export const WS_METHODS = {
   libraryPreviewTransfer: "library.previewTransfer",
   libraryTransfer: "library.transfer",
   libraryList: "library.list",
+  libraryListSkillSummaries: SKILLS_S1_WS_METHODS.libraryListSkillSummaries,
   libraryReadRevision: "library.readRevision",
   libraryInspect: "library.inspect",
   libraryImport: "library.import",
@@ -578,6 +584,7 @@ export const WS_METHODS = {
   libraryWriteCheckoutLock: "library.writeCheckoutLock",
   libraryInspectSource: "library.inspectSource",
   libraryImportSource: "library.importSource",
+  libraryAuthorMcpPackage: "library.authorMcpPackage",
   projectSetupInspect: "projectSetup.inspect",
   projectSetupPreview: "projectSetup.preview",
   projectSetupApply: "projectSetup.apply",
@@ -587,6 +594,8 @@ export const WS_METHODS = {
   activePromptsWriteSkill: "activePrompts.writeSkill",
   activePromptsCreateSkill: "activePrompts.createSkill",
   activePromptsDeleteSkill: "activePrompts.deleteSkill",
+  activePromptsGetProjectHarnessPins: SKILLS_S1_WS_METHODS.activePromptsGetProjectHarnessPins,
+  activePromptsSetProjectHarnessPins: SKILLS_S1_WS_METHODS.activePromptsSetProjectHarnessPins,
   threadInstructionsRead: "thread.instructions.read",
   threadContextFilesList: "thread.contextFiles.list",
   projectsListEntries: "projects.listEntries",
@@ -1866,6 +1875,18 @@ const WsActivePromptsDeleteSkillRpc = Rpc.make(WS_METHODS.activePromptsDeleteSki
   error: Schema.Union([ActivePromptSkillError, EnvironmentAuthorizationError]),
 });
 
+const WsGetProjectHarnessPinsRpc = Rpc.make(WS_METHODS.activePromptsGetProjectHarnessPins, {
+  payload: GetProjectHarnessPinsInput,
+  success: ProjectHarnessPinsView,
+  error: Schema.Union([ProjectHarnessPinsError, EnvironmentAuthorizationError]),
+});
+
+const WsSetProjectHarnessPinsRpc = Rpc.make(WS_METHODS.activePromptsSetProjectHarnessPins, {
+  payload: SetProjectHarnessPinsInput,
+  success: SetProjectHarnessPinsResult,
+  error: Schema.Union([ProjectHarnessPinsError, EnvironmentAuthorizationError]),
+});
+
 const WsLibraryPreviewExportRpc = Rpc.make(WS_METHODS.libraryPreviewExport, {
   payload: LibraryRpc.LibraryRevisionInput,
   success: LibraryRpc.LibraryInspectionView,
@@ -1894,6 +1915,11 @@ const WsLibraryTransferRpc = Rpc.make(WS_METHODS.libraryTransfer, {
 const WsLibraryListRpc = Rpc.make(WS_METHODS.libraryList, {
   payload: Schema.Struct({}),
   success: Schema.Array(LibraryRpc.LibraryPackageSummary),
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
+const WsLibraryListSkillSummariesRpc = Rpc.make(WS_METHODS.libraryListSkillSummaries, {
+  payload: LibraryRpc.LibraryListSkillSummariesInput,
+  success: LibraryRpc.LibrarySkillSummaryPage,
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
 const WsLibraryReadRevisionRpc = Rpc.make(WS_METHODS.libraryReadRevision, {
@@ -1943,6 +1969,11 @@ const WsLibraryInspectSourceRpc = Rpc.make(WS_METHODS.libraryInspectSource, {
 });
 const WsLibraryImportSourceRpc = Rpc.make(WS_METHODS.libraryImportSource, {
   payload: LibrarySource.LibrarySourceImportInput,
+  success: LibraryRpc.LibraryImportView,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
+const WsLibraryAuthorMcpPackageRpc = Rpc.make(WS_METHODS.libraryAuthorMcpPackage, {
+  payload: LibraryRpc.LibraryAuthorMcpPackageWireInput,
   success: LibraryRpc.LibraryImportView,
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
@@ -2946,6 +2977,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsLibraryPreviewTransferRpc,
   WsLibraryTransferRpc,
   WsLibraryListRpc,
+  WsLibraryListSkillSummariesRpc,
   WsLibraryReadRevisionRpc,
   WsLibraryInspectRpc,
   WsLibraryImportRpc,
@@ -2956,6 +2988,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsLibraryWriteCheckoutLockRpc,
   WsLibraryInspectSourceRpc,
   WsLibraryImportSourceRpc,
+  WsLibraryAuthorMcpPackageRpc,
   WsProjectSetupInspectRpc,
   WsProjectSetupPreviewRpc,
   WsProjectSetupApplyRpc,
@@ -2965,6 +2998,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsActivePromptsWriteSkillRpc,
   WsActivePromptsCreateSkillRpc,
   WsActivePromptsDeleteSkillRpc,
+  WsGetProjectHarnessPinsRpc,
+  WsSetProjectHarnessPinsRpc,
   WsThreadInstructionsReadRpc,
   WsThreadContextFilesListRpc,
   WsProjectsCreateNewRpc,

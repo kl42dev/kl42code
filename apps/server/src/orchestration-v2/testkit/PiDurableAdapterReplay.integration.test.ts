@@ -1454,6 +1454,7 @@ it.effect.each([
           Layer.provide(
             Layer.mergeAll(
               Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed(settings),
                 withSettingsSnapshot: (use) => use(settings),
                 managedPolicy: undefined,
               }),

@@ -78,7 +78,6 @@ import {
   ClaudeAgentSdkQueryRunnerError,
   claudeThreadContextPolicyCapabilityFor,
   makeClaudeAdapterV2,
-  suppressesClaudeLegacyIdleCompaction,
 } from "./Adapters/ClaudeAdapterV2.ts";
 import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
@@ -4984,6 +4983,113 @@ it.effect(
     }),
 );
 
+it.effect(
+  "ProviderSessionManagerV2 binds admitted providerDriver on MCP credentials and revokes mismatched retained credentials",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const mcpConfigs = yield* Ref.make<
+        ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
+      >([]);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const registry = yield* McpSessionRegistry.McpSessionRegistry;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-driver-mcp");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+
+        // Seed a retained credential bound to a different driver (`claudeAgent` vs admitting `codex`).
+        const mismatchedDriver = yield* registry.issue({
+          threadId,
+          providerInstanceId: modelSelection.instanceId,
+          providerDriver: ProviderDriverKind.make("claudeAgent"),
+        });
+        const mismatchedToken = mismatchedDriver.config.authorizationHeader.replace(
+          /^Bearer\s+/,
+          "",
+        );
+        yield* mcpSessions.set({
+          ...mismatchedDriver.config,
+          linkedEnvironmentsEnabled: false,
+          hasPendingWake: Effect.succeed(false),
+        });
+
+        // Opening with the `codex` adapter must revoke the mismatched retained credential and
+        // issue a fresh credential bound to `codex`.
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.isUndefined(
+          yield* registry.resolve(mismatchedToken),
+          "retained credential with mismatched providerDriver must be revoked",
+        );
+
+        const issued = (yield* Ref.get(mcpConfigs)).at(-1);
+        assert.isDefined(issued);
+        assert.notEqual(issued!.providerSessionId, mismatchedDriver.config.providerSessionId);
+        const issuedToken = issued!.authorizationHeader.replace(/^Bearer\s+/, "");
+        const resolved = yield* registry.resolve(issuedToken);
+        assert.equal(resolved?.thread.providerDriver, ProviderDriverKind.make("codex"));
+
+        // Seed an unbound retained credential (no providerDriver) and verify re-attach replaces it too.
+        yield* manager.detach({ providerSessionId, threadId, detail: "Workspace changed." });
+        const unbound = yield* registry.issue({
+          threadId,
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const unboundToken = unbound.config.authorizationHeader.replace(/^Bearer\s+/, "");
+        yield* mcpSessions.set({
+          ...unbound.config,
+          linkedEnvironmentsEnabled: false,
+          hasPendingWake: Effect.succeed(false),
+        });
+
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.isUndefined(
+          yield* registry.resolve(unboundToken),
+          "retained credential missing providerDriver must be revoked on re-attach",
+        );
+        const rebound = yield* mcpSessions.read(threadId, modelSelection.instanceId);
+        assert.isDefined(rebound);
+        assert.notEqual(rebound!.providerSessionId, unbound.config.providerSessionId);
+        const reboundResolved = yield* registry.resolve(
+          rebound!.authorizationHeader.replace(/^Bearer\s+/, ""),
+        );
+        assert.equal(reboundResolved?.thread.providerDriver, ProviderDriverKind.make("codex"));
+
+        yield* manager.close(providerSessionId);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            mcpConfigs,
+          }),
+        ),
+      );
+    }),
+);
+
 it.effect.each(["succeeds", "fails"] as const)(
   "ProviderSessionManagerV2 reserves a predecessor's MCP credential until open %s",
   (outcome) =>
@@ -8860,16 +8966,6 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
           status: "applied",
           target: { mode: "threshold", atTokens: 100_000 },
         });
-        assert.isTrue(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(beforeIdle === undefined ? {} : { providerThread: beforeIdle }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
 
         // Commit idle status as run settlement would, so the test also proves idle invalidation
         // leaves the stored status at "idle" instead of republishing an "active" snapshot.
@@ -8969,16 +9065,6 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
         ])).providerThreads.find((candidate) => candidate.id === providerThread.id);
         assert.isUndefined(afterIdle?.contextPolicyBinding);
         assert.equal(afterIdle?.status, "idle");
-        assert.isFalse(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(afterIdle === undefined ? {} : { providerThread: afterIdle }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -9545,16 +9631,6 @@ it.effect.each([
         assert.equal(finalThread?.status, "idle");
         assert.equal(finalProjection.thread.activeProviderThreadId, initialProviderThread.id);
         assert.equal(finalThread?.nativeThreadRef?.nativeId, nativeSessionId);
-        assert.isFalse(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(finalThread === undefined ? {} : { providerThread: finalThread }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
 
         // Verify a fresh query opened after the invalidation can rebind the same attachment
         // (the epoch fence only rejects pre-invalidation snapshots).

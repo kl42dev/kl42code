@@ -4,6 +4,7 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ProviderTurnTokenUsage,
   type OrchestrationV2ProviderThread,
+  type ProviderDriverKind,
   type ServerProvider,
   type ServerSettings,
   type ThreadTokenUsageSnapshot,
@@ -279,6 +280,17 @@ export function shouldOfferResumeCompaction(input: {
   );
 }
 
+/** Clients use effective Off from the owning server. */
+export function suppressesClientLegacyIdleCompaction(input: {
+  readonly driver: ProviderDriverKind | null | undefined;
+  readonly projection: Pick<ThreadStructure, "effectiveContextPolicy"> | null | undefined;
+}): boolean {
+  return (
+    input.driver === "claudeAgent" &&
+    input.projection?.effectiveContextPolicy?.policy?.mode === "off"
+  );
+}
+
 /**
  * The tokens a plain send into an idle thread compacts first, as web's composer does under
  * "When you return", or null when it sends as is. Web reads the same state for its "Compact and
@@ -289,6 +301,7 @@ export function compactBeforeSendTokens(input: {
   readonly projection: Pick<
     ThreadStructure,
     | "thread"
+    | "effectiveContextPolicy"
     | "contextTransfers"
     | "providerThreads"
     | "providerTurns"
@@ -303,6 +316,7 @@ export function compactBeforeSendTokens(input: {
     ServerSettings,
     "providerInstances" | "compactIdleThreads" | "idleCompaction"
   >;
+  readonly synchronized?: boolean;
   readonly text: string;
   readonly threadIdle: boolean;
   readonly now: string;
@@ -314,6 +328,11 @@ export function compactBeforeSendTokens(input: {
     !input.threadIdle ||
     COMPACT_COMMAND_PATTERN.test(input.text) ||
     resolveIdleCompaction(input.settings, provider.instanceId) === "off" ||
+    (input.synchronized !== false &&
+      suppressesClientLegacyIdleCompaction({
+        driver: provider.driver,
+        projection,
+      })) ||
     !provider.slashCommands.some((command) => command.name === "compact") ||
     resolvePendingHandoff(projection, input.selection, input.providers) !== null ||
     projection.runtimeRequests.some((request) => request.status === "pending") ||

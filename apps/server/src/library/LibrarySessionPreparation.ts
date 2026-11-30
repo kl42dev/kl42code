@@ -1,6 +1,7 @@
 import {
   LibraryComponentId,
   LibraryPackageId,
+  type LibraryBlockedMcpReason,
   type LibraryRevisionId,
 } from "@t3tools/contracts/library";
 import { ProjectId, type ProviderDriverKind } from "@t3tools/contracts";
@@ -19,9 +20,50 @@ import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
+import { LibrarySelectionConflictError } from "./libraryErrors.ts";
+import { collectBlockedMcpComponents } from "./libraryMcpAdmission.ts";
 import * as LibraryProjection from "./LibraryProjection.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
 import type { LibraryProjectionHarness } from "./libraryProjectionPlan.ts";
+
+const isLibrarySelectionConflictError = Schema.is(LibrarySelectionConflictError);
+const MAX_BLOCKED_MCP_COMPONENTS_IN_MESSAGE = 3;
+
+function blockedMcpReasonText(reason: LibraryBlockedMcpReason | undefined): string {
+  switch (reason) {
+    case "broker-required":
+      return "requires MCP broker (off in this release)";
+    case "definition-missing":
+      return "MCP definition file missing";
+    case "definition-too-large":
+      return "MCP definition exceeds 64 KiB";
+    case "definition-invalid":
+      return "MCP definition invalid";
+    default:
+      return "MCP component blocked";
+  }
+}
+
+function formatBlockedMcpLaunchMessage(
+  harness: string,
+  conflict: LibrarySelectionConflictError,
+): string | null {
+  const blocked = conflict.blockedMcp;
+  if (blocked === undefined || blocked.length === 0) return null;
+  const shown = blocked
+    .slice(0, MAX_BLOCKED_MCP_COMPONENTS_IN_MESSAGE)
+    .map((item) => `${item.packageId}/${item.componentId}`);
+  const remaining = blocked.length - shown.length;
+  const listed = remaining > 0 ? `${shown.join(", ")} and ${remaining} more` : shown.join(", ");
+  const reasons = [...new Set(blocked.map((item) => blockedMcpReasonText(item.reason)))].join("; ");
+  const repair =
+    conflict.selectionSource === "repository"
+      ? "Edit library.selection in t3.json and regenerate t3.library.lock.json."
+      : conflict.selectionSource === "environment"
+        ? "Remove the blocked component under Settings -> Projects -> Agent capabilities -> Local Library."
+        : "Edit library.selection in t3.json and regenerate t3.library.lock.json, or remove the blocked component in Local Library.";
+  return `Cannot start ${harness} session: Library MCP component(s) ${listed} are blocked (${reasons}). ${repair}`;
+}
 
 export class LibrarySessionPreparationError extends Schema.TaggedError<LibrarySessionPreparationError>()(
   "LibrarySessionPreparationError",
@@ -33,6 +75,10 @@ export class LibrarySessionPreparationError extends Schema.TaggedError<LibrarySe
   },
 ) {
   override get message(): string {
+    if (this.stage === "selection" && isLibrarySelectionConflictError(this.cause)) {
+      const formatted = formatBlockedMcpLaunchMessage(this.harness, this.cause);
+      if (formatted !== null) return formatted;
+    }
     return `The project's Library selection could not be prepared for ${this.harness} (${this.stage}).`;
   }
 }
@@ -105,16 +151,28 @@ const make = Effect.gen(function* () {
       new LibrarySessionPreparationError({ projectId, harness, stage, cause });
 
     // A damaged or stale checkout lock fails here; it never falls back to another selection.
-    const locked =
+    const resolvedSelection =
       cwd === null
-        ? (yield* library
-            .resolveProjectSelection({ projectId })
-            .pipe(Effect.mapError(fail("selection")))).locked
+        ? {
+            source: "environment" as const,
+            locked: (yield* library
+              .resolveProjectSelection({ projectId })
+              .pipe(Effect.mapError(fail("selection")))).locked,
+          }
         : yield* checkouts.resolveForSession({ projectId, cwd }).pipe(
-            Effect.map((selection) => (selection.source === "none" ? [] : selection.locked)),
+            Effect.map((selection) =>
+              selection.source === "none"
+                ? { source: "none" as const, locked: [] as const }
+                : { source: selection.source, locked: selection.locked },
+            ),
             Effect.mapError(fail("selection")),
           );
+    const locked = resolvedSelection.locked;
     if (locked.length === 0) return undefined;
+    const selectionSource =
+      resolvedSelection.source === "repository"
+        ? ("repository" as const)
+        : ("environment" as const);
 
     // One verified handle per revision, held only for this call.
     const opened = new Map<string, PackageLibrary.LibraryOpenedRevision>();
@@ -126,6 +184,26 @@ const make = Effect.gen(function* () {
         yield* library
           .openRevision({ packageId: entry.packageId, revisionId: entry.revisionId })
           .pipe(Effect.mapError(fail("revision"))),
+      );
+    }
+    // Re-verify MCP admission on the exact already-opened handles before any staging or projection.
+    const blockedMcp = yield* collectBlockedMcpComponents({
+      candidates: locked.filter((entry) => entry.kind === "mcp-server"),
+      resolveRevision: (ref) => opened.get(revisionKey(ref))!.revision,
+      readDefinitionBytes: (ref, file) =>
+        opened
+          .get(revisionKey(ref))!
+          .readFile(file.path)
+          .pipe(Effect.mapError(fail("revision"))),
+    });
+    if (blockedMcp.length > 0) {
+      return yield* fail("selection")(
+        new LibrarySelectionConflictError({
+          projectId,
+          conflicts: [],
+          blockedMcp,
+          selectionSource,
+        }),
       );
     }
     const handleFor = (ref: {

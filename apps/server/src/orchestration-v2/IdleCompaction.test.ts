@@ -1,9 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  CommandId,
   DEFAULT_SERVER_SETTINGS,
   EventId,
   MessageId,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadProjection,
+  type ThreadContextPolicy,
   NodeId,
   ProjectId,
   ProviderDriverKind,
@@ -18,6 +21,8 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
@@ -444,5 +449,380 @@ describe("IdleCompactionService", () => {
       }).pipe(Effect.provide(dependencies));
       expect(dispatched).toEqual(["server:idle-compact:idle-thread:run-2"]);
     }),
+  );
+
+  it.effect.each([
+    {
+      name: "explicit thread Off skips history read and timer dispatch",
+      threadPolicy: { mode: "off" as const },
+      expectedReads: 0,
+      expectedDispatches: 0,
+    },
+    {
+      name: "inherited project Off skips history read and timer dispatch",
+      projectPolicy: { mode: "off" as const },
+      expectedReads: 0,
+      expectedDispatches: 0,
+    },
+    {
+      name: "thread providerDefaults bypasses inherited project Off",
+      threadPolicy: { mode: "providerDefaults" as const },
+      projectPolicy: { mode: "off" as const },
+      expectedReads: 1,
+      expectedDispatches: 1,
+    },
+  ])("$name", (scenario) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const base = records({ cacheExpiresInMs: 2 * MINUTE_MS });
+      const revision = CommandId.make("cmd-policy-1");
+      const threadPolicy = scenario.threadPolicy;
+      const projectPolicy = scenario.projectPolicy;
+      const data: OrchestrationV2ThreadProjection = {
+        ...base,
+        thread: {
+          ...base.thread,
+          ...(threadPolicy === undefined
+            ? {}
+            : { contextPolicy: threadPolicy, contextPolicyRevision: revision }),
+        },
+        attempts: [],
+        nodes: [],
+        subagents: [],
+        providerSessions: [],
+        plans: [],
+        checkpointScopes: [],
+        checkpoints: [],
+        contextHandoffs: [],
+        visibleTurnItems: [],
+        updatedAt: at(),
+      };
+      let historyReads = 0;
+      let dispatches = 0;
+      const done = yield* Deferred.make<void>();
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          const end = span.end.bind(span);
+          span.end = (...args) => {
+            end(...args);
+            if (span.name === "IdleCompactionService.compactWhenDue")
+              Deferred.doneUnsafe(done, Effect.void);
+          };
+          return span;
+        },
+      });
+      const dependencies = Layer.mergeAll(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          streamDomainEvents: Stream.make({
+            id: EventId.make("idle-completed"),
+            type: "run.updated",
+            threadId,
+            runId,
+            occurredAt: at(),
+            payload: data.runs[0]!,
+          }),
+          dispatch: () =>
+            Effect.sync(() => {
+              dispatches++;
+              return { sequence: 1, storedEvents: [] };
+            }),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getThread: () => Effect.succeed(data.thread),
+          getThreadRecords: () =>
+            Effect.sync(() => {
+              historyReads++;
+              return data;
+            }),
+        }),
+        Layer.mock(ServerSettings.ServerSettingsService)({
+          getSettings: Effect.succeed({
+            ...DEFAULT_SERVER_SETTINGS,
+            idleCompaction: "beforeCacheExpires",
+            projectSettingsOverrides:
+              projectPolicy === undefined
+                ? {}
+                : {
+                    [data.thread.projectId]: {
+                      contextPolicy: projectPolicy,
+                      contextPolicyRevision: "proj-rev-1",
+                    },
+                  },
+          }),
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* IdleCompactionService.make;
+        yield* service.start();
+        yield* Deferred.await(done);
+      }).pipe(Effect.provide(dependencies), Effect.withTracer(tracer));
+      expect(historyReads).toBe(scenario.expectedReads);
+      expect(dispatches).toBe(scenario.expectedDispatches);
+    }),
+  );
+
+  it.effect(
+    "resumes legacy timer on the next completed turn after resetting Off, without retroactive firing, and preserves baseline timers across edits, snapshots, and brief Off toggles",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const suppressedThreadId = ThreadId.make("suppressed-thread");
+        const baselineThreadId = ThreadId.make("baseline-thread");
+        const makeProjection = (
+          tid: ThreadId,
+          rid: RunId,
+          ordinal: number,
+          cacheExpiresInMs: number,
+          policy?: { readonly policy: ThreadContextPolicy; readonly revision: CommandId },
+        ): OrchestrationV2ThreadProjection => {
+          const base = records({ cacheExpiresInMs });
+          const mid = MessageId.make(`message-${tid}-${ordinal}`);
+          const ptid = ProviderThreadId.make(`pt-${tid}`);
+          return {
+            ...base,
+            thread: {
+              ...base.thread,
+              id: tid,
+              activeProviderThreadId: ptid,
+              lineage: { rootThreadId: tid, parentThreadId: null, relationshipToParent: null },
+              ...(policy === undefined
+                ? {}
+                : { contextPolicy: policy.policy, contextPolicyRevision: policy.revision }),
+            },
+            runs: [
+              {
+                ...base.runs[0]!,
+                id: rid,
+                threadId: tid,
+                ordinal,
+                userMessageId: mid,
+                providerThreadId: ptid,
+              },
+            ],
+            messages: [{ ...base.messages[0]!, id: mid, threadId: tid, runId: rid }],
+            providerThreads: [
+              { ...base.providerThreads[0]!, id: ptid, appThreadId: tid, lastRunOrdinal: ordinal },
+            ],
+            providerTurns: [{ ...base.providerTurns[0]!, providerThreadId: ptid }],
+            attempts: [],
+            nodes: [],
+            subagents: [],
+            providerSessions: [],
+            plans: [],
+            checkpointScopes: [],
+            checkpoints: [],
+            contextHandoffs: [],
+            visibleTurnItems: [],
+            updatedAt: at(),
+          };
+        };
+
+        const run1 = RunId.make("run-suppressed-1");
+        const run2 = RunId.make("run-suppressed-2");
+        const baseRun1 = RunId.make("run-baseline-1");
+        const stateByThread = yield* Ref.make(
+          new Map<ThreadId, OrchestrationV2ThreadProjection>([
+            [
+              suppressedThreadId,
+              makeProjection(suppressedThreadId, run1, 1, 10 * MINUTE_MS, {
+                policy: { mode: "off" },
+                revision: CommandId.make("cmd-off-1"),
+              }),
+            ],
+            [baselineThreadId, makeProjection(baselineThreadId, baseRun1, 1, 10 * MINUTE_MS)],
+          ]),
+        );
+        const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const dispatched: Array<string> = [];
+        const dependencies = Layer.mergeAll(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            streamDomainEvents: Stream.fromQueue(events),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command.commandId);
+                return { sequence: 1, storedEvents: [] };
+              }),
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThread: (tid) =>
+              Ref.get(stateByThread).pipe(Effect.map((map) => map.get(tid)!.thread)),
+            getThreadRecords: (tid) =>
+              Ref.get(stateByThread).pipe(Effect.map((map) => map.get(tid)!)),
+          }),
+          Layer.mock(ServerSettings.ServerSettingsService)({
+            getSettings: Effect.succeed({
+              ...DEFAULT_SERVER_SETTINGS,
+              idleCompaction: "beforeCacheExpires",
+            }),
+          }),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* IdleCompactionService.make;
+          yield* service.start();
+          const initial = yield* Ref.get(stateByThread);
+
+          // Both threads complete at T=0: suppressedThread is Off, baselineThread is baseline.
+          yield* Queue.offer(events, {
+            id: EventId.make("ev-sup-1"),
+            type: "run.updated",
+            threadId: suppressedThreadId,
+            runId: run1,
+            occurredAt: at(),
+            payload: initial.get(suppressedThreadId)!.runs[0]!,
+          });
+          yield* Queue.offer(events, {
+            id: EventId.make("ev-base-1"),
+            type: "run.updated",
+            threadId: baselineThreadId,
+            runId: baseRun1,
+            occurredAt: at(),
+            payload: initial.get(baselineThreadId)!.runs[0]!,
+          });
+          yield* TestClock.adjust(2 * MINUTE_MS);
+
+          // Reset suppressedThread to baseline: must NOT retroactively fire on run1.
+          yield* Ref.update(stateByThread, (map) => {
+            const next = new Map(map);
+            const current = next.get(suppressedThreadId)!;
+            const { contextPolicy: _removed, ...restThread } = current.thread;
+            next.set(suppressedThreadId, {
+              ...current,
+              thread: { ...restThread, contextPolicyRevision: CommandId.make("cmd-reset-1") },
+            });
+            return next;
+          });
+          // Baseline parity: title edit, idle provider snapshot, and brief Off->baseline toggle
+          // before the baseline timer wakes leave the scheduled baseline timer intact.
+          const baseSnapshot = (yield* Ref.get(stateByThread)).get(baselineThreadId)!;
+          yield* Ref.update(stateByThread, (map) => {
+            const next = new Map(map);
+            next.set(baselineThreadId, {
+              ...baseSnapshot,
+              thread: {
+                ...baseSnapshot.thread,
+                title: "Renamed thread",
+                contextPolicy: { mode: "off" as const },
+                contextPolicyRevision: CommandId.make("cmd-brief-off"),
+              },
+            });
+            return next;
+          });
+          yield* Queue.offer(events, {
+            id: EventId.make("ev-title"),
+            type: "thread.metadata-updated",
+            threadId: baselineThreadId,
+            occurredAt: at(2 * MINUTE_MS),
+            payload: (yield* Ref.get(stateByThread)).get(baselineThreadId)!.thread,
+          });
+          yield* Queue.offer(events, {
+            id: EventId.make("ev-pt-snap"),
+            type: "provider-thread.updated",
+            threadId: baselineThreadId,
+            occurredAt: at(2 * MINUTE_MS),
+            payload: baseSnapshot.providerThreads[0]!,
+          });
+          yield* Ref.update(stateByThread, (map) => {
+            const next = new Map(map);
+            next.set(baselineThreadId, {
+              ...baseSnapshot,
+              thread: { ...baseSnapshot.thread, title: "Renamed thread" },
+            });
+            return next;
+          });
+
+          // Advance past the 8m trigger (10m expiry - 2m lead): only baselineThread fires.
+          yield* TestClock.adjust(7 * MINUTE_MS);
+          expect(dispatched).toEqual([`server:idle-compact:${baselineThreadId}:${baseRun1}`]);
+
+          // Next completed turn on suppressedThread (now reset to baseline) resumes legacy timer.
+          const afterReset = makeProjection(suppressedThreadId, run2, 2, 19 * MINUTE_MS);
+          yield* Ref.update(stateByThread, (map) =>
+            new Map(map).set(suppressedThreadId, afterReset),
+          );
+          yield* Queue.offer(events, {
+            id: EventId.make("ev-sup-2"),
+            type: "run.updated",
+            threadId: suppressedThreadId,
+            runId: run2,
+            occurredAt: at(9 * MINUTE_MS),
+            payload: afterReset.runs[0]!,
+          });
+          yield* TestClock.adjust(9 * MINUTE_MS);
+          expect(dispatched).toEqual([
+            `server:idle-compact:${baselineThreadId}:${baseRun1}`,
+            `server:idle-compact:${suppressedThreadId}:${run2}`,
+          ]);
+        }).pipe(Effect.provide(dependencies));
+      }),
+  );
+
+  it.effect(
+    "suppresses an already-sleeping baseline timer if Off is still active when it wakes",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const base = records({ cacheExpiresInMs: 10 * MINUTE_MS });
+        const data: OrchestrationV2ThreadProjection = {
+          ...base,
+          attempts: [],
+          nodes: [],
+          subagents: [],
+          providerSessions: [],
+          plans: [],
+          checkpointScopes: [],
+          checkpoints: [],
+          contextHandoffs: [],
+          visibleTurnItems: [],
+          updatedAt: at(),
+        };
+        const currentProjection = yield* Ref.make(data);
+        const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const dispatched: Array<string> = [];
+        const dependencies = Layer.mergeAll(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            streamDomainEvents: Stream.fromQueue(events),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command.commandId);
+                return { sequence: 1, storedEvents: [] };
+              }),
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThread: () => Ref.get(currentProjection).pipe(Effect.map((p) => p.thread)),
+            getThreadRecords: () => Ref.get(currentProjection),
+          }),
+          Layer.mock(ServerSettings.ServerSettingsService)({
+            getSettings: Effect.succeed({
+              ...DEFAULT_SERVER_SETTINGS,
+              idleCompaction: "beforeCacheExpires",
+            }),
+          }),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* IdleCompactionService.make;
+          yield* service.start();
+          yield* Queue.offer(events, {
+            id: EventId.make("ev-sleep-1"),
+            type: "run.updated",
+            threadId,
+            runId,
+            occurredAt: at(),
+            payload: data.runs[0]!,
+          });
+          yield* TestClock.adjust(2 * MINUTE_MS);
+          yield* Ref.update(currentProjection, (current) => ({
+            ...current,
+            thread: {
+              ...current.thread,
+              contextPolicy: { mode: "off" as const },
+              contextPolicyRevision: CommandId.make("cmd-off-while-sleeping"),
+            },
+          }));
+          yield* TestClock.adjust(8 * MINUTE_MS);
+          expect(dispatched).toEqual([]);
+        }).pipe(Effect.provide(dependencies));
+      }),
   );
 });

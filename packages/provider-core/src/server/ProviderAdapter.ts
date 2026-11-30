@@ -752,6 +752,14 @@ export interface ProviderAdapterV2OpenSessionInput extends ProviderAdapterV2Cont
   readonly admittedThread?: (
     threadId: ThreadId,
   ) => Effect.Effect<ProviderAdapterThreadAdmission | undefined, ProviderAdapterProtocolError>;
+  /** Committed changes to the query owner. Undefined uses the turn projection, null means unavailable. */
+  readonly readThreadContextPolicy?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    | Pick<OrchestrationV2AppThread, "projectId" | "contextPolicy" | "contextPolicyRevision">
+    | null
+    | undefined
+  >;
 }
 
 export interface ProviderAdapterV2PiDurableDelivery {

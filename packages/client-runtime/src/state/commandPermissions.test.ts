@@ -404,6 +404,8 @@ it.effect.each([
   { method: WS_METHODS.activePromptsWriteSkill, scope: AuthFilesystemWriteScope },
   { method: WS_METHODS.activePromptsCreateSkill, scope: AuthFilesystemWriteScope },
   { method: WS_METHODS.activePromptsDeleteSkill, scope: AuthFilesystemWriteScope },
+  { method: WS_METHODS.activePromptsGetProjectHarnessPins, scope: AuthSettingsWriteScope },
+  { method: WS_METHODS.activePromptsSetProjectHarnessPins, scope: AuthSettingsWriteScope },
   { method: WS_METHODS.threadInstructionsRead, scope: AuthOrchestrationReadScope },
   { method: WS_METHODS.threadContextFilesList, scope: AuthOrchestrationReadScope },
 ])("requires $scope on the destination for $method", ({ method, scope }) =>
@@ -823,6 +825,7 @@ it.effect.each([
   },
   { method: WS_METHODS.libraryInspectSource, required: [AuthSettingsWriteScope] },
   { method: WS_METHODS.libraryImportSource, required: [AuthSettingsWriteScope] },
+  { method: WS_METHODS.libraryAuthorMcpPackage, required: [AuthSettingsWriteScope] },
   {
     method: WS_METHODS.serverStopProviderHost,
     required: [AuthProvidersManageScope, AuthOrchestrationOperateScope],

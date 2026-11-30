@@ -392,7 +392,12 @@ const fixture = Effect.fn("fixture")(function* (
         ready: Effect.void,
         getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
         getSettings: Ref.get(settings),
+        getProjectHarnessPins: () => Effect.die("Unexpected project harness pins read"),
+        setProjectHarnessPins: () => Effect.die("Unexpected project harness pins write"),
+        sweepDeletedProjectSettingsOverrides: () =>
+          Effect.die("Unexpected deleted project override sweep"),
         peekAgentToolSettings: () => Effect.undefined,
+        peekHasProjectContextPolicy: () => Effect.undefined,
         updateSettings: (patch) =>
           Ref.updateAndGet(settings, (current) => ({
             ...current,

@@ -4,7 +4,12 @@ import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as Schema from "effect/Schema";
 
-import type { LibraryRevisionFile } from "./library.ts";
+import {
+  type LibraryComponentId,
+  type LibraryPackageId,
+  type LibraryRevisionFile,
+  buildAuthoredMcpPackageFiles,
+} from "./library.ts";
 import {
   LIBRARY_PORTABLE_MAX_DECODED_BYTES,
   LibraryPortableRevision,
@@ -162,4 +167,78 @@ describe("LibraryPortableRevision", () => {
     expect(decode(envelope("A".repeat(maxLength)))._tag).toBe("Some");
     expect(decode(envelope("A".repeat(maxLength + 4)))._tag).toBe("None");
   });
+
+  it.effect(
+    "produces identical portable tree digests for authored broker MCP packages regardless of header order",
+    () =>
+      Effect.gen(function* () {
+        const first = buildAuthoredMcpPackageFiles({
+          packageId: "acme.docs-mcp" as LibraryPackageId,
+          componentId: "docs" as LibraryComponentId,
+          name: "Docs MCP",
+          version: "1.0.0",
+          definition: {
+            type: "http",
+            url: "https://mcp.example.com/v1" as never,
+            auth: "secret",
+            headers: {
+              "x-api-key": { secret: "DOCS_KEY" },
+              authorization: { secret: "DOCS_AUTH" },
+            },
+          },
+        });
+        const second = buildAuthoredMcpPackageFiles({
+          packageId: "acme.docs-mcp" as LibraryPackageId,
+          componentId: "docs" as LibraryComponentId,
+          name: "Docs MCP",
+          version: "1.0.0",
+          definition: {
+            type: "http",
+            url: "https://mcp.example.com/v1" as never,
+            auth: "secret",
+            headers: {
+              authorization: { secret: "DOCS_AUTH" },
+              "x-api-key": { secret: "DOCS_KEY" },
+            },
+          },
+        });
+        expect(first.ok).toBe(true);
+        expect(second.ok).toBe(true);
+        if (!first.ok || !second.ok) return;
+        expect(first.files).toEqual(second.files);
+
+        const describeFiles = (entries: typeof first.files) =>
+          Effect.forEach(entries, (entry) =>
+            sha256(entry.contents).pipe(
+              Effect.map((digest) => ({
+                file: {
+                  path: entry.path,
+                  size: encoder.encode(entry.contents).byteLength,
+                  executable: false,
+                  sha256: digest,
+                },
+                contentBase64: Base64.encode(entry.contents),
+              })),
+            ),
+          );
+
+        const portableA = yield* describeFiles(first.files);
+        const portableB = yield* describeFiles(second.files);
+        const table = portableA.map((entry) => entry.file);
+        expect(checkLibraryPortableFileTable(table)).toBeNull();
+        const revisionA = yield* sha256(libraryTreeDigestInput(table));
+        const revisionB = yield* sha256(
+          libraryTreeDigestInput(portableB.map((entry) => entry.file)),
+        );
+        expect(revisionA).toBe(revisionB);
+        expect(
+          decode({
+            schemaVersion: 1,
+            packageId: "acme.docs-mcp",
+            revisionId: revisionA,
+            files: portableA,
+          })._tag,
+        ).toBe("Some");
+      }),
+  );
 });

@@ -150,6 +150,7 @@ import { clearThreadComposerError, setThreadComposerError } from "./thread-compo
 import {
   useSelectedThreadProjection,
   useSelectedThreadVisibleTurnItems,
+  useThreadSynchronized,
 } from "./use-thread-detail";
 import { useThreadSelection } from "./use-thread-selection";
 import { enqueueThreadOutboxMessage } from "./thread-outbox";
@@ -257,6 +258,7 @@ export function useThreadComposerState(input: {
   const resolve = useMessages();
   const locale = useLocale();
   const selectedThreadProjection = useSelectedThreadProjection();
+  const selectedThreadSynchronized = useThreadSynchronized(selectedThreadDetailRef);
   const selectedThreadVisibleTurnItems = useSelectedThreadVisibleTurnItems();
   const acknowledgedMessages = useAtomValue(acknowledgedThreadMessagesAtom);
   const queuedMessagesByThreadKey = useThreadOutboxMessages();
@@ -513,6 +515,7 @@ export function useThreadComposerState(input: {
           selection,
           providers: serverConfig.providers,
           settings: serverConfig.settings,
+          synchronized: selectedThreadSynchronized,
           text,
           threadIdle:
             !activeThreadBusy &&

@@ -6,6 +6,7 @@ import {
   EventId,
   type OrchestrationV2AppThread,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -526,7 +527,9 @@ it.effect.each([
       yield* Effect.gen(function* () {
         const service = yield* ProjectService.make;
         const serverSettings = yield* ServerSettings.ServerSettingsService;
+        const codex = ProviderDriverKind.make("codex");
         yield* serverSettings.updateSettings({
+          activePromptsEnabled: true,
           projectContextDefaults: { [projectId]: { contextPolicy, contextRescueOrder } },
           projectSettingsOverrides: {
             [projectId]: {
@@ -536,10 +539,21 @@ it.effect.each([
             },
           },
         });
+        yield* serverSettings.setProjectHarnessPins({
+          projectId,
+          driver: codex,
+          skillNames: ["review"],
+          expectedOverride: null,
+        });
         assert.equal(
           (yield* serverSettings.getSettings).projectSettingsOverrides[projectId]?.contextPolicy
             ?.mode,
           "off",
+        );
+        assert.deepEqual(
+          (yield* serverSettings.getSettings).projectSettingsOverrides[projectId]
+            ?.activePromptSkillsByDriver,
+          { [codex]: ["review"] },
         );
 
         yield* service.delete({
@@ -558,7 +572,7 @@ it.effect.each([
         const missingProjectId = ProjectId.make("project:missing");
         yield* seedProject(liveProjectId);
         // Older deletions or interrupted best-effort cleanup can leave the original overrides on restart.
-        const restored = yield* serverSettings.updateSettings({
+        yield* serverSettings.updateSettings({
           projectContextDefaults: {
             [projectId]: { contextPolicy, contextRescueOrder },
             [liveProjectId]: { contextPolicy, contextRescueOrder },
@@ -574,6 +588,13 @@ it.effect.each([
             [missingProjectId]: { worktreeCleanup: { mode: "off" } },
           },
         });
+        yield* serverSettings.setProjectHarnessPins({
+          projectId: liveProjectId,
+          driver: codex,
+          skillNames: ["keep-live"],
+          expectedOverride: null,
+        });
+        const restored = yield* serverSettings.getSettings;
         yield* ProjectSettingsOverrideSweep.sweep;
         assert.deepStrictEqual((yield* serverSettings.getSettings).projectSettingsOverrides, {
           [liveProjectId]: restored.projectSettingsOverrides[liveProjectId],

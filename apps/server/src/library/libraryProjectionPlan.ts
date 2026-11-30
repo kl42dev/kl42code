@@ -1,5 +1,8 @@
 import {
-  LibrarySecretName,
+  LIBRARY_MCP_DEFINITION_FILE,
+  LIBRARY_MCP_DEFINITION_MAX_BYTES,
+  LegacyLibraryMcpDefinition,
+  parseUnambiguousJson,
   type LibraryComponentId,
   type LibraryComponentKind,
   type LibraryLockedComponent,
@@ -253,23 +256,9 @@ function ompStrictFrontmatterProblem(fields: Readonly<Record<string, unknown>>):
   );
 }
 
-const McpEnvName = Schema.String.check(Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/));
-/** The file an `mcp-server` component points at: one stdio server, secrets by portable name. */
-const LibraryMcpDefinition = Schema.Struct({
-  type: Schema.optionalKey(Schema.Literal("stdio")),
-  command: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024)),
-  args: Schema.optionalKey(Schema.Array(Schema.String).check(Schema.isMaxLength(256))),
-  env: Schema.optionalKey(
-    Schema.Record(
-      McpEnvName,
-      Schema.Union([Schema.String, Schema.Struct({ secret: LibrarySecretName })]),
-    ),
-  ),
-});
-const decodeMcpDefinition = Schema.decodeUnknownOption(LibraryMcpDefinition, {
+const decodeMcpDefinition = Schema.decodeUnknownOption(LegacyLibraryMcpDefinition, {
   onExcessProperty: "error",
 });
-const MCP_DEFINITION_FILE = "t3-mcp.json";
 const RESERVED_MCP_ENV = new Set(["PLUGIN_ROOT", "PLUGIN_DATA"]);
 
 export interface LibraryProjectionInput {
@@ -295,9 +284,12 @@ export function inspectedFilePaths(
   return definition === null ? [] : [definition];
 }
 
-function mcpDefinitionPath(revision: LibraryPackageRevision, component: LibraryResolvedComponent) {
+export function mcpDefinitionPath(
+  revision: LibraryPackageRevision,
+  component: LibraryResolvedComponent,
+) {
   if (revision.files.some((file) => file.path === component.path)) return component.path;
-  const nested = `${component.path}/${MCP_DEFINITION_FILE}`;
+  const nested = `${component.path}/${LIBRARY_MCP_DEFINITION_FILE}`;
   return revision.files.some((file) => file.path === nested) ? nested : null;
 }
 
@@ -315,15 +307,19 @@ type McpDecision =
 function planMcpServer(input: LibraryProjectionInput, candidate: Candidate): McpDecision {
   const definitionPath = mcpDefinitionPath(candidate.revision, candidate.component);
   if (definitionPath === null) return { ok: false, problem: "mcp-definition-invalid" };
-  let json: unknown;
-  try {
-    json = JSON.parse(input.readText(candidate.revision.revisionId, definitionPath));
-  } catch {
+  const rawText = input.readText(candidate.revision.revisionId, definitionPath);
+  if (Buffer.byteLength(rawText, "utf8") > LIBRARY_MCP_DEFINITION_MAX_BYTES) {
     return { ok: false, problem: "mcp-definition-invalid" };
   }
+  const parsed = parseUnambiguousJson(rawText);
+  if (!parsed.ok) {
+    return { ok: false, problem: "mcp-definition-invalid" };
+  }
+  const json = parsed.value;
   if (
     typeof json === "object" &&
     json !== null &&
+    !Array.isArray(json) &&
     ("url" in json || ("type" in json && json.type !== "stdio"))
   ) {
     return { ok: false, problem: "mcp-network-transport" };

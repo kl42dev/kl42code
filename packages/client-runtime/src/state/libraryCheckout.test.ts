@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { LibraryOperationError, type LibraryCheckoutPin } from "@t3tools/contracts/libraryRpc";
+import type {
+  LibraryBlockedMcpComponent,
+  LibraryComponentId,
+  LibraryPackageId,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { Atom, AtomRegistry } from "effect/reactivity";
@@ -24,6 +30,13 @@ const pin = (patch: Partial<LibraryCheckoutPin>): LibraryCheckoutPin => ({
   ...patch,
 });
 
+const blockedEntry: LibraryBlockedMcpComponent = {
+  packageId: "acme.remote" as LibraryPackageId,
+  revisionId: declaredA as LibraryRevisionId,
+  componentId: "remote" as LibraryComponentId,
+  reason: "broker-required",
+};
+
 describe("checkoutLockAction", () => {
   it.each([
     [pin({ applies: "environment", status: "absent" }), null],
@@ -36,6 +49,9 @@ describe("checkoutLockAction", () => {
     [pin({ status: "valid", lockGeneration: 2 }), null],
     [pin({ status: "unavailable", lockGeneration: 2 }), null],
     [pin({ status: "conflict", lockGeneration: 2 }), null],
+    [pin({ status: "missing", blockedMcp: [blockedEntry] }), null],
+    [pin({ status: "stale", lockGeneration: 2, blockedMcp: [blockedEntry] }), null],
+    [pin({ status: "conflict", lockGeneration: 2, blockedMcp: [blockedEntry] }), null],
     [pin({ status: "declaration-invalid" }), null],
   ] as const)("%o offers %s", (input, expected) => {
     expect(checkoutLockAction(input)).toBe(expected);
@@ -119,6 +135,63 @@ describe("Library checkout workflow", () => {
       // A valid lock offers nothing to write.
       await workflow.writeLock();
       expect(writes).toHaveLength(3);
+    } finally {
+      registry.dispose();
+    }
+  });
+
+  it("surfaces blockedMcp from inspected pins and write conflict errors without offering a lock write", async () => {
+    const registry = AtomRegistry.make();
+    try {
+      const commands = createLibraryCommands(
+        Atom.runtime(Layer.empty as Layer.Layer<EnvironmentRegistry>),
+      );
+      let currentPin = pin({
+        applies: "environment",
+        status: "conflict",
+        blockedMcp: [blockedEntry],
+      });
+      let writes = 0;
+      const workflow = createLibraryCheckoutWorkflow({
+        registry,
+        environmentId,
+        projectId,
+        available: () => true,
+        commands: {
+          inspectCheckout: {
+            ...commands.inspectCheckout,
+            run: () => Effect.sync(() => currentPin),
+          },
+          writeCheckoutLock: {
+            ...commands.writeCheckoutLock,
+            run: () =>
+              Effect.suspend(() => {
+                writes += 1;
+                return Effect.fail(
+                  new LibraryOperationError({
+                    reason: "conflict",
+                    blockedMcp: [blockedEntry],
+                  }),
+                );
+              }),
+          },
+        },
+      });
+      await workflow.refresh();
+      expect(workflow.getSnapshot().blockedMcp).toEqual([blockedEntry]);
+      await workflow.writeLock();
+      expect(writes).toBe(0);
+
+      // Even if a stale pin briefly lacked blockedMcp, writeLock conflict surfaces it.
+      currentPin = pin({ applies: "repository", status: "missing", lockGeneration: 0 });
+      await workflow.refresh();
+      expect(workflow.getSnapshot().blockedMcp).toEqual([]);
+      await workflow.writeLock();
+      expect(writes).toBe(1);
+      expect(workflow.getSnapshot()).toMatchObject({
+        error: "conflict",
+        blockedMcp: [blockedEntry],
+      });
     } finally {
       registry.dispose();
     }

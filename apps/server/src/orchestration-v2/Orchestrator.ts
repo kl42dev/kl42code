@@ -1164,6 +1164,21 @@ function mayStartSubagentFollowup(
   );
 }
 
+function busyForIdleCompaction(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+): boolean {
+  return projection.runs.some(
+    (run) =>
+      run.status === "queued" ||
+      isActiveRun(run) ||
+      (run.delegatedCompletion?.disposition === "open" &&
+        run.delegatedCompletion.delivery !== null &&
+        !projection.messages.some(
+          (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
+        )),
+  );
+}
+
 /** Waiting runs only drain post-terminal output; their agent turn is over and still needs a wake. */
 function isLiveRun(run: OrchestrationV2Run): boolean {
   return run.status === "preparing" || run.status === "starting" || run.status === "running";
@@ -2208,13 +2223,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       OrchestratorV2Error
     >,
   ): Effect.fn.Return<ContextPolicySnapshot | undefined, OrchestratorV2Error> {
-    const effective = yield* serverSettings
-      .withSettingsSnapshot((settings) =>
-        Effect.succeed(resolveEffectiveContextPolicy(thread, settings)),
-      )
-      .pipe(
-        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: thread.id, cause })),
-      );
+    const hasThreadPolicy =
+      thread.contextPolicy !== undefined && thread.contextPolicyRevision !== undefined;
+    let effective: Pick<ContextPolicySnapshot, "key" | "policy" | "threadRevision">;
+    if (hasThreadPolicy) {
+      effective = resolveEffectiveContextPolicy(thread, { projectSettingsOverrides: {} });
+    } else if ((yield* serverSettings.peekHasProjectContextPolicy(thread.projectId)) === false) {
+      effective = resolveEffectiveContextPolicy(thread, { projectSettingsOverrides: {} });
+    } else {
+      effective = yield* serverSettings
+        .withSettingsSnapshot((settings) =>
+          Effect.succeed(resolveEffectiveContextPolicy(thread, settings)),
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: thread.id, cause }),
+          ),
+        );
+    }
     if (effective.policy === undefined && effective.threadRevision === undefined) return undefined;
     const message = yield* readMessage;
     if (
@@ -2236,6 +2262,48 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       basis: { modelSelection, ...(windowTokens === undefined ? {} : { windowTokens }) },
       resolution: resolveContextPolicy({ policy, ...facts }),
     };
+  });
+
+  const isSuppressedTaggedIdleCompaction = Effect.fn(
+    "Orchestrator.isSuppressedTaggedIdleCompaction",
+  )(function* (input: {
+    readonly thread: OrchestrationV2AppThread;
+    readonly modelSelection: ModelSelection;
+    readonly message: Pick<
+      OrchestrationV2ConversationMessage,
+      "text" | "attachments" | "idleCompaction"
+    >;
+  }): Effect.fn.Return<boolean, OrchestratorV2Error> {
+    if (
+      input.message.idleCompaction === undefined ||
+      !isCompactionCommandMessage({
+        role: "user",
+        text: input.message.text,
+        attachments: input.message.attachments,
+      })
+    ) {
+      return false;
+    }
+    const adapterDriver = yield* providerAdapters.get(input.modelSelection.instanceId).pipe(
+      Effect.map((adapter) => adapter.driver),
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (adapterDriver !== undefined && adapterDriver !== "claudeAgent") return false;
+    return yield* serverSettings
+      .withSettingsSnapshot((settings) =>
+        Effect.succeed(
+          (adapterDriver ??
+            (Object.hasOwn(settings.providerInstances, input.modelSelection.instanceId)
+              ? settings.providerInstances[input.modelSelection.instanceId]?.driver
+              : input.modelSelection.instanceId)) === "claudeAgent" &&
+            resolveEffectiveContextPolicy(input.thread, settings).policy?.mode === "off",
+        ),
+      )
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: input.thread.id, cause }),
+        ),
+      );
   });
 
   const dispatchContextPolicySet = Effect.fn("Orchestrator.dispatchContextPolicySet")(function* (
@@ -3536,15 +3604,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? undefined
             : yield* liveProviderContinuationSession(projection, boundThread, continuation);
         const unavailable = continuation !== undefined && live === undefined;
-        if (!unavailable && !isStalePullRequestWatchWake(projection, run)) {
+        const queuedMessage = projection.messages.find(
+          (candidate) => candidate.id === run.userMessageId,
+        );
+        const suppressedIdleCompaction =
+          !unavailable &&
+          queuedMessage !== undefined &&
+          queuedMessage.idleCompaction !== undefined &&
+          (yield* isSuppressedTaggedIdleCompaction({
+            thread: projection.thread,
+            modelSelection:
+              selectedStart === undefined
+                ? queuedRunModelSelection(projection, run)
+                : run.modelSelection,
+            message: queuedMessage,
+          }));
+        if (
+          !unavailable &&
+          !suppressedIdleCompaction &&
+          !isStalePullRequestWatchWake(projection, run)
+        ) {
           continuationSession = live?.session;
           break;
         }
 
         const now = yield* DateTime.now;
-        const message = unavailable
-          ? projection.messages.find((candidate) => candidate.id === run.userMessageId)
-          : undefined;
+        const message = unavailable ? queuedMessage : undefined;
         yield* writeSystemEvents([
           ...queuedRunCancellationEvents(projection, run, now),
           ...(message?.notification === undefined
@@ -3561,7 +3646,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ]),
         ]);
         projection = yield* readCommandProjection(threadId);
-        storedQueuedRun = nextEligibleRun();
+        storedQueuedRun =
+          suppressedIdleCompaction && selectedRunId === run.id ? undefined : nextEligibleRun();
       }
       // A wake that outlived some of its pull requests tells only the current ones.
       const currentWake =
@@ -8743,6 +8829,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     continuationRequest?: ProviderContinuationDispatch,
     recordHostQueueResume?: (resume: ProviderHostQueueResume) => void,
     composerStamp?: Ref.Ref<MessageId | undefined>,
+    preflightSuppressedTaggedIdleCompaction?: boolean,
   ) {
     // A compacted thread reads every run, but attempts, nodes, messages, provider turns and prompts
     // only for its recent runs and the runs this command names. An idle compaction reads in full:
@@ -9040,20 +9127,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
 
-    // The service checked idleness before this command; a run or a delegated result that landed
-    // since makes the thread busy, and that turn refreshes the cache anyway.
+    // A run or delegated result may have landed since the timer service checked idleness.
     if (
-      command.idleCompaction === "beforeCacheExpires" &&
-      projection.runs.some(
-        (run) =>
-          run.status === "queued" ||
-          isActiveRun(run) ||
-          (run.delegatedCompletion?.disposition === "open" &&
-            run.delegatedCompletion.delivery !== null &&
-            !projection.messages.some(
-              (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
-            )),
-      )
+      (command.idleCompaction === "beforeCacheExpires" && busyForIdleCompaction(projection)) ||
+      (command.idleCompaction !== undefined &&
+        (preflightSuppressedTaggedIdleCompaction ??
+          (yield* isSuppressedTaggedIdleCompaction({
+            thread: projection.thread,
+            modelSelection: command.modelSelection ?? projection.thread.modelSelection,
+            message: command,
+          }).pipe(mapDispatchError(command)))))
     ) {
       yield* emit(
         events,
@@ -18138,6 +18221,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const dispatchOnce = Effect.fn("orchestrationV2.dispatch.once")(function* (
     command: OrchestrationV2ServerCommand,
     sideChatIds: ReadonlyArray<ThreadId>,
+    preflightSuppressedTaggedIdleCompaction?: boolean,
   ): Effect.fn.Return<
     {
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
@@ -18497,6 +18581,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           undefined,
           recordHostQueueResume,
           isHumanRescueComposerPrompt(command, authenticated) ? composerStamp : undefined,
+          preflightSuppressedTaggedIdleCompaction,
         );
         yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
         break;
@@ -18627,6 +18712,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               commandType: command.type,
               cause: "A queued user message can only be sent now while the thread is stopped.",
             });
+          }
+          if (
+            selectedMessage.idleCompaction !== undefined &&
+            (yield* isSuppressedTaggedIdleCompaction({
+              thread: projection.thread,
+              modelSelection: selectedRun.modelSelection,
+              message: selectedMessage,
+            }).pipe(mapDispatchError(command)))
+          ) {
+            const idleProjection = yield* loadProjectionForCommand(command, [
+              "nodes",
+              "attempts",
+            ]).pipe(mapDispatchError(command));
+            const now = yield* DateTime.now;
+            for (const cancellation of queuedRunCancellationEvents(
+              idleProjection,
+              selectedRun,
+              now,
+            )) {
+              yield* emit(events, command)(cancellation);
+            }
+            break;
           }
         }
         const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
@@ -18866,18 +18973,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
     }
 
+    // A suppressed tagged idle compaction must acknowledge as a no-op without running the
+    // generic queue preflight, so already-queued real work stays governed by its own dispatch
+    // and the run-end reaction.
+    let suppressedTaggedDispatch: boolean | undefined;
+    if (
+      command.type === "message.dispatch" &&
+      command.idleCompaction !== undefined &&
+      isCompactionCommandMessage({
+        role: "user",
+        text: command.text,
+        attachments: command.attachments,
+      })
+    ) {
+      const timer = command.idleCompaction === "beforeCacheExpires";
+      const preview = yield* projectionStore
+        .getThreadRecords(command.threadId, timer ? ["runs", "messages"] : [], {
+          messageRoles: ["user"],
+        })
+        .pipe(mapDispatchError(command));
+      if (timer && busyForIdleCompaction(preview)) {
+        suppressedTaggedDispatch = true;
+      } else {
+        suppressedTaggedDispatch = yield* isSuppressedTaggedIdleCompaction({
+          thread: preview.thread,
+          modelSelection: command.modelSelection ?? preview.thread.modelSelection,
+          message: command,
+        }).pipe(mapDispatchError(command));
+      }
+    }
+
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
     // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
     // beats the run-end reaction places the ended run's unread steers before it starts anything.
     if (
-      command.type === "provider-continuation.dispatch" ||
-      (command.type === "message.dispatch" &&
-        command.restartContinuationOfRunId === undefined &&
-        command.steerFollowUpOfRunId === undefined &&
-        (command.dispatchMode.type === "start_immediately" ||
-          command.dispatchMode.type === "queue_after_active" ||
-          command.dispatchMode.type === "defer_start"))
+      suppressedTaggedDispatch !== true &&
+      (command.type === "provider-continuation.dispatch" ||
+        (command.type === "message.dispatch" &&
+          command.restartContinuationOfRunId === undefined &&
+          command.steerFollowUpOfRunId === undefined &&
+          (command.dispatchMode.type === "start_immediately" ||
+            command.dispatchMode.type === "queue_after_active" ||
+            command.dispatchMode.type === "defer_start")))
     ) {
       yield* mapDispatchError(command)(
         requeueUnreadSteers(command.threadId).pipe(
@@ -18888,7 +19026,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const resumeContextRescue =
       command.type === "queue.resume" && command.holdReason === "context_rescue";
-    const plan = yield* dispatchOnce(command, sideChatIds).pipe(
+    const plan = yield* dispatchOnce(command, sideChatIds, suppressedTaggedDispatch).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
         (planned) =>
@@ -19067,6 +19205,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...((command.type === "queue.resume" && command.holdReason === undefined) ||
         command.type === "queued-run.start" ||
         (command.type === "message.dispatch" &&
+          (command.idleCompaction === undefined ||
+            plan.events.some(
+              (event) => event.type === "message.updated" && event.payload.id === command.messageId,
+            )) &&
           isClientUserMessage(command) &&
           command.deliveryIntent !== "steer" &&
           command.dispatchMode.type !== "steer_active" &&
