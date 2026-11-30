@@ -1,6 +1,8 @@
 import { type AuthSessionId, type ProjectId } from "@t3tools/contracts";
 import * as LibraryRpc from "@t3tools/contracts/libraryRpc";
 import type { LibraryPackageRevision, LibrarySourceInspection } from "@t3tools/contracts/library";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -158,7 +160,7 @@ const inspectionView = (inspection: LibrarySourceInspection): LibraryRpc.Library
 const make = Effect.fn("LibraryManagement.make")(function* (threadCheckout?: {
   readonly resolve: ResolveSkillCheckout;
   readonly projections: ProjectionStoreV2["Service"];
-  readonly scratchRoot: string;
+  readonly isScratchRoot: (workspaceRoot: string) => boolean;
 }) {
   const library = yield* PackageLibrary.PackageLibrary;
   const projects = yield* ProjectService.ProjectService;
@@ -259,7 +261,7 @@ const make = Effect.fn("LibraryManagement.make")(function* (threadCheckout?: {
       const { workspaceRoot, deletedAt } = yield* requireProject(projectId).pipe(
         Effect.mapError(checkoutUnavailable),
       );
-      if (deletedAt !== null || workspaceRoot === threadCheckout.scratchRoot)
+      if (deletedAt !== null || threadCheckout.isScratchRoot(workspaceRoot))
         return yield* checkoutUnavailable();
       const checkout = yield* threadCheckout
         .resolve({ projectId, workspaceRoot, worktreePath: thread.worktreePath })
@@ -310,6 +312,18 @@ export const layerWithThreadCheckout = (resolve: ResolveSkillCheckout | undefine
       const projections = yield* ProjectionStoreV2;
       const { baseDir } = yield* ServerConfig.ServerConfig;
       const path = yield* Path.Path;
-      return yield* make({ resolve, projections, scratchRoot: scratchFolderRoot(baseDir, path) });
+      const platform = yield* HostProcess.Platform;
+      const comparisonPath = (value: string) => {
+        const normalized = normalizeProjectPathForComparison(path.resolve(value));
+        return platform === "darwin" || platform === "win32"
+          ? normalized.toLowerCase()
+          : normalized;
+      };
+      const scratch = comparisonPath(scratchFolderRoot(baseDir, path));
+      return yield* make({
+        resolve,
+        projections,
+        isScratchRoot: (workspaceRoot) => comparisonPath(workspaceRoot) === scratch,
+      });
     }),
   );

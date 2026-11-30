@@ -443,7 +443,7 @@ describe("LibraryManagement", () => {
                               deletedAt: null,
                               workspaceRoot:
                                 id === scratch
-                                  ? scratchFolderRoot(config.baseDir, path)
+                                  ? `${scratchFolderRoot(config.baseDir, path).toUpperCase()}/../SCRATCH/`
                                   : registered,
                             } as import("@t3tools/contracts").Project),
                       ),
@@ -506,6 +506,6 @@ describe("LibraryManagement", () => {
           );
         }
         expect(resolutions).toEqual([null, worktree, worktree, missing, "/unverified"]);
-      }).pipe(Effect.provide(layer)),
+      }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "darwin")),
   );
 });
