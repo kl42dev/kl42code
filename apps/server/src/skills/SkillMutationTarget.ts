@@ -1,0 +1,596 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Stable target and Git blob identities.
+import * as NodeCrypto from "node:crypto";
+
+import {
+  AuthFilesystemReadScope,
+  AuthOrchestrationReadScope,
+  type AuthEnvironmentScope,
+  type AuthSessionId,
+  type ProjectId,
+  type ThreadId,
+} from "@t3tools/contracts";
+import { isPortablePathSegment } from "@t3tools/contracts/library";
+import {
+  SkillOperationTargetIdentity,
+  type SkillOperationClass,
+} from "@t3tools/contracts/skillOperations";
+import type { TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+
+import * as ServerConfig from "../config.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { scratchFolderRoot } from "../project/scratchFolderRoot.ts";
+import * as Inventory from "../provider/SkillInventory.ts";
+import { isWithinExactRoot, nativeRealPath } from "../workspace/resolvedPaths.ts";
+import {
+  makeResolveSkillCheckoutEvidence,
+  SKILL_CHECKOUT_MAX_PARENT_STEPS,
+  resolvePathBounded,
+  resolveSkillPathAncestry,
+} from "../workspace/SkillCheckoutTarget.ts";
+import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
+import { makeReadSkillGitIndex } from "./skillGitIndex.ts";
+
+class SkillMutationTargetError extends Schema.TaggedError<
+  SkillMutationTargetError,
+  { readonly brand: unique symbol }
+>()("SkillMutationTargetError", {
+  reason: Schema.Literals([
+    "team-host",
+    "route-forbidden",
+    "scope-required",
+    "target-unavailable",
+    "scratch",
+    "wrong-checkout",
+    "checkout-fallback",
+    "read-only-task",
+    "unowned-repository",
+    "alternate-parent",
+    "parent-missing",
+    "invalid-leaf",
+    "symlink",
+    "wrong-type",
+    "protected",
+    "changed",
+    "unreadable",
+  ]),
+}) {
+  override get message(): string {
+    return "The skill mutation target could not be verified.";
+  }
+}
+
+type SourceRef = Parameters<typeof Inventory.readSkillMutationBinding>[1];
+type Binding = Effect.Success<ReturnType<typeof Inventory.readSkillMutationBinding>>;
+type Failure =
+  | SkillMutationTargetError
+  | Effect.Error<ReturnType<typeof Inventory.readSkillMutationBinding>>;
+type Session = {
+  readonly sessionId: AuthSessionId;
+  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  readonly authority: "ordinary" | "peer-link" | TeamHostProfile;
+};
+type Destination =
+  | { readonly kind: "environment" }
+  | { readonly kind: "registered"; readonly projectId: ProjectId }
+  | { readonly kind: "checkout"; readonly projectId: ProjectId; readonly threadId: ThreadId };
+
+type Identity = { readonly dev: bigint; readonly ino: bigint };
+type Directory = { readonly path: string; readonly identity: Identity };
+type Entry =
+  | { readonly kind: "absent" }
+  | {
+      readonly kind: "present";
+      readonly type: FileSystem.File.Info["type"];
+      readonly identity: Identity;
+    };
+type Git =
+  | { readonly kind: "owned"; readonly commonDir: Directory; readonly gitDir: Directory }
+  | { readonly kind: "none"; readonly reason: "environment" | "no-repository" | "task-folder" };
+type ProjectWideLink = "registered" | "t3-worktree" | "owned-realization-only" | "unavailable";
+type ProvedTarget = {
+  readonly rootKind: RootKind;
+  readonly boundary: Directory;
+  readonly parent: Directory;
+  readonly leaf: string;
+  readonly entry: Entry;
+  readonly projectId: ProjectId | null;
+  readonly checkoutKey: string | null;
+  readonly git: Git;
+  readonly projectWideLink: ProjectWideLink;
+  readonly operationClasses: ReadonlyArray<SkillOperationClass>;
+  readonly targetIdentity: SkillOperationTargetIdentity;
+  readonly observedAt: string;
+};
+
+/** @public Consumed by S2-C when the operation handlers land. */
+export class SkillMutationTarget extends Context.Service<
+  SkillMutationTarget,
+  {
+    readonly proveSource: (
+      session: Session,
+      ref: SourceRef,
+      checkoutIntent: Destination,
+    ) => Effect.Effect<ProvedTarget, Failure>;
+    readonly proveDestination: (
+      session: Session,
+      destination: Destination,
+      leaf: string,
+    ) => Effect.Effect<ProvedTarget, Failure>;
+    readonly sameTarget: (
+      preview: ProvedTarget,
+      current: ProvedTarget | Result.Result<ProvedTarget, Failure>,
+    ) => Result.Result<void, SkillMutationTargetError>;
+  }
+>()("t3/skills/SkillMutationTarget") {}
+
+const NEUTRAL = ".agents/skills";
+const CLAUDE = ".claude/skills";
+const CLAUDE_TARGET = "../.agents/skills";
+const SOURCE_ROOTS = {
+  environment: [NEUTRAL, CLAUDE, ".config/opencode/skills", ".gemini/config/skills"],
+  project: [NEUTRAL, CLAUDE, ".opencode/skills"],
+} as const;
+type RootKind = (typeof SOURCE_ROOTS)[keyof typeof SOURCE_ROOTS][number];
+const ALL_CLASSES: ReadonlyArray<SkillOperationClass> = [
+  "filesystem",
+  "library",
+  "filesystem-and-library",
+];
+const FILESYSTEM: ReadonlyArray<SkillOperationClass> = ["filesystem"];
+
+const portableLeaf = (leaf: string) => !leaf.includes("/") && isPortablePathSegment(leaf);
+const refuse = (reason: SkillMutationTargetError["reason"]) =>
+  new SkillMutationTargetError({ reason });
+const digest = (value: unknown) =>
+  NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify(value, (_, field: unknown) =>
+        typeof field === "bigint" ? field.toString() : field,
+      ),
+    )
+    .digest("hex");
+const sameIdentity = (a: Identity, b: { readonly dev: bigint; readonly ino: bigint | undefined }) =>
+  a.dev === b.dev && a.ino === b.ino;
+
+const sameTarget: SkillMutationTarget["Service"]["sameTarget"] = (preview, current) => {
+  const proved = "_tag" in current ? (Result.isSuccess(current) ? current.success : null) : current;
+  return proved?.targetIdentity === preview.targetIdentity &&
+    proved.observedAt === preview.observedAt
+    ? Result.succeed(undefined)
+    : Result.fail(refuse("changed"));
+};
+
+const requireAuthority = (session: Session) => {
+  if (session.authority === "viewer" || session.authority === "trusted-operator")
+    return Effect.fail(refuse("team-host"));
+  if (session.authority !== "ordinary") return Effect.fail(refuse("route-forbidden"));
+  if (
+    !session.scopes.includes(AuthOrchestrationReadScope) ||
+    !session.scopes.includes(AuthFilesystemReadScope)
+  )
+    return Effect.fail(refuse("scope-required"));
+  return Effect.void;
+};
+
+const snapshotKey = (intent: Destination) => {
+  switch (intent.kind) {
+    case "environment":
+      return "environment";
+    case "registered":
+      return `project:${intent.projectId}`;
+    case "checkout":
+      return `thread:${intent.threadId}`;
+  }
+};
+
+const make = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const home = yield* HostProcess.HomeDirectory;
+  const config = yield* ServerConfig.ServerConfig;
+  const projects = yield* ProjectStore.ProjectStoreV2;
+  const threads = yield* ProjectionStore.ProjectionStoreV2;
+  const readIndex = yield* makeReadSkillGitIndex;
+  const inventory = yield* Inventory.SkillInventory;
+  const resolveCheckout = yield* makeResolveSkillCheckoutEvidence("mutation");
+  const bounded = (p: string) =>
+    resolvePathBounded(p).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    );
+  const lstat = (p: string) =>
+    fs.lstat(p).pipe(
+      Effect.catchIf(
+        (e) => e.reason._tag === "NotFound",
+        () => Effect.succeed(null),
+      ),
+      Effect.mapError(() => refuse("unreadable")),
+    );
+  const rejectNestedRepository = Effect.fn("SkillMutationTarget.rejectNestedRepository")(function* (
+    p: string,
+  ) {
+    if ((yield* lstat(path.join(p, ".git"))) !== null) return yield* refuse("unowned-repository");
+  });
+  const realPath = (p: string) => nativeRealPath(p).pipe(Effect.mapError(() => refuse("changed")));
+  const identity = (stat: FileSystem.File.Info) =>
+    Option.isSome(stat.ino)
+      ? Effect.succeed({ dev: stat.dev, ino: stat.ino.value })
+      : Effect.fail(refuse("unreadable"));
+  const directory = Effect.fn("SkillMutationTarget.directory")(function* (p: string) {
+    const stat = yield* lstat(p);
+    if (stat === null) return yield* refuse("parent-missing");
+    if (stat.type === "SymbolicLink") return yield* refuse("symlink");
+    if (stat.type !== "Directory") return yield* refuse("wrong-type");
+    return { path: p, identity: yield* identity(stat) };
+  });
+  const rootDirectory = Effect.fn("SkillMutationTarget.rootDirectory")(function* (p: string) {
+    const resolved = yield* bounded(p);
+    if (resolved.status !== "found") return yield* refuse("target-unavailable");
+    if (resolved.traversedLeafSymlink) return yield* refuse("symlink");
+    if (path.dirname(resolved.canonicalPath) === resolved.canonicalPath)
+      return yield* refuse("target-unavailable");
+    return yield* directory(resolved.canonicalPath);
+  });
+
+  const registeredOrCheckout = Effect.fn("SkillMutationTarget.checkout")(function* (
+    intent: Exclude<Destination, { kind: "environment" }>,
+    binding?: Binding,
+  ) {
+    let namedCheckout: string | null = null;
+    if (intent.kind === "checkout") {
+      const thread = yield* threads
+        .findThread(intent.threadId)
+        .pipe(Effect.mapError(() => refuse("unreadable")));
+      if (
+        thread === null ||
+        thread.id !== intent.threadId ||
+        thread.deletedAt !== null ||
+        thread.projectId !== intent.projectId
+      )
+        return yield* refuse("wrong-checkout");
+      namedCheckout = thread.worktreePath;
+    }
+    const project = yield* projects
+      .get(intent.projectId)
+      .pipe(Effect.mapError(() => refuse("unreadable")));
+    if (
+      Option.isNone(project) ||
+      project.value.deletedAt !== null ||
+      project.value.projectId !== intent.projectId
+    )
+      return yield* refuse("target-unavailable");
+    const workspaceRoot = project.value.workspaceRoot;
+    const proof = yield* resolveCheckout({
+      projectId: intent.projectId,
+      workspaceRoot,
+      worktreePath: namedCheckout,
+    }).pipe(
+      Effect.mapError((e) =>
+        refuse(
+          e.reason === "unreadable"
+            ? "unreadable"
+            : e.reason === "wrong-type" && namedCheckout === null
+              ? "unowned-repository"
+              : "wrong-checkout",
+        ),
+      ),
+    );
+    const checkout = proof.checkout;
+    if (checkout.kind === "worktree-missing") return yield* refuse("checkout-fallback");
+    if (proof.registered.status !== "found") return yield* refuse("target-unavailable");
+    const registered = yield* directory(proof.registered.canonicalPath);
+    if (path.dirname(registered.path) === registered.path)
+      return yield* refuse("target-unavailable");
+    const root = checkout.kind === "registered" ? registered : yield* directory(checkout.cwd);
+    if (
+      !sameIdentity(registered.identity, {
+        dev: proof.registered.info.dev,
+        ino: Option.getOrUndefined(proof.registered.info.ino),
+      })
+    )
+      return yield* refuse("changed");
+    const resolvedScratch = yield* bounded(scratchFolderRoot(config.baseDir, path));
+    if (
+      resolvedScratch.status === "found" &&
+      (isWithinExactRoot(path, registered.path, resolvedScratch.canonicalPath) ||
+        isWithinExactRoot(path, root.path, resolvedScratch.canonicalPath))
+    )
+      return yield* refuse("scratch");
+    const expected = binding?.verifiedCheckout;
+    if (
+      binding !== undefined &&
+      (expected?.registration?.projectId !== intent.projectId ||
+        expected.registration.path !== registered.path ||
+        !sameIdentity(registered.identity, expected.registration.stat) ||
+        expected.resolved.kind !== checkout.kind ||
+        expected.cwd !== checkout.cwd ||
+        !sameIdentity(root.identity, expected.identity))
+    )
+      return yield* refuse("changed");
+
+    // The active registered root proves this subset of the S0 workspace guard without a settings lookup.
+    if (proof.task && !isWithinExactRoot(path, root.path, registered.path))
+      return yield* refuse("read-only-task");
+    if (proof.task) {
+      let dir = root.path;
+      for (let steps = 0; dir !== registered.path; steps += 1, dir = path.dirname(dir)) {
+        if (steps === SKILL_CHECKOUT_MAX_PARENT_STEPS) return yield* refuse("unreadable");
+        yield* rejectNestedRepository(dir);
+      }
+    }
+    const git: Git =
+      proof.git === null
+        ? { kind: "none", reason: proof.task ? "task-folder" : "no-repository" }
+        : {
+            kind: "owned",
+            commonDir: yield* directory(proof.git.commonDir),
+            gitDir: yield* directory(proof.git.gitDir),
+          };
+    let projectWideLink: ProjectWideLink = "unavailable";
+    if (git.kind === "owned") {
+      if (checkout.kind === "registered") projectWideLink = "registered";
+      else {
+        const marker = yield* lstat(path.join(git.gitDir.path, T3_WORKTREE_MARKER));
+        projectWideLink = marker?.type === "File" ? "t3-worktree" : "owned-realization-only";
+      }
+    }
+    return {
+      scope: checkout.kind,
+      projectId: intent.projectId,
+      checkoutKey: checkout.kind === "registered" ? "registered" : digest(checkout.cwd),
+      namedRoot: namedCheckout ?? workspaceRoot,
+      root,
+      registered,
+      git,
+      projectWideLink,
+    };
+  });
+
+  const locateOwner = Effect.fn("SkillMutationTarget.locateOwner")(function* (
+    intent: Destination,
+    binding?: Binding,
+  ) {
+    if (intent.kind !== "environment") return yield* registeredOrCheckout(intent, binding);
+    return {
+      scope: "environment" as const,
+      projectId: null,
+      checkoutKey: null,
+      namedRoot: home,
+      root: yield* rootDirectory(home),
+      registered: null,
+      git: { kind: "none", reason: "environment" } as const,
+      projectWideLink: "unavailable" as const,
+    };
+  });
+
+  const proveEntry = Effect.fn("SkillMutationTarget.proveEntry")(function* (
+    owner: Effect.Success<ReturnType<typeof locateOwner>>,
+    kind: RootKind,
+    requestedLeaf: string,
+  ) {
+    if (!portableLeaf(requestedLeaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
+    const state = yield* bounded(config.stateDir);
+    const statePath =
+      state.status === "found"
+        ? state.canonicalPath
+        : state.status === "not-found"
+          ? state.canonicalLocation
+          : null;
+    if (statePath === null) return yield* refuse("unreadable");
+    if (isWithinExactRoot(path, owner.root.path, statePath)) return yield* refuse("protected");
+    let requestedParent = owner.root.path;
+    const parents: Directory[] = [];
+    for (const component of kind.split("/")) {
+      requestedParent = path.join(requestedParent, component);
+      if (isWithinExactRoot(path, requestedParent, statePath)) return yield* refuse("protected");
+      parents.push(yield* directory(requestedParent));
+      yield* rejectNestedRepository(requestedParent);
+    }
+    const parent = yield* directory(yield* realPath(requestedParent));
+    if (
+      !isWithinExactRoot(path, parent.path, owner.root.path) ||
+      !sameIdentity(parent.identity, parents.at(-1)!.identity)
+    )
+      return yield* refuse("changed");
+    if (isWithinExactRoot(path, parent.path, statePath)) return yield* refuse("protected");
+    const requested = path.join(parent.path, requestedLeaf);
+    const stat = yield* lstat(requested);
+    if (stat?.type === "SymbolicLink") return yield* refuse("symlink");
+    const actual = stat === null ? requested : yield* realPath(requested);
+    if (path.dirname(actual) !== parent.path) return yield* refuse("changed");
+    const leaf = path.basename(actual);
+    if (!portableLeaf(leaf)) return yield* refuse("invalid-leaf");
+    if (stat === null) return { parent, leaf, entry: { kind: "absent" } satisfies Entry, parents };
+    const canonicalStat = actual === requested ? stat : yield* lstat(actual);
+    const id = yield* identity(stat);
+    if (
+      canonicalStat?.type !== stat.type ||
+      !sameIdentity(id, { dev: canonicalStat.dev, ino: Option.getOrUndefined(canonicalStat.ino) })
+    )
+      return yield* refuse("changed");
+    if (stat.type === "Directory") yield* rejectNestedRepository(actual);
+    return {
+      parent,
+      leaf,
+      entry: { kind: "present", type: stat.type, identity: id } satisfies Entry,
+      parents,
+    };
+  });
+
+  const proveClaudeAlias = Effect.fn("SkillMutationTarget.proveClaudeAlias")(function* (
+    owner: Effect.Success<ReturnType<typeof locateOwner>>,
+    alias: string,
+  ) {
+    if (owner.git.kind !== "owned") return yield* refuse("symlink");
+    const literal = yield* fs.readLink(alias).pipe(Effect.mapError(() => refuse("symlink")));
+    if (literal !== CLAUDE_TARGET) return yield* refuse("symlink");
+    const stdout = yield* readIndex(
+      {
+        gitDir: owner.git.gitDir.path,
+        commonDir: owner.git.commonDir.path,
+        repoRoot: owner.root.path,
+      },
+      CLAUDE,
+    ).pipe(Effect.mapError((e) => refuse(e === "unsafe-index" ? "symlink" : e)));
+    const oid = /^120000 ([0-9a-f]{40}|[0-9a-f]{64}) 0\t\.claude\/skills\0$/u.exec(stdout)?.[1];
+    if (
+      oid === undefined ||
+      oid !==
+        NodeCrypto.createHash(oid.length === 40 ? "sha1" : "sha256")
+          .update(`blob ${literal.length}\0${literal}`)
+          .digest("hex")
+    )
+      return yield* refuse("symlink");
+  });
+
+  const seal = (
+    session: Session,
+    intent: Destination,
+    owner: Effect.Success<ReturnType<typeof locateOwner>>,
+    rootKind: RootKind,
+    observed: Effect.Success<ReturnType<typeof proveEntry>>,
+    sourceStat: Identity | null,
+  ): ProvedTarget => {
+    const { parent, leaf, entry, parents } = observed;
+    const operationClasses =
+      sourceStat === null
+        ? entry.kind === "absent"
+          ? FILESYSTEM
+          : []
+        : intent.kind === "checkout"
+          ? FILESYSTEM
+          : ALL_CLASSES;
+    const { scope, projectId, checkoutKey, git, projectWideLink } = owner;
+    return {
+      rootKind,
+      boundary: owner.root,
+      parent,
+      leaf,
+      entry,
+      projectId,
+      checkoutKey,
+      git,
+      projectWideLink,
+      operationClasses,
+      targetIdentity: SkillOperationTargetIdentity.make(
+        `skill:v1:${digest([scope, projectId, checkoutKey, rootKind, leaf.normalize("NFC").toLowerCase()])}`,
+      ),
+      observedAt: digest([
+        session.sessionId,
+        session.authority,
+        [...new Set(session.scopes)].sort(),
+        snapshotKey(intent),
+        owner.root,
+        owner.registered,
+        parents,
+        parent,
+        leaf,
+        entry,
+        sourceStat,
+        git,
+        projectWideLink,
+      ]),
+    };
+  };
+
+  const rejectPersonalOverlap = Effect.fn("SkillMutationTarget.rejectPersonalOverlap")(function* (
+    owner: Effect.Success<ReturnType<typeof locateOwner>>,
+    kind: RootKind,
+  ) {
+    if (owner.scope === "environment" || !SOURCE_ROOTS.environment.some((root) => root === kind))
+      return;
+    const personal = yield* bounded(home);
+    if (personal.status === "found" && personal.canonicalPath === owner.root.path)
+      return yield* refuse("alternate-parent");
+  });
+
+  const proveSource: SkillMutationTarget["Service"]["proveSource"] = Effect.fn(
+    "SkillMutationTarget.proveSource",
+  )(function* (session, ref, intent) {
+    yield* requireAuthority(session);
+    const binding = yield* Inventory.readSkillMutationBinding(session, ref).pipe(
+      Effect.provideService(Inventory.SkillInventory, inventory),
+    );
+    if (intent.kind !== "environment" && binding.logicalTargetKey !== snapshotKey(intent))
+      return yield* refuse("wrong-checkout");
+    const owner = yield* locateOwner(intent, binding);
+    if (
+      intent.kind === "environment" &&
+      !isWithinExactRoot(path, binding.canonicalPath, owner.root.path)
+    )
+      return yield* refuse("wrong-checkout");
+    const lexicalRoot = [path.resolve(owner.namedRoot), owner.root.path].find((p) =>
+      isWithinExactRoot(path, binding.lexicalPath, p),
+    );
+    if (lexicalRoot === undefined) return yield* refuse("alternate-parent");
+    const relative = path.relative(lexicalRoot, binding.lexicalPath).split(path.sep);
+    const file = relative.pop();
+    const leaf = relative.pop();
+    const roots = owner.scope === "environment" ? SOURCE_ROOTS.environment : SOURCE_ROOTS.project;
+    const aliasKind = roots.find((kind) => kind === relative.join("/"));
+    if (file?.toLowerCase() !== "skill.md" || leaf === undefined || aliasKind === undefined)
+      return yield* refuse("alternate-parent");
+
+    yield* rejectPersonalOverlap(owner, aliasKind);
+
+    let claudeAlias = false;
+    if (aliasKind === CLAUDE) {
+      const claude = yield* directory(path.join(owner.root.path, ".claude"));
+      yield* rejectNestedRepository(claude.path);
+      const aliasPath = path.join(claude.path, "skills");
+      if ((yield* lstat(aliasPath))?.type === "SymbolicLink") {
+        yield* proveClaudeAlias(owner, aliasPath);
+        claudeAlias = true;
+      }
+    }
+    const rootKind = claudeAlias ? NEUTRAL : aliasKind;
+    const observed = yield* proveEntry(owner, rootKind, leaf);
+    if (observed.entry.kind !== "present" || observed.entry.type !== "Directory")
+      return yield* refuse("changed");
+    const directFile = path.join(observed.parent.path, observed.leaf, file);
+    const stat = yield* lstat(directFile);
+    if (stat?.type !== "File") return yield* refuse("changed");
+    const id = yield* identity(stat);
+    if (!sameIdentity(id, binding.stat)) return yield* refuse("changed");
+    const { resolved, ancestry } = yield* resolveSkillPathAncestry(binding.lexicalPath, {
+      ...owner.root.identity,
+      discoveryAlias: claudeAlias ? path.join(owner.root.path, CLAUDE) : null,
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    );
+    if (
+      resolved.status !== "found" ||
+      ancestry !== binding.ancestry ||
+      resolved.canonicalPath !== binding.canonicalPath ||
+      path.dirname(binding.canonicalPath) !== path.dirname(directFile)
+    )
+      return yield* refuse("changed");
+    return seal(session, intent, owner, rootKind, observed, id);
+  });
+
+  const proveDestination: SkillMutationTarget["Service"]["proveDestination"] = Effect.fn(
+    "SkillMutationTarget.proveDestination",
+  )(function* (session, destination, leaf) {
+    yield* requireAuthority(session);
+    if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
+    const owner = yield* locateOwner(destination);
+    yield* rejectPersonalOverlap(owner, NEUTRAL);
+    const observed = yield* proveEntry(owner, NEUTRAL, leaf);
+    return seal(session, destination, owner, NEUTRAL, observed, null);
+  });
+  return SkillMutationTarget.of({ proveSource, proveDestination, sameTarget });
+});
+
+/** @public Consumed by S2-C when the operation handlers land. */
+export const layer = Layer.effect(SkillMutationTarget, make);
