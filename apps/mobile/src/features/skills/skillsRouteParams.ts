@@ -53,8 +53,13 @@ export function resolveLibraryDeepLinkParams(
     localPackageFilter: params?.packageId ? (params.packageId as LibraryPackageId) : undefined,
     teamScope: scope?.startsWith("team:") ? (scope as ConnectRegistryScope) : undefined,
   };
-  if (tab === "skills")
-    return { ...shared, requestedTab: undefined, packageTools: explicitTools ?? false };
+  if (tab === "skills") {
+    return {
+      ...shared,
+      requestedTab: shared.localPackageFilter !== undefined ? "library" : undefined,
+      packageTools: explicitTools ?? false,
+    };
+  }
   if (tab === "thread" || tab === "project" || tab === "environment") {
     return { ...shared, requestedTab: tab, packageTools: explicitTools ?? false };
   }

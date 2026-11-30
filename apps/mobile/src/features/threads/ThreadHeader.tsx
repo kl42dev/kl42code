@@ -45,7 +45,7 @@ export function ThreadHeader(props: {
   const { panes } = useWorkspacePaneState();
   const gitMenu = useThreadGitMenuDefinition(props.gitControls);
   const terminalMenu = threadTerminalMenu(props.gitControls, m);
-  const activePrompts = useThreadActivePromptsControl({
+  const activePromptsAction = useThreadActivePromptsControl({
     thread: props.thread,
     skillsLaunch: props.skillsLaunch,
   });
@@ -76,7 +76,7 @@ export function ThreadHeader(props: {
           },
         ]
       : []),
-    ...(activePrompts.action ? [activePrompts.action] : []),
+    ...(activePromptsAction ? [activePromptsAction] : []),
     ...(project.action ? [project.action] : []),
   ];
   const menus = [gitMenu, terminalMenu, project.menu].filter(
@@ -106,7 +106,6 @@ export function ThreadHeader(props: {
         hideBottomBorder
       />
       {customSnoozeSheet}
-      {activePrompts.sheet}
     </>
   );
 }

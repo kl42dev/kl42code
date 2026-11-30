@@ -2,20 +2,16 @@ import { useNavigation } from "@react-navigation/native";
 import { resolveSkillsPins } from "@t3tools/client-runtime/skillsManager";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { useGT } from "gt-react-native";
-import type { ReactNode } from "react";
 
 import type { AppBarAction } from "../../components/ui/AppBar.types";
 import { useServerConfigs } from "../../state/entities";
-import type { SkillsRouteParams } from "../skills/useSkillsManager";
+import type { SkillsRouteParams } from "../skills/skillsRouteParams";
 
 /** Opens the shared Skills surface on the navigation stack from a saved thread or draft header. */
 export function useThreadActivePromptsControl(input: {
   readonly thread?: EnvironmentThreadShell | undefined;
   readonly skillsLaunch?: SkillsRouteParams | undefined;
-}): {
-  readonly action: AppBarAction | null;
-  readonly sheet: ReactNode;
-} {
+}): AppBarAction | null {
   const { thread, skillsLaunch } = input;
   const gt = useGT();
   const navigation = useNavigation();
@@ -33,7 +29,7 @@ export function useThreadActivePromptsControl(input: {
         }
       : null;
 
-  if (!launch?.environmentId) return { action: null, sheet: null };
+  if (!launch?.environmentId) return null;
 
   const config = configs.get(launch.environmentId);
   const instanceId = launch.draftInstanceId ?? thread?.providerInstanceId;
@@ -52,18 +48,15 @@ export function useThreadActivePromptsControl(input: {
   const configuredCount = pins.configured.length;
 
   return {
-    action: {
-      accessibilityLabel:
-        paused && configuredCount > 0
-          ? gt("Skills ({count} paused)", { count: configuredCount })
-          : activeCount > 0
-            ? gt("Skills ({count} on)", { count: activeCount })
-            : gt("Skills"),
-      icon: "pin",
-      selected: activeCount > 0,
-      separateBackground: false,
-      onPress: () => navigation.navigate("Skills", launch),
-    },
-    sheet: null,
+    accessibilityLabel:
+      paused && configuredCount > 0
+        ? gt("Skills ({count} paused)", { count: configuredCount })
+        : activeCount > 0
+          ? gt("Skills ({count} on)", { count: activeCount })
+          : gt("Skills"),
+    icon: "pin",
+    selected: activeCount > 0,
+    separateBackground: false,
+    onPress: () => navigation.navigate("Skills", launch),
   };
 }

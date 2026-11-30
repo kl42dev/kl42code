@@ -38,9 +38,13 @@ export {
   type SkillsRouteParams,
 } from "./skillsRouteParams";
 
+export type SkillsVisibilityState = "visible" | "suspended" | "hidden";
+
 export interface SkillsVisibilityInput {
   /** Whether the hosting Skills sheet or route is open. */
   readonly sheetOpen: boolean;
+  /** Whether this mounted Skills session has opened at least once (separates prewarm from retained). */
+  readonly hasOpened: boolean;
   /** Whether the hosting navigation screen has focus. */
   readonly focused: boolean;
   /** Whether the native app is in the active foreground state. */
@@ -53,22 +57,29 @@ export interface SkillsVisibilityInput {
   readonly paneRole: PaneRole | null;
   readonly primaryColumnPresented: boolean | null;
   readonly inspectorVisible: boolean;
+  /** Whether a Skills native overlay is visibly presented even if background navigation unfocused. */
+  readonly overlayPresented?: boolean | undefined;
   /** Whether an inner detail sheet (model detail, Package tools, or Create form) is open. */
   readonly detailOpen: boolean;
 }
 
 /**
- * Maps focus, AppState, split-pane placement, and open-sheet state to `adapter.setVisible`.
- * App backgrounding and split-pane moves stay visible while a detail or form is open so unsaved input survives.
+ * Pure three-state visibility mapping from focus, AppState, split-pane placement, and sheet state.
+ * Round B wires `"suspended"` to the adapter; until then `useSkillsManager` maps it to `setVisible`.
  */
-export function computeSkillsVisibility(input: SkillsVisibilityInput): boolean {
-  if (!input.sheetOpen || !input.focused || !input.tabActive || input.headerOnly) return false;
-  if (input.detailOpen) return true;
-  if (!input.appActive) return false;
-  if (input.paneRole === "sidebar" && input.primaryColumnPresented !== null) {
-    return input.primaryColumnPresented;
+export function computeSkillsVisibility(input: SkillsVisibilityInput): SkillsVisibilityState {
+  if (!input.sheetOpen) return "hidden";
+  if (input.headerOnly) return input.hasOpened ? "suspended" : "hidden";
+  if (!input.appActive) return input.hasOpened ? "suspended" : "hidden";
+  if (!input.tabActive) return "suspended";
+  if (input.overlayPresented) return "visible";
+  const sidebarPresented = input.paneRole === "sidebar" && input.primaryColumnPresented === true;
+  if (!input.focused && !sidebarPresented) return "suspended";
+  if (input.paneRole === "sidebar" && input.primaryColumnPresented === false) return "suspended";
+  if (input.paneRole === "inspector" && !input.inspectorVisible) {
+    return input.hasOpened ? "suspended" : "hidden";
   }
-  return input.paneRole === "inspector" ? input.inspectorVisible : true;
+  return "visible";
 }
 
 interface HeldMeta {
@@ -105,6 +116,7 @@ export interface UseSkillsManagerOptions {
 export function useSkillsManager(options: UseSkillsManagerOptions): {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
+  readonly visibility: SkillsVisibilityState;
   readonly setCreateSheetOpen: (open: boolean) => void;
 } {
   const registry = useContext(RegistryContext);
@@ -115,6 +127,7 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   const primaryColumn = useContext(NativePrimaryColumnContext);
   const inspector = useContext(NativeWorkspaceInspectorContext);
   const [createSheetOpen, setCreateSheetOpen] = useState(false);
+  const [hasOpened, setHasOpened] = useState(false);
 
   const [state] = useState(() => {
     const metaAtom = Atom.make<HeldMeta>({
@@ -181,8 +194,10 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
     state.adapter.getSnapshot,
     state.adapter.getSnapshot,
   );
-  const visible = computeSkillsVisibility({
+  const detailOpen = snapshot.detail !== null || snapshot.packageTools || createSheetOpen;
+  const visibility = computeSkillsVisibility({
     sheetOpen: options.visible ?? true,
+    hasOpened,
     focused,
     appActive,
     tabActive: tabActivity?.active ?? true,
@@ -190,15 +205,31 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
     paneRole,
     primaryColumnPresented: primaryColumn ? primaryColumn.presented : null,
     inspectorVisible: inspector.visible || inspector.sheetOpen,
-    detailOpen: snapshot.detail !== null || snapshot.packageTools || createSheetOpen,
+    detailOpen,
   });
+  if (!hasOpened && visibility === "visible") setHasOpened(true);
+
+  // Round B replaces this line with native suspended support on the adapter.
+  const adapterVisible = visibility === "visible" || (visibility === "suspended" && detailOpen);
+  const routeSeedKey = [
+    options.context.environmentId,
+    options.context.savedThreadId ?? "",
+    options.context.draftProjectId ?? "",
+    options.context.isScratch ? "1" : "0",
+    options.context.requestedTab ?? "",
+    options.localPackageFilter ?? "",
+    options.teamScope ?? "",
+  ].join("|");
 
   const lastContextRef = useRef(options.context);
   const lastMetaRef = useRef<HeldMeta>({
     draftInstanceId: options.draftInstanceId,
     groupProjectIds: options.groupProjectIds,
   });
-  const seededRef = useRef(false);
+  const seedStateRef = useRef<{ key: string | null; wasVisible: boolean }>({
+    key: null,
+    wasVisible: false,
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- updates external held metadata atom for the mounted adapter
   useEffect(() => {
@@ -220,19 +251,35 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
     }
   }, [options.context, state.adapter]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs screen focus, app foreground, and split pane placement to adapter visibility
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs visibility state and per-route deep-link intent to the WP5 adapter
   useEffect(() => {
-    state.adapter.setVisible(visible);
-    if (visible && !seededRef.current) {
-      seededRef.current = true;
-      if (options.localPackageFilter)
-        state.adapter.setLocalPackageFilter(options.localPackageFilter);
-      if (options.teamScope) state.adapter.setTeamScopes([options.teamScope]);
+    state.adapter.setVisible(adapterVisible);
+    if (!adapterVisible) {
+      seedStateRef.current = { ...seedStateRef.current, wasVisible: false };
+      return;
     }
-  }, [visible, options.localPackageFilter, options.teamScope, state.adapter]);
+    const isNewRoute = seedStateRef.current.key !== routeSeedKey;
+    const isResumed = !seedStateRef.current.wasVisible;
+    if (isNewRoute) {
+      seedStateRef.current = { key: routeSeedKey, wasVisible: true };
+      if (options.localPackageFilter !== undefined) {
+        state.adapter.setLocalPackageFilter(options.localPackageFilter);
+      }
+      if (options.teamScope) state.adapter.setTeamScopes([options.teamScope]);
+    } else if (isResumed) {
+      seedStateRef.current = { key: routeSeedKey, wasVisible: true };
+      const current = state.adapter.getSnapshot();
+      if (options.localPackageFilter && current.localPackageFilter === null) {
+        state.adapter.setLocalPackageFilter(options.localPackageFilter);
+      }
+      if (options.teamScope && current.teamScopes.length === 0) {
+        state.adapter.setTeamScopes([options.teamScope]);
+      }
+    }
+  }, [adapterVisible, routeSeedKey, options.localPackageFilter, options.teamScope, state.adapter]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the WP5 adapter and withdraws demand on unmount
   useEffect(() => () => state.adapter.dispose(), [state.adapter]);
 
-  return { adapter: state.adapter, snapshot, setCreateSheetOpen };
+  return { adapter: state.adapter, snapshot, visibility, setCreateSheetOpen };
 }
