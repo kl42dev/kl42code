@@ -543,14 +543,12 @@ export function useThreadComposerState(input: {
       (run) => run.id === interruptibleRunId && run.managedHostRecovery !== undefined,
     ) === true;
 
-  const {
-    controller: stopController,
-    snapshot: stopSnapshot,
-    handlesPress: stopHandlesPress,
-  } = useMobileComposerStop(selectedThreadDetailRef, "direct");
+  const { controller: stopController, snapshot: stopSnapshot } = useMobileComposerStop(
+    selectedThreadDetailRef,
+    "direct",
+  );
   const composerStop: MobileComposerStopBinding = {
     snapshot: stopSnapshot,
-    handlesPress: stopHandlesPress,
     press: () =>
       stopController === null
         ? Promise.resolve({ kind: "ignored" } as const)

@@ -776,7 +776,7 @@ function ThreadDetailBody(
     useDeadlinePassed(statusRequest?.retryAt ?? null),
   );
   const stopSnapshot = props.composerStop?.snapshot ?? EMPTY_COMPOSER_STOP_SNAPSHOT;
-  const stopHandlesPress = props.composerStop?.handlesPress === true;
+  const stopHandlesPress = stopSnapshot.handlesPress;
   const backgroundStopPending = statusPending || stopSnapshot.phase === "pending";
   const handleOpenStopChild = (child: ScopedThreadRef, destinationLabel: string | null) => {
     Keyboard.dismiss();

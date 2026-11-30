@@ -16,26 +16,18 @@ export type MobileComposerStopPressResult = Awaited<
 
 export interface MobileComposerStopBinding {
   readonly snapshot: ComposerStopSnapshot;
-  readonly handlesPress: boolean;
   readonly press: () => Promise<MobileComposerStopPressResult>;
   readonly dismiss: () => void;
 }
 
 export const EMPTY_COMPOSER_STOP_SNAPSHOT: ComposerStopSnapshot = {
   action: { kind: "none", enabled: false, reason: "no_work" },
+  handlesPress: false,
   phase: "cleared",
   feedback: null,
   notice: null,
   canDismiss: false,
 };
-
-export function composerStopHandlesPress(snapshot: ComposerStopSnapshot): boolean {
-  return (
-    snapshot.action.kind === "guarded_remote" ||
-    snapshot.notice === "local_work" ||
-    snapshot.notice === "unsupported"
-  );
-}
 
 const NO_OP_SUBSCRIBE = () => () => {};
 const NO_OP_LISTENER = () => {};
@@ -55,14 +47,13 @@ export function useMobileComposerStop(
 ): {
   readonly controller: MobileComposerStopController | null;
   readonly snapshot: ComposerStopSnapshot;
-  readonly handlesPress: boolean;
 } {
   const controller = bindController(thread, access);
   const snapshot = useSyncExternalStore(
     controller === null ? NO_OP_SUBSCRIBE : controller.subscribe,
     controller === null ? GET_EMPTY_SNAPSHOT : controller.getSnapshot,
   );
-  return { controller, snapshot, handlesPress: composerStopHandlesPress(snapshot) };
+  return { controller, snapshot };
 }
 
 /**

@@ -658,7 +658,7 @@ function ThreadRouteContent({
     void navigation.navigate("Connections");
   };
   const handleStopThread = async () => {
-    if (composer.composerStop.handlesPress) {
+    if (composer.composerStop.snapshot.handlesPress) {
       const outcome = await composer.composerStop.press();
       if (outcome.kind === "legacy" && outcome.result._tag === "Failure") {
         reportAtomCommandResult(outcome.result, { label: "thread interrupt" });
@@ -1126,7 +1126,7 @@ function ThreadRouteContent({
           canStopThread={
             awaitingBootstrapTurn ||
             composer.interruptibleRunId !== null ||
-            composer.composerStop.handlesPress
+            composer.composerStop.snapshot.handlesPress
           }
           composerStop={composer.composerStop}
           onOpenStopChild={(child) => openThreadLink(child)}
