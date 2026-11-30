@@ -353,9 +353,10 @@ you can also choose **Tasks** in the thread header or search for **Tasks**. Assi
 **Settings → Keybindings**. On mobile, choose **Open agent panel** from the thread header. The
 inspector opens beside the conversation on wide screens and in a sheet on narrower screens.
 
-**Tasks** appears at the top of the panel when the server supports it. Use the action on a row
-to stop its work, remove a queued message, stop watching a pull request, or pause or resume a
-schedule. **Stop all** acts immediately on the work in its preview and puts waiting messages on
+**Tasks** appears at the top of the panel when the server supports it. Where a row offers an
+action, use it to cancel work that has not started, remove a queued message, stop watching a pull
+request, or pause or resume a schedule. To stop a turn that is running, use **Stop** in the
+composer. **Stop all** acts immediately on the work in its preview and puts waiting messages on
 hold. Use **Resume queue** to send those messages when you’re ready. Check **Recent stops** for
 results. Linked previews show the task list in read-only mode.
 
