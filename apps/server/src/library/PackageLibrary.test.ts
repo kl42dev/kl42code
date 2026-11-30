@@ -33,7 +33,12 @@ import { computeRevisionId, sha256Digest } from "./libraryRevision.ts";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFSP>();
-  return { ...actual, lstat: vi.fn(actual.lstat), opendir: vi.fn(actual.opendir) };
+  return {
+    ...actual,
+    lstat: vi.fn(actual.lstat),
+    opendir: vi.fn(actual.opendir),
+    open: vi.fn(actual.open),
+  };
 });
 
 const libraryLayer = PackageLibrary.layer.pipe(
@@ -421,6 +426,172 @@ describe("PackageLibrary skill summaries", () => {
           skillsFixture.indexTooLarge,
         );
       }
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect("waits to open a package found on the last physical read of a page", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const { root } = yield* makeSource(summaryTree);
+      yield* importSource(root);
+      const opendir = vi.mocked(NodeFSP.opendir);
+      const previousOpens = opendir.mock.calls.length;
+      let reads = 0;
+      opendir.mockImplementationOnce(() =>
+        Promise.resolve({
+          read: () => {
+            reads++;
+            return Promise.resolve(
+              reads > 2_048
+                ? null
+                : {
+                    isDirectory: () => true,
+                    name: reads === 2_048 ? summaryPackageId : "not a package",
+                  },
+            );
+          },
+          close: () => Promise.resolve(),
+        } as unknown as NodeFS.Dir),
+      );
+      const first = yield* library.listSkillSummaries({}, sessionId);
+      expect(first.status).toBe("indexing");
+      expect(reads).toBe(2_048);
+      expect(opendir.mock.calls).toHaveLength(previousOpens + 1);
+      expect(
+        yield* library.listSkillSummaries({ cursor: first.nextCursor! }, sessionId),
+      ).toMatchObject({
+        status: "ready",
+        items: [{ componentId: "review" }, { componentId: "verify" }],
+        nextCursor: null,
+      });
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect("returns a true empty page when the Library has not been initialized", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      expect(yield* library.listSkillSummaries({}, sessionId)).toEqual({
+        status: "ready",
+        items: [],
+        nextCursor: null,
+      });
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect("refuses the ninth request while one scan and seven waiters are admitted", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const { root } = yield* makeSource(summaryTree);
+      yield* importSource(root);
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<null>();
+      vi.mocked(NodeFSP.opendir).mockImplementationOnce(() =>
+        Promise.resolve({
+          read: () => {
+            entered.resolve();
+            return resume.promise;
+          },
+          close: () => Promise.resolve(),
+        } as unknown as NodeFS.Dir),
+      );
+      const query = { packageId: summaryPackageId };
+      const first = yield* library
+        .listSkillSummaries(query, sessionId)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Effect.promise(() => entered.promise);
+      const waiting = [];
+      for (let index = 0; index < 7; index++) {
+        waiting.push(
+          yield* library
+            .listSkillSummaries(query, AuthSessionId.make(`waiting-${index}`))
+            .pipe(Effect.forkChild({ startImmediately: true })),
+        );
+      }
+      const refused = yield* library.listSkillSummaries(query, sessionId).pipe(Effect.result);
+      resume.resolve(null);
+      yield* Fiber.join(first);
+      yield* Effect.forEach(waiting, Fiber.join);
+      expect(refused).toMatchObject({ _tag: "Failure", failure: { reason: "unavailable" } });
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect.each(["invalid", "oversized", "wrong revision", "symlink"] as const)(
+    "uses a null importedAt for %s provenance",
+    (damage) =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fs = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const { root } = yield* makeSource(summaryTree);
+        const revisionId = yield* importSource(root);
+        const target = `${config.stateDir}/library/revisions/${summaryPackageId}/${revisionId.slice(7)}.local.json`;
+        const good = yield* fs.readFileString(target);
+        if (damage === "symlink") {
+          yield* fs.rename(target, `${target}.moved`);
+          yield* fs.symlink(`${target}.moved`, target);
+        } else {
+          yield* fs.writeFileString(
+            target,
+            damage === "invalid"
+              ? "{}"
+              : damage === "oversized"
+                ? good + " ".repeat(8 * 1024)
+                : good.replace(revisionId, `sha256:${"0".repeat(64)}`),
+          );
+        }
+        expect(
+          yield* library.listSkillSummaries({ packageId: summaryPackageId }, sessionId),
+        ).toMatchObject({
+          status: "ready",
+          items: [
+            { kind: "skill", importedAt: null },
+            { kind: "skill", importedAt: null },
+          ],
+        });
+      }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect("uses one sentinel byte when the revision record grows after opening", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const { root } = yield* makeSource(summaryTree);
+      const revisionId = yield* importSource(root);
+      const target = `${config.stateDir}/library/revisions/${summaryPackageId}/${revisionId.slice(7)}.json`;
+      const size = (yield* fs.readFile(target)).byteLength;
+      let read = 0;
+      const native = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      vi.mocked(NodeFSP.open).mockImplementationOnce(async (...args) => {
+        const handle = await native.open(...args);
+        return new Proxy(handle, {
+          get(file, key) {
+            if (key === "read")
+              return async (
+                buffer: Uint8Array,
+                offset: number,
+                length: number,
+                position: number,
+              ) => {
+                if (read === 0) await native.appendFile(target, " ".repeat(32));
+                const result = await file.read(buffer, offset, length, position);
+                read += result.bytesRead;
+                return result;
+              };
+            const value: unknown = Reflect.get(file, key);
+            return typeof value === "function" ? value.bind(file) : value;
+          },
+        });
+      });
+      expect(
+        yield* library.listSkillSummaries({ packageId: summaryPackageId }, sessionId),
+      ).toMatchObject({
+        status: "ready",
+        items: [{ kind: "revision-status", status: "manifest-invalid" }],
+      });
+      expect(read).toBe(size + 1);
     }).pipe(Effect.provide(libraryLayer)),
   );
 

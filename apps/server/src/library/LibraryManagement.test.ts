@@ -361,6 +361,7 @@ describe("LibraryManagement", () => {
         const worktree = path.join(root, "worktree");
         const missing = path.join(root, "missing");
         const scratch = ProjectId.make("scratch-project");
+        const inactive = ProjectId.make("inactive-project");
         yield* fs.makeDirectory(registered);
         yield* fs.makeDirectory(worktree);
         const now = yield* DateTime.now;
@@ -392,6 +393,10 @@ describe("LibraryManagement", () => {
           [
             "scratch",
             { ...thread, id: ThreadId.make("scratch"), projectId: scratch, archivedAt: null },
+          ],
+          [
+            "inactive",
+            { ...thread, id: ThreadId.make("inactive"), projectId: inactive, archivedAt: null },
           ],
           [
             "registered",
@@ -440,7 +445,7 @@ describe("LibraryManagement", () => {
                           ? Option.none()
                           : Option.some({
                               id,
-                              deletedAt: null,
+                              deletedAt: id === inactive ? DateTime.formatIso(now) : null,
                               workspaceRoot:
                                 id === scratch
                                   ? `${scratchFolderRoot(config.baseDir, path).toUpperCase()}/../SCRATCH/`
@@ -499,12 +504,37 @@ describe("LibraryManagement", () => {
           target("wrong-project"),
           { ...target("wrong-project"), projectId: other },
           { ...target("scratch"), projectId: scratch },
+          { ...target("inactive"), projectId: inactive },
           target("unverified"),
         ]) {
           expect(yield* service.inspectCheckout(denied).pipe(Effect.flip)).toMatchObject(
             skillsFixture.wrongCheckout,
           );
         }
+        const imported = yield* library.importDirectory({ sourcePath: yield* source() });
+        yield* fs.writeFileString(
+          path.join(registered, "t3.json"),
+          JSON.stringify({
+            library: {
+              selection: [
+                {
+                  packageId: imported.revision.packageId,
+                  revisionId: imported.revision.revisionId,
+                },
+              ],
+            },
+          }),
+        );
+        const registeredPin = yield* service.inspectCheckout({ projectId: project });
+        expect(
+          yield* service.writeCheckoutLock({
+            projectId: project,
+            expectedGeneration: 0,
+            expectedSelectionDigest: registeredPin.selectionDigest!,
+          }),
+        ).toMatchObject({ applies: "repository", status: "valid" });
+        expect(yield* fs.exists(path.join(registered, LIBRARY_REPOSITORY_LOCK_FILE))).toBe(true);
+        expect(yield* fs.exists(path.join(worktree, LIBRARY_REPOSITORY_LOCK_FILE))).toBe(false);
         expect(resolutions).toEqual([null, worktree, worktree, missing, "/unverified"]);
       }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "darwin")),
   );

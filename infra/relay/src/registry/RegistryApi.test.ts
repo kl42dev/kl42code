@@ -918,6 +918,33 @@ describe("rich Registry skill pages", () => {
     ),
   );
 
+  it.live("reports too-large when a cold manifest and its paths exceed 8 MiB together", () =>
+    withRelay("enabled", ({ call }) =>
+      Effect.gen(function* () {
+        const text = manifestFor("demo-pack", "v");
+        const revision = envelope("demo-pack", [
+          {
+            path: "t3-package.json",
+            content: text + " ".repeat(8 * 1024 * 1024 - Buffer.byteLength(text) - 1),
+          },
+          { path: "skills/hello/SKILL.md", content: "x" },
+        ]);
+        expectOk(
+          ConnectRegistryPublishResponse,
+          yield* call("POST", publishPath, { body: { revision } }),
+        );
+        const response = expectOk(
+          ConnectRegistryListPackagesResponse,
+          yield* call("GET", "/v1/registry/packages?includeSkills=true"),
+        );
+        expect(response).toMatchObject({
+          packages: [{ head: { summaryStatus: "too-large", skills: [], skillsNextCursor: null } }],
+          nextCursor: null,
+        });
+      }),
+    ),
+  );
+
   it.live("charges UTF-8 paths to the SQL budget and rejects a path table over its row limit", () =>
     withRelay("enabled", ({ call, seed }) =>
       Effect.gen(function* () {
@@ -952,6 +979,45 @@ describe("rich Registry skill pages", () => {
           packages: [{ packageId: later, head: { summaryStatus: "ok" } }],
           nextCursor: null,
         });
+        const text = manifestFor(earlier, "second");
+        const second = envelope(earlier, [
+          {
+            path: "t3-package.json",
+            content: text + " ".repeat(2 * 1024 * 1024 - Buffer.byteLength(text) - 1),
+          },
+          { path: "skills/hello/SKILL.md", content: "Review." },
+        ]);
+        const historyPath = `/v1/registry/packages/${earlier}/revisions`;
+        expectOk(
+          ConnectRegistryPublishResponse,
+          yield* call("POST", historyPath, { body: { revision: second } }),
+        );
+        const historyUrl = `${historyPath}?includeSkills=true`;
+        const history = expectOk(
+          ConnectRegistryListRevisionsResponse,
+          yield* call("GET", historyUrl),
+        );
+        expect(history.revisions).toHaveLength(1);
+        expect(history.nextCursor).not.toBeNull();
+        expect(
+          expectOk(
+            ConnectRegistryListRevisionsResponse,
+            yield* call("GET", `${historyUrl}&cursor=${history.nextCursor}`),
+          ),
+        ).toMatchObject({ revisions: [{ summaryStatus: "ok" }], nextCursor: null });
+
+        const widePath = "字".repeat(342);
+        yield* seed(sql`
+          UPDATE relay_registry_revision_files SET path = ${widePath}
+          WHERE user_id = 'user-a' AND package_id = ${later} AND path = 'skills/hello/SKILL.md'
+        `);
+        expect(
+          expectOk(ConnectRegistryListPackagesResponse, yield* call("GET", next)),
+        ).toMatchObject({ packages: [{ head: { summaryStatus: "manifest-invalid" } }] });
+        yield* seed(sql`
+          UPDATE relay_registry_revision_files SET path = 'skills/hello/SKILL.md'
+          WHERE user_id = 'user-a' AND package_id = ${later} AND path = ${widePath}
+        `);
         yield* seed(sql`
         INSERT INTO relay_registry_revision_files (user_id, package_id, revision_id, path, size, executable, sha256, content)
         SELECT revisions.user_id, revisions.package_id, revisions.revision_id, 'extra-' || n::text, 0, false,
@@ -1077,6 +1143,61 @@ describe("rich Registry skill pages", () => {
           expect(cursor).toBeNull();
           expect(seen).toEqual(components.map(({ id }) => id));
 
+          const laterPackage = "z";
+          const laterPath = `/v1/registry/packages/${laterPackage}/revisions`;
+          const later = envelope(laterPackage, [
+            {
+              path: "t3-package.json",
+              content: manifestFor(laterPackage, "v", {
+                components: [
+                  {
+                    id: "first",
+                    path: "skills/first",
+                    kind: "skill",
+                    name: escaped,
+                    description: escaped,
+                  },
+                ],
+              }),
+            },
+            { path: "skills/first/SKILL.md", content: "Review." },
+          ]);
+          expectOk(
+            ConnectRegistryPublishResponse,
+            yield* call("POST", laterPath, { body: { revision: later } }),
+          );
+          const mixed = expectOk(
+            ConnectRegistryListPackagesResponse,
+            yield* call("GET", "/v1/registry/packages?includeSkills=true"),
+          );
+          const header = mixed.packages.find(({ packageId }) => packageId === laterPackage)?.head;
+          expect(header).toMatchObject({
+            revisionId: later.revisionId,
+            summaryStatus: "ok",
+            skills: [],
+            skillsComplete: false,
+          });
+          expect(header?.skillsNextCursor).toEqual(expect.any(String));
+          expect(
+            expectOk(
+              ConnectRegistryListRevisionsResponse,
+              yield* call(
+                "GET",
+                `${laterPath}?includeSkills=true&revisionId=${later.revisionId}&cursor=${header?.skillsNextCursor}`,
+              ),
+            ),
+          ).toMatchObject({
+            revisions: [{ skills: [{ componentId: "first" }], skillsComplete: true }],
+            nextCursor: null,
+          });
+          expectError(
+            ConnectRegistrySkillQueryError,
+            400,
+            yield* call(
+              "GET",
+              `${laterPath}?includeSkills=true&revisionId=${later.revisionId}&cursor=${head.skillsNextCursor}`,
+            ),
+          );
           expect((yield* call("DELETE", `${publishPath}/${latest.revisionId}`)).status).toBe(200);
           expect(
             expectError(
@@ -1435,6 +1556,10 @@ describe("Library spaces", () => {
               .status,
           ).toBe(204);
           expect((yield* call("POST", publishPath, request)).status).toBe(403);
+          expect(yield* call("GET", `${richHistory}&cursor=bad%2Bcursor`, bob)).toMatchObject({
+            status: 403,
+            json: skillsFixture.scopedForbidden,
+          });
           expect((yield* call("GET", stalePage, bob)).status).toBe(403);
           expect(
             yield* call("GET", `${richHistory}&cursor=${bobPage.nextCursor}`, bob),
@@ -2452,6 +2577,18 @@ describe("Closed Library custody", () => {
           project: { revision: 3, desiredSelection: pin, placements: [] },
         });
         expect((yield* call("DELETE", uniquePath, teamAdmin)).status).toBe(409);
+        const transferred = expectOk(
+          ConnectRegistryListRevisionsResponse,
+          yield* call(
+            "GET",
+            `${publishPath}?includeSkills=true&revisionId=${unique.revisionId}`,
+            teamAdmin,
+          ),
+        );
+        expect(transferred.revisions[0]?.publisher).toEqual({
+          userId: owner.userId,
+          username: owner.username,
+        });
         expect((yield* call("GET", `${closedOwnerPath}/packages`, administrator)).json).toEqual({
           packages: [],
           nextCursor: null,

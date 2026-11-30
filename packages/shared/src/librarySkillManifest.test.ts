@@ -57,6 +57,35 @@ describe("readVerifiedLibrarySkillManifest", () => {
       [
         ["invalid UTF-8", Uint8Array.of(0xff)],
         ["invalid JSON", new TextEncoder().encode("{")],
+        [
+          "nested component extra property",
+          encode({ ...manifest, components: [{ ...manifest.components[0], extra: true }] }),
+        ],
+        [
+          "nested requirements extra property",
+          encode({
+            ...manifest,
+            components: [{ ...manifest.components[0], requires: { secrets: [], extra: true } }],
+          }),
+        ],
+        [
+          "unknown dependency",
+          encode({
+            ...manifest,
+            components: [{ ...manifest.components[0], dependsOn: ["missing"] }],
+          }),
+        ],
+        ["empty components", encode({ ...manifest, components: [] })],
+        [
+          "excess components",
+          encode({
+            ...manifest,
+            components: Array.from({ length: 1025 }, (_, index) => ({
+              ...manifest.components[0],
+              id: `s${index}`,
+            })),
+          }),
+        ],
         ["unexpected fields", encode({ ...manifest, extra: true })],
         [
           "duplicate IDs",

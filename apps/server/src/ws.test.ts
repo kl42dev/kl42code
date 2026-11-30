@@ -1313,6 +1313,11 @@ it.effect("publishes gateway key presence through settings changes and all key w
     });
     const configRpcServices = Layer.mergeAll(
       layerSocketFixture,
+      Layer.mock(LibraryManagement.LibraryManagement)({
+        releaseSkillSummaryIndexes: () => Effect.void,
+        supportsThreadCheckout: true,
+      }),
+
       Layer.fresh(layerConfigSources),
       GatewayCredentials.layer.pipe(Layer.provide(secretStore)),
       Layer.mock(ExternalLauncher.ExternalLauncher)({
@@ -1375,7 +1380,11 @@ it.effect("publishes gateway key presence through settings changes and all key w
     const snapshot = yield* Queue.take(events);
     assert.equal(snapshot.type, "snapshot");
     if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial config");
-    assert.deepInclude(snapshot.config, { modelGatewayConfiguredVendors: [] });
+    assert.deepInclude(snapshot.config, {
+      modelGatewayConfiguredVendors: [],
+      librarySkillSummaries: 1,
+      libraryCheckoutThreadInspect: 1,
+    });
     assert.equal(secretReads, 0);
 
     const settings = yield* client[WS_METHODS.serverUpdateSettings]({
@@ -2432,6 +2441,8 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
     });
     const snapshot = (yield* Queue.take(responses)) as ServerConfigStreamEvent;
     if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+    assert.equal(snapshot.config.librarySkillSummaries, 1);
+    assert.isUndefined(snapshot.config.libraryCheckoutThreadInspect);
     assert.isUndefined(snapshot.config.providers[0]?.workspaceSnapshots);
     // The cwd snapshot the client fetches carries the catalog, so only command names are sent.
     assert.deepEqual(snapshot.config.providers[0]?.slashCommands, [{ name: "machine-command" }]);
@@ -4212,6 +4223,8 @@ it.effect(
       // Viewer: sees threadTasksV1, NEVER threadTaskActionsV1 or remoteComposerStopReadV1 (config + welcome + ready)
       const viewer = yield* makeClient("viewer");
       const viewerConfig = yield* viewer[WS_METHODS.serverGetConfig]({});
+      assert.isUndefined(viewerConfig.librarySkillSummaries);
+      assert.isUndefined(viewerConfig.libraryCheckoutThreadInspect);
       assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
       assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
       assert.isUndefined(viewerConfig.environment.capabilities.remoteComposerStopReadV1);
@@ -4237,6 +4250,8 @@ it.effect(
       // Trusted-operator: sees threadTasksV1 AND allowlisted action flags when present on host descriptor (config + welcome + ready)
       const operator = yield* makeClient("trusted-operator");
       const operatorConfig = yield* operator[WS_METHODS.serverGetConfig]({});
+      assert.isUndefined(operatorConfig.librarySkillSummaries);
+      assert.isUndefined(operatorConfig.libraryCheckoutThreadInspect);
       assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
       assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
       assert.isTrue(operatorConfig.environment.capabilities.remoteComposerStopReadV1);
