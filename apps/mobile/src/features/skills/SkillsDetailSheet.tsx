@@ -67,20 +67,23 @@ export function SkillsDetailSheet(props: {
 }) {
   const { adapter, snapshot, onOpenLabs } = props;
   const detail = snapshot.detail;
+  const open = detail !== null || snapshot.packageTools;
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const close = () =>
-    detail?.kind === "package" ? adapter.closePackageTools() : adapter.closeDetail();
+    detail === null || detail.kind === "package"
+      ? adapter.closePackageTools()
+      : adapter.closeDetail();
 
-  useHardwareBack(detail !== null, () => {
+  useHardwareBack(open, () => {
     close();
     return true;
   });
 
-  if (detail === null) return null;
+  if (!open) return null;
 
   return (
-    <Sheet title={detailTitle(detail, gt)} onClose={close}>
+    <Sheet title={detail ? detailTitle(detail, gt) : gt("Package tools")} onClose={close}>
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
         keyboardShouldPersistTaps="handled"
@@ -88,7 +91,9 @@ export function SkillsDetailSheet(props: {
         contentContainerClassName="gap-3.5 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 20) + 20 }}
       >
-        {detail.kind === "loading" ? (
+        {detail === null ? (
+          <SkillsPackageToolsView adapter={adapter} snapshot={snapshot} />
+        ) : detail.kind === "loading" ? (
           <View className="items-center gap-3 py-8">
             <AppActivityIndicator />
             <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">

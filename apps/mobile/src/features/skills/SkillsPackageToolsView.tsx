@@ -23,7 +23,7 @@ type PackageDetail = Extract<SkillsDetail, { readonly kind: "package" }>;
 export function SkillsPackageToolsView(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
-  readonly detail: PackageDetail;
+  readonly detail?: PackageDetail | undefined;
 }) {
   const { adapter, snapshot, detail } = props;
   const gt = useGT();
@@ -36,8 +36,9 @@ export function SkillsPackageToolsView(props: {
     environments.find((e) => e.environmentId === snapshot.context.environmentId)?.connection
       .phase === "connected";
 
-  if (detail.target.kind === "local") {
-    const targetRef = detail.target.ref;
+  const isLocal = detail ? detail.target.kind === "local" : snapshot.tab !== "connect";
+  if (isLocal) {
+    const targetRef = detail?.target.kind === "local" ? detail.target.ref : null;
     const project = snapshot.launch.project;
     const canInspectRegistered = adapter.canUsePackageTools("inspectCheckout");
     return (
@@ -78,33 +79,53 @@ export function SkillsPackageToolsView(props: {
             />
           </>
         ) : (
-          <View className="gap-3">
-            <Text className="text-xs text-foreground-muted">
-              {gt("Select a project to manage saved Library selections and checkout locks.")}
-            </Text>
-            <LibraryMcpAuthor
-              environmentId={snapshot.context.environmentId}
-              connected={connected}
-              onAuthored={() => adapter.retry("local")}
-            />
-            {targetRef ? (
-              <RegistryPublish
-                environmentId={targetRef.environmentId}
-                connected={connected}
-                revision={{
-                  packageId: targetRef.packageId,
-                  revisionId: targetRef.revisionId,
-                  name: null,
-                  version: null,
-                  componentCount: 0,
-                  fileCount: 0,
-                  totalBytes: 0,
-                  importedAt: null,
-                }}
-              />
-            ) : null}
-          </View>
+          <Text className="text-xs text-foreground-muted">
+            {gt("Select a project to manage saved Library selections and checkout locks.")}
+          </Text>
         )}
+        <LibraryMcpAuthor
+          environmentId={snapshot.context.environmentId}
+          connected={connected}
+          onAuthored={() => adapter.retry("local")}
+        />
+        {targetRef ? (
+          <RegistryPublish
+            environmentId={targetRef.environmentId}
+            connected={connected}
+            revision={{
+              packageId: targetRef.packageId,
+              revisionId: targetRef.revisionId,
+              name: null,
+              version: null,
+              componentCount: 0,
+              fileCount: 0,
+              totalBytes: 0,
+              importedAt: null,
+            }}
+          />
+        ) : null}
+        <Button
+          size="compact"
+          tone="text"
+          label={gt("Close Package tools")}
+          onPress={() => adapter.closePackageTools()}
+        />
+      </View>
+    );
+  }
+
+  if (!detail || detail.target.kind !== "connect") {
+    return (
+      <View className="gap-3.5">
+        <View className="gap-1">
+          <Text accessibilityRole="header" className="text-base font-t3-semibold text-foreground">
+            {gt("Connect Package tools")}
+          </Text>
+          <Text className="text-xs text-foreground-muted">
+            {gt("Open a published package to inspect its revision history.")}
+          </Text>
+        </View>
+        <ConnectRegistrySettings />
         <Button
           size="compact"
           tone="text"
