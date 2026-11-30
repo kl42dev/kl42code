@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
@@ -3902,6 +3903,9 @@ export const layerWithOptions = (
         return { entry, adapter, attachment, load };
       };
 
+      const exactLoadStamp = (cacheKey: string) =>
+        NodeCrypto.createHash("sha256").update(cacheKey).digest("hex");
+
       const captureExactWork: ProviderSessionManagerV2Shape["captureExactWork"] = (owner) => {
         const route = exactRoute(owner);
         if (route === undefined) return { prospective: false, eligible: [] };
@@ -3910,25 +3914,25 @@ export const layerWithOptions = (
           threadId: owner.threadId,
           providerThreadId: owner.providerThreadId,
         });
+        const eligible = native.eligible.filter(
+          (capture) =>
+            capture.providerInstanceId === entry.runtime.instanceId &&
+            (capture.action !== "interruptTurn" || capture.nativeThreadId === load.nativeThreadId),
+        );
+        if (eligible.length === 0) return { prospective: native.prospective, eligible: [] };
+        const loadedCacheKey = exactLoadStamp(load.cacheKey);
         return {
           prospective: native.prospective,
-          eligible: native.eligible
-            .filter(
-              (capture) =>
-                capture.providerInstanceId === entry.runtime.instanceId &&
-                (capture.action !== "interruptTurn" ||
-                  capture.nativeThreadId === load.nativeThreadId),
-            )
-            .map((capture) => ({
-              threadId: owner.threadId,
-              providerThreadId: owner.providerThreadId,
-              providerSessionId: owner.providerSessionId,
-              continuationGeneration: entry.continuationGeneration,
-              toolsIncarnation: attachment.incarnation,
-              loadedCacheKey: load.cacheKey,
-              loadedProviderThreadId: owner.providerThreadId,
-              native: capture,
-            })),
+          eligible: eligible.map((capture) => ({
+            threadId: owner.threadId,
+            providerThreadId: owner.providerThreadId,
+            providerSessionId: owner.providerSessionId,
+            continuationGeneration: entry.continuationGeneration,
+            toolsIncarnation: attachment.incarnation,
+            loadedCacheKey,
+            loadedProviderThreadId: owner.providerThreadId,
+            native: capture,
+          })),
         };
       };
 
@@ -3937,17 +3941,23 @@ export const layerWithOptions = (
       )(function* (capture) {
         const initial = exactRoute(capture);
         const stale = { state: "refused", reason: "stale_generation" } as const;
+        if (
+          initial === undefined ||
+          exactLoadStamp(initial.load.cacheKey) !== capture.loadedCacheKey
+        ) {
+          return { kind: "zero_send", outcome: stale };
+        }
         const stillHosted = (current: ReturnType<typeof exactRoute>) =>
           current !== undefined &&
-          current.entry.runtime === initial?.entry.runtime &&
+          current.entry.runtime === initial.entry.runtime &&
           current.entry.runtime.instanceId === capture.native.providerInstanceId &&
           current.entry.continuationGeneration === capture.continuationGeneration &&
           current.attachment.incarnation === capture.toolsIncarnation &&
-          current.load.cacheKey === capture.loadedCacheKey &&
+          current.load.cacheKey === initial.load.cacheKey &&
           capture.loadedProviderThreadId === capture.providerThreadId &&
           (capture.native.action !== "interruptTurn" ||
             current.load.nativeThreadId === capture.native.nativeThreadId);
-        if (initial === undefined || !stillHosted(initial)) {
+        if (!stillHosted(initial)) {
           return { kind: "zero_send", outcome: stale };
         }
         const preparation = yield* initial.adapter.prepareStop(capture.native);

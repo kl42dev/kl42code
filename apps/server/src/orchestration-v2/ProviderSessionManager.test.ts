@@ -10139,6 +10139,7 @@ it.effect(
         assert(capture);
         assert.equal(capture.continuationGeneration, runtime.contextPolicyGeneration);
         assert.equal(capture.loadedProviderThreadId, firstNative.id);
+        assert.match(capture.loadedCacheKey, /^[0-9a-f]{64}$/);
         assert.strictEqual(capture.native, work.native);
         assert.deepEqual(manager.captureExactWork(owner).eligible[0], capture);
         assert.deepEqual(yield* Ref.get(state), before);

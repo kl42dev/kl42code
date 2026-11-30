@@ -1029,6 +1029,7 @@ export interface HostedExactWorkCapture {
   readonly providerSessionId: ProviderSessionId;
   readonly continuationGeneration: string;
   readonly toolsIncarnation: number;
+  /** Digest of the live load key so runtime configuration stays out of receipt payloads. */
   readonly loadedCacheKey: string;
   readonly loadedProviderThreadId: ProviderThreadId;
   readonly native: ProviderAdapterV2ExactNativeCapture;
