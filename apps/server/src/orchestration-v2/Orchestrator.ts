@@ -96,6 +96,7 @@ import {
   resolveContextPolicy,
   parseGoalCommand,
   orchestrationV2RunWorkStartedAt,
+  ProviderDriverKind,
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderInteractionMode,
@@ -293,7 +294,10 @@ import {
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
-import { resolveEffectiveContextPolicy } from "./EffectiveContextPolicy.ts";
+import {
+  isClaudeLegacyIdleCompactionSuppressed,
+  resolveEffectiveContextPolicy,
+} from "./EffectiveContextPolicy.ts";
 
 const isThreadContextPolicy = Schema.is(ThreadContextPolicy);
 
@@ -2165,13 +2169,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       OrchestratorV2Error
     >,
   ): Effect.fn.Return<ContextPolicySnapshot | undefined, OrchestratorV2Error> {
-    const effective = yield* serverSettings
-      .withSettingsSnapshot((settings) =>
-        Effect.succeed(resolveEffectiveContextPolicy(thread, settings)),
-      )
-      .pipe(
-        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: thread.id, cause })),
-      );
+    const hasThreadPolicy =
+      thread.contextPolicy !== undefined && thread.contextPolicyRevision !== undefined;
+    let effective: Pick<ContextPolicySnapshot, "key" | "policy" | "threadRevision">;
+    if (hasThreadPolicy) {
+      effective = resolveEffectiveContextPolicy(thread, { projectSettingsOverrides: {} });
+    } else if ((yield* serverSettings.peekHasProjectContextPolicy(thread.projectId)) === false) {
+      effective = resolveEffectiveContextPolicy(thread, { projectSettingsOverrides: {} });
+    } else {
+      effective = yield* serverSettings
+        .withSettingsSnapshot((settings) =>
+          Effect.succeed(resolveEffectiveContextPolicy(thread, settings)),
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: thread.id, cause }),
+          ),
+        );
+    }
     if (effective.policy === undefined && effective.threadRevision === undefined) return undefined;
     const message = yield* readMessage;
     if (
@@ -2193,6 +2208,67 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       basis: { modelSelection, ...(windowTokens === undefined ? {} : { windowTokens }) },
       resolution: resolveContextPolicy({ policy, ...facts }),
     };
+  });
+
+  const isSuppressedTaggedIdleCompaction = Effect.fn(
+    "Orchestrator.isSuppressedTaggedIdleCompaction",
+  )(function* (input: {
+    readonly thread: OrchestrationV2AppThread;
+    readonly modelSelection: ModelSelection;
+    readonly freshContext: boolean;
+    readonly providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>;
+    readonly message: Pick<
+      OrchestrationV2ConversationMessage,
+      "text" | "attachments" | "idleCompaction"
+    >;
+  }): Effect.fn.Return<boolean, OrchestratorV2Error> {
+    if (
+      input.message.idleCompaction === undefined ||
+      !isCompactionCommandMessage({
+        role: "user",
+        text: input.message.text,
+        attachments: input.message.attachments,
+      })
+    ) {
+      return false;
+    }
+    const activeProviderThread =
+      input.freshContext || input.thread.activeProviderThreadId === null
+        ? undefined
+        : input.providerThreads.find(
+            (candidate) => candidate.id === input.thread.activeProviderThreadId,
+          );
+    const adapterDriver = yield* providerAdapters.get(input.modelSelection.instanceId).pipe(
+      Effect.map((adapter) => adapter.driver),
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (adapterDriver !== undefined && adapterDriver !== "claudeAgent") return false;
+    return yield* serverSettings
+      .withSettingsSnapshot((settings) => {
+        const driver =
+          adapterDriver ??
+          (Object.hasOwn(settings.providerInstances, input.modelSelection.instanceId)
+            ? settings.providerInstances[input.modelSelection.instanceId]?.driver
+            : activeProviderThread?.providerInstanceId === input.modelSelection.instanceId
+              ? activeProviderThread.driver
+              : input.modelSelection.instanceId === "claudeAgent"
+                ? ProviderDriverKind.make("claudeAgent")
+                : undefined);
+        if (driver !== "claudeAgent") return Effect.succeed(false);
+        return isClaudeLegacyIdleCompactionSuppressed({
+          driver,
+          thread: input.thread,
+          modelSelection: input.modelSelection,
+          settings,
+          providerThread: activeProviderThread,
+          providerSessions,
+        });
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: input.thread.id, cause }),
+        ),
+      );
   });
 
   const dispatchContextPolicySet = Effect.fn("Orchestrator.dispatchContextPolicySet")(function* (
@@ -3481,15 +3557,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? undefined
             : yield* liveProviderContinuationSession(projection, boundThread, continuation);
         const unavailable = continuation !== undefined && live === undefined;
-        if (!unavailable && !isStalePullRequestWatchWake(projection, run)) {
+        const queuedMessage = projection.messages.find(
+          (candidate) => candidate.id === run.userMessageId,
+        );
+        const suppressedIdleCompaction =
+          !unavailable &&
+          queuedMessage !== undefined &&
+          queuedMessage.idleCompaction !== undefined &&
+          (yield* isSuppressedTaggedIdleCompaction({
+            thread: projection.thread,
+            modelSelection:
+              selectedStart === undefined
+                ? queuedRunModelSelection(projection, run)
+                : run.modelSelection,
+            freshContext: run.freshContext === true,
+            providerThreads: projection.providerThreads,
+            message: queuedMessage,
+          }));
+        if (
+          !unavailable &&
+          !suppressedIdleCompaction &&
+          !isStalePullRequestWatchWake(projection, run)
+        ) {
           continuationSession = live?.session;
           break;
         }
 
         const now = yield* DateTime.now;
-        const message = unavailable
-          ? projection.messages.find((candidate) => candidate.id === run.userMessageId)
-          : undefined;
+        const message = unavailable ? queuedMessage : undefined;
         yield* writeSystemEvents([
           ...queuedRunCancellationEvents(projection, run, now),
           ...(message?.notification === undefined
@@ -3506,7 +3601,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ]),
         ]);
         projection = yield* readCommandProjection(threadId);
-        storedQueuedRun = nextEligibleRun();
+        storedQueuedRun =
+          suppressedIdleCompaction && selectedRunId === run.id ? undefined : nextEligibleRun();
       }
       // A wake that outlived some of its pull requests tells only the current ones.
       const currentWake =
@@ -8979,6 +9075,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
             )),
       )
+    ) {
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.metadata-updated",
+        threadId: command.threadId,
+        occurredAt: yield* DateTime.now,
+        payload: projection.thread,
+      });
+      return;
+    }
+
+    if (
+      command.idleCompaction !== undefined &&
+      (yield* isSuppressedTaggedIdleCompaction({
+        thread: projection.thread,
+        modelSelection: command.modelSelection ?? projection.thread.modelSelection,
+        freshContext: command.freshContext === true,
+        providerThreads: projection.providerThreads,
+        message: command,
+      }).pipe(mapDispatchError(command)))
     ) {
       yield* emit(
         events,
@@ -18448,6 +18566,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               commandType: command.type,
               cause: "A queued user message can only be sent now while the thread is stopped.",
             });
+          }
+          if (selectedMessage.idleCompaction !== undefined) {
+            const idleProjection = yield* loadProjectionForCommand(
+              command,
+              ["providerThreads", "nodes", "attempts"],
+              projection.thread.activeProviderThreadId === null
+                ? undefined
+                : { providerThreadIds: [projection.thread.activeProviderThreadId] },
+            ).pipe(mapDispatchError(command));
+            if (
+              yield* isSuppressedTaggedIdleCompaction({
+                thread: projection.thread,
+                modelSelection: selectedRun.modelSelection,
+                freshContext: selectedRun.freshContext === true,
+                providerThreads: idleProjection.providerThreads,
+                message: selectedMessage,
+              }).pipe(mapDispatchError(command))
+            ) {
+              const now = yield* DateTime.now;
+              for (const cancellation of queuedRunCancellationEvents(
+                idleProjection,
+                selectedRun,
+                now,
+              )) {
+                yield* emit(events, command)(cancellation);
+              }
+              break;
+            }
           }
         }
         const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
