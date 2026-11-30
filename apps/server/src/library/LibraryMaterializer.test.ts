@@ -880,9 +880,7 @@ describe("LibraryMaterializer", () => {
           Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         );
 
-        const revisionId = yield* Effect.gen(function* () {
-          return yield* importFixture(files);
-        }).pipe(Effect.provide(baseLayer));
+        const revisionId = yield* importFixture(files).pipe(Effect.provide(baseLayer));
 
         const gatedLibraryLayer = Layer.effect(
           PackageLibrary.PackageLibrary,
@@ -1169,6 +1167,9 @@ describe("LibraryMaterializer", () => {
 
         // 2. Symlinks at any segment below stateDir are refused and never followed outside.
         const outside = yield* makeSafeTempDir("t3-materializer-outside-");
+        let movedCounter = 0;
+        const nextOutsidePath = (prefix: string) =>
+          NodePath.join(outside, `${prefix}-${(movedCounter += 1)}`);
         const symlinkLevels: ReadonlyArray<{
           readonly label: string;
           readonly replace: (stateDir: string, revDir: string, dir: string) => void;
@@ -1177,10 +1178,7 @@ describe("LibraryMaterializer", () => {
             label: "library symlink",
             replace: (stateDir) => {
               const target = NodePath.join(stateDir, "library");
-              const saved = NodePath.join(
-                outside,
-                `saved-lib-${Math.random().toString(16).slice(2)}`,
-              );
+              const saved = nextOutsidePath("saved-lib");
               NodeFS.renameSync(target, saved);
               NodeFS.symlinkSync(saved, target);
             },
@@ -1214,7 +1212,7 @@ describe("LibraryMaterializer", () => {
           {
             label: "component directory replaced by symlink to moved valid tree",
             replace: (_stateDir, _revDir, dir) => {
-              const moved = NodePath.join(outside, `moved-${Math.random().toString(16).slice(2)}`);
+              const moved = nextOutsidePath("moved");
               NodeFS.chmodSync(dir, 0o700);
               NodeFS.renameSync(dir, moved);
               NodeFS.chmodSync(moved, 0o500);
@@ -1225,7 +1223,7 @@ describe("LibraryMaterializer", () => {
             label: "receipt replaced by symlink to moved valid receipt",
             replace: (_stateDir, revDir) => {
               const receipt = NodePath.join(revDir, ".ready.foo");
-              const moved = NodePath.join(outside, `rcpt-${Math.random().toString(16).slice(2)}`);
+              const moved = nextOutsidePath("rcpt");
               NodeFS.renameSync(receipt, moved);
               NodeFS.symlinkSync(moved, receipt);
             },
@@ -1235,7 +1233,7 @@ describe("LibraryMaterializer", () => {
             replace: (_stateDir, _revDir, dir) => {
               NodeFS.chmodSync(dir, 0o700);
               const skillFile = NodePath.join(dir, "SKILL.md");
-              const moved = NodePath.join(outside, `skill-${Math.random().toString(16).slice(2)}`);
+              const moved = nextOutsidePath("skill");
               NodeFS.renameSync(skillFile, moved);
               NodeFS.symlinkSync(moved, skillFile);
               NodeFS.chmodSync(dir, 0o500);
@@ -1283,7 +1281,7 @@ describe("LibraryMaterializer", () => {
         });
         if (tree === null) throw new Error("expected POSIX staging tree");
 
-        yield* Effect.tryPromise(async () => {
+        yield* Effect.promise(async () => {
           const root = await tree.openRoot(rootPath);
           const staging = await tree.makeDirectory(root, ".staging-ro", "new", 0o700, {
             exactMode: true,

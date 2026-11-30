@@ -218,12 +218,10 @@ const make = Effect.gen(function* () {
       return yield* fail(ref, "revision-unavailable");
     }
 
-    let skillMdText: string;
-    try {
-      skillMdText = strictUtf8Decoder.decode(skillMdBytes);
-    } catch (cause) {
-      return yield* fail(ref, "unsupported-layout", cause);
-    }
+    const skillMdText = yield* Effect.try({
+      try: () => strictUtf8Decoder.decode(skillMdBytes),
+      catch: (cause) => new LibraryMaterializerError({ ref, reason: "unsupported-layout", cause }),
+    });
 
     const planned = planSkillMaterialization({
       revision: opened.revision,
@@ -528,7 +526,7 @@ const make = Effect.gen(function* () {
     );
     entry.fiber = yield* Effect.forkIn(worker, serviceScope);
     if (entry.waiters === 0) {
-      yield* Fiber.interruptFork(entry.fiber);
+      yield* Effect.forkIn(Fiber.interrupt(entry.fiber), serviceScope);
     }
   });
 
