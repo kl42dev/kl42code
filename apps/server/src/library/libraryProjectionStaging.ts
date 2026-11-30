@@ -28,7 +28,6 @@ export interface HeldDirectory {
 }
 
 export interface HeldFile {
-  readonly path: string;
   readonly dev: bigint;
   readonly ino: bigint;
 }
@@ -42,13 +41,7 @@ export interface DirectoryStat {
 export type SmallFileReadResult =
   | { readonly status: "missing" }
   | { readonly status: "invalid"; readonly reason: string }
-  | {
-      readonly status: "ok";
-      readonly bytes: Uint8Array;
-      readonly mode: number;
-      readonly dev: bigint;
-      readonly ino: bigint;
-    };
+  | { readonly status: "ok"; readonly bytes: Uint8Array };
 
 export interface ExpectedFile {
   readonly size: number;
@@ -61,9 +54,13 @@ type DirectoryIdentity = Identity & { readonly mode: number };
 type Listed = Identity & {
   readonly name: string;
   readonly kind: "directory" | "file" | "other";
-  readonly mode: number;
+  readonly mode?: number;
 };
-type BoundedList = { readonly truncated: boolean; readonly entries: ReadonlyArray<Listed> };
+type BoundedList = {
+  readonly truncated: boolean;
+  readonly invalidName?: boolean;
+  readonly entries: ReadonlyArray<Listed>;
+};
 type Created = Identity & {
   readonly kind: "file" | "directory";
   readonly parent: HeldDirectory;
@@ -346,7 +343,7 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
         mode: number,
         options?: { readonly fsync?: boolean; readonly unpublished?: boolean },
       ): Promise<HeldFile> => {
-        const path = childPath(parent, name);
+        childPath(parent, name);
         const made = await at<Identity>(parent, {
           op: "create",
           name,
@@ -357,31 +354,15 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
         if (options?.unpublished !== false) {
           record({ kind: "file", parent, name, ...made });
         }
-        return { path, dev: made.dev, ino: made.ino };
+        return { dev: made.dev, ino: made.ino };
       },
     ),
 
-    /** Reads a small verified regular file (max 256 bytes) without following links. */
+    /** Reads a small verified receipt file (<= 256 bytes, 0400, nlink === 1) without following links. */
     readSmallFile: tracked(
-      async (
-        parent: HeldDirectory,
-        name: string,
-        options?: {
-          readonly maxBytes?: number;
-          readonly expectedMode?: number | null;
-          readonly requireSingleLink?: boolean;
-        },
-      ): Promise<SmallFileReadResult> => {
+      async (parent: HeldDirectory, name: string): Promise<SmallFileReadResult> => {
         childPath(parent, name);
-        return at<SmallFileReadResult>(parent, {
-          op: "readSmallFile",
-          name,
-          ...(options?.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
-          ...(options?.expectedMode === undefined ? {} : { expectedMode: options.expectedMode }),
-          ...(options?.requireSingleLink === undefined
-            ? {}
-            : { requireSingleLink: options.requireSingleLink }),
-        });
+        return at<SmallFileReadResult>(parent, { op: "readSmallFile", name });
       },
     ),
 
@@ -432,9 +413,11 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
           readonly maxEntriesPerDirectory?: number;
         } = {},
       ) => {
-        const expectedChildren = new Map<string, number>();
-        const expectedDirs = new Set<string>([""]);
+        let expectedChildren: Map<string, number> | null = null;
+        let expectedDirs: Set<string> | null = null;
         if (options.strictDirectories || options.maxEntriesPerDirectory !== undefined) {
+          expectedChildren = new Map<string, number>();
+          expectedDirs = new Set<string>([""]);
           const seen = new Map<string, Set<string>>();
           const addChild = (dir: string, name: string) => {
             let children = seen.get(dir);
@@ -469,8 +452,8 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
           if (rootStat.mode !== options.directoryMode) return false;
         }
 
-        let found = 0;
-        let visitedDirs = 0;
+        const seenFiles = new Set<string>();
+        const seenDirs = new Set<string>();
         const ours = (parent: Identity, entry: Listed) => {
           if (!options.createdHere) return true;
           const mine = created.get(entryKey(parent, entry.name));
@@ -481,10 +464,10 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
           if (options.maxEntriesPerDirectory !== undefined) {
             const maxEntries = Math.min(
               options.maxEntriesPerDirectory,
-              expectedChildren.get(prefix) ?? 0,
+              expectedChildren?.get(prefix) ?? 0,
             );
             const listed = await at<BoundedList>(current, { op: "list", maxEntries });
-            if (listed.truncated) return false;
+            if (listed.truncated || listed.invalidName) return false;
             entries = listed.entries;
           } else {
             entries = await at<ReadonlyArray<Listed>>(current, { op: "list" });
@@ -494,7 +477,8 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
             const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
             if (!ours(current, entry)) return false;
             if (entry.kind === "directory") {
-              if (options.strictDirectories && !expectedDirs.has(relative)) return false;
+              if (seenDirs.has(relative)) return false;
+              if (options.strictDirectories && !expectedDirs!.has(relative)) return false;
               if (options.directoryMode !== undefined && entry.mode !== options.directoryMode) {
                 return false;
               }
@@ -507,17 +491,26 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
               ) {
                 return false;
               }
-              visitedDirs += 1;
+              seenDirs.add(relative);
               continue;
             }
             const want = expected.get(relative);
-            if (entry.kind !== "file" || want === undefined) return false;
+            if (entry.kind !== "file" || want === undefined || seenFiles.has(relative)) {
+              return false;
+            }
             const expectedMode =
               options.fileModes === undefined
                 ? undefined
                 : want.executable
                   ? options.fileModes.executable
                   : options.fileModes.regular;
+            if (
+              expectedMode !== undefined &&
+              entry.mode !== undefined &&
+              entry.mode !== expectedMode
+            ) {
+              return false;
+            }
             const read = await at<{ sha256: string; executable: boolean } | null>(current, {
               op: "read",
               name: entry.name,
@@ -534,14 +527,14 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
             ) {
               return false;
             }
-            found += 1;
+            seenFiles.add(relative);
           }
           return true;
         };
         return (
           (await visit(directory, "")) &&
-          found === expected.size &&
-          (!options.strictDirectories || visitedDirs === expectedDirs.size - 1)
+          seenFiles.size === expected.size &&
+          (!options.strictDirectories || seenDirs.size === expectedDirs!.size - 1)
         );
       },
     ),

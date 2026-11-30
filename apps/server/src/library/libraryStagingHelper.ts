@@ -12,6 +12,7 @@ const { O_RDONLY, O_WRONLY, O_CREAT, O_EXCL, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK
 const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
 const uid = BigInt(process.getuid());
 const big = { bigint: true };
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 let anchored = false;
 const unsafe = (reason) => Object.assign(new Error(reason), { unsafe: true });
 const same = (stat, id) => stat.dev === id.dev && stat.ino === id.ino;
@@ -181,27 +182,37 @@ const operations = {
       return fs.readdirSync(".").map((name) => {
         const stat = fs.lstatSync(name, big);
         const kind = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other";
-        return { name, kind, mode: Number(stat.mode) & 0o7777, ...identity(stat) };
+        return { name, kind, ...identity(stat) };
       });
     }
     if (typeof maxEntries !== "number" || !Number.isInteger(maxEntries) || maxEntries < 0) {
       throw unsafe("invalid directory listing bound");
     }
-    const dir = fs.opendirSync(".");
+    const dir = fs.opendirSync(".", { encoding: "buffer" });
     const entries = [];
     try {
       for (;;) {
         const dirent = dir.readSync();
         if (dirent === null) break;
-        if (entries.length >= maxEntries) return { truncated: true, entries };
-        const stat = fs.lstatSync(dirent.name, big);
+        if (entries.length >= maxEntries) return { truncated: true, invalidName: false, entries };
+        const rawName = dirent.name;
+        let name;
+        try {
+          name = utf8.decode(rawName);
+        } catch {
+          return { truncated: false, invalidName: true, entries: [] };
+        }
+        if (!Buffer.from(name, "utf8").equals(rawName)) {
+          return { truncated: false, invalidName: true, entries: [] };
+        }
+        const stat = fs.lstatSync(rawName, big);
         const kind = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other";
-        entries.push({ name: dirent.name, kind, mode: Number(stat.mode) & 0o7777, ...identity(stat) });
+        entries.push({ name, kind, mode: Number(stat.mode) & 0o7777, ...identity(stat) });
       }
     } finally {
       dir.closeSync();
     }
-    return { truncated: false, entries };
+    return { truncated: false, invalidName: false, entries };
   },
   read({ name, dev, ino, size, expectedMode, requireSingleLink }) {
     let fd;
@@ -209,7 +220,12 @@ const operations = {
       fd = fs.openSync(single(name), O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     } catch (cause) {
       if (cause.code === "ELOOP") return null;
-      if (requireSingleLink === true && cause.code === "ENOENT") return null;
+      if (
+        (requireSingleLink === true || expectedMode !== undefined) &&
+        (cause.code === "ENOENT" || cause.code === "EACCES")
+      ) {
+        return null;
+      }
       throw cause;
     }
     try {
@@ -234,23 +250,33 @@ const operations = {
       return {
         sha256: "sha256:" + digest,
         executable: (mode & 0o111) !== 0,
-        mode,
-        nlink: stat.nlink,
       };
     } finally {
       fs.closeSync(fd);
     }
   },
-  readSmallFile({ name, maxBytes = 256, expectedMode = 0o400, requireSingleLink = true }) {
-    if (typeof maxBytes !== "number" || !Number.isInteger(maxBytes) || maxBytes < 0 || maxBytes > 256) {
-      throw unsafe("invalid small file read bound");
+  readSmallFile({ name }) {
+    const entry = single(name);
+    let preStat;
+    try {
+      preStat = fs.lstatSync(entry, big);
+    } catch (cause) {
+      if (cause.code === "ENOENT") return { status: "missing" };
+      throw cause;
     }
+    if (preStat.isSymbolicLink()) return { status: "invalid", reason: "symlink" };
+    if (!preStat.isFile()) return { status: "invalid", reason: "not-file" };
+    if (preStat.uid !== uid) return { status: "invalid", reason: "foreign-owner" };
+    if (preStat.nlink !== 1n) return { status: "invalid", reason: "hard-link" };
+    if ((Number(preStat.mode) & 0o7777) !== 0o400) return { status: "invalid", reason: "wrong-mode" };
+    if (preStat.size > 256n) return { status: "invalid", reason: "too-large" };
     let fd;
     try {
-      fd = fs.openSync(single(name), O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+      fd = fs.openSync(entry, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     } catch (cause) {
       if (cause.code === "ENOENT") return { status: "missing" };
       if (cause.code === "ELOOP") return { status: "invalid", reason: "symlink" };
+      if (cause.code === "EACCES") return { status: "invalid", reason: "unreadable" };
       throw cause;
     }
     try {
@@ -258,24 +284,18 @@ const operations = {
       const mode = Number(stat.mode) & 0o7777;
       if (!stat.isFile()) return { status: "invalid", reason: "not-file" };
       if (stat.uid !== uid) return { status: "invalid", reason: "foreign-owner" };
-      if (requireSingleLink && stat.nlink !== 1n) return { status: "invalid", reason: "hard-link" };
-      if (expectedMode !== null && mode !== expectedMode) return { status: "invalid", reason: "wrong-mode" };
-      if (stat.size > BigInt(maxBytes)) return { status: "invalid", reason: "too-large" };
-      const limit = maxBytes + 1;
-      const buffer = new Uint8Array(limit);
+      if (stat.nlink !== 1n) return { status: "invalid", reason: "hard-link" };
+      if (mode !== 0o400) return { status: "invalid", reason: "wrong-mode" };
+      if (stat.size > 256n) return { status: "invalid", reason: "too-large" };
+      const buffer = new Uint8Array(257);
       let length = 0;
-      for (let read = -1; read !== 0 && length < limit; length += read) {
-        read = fs.readSync(fd, buffer, length, limit - length, length);
+      for (let read = -1; read !== 0 && length < 257; length += read) {
+        read = fs.readSync(fd, buffer, length, 257 - length, length);
       }
-      if (length > maxBytes || BigInt(length) !== stat.size) {
+      if (length > 256 || BigInt(length) !== stat.size) {
         return { status: "invalid", reason: "size-changed" };
       }
-      return {
-        status: "ok",
-        bytes: buffer.subarray(0, length),
-        mode,
-        ...identity(stat),
-      };
+      return { status: "ok", bytes: buffer.subarray(0, length) };
     } finally {
       fs.closeSync(fd);
     }

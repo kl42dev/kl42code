@@ -32,6 +32,7 @@ import { LibraryRevisionNotFoundError } from "./libraryErrors.ts";
 import { makeStagingTree } from "./libraryProjectionStaging.ts";
 import { buildRevision, sha256Digest } from "./libraryRevision.ts";
 import { SKILL_MATERIALIZATION_LIMITS } from "./librarySkillMaterializationPlan.ts";
+import { LIBRARY_STAGING_HELPER_SOURCE } from "./libraryStagingHelper.ts";
 
 const spawnHook = vi.hoisted(() => ({
   current: undefined as ((child: NodeChildProcess.ChildProcess) => void) | undefined,
@@ -50,36 +51,40 @@ vi.mock("node:child_process", async (importOriginal) => {
 const PACKAGE_ID = "acme.skill-kit" as LibraryPackageId;
 const encoder = new TextEncoder();
 
-function resolveHomeT3Roots(): ReadonlyArray<string> {
-  const lexical = NodePath.resolve(NodeOS.homedir(), ".t3");
-  const roots = [lexical];
+function statIdentity(targetPath: string): { readonly dev: bigint; readonly ino: bigint } | null {
   try {
-    const canonical = NodeFS.realpathSync(lexical);
-    if (canonical !== lexical) roots.push(canonical);
+    const stat = NodeFS.statSync(targetPath, { bigint: true });
+    return { dev: stat.dev, ino: stat.ino };
   } catch {
-    // ~/.t3 may not exist on a clean test host.
+    return null;
   }
-  return roots;
+}
+
+function assertPathOutsideDirectory(targetPath: string, forbiddenRoot: string): void {
+  const root = NodePath.resolve(forbiddenRoot);
+  const rootId = statIdentity(root);
+  const resolved = NodePath.resolve(targetPath);
+  const fail = () => {
+    throw new Error(
+      `Refusing to write inside ~/.t3 in tests: '${targetPath}' resolves under '${root}'. Set TMPDIR="$(getconf DARWIN_USER_TEMP_DIR)" (the system temporary directory).`,
+    );
+  };
+  if (rootId !== null) {
+    let cursor = resolved;
+    for (;;) {
+      const id = statIdentity(cursor);
+      if (id !== null && id.dev === rootId.dev && id.ino === rootId.ino) fail();
+      const parent = NodePath.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+  const prefix = `${root}${NodePath.sep}`;
+  if (resolved === root || resolved.startsWith(prefix)) fail();
 }
 
 function assertPathOutsideHomeT3(targetPath: string): void {
-  const candidates = [NodePath.resolve(targetPath)];
-  try {
-    const canonical = NodeFS.realpathSync(targetPath);
-    if (!candidates.includes(canonical)) candidates.push(canonical);
-  } catch {
-    // Target may not exist yet; lexical check still runs.
-  }
-  for (const homeT3 of resolveHomeT3Roots()) {
-    const prefix = `${homeT3}${NodePath.sep}`;
-    for (const candidate of candidates) {
-      if (candidate === homeT3 || candidate.startsWith(prefix)) {
-        throw new Error(
-          `Refusing to write inside ~/.t3 in tests: '${targetPath}' resolves under '${homeT3}'. Set TMPDIR inside the worktree.`,
-        );
-      }
-    }
-  }
+  assertPathOutsideDirectory(targetPath, NodePath.resolve(NodeOS.homedir(), ".t3"));
 }
 
 type SourceTree = Record<string, string | { readonly contents: string; readonly mode: number }>;
@@ -265,9 +270,22 @@ function interposeStaging(hook: {
 }
 
 describe("LibraryMaterializer", () => {
-  it("refuses any test path located under ~/.t3", () => {
+  it("refuses any test path located under ~/.t3 including case aliases and names the system temp directory", () => {
     const forbidden = NodePath.join(NodeOS.homedir(), ".t3", "userdata", "state");
-    expect(() => assertPathOutsideHomeT3(forbidden)).toThrow(/Refusing to write inside ~\/\.t3/);
+    expect(() => assertPathOutsideHomeT3(forbidden)).toThrow(/DARWIN_USER_TEMP_DIR/);
+    expect(() => assertPathOutsideHomeT3(forbidden)).not.toThrow(/inside the worktree/);
+
+    const homeT3 = NodePath.join(NodeOS.homedir(), ".t3");
+    const homeUpperT3 = NodePath.join(NodeOS.homedir(), ".T3");
+    if (
+      NodeFS.existsSync(homeT3) &&
+      NodeFS.existsSync(homeUpperT3) &&
+      NodeFS.statSync(homeT3).ino === NodeFS.statSync(homeUpperT3).ino
+    ) {
+      expect(() =>
+        assertPathOutsideHomeT3(NodePath.join(homeUpperT3, "nonexistent", "child")),
+      ).toThrow(/Refusing to write inside ~\/\.t3/);
+    }
   });
 
   it.effect(
@@ -1470,6 +1488,42 @@ describe("LibraryMaterializer", () => {
       },
     },
     {
+      label: "unreadable receipt (0000)",
+      tamper: (_dir: string, revDir: string) => {
+        NodeFS.chmodSync(NodePath.join(revDir, ".ready.foo"), 0);
+      },
+    },
+    {
+      label: "unreadable published root (0000)",
+      tamper: (dir: string) => {
+        NodeFS.chmodSync(dir, 0);
+      },
+    },
+    {
+      label: "unreadable cached SKILL.md (0000)",
+      tamper: (dir: string) => {
+        NodeFS.chmodSync(dir, 0o700);
+        NodeFS.chmodSync(NodePath.join(dir, "SKILL.md"), 0);
+        NodeFS.chmodSync(dir, 0o500);
+      },
+    },
+    {
+      label: "directory occupying receipt path",
+      tamper: (_dir: string, revDir: string) => {
+        const receipt = NodePath.join(revDir, ".ready.foo");
+        NodeFS.unlinkSync(receipt);
+        NodeFS.mkdirSync(receipt, { mode: 0o700 });
+      },
+    },
+    {
+      label: "FIFO occupying receipt path",
+      tamper: (_dir: string, revDir: string) => {
+        const receipt = NodePath.join(revDir, ".ready.foo");
+        NodeFS.unlinkSync(receipt);
+        NodeChildProcess.execFileSync("mkfifo", [receipt]);
+      },
+    },
+    {
       label: "regular file occupying component path",
       tamper: (dir: string) => {
         chmodTreeWritableForCleanup(dir);
@@ -1628,6 +1682,327 @@ describe("LibraryMaterializer", () => {
   );
 
   it.effect(
+    "enforces exact platform absolute path length bounds before creating any artifacts",
+    () =>
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        const maxPathBytes = platform === "darwin" ? 1023 : 4095;
+        const buildNestedRelative = (basePrefixBytes: number, targetTotalBytes: number) => {
+          const leaf = "f.txt";
+          let remaining = targetTotalBytes - basePrefixBytes - 1 - Buffer.byteLength(leaf);
+          const segments: Array<string> = [];
+          while (remaining > 0) {
+            const len = Math.min(200, remaining - 1);
+            if (len < 1) break;
+            segments.push("d".repeat(len));
+            remaining -= len + 1;
+          }
+          if (remaining > 0) {
+            segments[segments.length - 1] = `${segments.at(-1)!}${"e".repeat(remaining)}`;
+          }
+          return `${segments.join("/")}/${leaf}`;
+        };
+
+        // At exact maxPathBytes: succeeds cleanly.
+        yield* Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const materializer = yield* LibraryMaterializer.LibraryMaterializer;
+          const componentId = "a".repeat(128) as LibraryComponentId;
+          const placeholderPrefix = NodePath.join(
+            config.stateDir,
+            "library",
+            "materialized",
+            "v1",
+            PACKAGE_ID,
+            "0".repeat(64),
+            componentId,
+          );
+          const relativePath = buildNestedRelative(
+            Buffer.byteLength(placeholderPrefix),
+            maxPathBytes,
+          );
+          expect(Buffer.byteLength(`${placeholderPrefix}/${relativePath}`)).toBe(maxPathBytes);
+          const revisionId = yield* importFixture({
+            "t3-package.json": JSON.stringify({
+              schemaVersion: 1,
+              packageId: PACKAGE_ID,
+              components: [{ id: componentId, kind: "skill", path: "skills/long" }],
+            }),
+            "skills/long/SKILL.md": skillMd("long"),
+            [`skills/long/${relativePath}`]: "bounded",
+          });
+          const result = yield* materializer.materialize({
+            packageId: PACKAGE_ID,
+            revisionId,
+            componentId,
+          });
+          expect(result.reused).toBe(false);
+          expect(Buffer.byteLength(NodePath.join(result.directory, relativePath))).toBe(
+            maxPathBytes,
+          );
+        }).pipe(Effect.provide(makeMaterializerEnv()));
+
+        // At maxPathBytes + 1: fails with typed limit before creating any materialized directories.
+        yield* Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const materializer = yield* LibraryMaterializer.LibraryMaterializer;
+          const componentId = "b".repeat(128) as LibraryComponentId;
+          const placeholderPrefix = NodePath.join(
+            config.stateDir,
+            "library",
+            "materialized",
+            "v1",
+            PACKAGE_ID,
+            "0".repeat(64),
+            componentId,
+          );
+          const relativePath = buildNestedRelative(
+            Buffer.byteLength(placeholderPrefix),
+            maxPathBytes + 1,
+          );
+          expect(Buffer.byteLength(`${placeholderPrefix}/${relativePath}`)).toBe(maxPathBytes + 1);
+          const revisionId = yield* importFixture({
+            "t3-package.json": JSON.stringify({
+              schemaVersion: 1,
+              packageId: PACKAGE_ID,
+              components: [{ id: componentId, kind: "skill", path: "skills/overlong" }],
+            }),
+            "skills/overlong/SKILL.md": skillMd("overlong"),
+            [`skills/overlong/${relativePath}`]: "overlong",
+          });
+          const err = yield* materializer
+            .materialize({ packageId: PACKAGE_ID, revisionId, componentId })
+            .pipe(Effect.flip);
+          expect(err.reason).toBe("limit");
+          expect(NodeFS.existsSync(NodePath.join(config.stateDir, "library", "materialized"))).toBe(
+            false,
+          );
+        }).pipe(Effect.provide(makeMaterializerEnv()));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("classifies volume EEXIST collisions during staging as typed unsafe-path", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const library = yield* PackageLibrary.PackageLibrary;
+      const materializer = yield* LibraryMaterializer.LibraryMaterializer;
+      const probeDir = yield* makeSafeTempDir("t3-materializer-casefold-");
+      NodeFS.writeFileSync(NodePath.join(probeDir, "σ.txt"), "a");
+      const volumeFoldsSigma = NodeFS.existsSync(NodePath.join(probeDir, "ς.txt"));
+
+      if (volumeFoldsSigma) {
+        // Use importPortable so both σ.txt and ς.txt enter PackageLibrary intact on a folding volume.
+        const manifestBytes = encoder.encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            packageId: PACKAGE_ID,
+            components: [{ id: "sigma", kind: "skill", path: "skills/sigma" }],
+          }),
+        );
+        const entries: ReadonlyArray<readonly [string, Uint8Array]> = [
+          ["t3-package.json", manifestBytes],
+          ["skills/sigma/SKILL.md", encoder.encode(skillMd("sigma"))],
+          ["skills/sigma/σ.txt", encoder.encode("sigma")],
+          ["skills/sigma/ς.txt", encoder.encode("final sigma")],
+        ];
+        const portableFiles = entries.map(([memberPath, bytes]) => ({
+          file: {
+            path: memberPath,
+            size: bytes.byteLength,
+            executable: false,
+            sha256: sha256Digest(bytes),
+          },
+          contentBase64: Buffer.from(bytes).toString("base64"),
+        }));
+        const built = buildRevision({
+          files: portableFiles.map(({ file }) => file),
+          manifestBytes,
+        });
+        if (!built.ok) throw new Error("unexpected portable revision failure");
+        const revisionId = built.revision.revisionId;
+        yield* library.importPortable({
+          packageId: PACKAGE_ID,
+          revisionId,
+          revision: {
+            schemaVersion: 1,
+            packageId: PACKAGE_ID,
+            revisionId,
+            files: portableFiles,
+          },
+        });
+        const err = yield* materializer
+          .materialize({
+            packageId: PACKAGE_ID,
+            revisionId,
+            componentId: "sigma" as LibraryComponentId,
+          })
+          .pipe(Effect.flip);
+        expect(err.reason).toBe("unsafe-path");
+        const revDir = NodePath.join(
+          config.stateDir,
+          "library",
+          "materialized",
+          "v1",
+          PACKAGE_ID,
+          revisionId.slice("sha256:".length),
+        );
+        expect(NodeFS.readdirSync(revDir)).toEqual([]);
+      } else {
+        const revisionId = yield* importFixture();
+        using hook = interposeStaging({
+          op: "create",
+          matches: (message) => message.name === "data.txt",
+          before: (child) => {
+            child.emit("message", { ok: false, code: "EEXIST", message: "EEXIST", unsafe: false });
+            return "drop";
+          },
+        });
+        const err = yield* materializer
+          .materialize({
+            packageId: PACKAGE_ID,
+            revisionId,
+            componentId: "foo.ready" as LibraryComponentId,
+          })
+          .pipe(Effect.flip);
+        expect(hook.fired()).toBe(true);
+        expect(err.reason).toBe("unsafe-path");
+      }
+    }).pipe(Effect.provide(makeMaterializerEnv())),
+  );
+
+  it.effect(
+    "rejects duplicate directory listings and non-UTF-8 entry names during strict verification",
+    () =>
+      Effect.gen(function* () {
+        const rootPath = yield* makeSafeTempDir("t3-materializer-strict-list-");
+        const executable = yield* HostProcess.ExecutablePath;
+        const isExecutable = yield* HostProcess.IsExecutable;
+        const environment = yield* HostProcess.Environment;
+        const platform = yield* HostProcess.Platform;
+
+        // 1. Duplicate match in a directory listing must not satisfy two expected entries.
+        const skillBytes = encoder.encode(skillMd("dup"));
+        const otherBytes = encoder.encode("other");
+        NodeFS.writeFileSync(NodePath.join(rootPath, "SKILL.md"), skillBytes, { mode: 0o400 });
+        NodeFS.chmodSync(rootPath, 0o500);
+
+        const tree = makeStagingTree(platform, { executable, isExecutable, environment });
+        if (tree === null) throw new Error("expected POSIX staging tree");
+        let sawDuplicateList = false;
+        spawnHook.current = (child) => {
+          const origEmit = child.emit.bind(child);
+          child.emit = ((event: string | symbol, ...args: Array<unknown>) => {
+            if (event === "message") {
+              const reply = args[0] as {
+                ok?: boolean;
+                value?: { truncated?: boolean; entries?: Array<{ name: string }> };
+              };
+              if (
+                reply?.ok === true &&
+                Array.isArray(reply.value?.entries) &&
+                reply.value.entries.length === 1 &&
+                reply.value.entries[0]?.name === "SKILL.md"
+              ) {
+                sawDuplicateList = true;
+                reply.value = {
+                  ...reply.value,
+                  entries: [reply.value.entries[0]!, reply.value.entries[0]!],
+                };
+              }
+            }
+            return origEmit(event, ...args);
+          }) as typeof child.emit;
+        };
+        const matched = yield* Effect.promise(async () => {
+          const root = await tree.openRoot(rootPath);
+          return tree.matches(
+            root,
+            new Map([
+              [
+                "SKILL.md",
+                {
+                  size: skillBytes.byteLength,
+                  sha256: sha256Digest(skillBytes),
+                  executable: false,
+                },
+              ],
+              [
+                "other.txt",
+                {
+                  size: otherBytes.byteLength,
+                  sha256: sha256Digest(otherBytes),
+                  executable: false,
+                },
+              ],
+            ]),
+            {
+              directoryMode: 0o500,
+              fileModes: { regular: 0o400, executable: 0o500 },
+              requireSingleLink: true,
+              strictDirectories: true,
+              maxEntriesPerDirectory: 16,
+            },
+          );
+        }).pipe(
+          Effect.ensuring(
+            Effect.promise(async () => {
+              spawnHook.current = undefined;
+              NodeFS.chmodSync(rootPath, 0o700);
+              await tree.close();
+            }),
+          ),
+        );
+        expect(sawDuplicateList).toBe(true);
+        expect(matched).toBe(false);
+
+        // 2. Non-UTF-8 raw entry bytes in bounded list must fail verification.
+        const helperDir = yield* makeSafeTempDir("t3-materializer-utf8-");
+        const stubbedSource = `
+          const _fs = process.getBuiltinModule("node:fs");
+          const _origOpenDir = _fs.opendirSync;
+          const _origLstat = _fs.lstatSync;
+          _fs.opendirSync = (p, opts) => {
+            const d = _origOpenDir(p, opts);
+            let emitted = false;
+            return {
+              readSync() {
+                if (emitted) return null;
+                emitted = true;
+                return { name: opts && opts.encoding === "buffer" ? Buffer.from([0x61, 0xff]) : "a\\ufffd" };
+              },
+              closeSync() { d.closeSync(); },
+            };
+          };
+          _fs.lstatSync = (name, opts) => _origLstat(".", opts);
+          ${LIBRARY_STAGING_HELPER_SOURCE}
+        `;
+        const reply = yield* Effect.promise(async () => {
+          const child = NodeChildProcess.spawn(executable, ["-e", stubbedSource], {
+            cwd: "/",
+            env: { ...environment, ELECTRON_RUN_AS_NODE: "1" },
+            serialization: "advanced",
+            stdio: ["ignore", "ignore", "inherit", "ipc"],
+          });
+          const ask = (msg: Record<string, unknown>) =>
+            new Promise<{ ok: boolean; value?: unknown }>((resolve, reject) => {
+              child.once("message", (res) => resolve(res as { ok: boolean; value?: unknown }));
+              child.once("error", reject);
+              child.send(msg);
+            });
+          try {
+            const stat = NodeFS.statSync(helperDir, { bigint: true });
+            await ask({ op: "enter", path: helperDir, dev: stat.dev, ino: stat.ino });
+            return await ask({ op: "list", maxEntries: 4 });
+          } finally {
+            if (child.connected) child.disconnect();
+          }
+        });
+        expect(reply.ok).toBe(true);
+        expect(reply.value).toMatchObject({ invalidName: true });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
     "exercises staging helper fsyncFile, fsyncDirectory, statDirectory, readSmallFile, and safe read-only discard",
     () =>
       Effect.gen(function* () {
@@ -1667,11 +2042,7 @@ describe("LibraryMaterializer", () => {
             { fsync: true, unpublished: false },
           );
           await tree.fsyncFile(root, ".ready.check", receipt);
-          const readReceipt = await tree.readSmallFile(root, ".ready.check", {
-            maxBytes: 256,
-            expectedMode: 0o400,
-            requireSingleLink: true,
-          });
+          const readReceipt = await tree.readSmallFile(root, ".ready.check");
           expect(readReceipt.status).toBe("ok");
 
           // Discard restores 0700 top-down and deletes the entire read-only 0500 tree without EACCES,

@@ -95,12 +95,14 @@ export class LibraryMaterializer extends Context.Service<
 
 const MAX_EXECUTING = 2;
 const MAX_QUEUED = 8;
-const RECEIPT_MAX_BYTES = 256;
 const OWNER_DIR_MODE = 0o700;
 const PUBLISHED_DIR_MODE = 0o500;
 const PUBLISHED_FILE_MODE = 0o400;
 const PUBLISHED_EXEC_MODE = 0o500;
 const RECEIPT_FILE_MODE = 0o400;
+const STAGING_DIR_PLACEHOLDER = ".staging-0000000000000000";
+
+const maxAbsolutePathBytes = (platform: NodeJS.Platform) => (platform === "darwin" ? 1023 : 4095);
 
 const isPackageId = Schema.is(LibraryPackageId);
 const isRevisionId = Schema.is(LibraryRevisionId);
@@ -263,11 +265,37 @@ const make = Effect.gen(function* () {
       .realPath(config.stateDir)
       .pipe(Effect.mapError((cause) => new LibraryMaterializerError({ ref, reason: "io", cause })));
 
+    const revisionHex = ref.revisionId.slice("sha256:".length);
+    const receiptName = `.ready.${ref.componentId}`;
+    const maxPathBytes = maxAbsolutePathBytes(platform);
+    const revisionDirPath = path.join(
+      canonicalStateDir,
+      "library",
+      "materialized",
+      "v1",
+      ref.packageId,
+      revisionHex,
+    );
+    const publishedDirPath = `${revisionDirPath}/${ref.componentId}`;
+    const stagingDirPath = `${revisionDirPath}/${STAGING_DIR_PLACEHOLDER}`;
+    const exceedsPathLimit = (candidate: string) =>
+      textEncoder.encode(candidate).byteLength > maxPathBytes;
+    if (
+      exceedsPathLimit(`${revisionDirPath}/${receiptName}`) ||
+      exceedsPathLimit(publishedDirPath) ||
+      exceedsPathLimit(stagingDirPath) ||
+      plan.files.some(
+        ({ relativePath }) =>
+          exceedsPathLimit(`${publishedDirPath}/${relativePath}`) ||
+          exceedsPathLimit(`${stagingDirPath}/${relativePath}`),
+      )
+    ) {
+      return yield* fail(ref, "limit");
+    }
+
     const tree = makeStagingTree(platform, launch);
     if (tree === null) return yield* fail(ref, "unsupported-platform");
 
-    const revisionHex = ref.revisionId.slice("sha256:".length);
-    const receiptName = `.ready.${ref.componentId}`;
     const expectedReceiptBytes = textEncoder.encode(`v1 ${plan.treeDigest}\n`);
     const expectedFiles = new Map<string, ExpectedFile>(
       plan.files.map((entry) => [
@@ -350,11 +378,7 @@ const make = Effect.gen(function* () {
       });
       if (!created) {
         const existingReceipt = yield* runStaging(() =>
-          tree.readSmallFile(revisionDir, receiptName, {
-            maxBytes: RECEIPT_MAX_BYTES,
-            expectedMode: RECEIPT_FILE_MODE,
-            requireSingleLink: true,
-          }),
+          tree.readSmallFile(revisionDir, receiptName),
         );
         if (
           existingReceipt.status !== "ok" ||
@@ -370,19 +394,24 @@ const make = Effect.gen(function* () {
       revisionDir: HeldDirectory,
       directory: string,
     ) {
-      const receipt = yield* runStaging(() =>
-        tree.readSmallFile(revisionDir, receiptName, {
-          maxBytes: RECEIPT_MAX_BYTES,
-          expectedMode: RECEIPT_FILE_MODE,
-          requireSingleLink: true,
-        }),
-      );
+      const receipt = yield* runStaging(() => tree.readSmallFile(revisionDir, receiptName));
       if (receipt.status === "invalid") return yield* fail(ref, "cache-conflict");
       if (receipt.status === "ok" && !bytesEqual(receipt.bytes, expectedReceiptBytes)) {
         return yield* fail(ref, "cache-conflict");
       }
 
-      const existing = yield* runStaging(() => tree.openExisting(revisionDir, ref.componentId));
+      const existing = yield* Effect.tryPromise({
+        try: () => tree.openExisting(revisionDir, ref.componentId),
+        catch: (cause) =>
+          new LibraryMaterializerError({
+            ref,
+            reason:
+              isUnsafeStagingEntry(cause) || errorCode(cause) === "EACCES"
+                ? "cache-conflict"
+                : "io",
+            cause,
+          }),
+      });
       if (existing === null && receipt.status === "missing") return false;
       if (existing === null) return yield* fail(ref, "cache-conflict");
 
@@ -395,6 +424,22 @@ const make = Effect.gen(function* () {
       yield* runStaging(() => tree.confirmPath(directory, existing));
       return true;
     });
+
+    const runStagedCreate = <A>(run: () => Promise<A>) =>
+      Effect.tryPromise({
+        try: run,
+        catch: (cause) =>
+          new LibraryMaterializerError({
+            ref,
+            reason:
+              errorCode(cause) === "EEXIST"
+                ? "unsafe-path"
+                : isUnsafeStagingEntry(cause)
+                  ? "cache-conflict"
+                  : "io",
+            cause,
+          }),
+      });
 
     const stageAndPublish = Effect.fnUntraced(function* (
       revisionDir: HeldDirectory,
@@ -425,7 +470,7 @@ const make = Effect.gen(function* () {
           }
           const parent = current;
           const name = segments[index]!;
-          current = yield* runStaging(() =>
+          current = yield* runStagedCreate(() =>
             tree.makeDirectory(parent, name, "new", OWNER_DIR_MODE, { exactMode: true }),
           );
           dirsByKey.set(key, current);
@@ -443,7 +488,7 @@ const make = Effect.gen(function* () {
         const segments = relativePath.split("/");
         const parent = yield* ensureStagedParent(segments.slice(0, -1));
         const mode = descriptor.executable ? PUBLISHED_EXEC_MODE : PUBLISHED_FILE_MODE;
-        yield* runStaging(() =>
+        yield* runStagedCreate(() =>
           tree.writeFile(parent, segments.at(-1)!, bytes, mode, { fsync: true }),
         );
       }
