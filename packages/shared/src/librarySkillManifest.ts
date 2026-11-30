@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 const decodeManifest = Schema.decodeUnknownOption(LibraryPackageManifest, {
   onExcessProperty: "error",
 });
+const manifestKeyLimit = Object.keys(LibraryPackageManifest.fields).length;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 export function readVerifiedLibrarySkillManifest(input: {
@@ -36,6 +37,17 @@ export function readVerifiedLibrarySkillManifest(input: {
   try {
     json = JSON.parse(utf8.decode(bytes));
   } catch {
+    return Result.fail("manifest-invalid");
+  }
+  if (
+    typeof json !== "object" ||
+    json === null ||
+    !("components" in json) ||
+    !Array.isArray(json.components) ||
+    json.components.length < 1 ||
+    json.components.length > 1024 ||
+    Object.keys(json).length > manifestKeyLimit
+  ) {
     return Result.fail("manifest-invalid");
   }
   const manifest = decodeManifest(json);
