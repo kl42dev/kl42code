@@ -100,7 +100,7 @@ const PUBLISHED_FILE_MODE = 0o400;
 const PUBLISHED_EXEC_MODE = 0o500;
 const RECEIPT_FILE_MODE = 0o400;
 const STAGING_DIR_PLACEHOLDER = ".staging-0000000000000000";
-const NON_REPLACEABLE_RECEIPT = new Set(["symlink", "not-file", "foreign-owner", "unreadable"]);
+const NON_REPLACEABLE_RECEIPT = new Set(["symlink", "not-file", "unreadable"]);
 
 const maxAbsolutePathBytes = (platform: NodeJS.Platform) => (platform === "darwin" ? 1023 : 4095);
 

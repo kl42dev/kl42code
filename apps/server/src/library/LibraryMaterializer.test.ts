@@ -33,7 +33,6 @@ import { LibraryRevisionNotFoundError } from "./libraryErrors.ts";
 import { makeStagingTree } from "./libraryProjectionStaging.ts";
 import { buildRevision, sha256Digest } from "./libraryRevision.ts";
 import { SKILL_MATERIALIZATION_LIMITS } from "./librarySkillMaterializationPlan.ts";
-import { LIBRARY_STAGING_HELPER_SOURCE } from "./libraryStagingHelper.ts";
 
 const spawnHook = vi.hoisted(() => ({
   current: undefined as ((child: NodeChildProcess.ChildProcess) => void) | undefined,
@@ -251,6 +250,20 @@ const importFixture = Effect.fn("importFixture")(function* (
   return (yield* library.importDirectory({ sourcePath: sourceDir })).revision.revisionId;
 });
 
+const importSingleSkill = (
+  componentId: string,
+  pkgId: string = PACKAGE_ID,
+  extras: SourceTree = {},
+) =>
+  Effect.map(importFixture(singleSkillTree(componentId, extras, pkgId)), (revId) =>
+    refOf(revId, componentId, pkgId as LibraryPackageId),
+  );
+
+const freshMaterializer = (baseDir: string) =>
+  Effect.map(Layer.build(Layer.fresh(makeMaterializerEnv(baseDir))), (services) =>
+    Context.get(services, LibraryMaterializer.LibraryMaterializer),
+  );
+
 const makeMaterializerEnv = (baseDir?: string) => {
   const configLayer = Layer.unwrap(
     baseDir === undefined
@@ -306,14 +319,17 @@ const makeManualScheduler = (yieldEveryOp: boolean) => {
       }
     },
   };
-  return {
-    dispatcher,
-    scheduler: {
-      executionMode: "sync",
-      shouldYield: (fiber) => yieldEveryOp && fiber.currentOpCount >= 1,
-      makeDispatcher: () => dispatcher,
-    } satisfies Scheduler.Scheduler,
+  const scheduler: Scheduler.Scheduler = {
+    executionMode: "sync",
+    shouldYield: (fiber) => yieldEveryOp && fiber.currentOpCount >= 1,
+    makeDispatcher: () => dispatcher,
   };
+  const run = <A, E>(eff: Effect.Effect<A, E>) =>
+    eff.pipe(
+      Effect.provideService(Scheduler.Scheduler, scheduler),
+      Effect.forkChild({ startImmediately: true }),
+    );
+  return { dispatcher, scheduler, run };
 };
 
 const closeScopeWith = (scope: Scope.Closeable, dispatcher: { readonly flush: () => void }) =>
@@ -468,23 +484,21 @@ describe("LibraryMaterializer", () => {
           "foo",
           "foo.ready",
         ]);
-        for (const dir of [
+        for (const sub of [
           join(config.stateDir, "library", "materialized"),
           join(config.stateDir, "library", "materialized", "v1"),
           revDir,
         ]) {
-          expect(modeOf(dir)).toBe(0o700);
+          expect(modeOf(sub)).toBe(0o700);
         }
         for (const sub of ["", "references", "references/deep", "scripts", "hooks"]) {
           expect(modeOf(join(first.directory, sub))).toBe(0o500);
         }
-        expect(modeOf(first.skillFile)).toBe(0o400);
-        expect(lstat(first.skillFile).nlink).toBe(1);
-        expect(modeOf(join(first.directory, "scripts", "run.sh"))).toBe(0o500);
-        expect(lstat(join(first.directory, "scripts", "run.sh")).nlink).toBe(1);
+        const runSh = join(first.directory, "scripts", "run.sh");
         const fooReceipt = join(revDir, ".ready.foo");
-        expect(modeOf(fooReceipt)).toBe(0o400);
-        expect(lstat(fooReceipt).nlink).toBe(1);
+        expect([modeOf(first.skillFile), lstat(first.skillFile).nlink]).toEqual([0o400, 1]);
+        expect([modeOf(runSh), lstat(runSh).nlink]).toEqual([0o500, 1]);
+        expect([modeOf(fooReceipt), lstat(fooReceipt).nlink]).toEqual([0o400, 1]);
         expect(readText(fooReceipt, "utf8")).toBe(`v1 ${first.treeDigest}\n`);
         expect(readText(join(revDir, ".ready.foo.ready"), "utf8")).toBe(
           `v1 ${dotSkill.treeDigest}\n`,
@@ -494,10 +508,7 @@ describe("LibraryMaterializer", () => {
         expect(yield* materializer.materialize(fooRef)).toEqual({ ...first, reused: true });
         expect(lstat(first.directory).ino).toBe(initialIno);
 
-        const fresh = Context.get(
-          yield* Layer.build(Layer.fresh(makeMaterializerEnv(config.baseDir))),
-          LibraryMaterializer.LibraryMaterializer,
-        );
+        const fresh = yield* freshMaterializer(config.baseDir);
         expect(fresh).not.toBe(materializer);
         expect(yield* fresh.materialize(fooRef)).toEqual({ ...first, reused: true });
         expect(lstat(first.directory).ino).toBe(initialIno);
@@ -701,11 +712,7 @@ describe("LibraryMaterializer", () => {
           pkgId: string,
           killBefore: "writeSync" | "fchmodSync",
         ) {
-          const ref = refOf(
-            yield* importFixture(singleSkillTree(componentId, {}, pkgId)),
-            componentId,
-            pkgId as LibraryPackageId,
-          );
+          const ref = yield* importSingleSkill(componentId, pkgId);
           const dir = revDirOf(config.stateDir, ref);
           const rcpt = join(dir, `.ready.${componentId}`);
           spawnHook.sourcePrefix = `(()=>{const _fs=process.getBuiltinModule("node:fs"),_o=_fs.openSync,_t=_fs.${killBefore};let _fd=-1;_fs.openSync=(p,f,m)=>{const r=_o(p,f,m);if(p===${JSON.stringify(`.ready.${componentId}`)}&&(f&_fs.constants.O_CREAT))_fd=r;return r;};_fs.${killBefore}=(fd,...a)=>{if(fd===_fd){_fd=-1;process.kill(process.pid,"SIGKILL");}return _t(fd,...a);};})();`;
@@ -744,25 +751,15 @@ describe("LibraryMaterializer", () => {
 
         // R-2b: Two receipt writers overlapping deterministically at exclusive create -> both succeed, winner kept, no extra files.
         {
-          const raceRef = refOf(
-            yield* importFixture(singleSkillTree("rcpt-race", {}, "acme.rcpt-race")),
-            "rcpt-race",
-            "acme.rcpt-race" as LibraryPackageId,
-          );
+          const raceRef = yield* importSingleSkill("rcpt-race", "acme.rcpt-race");
           const raceRevDir = revDirOf(config.stateDir, raceRef);
           const raceReceipt = join(raceRevDir, ".ready.rcpt-race");
           using gate = pauseStaging("create", (msg) => msg.name === ".ready.rcpt-race");
           const writer1 = yield* Effect.forkChild(materializer.materialize(raceRef));
           yield* Effect.promise(() => gate.entered);
-
-          const other = Context.get(
-            yield* Layer.build(Layer.fresh(makeMaterializerEnv(config.baseDir))),
-            LibraryMaterializer.LibraryMaterializer,
-          );
-          const writer2 = yield* other.materialize(raceRef);
+          const writer2 = yield* (yield* freshMaterializer(config.baseDir)).materialize(raceRef);
           expect(writer2.reused).toBe(true);
           const winnerIno = lstat(raceReceipt).ino;
-
           gate.release();
           yield* Effect.promise(() => gate.answered);
           expect(yield* Fiber.join(writer1)).toEqual({ ...writer2, reused: false });
@@ -771,11 +768,7 @@ describe("LibraryMaterializer", () => {
         }
 
         // R-2: Sole waiter interrupted after rename and before receipt -> retry adopts cleanly.
-        const cancelRef = refOf(
-          yield* importFixture(singleSkillTree("cancel", {}, "acme.cancel-pack")),
-          "cancel",
-          "acme.cancel-pack" as LibraryPackageId,
-        );
+        const cancelRef = yield* importSingleSkill("cancel", "acme.cancel-pack");
         const cancelRevDir = revDirOf(config.stateDir, cancelRef);
         const cancelDir = join(cancelRevDir, "cancel");
         const cancelReceipt = join(cancelRevDir, ".ready.cancel");
@@ -805,6 +798,33 @@ describe("LibraryMaterializer", () => {
           expect(lstat(rcpt).nlink, label).toBe(1);
           expect(readText(rcpt, "utf8"), label).toBe(`v1 ${prev.treeDigest}\n`);
           if (exists(join(revDir, "hl-rcpt"))) unlink(join(revDir, "hl-rcpt"));
+        }
+
+        // R-2b (P2-2): Readable foreign-owned regular receipt beside a verified tree is replaced; unreadable foreign-owned stays cache-conflict.
+        {
+          const rcpt = join(revDir, ".ready.foo");
+          const prev = yield* materializer.materialize(fooRef);
+          const foreignIno = lstat(rcpt, { bigint: true }).ino;
+          chmod(rcpt, 0o444);
+          const spoofForeign = (targetIno: bigint) =>
+            `(()=>{const _fs=process.getBuiltinModule("node:fs"),_l=_fs.lstatSync,_f=_fs.fstatSync,_w=(s)=>s&&BigInt(s.ino)===${targetIno}n?Object.assign(Object.create(Object.getPrototypeOf(s)),s,{uid:typeof s.uid==="bigint"?0n:0}):s;_fs.lstatSync=(...a)=>_w(_l(...a));_fs.fstatSync=(...a)=>_w(_f(...a));})();`;
+          spawnHook.sourcePrefix = spoofForeign(foreignIno);
+          try {
+            const repaired = yield* materializer.materialize(fooRef);
+            expect(repaired.reused).toBe(true);
+            expect(lstat(rcpt, { bigint: true }).ino).not.toBe(foreignIno);
+            expect([modeOf(rcpt), lstat(rcpt).nlink]).toEqual([0o400, 1]);
+            expect(readText(rcpt, "utf8")).toBe(`v1 ${prev.treeDigest}\n`);
+            const blockedIno = lstat(rcpt, { bigint: true }).ino;
+            chmod(rcpt, 0);
+            spawnHook.sourcePrefix = spoofForeign(blockedIno);
+            expect((yield* materializer.materialize(fooRef).pipe(Effect.flip)).reason).toBe(
+              "cache-conflict",
+            );
+          } finally {
+            spawnHook.sourcePrefix = undefined;
+            if (exists(rcpt)) chmod(rcpt, 0o400);
+          }
         }
       }).pipe(Effect.provide(makeMaterializerEnv())),
   );
@@ -847,14 +867,8 @@ describe("LibraryMaterializer", () => {
           using gate = pauseStaging("rename", (msg) => msg.to === "foo.ready");
           const loserFiber = yield* Effect.forkChild(materializer.materialize(dotRef));
           yield* Effect.promise(() => gate.entered);
-
-          const other = Context.get(
-            yield* Layer.build(Layer.fresh(makeMaterializerEnv(config.baseDir))),
-            LibraryMaterializer.LibraryMaterializer,
-          );
-          const winner = yield* other.materialize(dotRef);
+          const winner = yield* (yield* freshMaterializer(config.baseDir)).materialize(dotRef);
           const winnerIno = lstat(winner.directory).ino;
-
           gate.release();
           yield* Effect.promise(() => gate.answered);
           expect(yield* Fiber.join(loserFiber)).toEqual({ ...winner, reused: true });
@@ -865,13 +879,9 @@ describe("LibraryMaterializer", () => {
         }
 
         // 3. Foreign empty directory appearing concurrently -> cache-conflict, never overwritten.
-        const soloRef = refOf(
-          yield* importFixture(
-            singleSkillTree("solo", { "sub/note.md": "note\n" }, "acme.other-pack"),
-          ),
-          "solo",
-          "acme.other-pack" as LibraryPackageId,
-        );
+        const soloRef = yield* importSingleSkill("solo", "acme.other-pack", {
+          "sub/note.md": "note\n",
+        });
         const soloRevDir = revDirOf(config.stateDir, soloRef);
         let foreignIno = 0n;
         using hook = interposeStaging({
@@ -893,21 +903,11 @@ describe("LibraryMaterializer", () => {
 
         // 4. P1-1 (R-2b): Process A sees no tree, pauses before readSmallFile while Process B publishes both -> A rechecks and reuses.
         {
-          const raceRef = refOf(
-            yield* importFixture(singleSkillTree("obs-race", {}, "acme.obs-race")),
-            "obs-race",
-            "acme.obs-race" as LibraryPackageId,
-          );
+          const raceRef = yield* importSingleSkill("obs-race", "acme.obs-race");
           using gate = pauseStaging("readSmallFile", (msg) => msg.name === ".ready.obs-race");
           const readerFiber = yield* Effect.forkChild(materializer.materialize(raceRef));
           yield* Effect.promise(() => gate.entered);
-
-          const other = Context.get(
-            yield* Layer.build(Layer.fresh(makeMaterializerEnv(config.baseDir))),
-            LibraryMaterializer.LibraryMaterializer,
-          );
-          const published = yield* other.materialize(raceRef);
-
+          const published = yield* (yield* freshMaterializer(config.baseDir)).materialize(raceRef);
           gate.release();
           yield* Effect.promise(() => gate.answered);
           expect(yield* Fiber.join(readerFiber)).toEqual({ ...published, reused: true });
@@ -985,15 +985,10 @@ describe("LibraryMaterializer", () => {
               () => Effect.sync(() => void (activeNow -= 1)),
             ),
           );
-          const { scheduler, dispatcher } = makeManualScheduler(true);
+          const { dispatcher, run } = makeManualScheduler(true);
           const refs = Array.from({ length: 11 }, (_, i) => stubRef(i));
           const fibers = yield* Effect.forEach([refs[0]!, ...refs], (ref) =>
-            service
-              .materialize(ref)
-              .pipe(
-                Effect.provideService(Scheduler.Scheduler, scheduler),
-                Effect.forkChild({ startImmediately: true }),
-              ),
+            run(service.materialize(ref)),
           );
           dispatcher.flush();
           const init = [
@@ -1040,12 +1035,7 @@ describe("LibraryMaterializer", () => {
                   active -= 1;
                 }).pipe(Effect.andThen(Effect.fail(new LibraryRevisionNotFoundError(ref)))),
           );
-          const { scheduler, dispatcher } = makeManualScheduler(false);
-          const run = <A, E>(eff: Effect.Effect<A, E>) =>
-            eff.pipe(
-              Effect.provideService(Scheduler.Scheduler, scheduler),
-              Effect.forkChild({ startImmediately: true }),
-            );
+          const { dispatcher, run } = makeManualScheduler(false);
           const first = yield* run(service.materialize(stubRef(99)));
           dispatcher.flush();
           const interrupting = yield* run(Fiber.interrupt(first));
@@ -1077,12 +1067,7 @@ describe("LibraryMaterializer", () => {
               return yield* new LibraryRevisionNotFoundError(ref);
             }),
           );
-          const { scheduler, dispatcher } = makeManualScheduler(false);
-          const run = <A, E>(eff: Effect.Effect<A, E>) =>
-            eff.pipe(
-              Effect.provideService(Scheduler.Scheduler, scheduler),
-              Effect.forkChild({ startImmediately: true }),
-            );
+          const { dispatcher, run } = makeManualScheduler(false);
           const first = yield* run(service.materialize(stubRef(80)));
           const interrupting = yield* run(Fiber.interrupt(first));
           dispatcher.flush();
@@ -1472,6 +1457,11 @@ describe("LibraryMaterializer", () => {
             return origEmit(event, ...args);
           }) as typeof child.emit;
         };
+        const expectEntry = (b: Uint8Array) => ({
+          size: b.byteLength,
+          sha256: sha256Digest(b),
+          executable: false,
+        });
         const tree = makeStagingTree(yield* HostProcess.Platform, launch)!;
         const matched = yield* Effect.promise(async () => {
           const root = await tree.openRoot(rootPath);
@@ -1484,22 +1474,8 @@ describe("LibraryMaterializer", () => {
           return tree.matches(
             root,
             new Map([
-              [
-                "SKILL.md",
-                {
-                  size: skillBytes.byteLength,
-                  sha256: sha256Digest(skillBytes),
-                  executable: false,
-                },
-              ],
-              [
-                "other.txt",
-                {
-                  size: otherBytes.byteLength,
-                  sha256: sha256Digest(otherBytes),
-                  executable: false,
-                },
-              ],
+              ["SKILL.md", expectEntry(skillBytes)],
+              ["other.txt", expectEntry(otherBytes)],
             ]),
             {
               directoryMode: 0o500,
@@ -1521,30 +1497,29 @@ describe("LibraryMaterializer", () => {
         expect([sawDuplicateList, matched]).toEqual([true, false]);
 
         const helperDir = yield* makeSafeTempDir("t3-materializer-utf8-");
-        const stubbed = `const _fs=process.getBuiltinModule("node:fs"),_od=_fs.opendirSync,_ls=_fs.lstatSync;_fs.opendirSync=(p,o)=>{const d=_od(p,o);let n=0;return{readSync:()=>n++?null:{name:o?.encoding==="buffer"?Buffer.from([0x61,0xff]):"a\\ufffd"},closeSync:()=>d.closeSync()};};_fs.lstatSync=(_,o)=>_ls(".",o);${LIBRARY_STAGING_HELPER_SOURCE}`;
-        const reply = yield* Effect.promise(async () => {
-          const child = NodeChildProcess.spawn(launch.executable, ["-e", stubbed], {
-            cwd: "/",
-            env: { ...launch.environment, ELECTRON_RUN_AS_NODE: "1" },
-            serialization: "advanced",
-            stdio: ["ignore", "ignore", "inherit", "ipc"],
+        let sawInvalidName = false;
+        spawnHook.sourcePrefix = `(()=>{const _fs=process.getBuiltinModule("node:fs"),_od=_fs.opendirSync,_ls=_fs.lstatSync;_fs.opendirSync=(p,o)=>{const d=_od(p,o);let n=0;return{readSync:()=>n++?null:{name:o?.encoding==="buffer"?Buffer.from([0x61,0xff]):"a\\ufffd"},closeSync:()=>d.closeSync()};};_fs.lstatSync=(_,o)=>_ls(".",o);})();`;
+        spawnHook.current = (child) =>
+          void child.on("message", (m: { ok?: boolean; value?: { invalidName?: boolean } }) => {
+            if (m.ok && m.value?.invalidName) sawInvalidName = true;
           });
-          const ask = (msg: Record<string, unknown>) =>
-            new Promise<{ ok: boolean; value?: unknown }>((res, rej) => {
-              child.once("message", (r) => res(r as { ok: boolean; value?: unknown }));
-              child.once("error", rej);
-              child.send(msg);
-            });
-          try {
-            const stat = NodeFS.statSync(helperDir, { bigint: true });
-            await ask({ op: "enter", path: helperDir, dev: stat.dev, ino: stat.ino });
-            return await ask({ op: "list", maxEntries: 4 });
-          } finally {
-            if (child.connected) child.disconnect();
-          }
-        });
-        expect(reply.ok).toBe(true);
-        expect(reply.value).toMatchObject({ invalidName: true });
+        const utf8Tree = makeStagingTree(yield* HostProcess.Platform, launch)!;
+        const utf8Matched = yield* Effect.promise(async () =>
+          utf8Tree.matches(
+            await utf8Tree.openRoot(helperDir),
+            new Map([["a", { size: 1, sha256: sha256Digest("x"), executable: false }]]),
+            { maxEntriesPerDirectory: 4 },
+          ),
+        ).pipe(
+          Effect.ensuring(
+            Effect.promise(async () => {
+              spawnHook.sourcePrefix = undefined;
+              spawnHook.current = undefined;
+              await utf8Tree.close();
+            }),
+          ),
+        );
+        expect([sawInvalidName, utf8Matched]).toEqual([true, false]);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

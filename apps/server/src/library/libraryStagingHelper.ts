@@ -266,12 +266,9 @@ const operations = {
     }
     if (preStat.isSymbolicLink()) return { status: "invalid", reason: "symlink" };
     if (!preStat.isFile()) return { status: "invalid", reason: "not-file" };
-    if (preStat.uid !== uid) return { status: "invalid", reason: "foreign-owner" };
-    const preMode = Number(preStat.mode) & 0o7777;
-    if ((preMode & 0o400) === 0) return { status: "invalid", reason: "unreadable" };
-    if (preStat.nlink !== 1n) return { status: "invalid", reason: "hard-link" };
-    if (preMode !== 0o400) return { status: "invalid", reason: "wrong-mode" };
-    if (preStat.size > 256n) return { status: "invalid", reason: "too-large" };
+    if (preStat.uid === uid && (Number(preStat.mode) & 0o400) === 0) {
+      return { status: "invalid", reason: "unreadable" };
+    }
     let fd;
     try {
       fd = fs.openSync(entry, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
@@ -286,7 +283,6 @@ const operations = {
       const mode = Number(stat.mode) & 0o7777;
       if (!stat.isFile()) return { status: "invalid", reason: "not-file" };
       if (stat.uid !== uid) return { status: "invalid", reason: "foreign-owner" };
-      if ((mode & 0o400) === 0) return { status: "invalid", reason: "unreadable" };
       if (stat.nlink !== 1n) return { status: "invalid", reason: "hard-link" };
       if (mode !== 0o400) return { status: "invalid", reason: "wrong-mode" };
       if (stat.size > 256n) return { status: "invalid", reason: "too-large" };
