@@ -53,7 +53,6 @@ const omlxSelection: ModelSelection = {
 
 const claudeCapabilities: OrchestrationV2ProviderCapabilities = {
   ...CodexProviderCapabilitiesV2,
-  turns: { ...CodexProviderCapabilitiesV2.turns, supportsCompaction: true },
 };
 
 interface RecordedCall {
@@ -826,7 +825,7 @@ describe("Claude legacy idle compaction suppression", () => {
               attachment: {
                 providerSessionId: pt.providerSessionId!,
                 providerThreadId: pt.id,
-                nativeThreadId: pt.nativeThreadRef!.nativeId,
+                nativeThreadId: pt.nativeThreadRef!.nativeId!,
                 generation,
               },
               result: { status: "applied", target: { mode: "threshold", atTokens: 100_000 } },

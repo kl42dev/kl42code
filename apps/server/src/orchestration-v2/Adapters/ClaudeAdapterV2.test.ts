@@ -5383,7 +5383,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             appThread: {
               ...thresholdTurn.appThread,
               contextPolicy: fixed(100_000),
-              contextPolicyRevision: thresholdPolicy.threadRevision,
+              contextPolicyRevision: thresholdPolicy.threadRevision!,
             },
           });
           assert.deepEqual(openingThresholdDialogResult, { behavior: "cancelled" });
@@ -5469,7 +5469,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             appThread: {
               ...firstTurn.appThread,
               contextPolicy: fixed(100_000),
-              contextPolicyRevision: firstPolicy.threadRevision,
+              contextPolicyRevision: firstPolicy.threadRevision!,
             },
           });
           const q1Options = harness.openedQueries[0]!;
@@ -5498,7 +5498,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             appThread: {
               ...secondTurn.appThread,
               contextPolicy: fixed(120_000),
-              contextPolicyRevision: secondPolicy.threadRevision,
+              contextPolicyRevision: secondPolicy.threadRevision!,
             },
           });
           assert.deepEqual(secondOpenDialogResult, { behavior: "cancelled" });

@@ -813,7 +813,7 @@ describe("IdleCompactionService", () => {
               thread: {
                 ...baseSnapshot.thread,
                 title: "Renamed thread",
-                contextPolicy: { mode: "off" },
+                contextPolicy: { mode: "off" as const },
                 contextPolicyRevision: CommandId.make("cmd-brief-off"),
               },
             });
@@ -926,7 +926,7 @@ describe("IdleCompactionService", () => {
             ...current,
             thread: {
               ...current.thread,
-              contextPolicy: { mode: "off" },
+              contextPolicy: { mode: "off" as const },
               contextPolicyRevision: CommandId.make("cmd-off-while-sleeping"),
             },
           }));
