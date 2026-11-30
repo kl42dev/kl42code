@@ -150,6 +150,7 @@ import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolve
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
+import { makeResolveSkillCheckout } from "./workspace/SkillCheckoutTarget.ts";
 import * as TaskFolderStore from "./workspace/TaskFolderStore.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
@@ -678,10 +679,13 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
 );
 
 const layerLibraryManagement = Layer.mergeAll(
-  LibraryManagement.layerWithThreadCheckout(undefined).pipe(
+  Layer.unwrap(
+    makeResolveSkillCheckout.pipe(Effect.map(LibraryManagement.layerWithThreadCheckout)),
+  ).pipe(
     Layer.provide(LibraryCheckoutSelection.layer),
     Layer.provide(RuntimeLayer.layerProjectService),
     Layer.provide(ProjectionStoreV2.layer),
+    Layer.provide(TaskFolderStore.layer),
   ),
   LibrarySources.layer.pipe(Layer.provide(LibrarySources.layerTransport)),
 ).pipe(Layer.provide(PackageLibrary.layer));

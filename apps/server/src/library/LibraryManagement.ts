@@ -6,7 +6,6 @@ import {
   type LibrarySourceInspection,
 } from "@t3tools/contracts/library";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -15,7 +14,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as ServerConfig from "../config.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
-import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
+import { isScratchFolderRoot } from "../project/scratchFolderRoot.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
 import { describeRevisionMcpDefinitions } from "./libraryMcpAdmission.ts";
@@ -396,17 +395,11 @@ export const layerWithThreadCheckout = (resolve: ResolveSkillCheckout | undefine
       const { baseDir } = yield* ServerConfig.ServerConfig;
       const path = yield* Path.Path;
       const platform = yield* HostProcess.Platform;
-      const comparisonPath = (value: string) => {
-        const normalized = normalizeProjectPathForComparison(path.resolve(value));
-        return platform === "darwin" || platform === "win32"
-          ? normalized.toLowerCase()
-          : normalized;
-      };
-      const scratch = comparisonPath(scratchFolderRoot(baseDir, path));
       return yield* make({
         resolve,
         projections,
-        isScratchRoot: (workspaceRoot) => comparisonPath(workspaceRoot) === scratch,
+        isScratchRoot: (workspaceRoot) =>
+          isScratchFolderRoot(workspaceRoot, baseDir, path, platform),
       });
     }),
   );
