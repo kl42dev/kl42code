@@ -8,9 +8,9 @@ import { useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
-import { Button } from "../../components/ui/Button";
-import { formatSkillsError } from "./skillsLabels";
+import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { connectSpaceLabel } from "./skillsLibraryLabels";
+import { formatSkillsError } from "./skillsReasonLabels";
 
 function ReviewFilePaths(props: { readonly files: readonly { readonly path: string }[] }) {
   if (props.files.length === 0) return null;
@@ -35,7 +35,6 @@ export function SkillsPullReviewDetail(props: {
   const gt = useGT();
   const [error, setError] = useState<string | null>(null);
   const { review } = detail;
-  const canConfirm = snapshot.permissions.confirmPull && !snapshot.busy;
 
   return (
     <View className="gap-3">
@@ -48,7 +47,7 @@ export function SkillsPullReviewDetail(props: {
           {review.summary.packageId} · {review.summary.revisionId}
         </Text>
         <Text selectable className="text-xs text-foreground-muted">
-          {gt("Destination: {destination}", { destination: detail.destination })}
+          {gt("Destination: {destination}", { destination: detail.destinationLabel })}
         </Text>
         <Text className="text-xs text-foreground-muted">
           {gt("{files} files · {bytes} B", {
@@ -69,17 +68,9 @@ export function SkillsPullReviewDetail(props: {
       ) : null}
       <ReviewFilePaths files={review.files} />
       <View className="flex-row flex-wrap gap-2">
-        <Button
-          size="compact"
+        <SkillsActionButton
+          capability={snapshot.controls.confirmRelayReview}
           tone="primary"
-          disabled={!canConfirm}
-          accessibilityHint={
-            !snapshot.permissions.confirmPull
-              ? gt("Destination environment cannot import this revision.")
-              : snapshot.busy
-                ? gt("Busy confirming action.")
-                : undefined
-          }
           label={gt("Confirm pull")}
           onPress={async () => {
             setError(null);
@@ -87,7 +78,12 @@ export function SkillsPullReviewDetail(props: {
             if (!res.ok) setError(formatSkillsError(res.error, gt));
           }}
         />
-        <Button size="compact" tone="text" label={gt("Dismiss")} onPress={onCancel} />
+        <SkillsActionButton
+          capability={snapshot.controls.closeDetail}
+          tone="text"
+          label={gt("Dismiss")}
+          onPress={onCancel}
+        />
       </View>
     </View>
   );
@@ -103,7 +99,6 @@ export function SkillsPublishReviewDetail(props: {
   const gt = useGT();
   const [error, setError] = useState<string | null>(null);
   const { review } = detail;
-  const canConfirm = snapshot.permissions.confirmPublish && !review.tooLarge && !snapshot.busy;
   const spaceLabel = connectSpaceLabel(review.destination.scope, snapshot.teams, gt);
 
   return (
@@ -117,7 +112,7 @@ export function SkillsPublishReviewDetail(props: {
         </Text>
         <Text selectable className="text-xs text-foreground-muted">
           {gt("Source: {source} · Space: {space}", {
-            source: review.environmentId,
+            source: detail.sourceEnvironmentLabel,
             space: spaceLabel,
           })}
         </Text>
@@ -128,15 +123,9 @@ export function SkillsPublishReviewDetail(props: {
           })}
         </Text>
       </View>
-      {review.tooLarge ? (
-        <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
-          {gt("This revision is too large to publish to Connect.")}
-        </Text>
-      ) : (
-        <Text className="text-xs text-foreground-muted">
-          {gt("Review files before publishing this exact revision to Connect.")}
-        </Text>
-      )}
+      <Text className="text-xs text-foreground-muted">
+        {gt("Review files before publishing this exact revision to Connect.")}
+      </Text>
       {error ? (
         <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
           {error}
@@ -144,17 +133,9 @@ export function SkillsPublishReviewDetail(props: {
       ) : null}
       <ReviewFilePaths files={review.files} />
       <View className="flex-row flex-wrap gap-2">
-        <Button
-          size="compact"
+        <SkillsActionButton
+          capability={snapshot.controls.confirmRelayReview}
           tone="primary"
-          disabled={!canConfirm}
-          accessibilityHint={
-            review.tooLarge
-              ? gt("Revision exceeds Connect registry size limits.")
-              : !snapshot.permissions.confirmPublish
-                ? gt("This connection cannot export and publish this revision.")
-                : undefined
-          }
           label={gt("Confirm publish")}
           onPress={async () => {
             setError(null);
@@ -162,7 +143,12 @@ export function SkillsPublishReviewDetail(props: {
             if (!res.ok) setError(formatSkillsError(res.error, gt));
           }}
         />
-        <Button size="compact" tone="text" label={gt("Dismiss")} onPress={onCancel} />
+        <SkillsActionButton
+          capability={snapshot.controls.closeDetail}
+          tone="text"
+          label={gt("Dismiss")}
+          onPress={onCancel}
+        />
       </View>
     </View>
   );

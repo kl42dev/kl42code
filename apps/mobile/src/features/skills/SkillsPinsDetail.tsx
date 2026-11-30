@@ -2,6 +2,7 @@ import type {
   SkillsDetail,
   SkillsManagerAdapter,
   SkillsManagerSnapshot,
+  SkillsResult,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
@@ -9,7 +10,9 @@ import { View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
-import { formatSkillsError } from "./skillsLabels";
+import { SkillsActionButton } from "./SkillsControlPrimitives";
+import { configuredPinStatusLabel, pinSourceLabel } from "./skillsLabels";
+import { formatSkillsError } from "./skillsReasonLabels";
 
 export function SkillsPinsDetail(props: {
   readonly adapter: SkillsManagerAdapter;
@@ -22,34 +25,14 @@ export function SkillsPinsDetail(props: {
   const [pinInput, setPinInput] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  const canWrite =
-    detail.scope === "thread"
-      ? snapshot.permissions.setActivePrompts
-      : detail.scope === "driver"
-        ? snapshot.permissions.setProjectHarnessPins
-        : snapshot.permissions.updateSettings;
-  const policyLocked = Boolean(
-    detail.lockedByPolicy || (detail.scope !== "thread" && snapshot.locked),
-  );
-  const canAdd = canWrite && !snapshot.paused && !policyLocked && !snapshot.busy;
-  const canUnpin = canWrite && !policyLocked && !snapshot.busy;
-  const canReset = canWrite && detail.stored !== null && !snapshot.busy;
-  const addHint = snapshot.paused
-    ? gt("Active prompts are paused. Turn them on in Labs to add pins.")
-    : policyLocked
-      ? gt("Managed policy prevents adding pins.")
-      : !canWrite
-        ? gt("This connection cannot change pins in this scope.")
-        : undefined;
+  const edits = detail.edits ?? snapshot.pinEdits;
 
-  const submitPins = async (next: readonly string[] | null) => {
+  const runPinOp = async (run: () => Promise<SkillsResult>, clearInput = false) => {
     setError(null);
-    const res = await adapter.setPins(next);
+    const res = await run();
     if (!res.ok) setError(formatSkillsError(res.error, gt));
-    else if (next !== null) setPinInput("");
+    else if (clearInput) setPinInput("");
   };
-
-  const currentList = detail.stored ?? snapshot.pins.configured;
 
   return (
     <View className="gap-3">
@@ -68,7 +51,7 @@ export function SkillsPinsDetail(props: {
           ) : null}
         </View>
       ) : null}
-      {detail.lockedByPolicy || snapshot.locked ? (
+      {detail.policyLocked ? (
         <Text accessibilityRole="alert" className="text-xs text-warning-foreground">
           {detail.lockedByPolicy?.organization
             ? gt(
@@ -83,109 +66,94 @@ export function SkillsPinsDetail(props: {
           {error}
         </Text>
       ) : null}
-      <Text className="text-xs text-foreground-muted">
-        {detail.stored === null
-          ? gt("Inheriting from the broader scope.")
-          : detail.stored.length === 0
-            ? detail.scope === "environment"
-              ? gt("No default skills pinned.")
-              : gt("Explicitly off for this scope (stops inheritance).")
-            : gt("{count, plural, one {{count} pinned skill} other {{count} pinned skills}}", {
-                count: detail.stored.length,
-              })}
-      </Text>
-      {currentList.map((name) => (
-        <View
-          key={name}
-          className="flex-row items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2"
-        >
-          <Text selectable className="min-w-0 flex-1 text-sm text-foreground">
-            {name}
+      <View className="gap-1">
+        <Text className="text-xs text-foreground-muted">
+          {detail.stored === null
+            ? gt("Inheriting from {source}.", {
+                source: pinSourceLabel(detail.inheritedSource, gt),
+              })
+            : detail.stored.length === 0
+              ? detail.inheritedSource === "none"
+                ? gt("No default skills pinned.")
+                : gt("Explicitly off for this scope (stops inheritance).")
+              : gt("{count, plural, one {{count} pinned skill} other {{count} pinned skills}}", {
+                  count: detail.stored.length,
+                })}
+        </Text>
+        {detail.inherited.length > 0 ? (
+          <Text className="text-xs text-foreground-muted">
+            {gt("Inherited ({source}): {names}", {
+              source: pinSourceLabel(detail.inheritedSource, gt),
+              names: detail.inherited.join(", "),
+            })}
           </Text>
-          <Button
-            size="compact"
-            tone="secondary"
-            disabled={!canUnpin}
-            accessibilityLabel={gt("Unpin {name}", { name })}
-            accessibilityHint={
-              policyLocked
-                ? gt("Managed policy locks this override; use Reset instead.")
-                : undefined
-            }
+        ) : null}
+      </View>
+      {snapshot.configuredPins.map((entry) => (
+        <View
+          key={entry.key}
+          className="flex-row items-start justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2"
+        >
+          <View className="min-w-0 flex-1 gap-0.5">
+            <Text selectable className="text-sm text-foreground">
+              {entry.key}
+            </Text>
+            <Text className="text-xs text-foreground-muted">
+              {configuredPinStatusLabel(entry.status, gt)}
+            </Text>
+          </View>
+          <SkillsActionButton
+            capability={entry.remove}
+            accessibilityLabel={gt("Unpin {name}", { name: entry.key })}
             label={gt("Unpin")}
-            onPress={() => void submitPins(currentList.filter((item) => item !== name))}
+            onPress={() => void runPinOp(() => adapter.removePin(entry.key))}
           />
         </View>
       ))}
-      <View className="flex-row items-center gap-2">
+      <View className="flex-row items-start gap-2">
         <AppTextInput
           accessibilityLabel={gt("Add skill pin")}
           placeholder={gt("Skill name")}
           value={pinInput}
           onChangeText={setPinInput}
-          editable={canAdd}
+          editable={edits.add.enabled}
           autoCapitalize="none"
           autoCorrect={false}
           className="min-w-0 flex-1"
         />
-        <Button
-          size="compact"
+        <SkillsActionButton
+          capability={edits.add}
           tone="primary"
-          disabled={!canAdd || !pinInput.trim()}
-          accessibilityHint={addHint}
           label={gt("Pin")}
           onPress={() => {
             const trimmed = pinInput.trim();
-            if (trimmed && !currentList.includes(trimmed))
-              void submitPins([...currentList, trimmed]);
+            if (!trimmed) {
+              setError(gt("Enter a skill name."));
+              return;
+            }
+            void runPinOp(() => adapter.addPin(trimmed), true);
           }}
         />
       </View>
       <View className="flex-row flex-wrap gap-2">
-        {detail.scope !== "environment" ? (
-          <Button
-            size="compact"
-            tone="secondary"
-            disabled={!canReset}
-            accessibilityHint={
-              detail.stored === null
-                ? gt("Already inheriting with no stored override.")
-                : !canWrite
-                  ? gt("This connection cannot reset pins here.")
-                  : undefined
-            }
-            label={gt("Reset override")}
-            onPress={() => void submitPins(null)}
-          />
-        ) : null}
-        {detail.scope === "environment" && currentList.length > 0 ? (
-          <Button
-            size="compact"
-            tone="secondary"
-            disabled={!canUnpin}
-            accessibilityHint={
-              policyLocked
-                ? gt("Managed policy locks non-reset edits.")
-                : !canWrite
-                  ? gt("This connection cannot change pins in this scope.")
-                  : undefined
-            }
-            label={gt("Turn all off")}
-            onPress={() => void submitPins([])}
-          />
-        ) : null}
-        {detail.scope !== "environment" && (detail.stored === null || detail.stored.length > 0) ? (
-          <Button
-            size="compact"
-            tone="secondary"
-            disabled={!canUnpin}
-            accessibilityHint={
-              policyLocked ? gt("Managed policy locks non-reset edits.") : undefined
-            }
-            label={gt("Turn off here")}
-            onPress={() => void submitPins([])}
-          />
-        ) : null}
+        <SkillsActionButton
+          hideWhenNotApplicable
+          capability={edits.reset}
+          label={gt("Reset override")}
+          onPress={() => void runPinOp(() => adapter.resetPins())}
+        />
+        <SkillsActionButton
+          hideWhenNotApplicable
+          capability={edits.turnOff}
+          label={gt("Turn off here")}
+          onPress={() => void runPinOp(() => adapter.turnOffPins())}
+        />
+        <SkillsActionButton
+          hideWhenNotApplicable
+          capability={edits.clear}
+          label={gt("Turn all off")}
+          onPress={() => void runPinOp(() => adapter.clearPins())}
+        />
       </View>
     </View>
   );

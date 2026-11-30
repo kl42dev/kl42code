@@ -1,23 +1,26 @@
-import { canCommitLibrarySelection } from "@t3tools/client-runtime/state/libraryWorkflow";
 import type {
   SkillsDetail,
   SkillsManagerAdapter,
   SkillsManagerSnapshot,
+  SkillsResult,
+  SkillsTargetId,
 } from "@t3tools/client-runtime/state/skillsManager";
-import type { LibrarySelectionEntry } from "@t3tools/contracts/library";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
-import { Button } from "../../components/ui/Button";
-import { formatSkillsError } from "./skillsLabels";
+import { SkillsActionButton } from "./SkillsControlPrimitives";
 import {
   blockedMcpReasonLabel,
   checkoutAppliesLabel,
   checkoutStatusLabel,
+  componentKindLabel,
+  connectSpaceLabel,
+  selectedComponentsLabel,
   selectionChangeLabel,
 } from "./skillsLibraryLabels";
+import { formatSkillsError } from "./skillsReasonLabels";
 
 export function SkillsLocalDetail(props: {
   readonly adapter: SkillsManagerAdapter;
@@ -27,41 +30,23 @@ export function SkillsLocalDetail(props: {
   const { adapter, snapshot, detail } = props;
   const gt = useGT();
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [reviewTargetId, setReviewTargetId] = useState<SkillsTargetId | null>(null);
   const { summary } = detail.revision;
-  const isSelected = Boolean(
-    detail.selection?.entries.some(
-      (e) => e.packageId === detail.ref.packageId && e.revisionId === detail.ref.revisionId,
-    ),
-  );
-  const canPreviewSelection = Boolean(
-    detail.selection && snapshot.permissions.previewSelection && !snapshot.busy,
-  );
-  const canCommit = Boolean(
-    detail.review &&
-    snapshot.permissions.commitSelection &&
-    canCommitLibrarySelection(detail.review.preview) &&
-    !snapshot.busy,
-  );
-  const publishTargets = snapshot.teams
-    .filter((team) => team.status === "ready")
-    .map((team) => ({
-      ref: team.ref,
-      label: team.ref.scope === "private" ? gt("Personal") : team.displayName,
-    }));
+  const edits = detail.selectionEdits ?? snapshot.localSelectionEdits;
+  const toolsCap = detail.tools ?? snapshot.controls.openLocalTools;
 
-  const toggleSelection = async () => {
-    if (!detail.selection) return;
+  const runSelectionPreview = async (run: () => Promise<SkillsResult>) => {
     setFeedback(null);
-    const next: LibrarySelectionEntry[] = isSelected
-      ? detail.selection.entries.filter(
-          (e) => !(e.packageId === detail.ref.packageId && e.revisionId === detail.ref.revisionId),
-        )
-      : [
-          ...detail.selection.entries,
-          { packageId: detail.ref.packageId, revisionId: detail.ref.revisionId },
-        ];
-    const res = await adapter.previewSelection(next);
+    setReviewTargetId(snapshot.target.id);
+    const res = await run();
     if (!res.ok) setFeedback(formatSkillsError(res.error, gt));
+  };
+
+  const handleCommit = async () => {
+    setFeedback(null);
+    const res = await adapter.commitSelection(reviewTargetId ?? snapshot.target.id);
+    if (!res.ok) setFeedback(formatSkillsError(res.error, gt));
+    else setReviewTargetId(null);
   };
 
   return (
@@ -92,7 +77,7 @@ export function SkillsLocalDetail(props: {
           <Text className="text-xs font-t3-semibold text-foreground">{gt("Components")}</Text>
           {detail.revision.components.map((c) => (
             <Text key={c.id} selectable className="text-xs text-foreground-muted">
-              {c.exposedName || c.id} · {c.kind}
+              {c.exposedName || c.id} · {componentKindLabel(c.kind, gt)}
             </Text>
           ))}
         </View>
@@ -100,32 +85,67 @@ export function SkillsLocalDetail(props: {
       <View className="gap-2 rounded-xl border border-border bg-card p-3">
         <Text className="text-xs font-t3-semibold text-foreground">{gt("Project selection")}</Text>
         <Text className="text-xs text-foreground-muted">
-          {detail.selection
-            ? isSelected
-              ? gt("Selected for this project (generation {generation}).", {
-                  generation: String(detail.selection.generation),
-                })
-              : gt("Not selected for this project (generation {generation}).", {
-                  generation: String(detail.selection.generation),
-                })
+          {detail.selected
+            ? selectedComponentsLabel(detail.selected, gt)
             : gt("Project selection is unavailable in this scope.")}
+          {detail.selection
+            ? ` (${gt("generation {generation}", { generation: String(detail.selection.generation) })})`
+            : ""}
         </Text>
         <View className="flex-row flex-wrap gap-2">
-          <Button
-            size="compact"
-            tone="secondary"
-            disabled={!canPreviewSelection}
-            accessibilityHint={
-              !detail.selection
-                ? gt("Open a concrete project to change selection.")
-                : !snapshot.permissions.previewSelection
-                  ? gt("This connection cannot preview project selections.")
-                  : undefined
+          <SkillsActionButton
+            hideWhenNotApplicable
+            capability={edits.component}
+            label={gt("Select this skill")}
+            onPress={() =>
+              void runSelectionPreview(() => adapter.previewSelectionIntent("component"))
             }
-            label={isSelected ? gt("Preview removal") : gt("Preview selection")}
-            onPress={() => void toggleSelection()}
+          />
+          <SkillsActionButton
+            hideWhenNotApplicable
+            capability={edits.whole}
+            label={gt("Select whole package")}
+            onPress={() => void runSelectionPreview(() => adapter.previewSelectionIntent("whole"))}
+          />
+          <SkillsActionButton
+            hideWhenNotApplicable
+            capability={edits["remove-component"]}
+            label={gt("Remove this skill")}
+            onPress={() =>
+              void runSelectionPreview(() => adapter.previewSelectionIntent("remove-component"))
+            }
+          />
+          <SkillsActionButton
+            hideWhenNotApplicable
+            capability={edits["remove-package"]}
+            label={gt("Remove package")}
+            onPress={() =>
+              void runSelectionPreview(() => adapter.previewSelectionIntent("remove-package"))
+            }
           />
         </View>
+        {(detail.removeSelectionEntries ?? []).length > 0 ? (
+          <View className="gap-1.5 border-t border-border-subtle pt-2">
+            {(detail.removeSelectionEntries ?? []).map((entry) => (
+              <View
+                key={`${entry.packageId}:${entry.revisionId}:${entry.componentIds?.join(",") ?? "all"}`}
+                className="flex-row flex-wrap items-center justify-between gap-2"
+              >
+                <Text selectable className="min-w-0 flex-1 text-xs text-foreground-muted">
+                  {entry.packageId}
+                  {entry.componentIds?.length ? ` (${entry.componentIds.join(", ")})` : ""}
+                </Text>
+                <SkillsActionButton
+                  capability={entry.remove}
+                  label={gt("Remove entry")}
+                  onPress={() =>
+                    void runSelectionPreview(() => adapter.previewRemoveSelection(entry))
+                  }
+                />
+              </View>
+            ))}
+          </View>
+        ) : null}
         {detail.review ? (
           <View className="gap-2 border-t border-border-subtle pt-2.5">
             <Text className="text-xs font-t3-semibold text-foreground">
@@ -158,7 +178,7 @@ export function SkillsLocalDetail(props: {
                 {gt("Selection conflict")} ·{" "}
                 {conflict._tag === "ComponentVersionConflict"
                   ? `${conflict.packageId}/${conflict.componentId}: ${conflict.revisionIds.join(", ")}`
-                  : `${conflict.kind}/${conflict.exposedName}: ${conflict.components.map((c) => `${c.packageId}/${c.componentId}`).join(", ")}`}
+                  : `${componentKindLabel(conflict.kind, gt)}/${conflict.exposedName}: ${conflict.components.map((c) => `${c.packageId}/${c.componentId}`).join(", ")}`}
               </Text>
             ))}
             {(detail.review.preview.blockedMcp ?? []).map((blocked) => (
@@ -173,30 +193,20 @@ export function SkillsLocalDetail(props: {
               </Text>
             ))}
             <View className="flex-row flex-wrap gap-2 pt-1">
-              <Button
-                size="compact"
+              <SkillsActionButton
+                capability={edits.commit}
                 tone="primary"
-                disabled={!canCommit}
-                accessibilityHint={
-                  !canCommitLibrarySelection(detail.review.preview)
-                    ? gt("Resolve selection conflicts before saving.")
-                    : !snapshot.permissions.commitSelection
-                      ? gt("Settings write permission is required to save selection.")
-                      : undefined
-                }
                 label={gt("Save selection")}
-                onPress={async () => {
-                  setFeedback(null);
-                  const res = await adapter.commitSelection();
-                  if (!res.ok) setFeedback(formatSkillsError(res.error, gt));
-                }}
+                onPress={() => void handleCommit()}
               />
-              <Button
-                size="compact"
+              <SkillsActionButton
+                capability={edits.discard}
                 tone="text"
-                disabled={snapshot.busy}
                 label={gt("Discard review")}
-                onPress={() => adapter.openDetail(detail.ref)}
+                onPress={() => {
+                  setReviewTargetId(null);
+                  adapter.discardSelectionReview();
+                }}
               />
             </View>
           </View>
@@ -211,48 +221,31 @@ export function SkillsLocalDetail(props: {
             ? `${checkoutAppliesLabel(detail.checkout.applies, gt)} · ${checkoutStatusLabel(detail.checkout, gt)}`
             : gt("Checkout lock status is unknown on this server or scope.")}
         </Text>
-        {snapshot.launch.project ? (
-          <Button
-            size="compact"
-            tone="secondary"
-            disabled={snapshot.busy || !snapshot.permissions.inspectCheckout}
-            label={gt("Inspect checkout")}
-            onPress={() => void adapter.openCheckout(false)}
-          />
-        ) : null}
+        <SkillsActionButton
+          hideWhenNotApplicable
+          capability={snapshot.controls.openCheckout}
+          label={gt("Inspect checkout")}
+          onPress={() => void adapter.openCheckout(false)}
+        />
       </View>
       <View className="flex-row flex-wrap gap-2">
-        <Button
-          size="compact"
-          tone="secondary"
-          disabled={snapshot.busy}
+        <SkillsActionButton
+          capability={toolsCap}
           label={gt("Open Package tools")}
           onPress={() => adapter.openPackageTools(detail.ref)}
         />
-        {publishTargets.map((target) => (
-          <Button
-            key={target.ref.scope}
-            size="compact"
-            tone="secondary"
-            disabled={snapshot.busy || !snapshot.permissions.previewExport}
-            accessibilityHint={
-              !snapshot.permissions.previewExport
-                ? gt("Exporting revisions requires filesystem read permission.")
-                : undefined
-            }
-            label={gt("Publish to {space}", { space: target.label })}
+        {snapshot.teams.map((team) => (
+          <SkillsActionButton
+            key={team.ref.scope}
+            hideWhenNotApplicable
+            capability={team.publish}
+            label={gt("Publish to {space}", {
+              space: connectSpaceLabel(team.ref.scope, snapshot.teams, gt),
+            })}
             onPress={async () => {
               setFeedback(null);
-              const res = await adapter.previewPublish(detail.ref, target.ref);
-              if (!res.ok) {
-                setFeedback(
-                  res.error === "denied" && snapshot.busy
-                    ? gt(
-                        "Another relay action is in progress. Wait for it to finish and try again.",
-                      )
-                    : formatSkillsError(res.error, gt),
-                );
-              }
+              const res = await adapter.previewPublish(detail.ref, team.ref);
+              if (!res.ok) setFeedback(formatSkillsError(res.error, gt));
             }}
           />
         ))}

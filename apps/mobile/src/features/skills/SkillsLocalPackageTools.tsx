@@ -7,11 +7,11 @@ import { useGT } from "gt-react-native";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
-import { Button } from "../../components/ui/Button";
 import { useEnvironments } from "../../state/environments";
 import { LibraryCheckoutPin } from "../settings/components/LibraryCheckoutPin";
 import { LibraryMcpAuthor } from "../settings/components/LibraryMcpAuthor";
 import { ProjectLibrary } from "../settings/components/ProjectLibrary";
+import { SkillsActionButton } from "./SkillsControlPrimitives";
 
 type PackageDetail = Extract<SkillsDetail, { readonly kind: "package" }>;
 
@@ -23,12 +23,12 @@ export function SkillsLocalPackageTools(props: {
   const { adapter, snapshot, detail } = props;
   const gt = useGT();
   const { environments } = useEnvironments();
-  const envId = snapshot.context.environmentId;
+  const envId = snapshot.target.environmentId;
   const connected =
     environments.find((e) => e.environmentId === envId)?.connection.phase === "connected";
-  const targetRef = detail?.target.kind === "local" ? detail.target.ref : null;
-  const project = snapshot.launch.project;
-  const canInspectRegistered = adapter.canUsePackageTools("inspectCheckout");
+  const target = detail?.target.kind === "local" ? detail.target : snapshot.toolsTarget;
+  const targetRef = target?.kind === "local" ? target.ref : null;
+  const project = snapshot.target.project;
 
   return (
     <View className="gap-3.5">
@@ -44,15 +44,8 @@ export function SkillsLocalPackageTools(props: {
       </View>
       {project ? (
         <>
-          <Button
-            size="compact"
-            tone="secondary"
-            disabled={snapshot.busy || !canInspectRegistered}
-            accessibilityHint={
-              !canInspectRegistered
-                ? gt("Inspecting the registered checkout lock is unavailable here.")
-                : undefined
-            }
+          <SkillsActionButton
+            capability={snapshot.controls.openRegisteredCheckout}
             label={gt("Registered checkout")}
             onPress={() => void adapter.openCheckout(true)}
           />
@@ -82,8 +75,8 @@ export function SkillsLocalPackageTools(props: {
           />
         </>
       )}
-      <Button
-        size="compact"
+      <SkillsActionButton
+        capability={snapshot.controls.closePackageTools}
         tone="text"
         label={gt("Close Package tools")}
         onPress={() => adapter.closePackageTools()}

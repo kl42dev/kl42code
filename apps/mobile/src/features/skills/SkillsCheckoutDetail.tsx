@@ -9,13 +9,13 @@ import { useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
-import { Button } from "../../components/ui/Button";
-import { formatSkillsError } from "./skillsLabels";
+import { SkillsActionButton } from "./SkillsControlPrimitives";
 import {
   blockedMcpReasonLabel,
   checkoutAppliesLabel,
   checkoutStatusLabel,
 } from "./skillsLibraryLabels";
+import { checkoutPinUnavailableLabel, formatSkillsError } from "./skillsReasonLabels";
 
 export function SkillsCheckoutDetail(props: {
   readonly adapter: SkillsManagerAdapter;
@@ -26,20 +26,6 @@ export function SkillsCheckoutDetail(props: {
   const gt = useGT();
   const [error, setError] = useState<string | null>(null);
   const action = checkoutLockAction(detail.pin);
-  const canWrite = snapshot.permissions.writeLock && !snapshot.busy;
-  const writeHint = !detail.registered
-    ? gt(
-        "Worktree checkouts are read-only here. Generate the lock from Registered checkout in Package tools.",
-      )
-    : !snapshot.packageTools
-      ? gt("Open Registered checkout from Package tools to generate the lock.")
-      : !action
-        ? gt("No checkout lock update is needed for the current status.")
-        : !snapshot.permissions.writeLock
-          ? gt(
-              "Reading needs filesystem.read; writing the lock needs filesystem.write and settings.write.",
-            )
-          : undefined;
 
   return (
     <View className="gap-3">
@@ -92,15 +78,15 @@ export function SkillsCheckoutDetail(props: {
         </View>
       ) : (
         <Text className="text-sm text-foreground-muted">
-          {gt("Checkout lock status is unknown.")}
+          {detail.pinUnavailableReason
+            ? checkoutPinUnavailableLabel(detail.pinUnavailableReason, gt)
+            : gt("Checkout lock status is unknown.")}
         </Text>
       )}
       <View className="flex-row flex-wrap gap-2">
-        <Button
-          size="compact"
+        <SkillsActionButton
+          capability={snapshot.controls.writeLock}
           tone="primary"
-          disabled={!canWrite}
-          accessibilityHint={writeHint}
           label={action === "regenerate" ? gt("Regenerate lock") : gt("Generate lock")}
           onPress={async () => {
             setError(null);
@@ -109,12 +95,10 @@ export function SkillsCheckoutDetail(props: {
           }}
         />
         {!detail.registered ? (
-          <Button
-            size="compact"
-            tone="secondary"
-            disabled={snapshot.busy}
+          <SkillsActionButton
+            capability={snapshot.controls.openLocalTools}
             label={gt("Open Package tools")}
-            onPress={() => adapter.openPackageTools()}
+            onPress={() => adapter.openLocalTools()}
           />
         ) : null}
       </View>

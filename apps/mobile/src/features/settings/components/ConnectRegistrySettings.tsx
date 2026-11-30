@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
+import type { ConnectRegistryScope } from "@t3tools/contracts/connectRegistry";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import type {
   ConnectRegistryState,
@@ -7,6 +8,7 @@ import type {
 } from "@t3tools/client-runtime/state/connectRegistry";
 import { supportsLibraryPortable } from "@t3tools/client-runtime/state/libraryWorkflow";
 import { useGT } from "gt-react-native";
+import { useEffect, useRef } from "react";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../../components/ui/AppText";
@@ -29,20 +31,54 @@ import {
 import { ObservationLine, SelectionEntries } from "./ProjectRegistry";
 import { SettingsSection } from "./SettingsSection";
 
-export function ConnectRegistrySettings() {
+export interface ConnectRegistrySettingsProps {
+  readonly initialScope?: ConnectRegistryScope | null | undefined;
+  readonly enabled?: boolean | undefined;
+}
+
+export function ConnectRegistrySettings(props: ConnectRegistrySettingsProps = {}) {
   if (!useHasConnectRegistryPublicConfig()) return null;
   return (
     <I18nProvider>
-      <TranslatedConnectRegistrySettings />
+      <TranslatedConnectRegistrySettings
+        initialScope={props.initialScope}
+        enabled={props.enabled}
+      />
     </I18nProvider>
   );
 }
 
 /** Account-wide registry: published packages and registered projects with their placements. */
-function TranslatedConnectRegistrySettings() {
+function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) {
   const gt = useGT();
-  const [workflow, state] = useConnectRegistryWorkflow();
+  const [workflow, state] = useConnectRegistryWorkflow(
+    props.enabled === undefined ? undefined : { enabled: props.enabled },
+  );
   const { scopeVersion, pull } = state;
+  const seededScopeRef = useRef<ConnectRegistryScope | null>(null);
+  const initialScope = props.initialScope ?? null;
+  const targetEligible =
+    initialScope === "private" ||
+    (initialScope !== null && state.teamChoices.some((choice) => choice.scope === initialScope));
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies an explicit tools-target scope once when Connect registry opens
+  useEffect(() => {
+    if (!initialScope || seededScopeRef.current === initialScope) return;
+    if (state.space === initialScope) {
+      seededScopeRef.current = initialScope;
+      return;
+    }
+    if (state.availability.status !== "ready" || !targetEligible) return;
+    seededScopeRef.current = initialScope;
+    void workflow.selectSpace(scopeVersion, initialScope);
+  }, [
+    initialScope,
+    scopeVersion,
+    state.availability.status,
+    state.space,
+    targetEligible,
+    workflow,
+  ]);
   const spaceText = useRegistrySpaceText()(state.spaceDescriptor);
   const publisherText = useRevisionPublisherText();
   const { environments } = useEnvironments();

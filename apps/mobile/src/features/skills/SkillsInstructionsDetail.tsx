@@ -16,10 +16,10 @@ import { useState } from "react";
 import { Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
-import { Button } from "../../components/ui/Button";
 import { ThreadT3InstructionDetail } from "../threads/ThreadT3Instructions";
+import { SkillsActionButton } from "./SkillsControlPrimitives";
 import type { SkillsDetailLeaveGuard } from "./skillsDetailTypes";
-import { formatSkillsError } from "./skillsLabels";
+import { formatSkillsError } from "./skillsReasonLabels";
 
 export function SkillsInstructionsDetail(props: {
   readonly adapter: SkillsManagerAdapter;
@@ -76,10 +76,8 @@ export function SkillsInstructionsDetail(props: {
           </Text>
           {sourceText ? <Text className="text-xs text-foreground-muted">{sourceText}</Text> : null}
         </View>
-        <Button
-          size="compact"
-          tone="secondary"
-          disabled={snapshot.busy}
+        <SkillsActionButton
+          capability={snapshot.controls.openInstructions}
           label={gt("Refresh")}
           onPress={() => void handleRefresh()}
         />
@@ -89,10 +87,8 @@ export function SkillsInstructionsDetail(props: {
           <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
             {error}
           </Text>
-          <Button
-            size="compact"
-            tone="secondary"
-            disabled={snapshot.busy}
+          <SkillsActionButton
+            capability={snapshot.controls.openInstructions}
             label={gt("Retry")}
             onPress={() => void handleRefresh()}
           />

@@ -2,6 +2,7 @@ import type {
   SkillsDetail,
   SkillsManagerAdapter,
   SkillsManagerSnapshot,
+  SkillsPackageTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
@@ -10,20 +11,26 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
-import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
 import { useHardwareBack } from "../../lib/backHandler";
 import { SkillsCheckoutDetail } from "./SkillsCheckoutDetail";
 import { SkillsConnectDetail } from "./SkillsConnectDetail";
 import { SkillsConnectPackageTools } from "./SkillsConnectPackageTools";
+import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { SkillsInstructionsDetail } from "./SkillsInstructionsDetail";
 import { SkillsInventoryDetail } from "./SkillsInventoryDetail";
 import { SkillsLocalDetail } from "./SkillsLocalDetail";
 import { SkillsLocalPackageTools } from "./SkillsLocalPackageTools";
 import { SkillsPinsDetail } from "./SkillsPinsDetail";
 import { SkillsPublishReviewDetail, SkillsPullReviewDetail } from "./SkillsReviewDetail";
-import type { SkillsDetailLeaveGuard, SkillsMutationReceipt } from "./skillsDetailTypes";
-import { formatSkillsError, pinScopeLabel, type GtFn } from "./skillsLabels";
+import type { SkillsDetailLeaveGuard } from "./skillsDetailTypes";
+import {
+  detailOperationLabel,
+  detailStatusBannerText,
+  pinScopeLabel,
+  type GtFn,
+} from "./skillsLabels";
+import { formatSkillsError } from "./skillsReasonLabels";
 
 function detailTitle(detail: SkillsDetail, gt: GtFn): string {
   switch (detail.kind) {
@@ -32,7 +39,7 @@ function detailTitle(detail: SkillsDetail, gt: GtFn): string {
     case "error":
       return gt("Unavailable");
     case "inventory":
-      return detail.row.name;
+      return detail.copyIdentity.name;
     case "pins":
       return pinScopeLabel(detail.scope, detail.driver, gt);
     case "connect":
@@ -52,11 +59,19 @@ function detailTitle(detail: SkillsDetail, gt: GtFn): string {
   }
 }
 
-function detailIdentityKey(detail: SkillsDetail | null, packageTools: boolean): string | null {
-  if (detail === null) return packageTools ? "package-tools" : null;
+function detailIdentityKey(
+  detail: SkillsDetail | null,
+  toolsTarget: SkillsPackageTarget | null,
+): string | null {
+  if (detail === null) {
+    if (!toolsTarget) return null;
+    return toolsTarget.kind === "local"
+      ? `tools:local:${toolsTarget.ref?.revisionId ?? ""}`
+      : `tools:connect:${toolsTarget.scope ?? "account"}:${toolsTarget.packageId ?? ""}`;
+  }
   switch (detail.kind) {
     case "inventory":
-      return `inventory:${detail.row.id}:${detail.binding?.revision ?? ""}`;
+      return `inventory:${detail.copyIdentity.copyId}`;
     case "pins":
       return `pins:${detail.scope}:${detail.driver ?? ""}`;
     case "connect":
@@ -68,7 +83,7 @@ function detailIdentityKey(detail: SkillsDetail | null, packageTools: boolean): 
     case "checkout":
       return `checkout:${detail.registered ? "reg" : "wt"}:${detail.path}`;
     case "package":
-      return `package:${detail.target.kind}:${detail.target.kind === "connect" ? `${detail.target.source.scope}:${detail.target.packageId ?? ""}` : (detail.target.ref?.revisionId ?? "")}`;
+      return `package:${detail.target.kind}:${detail.target.kind === "connect" ? `${detail.target.scope ?? "account"}:${detail.target.packageId ?? ""}` : (detail.target.ref?.revisionId ?? "")}`;
     case "pull":
     case "publish":
       return `${detail.kind}:${detail.review.reviewId}`;
@@ -81,16 +96,14 @@ export function SkillsDetailSheet(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly onOpenLabs?: (() => void) | undefined;
-  readonly onReceipt: (receipt: SkillsMutationReceipt) => void;
-  readonly onRetryError?: (() => void) | undefined;
 }) {
-  const { adapter, snapshot, onOpenLabs, onReceipt, onRetryError } = props;
+  const { adapter, snapshot, onOpenLabs } = props;
   const detail = snapshot.detail;
-  const open = detail !== null || snapshot.packageTools;
+  const open = detail !== null || snapshot.toolsTarget !== null;
   const gt = useGT();
   const insets = useSafeAreaInsets();
 
-  const rawKey = detailIdentityKey(detail, snapshot.packageTools);
+  const rawKey = detailIdentityKey(detail, snapshot.toolsTarget);
   const [slot, setSlot] = useState<{ readonly key: string | null; readonly seq: number }>({
     key: rawKey,
     seq: 0,
@@ -107,7 +120,7 @@ export function SkillsDetailSheet(props: {
     guardEntry !== null && guardEntry.instanceKey === instanceKey ? guardEntry.guard : null;
 
   const hasUnderlyingPackageTools =
-    snapshot.packageTools && detail !== null && detail.kind !== "package";
+    snapshot.toolsTarget !== null && detail !== null && detail.kind !== "package";
   const effectiveGuard: SkillsDetailLeaveGuard | null =
     childGuard ??
     (hasUnderlyingPackageTools
@@ -143,33 +156,25 @@ export function SkillsDetailSheet(props: {
     if (effectiveGuard?.kind === "dirty") {
       const askedIdentity = effectiveGuard.identity;
       const onDiscard = effectiveGuard.onDiscard;
+      const clearPending = () => {
+        confirmPendingRef.current = false;
+      };
       confirmPendingRef.current = true;
       Alert.alert(
         effectiveGuard.title,
         effectiveGuard.message,
         [
-          {
-            text: gt("Keep editing"),
-            style: "cancel",
-            onPress: () => {
-              confirmPendingRef.current = false;
-            },
-          },
+          { text: gt("Keep editing"), style: "cancel", onPress: clearPending },
           {
             text: gt("Discard"),
             style: "destructive",
             onPress: () => {
-              confirmPendingRef.current = false;
+              clearPending();
               if (currentKeyRef.current === askedIdentity) onDiscard();
             },
           },
         ],
-        {
-          cancelable: true,
-          onDismiss: () => {
-            confirmPendingRef.current = false;
-          },
-        },
+        { cancelable: true, onDismiss: clearPending },
       );
       return;
     }
@@ -193,10 +198,12 @@ export function SkillsDetailSheet(props: {
       guard === null ? (prev?.instanceKey === instanceKey ? null : prev) : { instanceKey, guard },
     );
   };
-  const showLocalTools =
-    detail === null
-      ? snapshot.tab !== "connect"
-      : detail.kind === "package" && detail.target.kind === "local";
+  const resolvedToolsTarget = detail?.kind === "package" ? detail.target : snapshot.toolsTarget;
+  const showLocalTools = resolvedToolsTarget?.kind === "local";
+  const nonInventoryStatusBanner =
+    detail && detail.kind !== "inventory"
+      ? detailStatusBannerText(snapshot.detailStatus, undefined, gt)
+      : null;
 
   return (
     <Sheet
@@ -215,6 +222,20 @@ export function SkillsDetailSheet(props: {
         contentContainerClassName="gap-3.5 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 20) + 20 }}
       >
+        {snapshot.suspended ? (
+          <View className="rounded-xl border border-border bg-card px-3 py-2">
+            <Text className="text-xs text-foreground-muted">
+              {gt("Paused while this screen is in the background.")}
+            </Text>
+          </View>
+        ) : null}
+        {nonInventoryStatusBanner ? (
+          <View className="rounded-xl border border-border bg-card px-3 py-2">
+            <Text accessibilityRole="alert" className="text-xs text-warning-foreground">
+              {nonInventoryStatusBanner}
+            </Text>
+          </View>
+        ) : null}
         {detail === null || detail.kind === "package" ? (
           showLocalTools ? (
             <SkillsLocalPackageTools
@@ -238,20 +259,23 @@ export function SkillsDetailSheet(props: {
           </View>
         ) : detail.kind === "error" ? (
           <View className="gap-3">
+            <Text className="text-xs font-t3-medium text-foreground-muted">
+              {detailOperationLabel(detail.operation, gt)}
+            </Text>
             <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
               {formatSkillsError(detail.reason, gt)}
             </Text>
             <View className="flex-row flex-wrap gap-2">
-              {onRetryError ? (
-                <Button
-                  size="compact"
-                  tone="secondary"
-                  disabled={snapshot.busy}
-                  label={gt("Retry")}
-                  onPress={onRetryError}
-                />
-              ) : null}
-              <Button size="compact" tone="secondary" label={gt("Close")} onPress={close} />
+              <SkillsActionButton
+                capability={snapshot.controls.retryDetail}
+                label={gt("Retry")}
+                onPress={() => void adapter.retryDetail()}
+              />
+              <SkillsActionButton
+                capability={snapshot.controls.closeDetail}
+                label={gt("Close")}
+                onPress={close}
+              />
             </View>
           </View>
         ) : detail.kind === "inventory" ? (
@@ -262,7 +286,6 @@ export function SkillsDetailSheet(props: {
             detail={detail}
             identity={instanceKey}
             onLeaveGuardChange={setChildGuard}
-            onReceipt={onReceipt}
             onCloseAfterDiscard={close}
           />
         ) : detail.kind === "pins" ? (

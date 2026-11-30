@@ -1,9 +1,9 @@
 import type {
   SkillsDetail,
+  SkillsDraftTarget,
   SkillsManagerAdapter,
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
-import type { ProviderDriverKind } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { Alert, View } from "react-native";
@@ -11,15 +11,19 @@ import { Alert, View } from "react-native";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
-import type { SkillsDetailLeaveGuard, SkillsMutationReceipt } from "./skillsDetailTypes";
+import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
+import type { SkillsDetailLeaveGuard } from "./skillsDetailTypes";
 import {
   badgeLabel,
+  copyIdentitySummary,
   deliveryChannelLabel,
+  detailStatusBannerText,
   disabledReasonLabel,
   fileReadStatusLabel,
-  formatSkillsError,
   observationResolutionLabel,
+  pinTargetLabel,
 } from "./skillsLabels";
+import { formatSkillsError } from "./skillsReasonLabels";
 
 export function SkillsInventoryDetail(props: {
   readonly adapter: SkillsManagerAdapter;
@@ -27,42 +31,38 @@ export function SkillsInventoryDetail(props: {
   readonly detail: Extract<SkillsDetail, { readonly kind: "inventory" }>;
   readonly identity: string;
   readonly onLeaveGuardChange: (guard: SkillsDetailLeaveGuard | null) => void;
-  readonly onReceipt: (receipt: SkillsMutationReceipt) => void;
   readonly onCloseAfterDiscard: () => void;
 }) {
-  const {
-    adapter,
-    snapshot,
-    detail,
-    identity,
-    onLeaveGuardChange,
-    onReceipt,
-    onCloseAfterDiscard,
-  } = props;
+  const { adapter, snapshot, detail, identity, onLeaveGuardChange, onCloseAfterDiscard } = props;
   const gt = useGT();
-  const originalContent = detail.content ?? "";
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(originalContent);
-  const [submitting, setSubmitting] = useState<"save" | "delete" | null>(null);
+  const [baseContent, setBaseContent] = useState(detail.content ?? "");
+  const [draft, setDraft] = useState(detail.content ?? "");
+  const [draftTarget, setDraftTarget] = useState<SkillsDraftTarget | null>(null);
+  const [submitting, setSubmitting] = useState<"save" | "delete" | "reread" | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const busy = snapshot.busy || submitting !== null;
-  const canSave = snapshot.permissions.saveFile && !busy;
-  const canDelete = snapshot.permissions.deleteFile && !busy;
-  const saveHint = !detail.binding
-    ? gt("This skill is read-only or has no editable file binding.")
-    : !snapshot.permissions.saveFile
-      ? gt("Filesystem write permission is required to edit this file.")
-      : undefined;
-  const deleteHint = !detail.binding
-    ? gt("This skill cannot be deleted here.")
-    : !snapshot.permissions.deleteFile
-      ? gt("Filesystem write permission is required to delete this file.")
-      : undefined;
+  const saveCap = snapshot.controls.saveFile;
+  const deleteCap = snapshot.controls.deleteFile;
+  const rereadCap = detail.reread ?? snapshot.controls.rereadFile;
+  const statusBanner = detailStatusBannerText(snapshot.detailStatus, detail.saveError, gt);
+  const targetDrifted = editing && draftTarget !== null && draftTarget.id !== snapshot.target.id;
+  const diskDiffersFromBase =
+    editing &&
+    detail.content !== null &&
+    detail.content !== baseContent &&
+    detail.content !== draft;
 
-  const updateEditGuard = (nextEditing: boolean, nextDraft: string) => {
-    if (!nextEditing || nextDraft === originalContent) {
+  const clearEditState = () => {
+    setEditing(false);
+    setDraft(detail.content ?? "");
+    setDraftTarget(null);
+    onLeaveGuardChange(null);
+  };
+
+  const updateEditGuard = (nextEditing: boolean, nextDraft: string, nextBase: string) => {
+    if (!nextEditing || nextDraft === nextBase) {
       onLeaveGuardChange(null);
       return;
     }
@@ -72,9 +72,7 @@ export function SkillsInventoryDetail(props: {
       title: gt("Discard unsaved changes?"),
       message: gt("Your edits to this skill have not been saved."),
       onDiscard: () => {
-        setEditing(false);
-        setDraft(originalContent);
-        onLeaveGuardChange(null);
+        clearEditState();
         onCloseAfterDiscard();
       },
     });
@@ -84,101 +82,63 @@ export function SkillsInventoryDetail(props: {
     setError(null);
     setSubmitting("save");
     onLeaveGuardChange({ kind: "in-flight" });
-    const res = await adapter.saveFile(draft);
+    const res = await adapter.saveFile(draft, draftTarget?.id ?? snapshot.target.id);
     setSubmitting(null);
-    if (res.ok) {
-      setEditing(false);
-      onLeaveGuardChange(null);
-      onReceipt({
-        tone: "info",
-        message: gt("Saved {name}.", { name: detail.row.name }),
-      });
-    } else {
-      updateEditGuard(true, draft);
+    if (!res.ok) {
+      updateEditGuard(true, draft, baseContent);
       setError(formatSkillsError(res.error, gt));
+      return;
     }
+    setEditing(false);
+    setBaseContent(draft);
+    setDraftTarget(null);
+    onLeaveGuardChange(null);
+  };
+
+  const handleReread = async () => {
+    setError(null);
+    setSubmitting("reread");
+    const res = await adapter.rereadFile();
+    setSubmitting(null);
+    if (!res.ok) setError(formatSkillsError(res.error, gt));
   };
 
   const handleCancelEdit = () => {
     if (submitting !== null) return;
-    if (draft === originalContent) {
-      setEditing(false);
-      onLeaveGuardChange(null);
-      return;
-    }
+    if (draft === baseContent) return clearEditState();
     Alert.alert(
       gt("Discard unsaved changes?"),
       gt("Your edits to this skill have not been saved."),
       [
         { text: gt("Keep editing"), style: "cancel" },
-        {
-          text: gt("Discard"),
-          style: "destructive",
-          onPress: () => {
-            setEditing(false);
-            setDraft(originalContent);
-            onLeaveGuardChange(null);
-          },
-        },
+        { text: gt("Discard"), style: "destructive", onPress: clearEditState },
       ],
     );
   };
 
-  const handleDelete = async (driver?: ProviderDriverKind) => {
+  const handleDelete = async () => {
     setError(null);
     setSubmitting("delete");
     onLeaveGuardChange({ kind: "in-flight" });
-    const res = await adapter.deleteFile(driver);
+    const res = await adapter.deleteFile();
     setSubmitting(null);
     setConfirmDelete(false);
     onLeaveGuardChange(null);
-    if (!res.ok) {
-      setError(formatSkillsError(res.error, gt));
-      return;
-    }
-    const { deleted, remaining, pinError } = res.value;
-    if (!deleted) {
-      onReceipt({
-        tone: "warning",
-        message: gt("{name} was not deleted.", { name: detail.row.name }),
-      });
-      return;
-    }
-    if (pinError) {
-      onReceipt({
-        tone: "warning",
-        message: gt("Deleted file on disk, but pins were not updated ({reason}).", {
-          reason: formatSkillsError(pinError, gt),
-        }),
-      });
-      return;
-    }
-    if (remaining === "some") {
-      onReceipt({
-        tone: "info",
-        message: gt("Deleted {name}. Pin kept because another copy remains.", {
-          name: detail.row.name,
-        }),
-      });
-      return;
-    }
-    if (remaining === "unknown") {
-      onReceipt({
-        tone: "warning",
-        message: gt("Deleted {name}. Pin kept because remaining copies could not be confirmed.", {
-          name: detail.row.name,
-        }),
-      });
-      return;
-    }
-    onReceipt({
-      tone: "info",
-      message: gt("Deleted {name}.", { name: detail.row.name }),
-    });
+    if (!res.ok) setError(formatSkillsError(res.error, gt));
   };
 
   return (
     <View className="gap-3">
+      <View className="gap-1">
+        <Text className="text-xs font-t3-medium text-foreground-muted">
+          {copyIdentitySummary(detail.copyIdentity, gt)}
+        </Text>
+        {detail.displayPath ? (
+          <Text selectable className="font-mono text-xs text-foreground-muted">
+            {detail.displayPath}
+          </Text>
+        ) : null}
+      </View>
       <View className="flex-row flex-wrap gap-1.5">
         {detail.row.badges.map((badge) => (
           <View key={badge} className="rounded-full bg-secondary px-2.5 py-0.5">
@@ -186,6 +146,26 @@ export function SkillsInventoryDetail(props: {
           </View>
         ))}
       </View>
+      {statusBanner ? (
+        <View className="gap-2 rounded-xl border border-border bg-card p-3">
+          <Text accessibilityRole="alert" className="text-xs text-warning-foreground">
+            {statusBanner}
+          </Text>
+          <SkillsActionButton
+            hideWhenNotApplicable
+            capability={rereadCap}
+            label={submitting === "reread" ? gt("Reloading…") : gt("Reload copy")}
+            onPress={() => void handleReread()}
+          />
+        </View>
+      ) : null}
+      {targetDrifted ? (
+        <Text accessibilityRole="alert" className="text-xs text-warning-foreground">
+          {gt("Active target moved from {origin}. Saving keeps your draft bound to it.", {
+            origin: draftTarget.environmentLabel,
+          })}
+        </Text>
+      ) : null}
       {detail.truncated ? (
         <Text accessibilityRole="alert" className="text-xs text-warning-foreground">
           {gt("Preview truncated at 128 KiB. Editing is disabled.")}
@@ -200,7 +180,11 @@ export function SkillsInventoryDetail(props: {
         <View className="flex-row items-center gap-2 rounded-xl border border-border bg-card px-3 py-2">
           <AppActivityIndicator />
           <Text accessibilityLiveRegion="polite" className="text-xs text-foreground-muted">
-            {submitting === "save" ? gt("Saving skill file…") : gt("Deleting skill file…")}
+            {submitting === "save"
+              ? gt("Saving skill file…")
+              : submitting === "delete"
+                ? gt("Deleting skill file…")
+                : gt("Reloading skill file…")}
           </Text>
         </View>
       ) : null}
@@ -208,6 +192,19 @@ export function SkillsInventoryDetail(props: {
         <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
           {error}
         </Text>
+      ) : null}
+      {snapshot.filePins.length > 0 ? (
+        <View className="gap-1 rounded-xl border border-border bg-card px-3 py-2">
+          {snapshot.filePins.map((pin) => (
+            <SkillsCapabilitySwitch
+              key={pin.key}
+              capability={pin.toggle}
+              label={gt("Pin {key}", { key: pin.key })}
+              value={pin.pinned}
+              onValueChange={() => void adapter.togglePin(detail.row.ref, pin.key)}
+            />
+          ))}
+        </View>
       ) : null}
       {detail.observations?.length ? (
         <View className="gap-2 rounded-xl border border-border bg-card p-3">
@@ -241,26 +238,38 @@ export function SkillsInventoryDetail(props: {
             editable={submitting === null}
             value={draft}
             onChangeText={(next) => {
+              if (!draftTarget) setDraftTarget(snapshot.target);
               setDraft(next);
-              updateEditGuard(true, next);
+              updateEditGuard(true, next, baseContent);
             }}
             autoCapitalize="none"
             autoCorrect={false}
             className="min-h-40 font-mono text-xs"
           />
-          <View className="flex-row flex-wrap gap-2">
+          {diskDiffersFromBase ? (
             <Button
               size="compact"
+              tone="secondary"
+              label={gt("Use reloaded copy")}
+              onPress={() => {
+                const reloaded = detail.content ?? "";
+                setBaseContent(reloaded);
+                setDraft(reloaded);
+                onLeaveGuardChange(null);
+              }}
+            />
+          ) : null}
+          <View className="flex-row flex-wrap gap-2">
+            <SkillsActionButton
+              capability={saveCap}
               tone="primary"
-              disabled={!canSave}
-              accessibilityHint={saveHint}
               label={submitting === "save" ? gt("Saving…") : gt("Save")}
               onPress={() => void handleSave()}
             />
             <Button
               size="compact"
               tone="text"
-              disabled={busy}
+              disabled={submitting !== null}
               label={gt("Cancel")}
               onPress={handleCancelEdit}
             />
@@ -278,55 +287,61 @@ export function SkillsInventoryDetail(props: {
         </Text>
       )}
       {!editing ? (
-        <View className="flex-row flex-wrap gap-2">
-          <Button
-            size="compact"
-            tone="secondary"
-            disabled={!canSave}
-            accessibilityHint={saveHint}
-            label={gt("Edit")}
-            onPress={() => {
-              setDraft(originalContent);
-              setEditing(true);
-              onLeaveGuardChange(null);
-            }}
-          />
+        <View className="gap-2">
           {confirmDelete ? (
-            <>
-              <Button
-                size="compact"
-                tone="danger"
-                disabled={!canDelete}
-                accessibilityHint={deleteHint}
-                label={gt("Confirm delete")}
-                onPress={() =>
-                  void handleDelete(
-                    snapshot.tab === "project" &&
-                      snapshot.launch.project !== null &&
-                      snapshot.permissions.getProjectHarnessPins &&
-                      snapshot.permissions.setProjectHarnessPins
-                      ? detail.observations?.[0]?.driver
-                      : undefined,
-                  )
-                }
-              />
-              <Button
-                size="compact"
-                tone="text"
-                disabled={busy}
-                label={gt("Cancel")}
-                onPress={() => setConfirmDelete(false)}
-              />
-            </>
+            <View className="gap-2 rounded-xl border border-border bg-card p-3">
+              <Text className="text-xs font-t3-medium text-foreground">
+                {gt("Delete {name}?", { name: detail.copyIdentity.name })}
+              </Text>
+              {detail.displayPath ? (
+                <Text selectable className="font-mono text-xs text-foreground-muted">
+                  {detail.displayPath}
+                </Text>
+              ) : null}
+              <Text className="text-xs text-foreground-muted">
+                {detail.cleanupTarget
+                  ? gt("If no other copy remains, also unpins from {scope}.", {
+                      scope: pinTargetLabel(detail.cleanupTarget, gt),
+                    })
+                  : gt("Removes the file on disk without changing pins.")}
+              </Text>
+              <View className="flex-row flex-wrap gap-2">
+                <SkillsActionButton
+                  capability={deleteCap}
+                  tone="danger"
+                  label={gt("Confirm delete")}
+                  onPress={() => void handleDelete()}
+                />
+                <Button
+                  size="compact"
+                  tone="text"
+                  disabled={submitting !== null}
+                  label={gt("Cancel")}
+                  onPress={() => setConfirmDelete(false)}
+                />
+              </View>
+            </View>
           ) : (
-            <Button
-              size="compact"
-              tone="danger"
-              disabled={!canDelete}
-              accessibilityHint={deleteHint}
-              label={gt("Delete")}
-              onPress={() => setConfirmDelete(true)}
-            />
+            <View className="flex-row flex-wrap gap-2">
+              <SkillsActionButton
+                capability={saveCap}
+                label={gt("Edit")}
+                onPress={() => {
+                  const current = detail.content ?? "";
+                  setBaseContent(current);
+                  setDraft(current);
+                  setDraftTarget(snapshot.target);
+                  setEditing(true);
+                  onLeaveGuardChange(null);
+                }}
+              />
+              <SkillsActionButton
+                capability={deleteCap}
+                tone="danger"
+                label={gt("Delete")}
+                onPress={() => setConfirmDelete(true)}
+              />
+            </View>
           )}
         </View>
       ) : null}
