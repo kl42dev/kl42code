@@ -310,6 +310,10 @@ const make = Effect.gen(function* () {
     const runStagedCreate = <A>(run: () => Promise<A>) =>
       runStaging(run, (code) => (code === "EEXIST" ? "unsafe-path" : undefined));
 
+    const conflictOnAccess = (code: string | undefined) =>
+      code === "EACCES" || code === "EPERM" ? ("cache-conflict" as const) : undefined;
+    const runVerify = <A>(run: () => Promise<A>) => runStaging(run, conflictOnAccess);
+
     const verifyTree = Effect.fnUntraced(function* (target: HeldDirectory, createdHere: boolean) {
       const valid = yield* runStaging(
         () =>
@@ -321,7 +325,7 @@ const make = Effect.gen(function* () {
             strictDirectories: true,
             maxEntriesPerDirectory: SKILL_MATERIALIZATION_LIMITS.maxFiles,
           }),
-        (code) => (code === "ENOENT" ? "cache-conflict" : undefined),
+        (code) => (code === "ENOENT" ? "cache-conflict" : conflictOnAccess(code)),
       );
       if (!valid) return yield* fail(ref, "cache-conflict");
     });
@@ -345,7 +349,7 @@ const make = Effect.gen(function* () {
       if (!renamed) {
         yield* runStaging(() => tree.discard());
         if (
-          !isExpectedReceipt(yield* runStaging(() => tree.readSmallFile(revisionDir, receiptName)))
+          !isExpectedReceipt(yield* runVerify(() => tree.readSmallFile(revisionDir, receiptName)))
         ) {
           return yield* fail(ref, "cache-conflict");
         }
@@ -357,11 +361,8 @@ const make = Effect.gen(function* () {
       revisionDir: HeldDirectory,
       directory: string,
     ) {
-      const existing = yield* runStaging(
-        () => tree.openExisting(revisionDir, ref.componentId),
-        (code) => (code === "EACCES" ? "cache-conflict" : undefined),
-      );
-      const receipt = yield* runStaging(() => tree.readSmallFile(revisionDir, receiptName));
+      const existing = yield* runVerify(() => tree.openExisting(revisionDir, ref.componentId));
+      const receipt = yield* runVerify(() => tree.readSmallFile(revisionDir, receiptName));
       if (existing === null) {
         return receipt.status === "missing" ? false : yield* fail(ref, "cache-conflict");
       }
@@ -373,7 +374,7 @@ const make = Effect.gen(function* () {
         yield* runStaging(() => tree.fsyncDirectory(revisionDir));
         yield* writeOrVerifyReceipt(revisionDir, receipt.status !== "missing");
       }
-      yield* runStaging(() => tree.confirmPath(directory, existing));
+      yield* runVerify(() => tree.confirmPath(directory, existing));
       return true;
     });
 

@@ -1179,6 +1179,7 @@ describe("LibraryMaterializer", () => {
     ["orphaned receipt without component dir", (c) => rmDir(c.dir)],
     ["unreadable receipt (0000)", (c) => chmod(c.receipt, 0)],
     ["unreadable published root (0000)", (c) => chmod(c.dir, 0)],
+    ["readable non-searchable published root (0400)", (c) => chmod(c.dir, 0o400)],
     ["unreadable cached SKILL.md (0000)", (c) => chm(c.dir, c.skill, 0)],
     [
       "directory occupying receipt path",
