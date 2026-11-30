@@ -74,6 +74,7 @@ const reactTests = [
   "src/features/threads/SubagentStopButton.test.tsx",
   "src/features/threads/NativeChildWorkSheet.test.tsx",
   "src/features/threads/ThreadDetailScreen.test.tsx",
+  "src/features/threads/ThreadRouteScreen.test.tsx",
   "src/features/threads/AgentTasksSection.test.tsx",
   "src/features/threads/LinkedThreadSheet.test.tsx",
   "src/features/threads/ThreadAgentsSheet.test.tsx",
