@@ -42,6 +42,7 @@ describe("checkoutLockAction", () => {
     [pin({ applies: "environment", status: "absent" }), null],
     [pin({ applies: "none", status: "absent" }), null],
     [pin({ status: "missing" }), "generate"],
+    [pin({ status: "missing", checkoutState: "worktree-missing" }), null],
     [pin({ status: "stale", lockGeneration: 2 }), "regenerate"],
     [pin({ status: "invalid", lockGeneration: 2 }), "regenerate"],
     // An unreadable lock is repaired or removed by hand; the writer refuses it.

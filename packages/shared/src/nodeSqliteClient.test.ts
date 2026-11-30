@@ -22,6 +22,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
 
+import * as HostProcess from "./HostProcess.ts";
 import * as SqliteClient from "./nodeSqliteClient.ts";
 
 const startedWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
@@ -1030,4 +1031,122 @@ it.effect("keeps writes moving while an outside reader pins the WAL, then trims 
       assert.deepEqual(yield* sql`SELECT COUNT(*) FROM blobs`.values, [[23]]);
     }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["memory", "file", "worker"] as const)(
+  "durable transactions on the %s writer restore pragmas and serialize ordinary writes",
+  (mode) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const filename = mode === "memory" ? ":memory:" : path.join(directory, "durable.sqlite");
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const durable = SqliteClient.withDurableTransaction(sql);
+        yield* sql`PRAGMA synchronous = NORMAL`;
+        yield* sql`PRAGMA fullfsync = OFF`;
+        yield* sql`CREATE TABLE durable_fixture (value TEXT)`;
+
+        const pragmas = sql<{ synchronous: number; fullfsync: number }>`
+          SELECT (SELECT synchronous FROM pragma_synchronous) AS synchronous,
+            (SELECT fullfsync FROM pragma_fullfsync) AS fullfsync
+        `;
+        const platform = yield* HostProcess.Platform;
+        const ordinarySettings = [{ synchronous: 1, fullfsync: 0 }];
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const queued = yield* Deferred.make<void>();
+        const transaction = yield* durable(
+          Effect.gen(function* () {
+            assert.deepEqual(yield* pragmas, [
+              {
+                synchronous: mode === "memory" ? 1 : 2,
+                fullfsync: mode !== "memory" && platform === "darwin" ? 1 : 0,
+              },
+            ]);
+            yield* durable(sql`INSERT INTO durable_fixture VALUES ('durable')`);
+            yield* sql.withTransaction(sql`INSERT INTO durable_fixture VALUES ('nested ordinary')`);
+            yield* Deferred.succeed(entered, undefined);
+            yield* Deferred.await(release);
+          }),
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(entered);
+        const ordinary = yield* Deferred.succeed(queued, undefined).pipe(
+          Effect.andThen(
+            sql.withTransaction(
+              Effect.gen(function* () {
+                assert.deepEqual(yield* pragmas, ordinarySettings);
+                yield* sql`INSERT INTO durable_fixture VALUES ('ordinary')`;
+              }),
+            ),
+          ),
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(queued);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(transaction);
+        yield* Fiber.join(ordinary);
+
+        const observed =
+          yield* Deferred.make<ReadonlyArray<{ synchronous: number; fullfsync: number }>>();
+        yield* durable(
+          sql.afterCommit(
+            sql.withTransaction(pragmas).pipe(
+              Effect.flatMap((settings) => Deferred.succeed(observed, settings)),
+              Effect.orDie,
+              Effect.asVoid,
+            ),
+          ),
+        );
+        assert.deepEqual(yield* Deferred.await(observed), ordinarySettings);
+
+        const failed = yield* durable(
+          sql`INSERT INTO durable_fixture VALUES ('failed')`.pipe(
+            Effect.andThen(Effect.fail("body failed")),
+          ),
+        ).pipe(Effect.flip);
+        assert.equal(failed, "body failed");
+        const ready = yield* Deferred.make<void>();
+        const interrupted = yield* durable(
+          sql`INSERT INTO durable_fixture VALUES ('interrupted')`.pipe(
+            Effect.andThen(Deferred.succeed(ready, undefined)),
+            Effect.andThen(Effect.never),
+          ),
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(ready);
+        yield* Fiber.interrupt(interrupted);
+        assert.deepEqual(yield* sql.withTransaction(pragmas), ordinarySettings);
+        assert.deepEqual(yield* sql`SELECT value FROM durable_fixture ORDER BY rowid`, [
+          { value: "durable" },
+          { value: "nested ordinary" },
+          { value: "ordinary" },
+        ]);
+
+        const nested = yield* Effect.exit(sql.withTransaction(durable(Effect.void)));
+        assert.isTrue(Exit.isFailure(nested));
+        assert.include(String(nested), "DurableSqliteTransactionError");
+      }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: mode === "worker" })));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("an ordinary file-backed SQLite commit adds no pragma statements", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped();
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`PRAGMA synchronous = NORMAL`;
+      yield* sql`CREATE TABLE ordinary_fixture (id INTEGER)`;
+      using prepare = vi.spyOn(NodeSqlite.DatabaseSync.prototype, "prepare");
+      yield* sql.withTransaction(sql`INSERT INTO ordinary_fixture VALUES (1)`);
+      assert.deepEqual(
+        prepare.mock.calls.map(([statement]) => statement),
+        ["BEGIN IMMEDIATE", "INSERT INTO ordinary_fixture VALUES (1)", "COMMIT"],
+      );
+    }).pipe(
+      Effect.provide(SqliteClient.layer({ filename: path.join(directory, "ordinary.sqlite") })),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -19,7 +19,13 @@ export const supportsLibraryCheckoutLock = (
 export function checkoutLockAction(
   pin: LibraryCheckoutPin | null,
 ): "generate" | "regenerate" | null {
-  if (pin === null || pin.applies !== "repository" || pin.lockGeneration === null) return null;
+  if (
+    pin === null ||
+    pin.checkoutState === "worktree-missing" ||
+    pin.applies !== "repository" ||
+    pin.lockGeneration === null
+  )
+    return null;
   if ((pin.blockedMcp?.length ?? 0) > 0) return null;
   if (pin.status === "missing") return "generate";
   return pin.status === "stale" || pin.status === "invalid" ? "regenerate" : null;

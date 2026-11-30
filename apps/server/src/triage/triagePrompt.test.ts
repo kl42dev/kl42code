@@ -29,31 +29,38 @@ it("launch prompt stays a single argv-safe line naming the prompt file", () => {
 });
 
 it("context file labels the CLI version as the CLI's, not the user's build", () => {
-  const context = buildTriageContext({
-    ...contextInput,
-    entry: { kind: "cli", cliVersion: "0.0.42", launchedAs: "npx t3 triage" },
-    server: "running (pid 42, http://127.0.0.1:3773, version 0.0.43-nightly.20260923.2173)",
-  });
+  const context = buildTriageContext(
+    {
+      ...contextInput,
+      entry: { kind: "cli", cliVersion: "0.0.42", launchedAs: "npx t3 triage" },
+      server: "running (pid 42, http://127.0.0.1:3773, version 0.0.43-nightly.20260923.2173)",
+    },
+    NodePath.posix,
+  );
   assert.notInclude(context, "Installed version");
   assert.notInclude(context, "Release tag");
   assert.include(context, "- Triage CLI version: 0.0.42 (");
   assert.include(context, "version 0.0.43-nightly.20260923.2173");
+  assert.include(context, "/home/u/.t3/userdata/library/undo");
   assert.notInclude(context, "runs inside T3 Code");
 });
 
 it("in-app context warns the agent off its own server and points at the clone in progress", () => {
-  const context = buildTriageContext({
-    ...contextInput,
-    entry: { kind: "app", client: "T3 Code Desktop version 0.1.1 on macos" },
-    server: "running (pid 42, version 0.1.1); this session runs inside it",
-    sourceClone: {
-      _tag: "cloning",
-      directory: "/home/u/.t3/source/abc123",
-      ref: "v0.1.1",
-      commit: "abc123",
-      serverVersion: "0.1.1",
+  const context = buildTriageContext(
+    {
+      ...contextInput,
+      entry: { kind: "app", client: "T3 Code Desktop version 0.1.1 on macos" },
+      server: "running (pid 42, version 0.1.1); this session runs inside it",
+      sourceClone: {
+        _tag: "cloning",
+        directory: "/home/u/.t3/source/abc123",
+        ref: "v0.1.1",
+        commit: "abc123",
+        serverVersion: "0.1.1",
+      },
     },
-  });
+    NodePath.posix,
+  );
   assert.notInclude(context, "Triage CLI version");
   assert.include(context, "- Started from: T3 Code Desktop version 0.1.1 on macos (");
   assert.include(context, "## This session runs inside T3 Code");
@@ -81,3 +88,17 @@ const contextInput = {
     sourceCacheDir: "/home/u/.t3/source",
   },
 } satisfies Omit<TriageContextInput, "entry" | "server">;
+
+it("uses the host path separator for the private undo store", () => {
+  const stateDir = String.raw`C:\Users\fixture\userdata`;
+  const context = buildTriageContext(
+    {
+      ...contextInput,
+      paths: { ...contextInput.paths, stateDir },
+      entry: { kind: "cli", cliVersion: "0.0.42", launchedAs: "t3 triage" },
+      server: "stopped",
+    },
+    NodePath.win32,
+  );
+  assert.include(context, String.raw`C:\Users\fixture\userdata\library\undo`);
+});

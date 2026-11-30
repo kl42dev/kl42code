@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { LibraryOperationError } from "@t3tools/contracts/libraryRpc";
 import type {
+  LibraryBlockedMcpComponent,
   LibraryComponentId,
   LibraryPackageId,
   LibraryProjectSelection,
@@ -44,7 +45,10 @@ const initial: LibraryProjectSelection = {
   updatedAt: null,
 };
 
-function harness(registry: AtomRegistry.AtomRegistry) {
+function harness(
+  registry: AtomRegistry.AtomRegistry,
+  blockedMcp?: readonly LibraryBlockedMcpComponent[],
+) {
   const commands = createLibraryCommands(
     Atom.runtime(Layer.empty as Layer.Layer<EnvironmentRegistry>),
   );
@@ -100,6 +104,7 @@ function harness(registry: AtomRegistry.AtomRegistry) {
           locked: [],
           changes: [],
           conflicts: [],
+          ...(blockedMcp === undefined ? {} : { blockedMcp }),
         }),
       ),
       commitSelection: fake(commands.commitSelection, ({ entries, expectedGeneration }) => {
@@ -192,6 +197,25 @@ describe("Library workflow", () => {
       await workflow.commit();
       workflow.revert();
       expect(workflow.getSnapshot().entries).toEqual([otherEntry]);
+    } finally {
+      registry.dispose();
+    }
+  });
+  it("leaves a blocked MCP selection in review without sending a commit", async () => {
+    const registry = AtomRegistry.make();
+    try {
+      const blocked = {
+        packageId: summary.packageId,
+        revisionId: summary.revisionId,
+        componentId: "review" as LibraryComponentId,
+        reason: "broker-required" as const,
+      };
+      const { workflow, calls } = harness(registry, [blocked]);
+      await workflow.refresh();
+      await workflow.preview();
+      await workflow.commit();
+      expect(workflow.getSnapshot().review?.preview.blockedMcp).toEqual([blocked]);
+      expect(calls.some(({ method }) => method === "library:commitSelection")).toBe(false);
     } finally {
       registry.dispose();
     }
