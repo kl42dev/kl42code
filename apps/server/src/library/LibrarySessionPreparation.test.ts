@@ -585,6 +585,11 @@ describe("LibrarySessionPreparation", () => {
             ],
           },
         });
+        expect(checkoutError.message).toContain("acme.broker-session/broker-stdio");
+        expect(checkoutError.message).toContain("acme.broker-session/remote-http");
+        expect(checkoutError.message).toContain("t3.json");
+        expect(checkoutError.message).toContain("t3.library.lock.json");
+        expect(checkoutError.message).not.toContain(checkout);
         expect(yield* fileSystem.exists(projRoot)).toBe(false);
 
         // 2. Pre-existing saved selection (cwd === null) referencing broker MCPs fails without staging.
@@ -601,6 +606,9 @@ describe("LibrarySessionPreparation", () => {
           stage: "selection",
           cause: { _tag: "LibrarySelectionConflictError" },
         });
+        expect(savedError.message).toContain("acme.broker-session/broker-stdio");
+        expect(savedError.message).toContain("Local Library");
+        expect(savedError.message).not.toContain("t3.library.lock.json");
         expect(yield* fileSystem.exists(projRoot)).toBe(false);
 
         // 3. Opened-handle re-verification blocks before projection even if selection resolution bypassed admission.

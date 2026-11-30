@@ -214,6 +214,7 @@ const make = Effect.gen(function* () {
   const resolveDeclared = Effect.fn("LibraryCheckoutSelection.resolveDeclared")(function* (
     projectId: ProjectId,
     entries: ReadonlyArray<LibrarySelectionEntry>,
+    selectionSource?: "repository" | "environment",
   ) {
     const resolved = yield* library.resolveSelectionEntries({ entries });
     if (resolved.conflicts.length > 0 || resolved.blockedMcp.length > 0) {
@@ -221,6 +222,7 @@ const make = Effect.gen(function* () {
         projectId,
         conflicts: resolved.conflicts,
         ...(resolved.blockedMcp.length > 0 ? { blockedMcp: resolved.blockedMcp } : {}),
+        ...(selectionSource === undefined ? {} : { selectionSource }),
       });
     }
     return resolved.locked;
@@ -246,7 +248,7 @@ const make = Effect.gen(function* () {
     if (selectionDigest(selection) !== body.selectionDigest) {
       return yield* lockError("lock-stale");
     }
-    const locked = yield* resolveDeclared(projectId, selection);
+    const locked = yield* resolveDeclared(projectId, selection, "repository");
     if (!sameLock(locked, body.locked)) return yield* lockError("lock-mismatch");
     return { source: "repository", generation: body.generation, digest, locked } as const;
   });
@@ -272,7 +274,7 @@ const make = Effect.gen(function* () {
     const saved = yield* library.getProjectSelection({ projectId });
     if (saved.entries.length === 0) return { source: "none" };
     if (declared.kind === "unparsable") return yield* lockError("declaration-invalid");
-    const locked = yield* resolveDeclared(projectId, saved.entries);
+    const locked = yield* resolveDeclared(projectId, saved.entries, "environment");
     return { source: "environment", generation: saved.generation, locked };
   });
 

@@ -901,6 +901,7 @@ const make = Effect.gen(function* () {
         projectId,
         conflicts: resolved.conflicts,
         ...(resolved.blockedMcp.length > 0 ? { blockedMcp: resolved.blockedMcp } : {}),
+        selectionSource: "environment",
       });
     }
     return { projectId, generation: saved.generation, locked: resolved.locked };
@@ -938,6 +939,7 @@ const make = Effect.gen(function* () {
         projectId,
         conflicts: resolved.conflicts,
         ...(resolved.blockedMcp.length > 0 ? { blockedMcp: resolved.blockedMcp } : {}),
+        selectionSource: "environment",
       });
     }
     const next: LibraryProjectSelection = {

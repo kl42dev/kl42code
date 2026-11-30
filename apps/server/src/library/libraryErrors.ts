@@ -184,6 +184,7 @@ export class LibrarySelectionConflictError extends Schema.TaggedError<LibrarySel
     projectId: ProjectId,
     conflicts: Schema.Array(LibrarySelectionConflict),
     blockedMcp: Schema.optionalKey(Schema.Array(LibraryBlockedMcpComponent)),
+    selectionSource: Schema.optionalKey(Schema.Literals(["repository", "environment"])),
   },
 ) {
   override get message(): string {
