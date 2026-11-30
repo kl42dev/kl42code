@@ -57,6 +57,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
+import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
@@ -4160,6 +4161,57 @@ describe("ThreadTaskStopService integration", () => {
           assert.lengthOf(fake.offered, 0);
         }).pipe(Effect.provide(makeIntegrationHarness({ exactAdapter: fake.adapter })));
       }),
+  );
+
+  it.effect("retakes an exact Tasks cut when a rescue commit advances the reader", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-exact-rescue-recut-" });
+      const databaseLayer = SqlitePersistence.layerFromPath(
+        path.join(directory, "state.sqlite"),
+      ).pipe(Layer.provide(NodeServices.layer));
+      const fake = makeExactWorkAdapter(instanceId);
+      yield* Effect.gen(function* () {
+        const { gate, owner, tasks, work } = yield* openExactAction(fake, "rescue-recut");
+        const input = { owner, authority: defaultAuthority, actions: gate };
+        const before = yield* tasks.readSnapshot(input);
+        assert(before.stopAll);
+        const sink = yield* EventSink.EventSinkV2;
+        const reader = yield* sink.openTasksInvalidationReader({ threadIds: [owner.threadId] });
+        const beforePosition = reader.position();
+        const readingExact = yield* Deferred.make<void>();
+        const writer = yield* Deferred.await(readingExact).pipe(
+          Effect.andThen(reserveRescueForExactWork(work)),
+          Effect.forkScoped,
+        );
+        let exactReads = 0;
+        const ready = yield* tasks.subscribe(input).pipe(
+          Stream.filter((frame) => frame.kind === "ready"),
+          Stream.runHead,
+          Effect.provideService(Statement.CurrentTransformer, (statement) =>
+            statement
+              .compile()[0]
+              .includes("JOIN orchestration_v2_projection_provider_session_bindings AS binding") &&
+            exactReads++ === 0
+              ? Deferred.succeed(readingExact, undefined).pipe(
+                  Effect.andThen(Fiber.join(writer)),
+                  Effect.orDie,
+                  Effect.as(statement),
+                )
+              : Effect.succeed(statement),
+          ),
+        );
+        assert.equal(reader.position(), beforePosition + 1);
+        assert.equal(exactReads, 2);
+        const after = yield* tasks.readSnapshot(input);
+        assert(after.stopAll);
+        assert.notEqual(after.stopAll.actionSetStamp, before.stopAll.actionSetStamp);
+        assert.deepEqual(Option.getOrThrow(ready).stopAll, after.stopAll);
+      }).pipe(
+        Effect.provide(makeIntegrationHarness({ exactAdapter: fake.adapter, databaseLayer })),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect.each([

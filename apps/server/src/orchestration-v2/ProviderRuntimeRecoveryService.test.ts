@@ -11,6 +11,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  ThreadTaskRequestId,
   TurnItemId,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
@@ -25,6 +26,7 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
+import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { BUILT_IN_DRIVERS } from "../provider/builtInDrivers.ts";
 
@@ -1752,6 +1754,10 @@ it.effect(
     const now = DateTime.makeUnsafe("2026-08-13T00:00:00.000Z");
     const committed: Array<Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0]> = [];
     const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
+    const order: string[] = [];
+    const excludeStopTargets = [
+      { operationId: ThreadTaskRequestId.make("00000000-0000-4000-8000-000000000801"), ordinal: 0 },
+    ];
     const projection = {
       thread: {
         id: threadId,
@@ -1841,8 +1847,20 @@ it.effect(
         Layer.mergeAll(
           Layer.mock(ContextRescueService.ContextRescueService)({
             hasPendingWork: () => false,
-            recover: () => Effect.succeed(new Set([runId])),
+            recover: () =>
+              Effect.sync(() => {
+                order.push("rescue");
+                return new Set([runId]);
+              }),
             getDelivery: () => Effect.undefined,
+          }),
+          Layer.mock(ThreadTaskStopStore)({
+            reconcileAfterProcessLoss: (input) =>
+              Effect.sync(() => {
+                expect(input).toEqual({ excludeTargets: excludeStopTargets });
+                order.push("tasks");
+                return { settledUnissued: 0, markedLost: 0, requeued: 0 };
+              }),
           }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
@@ -1872,7 +1890,10 @@ it.effect(
       ),
     );
     return Effect.gen(function* () {
-      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup", {
+        excludeStopTargets,
+      });
+      expect(order).toEqual(["rescue", "tasks"]);
       const events = committed.flatMap((c) => c.events);
       const effects = [...committed.flatMap((c) => c.effects ?? []), ...resends];
       expect(
