@@ -268,7 +268,7 @@ export function createSkillsActions(
     name: "importRevision" | "previewExport",
     load: () => Promise<Detail<"pull" | "publish">>,
   ) {
-    if (!read().visible) return Promise.resolve(denied);
+    if (!read().visible || busy) return Promise.resolve(denied);
     return open(owners, async (signal, p) => {
       if (!(await auth.awaitDestination(name, id, signal))) throw denied;
       const before = auth.value(id).authorization;
@@ -795,13 +795,8 @@ export function createSkillsActions(
       packageTools = tools;
     },
     portable(id: SkillsView["context"]["environmentId"]) {
-      return auth.allows(
-        detail()?.kind === "pull" || active?.detail.kind === "pull"
-          ? "importRevision"
-          : "exportRevision",
-        undefined,
-        id,
-      );
+      const kind = active?.detail.kind ?? detail()?.kind;
+      return auth.allows(kind === "pull" ? "importRevision" : "exportRevision", undefined, id);
     },
     snapshot() {
       const p = detail();
