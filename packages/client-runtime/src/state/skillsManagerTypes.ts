@@ -404,8 +404,15 @@ export type SkillsFileReceipt = (
 
 export interface SkillsCreationOption {
   readonly root: string | null;
+  readonly pathPrecision: SkillsCreationPathPrecision | null;
   readonly create: SkillsCapability;
 }
+export type SkillsCreationPathPrecision =
+  | "exact"
+  | "home-relative"
+  | "host-override"
+  | "windows-home"
+  | "server-relative";
 
 export type SkillsSelectionIntent = "component" | "whole" | "remove-component" | "remove-package";
 export type SkillsSelectedComponents =

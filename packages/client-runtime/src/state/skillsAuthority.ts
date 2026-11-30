@@ -31,6 +31,7 @@ import type { createThreadEnvironmentAtoms } from "./threadCommands.ts";
 import { createEnvironmentSessionAtoms } from "./session.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
 import { runAtomCommand, squashAtomCommandFailure, type AtomCommand } from "./runtime.ts";
+import type { SkillsCreationPathPrecision } from "./skillsManagerTypes.ts";
 export type Server = ReturnType<typeof createServerEnvironmentAtoms>;
 export type Library = ReturnType<typeof createLibraryCommands>;
 export type Commands = Pick<
@@ -76,9 +77,18 @@ export interface CreatableSkillInstance {
   };
 }
 
-type SkillCreationLocation = { readonly root: string };
-const joinSkillPath = (root: string, segment: string) =>
-  joinPath(root, segment, isWindowsAbsolutePath(root) ? "\\" : "/");
+type SkillCreationLocation = {
+  readonly root: string;
+  readonly pathPrecision: SkillsCreationPathPrecision;
+};
+const absolutePath = (root: string, windows: boolean) =>
+  windows ? isWindowsAbsolutePath(root) && !/^[a-z]:$/i.test(root) : root.startsWith("/");
+function joinSkillPath(root: string, segment: string, windows = /^[a-z]:|\\/i.test(root)) {
+  if (windows && /^[a-z]:$/i.test(root)) return root + segment.replaceAll("/", "\\");
+  return windows
+    ? joinPath(root.replaceAll("/", "\\"), segment, "\\")
+    : joinPath(root, segment, "/");
+}
 
 export function skillCreationPath(location: { readonly root: string | null } | null, name: string) {
   const slug = activePromptSkillSlug(name);
@@ -373,6 +383,9 @@ export function createSkillsAuthority(
       if (!config) return [];
       if (creation?.config === config && creation.project === project && creation.cwd === cwd)
         return creation.instances;
+      const windows =
+        config.environment.platform?.os === "windows" ||
+        (cwd !== null && isWindowsAbsolutePath(cwd));
       const instances = config.providers.flatMap(
         ({ enabled, driver, instanceId, displayName, status }) => {
           const roots = activePromptSkillCreationRoots(driver);
@@ -387,7 +400,8 @@ export function createSkillsAuthority(
             )
           )
             return [];
-          const instance = config.settings.providerInstances[instanceId]?.config;
+          const definition = config.settings.providerInstances[instanceId];
+          const instance = definition?.config;
           const configuredHome =
             roots.claudeConfig &&
             instance &&
@@ -396,6 +410,29 @@ export function createSkillsAuthority(
             typeof instance.homePath === "string"
               ? instance.homePath.trim()
               : "";
+          const variable =
+            roots.claudeConfig &&
+            definition?.environment?.findLast(
+              ({ name }) => (windows ? name.toUpperCase() : name) === "CLAUDE_CONFIG_DIR",
+            );
+          const override =
+            configuredHome ||
+            (variable &&
+            !variable.sensitive &&
+            !variable.valueRedacted &&
+            typeof variable.value === "string"
+              ? variable.value.trim()
+              : "");
+          const home = windows ? "~\\" : "~/";
+          const pathPrecision: SkillsCreationPathPrecision = override
+            ? absolutePath(override, windows)
+              ? "exact"
+              : "server-relative"
+            : windows
+              ? "windows-home"
+              : roots.claudeConfig
+                ? "host-override"
+                : "home-relative";
           return [
             {
               instanceId,
@@ -403,11 +440,20 @@ export function createSkillsAuthority(
               label: displayName ?? instanceId,
               roots: { ...roots, project: cwd === null ? null : roots.project },
               locations: {
-                project: cwd === null ? null : { root: joinSkillPath(cwd, roots.project) },
+                project:
+                  cwd === null
+                    ? null
+                    : {
+                        root: joinSkillPath(cwd, roots.project, windows),
+                        pathPrecision: absolutePath(cwd, windows)
+                          ? ("exact" as const)
+                          : ("server-relative" as const),
+                      },
                 user: {
-                  root: configuredHome
-                    ? joinSkillPath(configuredHome, "skills")
-                    : `~/${roots.user}`,
+                  root: override
+                    ? joinSkillPath(override, "skills", windows)
+                    : joinSkillPath(home, roots.user, windows),
+                  pathPrecision,
                 },
               },
             },

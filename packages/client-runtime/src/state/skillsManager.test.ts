@@ -1322,6 +1322,10 @@ it("offers only eligible held providers for creation on an older server", () => 
       ...instance,
       create: { enabled: false, reason: "suspended" },
       pinAfterCreate: { enabled: false, reason: "suspended" },
+      locations: {
+        user: { ...instance.locations.user, create: { enabled: false, reason: "suspended" } },
+        project: { ...instance.locations.project, create: { enabled: false, reason: "suspended" } },
+      },
     })),
   );
 });

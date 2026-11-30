@@ -556,7 +556,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
             locations: {
               user: { ...instance.locations.user, create },
               project: {
-                root: instance.locations.project?.root ?? null,
+                ...(instance.locations.project ?? { root: null, pathPrecision: null }),
                 create: skillCapability(
                   createReason ?? (instance.locations.project ? null : "needs-project"),
                 ),
