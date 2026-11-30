@@ -115,7 +115,7 @@ it.effect.each(["hardlink", "fifo", "repository", "cross-device", "invalid-utf8"
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect.each(["depth", "count", "single-file-bytes", "total-bytes"] as const)(
+it.effect.each(["depth", "count", "entries", "single-file-bytes", "total-bytes"] as const)(
   "admits the exact %s limit and refuses the next entry or byte",
   (bound) =>
     Effect.gen(function* () {
@@ -146,6 +146,12 @@ it.effect.each(["depth", "count", "single-file-bytes", "total-bytes"] as const)(
         case "count":
           for (let index = 0; index < limits.maxFiles; index++) file(String(index), 0);
           exceed = () => file("extra", 0);
+          break;
+        case "entries":
+          for (let index = 0; index < limits.maxFiles * (limits.maxDepth + 1); index++) {
+            NodeFS.mkdirSync(path.join(skill, String(index)));
+          }
+          exceed = () => { NodeFS.mkdirSync(path.join(skill, "extra")); };
           break;
         case "single-file-bytes":
           file("big", limits.maxFileBytes);

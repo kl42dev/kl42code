@@ -11,7 +11,6 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
-import type { ReadSkillGitIndex } from "../skills/skillGitIndex.ts";
 import { parseGitFile } from "../vcs/mainCheckout.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import { isWithinExactRoot, nativeRealPath } from "./resolvedPaths.ts";
@@ -284,6 +283,15 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
   });
   const failReason = <const R extends "exhausted" | "unreadable" | "wrong-project">(reason: R) =>
     Effect.fail(reason);
+  const lstatExists = (target: string) =>
+    fileSystem.lstat(target).pipe(
+      Effect.as(true),
+      Effect.catchIf(
+        (e) => e.reason._tag === "NotFound",
+        () => Effect.succeed(false),
+      ),
+      Effect.orElseSucceed(() => true),
+    );
   const lstatDirectDir = (target: string) =>
     fileSystem.lstat(target).pipe(
       Effect.map((i) => i.type === "Directory"),
@@ -398,8 +406,13 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
 
       if (step === 0) {
         const readHead = readGitMetadata(path.join(current, "HEAD"));
-        const head = yield* strict ? readHead : ignoreUnreadable(readHead);
-        if (head !== null && head.trim().length > 0) {
+        const head = strict ? null : yield* ignoreUnreadable(readHead);
+        // A bare candidate has both entries; one stray `objects` or `refs` link is not a repository.
+        const candidate =
+          !strict ||
+          ((yield* lstatExists(path.join(current, "objects"))) &&
+            (yield* lstatExists(path.join(current, "refs"))));
+        if (candidate && (strict || head?.trim())) {
           const objects = yield* resolveGitPath(path.join(current, "objects"));
           const refs =
             objects.status === "found" && objects.info.type === "Directory"
@@ -408,7 +421,17 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
           if (refs.status === "exhausted") return yield* failReason("exhausted");
           if (strict && (refs.status === "wrong-type" || refs.status === "unreadable"))
             return yield* failReason("unreadable");
-          if (refs.status === "found" && refs.info.type === "Directory") {
+          if (
+            refs.status === "found" &&
+            refs.info.type === "Directory" &&
+            (!strict || (yield* readHead)?.trim())
+          ) {
+            if (
+              strict &&
+              (!(yield* verifyReadableDir(path.join(current, "objects"))) ||
+                !(yield* verifyReadableDir(refs.canonicalPath)))
+            )
+              return yield* failReason("unreadable");
             return {
               kind: "bare",
               repoRoot: current,
@@ -702,7 +725,7 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
 
 export const makeResolveSkillCheckoutEvidence = Effect.fn(
   "SkillCheckoutTarget.makeResolveCheckoutEvidence",
-)(function* (purpose: "inventory" | ReadSkillGitIndex) {
+)(function* (purpose: "inventory" | "mutation") {
   const forMutation = purpose !== "inventory";
   const path = yield* Path.Path;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -760,24 +783,6 @@ export const makeResolveSkillCheckoutEvidence = Effect.fn(
       const gitDir = path.join(registeredCwd, ".git");
       if (projectGit?.commonDir !== gitDir || projectGit.gitDir !== gitDir) {
         return yield* failTarget("wrong-type");
-      }
-      const outerGit = yield* proofs
-        .findNearestGitRepo(path.dirname(registeredCwd))
-        .pipe(Effect.mapError(mapProofError));
-      if (outerGit !== null && forMutation) {
-        const relative = path.relative(outerGit.repoRoot, registeredCwd).split(path.sep).join("/");
-        const entries = yield* purpose(outerGit, relative).pipe(
-          Effect.mapError(() => mapProofError("unreadable")),
-        );
-        if (
-          entries
-            .split("\0")
-            .some(
-              (entry) =>
-                entry.startsWith("160000 ") && entry.slice(entry.indexOf("\t") + 1) === relative,
-            )
-        )
-          return yield* failTarget("wrong-type");
       }
       return projectGit;
     });

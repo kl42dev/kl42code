@@ -338,6 +338,22 @@ const diskFingerprint = (fx: Fixture) =>
 const injectedIo = { value: -1, errnoCode: 5, errnoMessage: "I/O error" };
 
 it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
+  it.effect("constructs the service with an unavailable native addon", () =>
+    Effect.gen(function* () {
+      let loads = 0;
+      const missing: typeof openSkillTreeNative = (platform, architecture) =>
+        openSkillTreeNative(platform, architecture, () => {
+          loads++;
+          throw new Error("missing addon");
+        });
+      yield* Tree.SkillMutationTree.pipe(
+        Effect.provide(Tree.layer),
+        Effect.provideService(Tree.LoadSkillTreeNative, missing),
+      );
+      expect(loads).toBe(0);
+    }),
+  );
+
   it.effect("creates one Setup parent per durable step", () =>
     Effect.gen(function* () {
       const platform = yield* HostProcess.Platform;
