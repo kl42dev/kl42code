@@ -1096,4 +1096,79 @@ describe("Claude legacy idle compaction suppression", () => {
         }),
       ),
   );
+
+  it.effect(
+    "delivers the latest committed thread override and live policy reader to an ordinary Claude turn after a change during session open",
+    () =>
+      Effect.gen(function* () {
+        const openEntered = yield* Deferred.make<void>();
+        const releaseOpen = yield* Deferred.make<void>();
+        let gateNextOpen = false;
+        let capturedReader:
+          | ProviderAdapter.ProviderAdapterV2OpenSessionInput["readThreadContextPolicy"]
+          | undefined;
+        yield* withClaudeHarness(
+          "p1-2-sdk-query-owner",
+          {
+            onOpenSession: (input) => {
+              capturedReader = input.readThreadContextPolicy;
+              return gateNextOpen
+                ? Deferred.succeed(openEntered, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseOpen)),
+                  )
+                : Effect.void;
+            },
+          },
+          (harness) =>
+            Effect.gen(function* () {
+              const orchestrator = yield* Orchestrator.OrchestratorV2;
+              const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+              const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+              const threadId = ThreadId.make("p1-2-sdk-owner-thread");
+              yield* harness.createThread(threadId);
+              yield* harness.settings.updateSettings({
+                projectContextDefaults: { [harness.projectId]: { contextPolicy: { mode: "off" } } },
+              });
+              yield* orchestrator.dispatch({
+                type: "thread.context-policy.set",
+                commandId: CommandId.make("p1-2:initial-bypass"),
+                threadId,
+                contextPolicy: { mode: "providerDefaults" },
+              });
+              yield* dispatchPrompt(threadId, "p1-2-seed", "Seed", {
+                dispatchMode: "start_immediately",
+              });
+              yield* worker.drain();
+              yield* harness.completeLatestTurn(threadId);
+              const pt = (yield* orchestrator.getThreadProjection(threadId)).providerThreads[0]!;
+              assert.isNotNull(pt.nativeThreadRef);
+              assert.isNotNull(pt.providerSessionId);
+              yield* sessions.close(pt.providerSessionId!);
+              gateNextOpen = true;
+              yield* dispatchPrompt(threadId, "p1-2-send", "Real prompt", {
+                dispatchMode: "start_immediately",
+              });
+              const inFlight = yield* worker.drain().pipe(Effect.forkScoped);
+              yield* Deferred.await(openEntered);
+              const resetId = CommandId.make("p1-2:reinstate-off");
+              yield* orchestrator.dispatch({
+                type: "thread.context-policy.set",
+                commandId: resetId,
+                threadId,
+                contextPolicy: null,
+              });
+              yield* Deferred.succeed(releaseOpen, undefined);
+              yield* Fiber.join(inFlight);
+              const delivered = harness.calls.find((call) => call.text === "Real prompt")!;
+              assert.isTrue(delivered.input.nativeThreadHasTurns);
+              assert.isUndefined(delivered.input.appThread.contextPolicy);
+              assert.equal(delivered.input.appThread.contextPolicyRevision, resetId);
+              assert.isDefined(capturedReader);
+              const latest = yield* capturedReader!(threadId);
+              assert.isUndefined(latest?.contextPolicy);
+              assert.equal(latest?.contextPolicyRevision, resetId);
+            }),
+        );
+      }),
+  );
 });

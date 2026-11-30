@@ -4076,6 +4076,19 @@ export const layerWithOptions = (
                                   ),
                                 ),
                             }),
+                        readThreadContextPolicy: (threadId: ThreadId) =>
+                          projectionStore.getThread(threadId).pipe(
+                            Effect.map((thread) => ({
+                              projectId: thread.projectId,
+                              ...(thread.contextPolicy === undefined
+                                ? {}
+                                : { contextPolicy: thread.contextPolicy }),
+                              ...(thread.contextPolicyRevision === undefined
+                                ? {}
+                                : { contextPolicyRevision: thread.contextPolicyRevision }),
+                            })),
+                            Effect.orElseSucceed(() => undefined),
+                          ),
                         promptSuggestions: promptSuggestionsEnabled,
                         ...(input.resumeFromSession === undefined
                           ? {}

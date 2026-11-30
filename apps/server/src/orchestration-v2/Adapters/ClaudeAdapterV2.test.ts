@@ -4051,6 +4051,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly resolveSettings?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["resolveSettings"];
     readonly observeThreadTools?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeThreadTools"];
     readonly observeConfiguredThreadTools?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeConfiguredThreadTools"];
+    readonly readThreadContextPolicy?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["readThreadContextPolicy"];
   }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -4282,6 +4283,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ...(options?.observeConfiguredThreadTools === undefined
           ? {}
           : { observeConfiguredThreadTools: options.observeConfiguredThreadTools }),
+        ...(options?.readThreadContextPolicy === undefined
+          ? {}
+          : { readThreadContextPolicy: options.readThreadContextPolicy }),
         promptSuggestions: Effect.succeed(options?.promptSuggestions === true),
       });
       const providerThread = yield* runtime.ensureThread({
@@ -5423,6 +5427,148 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           });
           assert.deepEqual(omlxDialogResult, { behavior: "cancelled" });
         }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "resolves the latest committed thread override for the query owner during SDK open in both directions",
+      () =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const projectId = ProjectId.make("project-claude-p1-2");
+          const projectOffLayer = Layer.mergeAll(
+            services,
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed({
+                ...DEFAULT_SERVER_SETTINGS,
+                idleCompaction: "onReturn",
+                projectSettingsOverrides: {
+                  [projectId]: {
+                    contextPolicy: { mode: "off" },
+                    contextPolicyRevision: "proj-off-p1-2",
+                  },
+                },
+              }),
+            }),
+          );
+          const invokeResumeDialog = (
+            queryOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
+            requestId: string,
+          ) =>
+            Effect.promise(() =>
+              queryOptions.onUserDialog!(
+                {
+                  dialogKind: "resume_return",
+                  payload: { sessionAgeMinutes: 90, estimatedTokens: 250_000 },
+                },
+                { signal: new AbortController().signal, requestId },
+              ),
+            );
+
+          // Direction 1: Turn delivered with providerDefaults bypass, but committed thread override
+          // was cleared before SDK open fires resume_return -> inherits project Off -> suppressed.
+          let clearedDialogResult: unknown;
+          yield* Effect.gen(function* () {
+            let committedOverride:
+              | {
+                  readonly projectId: ProjectId;
+                  readonly contextPolicy?: { readonly mode: "providerDefaults" };
+                  readonly contextPolicyRevision: CommandId;
+                }
+              | undefined = {
+              projectId,
+              contextPolicy: { mode: "providerDefaults" },
+              contextPolicyRevision: CommandId.make("cmd-bypass-1"),
+            };
+            const harness = yield* makeWakeHarnessWithOptions({
+              readThreadContextPolicy: (id) =>
+                Effect.sync(() => (id === harness.threadId ? committedOverride : undefined)),
+              beforeOpen: (_index, queryOptions) =>
+                Effect.sync(() => {
+                  // Second client clears bypass while SDK open is running.
+                  committedOverride = {
+                    projectId,
+                    contextPolicyRevision: CommandId.make("cmd-cleared-1"),
+                  };
+                }).pipe(
+                  Effect.andThen(invokeResumeDialog(queryOptions, "dialog-p1-2-cleared")),
+                  Effect.tap((outcome) =>
+                    Effect.sync(() => {
+                      clearedDialogResult = outcome;
+                    }),
+                  ),
+                  Effect.asVoid,
+                ),
+            });
+            const turnInput = makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-p1-2-cleared"),
+              text: "Continue.",
+              attachments: [],
+            });
+            yield* harness.runtime.startTurn({
+              ...turnInput,
+              appThread: {
+                ...turnInput.appThread,
+                projectId,
+                contextPolicy: { mode: "providerDefaults" },
+                contextPolicyRevision: CommandId.make("cmd-bypass-1"),
+              },
+            });
+          }).pipe(Effect.provide(projectOffLayer));
+          assert.deepEqual(clearedDialogResult, { behavior: "completed", result: "continue" });
+
+          // Direction 2: Turn delivered inheriting project Off, but committed thread override is
+          // restored to providerDefaults before SDK open fires resume_return -> NOT suppressed.
+          let restoredDialogResult: unknown;
+          yield* Effect.gen(function* () {
+            let committedOverride:
+              | {
+                  readonly projectId: ProjectId;
+                  readonly contextPolicy?: { readonly mode: "providerDefaults" };
+                  readonly contextPolicyRevision?: CommandId;
+                }
+              | undefined = { projectId };
+            const harness = yield* makeWakeHarnessWithOptions({
+              readThreadContextPolicy: (id) =>
+                Effect.sync(() => (id === harness.threadId ? committedOverride : undefined)),
+              beforeOpen: (_index, queryOptions) =>
+                Effect.sync(() => {
+                  // Second client restores providerDefaults bypass while SDK open is running.
+                  committedOverride = {
+                    projectId,
+                    contextPolicy: { mode: "providerDefaults" },
+                    contextPolicyRevision: CommandId.make("cmd-restored-bypass-2"),
+                  };
+                }).pipe(
+                  Effect.andThen(invokeResumeDialog(queryOptions, "dialog-p1-2-restored")),
+                  Effect.tap((outcome) =>
+                    Effect.sync(() => {
+                      restoredDialogResult = outcome;
+                    }),
+                  ),
+                  Effect.asVoid,
+                ),
+            });
+            const turnInput = makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-p1-2-restored"),
+              text: "Continue.",
+              attachments: [],
+            });
+            yield* harness.runtime.startTurn({
+              ...turnInput,
+              appThread: {
+                ...turnInput.appThread,
+                projectId,
+              },
+            });
+          }).pipe(Effect.provide(projectOffLayer));
+          assert.deepEqual(restoredDialogResult, { behavior: "cancelled" });
+        }),
     );
 
     it.effect(

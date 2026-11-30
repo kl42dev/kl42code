@@ -14050,8 +14050,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ? opened
                     : null;
                 const owner = currentLive?.dialogOwner ?? opened?.dialogOwner ?? initialOwner;
+                const latestOwnerThread =
+                  input.readThreadContextPolicy === undefined
+                    ? undefined
+                    : yield* input.readThreadContextPolicy(owner.appThread.id);
                 const effective = resolveEffectiveContextPolicy(
-                  owner.appThread,
+                  latestOwnerThread ?? owner.appThread,
                   Option.isSome(currentSettings)
                     ? currentSettings.value
                     : { projectSettingsOverrides: {} },
