@@ -153,6 +153,7 @@ const DESTINATION_DIGEST_VERSION = "pi-durable-destination-v1";
 const MODEL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,191}$/;
 const CUSTOM_MODEL_NAME_PATTERN = /^[^\p{Cc}\s][^\p{Cc}]*$/u;
 const UNICODE_CONTROL_PATTERN = /\p{Cc}/u;
+const ENDPOINT_WHITESPACE_PATTERN = /[\p{White_Space}\ufeff]/u;
 const HTTPS_SCHEME_PATTERN = /^https:\/\//i;
 const FORBIDDEN_ENDPOINT_CHARS_PATTERN = /[?#\\@]/;
 const FORBIDDEN_PERCENT_ENCODED_PATTERN = /%(?:2f|5c|2e|00)/i;
@@ -307,7 +308,7 @@ export function canonicalizePiDurableHttpsBase(raw: string): PiDurableCanonicalB
   if (hasAsciiControlChar(raw)) {
     return invalidEndpoint("Endpoint must not contain ASCII control characters.");
   }
-  if (/\s/u.test(raw)) {
+  if (ENDPOINT_WHITESPACE_PATTERN.test(raw)) {
     return invalidEndpoint("Endpoint must not contain whitespace.");
   }
   if (!HTTPS_SCHEME_PATTERN.test(raw)) {
