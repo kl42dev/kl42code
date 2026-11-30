@@ -1221,9 +1221,81 @@ describe("Claude legacy idle compaction suppression", () => {
               const latest = yield* capturedReader!(threadId);
               assert.isUndefined(latest?.contextPolicy);
               assert.equal(latest?.contextPolicyRevision, resetId);
+              const restoreId = CommandId.make("p1-2:restore-bypass");
+              yield* orchestrator.dispatch({
+                type: "thread.context-policy.set",
+                commandId: restoreId,
+                threadId,
+                contextPolicy: { mode: "providerDefaults" },
+              });
+              const restored = yield* capturedReader!(threadId);
+              assert.equal(restored?.contextPolicyRevision, restoreId);
+              assert.deepEqual(restored?.contextPolicy, { mode: "providerDefaults" });
+              yield* orchestrator.dispatch({
+                type: "thread.delete",
+                commandId: CommandId.make("p1-2:delete"),
+                threadId,
+              });
+              assert.isNull(yield* capturedReader!(threadId));
             }),
         );
       }),
+  );
+
+  it.effect("resolves an ordinary Claude resume owner without reading its projection", () =>
+    Effect.gen(function* () {
+      let readPolicy: ProviderAdapter.ProviderAdapterV2OpenSessionInput["readThreadContextPolicy"];
+      yield* withClaudeHarness(
+        "policyless-resume",
+        {
+          onOpenSession: (input) =>
+            Effect.sync(() => {
+              readPolicy = input.readThreadContextPolicy;
+            }),
+        },
+        (harness) =>
+          Effect.gen(function* () {
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+            const store = yield* ProjectionStore.ProjectionStoreV2;
+            const threadId = ThreadId.make("policyless-resume-thread");
+            yield* harness.createThread(threadId);
+            yield* dispatchPrompt(threadId, "policyless-seed", "Seed", {
+              dispatchMode: "start_immediately",
+            });
+            yield* worker.drain();
+            yield* harness.completeLatestTurn(threadId);
+            const { providerThreads } = yield* store.getThreadRecords(threadId, [
+              "providerThreads",
+            ]);
+            yield* sessions.close(providerThreads[0]!.providerSessionId!);
+
+            yield* dispatchPrompt(threadId, "policyless-resume", "Resume", {
+              dispatchMode: "start_immediately",
+            });
+            yield* worker.drain();
+            assert.isTrue(harness.calls.at(-1)?.input.nativeThreadHasTurns);
+            assert.isDefined(readPolicy);
+            harness.resetCounts();
+            using thread = vi.spyOn(store, "getThread");
+            using records = vi.spyOn(store, "getThreadRecords");
+            assert.isUndefined(yield* readPolicy!(threadId));
+            assert.deepEqual(
+              {
+                ...harness.counts(),
+                ownerSelects: thread.mock.calls.length,
+                threadRecordTransactions: records.mock.calls.length,
+              },
+              {
+                getSettings: 0,
+                withSettingsSnapshot: 0,
+                ownerSelects: 0,
+                threadRecordTransactions: 0,
+              },
+            );
+          }),
+      );
+    }),
   );
 
   it.effect("acknowledges a busy timer without taking the settings lock", () =>

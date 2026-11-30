@@ -5340,28 +5340,37 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }).pipe(Effect.provide(inheritedLayer));
           assert.deepEqual(inheritedDialogResult, { behavior: "completed", result: "continue" });
 
-          // 3. Default / baseline during SDK open: NOT suppressed.
+          // The ordinary dialog still reads the legacy idle preference once.
+          let ordinarySettingsReads = 0;
           let defaultDialogResult: unknown;
-          const defaultHarness = yield* makeWakeHarnessWithOptions({
-            beforeOpen: (_index, queryOptions) =>
-              invokeResumeDialog(queryOptions).pipe(
-                Effect.tap((outcome) =>
-                  Effect.sync(() => {
-                    defaultDialogResult = outcome;
-                  }),
-                ),
-                Effect.asVoid,
-              ),
-          });
-          yield* defaultHarness.runtime.startTurn(
-            makeClaudeTestTurnInput({
-              threadId: defaultHarness.threadId,
-              providerThread: defaultHarness.providerThread,
-              now,
-              attemptId: RunAttemptId.make("attempt-default-open"),
-              text: "Continue.",
-              attachments: [],
-            }),
+          yield* Effect.gen(function* () {
+            const defaultHarness = yield* makeWakeHarnessWithOptions({
+              beforeOpen: (_index, queryOptions) =>
+                Effect.gen(function* () {
+                  const settingsReads = ordinarySettingsReads;
+                  defaultDialogResult = yield* invokeResumeDialog(queryOptions);
+                  assert.equal(ordinarySettingsReads - settingsReads, 1);
+                }),
+            });
+            yield* defaultHarness.runtime.startTurn(
+              makeClaudeTestTurnInput({
+                threadId: defaultHarness.threadId,
+                providerThread: defaultHarness.providerThread,
+                now,
+                attemptId: RunAttemptId.make("attempt-default-open"),
+                text: "Continue.",
+                attachments: [],
+              }),
+            );
+          }).pipe(
+            Effect.provide(
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.sync(() => {
+                  ordinarySettingsReads++;
+                  return { ...DEFAULT_SERVER_SETTINGS, idleCompaction: "onReturn" };
+                }),
+              }),
+            ),
           );
           assert.deepEqual(defaultDialogResult, { behavior: "cancelled" });
 
@@ -5394,8 +5403,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
 
           // 5. oMLX driver with explicit Off: excluded from Claude legacy suppression.
           let omlxDialogResult: unknown;
+          let omlxPolicyReads = 0;
           const omlxHarness = yield* makeWakeHarnessWithOptions({
             driver: T3_INSTRUCTION_DRIVERS.omlx,
+            readThreadContextPolicy: () =>
+              Effect.sync(() => {
+                omlxPolicyReads++;
+                return undefined;
+              }),
             beforeOpen: (_index, queryOptions) =>
               invokeResumeDialog(queryOptions).pipe(
                 Effect.tap((outcome) =>
@@ -5426,6 +5441,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             },
           });
           assert.deepEqual(omlxDialogResult, { behavior: "cancelled" });
+          assert.equal(
+            omlxPolicyReads,
+            0,
+            "oMLX should not read the Claude idle-compaction policy",
+          );
         }).pipe(Effect.provide(services)),
     );
 

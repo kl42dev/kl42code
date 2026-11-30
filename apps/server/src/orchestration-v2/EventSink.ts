@@ -5,6 +5,7 @@ import {
   type ContextPolicyBinding,
   type ContextPolicyBindingEpoch,
   EventId,
+  type OrchestrationV2AppThread,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
@@ -91,6 +92,7 @@ export interface ProviderHostQueueResume {
 
 interface ProviderBatchPublication {
   readonly publish: Array<CommitPublication>;
+  threadPolicyOwners?: Set<ThreadId>;
   readonly projection: ProjectionStore.ProviderBatchProjection;
   /** The projection high-water mark, recorded once before the batch commits. */
   projectedSequence: number | undefined;
@@ -365,7 +367,16 @@ class TaskStopReceiptCallbackError extends Schema.TaggedError<TaskStopReceiptCal
 const isTaskStopRollback = Schema.is(TaskStopRollback);
 const isTaskStopReceiptCallbackError = Schema.is(TaskStopReceiptCallbackError);
 
+type ThreadPolicyOwner = Pick<
+  OrchestrationV2AppThread,
+  "projectId" | "contextPolicy" | "contextPolicyRevision"
+>;
+
 export interface EventSinkV2Shape {
+  /** Undefined means the owner is unchanged since startup. Null means it was deleted. */
+  readonly readThreadContextPolicy: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ThreadPolicyOwner | null | undefined>;
   readonly holdProviderHostQueue: (
     instanceId: ProviderInstanceId,
   ) => Effect.Effect<void, EventSinkV2Error>;
@@ -959,6 +970,17 @@ const layerBase: Layer.Layer<
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
+    // The turn's projection supplies the initial value. Only owner changes need an overlay.
+    const committedThreadPolicyOwners = new Map<ThreadId, ThreadPolicyOwner | null>();
+    let committingThreadPolicyOwners: ReadonlySet<ThreadId> | undefined;
+
+    const readThreadContextPolicy = (threadId: ThreadId) =>
+      Effect.suspend(() =>
+        committingThreadPolicyOwners?.has(threadId) === true
+          ? publishLane.withPermit(Effect.sync(() => committedThreadPolicyOwners.get(threadId)))
+          : Effect.succeed(committedThreadPolicyOwners.get(threadId)),
+      );
+
     const currentTransaction = Effect.serviceOption(sql.transactionService).pipe(
       Effect.map(Option.getOrUndefined),
     );
@@ -975,6 +997,7 @@ const layerBase: Layer.Layer<
     const commitThenPublishNow = <A, E, R>(
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
+      threadPolicyOwners?: () => ReadonlySet<ThreadId> | undefined,
     ) =>
       Effect.uninterruptibleMask((restore) => {
         let holdsLane = false;
@@ -982,6 +1005,7 @@ const layerBase: Layer.Layer<
           Effect.andThen(
             Effect.sync(() => {
               holdsLane = true;
+              committingThreadPolicyOwners = threadPolicyOwners?.();
             }),
           ),
           Effect.uninterruptible,
@@ -989,14 +1013,16 @@ const layerBase: Layer.Layer<
         // Cancellation may roll back the transaction's work. Once it commits,
         // every subscriber must hear about it before this writer can exit.
         // Otherwise a failed child run can leave its parent's task running.
-        return sql
-          .withTransaction(Effect.tap(restore(transaction), () => takeLane))
-          .pipe(
-            Effect.tap(publish),
-            Effect.ensuring(
-              Effect.suspend(() => (holdsLane ? publishLane.release(1) : Effect.void)),
-            ),
-          );
+        return sql.withTransaction(Effect.tap(restore(transaction), () => takeLane)).pipe(
+          Effect.tap(publish),
+          Effect.ensuring(
+            Effect.suspend(() => {
+              if (!holdsLane) return Effect.void;
+              committingThreadPolicyOwners = undefined;
+              return publishLane.release(1);
+            }),
+          ),
+        );
       });
 
     // A user can answer after terminal normalization reads the pending request.
@@ -1833,6 +1859,17 @@ const layerBase: Layer.Layer<
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
+      const threadPolicyOwners =
+        input.commandType === "thread.context-policy.set" ||
+        input.commandType === "thread.project.adopt-folder"
+          ? new Set([input.threadId])
+          : input.commandType === "thread.delete"
+            ? new Set(
+                input.events
+                  .filter((event) => event.type === "thread.deleted")
+                  .map((event) => event.threadId),
+              )
+            : undefined;
       const result = yield* commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
@@ -2054,6 +2091,22 @@ const layerBase: Layer.Layer<
         }),
         (result) => {
           const notifyOutbox = Effect.gen(function* () {
+            if (threadPolicyOwners !== undefined && result.committed) {
+              for (const { event } of result.storedEvents) {
+                if (!threadPolicyOwners.has(event.threadId)) continue;
+                if (event.type === "thread.deleted") {
+                  committedThreadPolicyOwners.set(event.threadId, null);
+                } else if (event.type === "thread.metadata-updated") {
+                  const { projectId, contextPolicy, contextPolicyRevision, deletedAt } =
+                    event.payload;
+                  committedThreadPolicyOwners.set(
+                    event.threadId,
+                    deletedAt === null ? { projectId, contextPolicy, contextPolicyRevision } : null,
+                  );
+                }
+              }
+            }
+
             yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
             const pendingStartThreads: ThreadId[] = [];
             if (result.committed) {
@@ -2095,6 +2148,7 @@ const layerBase: Layer.Layer<
               )
             : { orchestration: notifyOutbox };
         },
+        threadPolicyOwners,
       );
       return {
         receipt: result.receipt,
@@ -2541,17 +2595,26 @@ const layerBase: Layer.Layer<
       threadIds: ReadonlyArray<ThreadId>,
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => CommitPublication,
+      threadPolicyOwners?: ReadonlySet<ThreadId>,
     ) =>
       Effect.flatMap(Effect.andThen(requireOwnedTransaction, CurrentProviderBatch), (batch) =>
         batch === undefined
           ? coordinator.barrier(
-              commitThenPublishNow(transaction, (committed) => publishCommit([publish(committed)])),
+              commitThenPublishNow(
+                transaction,
+                (committed) => publishCommit([publish(committed)]),
+                threadPolicyOwners === undefined ? undefined : () => threadPolicyOwners,
+              ),
               threadIds,
             )
           : transaction.pipe(
               Effect.tap((committed) =>
                 Effect.sync(() => {
                   batch.publish.push(publish(committed));
+                  if (threadPolicyOwners !== undefined) {
+                    batch.threadPolicyOwners ??= new Set();
+                    for (const id of threadPolicyOwners) batch.threadPolicyOwners.add(id);
+                  }
                 }),
               ),
             ),
@@ -2590,6 +2653,7 @@ const layerBase: Layer.Layer<
           ),
         ),
         () => publishCommit(batch.publish),
+        () => batch.threadPolicyOwners,
       ).pipe(
         // Normalization mutates run-local state, so only retry before its transaction body starts.
         Effect.retry({
@@ -2968,6 +3032,7 @@ const layerBase: Layer.Layer<
     );
 
     return EventSinkV2.of({
+      readThreadContextPolicy,
       holdProviderHostQueue: Effect.fn("EventSink.holdProviderHostQueue")(
         function* (instanceId) {
           const now = yield* DateTime.now;

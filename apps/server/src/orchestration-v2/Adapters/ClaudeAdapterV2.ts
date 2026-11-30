@@ -14044,59 +14044,63 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 if (idleCompaction === "off") {
                   return { behavior: "completed" as const, result: "continue" as const };
                 }
-                const opened = getOpenedQuery();
-                const currentLive =
-                  opened !== null && (yield* Ref.get(queryContext)) === opened && !opened.stopping
-                    ? opened
-                    : null;
-                const owner = currentLive?.dialogOwner ?? opened?.dialogOwner ?? initialOwner;
-                const latestOwnerThread =
-                  input.readThreadContextPolicy === undefined
-                    ? undefined
-                    : yield* input.readThreadContextPolicy(owner.appThread.id);
-                const effective = resolveEffectiveContextPolicy(
-                  latestOwnerThread ?? owner.appThread,
-                  Option.isSome(currentSettings)
-                    ? currentSettings.value
-                    : { projectSettingsOverrides: {} },
-                );
-                const liveBinding = currentLive?.contextPolicyBinding;
-                const windowTokens =
-                  currentLive !== null &&
-                  currentLive.contextPolicyWindow?.model === currentLive.selection.apiModelId
-                    ? currentLive.contextPolicyWindow.tokens
-                    : owner.contextPolicy !== undefined &&
-                        modelSelectionsEqual(
-                          owner.contextPolicy.basis.modelSelection,
-                          owner.modelSelection,
-                        ) &&
-                        owner.contextPolicy.basis.windowTokens !== undefined
-                      ? owner.contextPolicy.basis.windowTokens
-                      : (claudeContextWindow(owner.modelSelection) ?? undefined);
-                if (
-                  suppressesClaudeLegacyIdleCompaction({
-                    driver: CLAUDE_PROVIDER,
-                    desired: {
-                      ...effective,
-                      basis: {
-                        modelSelection: owner.modelSelection,
-                        ...(windowTokens === undefined ? {} : { windowTokens }),
+                if (CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent) {
+                  const opened = getOpenedQuery();
+                  const currentLive =
+                    opened !== null && (yield* Ref.get(queryContext)) === opened && !opened.stopping
+                      ? opened
+                      : null;
+                  const owner = currentLive?.dialogOwner ?? opened?.dialogOwner ?? initialOwner;
+                  const latestOwnerThread = yield* (
+                    input.readThreadContextPolicy?.(owner.appThread.id) ?? Effect.undefined
+                  );
+                  if (latestOwnerThread === null || owner.appThread.deletedAt !== null) {
+                    return { behavior: "cancelled" as const };
+                  }
+                  const effective = resolveEffectiveContextPolicy(
+                    latestOwnerThread ?? owner.appThread,
+                    Option.isSome(currentSettings)
+                      ? currentSettings.value
+                      : { projectSettingsOverrides: {} },
+                  );
+                  const liveBinding = currentLive?.contextPolicyBinding;
+                  const windowTokens =
+                    currentLive !== null &&
+                    currentLive.contextPolicyWindow?.model === currentLive.selection.apiModelId
+                      ? currentLive.contextPolicyWindow.tokens
+                      : owner.contextPolicy !== undefined &&
+                          modelSelectionsEqual(
+                            owner.contextPolicy.basis.modelSelection,
+                            owner.modelSelection,
+                          ) &&
+                          owner.contextPolicy.basis.windowTokens !== undefined
+                        ? owner.contextPolicy.basis.windowTokens
+                        : (claudeContextWindow(owner.modelSelection) ?? undefined);
+                  if (
+                    suppressesClaudeLegacyIdleCompaction({
+                      driver: CLAUDE_PROVIDER,
+                      desired: {
+                        ...effective,
+                        basis: {
+                          modelSelection: owner.modelSelection,
+                          ...(windowTokens === undefined ? {} : { windowTokens }),
+                        },
                       },
-                    },
-                    ...(liveBinding === undefined
-                      ? {}
-                      : {
-                          providerThread: {
-                            ...owner.providerThread,
-                            contextPolicyBinding: liveBinding,
-                          },
-                        }),
-                    ...(currentLive === null || input.continuationGeneration === undefined
-                      ? {}
-                      : { liveGeneration: input.continuationGeneration }),
-                  })
-                ) {
-                  return { behavior: "completed" as const, result: "continue" as const };
+                      ...(liveBinding === undefined
+                        ? {}
+                        : {
+                            providerThread: {
+                              ...owner.providerThread,
+                              contextPolicyBinding: liveBinding,
+                            },
+                          }),
+                      ...(currentLive === null || input.continuationGeneration === undefined
+                        ? {}
+                        : { liveGeneration: input.continuationGeneration }),
+                    })
+                  ) {
+                    return { behavior: "completed" as const, result: "continue" as const };
+                  }
                 }
                 const ageMinutes =
                   typeof request.payload.sessionAgeMinutes === "number" &&

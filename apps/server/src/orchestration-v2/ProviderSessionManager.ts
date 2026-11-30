@@ -4088,19 +4088,9 @@ export const layerWithOptions = (
                                   ),
                                 ),
                             }),
-                        readThreadContextPolicy: (threadId: ThreadId) =>
-                          projectionStore.getThread(threadId).pipe(
-                            Effect.map((thread) => ({
-                              projectId: thread.projectId,
-                              ...(thread.contextPolicy === undefined
-                                ? {}
-                                : { contextPolicy: thread.contextPolicy }),
-                              ...(thread.contextPolicyRevision === undefined
-                                ? {}
-                                : { contextPolicyRevision: thread.contextPolicyRevision }),
-                            })),
-                            Effect.orElseSucceed(() => undefined),
-                          ),
+                        ...(adapter.driver === "claudeAgent"
+                          ? { readThreadContextPolicy: eventSink.readThreadContextPolicy }
+                          : {}),
                         promptSuggestions: promptSuggestionsEnabled,
                         ...(input.resumeFromSession === undefined
                           ? {}
