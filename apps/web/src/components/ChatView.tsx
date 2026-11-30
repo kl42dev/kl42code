@@ -406,6 +406,7 @@ import { useComposerHandleContext } from "../composerHandleContext";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { assetEnvironment } from "../state/assets";
+import { useComposerStop } from "../state/composerStop";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -419,6 +420,7 @@ import {
   branchMismatchBannerItem,
   extensionStatusBannerItem,
   managedHostRecoveryBannerItem,
+  remoteComposerStopBannerItem,
 } from "./chat/ThreadActivityBanners";
 import { ThreadNow } from "./chat/ThreadNow";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
@@ -549,6 +551,10 @@ export default function ChatView(props: ChatViewProps) {
   });
   const serverThreadProjection = useQuietThreadProjection(routeThreadDetailRef);
   const serverProjection = serverThreadProjection?.projection ?? null;
+  const composerStop = useComposerStop(
+    routeKind === "server" ? routeThreadDetailRef : null,
+    "direct",
+  );
   // Only the shell-less fallback needs these; with a shell, the shell carries them.
   const fallbackDetailRef = serverThreadShell === null ? routeThreadDetailRef : null;
   const fallbackUpdatedAt = useThreadUpdatedAt(fallbackDetailRef);
@@ -2815,6 +2821,17 @@ export default function ChatView(props: ChatViewProps) {
       : null,
     messages,
   );
+  const remoteStopBanner =
+    composerStop.controller === null
+      ? null
+      : remoteComposerStopBannerItem(
+          composerStop.snapshot,
+          environmentId,
+          composerStop.controller.dismiss,
+          messages,
+        );
+  const remoteStopBannerItems =
+    remoteStopBanner === null ? EMPTY_COMPOSER_BANNER_ITEMS : [remoteStopBanner];
   const composerBannerItems = (() => {
     const fallbackSelection = draftFallback?.selection;
     const defaultSelection =
@@ -2884,6 +2901,7 @@ export default function ChatView(props: ChatViewProps) {
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
         ...feedbackBannerItems,
+        ...remoteStopBannerItems,
         ...fallbackItems,
         ...limitRecoveryItems,
         ...extensionStatusItems,
@@ -2896,6 +2914,7 @@ export default function ChatView(props: ChatViewProps) {
     }
     return [
       ...feedbackBannerItems,
+      ...remoteStopBannerItems,
       ...fallbackItems,
       ...limitRecoveryItems,
       ...extensionStatusItems,
@@ -4058,7 +4077,11 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
-                            {!composerMounted ? null : (
+                            {!composerMounted ? (
+                              remoteStopBanner === null ? null : (
+                                <ComposerBannerStack items={remoteStopBannerItems} detached />
+                              )
+                            ) : (
                               <ChatComposer
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}

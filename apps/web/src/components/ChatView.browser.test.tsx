@@ -11,13 +11,18 @@ import { usePendingUserInputQuestionIndex } from "~/questionAttachments";
 import {
   EnvironmentId,
   IssueTrackerKind,
+  NodeId,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderDriverKind,
   ProviderSessionId,
   RunId,
   ThreadId,
   WS_METHODS,
+  type DispatchGuardedRemoteComposerStopInput,
   type IssueDetail,
   type IssueRef,
+  type RemoteComposerStopFeedbackV1,
+  type SubscribeRemoteComposerStopInput,
   type ThreadIssueLink,
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
@@ -57,6 +62,7 @@ import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentCatalog } from "~/connection/catalog";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "~/state/server";
+import { bindComposerStop } from "~/state/composerStop";
 import { environmentThreadDetails } from "~/state/threads";
 import {
   ENVIRONMENT_ID,
@@ -925,6 +931,126 @@ it.each(["button", "shortcut"] as const)(
     expect(editor.element().textContent).toContain("Retain this follow-up");
   },
 );
+
+it("keeps remote Stop feedback across widths and clears it on a thread change", async () => {
+  const thread = threadWithHistory("remote-stop", 1);
+  const other = threadWithHistory("remote-stop-other", 1);
+  const run = thread.runs[0]!;
+  const chunk = assistantItem(thread.id, run.id, "remote-stop-chunks", 3, "Chunk 0", true);
+  using _environment = installFakeEnvironment(
+    [
+      {
+        ...thread,
+        items: [...thread.items, chunk],
+        subagents: [
+          {
+            id: NodeId.make("remote-stop-child"),
+            threadId: thread.id,
+            runId: null,
+            parentNodeId: NodeId.make("remote-stop-root"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: run.providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            remoteChild: {
+              environmentId: EnvironmentId.make("peer"),
+              threadId: ThreadId.make("child"),
+              label: "Remote environment",
+            },
+            nativeTaskRef: null,
+            prompt: "",
+            title: null,
+            model: null,
+            status: "running",
+            result: null,
+            startedAt: run.startedAt,
+            completedAt: null,
+            updatedAt: run.requestedAt,
+          },
+        ],
+      },
+      other,
+    ],
+    { capabilities: { remoteComposerStopReadV1: true } },
+  );
+  const dispatch = vi.fn((_input: DispatchGuardedRemoteComposerStopInput) =>
+    Effect.succeed({ sequence: 1 }),
+  );
+  const feedback = vi.fn((input: SubscribeRemoteComposerStopInput) =>
+    Stream.make({
+      ...input,
+      version: 1,
+      audience: "ordinary",
+      settled: true,
+      presentationState: "confirmed",
+      entries: [{ presentationState: "confirmed", reason: "removed" }],
+    } satisfies RemoteComposerStopFeedbackV1),
+  );
+  using _dispatch = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop,
+    dispatch,
+  );
+  using _feedback = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop, feedback);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const threadRef = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await page.viewport(1200, 800);
+  await router.load();
+  // AppRoot brings its own router.
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(screen.getByText("Chunk 0")).toBeVisible();
+  const controller = bindComposerStop(appAtomRegistry, threadRef, {
+    client: "web",
+    access: "direct",
+  });
+  await act(() =>
+    appAtomRegistry.refresh(
+      serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+    ),
+  );
+  await vi.waitFor(() => expect(controller.getSnapshot().action.kind).toBe("guarded_remote"));
+  const before = controller.getSnapshot();
+  startCounting();
+  for (let index = 1; index <= 16; index++) {
+    await act(() =>
+      emitThreadEvent(thread.id, {
+        type: "turn-item.updated",
+        payload: { ...chunk, text: `Chunk ${index}` },
+      }),
+    );
+  }
+  await expect.element(screen.getByText("Chunk 16")).toBeVisible();
+  expect(stopCounting().components.ComposerPrimaryActions ?? 0).toBe(0);
+  expect(controller.getSnapshot()).toBe(before);
+  expect(dispatch).not.toHaveBeenCalled();
+  expect(feedback).not.toHaveBeenCalled();
+
+  await act(() => controller.press());
+  const confirmed = screen.getByText("Remote Stop confirmed");
+  await expect.element(confirmed).toBeVisible();
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(feedback).toHaveBeenCalledWith(
+    expect.objectContaining({ commandId: dispatch.mock.calls[0]![0].commandId }),
+  );
+  await page.viewport(420, 800);
+  await expect.element(confirmed).toBeVisible();
+  await act(() =>
+    router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: ENVIRONMENT_ID, threadId: other.id },
+    }),
+  );
+  await expect.element(screen.getByText(`Answer 0 for ${other.id}.`)).toBeVisible();
+  expect(confirmed.query()).toBeNull();
+  expect(controller.getSnapshot().feedback).toBeNull();
+});
 
 it("opening a thread or returning to the window on a touch tablet does not focus the composer", async () => {
   const realMatchMedia = window.matchMedia.bind(window);
