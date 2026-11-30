@@ -107,6 +107,7 @@ export class LibraryManagement extends Context.Service<
       input: LibraryRpc.LibraryListSkillSummariesInput,
       sessionId: AuthSessionId,
     ) => Effect.Effect<LibraryRpc.LibrarySkillSummaryPage, LibraryRpc.LibraryOperationError>;
+    readonly releaseSkillSummaryIndexes: (sessionId: AuthSessionId) => Effect.Effect<void>;
     readonly readRevision: (
       input: Input<typeof LibraryRpc.LibraryRevisionInput>,
     ) => Effect.Effect<LibraryRpc.LibraryRevisionView, LibraryRpc.LibraryOperationError>;
@@ -214,6 +215,7 @@ const make = Effect.fn("LibraryManagement.make")(function* (threadCheckout?: {
       library.listPackages().pipe(Effect.mapError(wireError)),
     ),
     listSkillSummaries: library.listSkillSummaries,
+    releaseSkillSummaryIndexes: library.releaseSkillSummaryIndexes,
     readRevision,
     inspect: Effect.fn("LibraryManagement.inspect")((input) =>
       library.inspectDirectory(input).pipe(Effect.map(inspectionView), Effect.mapError(wireError)),

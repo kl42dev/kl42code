@@ -1117,7 +1117,9 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
   Layer.mock(ProjectSetupService.ProjectSetupService)({}),
   ActivePrompts.layerEmpty,
-  Layer.mock(LibraryManagement.LibraryManagement)({}),
+  Layer.mock(LibraryManagement.LibraryManagement)({
+    releaseSkillSummaryIndexes: () => Effect.void,
+  }),
   Layer.mock(LibraryTransfer.LibraryTransfer)({}),
   Layer.mock(LibrarySources.LibrarySources)({}),
   Layer.mock(ProjectStore.ProjectStoreV2)({}),

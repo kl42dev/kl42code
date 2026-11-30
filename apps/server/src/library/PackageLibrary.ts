@@ -164,6 +164,7 @@ export class PackageLibrary extends Context.Service<
       input: LibraryListSkillSummariesInput,
       sessionId: AuthSessionId,
     ) => Effect.Effect<LibrarySkillSummaryPage, LibraryOperationError>;
+    readonly releaseSkillSummaryIndexes: (sessionId: AuthSessionId) => Effect.Effect<void>;
     readonly getRevision: (input: {
       readonly packageId: LibraryPackageId;
       readonly revisionId: LibraryRevisionId;
@@ -259,7 +260,7 @@ const make = Effect.gen(function* () {
     path.join(revisionsDir, packageId, `${digestHex(revisionId)}.json`);
   const localStatePath = (packageId: string, revisionId: string) =>
     path.join(revisionsDir, packageId, `${digestHex(revisionId)}.local.json`);
-  const listSkillSummaries = yield* makeListSkillSummaries({
+  const skillSummaries = yield* makeListSkillSummaries({
     revisionsDir,
     recordPath,
     localStatePath,
@@ -925,7 +926,8 @@ const make = Effect.gen(function* () {
     inspectDirectory,
     importDirectory,
     listPackages,
-    listSkillSummaries,
+    listSkillSummaries: skillSummaries.list,
+    releaseSkillSummaryIndexes: skillSummaries.releaseSession,
     getRevision,
     verifyRevision,
     openRevision,

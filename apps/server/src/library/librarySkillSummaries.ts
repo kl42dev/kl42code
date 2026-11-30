@@ -20,21 +20,23 @@ import { readVerifiedLibrarySkillManifest } from "@t3tools/shared/librarySkillMa
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import { computeRevisionId } from "./libraryRevision.ts";
 import { isScannableFileTable } from "./librarySourceScan.ts";
 
 const MAX_INDEXES = 8;
+const MAX_SESSION_INDEXES = 2;
 const INDEX_TTL_MS = 60_000;
 const ENTRIES_PER_STEP = 2_048;
 const MAX_IDENTITIES = 32_768;
-const MAX_DIRECTORY_NAMES = 2 * MAX_IDENTITIES;
 const MIB = 1024 * 1024;
 const MAX_INDEX_BYTES = 8 * MIB;
 const PAGE_READ_BYTES = 4 * MIB;
@@ -68,12 +70,11 @@ const decodeProvenance = Schema.decodeUnknownOption(
 );
 
 type Identity = { readonly packageId: LibraryPackageId; readonly revisionId: LibraryRevisionId };
-type DirectoryNames = { readonly entries: readonly string[]; readonly bytes: number };
+type Directory = { readonly dir: NodeFS.Dir; readonly scope: Scope.Closeable };
 type Enumeration = {
-  packages?: DirectoryNames | undefined;
-  packageOffset: number;
-  revisions?: DirectoryNames | undefined;
-  revisionOffset: number;
+  packages?: Directory | undefined;
+  packageId: LibraryPackageId | undefined;
+  revisions?: Directory | undefined;
 };
 type Position = readonly [
   revisionIndex: number,
@@ -86,6 +87,8 @@ type Index = {
   readonly sessionId: AuthSessionId;
   readonly packageId: LibraryPackageId | undefined;
   readonly identities: Identity[];
+  readonly scope: Scope.Closeable;
+  readonly discarded: Deferred.Deferred<void>;
   identityBytes: number;
   expiresAt: number;
   scan: Enumeration | undefined;
@@ -155,32 +158,29 @@ function storageCall<A>(run: () => Promise<A>) {
 const close = (resource: NodeFS.Dir | NodeFSP.FileHandle | undefined) =>
   resource === undefined ? Effect.void : storageCall(() => resource.close()).pipe(Effect.ignore);
 
-// Node Dir has no seek token. Capture one bounded sorted name set and release its handle before paging.
-const directoryNames = Effect.fn("PackageLibrary.snapshotSkillDirectory")(function* (
+const openDirectory = Effect.fn("PackageLibrary.openSummaryDirectory")(function* (
   directory: string,
-  room: number,
+  owner: Scope.Scope,
   missingIsEmpty: boolean,
-  entryName: (entry: NodeFS.Dirent) => string,
-): Effect.fn.Return<DirectoryNames | undefined, LibraryOperationError, Scope.Scope> {
+) {
   const stat = yield* storageCall(() => NodeFSP.lstat(directory));
-  if (stat === undefined && missingIsEmpty) return { entries: [], bytes: 0 };
+  if (stat === undefined && missingIsEmpty) return undefined;
   if (!stat?.isDirectory()) return yield* unavailable();
-  const dir = yield* Effect.acquireRelease(
-    storageCall(() => NodeFSP.opendir(directory)),
-    close,
+  const scope = yield* Scope.fork(owner);
+  // The default native read-ahead would fetch uncharged entries at a page boundary.
+  const dir = yield* Scope.provide(
+    Effect.acquireRelease(
+      storageCall(() => NodeFSP.opendir(directory, { bufferSize: 1 })),
+      close,
+    ),
+    scope,
   );
   if (dir === undefined) return yield* unavailable();
-  const entries: string[] = [];
-  let bytes = 0;
-  for (;;) {
-    const entry = yield* storageCall(() => dir.read());
-    if (entry === undefined) return yield* unavailable();
-    if (entry === null) return { entries: entries.sort(compare), bytes };
-    bytes += Buffer.byteLength(entry.name) + 8;
-    if (entries.length >= MAX_DIRECTORY_NAMES || bytes > room) return undefined;
-    entries.push(entryName(entry));
-  }
-}, Effect.scoped);
+  return { dir, scope };
+});
+
+const closeDirectory = (directory: Directory | undefined) =>
+  directory === undefined ? Effect.void : Scope.close(directory.scope, Exit.void);
 
 const readFile = Effect.fn("PackageLibrary.readSummaryFile")(function* (
   target: string,
@@ -237,69 +237,79 @@ export const makeListSkillSummaries = Effect.fn("PackageLibrary.makeListSkillSum
     const serial = yield* Semaphore.make(1);
     const indexes = new Map<string, Index>();
 
+    const serviceScope = yield* Effect.scope;
+    const discard = Effect.fn("PackageLibrary.discardSkillIndex")(function* (index: Index) {
+      indexes.delete(index.id);
+      index.replay = undefined;
+      index.identities.length = 0;
+      yield* Scope.close(index.scope, Exit.void);
+      yield* Deferred.succeed(index.discarded, undefined);
+    }, Effect.uninterruptible);
+
+    const expire = Effect.fn("PackageLibrary.expireSkillIndex")(
+      function* (index: Index) {
+        for (;;) {
+          const now = yield* Clock.currentTimeMillis;
+          yield* Effect.sleep(Math.max(0, index.expiresAt - now));
+          const expired = yield* serial.withPermit(
+            Effect.gen(function* () {
+              const now = yield* Clock.currentTimeMillis;
+              if (index.expiresAt > now) return false;
+              yield* discard(index);
+              return true;
+            }),
+          );
+          if (expired) return;
+        }
+      },
+      (effect, index) => Effect.raceFirst(effect, Deferred.await(index.discarded)),
+    );
+
     const enumerate = Effect.fn("PackageLibrary.enumerateSkillRevisions")(function* (
       index: Index,
-      current: Enumeration,
+      scan: Enumeration,
     ) {
-      const progress = { ...current };
-      const packages =
-        progress.packages ??
-        (yield* directoryNames(
-          storage.revisionsDir,
-          MAX_INDEX_BYTES - index.identityBytes,
-          true,
-          (entry) => (entry.isDirectory() ? entry.name : ""),
-        ));
-      if (packages === undefined) return "index-too-large" as const;
-      progress.packages = packages;
-      let entries = ENTRIES_PER_STEP;
-      let identityBytes = index.identityBytes;
-      const accepted: Identity[] = [];
-      while (entries > 0 && progress.packageOffset < packages.entries.length) {
-        const packageId = packages.entries[progress.packageOffset];
-        if (!isPackageId(packageId)) {
-          entries--;
-          progress.packageOffset++;
-          continue;
-        }
-        if (progress.revisions === undefined) {
-          if (index.packageId === undefined) entries--;
-          progress.revisions = yield* directoryNames(
+      for (let remaining = ENTRIES_PER_STEP; remaining > 0; remaining--) {
+        if (scan.packageId === undefined) {
+          scan.packages ??= yield* openDirectory(storage.revisionsDir, index.scope, true);
+          if (scan.packages === undefined) break;
+          const entry = yield* storageCall(() => scan.packages!.dir.read());
+          if (entry === undefined) return yield* unavailable();
+          if (entry === null) break;
+          if (entry.isDirectory() && isPackageId(entry.name)) scan.packageId = entry.name;
+        } else {
+          const packageId = scan.packageId;
+          scan.revisions ??= yield* openDirectory(
             path.join(storage.revisionsDir, packageId),
-            MAX_INDEX_BYTES - identityBytes - packages.bytes,
+            index.scope,
             index.packageId !== undefined,
-            (entry) => entry.name,
           );
-          if (progress.revisions === undefined) return "index-too-large" as const;
+          if (scan.revisions === undefined) break;
+          const entry = yield* storageCall(() => scan.revisions!.dir.read());
+          if (entry === undefined) return yield* unavailable();
+          if (entry === null) {
+            yield* closeDirectory(scan.revisions);
+            scan.revisions = undefined;
+            if (index.packageId !== undefined) break;
+            scan.packageId = undefined;
+          } else if (entry.name.endsWith(".json")) {
+            const revisionId = `sha256:${entry.name.slice(0, -5)}`;
+            if (isRevisionId(revisionId)) {
+              const bytes = packageId.length + revisionId.length + 16;
+              if (
+                index.identities.length === MAX_IDENTITIES ||
+                index.identityBytes + bytes > MAX_INDEX_BYTES
+              ) {
+                return "index-too-large" as const;
+              }
+              index.identityBytes += bytes;
+              index.identities.push({ packageId, revisionId });
+            }
+          }
         }
-        const names = progress.revisions;
-        while (entries > 0 && progress.revisionOffset < names.entries.length) {
-          const name = names.entries[progress.revisionOffset++]!;
-          entries--;
-          if (!name.endsWith(".json")) continue;
-          const revisionId = `sha256:${name.slice(0, -5)}`;
-          if (!isRevisionId(revisionId)) continue;
-          identityBytes += packageId.length + revisionId.length + 16;
-          if (
-            index.identities.length + accepted.length >= MAX_IDENTITIES ||
-            identityBytes + packages.bytes + names.bytes > MAX_INDEX_BYTES
-          )
-            return "index-too-large" as const;
-          accepted.push({ packageId, revisionId });
-        }
-        if (progress.revisionOffset === names.entries.length) {
-          progress.packageOffset++;
-          progress.revisions = undefined;
-          progress.revisionOffset = 0;
-        }
+        if (remaining === 1) return "indexing" as const;
       }
-
-      index.identityBytes = identityBytes;
-      index.identities.push(...accepted);
-      if (progress.packageOffset < packages.entries.length) {
-        index.scan = progress;
-        return "indexing" as const;
-      }
+      yield* closeDirectory(scan.packages);
       index.identities.sort(
         (a, b) => compare(a.packageId, b.packageId) || compare(a.revisionId, b.revisionId),
       );
@@ -478,7 +488,9 @@ export const makeListSkillSummaries = Effect.fn("PackageLibrary.makeListSkillSum
       if (cursor?.[2] === "skills") {
         if (index.scan !== undefined)
           return yield* new LibraryOperationError({ reason: "cursor-invalid" });
-        return yield* readyPage(index, limit, [cursor[3], cursor[4], cursor[5]]);
+        const page = yield* readyPage(index, limit, [cursor[3], cursor[4], cursor[5]]);
+        index.replay = undefined;
+        return page;
       }
       const sequence = cursor?.[3];
       if (sequence !== undefined) {
@@ -490,7 +502,13 @@ export const makeListSkillSummaries = Effect.fn("PackageLibrary.makeListSkillSum
         }
       }
 
-      const status = index.scan === undefined ? "ready" : yield* enumerate(index, index.scan);
+      const scan = index.scan;
+      const status =
+        scan === undefined
+          ? "ready"
+          : yield* enumerate(index, scan).pipe(
+              Effect.onExit((exit) => (Exit.isFailure(exit) ? discard(index) : Effect.void)),
+            );
       const page: LibrarySkillSummaryPage =
         status === "ready"
           ? yield* readyPage(index, limit)
@@ -501,75 +519,106 @@ export const makeListSkillSummaries = Effect.fn("PackageLibrary.makeListSkillSum
                 items: [],
                 nextCursor: encodeCursor([1, index.id, "index", index.sequence + 1]),
               };
-      if (status === "indexing") index.sequence++;
+      if (status === "indexing" || sequence !== undefined) index.sequence++;
       if (status === "index-too-large") {
+        yield* closeDirectory(scan?.revisions);
+        yield* closeDirectory(scan?.packages);
         index.scan = undefined;
         index.terminal = true;
         index.replay = undefined;
         index.identities.length = 0;
         index.identityBytes = 0;
       }
-      if (sequence !== undefined && !index.terminal) index.replay = { sequence, page };
+      if (sequence !== undefined && page.nextCursor !== null) index.replay = { sequence, page };
+      else index.replay = undefined;
       return page;
     });
 
-    const list = Effect.fn("PackageLibrary.listSkillSummaries")(function* (
-      input: LibraryListSkillSummariesInput,
+    const list = Effect.fn("PackageLibrary.listSkillSummaries")(
+      (input: LibraryListSkillSummariesInput, sessionId: AuthSessionId) =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis;
+            for (const index of indexes.values()) {
+              if (index.expiresAt <= now) yield* discard(index);
+            }
+            const cursor = input.cursor === undefined ? undefined : parseCursor(input.cursor);
+            if (input.cursor !== undefined && cursor === undefined) {
+              return yield* new LibraryOperationError({ reason: "cursor-invalid" });
+            }
+            let index: Index;
+            if (cursor === undefined) {
+              index = {
+                id: (yield* random.uuidV4()).replaceAll("-", ""),
+                sessionId,
+                packageId: input.packageId,
+                identities: [],
+                identityBytes: 0,
+                scope: yield* Scope.fork(serviceScope),
+                discarded: yield* Deferred.make<void>(),
+                expiresAt: now + INDEX_TTL_MS,
+                sequence: 0,
+                scan: { packageId: input.packageId },
+              };
+            } else {
+              const found = indexes.get(cursor[1]);
+              if (found === undefined)
+                return yield* new LibraryOperationError({ reason: "cursor-expired" });
+              if (found.sessionId !== sessionId || found.packageId !== input.packageId) {
+                return yield* new LibraryOperationError({ reason: "cursor-invalid" });
+              }
+              index = found;
+            }
+            const page = yield* restore(serve(index, input.limit ?? DEFAULT_LIMIT, cursor)).pipe(
+              Effect.onExit((exit) =>
+                Exit.isFailure(exit) && cursor === undefined ? discard(index) : Effect.void,
+              ),
+            );
+            const retain =
+              page.nextCursor !== null ||
+              cursor?.[2] === "skills" ||
+              (cursor !== undefined && index.terminal === true);
+            if (!retain) {
+              yield* discard(index);
+              return page;
+            }
+
+            index.expiresAt = (yield* Clock.currentTimeMillis) + INDEX_TTL_MS;
+            const retained = indexes.delete(index.id);
+            if (!retained) {
+              const owned = [...indexes.values()].filter(
+                (candidate) => candidate.sessionId === sessionId,
+              );
+              if (owned.length >= MAX_SESSION_INDEXES) yield* discard(owned[0]!);
+              if (indexes.size >= MAX_INDEXES) yield* discard(indexes.values().next().value!);
+            }
+            indexes.set(index.id, index);
+            if (!retained)
+              yield* Effect.forkIn(expire(index), serviceScope, { uninterruptible: false });
+            return page;
+          }),
+        ),
+      serial.withPermit,
+    );
+
+    const releaseSession = Effect.fn("PackageLibrary.releaseSkillSummaryIndexes")(function* (
       sessionId: AuthSessionId,
     ) {
-      const now = yield* Clock.currentTimeMillis;
-      for (const [id, index] of indexes) {
-        if (index.expiresAt <= now) indexes.delete(id);
+      for (const index of indexes.values()) {
+        if (index.sessionId === sessionId) yield* discard(index);
       }
-      const cursor = input.cursor === undefined ? undefined : parseCursor(input.cursor);
-      if (input.cursor !== undefined && cursor === undefined) {
-        return yield* new LibraryOperationError({ reason: "cursor-invalid" });
-      }
-      let index: Index;
-      if (cursor === undefined) {
-        index = {
-          id: (yield* random.uuidV4()).replaceAll("-", ""),
-          sessionId,
-          packageId: input.packageId,
-          identities: [],
-          identityBytes: 0,
-          expiresAt: now + INDEX_TTL_MS,
-          sequence: 0,
-          scan: {
-            packageOffset: 0,
-            revisionOffset: 0,
-            packages:
-              input.packageId === undefined
-                ? undefined
-                : { entries: [input.packageId], bytes: input.packageId.length },
-          },
-        };
-      } else {
-        const found = indexes.get(cursor[1]);
-        if (found === undefined)
-          return yield* new LibraryOperationError({ reason: "cursor-expired" });
-        if (found.sessionId !== sessionId || found.packageId !== input.packageId) {
-          return yield* new LibraryOperationError({ reason: "cursor-invalid" });
-        }
-        index = found;
-      }
-      const page = yield* serve(index, input.limit ?? DEFAULT_LIMIT, cursor);
-      index.expiresAt = (yield* Clock.currentTimeMillis) + INDEX_TTL_MS;
-      indexes.delete(index.id);
-      if (page.nextCursor !== null || cursor !== undefined) {
-        if (indexes.size === MAX_INDEXES) indexes.delete(indexes.keys().next().value!);
-        indexes.set(index.id, index);
-      }
-      return page;
     }, serial.withPermit);
 
-    return (input: LibraryListSkillSummariesInput, sessionId: AuthSessionId) =>
-      admission
-        .withPermitsIfAvailable(1)(list(input, sessionId))
-        .pipe(
-          Effect.flatMap(
-            Option.match({ onNone: () => Effect.fail(unavailable()), onSome: Effect.succeed }),
+    return {
+      list: (input: LibraryListSkillSummariesInput, sessionId: AuthSessionId) =>
+        admission
+          .withPermitsIfAvailable(1)(list(input, sessionId))
+          .pipe(
+            Effect.flatMap(
+              Option.match({ onNone: () => Effect.fail(unavailable()), onSome: Effect.succeed }),
+            ),
           ),
-        );
+      releaseSession,
+    };
   },
 );

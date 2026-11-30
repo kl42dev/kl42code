@@ -165,6 +165,24 @@ const summaryTree = {
   "skills/review/SKILL.md": "Review a change.",
 };
 
+function mockSummaryDirectory(entryAt: (offset: number) => string | null) {
+  let reads = 0;
+  let closed = false;
+  vi.mocked(NodeFSP.opendir).mockImplementationOnce(() =>
+    Promise.resolve({
+      read: () => {
+        const name = entryAt(reads++);
+        return Promise.resolve(name === null ? null : { name });
+      },
+      close: () => {
+        closed = true;
+        return Promise.resolve();
+      },
+    } as unknown as NodeFS.Dir),
+  );
+  return { reads: () => reads, closed: () => closed };
+}
+
 describe("PackageLibrary skill summaries", () => {
   it.effect("resumes bounded name steps once and binds both kinds of cursors to the session", () =>
     Effect.gen(function* () {
@@ -174,14 +192,17 @@ describe("PackageLibrary skill summaries", () => {
       const { root } = yield* makeSource(summaryTree);
       const revisionId = yield* importSource(root);
       const directory = `${config.stateDir}/library/revisions/${summaryPackageId}`;
-      yield* Effect.forEach(
-        Array.from({ length: 4_100 }, (_, index) => index),
-        (index) => fs.writeFileString(`${directory}/ignored-${index}`, ""),
-        { concurrency: 16, discard: true },
+      const scan = mockSummaryDirectory((offset) =>
+        offset < 4_100
+          ? `ignored-${offset}`
+          : offset === 4_100
+            ? `${revisionId.slice(7)}.json`
+            : null,
       );
       const query = { packageId: summaryPackageId, limit: 1 };
       const first = yield* library.listSkillSummaries(query, sessionId);
       expect(first).toMatchObject({ status: skillsFixture.indexing.status, items: [] });
+      expect(scan.reads()).toBe(2_048);
       const step = { ...query, cursor: first.nextCursor! };
       const [second, replay] = yield* Effect.all(
         [library.listSkillSummaries(step, sessionId), library.listSkillSummaries(step, sessionId)],
@@ -190,6 +211,7 @@ describe("PackageLibrary skill summaries", () => {
       expect(second).toMatchObject({ status: "indexing", items: [] });
       expect(second.nextCursor).not.toBe(first.nextCursor);
       expect(replay).toEqual(second);
+      expect(scan.reads()).toBe(4_096);
       for (const [filter, session] of [
         [step, AuthSessionId.make("different-session")],
         [{ ...step, packageId: PACKAGE_ID }, sessionId],
@@ -202,6 +224,7 @@ describe("PackageLibrary skill summaries", () => {
       const ready = yield* library.listSkillSummaries(lastStep, sessionId);
       expect(ready.items).toMatchObject([{ revisionId, componentId: "review" }]);
       expect(yield* library.listSkillSummaries(lastStep, sessionId)).toEqual(ready);
+      expect(scan.closed()).toBe(true);
       expect(yield* library.listSkillSummaries(step, sessionId).pipe(Effect.flip)).toMatchObject(
         skillsFixture.cursorError,
       );
@@ -209,6 +232,9 @@ describe("PackageLibrary skill summaries", () => {
       const final = yield* library.listSkillSummaries(resume, sessionId);
       expect(final).toMatchObject({ items: [{ componentId: "verify" }], nextCursor: null });
       expect(yield* library.listSkillSummaries(resume, sessionId)).toEqual(final);
+      expect(
+        yield* library.listSkillSummaries(lastStep, sessionId).pipe(Effect.flip),
+      ).toMatchObject(skillsFixture.cursorError);
       yield* fs.remove(`${directory}/${revisionId.slice(7)}.json`);
       expect(yield* library.listSkillSummaries(resume, sessionId)).toMatchObject({
         items: [{ kind: "revision-status", revisionId, status: "manifest-missing" }],
@@ -221,63 +247,134 @@ describe("PackageLibrary skill summaries", () => {
     }).pipe(Effect.provide(libraryLayer)),
   );
 
-  it.effect(
-    "closes an oversized directory snapshot and evicts the oldest of eight live indexes",
-    () =>
-      Effect.gen(function* () {
-        const library = yield* PackageLibrary.PackageLibrary;
-        const { root } = yield* makeSource(summaryTree);
-        yield* importSource(root);
-        const query = { packageId: summaryPackageId, limit: 1 };
-        let reads = 0;
-        let closed = false;
-        vi.mocked(NodeFSP.opendir).mockImplementationOnce(() =>
-          Promise.resolve({
-            read: () =>
-              Promise.resolve({ name: `${String(reads++).padStart(6, "0")}${"x".repeat(249)}` }),
-            close: () => {
-              closed = true;
-              return Promise.resolve();
-            },
-          } as unknown as NodeFS.Dir),
+  it.effect("evicts the oldest of eight live indexes only when another is retained", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const { root } = yield* makeSource(summaryTree);
+      yield* importSource(root);
+      const query = { packageId: summaryPackageId, limit: 1 };
+      const first = yield* library.listSkillSummaries(query, sessionId);
+      expect(first.nextCursor).not.toBeNull();
+      const cursors = [first.nextCursor!];
+      for (let index = 1; index < 8; index++) {
+        const page = yield* library.listSkillSummaries(
+          query,
+          AuthSessionId.make(`session-${index}`),
         );
-        expect(yield* library.listSkillSummaries(query, sessionId)).toEqual(
-          skillsFixture.indexTooLarge,
-        );
-        expect(closed).toBe(true);
-        expect(reads).toBeLessThanOrEqual(Math.floor((8 * 1024 * 1024) / (255 + 8)) + 1);
+        expect(page.nextCursor).not.toBeNull();
+        cursors.push(page.nextCursor!);
+      }
+      expect(
+        yield* library.listSkillSummaries(
+          { packageId: "missing" as LibraryPackageId },
+          AuthSessionId.make("other"),
+        ),
+      ).toEqual({
+        status: "ready",
+        items: [],
+        nextCursor: null,
+      });
+      expect(
+        yield* library.listSkillSummaries({ ...query, cursor: cursors[0]! }, sessionId),
+      ).toMatchObject({ items: [{ componentId: "verify" }], nextCursor: null });
+      yield* library.listSkillSummaries(query, AuthSessionId.make("other"));
+      expect(
+        yield* library
+          .listSkillSummaries({ ...query, cursor: cursors[1]! }, AuthSessionId.make("session-1"))
+          .pipe(Effect.flip),
+      ).toMatchObject(skillsFixture.cursorError);
+    }).pipe(Effect.provide(libraryLayer)),
+  );
 
-        const first = yield* library.listSkillSummaries(query, sessionId);
-        expect(first.nextCursor).not.toBeNull();
-        const cursors = [first.nextCursor!];
-        for (let index = 1; index < 8; index++) {
-          const page = yield* library.listSkillSummaries(
-            query,
-            AuthSessionId.make(`session-${index}`),
-          );
-          expect(page.nextCursor).not.toBeNull();
-          cursors.push(page.nextCursor!);
+  it.effect("streams 30,000 revisions without retaining their provenance names", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const { root } = yield* makeSource({
+        ...summaryTree,
+        "t3-package.json": manifest({
+          packageId: "a".repeat(35),
+          components: [{ id: "review", kind: "skill", path: "skills/review" }],
+        }),
+      });
+      yield* importSource(root);
+      const query = { packageId: "a".repeat(35) as LibraryPackageId, limit: 1 };
+      const scan = mockSummaryDirectory((offset) =>
+        offset < 60_000
+          ? `${Math.floor(offset / 2)
+              .toString(16)
+              .padStart(64, "0")}${offset % 2 === 0 ? ".json" : ".local.json"}`
+          : null,
+      );
+      let cursor: string | null = null;
+      for (let step = 1; step <= 30; step++) {
+        const page: LibrarySkillSummaryPage = yield* library.listSkillSummaries(
+          { ...query, ...(cursor ? { cursor } : {}) },
+          sessionId,
+        );
+        expect(scan.reads()).toBeLessThanOrEqual(step * 2_048);
+        if (step === 30) {
+          expect(page).toMatchObject({
+            status: "ready",
+            items: [{ kind: "revision-status", status: "manifest-missing" }],
+          });
+          expect(scan.closed()).toBe(true);
+        } else {
+          expect(page.status).toBe("indexing");
         }
-        expect(
-          yield* library.listSkillSummaries(
-            { packageId: "missing" as LibraryPackageId },
-            AuthSessionId.make("other"),
-          ),
-        ).toEqual({
-          status: "ready",
-          items: [],
-          nextCursor: null,
-        });
-        expect(
-          yield* library.listSkillSummaries({ ...query, cursor: cursors[0]! }, sessionId),
-        ).toMatchObject({ items: [{ componentId: "verify" }], nextCursor: null });
-        yield* library.listSkillSummaries(query, AuthSessionId.make("other"));
-        expect(
-          yield* library
-            .listSkillSummaries({ ...query, cursor: cursors[1]! }, AuthSessionId.make("session-1"))
-            .pipe(Effect.flip),
-        ).toMatchObject(skillsFixture.cursorError);
-      }).pipe(Effect.provide(libraryLayer)),
+        cursor = page.nextCursor;
+      }
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect("releases directory handles at idle expiry and at disconnect", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const { root } = yield* makeSource(summaryTree);
+      yield* importSource(root);
+      const query = { packageId: summaryPackageId };
+      const expiredScan = mockSummaryDirectory((offset) => (offset < 4_100 ? "ignored" : null));
+      const expired = yield* library.listSkillSummaries(query, sessionId);
+      expect(expiredScan.closed()).toBe(false);
+      yield* TestClock.adjust("61 seconds");
+      expect(expiredScan.closed()).toBe(true);
+      expect(
+        yield* library
+          .listSkillSummaries({ ...query, cursor: expired.nextCursor! }, sessionId)
+          .pipe(Effect.flip),
+      ).toMatchObject(skillsFixture.cursorError);
+      const disconnectedScan = mockSummaryDirectory((offset) =>
+        offset < 4_100 ? "ignored" : null,
+      );
+      const disconnected = yield* library.listSkillSummaries(query, sessionId);
+      expect(disconnectedScan.closed()).toBe(false);
+      yield* library.releaseSkillSummaryIndexes(sessionId);
+      expect(disconnectedScan.closed()).toBe(true);
+      expect(
+        yield* library
+          .listSkillSummaries({ ...query, cursor: disconnected.nextCursor! }, sessionId)
+          .pipe(Effect.flip),
+      ).toMatchObject(skillsFixture.cursorError);
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect("retains only the two latest indexes for a session", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const { root } = yield* makeSource(summaryTree);
+      yield* importSource(root);
+      const query = { packageId: summaryPackageId, limit: 1 };
+      const first = yield* library.listSkillSummaries(query, sessionId);
+      const second = yield* library.listSkillSummaries(query, sessionId);
+      yield* library.listSkillSummaries(query, sessionId);
+      expect(
+        yield* library
+          .listSkillSummaries({ ...query, cursor: first.nextCursor! }, sessionId)
+          .pipe(Effect.flip),
+      ).toMatchObject(skillsFixture.cursorError);
+      expect(
+        yield* library.listSkillSummaries({ ...query, cursor: second.nextCursor! }, sessionId),
+      ).toMatchObject({ items: [{ componentId: "verify" }] });
+    }).pipe(Effect.provide(libraryLayer)),
   );
 
   it.effect("keeps a terminal overflow visible across cursor spellings", () =>
