@@ -5147,6 +5147,34 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const suppressed = ClaudeAdapterV2.suppressesClaudeLegacyIdleCompaction;
         assert.isFunction(suppressed);
         assert.isTrue(suppressed(matched));
+        assert.isTrue(suppressed({ ...matched, desired: policy(1, share(5_000), basis) }));
+        const { liveGeneration: _liveGeneration, ...detached } = matched;
+        assert.isFalse(suppressed(detached));
+        const { windowTokens: _windowTokens, ...unknownWindow } = basis;
+        for (const differentPolicy of [
+          policy(1, fixed(120_000), basis),
+          policy(1, fixed(100_000), unknownWindow),
+          { ...desired, threadRevision: CommandId.make("superseded-policy-revision") },
+        ]) {
+          assert.isFalse(suppressed({ ...matched, desired: differentPolicy }));
+        }
+        assert.isFalse(
+          suppressed({
+            ...matched,
+            providerThread: {
+              ...matched.providerThread,
+              providerInstanceId: ProviderInstanceId.make("other-claude"),
+            },
+          }),
+        );
+        for (const status of ["error", "closed", "archived"] as const) {
+          assert.isFalse(
+            suppressed({
+              ...matched,
+              providerThread: { ...matched.providerThread, status },
+            }),
+          );
+        }
         assert.isFalse(suppressed({ ...matched, driver: T3_INSTRUCTION_DRIVERS.omlx }));
         assert.isFalse(suppressed({ ...matched, liveGeneration: "detached-generation" }));
         assert.isFalse(suppressed({ ...matched, desired: policy(2, fixed(100_000), basis) }));

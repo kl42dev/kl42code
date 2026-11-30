@@ -1006,6 +1006,12 @@ describe("Claude legacy idle compaction suppression", () => {
           const pendingUnheld = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
             (run) => run.userMessageId === MessageId.make("msg:p1-1-tag-unheld"),
           )!;
+          const successorStarting = yield* harness.watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.userMessageId === MessageId.make("msg:p1-1-unheld-real") &&
+              event.payload.status === "starting",
+          );
           assert.equal(pendingUnheld.status, "starting");
           {
             const cutEntered = yield* Deferred.make<void>();
@@ -1045,7 +1051,7 @@ describe("Claude legacy idle compaction suppression", () => {
             yield* Deferred.succeed(releaseCut, undefined);
             yield* Fiber.join(inFlight);
           }
-          yield* orchestrator.resumeQueuedRuns;
+          yield* Fiber.join(successorStarting);
           yield* worker.drain();
           const afterCase1 = yield* orchestrator.getThreadProjection(threadId);
           assert.equal(
@@ -1147,6 +1153,50 @@ describe("Claude legacy idle compaction suppression", () => {
           );
         }),
       ),
+  );
+
+  it.effect("does not admit a tagged start when its current policy cannot be read", () =>
+    withClaudeHarness("tagged-policy-read-failure", {}, (harness) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadId = ThreadId.make("tagged-policy-read-failure");
+        yield* harness.createThread(threadId);
+        yield* dispatchPrompt(threadId, "policy-read-seed", "Seed", {
+          dispatchMode: "start_immediately",
+        });
+        yield* worker.drain();
+        yield* harness.completeLatestTurn(threadId);
+        yield* dispatchTaggedCompact(threadId, "policy-read-tag", "onReturn", {
+          dispatchMode: "start_immediately",
+        });
+        yield* harness.settings.updateSettings({
+          projectContextDefaults: { [harness.projectId]: { contextPolicy: { mode: "off" } } },
+        });
+
+        const readError = new ProjectionStore.ProjectionStoreReadError({
+          threadId,
+          cause: "Injected tagged admission projection read failure",
+        });
+        const getThread = store.getThread;
+        const getThreadRecords = store.getThreadRecords;
+        using _threadRead = vi
+          .spyOn(store, "getThread")
+          .mockImplementation((id) => (id === threadId ? Effect.fail(readError) : getThread(id)));
+        using _recordRead = vi
+          .spyOn(store, "getThreadRecords")
+          .mockImplementation((id, fields, filter) =>
+            id === threadId && filter?.latestProviderTurnUsageOnly === "highestOrdinal"
+              ? Effect.fail(readError)
+              : getThreadRecords(id, fields, filter),
+          );
+        yield* worker.drain();
+        assert.deepEqual(
+          harness.calls.map(({ kind }) => kind),
+          ["startTurn"],
+        );
+      }),
+    ),
   );
 
   it.effect(

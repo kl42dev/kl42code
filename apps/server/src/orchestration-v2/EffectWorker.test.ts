@@ -127,7 +127,6 @@ function layerExecutorFor(input: {
         peek: () => Effect.succeedNone,
         sessionChanges: Stream.empty,
         isLive: () => Effect.succeed(false),
-        readLiveContextPolicyBinding: () => Effect.undefined,
         close: () => Effect.void,
         closeInstance: () => Effect.void,
         release: () => record("release"),

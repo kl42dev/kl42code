@@ -1056,52 +1056,32 @@ export const layer: Layer.Layer<
       const checkTaggedIdleCompactionSuppressed = Effect.fn(
         "ProviderTurnStartService.checkTaggedIdleCompactionSuppressed",
       )(function* (settings: ServerSettingsValue) {
-        const freshThread = yield* projectionStore
-          .getThread(projection.thread.id)
-          .pipe(Effect.option);
-        if (Option.isNone(freshThread)) {
-          return {
-            suppressed: false,
-            currentProviderThread: providerThread,
-            threadContextPolicyRevision: undefined as CommandId | null | undefined,
-          };
-        }
-        const currentRecords =
-          run.freshContext === true
-            ? undefined
-            : Option.getOrUndefined(
-                yield* projectionStore
-                  .getThreadRecords(projection.thread.id, ["providerThreads", "providerTurns"], {
-                    providerThreadIds: [providerThread.id],
-                    providerTurnThreadIds: [providerThread.id],
-                    latestProviderTurnUsageOnly: "highestOrdinal",
-                  })
-                  .pipe(Effect.option),
-              );
-        const currentProviderThread =
-          run.freshContext === true
-            ? undefined
-            : (currentRecords?.providerThreads[0] ?? providerThread);
-        const observedWindowTokens = latestObservedProviderThreadWindowTokens(
-          currentProviderThread?.id,
-          currentRecords?.providerTurns ?? [],
+        const current = yield* projectionStore.getThreadRecords(
+          projection.thread.id,
+          run.freshContext === true ? [] : ["providerThreads", "providerTurns"],
+          {
+            providerThreadIds: [providerThread.id],
+            providerTurnThreadIds: [providerThread.id],
+            latestProviderTurnUsageOnly: "highestOrdinal",
+          },
         );
+        const currentProviderThread = current.providerThreads[0];
         const suppressed = yield* isClaudeLegacyIdleCompactionSuppressed({
           driver: providerThread.driver,
-          thread: freshThread.value,
+          thread: current.thread,
           modelSelection: run.modelSelection,
           settings,
           providerThread: currentProviderThread,
-          observedWindowTokens,
+          observedWindowTokens: latestObservedProviderThreadWindowTokens(
+            currentProviderThread?.id,
+            current.providerTurns,
+          ),
           providerSessions,
         });
         return {
           suppressed,
           currentProviderThread: currentProviderThread ?? providerThread,
-          threadContextPolicyRevision: (freshThread.value.contextPolicyRevision ?? null) as
-            | CommandId
-            | null
-            | undefined,
+          threadContextPolicyRevision: current.thread.contextPolicyRevision ?? null,
         };
       });
       const cancelSuppressedIdleCompaction = Effect.fn(
@@ -1131,14 +1111,9 @@ export const layer: Layer.Layer<
         });
       });
       if (isTaggedClaudeIdleCompaction) {
-        const decision = yield* serverSettings
-          .withSettingsSnapshot(checkTaggedIdleCompactionSuppressed)
-          .pipe(
-            Effect.orElseSucceed(() => ({
-              suppressed: false,
-              currentProviderThread: providerThread,
-            })),
-          );
+        const decision = yield* serverSettings.withSettingsSnapshot(
+          checkTaggedIdleCompactionSuppressed,
+        );
         if (decision.suppressed) {
           yield* cancelSuppressedIdleCompaction(decision.currentProviderThread);
           return;
@@ -2570,52 +2545,29 @@ export const layer: Layer.Layer<
                   ),
             };
       if (piDurableDelivery === undefined) {
-        if (isTaggedClaudeIdleCompaction) {
-          const admission = yield* serverSettings
-            .withSettingsSnapshot((settings) =>
+        const committed = yield* isTaggedClaudeIdleCompaction
+          ? serverSettings.withSettingsSnapshot((settings) =>
               Effect.gen(function* () {
                 while (true) {
                   const decision = yield* checkTaggedIdleCompactionSuppressed(settings);
                   if (decision.suppressed) {
                     yield* cancelSuppressedIdleCompaction(decision.currentProviderThread);
-                    return "suppressed" as const;
+                    return false;
                   }
                   const written = yield* eventSink.writeIfRunCurrent({
                     ...runningWrite,
-                    ...(decision.threadContextPolicyRevision === undefined
-                      ? {}
-                      : {
-                          expectedThreadContextPolicyRevision: decision.threadContextPolicyRevision,
-                        }),
+                    expectedThreadContextPolicyRevision: decision.threadContextPolicyRevision,
                   });
-                  if (written.committed) return "committed" as const;
-                  if (written.threadContextPolicyChanged === true) continue;
-                  return "stale" as const;
+                  if (written.threadContextPolicyChanged !== true) return written.committed;
                 }
               }),
             )
-            .pipe(
-              Effect.catchTags({
-                ServerSettingsError: () =>
-                  eventSink
-                    .writeIfRunCurrent(runningWrite)
-                    .pipe(
-                      Effect.map(({ committed }) =>
-                        committed ? ("committed" as const) : ("stale" as const),
-                      ),
-                    ),
-              }),
-            );
-          if (admission !== "committed") {
-            if (admission === "stale" && managedHost) yield* requeueIfHostHeld();
-            return;
-          }
-        } else {
-          const { committed } = yield* eventSink.writeIfRunCurrent(runningWrite);
-          if (!committed) {
-            if (managedHost) yield* requeueIfHostHeld();
-            return;
-          }
+          : eventSink
+              .writeIfRunCurrent(runningWrite)
+              .pipe(Effect.map(({ committed }) => committed));
+        if (!committed) {
+          if (managedHost) yield* requeueIfHostHeld();
+          return;
         }
       }
       const preSendStatus = piDurableDelivery === undefined ? "running" : "starting";

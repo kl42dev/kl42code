@@ -1,19 +1,20 @@
 import {
   ProviderDriverKind,
-  type ContextPolicyBinding,
+  resolveContextPoint,
   type ContextPolicySnapshot,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
-  type ProviderSessionId,
   type ProviderThreadId,
   type ServerSettings,
-  type ThreadId,
 } from "@t3tools/contracts";
-import { suppressesClaudeLegacyIdleCompaction } from "@t3tools/shared/claudeCompaction";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
+import { matchesContextPolicyAttachment } from "./ContextPolicyAttachment.ts";
+import type { ProviderSessionManagerV2Shape } from "./ProviderSessionManager.ts";
 
 const CLAUDE_DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
 
@@ -40,6 +41,34 @@ export function resolveEffectiveContextPolicy(
         ...reset,
       }
     : { key: { source: "baseline" }, ...reset };
+}
+
+export function suppressesClaudeLegacyIdleCompaction(input: {
+  readonly driver: ProviderDriverKind;
+  readonly desired: Pick<ContextPolicySnapshot, "policy" | "key" | "threadRevision" | "basis">;
+  readonly providerThread?: OrchestrationV2ProviderThread;
+  readonly liveGeneration?: string;
+}): boolean {
+  if (input.driver !== CLAUDE_DRIVER_KIND) return false;
+  const { policy, key, threadRevision, basis } = input.desired;
+  if (policy?.mode === "off") return true;
+  const thread = input.providerThread;
+  const binding = thread?.contextPolicyBinding;
+  return (
+    policy?.mode === "threshold" &&
+    thread?.driver === CLAUDE_DRIVER_KIND &&
+    thread.providerInstanceId === basis.modelSelection.instanceId &&
+    binding?.result.status === "applied" &&
+    binding.result.target.mode === "threshold" &&
+    binding.attachment.generation === input.liveGeneration &&
+    matchesContextPolicyAttachment(binding.attachment, thread) &&
+    Equal.equals(binding.key, key) &&
+    binding.threadRevision === threadRevision &&
+    modelSelectionsEqual(binding.basis.modelSelection, basis.modelSelection) &&
+    basis.windowTokens !== undefined &&
+    binding.basis.windowTokens === basis.windowTokens &&
+    binding.result.target.atTokens === resolveContextPoint(policy.at, basis.windowTokens)
+  );
 }
 
 function positiveContextWindow(value: number | null | undefined): number | undefined {
@@ -83,21 +112,7 @@ export const isClaudeLegacyIdleCompactionSuppressed = Effect.fnUntraced(function
   readonly settings: Pick<ServerSettings, "projectSettingsOverrides">;
   readonly providerThread?: OrchestrationV2ProviderThread | undefined;
   readonly observedWindowTokens?: number | null | undefined;
-  readonly providerSessions?:
-    | {
-        readonly readLiveContextPolicyBinding: (input: {
-          readonly providerSessionId: ProviderSessionId;
-          readonly continuationGeneration: string;
-          readonly threadId: ThreadId;
-        }) => Effect.Effect<
-          | {
-              readonly binding: ContextPolicyBinding;
-              readonly windowTokens?: number;
-            }
-          | undefined
-        >;
-      }
-    | undefined;
+  readonly providerSessions?: Pick<ProviderSessionManagerV2Shape, "peek"> | undefined;
 }): Effect.fn.Return<boolean> {
   if (input.driver !== CLAUDE_DRIVER_KIND) return false;
   const effective = resolveEffectiveContextPolicy(input.thread, input.settings);
@@ -108,17 +123,22 @@ export const isClaudeLegacyIdleCompactionSuppressed = Effect.fnUntraced(function
     });
   }
   if (effective.policy?.mode !== "threshold") return false;
-  const binding = input.providerThread?.contextPolicyBinding;
-  if (binding === undefined || input.providerSessions === undefined) return false;
-  const liveEvidence = yield* input.providerSessions.readLiveContextPolicyBinding({
-    providerSessionId: binding.attachment.providerSessionId,
-    continuationGeneration: binding.attachment.generation,
-    threadId: input.thread.id,
-  });
+  const providerThread = input.providerThread;
+  if (providerThread?.contextPolicyBinding === undefined || input.providerSessions === undefined)
+    return false;
+  const binding = providerThread.contextPolicyBinding;
+  const runtime = Option.getOrUndefined(
+    yield* input.providerSessions.peek(
+      binding.attachment.providerSessionId,
+      binding.attachment.generation,
+      input.thread.id,
+    ),
+  );
+  const liveEvidence = yield* runtime?.currentContextPolicyBinding ?? Effect.undefined;
   if (liveEvidence === undefined || !Equal.equals(liveEvidence.binding, binding)) return false;
   const definedWindows = [
     positiveContextWindow(liveEvidence.windowTokens),
-    positiveContextWindow(input.providerThread?.contextUsage?.maxTokens),
+    positiveContextWindow(providerThread.contextUsage?.maxTokens),
     positiveContextWindow(input.observedWindowTokens),
   ].filter((value): value is number => value !== undefined);
   if (definedWindows.length === 0 || new Set(definedWindows).size > 1) return false;
@@ -132,7 +152,7 @@ export const isClaudeLegacyIdleCompactionSuppressed = Effect.fnUntraced(function
         windowTokens,
       },
     },
-    ...(input.providerThread === undefined ? {} : { providerThread: input.providerThread }),
+    providerThread,
     liveGeneration: liveEvidence.binding.attachment.generation,
   });
 });

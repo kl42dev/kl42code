@@ -13,7 +13,6 @@ import {
   CLAUDE_RESUME_COMPACTION_NEVER_ANSWER,
   COMPACTION_SUGGESTION_MIN_TOKENS,
   isClaudeResumeCompactionQuestion,
-  suppressesClaudeLegacyIdleCompaction,
 } from "@t3tools/shared/claudeCompaction";
 import * as DateTime from "effect/DateTime";
 
@@ -281,33 +280,15 @@ export function shouldOfferResumeCompaction(input: {
   );
 }
 
-/**
- * Suppresses Claude's legacy return compaction only when the server supplies effective Off;
- * native threshold suppression stays server-authoritative and missing effective policy keeps legacy behavior.
- */
+/** Clients use effective Off from the owning server. */
 export function suppressesClientLegacyIdleCompaction(input: {
   readonly driver: ProviderDriverKind | null | undefined;
-  readonly projection:
-    | Pick<ThreadStructure, "thread" | "effectiveContextPolicy">
-    | null
-    | undefined;
-  readonly selection: ModelSelection | null | undefined;
+  readonly projection: Pick<ThreadStructure, "effectiveContextPolicy"> | null | undefined;
 }): boolean {
-  if (input.driver == null || input.projection == null || input.selection == null) return false;
-  const effective = input.projection.effectiveContextPolicy;
-  if (effective === undefined) return false;
-  const thread = input.projection.thread;
-  return suppressesClaudeLegacyIdleCompaction({
-    driver: input.driver,
-    desired: {
-      ...(effective.policy === undefined ? {} : { policy: effective.policy }),
-      key: effective.key,
-      ...(thread.contextPolicyRevision === undefined
-        ? {}
-        : { threadRevision: thread.contextPolicyRevision }),
-      basis: { modelSelection: input.selection },
-    },
-  });
+  return (
+    input.driver === "claudeAgent" &&
+    input.projection?.effectiveContextPolicy?.policy?.mode === "off"
+  );
 }
 
 /**
@@ -351,7 +332,6 @@ export function compactBeforeSendTokens(input: {
       suppressesClientLegacyIdleCompaction({
         driver: provider.driver,
         projection,
-        selection: input.selection,
       })) ||
     !provider.slashCommands.some((command) => command.name === "compact") ||
     resolvePendingHandoff(projection, input.selection, input.providers) !== null ||

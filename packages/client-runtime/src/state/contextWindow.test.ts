@@ -447,14 +447,12 @@ describe("compactBeforeSendTokens", () => {
       suppressesClientLegacyIdleCompaction({
         driver: ProviderDriverKind.make("omlx"),
         projection,
-        selection: input.selection,
       }),
     ).toBe(false);
     expect(
       suppressesClientLegacyIdleCompaction({
         driver: ProviderDriverKind.make("claudeAgent"),
         projection,
-        selection: input.selection,
       }),
     ).toBe(true);
   });

@@ -2733,7 +2733,6 @@ export default function ChatView(props: ChatViewProps) {
       suppressesClientLegacyIdleCompaction({
         driver: selectedProvider,
         projection: serverProjection,
-        selection: pendingHandoffSelection,
       })
     ) &&
     !resumeCompactionPermanentlyDismissed &&

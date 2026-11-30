@@ -231,7 +231,6 @@ function layerSessions(
         Effect.succeed(providerSessionId === liveSessionId ? Option.some(runtime) : Option.none()),
       sessionChanges: Stream.empty,
       isLive: (providerSessionId) => Effect.succeed(providerSessionId === liveSessionId),
-      readLiveContextPolicyBinding: () => Effect.undefined,
       close: () => Effect.void,
       closeInstance: () => Effect.void,
       release: () => Effect.void,

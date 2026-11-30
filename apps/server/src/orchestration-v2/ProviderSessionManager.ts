@@ -4,7 +4,6 @@ import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
-  type ContextPolicyBinding,
   type ContextPolicySnapshot,
   isOrchestrationV2WorkActive,
   ModelSelection,
@@ -343,6 +342,7 @@ export interface ProviderSessionManagerV2Shape {
   readonly peek: (
     providerSessionId: ProviderSessionId,
     continuationGeneration?: string,
+    threadId?: ThreadId,
   ) => Effect.Effect<Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>>;
   readonly sessionChanges: Stream.Stream<ThreadId>;
   readonly peekThreadToolsAttachment: (input: {
@@ -357,17 +357,6 @@ export interface ProviderSessionManagerV2Shape {
     continuationGeneration?: string,
     threadId?: ThreadId,
   ) => Effect.Effect<boolean>;
-  readonly readLiveContextPolicyBinding: (input: {
-    readonly providerSessionId: ProviderSessionId;
-    readonly continuationGeneration: string;
-    readonly threadId: ThreadId;
-  }) => Effect.Effect<
-    | {
-        readonly binding: ContextPolicyBinding;
-        readonly windowTokens?: number;
-      }
-    | undefined
-  >;
   readonly close: (
     providerSessionId: ProviderSessionId,
   ) => Effect.Effect<void, ProviderSessionManagerV2Error>;
@@ -3842,10 +3831,11 @@ export const layerWithOptions = (
       );
 
       const peek: ProviderSessionManagerV2Shape["peek"] = Effect.fn("ProviderSessionManager.peek")(
-        function* (providerSessionId, continuationGeneration) {
+        function* (providerSessionId, continuationGeneration, threadId) {
           const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
           if (
             entry === undefined ||
+            (threadId !== undefined && !entry.attachedThreadIds.has(threadId)) ||
             (continuationGeneration !== undefined &&
               entry.continuationGeneration !== continuationGeneration)
           )
@@ -4197,20 +4187,6 @@ export const layerWithOptions = (
                 (continuationGeneration === undefined ||
                   entry.continuationGeneration === continuationGeneration)
               );
-            }),
-          ),
-        readLiveContextPolicyBinding: ({ providerSessionId, continuationGeneration, threadId }) =>
-          Ref.get(sessions).pipe(
-            Effect.flatMap((current) => {
-              const entry = current.get(sessionKey(providerSessionId));
-              if (
-                entry === undefined ||
-                !entry.attachedThreadIds.has(threadId) ||
-                entry.continuationGeneration !== continuationGeneration
-              ) {
-                return Effect.undefined;
-              }
-              return entry.runtime.currentContextPolicyBinding ?? Effect.undefined;
             }),
           ),
         get: Effect.fn("ProviderSessionManager.get")(

@@ -22,7 +22,9 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import type { ProviderAdapterV2SessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
@@ -686,34 +688,30 @@ describe("IdleCompactionService", () => {
           }),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-          isLive: (id, gen, tid) =>
+          peek: (id, gen, tid) =>
             Effect.succeed(
               "bindingLive" in scenario &&
                 scenario.bindingLive === true &&
                 id === sessionId &&
                 gen === generation &&
-                tid === threadId,
-            ),
-          readLiveContextPolicyBinding: ({
-            providerSessionId,
-            continuationGeneration,
-            threadId: tid,
-          }) =>
-            Effect.succeed(
-              "bindingLive" in scenario &&
-                scenario.bindingLive === true &&
-                !("queryBindingReplaced" in scenario && scenario.queryBindingReplaced === true) &&
-                binding !== undefined &&
-                providerSessionId === sessionId &&
-                continuationGeneration === generation &&
                 tid === threadId
-                ? {
-                    binding,
-                    ...(observedWindowTokens === undefined
-                      ? {}
-                      : { windowTokens: binding.basis.windowTokens }),
-                  }
-                : undefined,
+                ? Option.some({
+                    currentContextPolicyBinding: Effect.succeed(
+                      binding !== undefined &&
+                        !(
+                          "queryBindingReplaced" in scenario &&
+                          scenario.queryBindingReplaced === true
+                        )
+                        ? {
+                            binding,
+                            ...(observedWindowTokens === undefined
+                              ? {}
+                              : { windowTokens: binding.basis.windowTokens }),
+                          }
+                        : undefined,
+                    ),
+                  } as ProviderAdapterV2SessionRuntime)
+                : Option.none(),
             ),
         }),
       );

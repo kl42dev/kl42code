@@ -131,7 +131,6 @@ import {
   CLAUDE_RESUME_COMPACTION_COMPACT_ANSWER,
   CLAUDE_RESUME_COMPACTION_NEVER_ANSWER,
   formatClaudeResumeCompactionQuestion,
-  suppressesClaudeLegacyIdleCompaction,
 } from "@t3tools/shared/claudeCompaction";
 import {
   type ChatAttachment,
@@ -182,7 +181,10 @@ import {
   isDelegatedAppThread,
 } from "@t3tools/contracts";
 import { matchesContextPolicyAttachment } from "../ContextPolicyAttachment.ts";
-import { resolveEffectiveContextPolicy } from "../EffectiveContextPolicy.ts";
+import {
+  resolveEffectiveContextPolicy,
+  suppressesClaudeLegacyIdleCompaction,
+} from "../EffectiveContextPolicy.ts";
 
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import * as Arr from "effect/Array";
@@ -14046,11 +14048,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 }
                 if (CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent) {
                   const opened = getOpenedQuery();
-                  const currentLive =
-                    opened !== null && (yield* Ref.get(queryContext)) === opened && !opened.stopping
-                      ? opened
-                      : null;
-                  const owner = currentLive?.dialogOwner ?? opened?.dialogOwner ?? initialOwner;
+                  const owner = opened?.dialogOwner ?? initialOwner;
                   const latestOwnerThread = yield* (
                     input.readThreadContextPolicy?.(owner.appThread.id) ?? Effect.undefined
                   );
@@ -14063,6 +14061,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       ? currentSettings.value
                       : { projectSettingsOverrides: {} },
                   );
+                  const currentLive =
+                    opened !== null &&
+                    (yield* Ref.get(queryContext)) === opened &&
+                    !opened.stopping &&
+                    opened.dialogOwner === owner
+                      ? opened
+                      : null;
                   const liveBinding = currentLive?.contextPolicyBinding;
                   const windowTokens =
                     currentLive !== null &&
