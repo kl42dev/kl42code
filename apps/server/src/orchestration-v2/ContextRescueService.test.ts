@@ -43,6 +43,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
@@ -194,6 +195,24 @@ const agent = {
   principal: { kind: "agent", key: "agent-a" },
 } satisfies ContextRescue.ContextRescueAccess;
 
+const recordSettingsReadsInTransaction = (reads: Array<string>) =>
+  Layer.effect(
+    ServerSettings.ServerSettingsService,
+    Effect.gen(function* () {
+      const base = yield* ServerSettings.ServerSettingsService;
+      const sql = yield* SqlClient.SqlClient;
+      return {
+        ...base,
+        getSettings: Effect.serviceOption(sql.transactionService).pipe(
+          Effect.flatMap((transaction) => {
+            if (Option.isSome(transaction)) reads.push("getSettings");
+            return base.getSettings;
+          }),
+        ),
+      };
+    }),
+  );
+
 const layerFixture = (
   options: {
     readonly prepare?: ProviderAdapter.ProviderContextRescueFreshBinding["prepare"];
@@ -206,6 +225,7 @@ const layerFixture = (
     >;
     readonly authority?: ContextRescue.ContextRescueAuthority["Service"];
     readonly settings?: Parameters<typeof ServerSettings.ServerSettingsService.layerTest>[0];
+    readonly settingsReadsInTransaction?: Array<string>;
     readonly checkReplayBudget?: ProviderAdapter.ProviderContextRescueFreshBinding["checkReplayBudget"];
     readonly instanceId?: ProviderInstanceId;
     readonly driver?: ProviderDriverKind;
@@ -306,7 +326,13 @@ const layerFixture = (
         ThreadCommandExecutor.layer,
       ),
     ),
-    Layer.provideMerge(ServerSettings.layerTest(fixtureSettings)),
+    Layer.provideMerge(
+      options.settingsReadsInTransaction === undefined
+        ? ServerSettings.layerTest(fixtureSettings)
+        : recordSettingsReadsInTransaction(options.settingsReadsInTransaction).pipe(
+            Layer.provide(ServerSettings.layerTest(fixtureSettings)),
+          ),
+    ),
   );
   return EffectWorker.layer.pipe(
     Layer.provide(Layer.mock(EffectWorker.OrchestrationEffectExecutorV2)({})),
@@ -859,8 +885,9 @@ for (const [origin, stopDuringDelivery] of [
     stopDuringDelivery
       ? "Stop fences an issuing seed and a late receipt cannot resume the queue"
       : `only one admitted ${origin} prompt can issue a prepared seed`,
-    () =>
-      Effect.gen(function* () {
+    () => {
+      const settingsReadsInTransaction: Array<string> = [];
+      return Effect.gen(function* () {
         const service = yield* ContextRescue.ContextRescueService;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const sink = yield* EventSink.EventSinkV2;
@@ -1068,7 +1095,9 @@ for (const [origin, stopDuringDelivery] of [
         expect((yield* service.details({ threadId }, agent).pipe(Effect.flip)).reason).toBe(
           "forbidden",
         );
-      }).pipe(Effect.provide(layerFixture())),
+        expect(settingsReadsInTransaction).toEqual([]);
+      }).pipe(Effect.provide(layerFixture({ settingsReadsInTransaction })));
+    },
   );
 }
 

@@ -210,7 +210,12 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const snapshot = Effect.fn("ContextRescueService.snapshot")(function* (threadId: ThreadId) {
+  // Guards run inside the SQLite write transaction and must not wait on the settings cache,
+  // so every caller reads settings before its commit and passes them in.
+  const snapshot = Effect.fn("ContextRescueService.snapshot")(function* (
+    threadId: ThreadId,
+    config: Effect.Success<typeof settings.getSettings>,
+  ) {
     const projection = yield* projections.getThreadRecords(
       threadId,
       [
@@ -238,7 +243,6 @@ const make = Effect.gen(function* () {
       (row) => row.id === providerThread?.providerSessionId,
     );
     const latest = runs.findLast((run) => run.status !== "queued");
-    const config = yield* settings.getSettings;
     const enabled = resolveProjectProviderInstanceEnabled(
       config,
       thread.projectId,
@@ -334,7 +338,7 @@ const make = Effect.gen(function* () {
     function* (input: ContextRescuePreflightInput, access: ContextRescueAccess) {
       const { threadId, route } = input;
       yield* authorize(access, threadId, "read");
-      const view = yield* snapshot(threadId);
+      const view = yield* snapshot(threadId, yield* settings.getSettings);
       const order = view.thread.contextRescueOrder ?? ContextRescueMethod.literals;
       const control = yield* store.readThread(threadId);
       const active = yield* store.getCurrent(threadId);
@@ -451,7 +455,7 @@ const make = Effect.gen(function* () {
       ) {
         return yield* new ContextRescueError({ threadId, reason: "stale-cut" });
       }
-      const view = yield* snapshot(threadId);
+      const view = yield* snapshot(threadId, yield* settings.getSettings);
       const current = yield* inspect(view, cut.input.route);
       if (current.source === undefined || current.sourceKey !== cut.sourceKey) {
         return yield* new ContextRescueError({ threadId, reason: current.blocked ?? "stale-cut" });
@@ -488,7 +492,7 @@ const make = Effect.gen(function* () {
           ) {
             return yield* new ContextRescueError({ threadId, reason: "stale-cut" });
           }
-          const latest = yield* snapshot(threadId);
+          const latest = yield* snapshot(threadId, yield* settings.getSettings);
           if (latest.projectionKey !== view.projectionKey || latest.blocker !== undefined) {
             return yield* new ContextRescueError({ threadId, reason: "stale-cut" });
           }
@@ -530,10 +534,11 @@ const make = Effect.gen(function* () {
           };
           if (active !== undefined) checks.delete(active.record.receipt.id);
           if (authority === undefined) checks.set(receipt.id, access.authorize);
+          const guardSettings = yield* settings.getSettings;
           const committed = yield* sink
             .commitContextRescue({
               record,
-              guard: snapshot(threadId).pipe(
+              guard: snapshot(threadId, guardSettings).pipe(
                 Effect.map(
                   (v) => v.projectionKey === view.projectionKey && v.blocker === undefined,
                 ),
@@ -641,7 +646,7 @@ const make = Effect.gen(function* () {
     if (DateTime.toEpochMillis(yield* DateTime.now) >= record.deadline) {
       return yield* new ContextRescueError({ threadId, reason: "expired" });
     }
-    const view = yield* snapshot(threadId);
+    const view = yield* snapshot(threadId, yield* settings.getSettings);
     const inspection = yield* inspect(view, route);
     if (inspection.source === undefined || inspection.sourceKey !== record.sourceKey) {
       return yield* new ContextRescueError({ threadId, reason: "stale-cut" });
@@ -676,11 +681,12 @@ const make = Effect.gen(function* () {
         if (!(yield* verifyAuthority(expected.record, "issue"))) {
           return yield* new ContextRescueError({ threadId, reason: "forbidden" });
         }
+        const guardSettings = yield* settings.getSettings.pipe(asPublicError(threadId));
         const advanced = yield* move(
           expected,
           { ...change, phase: "issuing" },
           {
-            guard: snapshot(threadId).pipe(
+            guard: snapshot(threadId, guardSettings).pipe(
               Effect.map(
                 (view) =>
                   view.projectionKey === cut.view.projectionKey && view.blocker === undefined,
@@ -977,6 +983,7 @@ const make = Effect.gen(function* () {
           if (!(yield* verifyAuthority(issuing.record, "binding"))) {
             return yield* failAttempt(receipt, "forbidden");
           }
+          const guardSettings = yield* settings.getSettings.pipe(asPublicError(threadId));
           const swapped = yield* move(
             issuing,
             {
@@ -997,7 +1004,7 @@ const make = Effect.gen(function* () {
                 selection,
               },
               guard: Effect.gen(function* () {
-                const current = yield* snapshot(threadId);
+                const current = yield* snapshot(threadId, guardSettings);
                 if (
                   current.projectionKey !== verified.view.projectionKey ||
                   current.blocker !== undefined
@@ -1331,13 +1338,14 @@ const make = Effect.gen(function* () {
       if (row?.record.receipt.phase !== "claimed" || seed === undefined || target === undefined) {
         return yield* new ContextRescueError({ threadId, reason: "interrupted" });
       }
-      const makeGuard = Effect.fn("ContextRescueService.guardDelivery")(function* () {
+      const makeGuard = Effect.fn("ContextRescueService.guardDelivery")(function* (
+        config: Effect.Success<typeof settings.getSettings>,
+      ) {
         const { thread, runs } = yield* projections.getThreadRecords(threadId, ["runs"], {
           runIds: [runId],
         });
         const generation = (yield* store.readThread(threadId)).stopGeneration;
         const run = runs[0];
-        const config = yield* settings.getSettings;
         if (generation !== row.record.stopGeneration) return "interrupted" as const;
         if (
           thread.activeProviderThreadId !== target.providerThreadId ||
@@ -1398,7 +1406,7 @@ const make = Effect.gen(function* () {
         yield* releaseUnissued(threadId, runId, "forbidden");
         return yield* new ContextRescueError({ threadId, reason: "forbidden" });
       }
-      const guardResult = yield* makeGuard();
+      const guardResult = yield* makeGuard(yield* settings.getSettings);
       if (guardResult !== "ok") {
         yield* releaseUnissued(threadId, runId, guardResult);
         return yield* new ContextRescueError({ threadId, reason: guardResult });
@@ -1421,6 +1429,7 @@ const make = Effect.gen(function* () {
             if (!(yield* verifyAuthority(row.record, "delivery"))) {
               return { status: "forbidden" as const };
             }
+            const guardSettings = yield* settings.getSettings.pipe(asPublicError(threadId));
             const earlyNativeId = turn.providerThread.nativeThreadRef?.nativeId;
             const locked = yield* move(
               row,
@@ -1437,7 +1446,7 @@ const make = Effect.gen(function* () {
                         },
                       },
                     }),
-                guard: makeGuard().pipe(
+                guard: makeGuard(guardSettings).pipe(
                   Effect.flatMap((reason) =>
                     reason === "ok"
                       ? Effect.succeed(true)
