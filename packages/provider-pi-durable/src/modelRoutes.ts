@@ -523,8 +523,9 @@ export function computePiDurableDestinationDigest({
 }
 
 export function isOpenRouterDynamicAlias(modelId: string): boolean {
-  const normalized = modelId.toLowerCase();
-  return normalized === "openrouter/auto" || normalized === "auto" || normalized.includes(":");
+  if (modelId === "openrouter/auto" || modelId === "auto") return true;
+  const lastSlash = modelId.lastIndexOf("/");
+  return modelId.indexOf(":", lastSlash + 1) !== -1;
 }
 
 function validateThinkingLevels(

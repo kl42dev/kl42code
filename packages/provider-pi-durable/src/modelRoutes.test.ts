@@ -723,23 +723,16 @@ describe("isOpenRouterDynamicAlias", () => {
   it.each([
     { modelId: "openrouter/auto", expected: true },
     { modelId: "auto", expected: true },
-    { modelId: "OpenRouter/Auto", expected: true },
-    { modelId: "AUTO", expected: true },
+    { modelId: "OpenRouter/Auto", expected: false },
+    { modelId: "AUTO", expected: false },
+    { modelId: "provider:group/model", expected: false },
+    { modelId: "provider:group/model:free", expected: true },
     { modelId: "openai/gpt-4o:free", expected: true },
-    { modelId: "openai/gpt-4o:beta", expected: true },
-    { modelId: "openai/gpt-4o:nitro", expected: true },
-    { modelId: "openai/gpt-4o:floor", expected: true },
-    { modelId: "openai/gpt-4o:online", expected: true },
-    { modelId: "openai/gpt-4o:exacto", expected: true },
-    { modelId: "openai/gpt-4o:extended", expected: true },
     { modelId: "anthropic/claude-sonnet-4:custom-routing", expected: true },
     { modelId: "openai/gpt-4o:", expected: true },
     { modelId: ":free", expected: true },
     { modelId: "openai/gpt-4o", expected: false },
     { modelId: "openai/gpt-4o-auto", expected: false },
-    { modelId: "anthropic/claude-3.7-sonnet", expected: false },
-    { modelId: "meta-llama/llama-3.3-70b-instruct", expected: false },
-    { modelId: "deepseek/deepseek-r1-0528", expected: false },
   ])("classifies '$modelId' as dynamic alias = $expected", ({ modelId, expected }) => {
     expect(isOpenRouterDynamicAlias(modelId)).toBe(expected);
   });
