@@ -300,10 +300,10 @@ describe("compactBeforeSendTokens", () => {
       expected: null,
     },
     {
-      name: "suppresses legacy return compaction from committed thread Off on an older server omitting effectiveContextPolicy",
+      name: "keeps legacy return compaction active on an older server omitting effectiveContextPolicy even when thread Off is stamped",
       threadContextPolicy: { mode: "off" as const },
       threadContextPolicyRevision: CommandId.make("cmd-older-server-off"),
-      expected: null,
+      expected: 293_611,
     },
     {
       name: "does not suppress when the projection is an unsynchronized warm cache",

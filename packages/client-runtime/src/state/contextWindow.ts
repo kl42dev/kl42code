@@ -282,10 +282,8 @@ export function shouldOfferResumeCompaction(input: {
 }
 
 /**
- * Whether a synchronized client projection suppresses Claude's legacy return compaction.
- * Clients do not carry the server's live session generation on the wire, so they suppress
- * committed effective Off on `claudeAgent` while applied native threshold suppression stays
- * server-authoritative.
+ * Suppresses Claude's legacy return compaction only when the server supplies effective Off;
+ * native threshold suppression stays server-authoritative and missing effective policy keeps legacy behavior.
  */
 export function suppressesClientLegacyIdleCompaction(input: {
   readonly driver: ProviderDriverKind | null | undefined;
@@ -297,33 +295,16 @@ export function suppressesClientLegacyIdleCompaction(input: {
 }): boolean {
   if (input.driver == null || input.projection == null || input.selection == null) return false;
   const effective = input.projection.effectiveContextPolicy;
+  if (effective === undefined) return false;
   const thread = input.projection.thread;
-  const committedThreadPolicy =
-    thread.contextPolicy !== undefined && thread.contextPolicyRevision !== undefined
-      ? {
-          policy: thread.contextPolicy,
-          key: {
-            source: "thread" as const,
-            revision: thread.contextPolicyRevision,
-          },
-          threadRevision: thread.contextPolicyRevision,
-        }
-      : undefined;
-  const resolved =
-    effective !== undefined
-      ? {
-          ...(effective.policy === undefined ? {} : { policy: effective.policy }),
-          key: effective.key,
-          ...(thread.contextPolicyRevision === undefined
-            ? {}
-            : { threadRevision: thread.contextPolicyRevision }),
-        }
-      : committedThreadPolicy;
-  if (resolved === undefined) return false;
   return suppressesClaudeLegacyIdleCompaction({
     driver: input.driver,
     desired: {
-      ...resolved,
+      ...(effective.policy === undefined ? {} : { policy: effective.policy }),
+      key: effective.key,
+      ...(thread.contextPolicyRevision === undefined
+        ? {}
+        : { threadRevision: thread.contextPolicyRevision }),
       basis: { modelSelection: input.selection },
     },
   });
