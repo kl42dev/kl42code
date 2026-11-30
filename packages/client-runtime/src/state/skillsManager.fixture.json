@@ -8705,13 +8705,7 @@
           "reason": null
         }
       ],
-      [
-        "/controls/setPins",
-        {
-          "enabled": true,
-          "reason": null
-        }
-      ],
+      ["/controls/setPins/reason", "policy-locked"],
       [
         "/controls/setTeams",
         {
@@ -8777,6 +8771,193 @@
       ],
       ["/paused", true],
       ["/locked", true]
+    ],
+    "lockedProjectReset": [
+      ["/context/savedThreadId", null],
+      ["/context/draftProjectId", "project"],
+      ["/launch/instanceId"],
+      ["/launch/thread", null],
+      [
+        "/launch/inventoryTarget",
+        {
+          "kind": "project",
+          "projectId": "project"
+        }
+      ],
+      ["/launch/cwd", "/registered"],
+      ["/launch/checkout", "registered"],
+      ["/launch/kind", "project"],
+      ["/tab", "project"],
+      [
+        "/detail",
+        {
+          "kind": "pins",
+          "scope": "project",
+          "stored": ["different"],
+          "inherited": ["review"],
+          "inheritedSource": "environment",
+          "configured": ["different"],
+          "effective": ["different"],
+          "policyLocked": true,
+          "edits": {
+            "add": {
+              "enabled": false,
+              "reason": "policy-locked"
+            },
+            "turnOff": {
+              "enabled": false,
+              "reason": "policy-locked"
+            },
+            "reset": {
+              "enabled": true,
+              "reason": null
+            },
+            "clear": {
+              "enabled": false,
+              "reason": "not-applicable"
+            }
+          }
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/closeDetail",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "needs-thread"
+        }
+      ],
+      ["/controls/setPins/reason", "policy-locked"],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/pinEditors/0/open",
+        {
+          "enabled": false,
+          "reason": "needs-thread"
+        }
+      ],
+      ["/pinEdits/add/reason", "policy-locked"],
+      ["/pinEdits/turnOff/reason", "policy-locked"],
+      [
+        "/pinEdits/reset",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      ["/pinEdits/clear/reason", "not-applicable"],
+      [
+        "/tabs/0",
+        {
+          "id": "thread",
+          "selected": false,
+          "available": false,
+          "select": {
+            "enabled": false,
+            "reason": "needs-thread"
+          }
+        }
+      ],
+      ["/tabs/1/selected", true],
+      [
+        "/target/id",
+        "[\"host\",\"project\",{\"kind\":\"project\",\"projectId\":\"project\"},\"project\",\"/registered\",\"registered\",\"/registered\",null,\"project\",null]"
+      ],
+      [
+        "/target/checkout",
+        {
+          "kind": "registered",
+          "path": "/registered"
+        }
+      ],
+      ["/sources/0/status", "loading"],
+      [
+        "/sources/0/retry",
+        {
+          "enabled": false,
+          "reason": "busy"
+        }
+      ],
+      ["/sources/1/status", "loading"],
+      [
+        "/sources/1/retry",
+        {
+          "enabled": false,
+          "reason": "busy"
+        }
+      ],
+      ["/sources/2/status", "unavailable"],
+      ["/sources/2/label", "private"],
+      [
+        "/sources/2/retry",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/sourceProgress/inventory",
+        {
+          "mode": "skills",
+          "reason": null
+        }
+      ],
+      ["/sourceProgress/local/reason", null],
+      ["/teamsStatus", "idle"],
+      ["/teams", []],
+      ["/rows", []],
+      ["/emptyReason", "loading"],
+      ["/pinTarget/scope", "project"],
+      [
+        "/configuredPins",
+        [
+          {
+            "key": "different",
+            "remove": {
+              "enabled": false,
+              "reason": "policy-locked"
+            },
+            "status": "unknown"
+          }
+        ]
+      ],
+      ["/locked", true],
+      [
+        "/pins",
+        {
+          "source": "project",
+          "configured": ["different"],
+          "effective": ["different"]
+        }
+      ],
+      ["/permissions/setActivePrompts", false],
+      ["/permissions/readThreadInstructions", false]
     ],
     "unlockedDriverPins": [
       [

@@ -2997,6 +2997,21 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   p.open();
   await p.adapter.openPins("driver", driver);
   save("policyClear", p.adapter);
+  using lockedProject = setup({
+    context: draft,
+    capabilities: {
+      managedPolicy: { organization: "Fixture", lockedSettings: ["defaultActivePromptSkills"] },
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        activePromptsEnabled: true,
+        defaultActivePromptSkills: ["review"],
+        projectSettingsOverrides: { [project]: { defaultActivePromptSkills: ["different"] } },
+      },
+    },
+  });
+  lockedProject.open();
+  await lockedProject.adapter.openPins("project");
+  save("lockedProjectReset", lockedProject.adapter);
   using unlocked = setup({
     capabilities: {
       settings: {
