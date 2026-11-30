@@ -172,6 +172,31 @@ function makeThread(
   };
 }
 
+function makeStoppableWatch(now: DateTime.Utc) {
+  return {
+    host: "github.com",
+    repository: "org/repo",
+    number: 42,
+    url: "https://github.com/org/repo/pull/42",
+    source: "manual",
+    linkedAt: DateTime.formatIso(now),
+    snapshot: null,
+    stack: null,
+    watch: {
+      watchGeneration: "watch:tasks-test",
+      startedAt: DateTime.formatIso(now),
+      headSha: "abc123",
+      failedChecks: [],
+      passed: false,
+      passedChecks: [],
+      remarksThrough: DateTime.formatIso(now),
+      remarkIds: [],
+      conflicting: false,
+      wakes: 0,
+    },
+  } as const satisfies NonNullable<OrchestrationV2AppThread["pullRequests"]>[number];
+}
+
 function makeHarness<ReceiptError = never>(options?: {
   readonly liveSessions?: Ref.Ref<ReadonlyMap<ProviderSessionId, ProviderAdapterV2SessionRuntime>>;
   readonly schedules?: Ref.Ref<
@@ -2053,7 +2078,7 @@ describe("ThreadTasksService", () => {
                 type: "thread.created",
                 threadId: parentId,
                 occurredAt: now,
-                payload: makeThread(parentId, now),
+                payload: makeThread(parentId, now, { pullRequests: [makeStoppableWatch(now)] }),
               },
               makeRemoteSub("1", idleRemoteChild),
               makeRemoteSub("2", missingRemoteChild),
@@ -2064,25 +2089,38 @@ describe("ThreadTasksService", () => {
           const initialReady = yield* Deferred.make<void>();
           const readySeen = yield* Deferred.make<void>();
           let latestSources: ReadonlyArray<ThreadTasksFrameV1> = [];
-          const subFiber = yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
-            Stream.runForEach((frame) =>
-              Effect.gen(function* () {
-                latestSources = [...latestSources, frame];
-                if (frame.kind === "ready" && frame.revision === 1) {
-                  yield* Deferred.succeed(initialReady, undefined);
-                }
-                if (frame.kind === "ready" && frame.revision >= 2) {
-                  yield* Deferred.succeed(readySeen, undefined);
-                }
-              }),
-            ),
-            Effect.forkScoped,
-          );
+          const actions = { enabled: Effect.succeed(true), changes: Stream.empty };
+          const subFiber = yield* tasks
+            .subscribe({ owner, authority: ordinaryOperator, actions })
+            .pipe(
+              Stream.runForEach((frame) =>
+                Effect.gen(function* () {
+                  latestSources = [...latestSources, frame];
+                  if (frame.kind === "ready" && frame.revision === 1) {
+                    yield* Deferred.succeed(initialReady, undefined);
+                  }
+                  if (frame.kind === "ready" && frame.revision >= 2) {
+                    yield* Deferred.succeed(readySeen, undefined);
+                  }
+                }),
+              ),
+              Effect.forkScoped,
+            );
           yield* Deferred.await(initialReady);
           yield* Deferred.succeed(releasePeerObs, undefined);
           yield* TestClock.adjust("1 millis");
           yield* TestClock.adjust("300 millis");
           yield* Deferred.await(readySeen);
+
+          const local = yield* tasks.readSnapshot({ owner, authority: ordinaryOperator, actions });
+          const observed = latestSources.find(
+            (frame) => frame.kind === "ready" && frame.revision === 2,
+          );
+          assert(observed?.kind === "ready" && observed.stopAll && local.stopAll);
+          assert.deepEqual(observed.stopAll.targets, [{ kind: "watch", count: 1 }]);
+          assert.strictEqual(observed.totalCount, 3);
+          assert.strictEqual(observed.stopAll.excludedCount, 2);
+          assert.strictEqual(observed.stopAll.actionSetStamp, local.stopAll.actionSetStamp);
 
           // Oversized-for-response child ID must NOT have been sent in any peer batch!
           assert.isTrue(observedBatches.length >= 1);

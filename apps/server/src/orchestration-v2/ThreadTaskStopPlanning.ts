@@ -445,14 +445,7 @@ export function planThreadTasksStopAll(input: {
     return targetActionForPlannedTarget(left).localeCompare(targetActionForPlannedTarget(right));
   });
 
-  const plannedRowKeys = new Set(plannedTargets.map((target) => target.candidate.rowKey));
-  let excludedCount = 0;
-  for (const row of input.work.rows) {
-    if (row.kind === "schedule") continue;
-    if (!plannedRowKeys.has(row.key)) {
-      excludedCount += 1;
-    }
-  }
+  const excludedCount = countExcludedStopAllRows(input.work.rows, plannedTargets);
 
   if (plannedTargets.length === 0) {
     return { kind: "empty", queuePolicy, excludedCount };
@@ -494,11 +487,24 @@ export function planThreadTasksStopAll(input: {
   };
 }
 
+function countExcludedStopAllRows(
+  rows: ThreadTaskActiveWork["rows"],
+  targets: ReadonlyArray<PlannedTarget>,
+): number {
+  const plannedRowKeys = new Set(targets.map((target) => target.candidate.rowKey));
+  let count = 0;
+  for (const row of rows) {
+    if (row.kind !== "schedule" && !plannedRowKeys.has(row.key)) count += 1;
+  }
+  return count;
+}
+
 export function planThreadTaskControls(input: {
   readonly work: ThreadTaskActiveWork;
   readonly authority: ThreadTasksAuthority;
   readonly policy: ThreadTasksPolicy;
   readonly includeStopAll: boolean;
+  readonly visibleRows?: ThreadTaskActiveWork["rows"];
 }): {
   readonly selections: ReadonlyMap<ThreadTaskKey, ThreadTaskRowSelectionV1>;
   readonly stopAll?: ThreadTasksStopAllV1;
@@ -532,5 +538,15 @@ export function planThreadTaskControls(input: {
     policy,
     work,
   });
-  return aggregate.kind === "ready" ? { selections, stopAll: aggregate.stopAll } : { selections };
+  if (aggregate.kind !== "ready") return { selections };
+  return {
+    selections,
+    stopAll:
+      input.visibleRows === undefined
+        ? aggregate.stopAll
+        : {
+            ...aggregate.stopAll,
+            excludedCount: countExcludedStopAllRows(input.visibleRows, aggregate.targets),
+          },
+  };
 }

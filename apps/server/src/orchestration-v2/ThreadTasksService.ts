@@ -1896,6 +1896,7 @@ const make = Effect.gen(function* () {
     const planningWork = peerStates?.size ? projectNormalized(input, local) : work;
     const { selections, stopAll } = planThreadTaskControls({
       work: planningWork,
+      ...(planningWork === work ? {} : { visibleRows: work.rows }),
       authority: input.authority,
       policy,
       includeStopAll: input.targets === undefined,
