@@ -21254,6 +21254,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
 
         const emittedEvents = yield* Ref.get(eventsRef);
+        const applyContextRescueStop =
+          decision.selectionKind === "all" &&
+          decision.contextRescueStop != null &&
+          (decision.targets.length === 0 ||
+            outcomes.some(({ outcome }) => outcome.state !== "refused"));
         const committed = yield* eventSink
           .commitThreadTaskStop({
             threadId: input.threadId,
@@ -21264,6 +21269,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(decision.contextRescueStop === undefined
               ? {}
               : { contextRescueStop: decision.contextRescueStop }),
+            ...(applyContextRescueStop ? { applyContextRescueStop: true as const } : {}),
             guardQueueSlots: decision.selectionKind === "row",
             writeReceipt: input.writeReceipt({ outcomes }),
             ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),

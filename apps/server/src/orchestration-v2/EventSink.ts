@@ -699,6 +699,7 @@ export interface EventSinkV2Shape {
     readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
     readonly queueMutations?: ReadonlyArray<ThreadTaskQueueMutation>;
     readonly contextRescueStop?: ContextRescueStore.ContextRescueStopCut | null;
+    readonly applyContextRescueStop?: true;
     readonly guardQueueSlots?: boolean;
     readonly verifyAuthorized?: Effect.Effect<boolean, E>;
     readonly writeReceipt: Effect.Effect<Receipt, E>;
@@ -2542,6 +2543,7 @@ const layerBase: Layer.Layer<
       readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
       readonly queueMutations?: ReadonlyArray<ThreadTaskQueueMutation>;
       readonly contextRescueStop?: ContextRescueStore.ContextRescueStopCut | null;
+      readonly applyContextRescueStop?: true;
       readonly guardQueueSlots?: boolean;
       readonly verifyAuthorized?: Effect.Effect<boolean, E>;
       readonly writeReceipt: Effect.Effect<Receipt, E>;
@@ -2736,7 +2738,7 @@ const layerBase: Layer.Layer<
             };
           }
 
-          if (expectedRescue != null) {
+          if (expectedRescue != null && input.applyContextRescueStop === true) {
             const rescue = yield* rescueStore.stop(input.threadId);
             if (rescue !== undefined) {
               const now = yield* DateTime.now;

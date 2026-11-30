@@ -28,6 +28,7 @@ import {
   ScheduledTaskId,
   MessageId,
   ThreadId,
+  ThreadTaskRequestId,
   type OrchestrationV2ServerCommand,
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -86,6 +87,7 @@ import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryServic
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as ThreadTasksService from "./ThreadTasksService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import {
@@ -2518,6 +2520,7 @@ effectIt.effect.each([
           threadId,
           commandId: CommandId.make("missed-tasks-start-with-rescue"),
           contextRescueStop: observed,
+          applyContextRescueStop: true,
           events: [],
           cancelPendingStarts: [
             {
@@ -2530,6 +2533,39 @@ effectIt.effect.each([
           writeReceipt: Effect.die("The losing start CAS cannot record the plan."),
         });
         expect(missedStart.status).toBe("start_cas_missed");
+        expect(yield* rescueStore.readStopCut(threadId)).toEqual(observed);
+        const queue = (yield* tasks.readLocal({ owner, authority })).candidates.find(
+          ({ fence }) => fence.kind === "queue",
+        );
+        if (queue?.fence.kind !== "queue") throw new Error("Expected a queue stop candidate.");
+        const stopStore = yield* ThreadTaskStopStore;
+        const refused = yield* orchestrator.commitThreadTaskStopPlan({
+          threadId,
+          requestId: ThreadTaskRequestId.make("f9d27921-9a48-469a-b8b6-1c4065537c15"),
+          beforePlan: Effect.succeed({
+            kind: "execute",
+            selectionKind: "all",
+            contextRescueStop: observed,
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: queue.rowKey,
+                targetAction: "removeQueued",
+                disposition: "hold",
+                fence: { ...queue.fence, queueGeneration: "stale" },
+                coalesceKey: null,
+                payloadJson: null,
+              },
+            ],
+          } as const),
+          getRunQueueGeneration: stopStore.getRunQueueGeneration,
+          writeReceipt: ({ outcomes }) => Effect.succeed(outcomes.map(({ outcome }) => outcome)),
+          writeStaleRefusal: () => Effect.die("Expected the exact target to record its refusal."),
+        });
+        expect(refused).toEqual({
+          status: "committed",
+          receipt: [{ state: "refused", reason: "stale_generation" }],
+        });
         expect(yield* rescueStore.readStopCut(threadId)).toEqual(observed);
         const stale = yield* stopAll(reservedStamp, "8cb2bfc2-59c2-461c-bb51-27d39718c431");
         expect(stale.receipt.totals.confirmed).toBe(0);
