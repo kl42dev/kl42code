@@ -11,6 +11,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentAuthorizationError,
   SKILL_INVENTORY_ORIGINS,
+  SKILL_INVENTORY_PROVENANCES,
   SKILL_INVENTORY_STATES,
   SkillInventoryError,
   activePromptCatalogCopyScope,
@@ -32,7 +33,6 @@ import {
   type ProviderDriverKind,
   type ProviderInstanceId,
   type SKILL_INVENTORY_DELIVERY_CHANNELS,
-  type SKILL_INVENTORY_PROVENANCES,
   type ServerProvider,
   type ServerProviderSkill,
   type SkillCursor,
@@ -76,9 +76,10 @@ import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import { isWithinExactRoot, isWithinResolvedRoot } from "../workspace/resolvedPaths.ts";
 import {
   SKILL_TRACKED_FOLDERS_MAX,
-  makeResolveSkillCheckout,
+  makeResolveSkillCheckoutEvidence,
   makeResolveSkillTrackedFolders,
   resolvePathBounded,
+  resolveSkillPathAncestry,
   type BoundedPathResolution,
   type ResolvedSkillCheckout,
 } from "../workspace/SkillCheckoutTarget.ts";
@@ -181,6 +182,31 @@ export class SkillInventory extends Context.Service<
   }
 >()("t3/provider/SkillInventory") {}
 
+const mutationBinding = Symbol("SkillInventory.mutationBinding");
+type MutationRef = {
+  readonly snapshotId: SkillSnapshotId;
+  readonly copyId: SkillRowId;
+  readonly aliasId: SkillRowId;
+};
+
+class SkillMutationBindingError extends Schema.TaggedError<
+  SkillMutationBindingError,
+  { readonly brand: unique symbol }
+>()("SkillMutationBindingError", {
+  reason: Schema.Literals([
+    "scope-required",
+    "snapshot-expired",
+    "snapshot-mismatch",
+    "lexical-evidence",
+    "missing-evidence",
+    "truncated-evidence",
+    "unknown-tag",
+    "ambiguous-copy",
+    "checkout-fallback",
+    "protected",
+  ]),
+}) {}
+
 type ResolvedTarget =
   | {
       readonly kind: "environment";
@@ -202,6 +228,7 @@ type PrivateAlias = {
   readonly aliasId: SkillRowId;
   readonly rootId: SkillRowId;
   readonly lexicalPath: string;
+  ancestry: string | null;
   readonly approvedRootPath: string | null;
   readonly approvedBoundaryPath: string | null;
 };
@@ -234,6 +261,11 @@ type VerifiedCheckout = {
   readonly resolved: ResolvedSkillCheckout;
   readonly cwd: string;
   readonly identity: FileStatId;
+  readonly registration?: {
+    readonly projectId: ProjectId;
+    readonly path: string;
+    readonly stat: FileStatId;
+  };
 };
 type SnapshotPayload = {
   readonly checkout: SkillInventoryPage["checkout"];
@@ -578,7 +610,7 @@ const make = Effect.gen(function* () {
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );
-  const resolveCheckout = yield* provideFsPath(makeResolveSkillCheckout).pipe(
+  const resolveCheckout = yield* provideFsPath(makeResolveSkillCheckoutEvidence("inventory")).pipe(
     Effect.provideService(TaskFolderStore, taskFolderStore),
   );
   const resolveTrackedFolders = yield* provideFsPath(makeResolveSkillTrackedFolders).pipe(
@@ -872,7 +904,7 @@ const make = Effect.gen(function* () {
     target: Extract<ResolvedTarget, { kind: "checkout" }>,
   ) {
     const unavailable = () => new SkillInventoryError({ reason: "target-unavailable" });
-    const resolved = yield* resolveCheckout({
+    const { checkout: resolved, registered } = yield* resolveCheckout({
       projectId: target.projectId,
       workspaceRoot: target.workspaceRoot,
       worktreePath: target.worktreePath,
@@ -880,7 +912,23 @@ const make = Effect.gen(function* () {
     const cwd = resolved.kind === "worktree-missing" ? resolved.registeredCwd : resolved.cwd;
     const info = yield* fileSystem.lstat(cwd).pipe(Effect.mapError(unavailable));
     if (info.type !== "Directory" || Option.isNone(info.ino)) return yield* unavailable();
-    return { resolved, cwd, identity: { dev: info.dev, ino: info.ino.value } };
+    return {
+      resolved,
+      cwd,
+      identity: { dev: info.dev, ino: info.ino.value },
+      ...(registered.status === "found" &&
+      !registered.traversedLeafSymlink &&
+      Option.isSome(registered.info.ino) &&
+      pathWithinByteCap(registered.canonicalPath)
+        ? {
+            registration: {
+              projectId: target.projectId,
+              path: registered.canonicalPath,
+              stat: { dev: registered.info.dev, ino: registered.info.ino.value },
+            },
+          }
+        : {}),
+    };
   });
 
   const verifyLiveCheckoutForSnapshot = Effect.fn("SkillInventory.verifyLiveCheckoutForSnapshot")(
@@ -1352,6 +1400,25 @@ const make = Effect.gen(function* () {
         if (descriptors !== null && descriptor !== null) descriptors.set(row.copyId, descriptor);
       }
 
+      // Write evidence uses spare capacity so the S1 rows and pagination keep their byte budget.
+      let spareBytes = MAX_RETAINED_SNAPSHOT_BYTES - retainedBytes;
+      let verifiedCheckout = input.verifiedCheckout;
+      const registration = verifiedCheckout?.registration;
+      if (registration !== undefined && verifiedCheckout !== null) {
+        const bytes = 64 + utf8Len(registration.projectId) + utf8Len(registration.path);
+        if (spareBytes < bytes) {
+          const { registration: _, ...readCheckout } = verifiedCheckout;
+          verifiedCheckout = readCheckout;
+        } else spareBytes -= bytes;
+      }
+      for (const descriptor of descriptors?.values() ?? []) {
+        for (const alias of descriptor.aliases) {
+          if (alias.ancestry === null) continue;
+          if (spareBytes < 96) alias.ancestry = null;
+          else spareBytes -= 96;
+        }
+      }
+
       const coverage: SkillInventoryPage["coverage"] =
         input.grantTier === "narrow"
           ? "partial-no-fs-read"
@@ -1377,7 +1444,7 @@ const make = Effect.gen(function* () {
           nextCursor: null,
         } satisfies SkillInventoryPage),
         descriptors,
-        verifiedCheckout: input.verifiedCheckout,
+        verifiedCheckout,
       };
     },
   );
@@ -1553,14 +1620,20 @@ const make = Effect.gen(function* () {
           : (target.worktreePath ?? target.workspaceRoot);
     }
 
-    const pathCache = new Map<string, BoundedPathResolution>();
+    const pathCache = new Map<
+      string,
+      Effect.Success<ReturnType<typeof resolveSkillPathAncestry>>
+    >();
     const resolveCached = Effect.fnUntraced(function* (candidate: string) {
       const norm = path.resolve(candidate);
       const cached = pathCache.get(norm);
-      if (cached !== undefined) return cached;
-      const resolved = yield* provideFsPath(resolvePathBounded(norm));
-      pathCache.set(norm, resolved);
-      return resolved;
+      if (cached !== undefined) return cached.resolved;
+      const entry =
+        path.basename(norm).toLowerCase() === "skill.md"
+          ? yield* provideFsPath(resolveSkillPathAncestry(norm))
+          : { resolved: yield* provideFsPath(resolvePathBounded(norm)), ancestry: null };
+      pathCache.set(norm, entry);
+      return entry.resolved;
     });
 
     const stateDirRes = Option.isSome(serverConfig)
@@ -1707,6 +1780,7 @@ const make = Effect.gen(function* () {
           aliasId: hashId("t3-skill-alias:v1", rootId, lexicalFilePath),
           rootId,
           lexicalPath: lexicalFilePath,
+          ancestry: pathCache.get(lexicalFilePath)?.ancestry ?? null,
           approvedRootPath: null,
           approvedBoundaryPath: null,
         },
@@ -1816,6 +1890,7 @@ const make = Effect.gen(function* () {
               aliasId: hashId("t3-skill-alias:v1", rootId, entryLexical),
               rootId,
               lexicalPath: entryLexical,
+              ancestry: pathCache.get(entryLexical)?.ancestry ?? null,
               approvedRootPath: path.resolve(spec.directory),
               approvedBoundaryPath: spec.boundary,
             };
@@ -2268,8 +2343,81 @@ const make = Effect.gen(function* () {
     },
   );
 
-  return SkillInventory.of({ listInventory, readFile, releaseSession });
+  const readBinding = Effect.fn("SkillInventory.readMutationBinding")(function* (
+    context: SkillInventoryRequestContext,
+    ref: MutationRef,
+  ) {
+    const refuse = (reason: SkillMutationBindingError["reason"]) =>
+      new SkillMutationBindingError({ reason });
+    if (
+      !context.scopes.includes(AuthOrchestrationReadScope) ||
+      !context.scopes.includes(AuthFilesystemReadScope)
+    )
+      return yield* refuse("scope-required");
+    const environmentId = yield* currentEnvironmentId;
+    const now = yield* Clock.currentTimeMillis;
+    const handle = sessionHandles.get(ref.snapshotId);
+    const generation = handle === undefined ? undefined : generations.get(handle.generationId);
+    if (handle === undefined || generation === undefined || now >= generation.expiresAt)
+      return yield* refuse("snapshot-expired");
+    if (handle.sessionId !== context.sessionId || handle.environmentId !== environmentId)
+      return yield* refuse("snapshot-mismatch");
+    const { checkout, coverage, descriptors, rows, verifiedCheckout } = generation.payload;
+    if (descriptors === null || handle.grantTier !== "enriched")
+      return yield* refuse("lexical-evidence");
+    if (checkout === "worktree-missing") return yield* refuse("checkout-fallback");
+    if (coverage === "partial-truncated") return yield* refuse("truncated-evidence");
+    const row = rows.find((row) => row.copyId === ref.copyId);
+    if (row === undefined) return yield* refuse("missing-evidence");
+    if (row.identityMode === "lexical") return yield* refuse("lexical-evidence");
+    if (
+      !SKILL_INVENTORY_PROVENANCES.some((tag) => tag === row.provenance) ||
+      !SKILL_INVENTORY_STATES.some((tag) => tag === row.state) ||
+      !SKILL_INVENTORY_ORIGINS.some((tag) => tag === row.origin)
+    )
+      return yield* refuse("unknown-tag");
+    if (row.protected) return yield* refuse("protected");
+    const descriptor = descriptors.get(ref.copyId);
+    if (descriptor === undefined || descriptor.stat.ino === undefined)
+      return yield* refuse("missing-evidence");
+    const aliases = descriptor.aliases.filter((alias) => alias.aliasId === ref.aliasId);
+    const dir = path.dirname(descriptor.canonicalPath);
+    if (
+      aliases.length > 1 ||
+      Array.from(descriptors.values()).some(
+        (other) => other !== descriptor && path.dirname(other.canonicalPath) === dir,
+      )
+    )
+      return yield* refuse("ambiguous-copy");
+    const alias = aliases[0];
+    if (
+      alias?.ancestry == null ||
+      (verifiedCheckout !== null && verifiedCheckout.registration === undefined)
+    )
+      return yield* refuse("missing-evidence");
+    return {
+      ...alias,
+      ancestry: alias.ancestry,
+      canonicalPath: descriptor.canonicalPath,
+      stat: descriptor.stat,
+      logicalTargetKey: handle.logicalTargetKey,
+      verifiedCheckout,
+      provenance: row.provenance,
+    };
+  });
+
+  return { listInventory, readFile, releaseSession, [mutationBinding]: readBinding };
 });
+
+// Only consumers in the server can request private evidence from the inventory instance.
+export const readSkillMutationBinding = Effect.fn("SkillInventory.readSkillMutationBinding")(
+  function* (context: SkillInventoryRequestContext, ref: MutationRef) {
+    const inventory = yield* SkillInventory;
+    if (!(mutationBinding in inventory))
+      return yield* new SkillMutationBindingError({ reason: "missing-evidence" });
+    return yield* (inventory as Effect.Success<typeof make>)[mutationBinding](context, ref);
+  },
+);
 
 export const layer = Layer.effect(SkillInventory, make);
 
