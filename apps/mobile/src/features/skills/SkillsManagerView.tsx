@@ -3,21 +3,22 @@ import type { SkillsManagerAdapter } from "@t3tools/client-runtime/state/skillsM
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import { useGT } from "gt-react-native";
 import { useState, useSyncExternalStore } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
+import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { useEnvironmentServerConfig } from "../../state/entities";
-import { SkillsCreateSheet } from "./SkillsCreateSheet";
-import { SkillsDetailSheet } from "./SkillsDetailSheet";
 import {
   SkillsActionsBar,
   SkillsGroupPickerSection,
-  SkillsRowItem,
-  SkillsSourceStrip,
   SkillsTeamSelectorSection,
-} from "./SkillsManagerSections";
+} from "./SkillsActionsBar";
+import { SkillsCreateSheet } from "./SkillsCreateSheet";
+import { SkillsDetailSheet } from "./SkillsDetailSheet";
+import { SkillsRowItem, SkillsSourceStrip } from "./SkillsResultsList";
+import type { SkillsMutationReceipt } from "./skillsDetailTypes";
 import { tabLabel } from "./skillsLabels";
 
 export interface SkillsManagerViewProps {
@@ -37,12 +38,15 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
   );
   const config = useEnvironmentServerConfig(snapshot.context.environmentId);
   const [createOpen, setCreateOpen] = useState(false);
+  const [receipt, setReceipt] = useState<SkillsMutationReceipt | null>(null);
+  const [lastDetailRetry, setLastDetailRetry] = useState<"instructions" | null>(null);
+  const [packageFilterInput, setPackageFilterInput] = useState<string | null>(null);
+  const packageFilterDraft = packageFilterInput ?? snapshot.localPackageFilter ?? "";
+
   const updateCreateOpen = (open: boolean) => {
     setCreateOpen(open);
     onCreateSheetOpenChange?.(open);
   };
-  const [packageFilterInput, setPackageFilterInput] = useState<string | null>(null);
-  const packageFilterDraft = packageFilterInput ?? snapshot.localPackageFilter ?? "";
 
   const tabs: SkillsTab[] = [
     ...(snapshot.launch.thread !== null ||
@@ -66,43 +70,49 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
     snapshot.context.requestedDriver ??
     config?.providers.find((p) => p.enabled)?.driver;
 
+  const launchHeadline = (() => {
+    switch (snapshot.launch.kind) {
+      case "thread":
+        return snapshot.launch.checkout === "worktree"
+          ? gt("Saved thread · worktree")
+          : gt("Saved thread · registered checkout");
+      case "project":
+        return snapshot.launch.project?.title
+          ? gt("Project · {project}", { project: snapshot.launch.project.title })
+          : gt("Project checkout");
+      case "scratch":
+        return snapshot.launch.thread ? gt("Chat thread") : gt("Chat draft");
+      case "group":
+        return gt("Project group");
+      case "environment":
+        return gt("Environment");
+      case "unresolved":
+        return gt("Target unavailable");
+    }
+  })();
+
   const showPackageFilter =
     snapshot.tab === "library" ||
     snapshot.sourceProgress.local?.reason === "index-too-large" ||
     snapshot.localPackageFilter !== null;
 
-  const scopeSummary =
-    snapshot.launch.kind === "thread"
-      ? snapshot.launch.checkout === "worktree"
-        ? gt("Saved thread · worktree")
-        : gt("Saved thread · registered checkout")
-      : snapshot.launch.kind === "project"
-        ? snapshot.launch.project?.title
-          ? gt("Project · {project}", { project: snapshot.launch.project.title })
-          : gt("Project checkout")
-        : snapshot.launch.kind === "scratch"
-          ? snapshot.launch.thread !== null
-            ? gt("Chat thread")
-            : gt("Chat draft")
-          : snapshot.launch.kind === "group"
-            ? gt("Project group")
-            : snapshot.launch.kind === "unresolved"
-              ? gt("Target unavailable")
-              : gt("Environment");
+  const handleOpenInstructions = () => {
+    setLastDetailRetry("instructions");
+    void adapter.openInstructions();
+  };
 
   return (
     <View className="flex-1">
-      <ScrollView
+      <ScreenScrollView
         contentInsetAdjustmentBehavior="automatic"
         keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
         className="flex-1"
-        contentContainerClassName="gap-4 px-5 pt-4"
-        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 20) + 20 }}
+        contentContainerClassName="gap-4 px-5 pt-3"
+        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 20) + 24 }}
       >
         <View className="flex-row flex-wrap items-center justify-between gap-2">
           <View className="min-w-0 flex-1 gap-0.5">
-            <Text className="text-xs font-t3-medium text-foreground-muted">{scopeSummary}</Text>
+            <Text className="text-sm font-t3-semibold text-foreground">{launchHeadline}</Text>
             {snapshot.launch.cwd ? (
               <Text selectable className="text-xs text-foreground-muted">
                 {snapshot.launch.cwd}
@@ -118,7 +128,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
                 adapter.setContext({
                   ...snapshot.context,
                   draftProjectId: null,
-                  requestedTab: snapshot.tab,
+                  requestedTab: "project",
                 })
               }
             />
@@ -133,7 +143,10 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
                 key={tab}
                 accessibilityRole="tab"
                 accessibilityState={{ selected }}
-                onPress={() => adapter.setTab(tab)}
+                onPress={() => {
+                  setLastDetailRetry(null);
+                  adapter.setTab(tab);
+                }}
                 className={`min-h-10 justify-center rounded-full px-3.5 py-2 ${selected ? "bg-foreground" : "bg-secondary"}`}
               >
                 <Text
@@ -146,8 +159,32 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
           })}
         </View>
 
+        {receipt ? (
+          <View className="flex-row flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3.5 py-2.5">
+            <Text
+              accessibilityRole={receipt.tone === "info" ? undefined : "alert"}
+              accessibilityLiveRegion="polite"
+              className={
+                receipt.tone === "error"
+                  ? "min-w-0 flex-1 text-xs text-danger-foreground"
+                  : receipt.tone === "warning"
+                    ? "min-w-0 flex-1 text-xs text-warning-foreground"
+                    : "min-w-0 flex-1 text-xs text-foreground"
+              }
+            >
+              {receipt.message}
+            </Text>
+            <Button
+              size="compact"
+              tone="text"
+              label={gt("Dismiss")}
+              onPress={() => setReceipt(null)}
+            />
+          </View>
+        ) : null}
+
         {snapshot.paused ? (
-          <View className="gap-2 rounded-xl border border-border bg-card p-3">
+          <View className="gap-2 rounded-xl border border-border bg-card p-3.5">
             <Text className="text-sm font-t3-medium text-warning-foreground">
               {gt("Active prompts are paused")}
             </Text>
@@ -168,9 +205,11 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         ) : null}
 
         {snapshot.locked ? (
-          <Text accessibilityRole="alert" className="text-xs text-warning-foreground">
-            {gt("Pins are locked by managed policy. Stored overrides can still be reset.")}
-          </Text>
+          <View className="rounded-xl border border-border bg-card px-3.5 py-2.5">
+            <Text accessibilityRole="alert" className="text-xs text-warning-foreground">
+              {gt("Pins are locked by managed policy. Stored overrides can still be reset.")}
+            </Text>
+          </View>
         ) : null}
 
         <View className="gap-2">
@@ -182,7 +221,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
               onChangeText={(text) => adapter.setQuery(text)}
               autoCapitalize="none"
               autoCorrect={false}
-              className="min-h-11 min-w-0 flex-1 rounded-xl border border-border bg-card px-3 text-base text-foreground"
+              className="min-w-0 flex-1"
             />
             {snapshot.query.length > 0 ? (
               <Button
@@ -203,7 +242,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
                 onChangeText={setPackageFilterInput}
                 autoCapitalize="none"
                 autoCorrect={false}
-                className="min-h-11 min-w-0 flex-1 rounded-xl border border-border bg-card px-3 text-sm text-foreground"
+                className="min-w-0 flex-1"
               />
               <Button
                 size="compact"
@@ -232,6 +271,8 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
           snapshot={snapshot}
           activeDriver={activeDriver}
           onOpenCreate={() => updateCreateOpen(true)}
+          onOpenInstructions={handleOpenInstructions}
+          onClearDetailRetry={() => setLastDetailRetry(null)}
         />
 
         <SkillsGroupPickerSection adapter={adapter} snapshot={snapshot} />
@@ -260,7 +301,13 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         {snapshot.rows.length > 0 ? (
           <View className="gap-2.5">
             {snapshot.rows.map((row) => (
-              <SkillsRowItem key={row.id} row={row} adapter={adapter} busy={snapshot.busy} />
+              <SkillsRowItem
+                key={row.id}
+                row={row}
+                adapter={adapter}
+                busy={snapshot.busy}
+                onOpenRow={() => setLastDetailRetry(null)}
+              />
             ))}
           </View>
         ) : snapshot.launch.kind !== "group" ? (
@@ -277,14 +324,21 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
             </Text>
           </View>
         ) : null}
-      </ScrollView>
+      </ScreenScrollView>
 
-      <SkillsDetailSheet adapter={adapter} snapshot={snapshot} onOpenLabs={onOpenLabs} />
+      <SkillsDetailSheet
+        adapter={adapter}
+        snapshot={snapshot}
+        onOpenLabs={onOpenLabs}
+        onReceipt={setReceipt}
+        onRetryError={lastDetailRetry === "instructions" ? handleOpenInstructions : undefined}
+      />
       {createOpen ? (
         <SkillsCreateSheet
           adapter={adapter}
           snapshot={snapshot}
           onClose={() => updateCreateOpen(false)}
+          onReceipt={setReceipt}
         />
       ) : null}
     </View>

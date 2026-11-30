@@ -8,6 +8,9 @@ import type { useGT } from "gt-react-native";
 
 export type GtFn = ReturnType<typeof useGT>;
 
+export const fallbackTag = (raw: string): string =>
+  raw.includes(" ") ? raw : raw.replace(/[-_]+/g, " ");
+
 export function tabLabel(tab: SkillsTab, gt: GtFn): string {
   switch (tab) {
     case "thread":
@@ -30,7 +33,7 @@ export function sourceDisplayLabel(source: SkillsSourceView, gt: GtFn): string {
   return source.label;
 }
 
-export function sourceStatusLabel(status: SkillsSourceStatus, gt: GtFn): string {
+export function sourceStatusLabel(status: SkillsSourceStatus, gt: GtFn, hasMore = false): string {
   switch (status) {
     case "loading":
       return gt("Loading");
@@ -39,7 +42,7 @@ export function sourceStatusLabel(status: SkillsSourceStatus, gt: GtFn): string 
     case "partial":
       return gt("Partial");
     case "truncated":
-      return gt("More available");
+      return hasMore ? gt("More available") : gt("Limited results");
     case "error":
       return gt("Error");
     case "denied":
@@ -95,6 +98,7 @@ export function formatSkillsError(reason: string, gt: GtFn): string {
     case "offline":
       return gt("Offline. Check your connection and try again.");
     case "denied":
+    case "forbidden":
       return gt("You do not have permission for this action.");
     case "stale":
       return gt("The selection or preview expired. Open it again to retry.");
@@ -122,8 +126,70 @@ export function formatSkillsError(reason: string, gt: GtFn): string {
       return gt("Results changed while loading. Refresh to restart from the beginning.");
     case "unavailable":
       return gt("This action is currently unavailable.");
+    case "io-error":
+      return gt("Could not read or write the skill file.");
     default:
-      return reason;
+      return fallbackTag(reason);
+  }
+}
+
+export function fileReadStatusLabel(status: string, gt: GtFn): string {
+  switch (status) {
+    case "held":
+      return gt("Held provider observation. File preview is unavailable.");
+    case "virtual":
+      return gt("Virtual skill entry with no editable file on disk.");
+    case "missing":
+      return gt("Skill file could not be found on disk.");
+    case "unreadable":
+      return gt("Skill file could not be read.");
+    case "forbidden":
+      return gt("Filesystem read permission is required to view this file.");
+    default:
+      return gt("Skill file preview is unavailable ({status}).", { status: fallbackTag(status) });
+  }
+}
+
+export function observationResolutionLabel(resolution: string, gt: GtFn): string {
+  switch (resolution) {
+    case "winner":
+      return gt("Active");
+    case "disabled":
+      return gt("Disabled");
+    case "shadowed":
+      return gt("Shadowed");
+    case "none":
+      return gt("Not active");
+    default:
+      return fallbackTag(resolution);
+  }
+}
+
+export function deliveryChannelLabel(channel: string, gt: GtFn): string {
+  switch (channel) {
+    case "native":
+      return gt("Native");
+    case "push":
+      return gt("Pushed");
+    case "pull":
+      return gt("On demand");
+    case "planned-library":
+      return gt("Library");
+    default:
+      return fallbackTag(channel);
+  }
+}
+
+export function disabledReasonLabel(reason: string, gt: GtFn): string {
+  switch (reason) {
+    case "provider-disabled":
+      return gt("Provider disabled");
+    case "shadowed":
+      return gt("Shadowed by another copy");
+    case "invalid":
+      return gt("Invalid skill file");
+    default:
+      return fallbackTag(reason);
   }
 }
 
@@ -162,7 +228,7 @@ export function badgeLabel(badge: string, gt: GtFn): string {
     case "too-large":
       return gt("Too large for summary");
     default:
-      return badge;
+      return fallbackTag(badge);
   }
 }
 
