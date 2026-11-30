@@ -1,0 +1,174 @@
+import {
+  REMOTE_COMPOSER_STOP_MAX_TARGETS,
+  isOrchestrationV2WorkActive,
+  type RemoteComposerStopFeedbackV1,
+  type RunId,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
+import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import type { ThreadStructure } from "./state/models.ts";
+import {
+  deriveThreadStructureRuntime,
+  threadRuntimeHasInterruptibleRun,
+} from "./state/threadExecution.ts";
+
+export interface ComposerStopWork {
+  readonly remoteOnly: boolean;
+  readonly hasWork: boolean;
+  readonly runId: RunId | null;
+}
+
+export function deriveComposerStopWork(projection: ThreadStructure): ComposerStopWork {
+  const { thread, subagents, runs, turnItems, providerThreads } = projection;
+  const remoteIds = new Set(
+    subagents
+      .filter((task) => task.origin === "app_owned" && task.remoteChild !== undefined)
+      .map((task) => task.id),
+  );
+  const remote = subagents.some((task) => remoteIds.has(task.id) && task.result === null);
+  const local =
+    subagents.some((task) =>
+      task.origin === "app_owned"
+        ? !remoteIds.has(task.id) && task.childThreadId !== null && task.result === null
+        : isOrchestrationV2WorkActive(task.status),
+    ) ||
+    runs.some(
+      ({ status }) =>
+        status === "queued" ||
+        status === "preparing" ||
+        status === "starting" ||
+        status === "running",
+    ) ||
+    thread.limitRecovery?.autoResume === true ||
+    turnItems.some((item) => item.type === "link_request" && item.linkStatus === "pending") ||
+    derivePendingBackgroundWork({
+      latestRun: runs.findLast((run) => run.status !== "queued"),
+      runs,
+      activeProviderThreadId: thread.activeProviderThreadId,
+      providerThreads,
+      pullRequests: thread.pullRequests,
+      turnItems: turnItems.filter(
+        (item) =>
+          !(
+            item.type === "subagent" &&
+            item.origin === "app_owned" &&
+            (item.remoteChild !== undefined || remoteIds.has(item.subagentId))
+          ),
+      ),
+    }).length > 0;
+  const runtime = deriveThreadStructureRuntime(projection);
+  const runId = threadRuntimeHasInterruptibleRun(runtime) ? (runtime?.activeRunId ?? null) : null;
+  return {
+    remoteOnly: remote && !local,
+    hasWork: remote || local || runId !== null || runtime?.status === "waiting",
+    runId,
+  };
+}
+
+type WireEntry = Extract<RemoteComposerStopFeedbackV1, { audience: "ordinary" }>["entries"][number];
+export interface ComposerStopEntry {
+  readonly state: WireEntry["presentationState"];
+  readonly reason: NonNullable<WireEntry["reason"]> | null;
+  readonly destinationLabel: string | null;
+  readonly reverseAction:
+    | { readonly kind: "none" }
+    | { readonly kind: "open_child"; readonly child: ScopedThreadRef };
+}
+
+export interface ComposerStopPresentation {
+  readonly headline: RemoteComposerStopFeedbackV1["presentationState"];
+  readonly entries: ReadonlyArray<ComposerStopEntry>;
+}
+
+export function presentRemoteComposerStop(
+  frame: RemoteComposerStopFeedbackV1,
+): ComposerStopPresentation {
+  const rows =
+    frame.audience === "ordinary" ? frame.entries.slice(0, REMOTE_COMPOSER_STOP_MAX_TARGETS) : [];
+  return {
+    headline:
+      frame.settled &&
+      (frame.presentationState === "pending" ||
+        rows.some((row) => row.presentationState !== "confirmed"))
+        ? "unverified"
+        : frame.presentationState,
+    entries: rows.map((row) => ({
+      state: row.presentationState,
+      reason: row.reason ?? null,
+      destinationLabel: row.destinationLabel ?? null,
+      reverseAction:
+        row.child === undefined ? { kind: "none" } : { kind: "open_child", child: row.child },
+    })),
+  };
+}
+
+type StopCommand = ReturnType<typeof selectComposerStopCommand>;
+type StopUnavailable = "connect_directly" | "permission_denied" | "disconnected" | "no_work";
+/** @public */
+export type ComposerStopAction =
+  | { readonly kind: "none"; readonly enabled: false; readonly reason: StopUnavailable }
+  | (StopCommand & { readonly enabled: true; readonly label: "stop_agent" | "stop_thread" });
+
+/** @public */
+export interface ComposerStopSnapshot {
+  readonly action: ComposerStopAction;
+  readonly phase: "pending" | "settled" | "cleared";
+  readonly feedback: ComposerStopPresentation | null;
+  readonly notice: "local_work" | "disconnected" | null;
+  readonly canDismiss: boolean;
+}
+
+export interface StopFacts<C> {
+  readonly work: ComposerStopWork | null;
+  readonly connection: C | null;
+  readonly canOperate: boolean;
+  readonly guarded: boolean;
+  readonly threadStop: boolean;
+}
+
+export type RouteOptions = {
+  readonly client: "web" | "mobile";
+  readonly access: "direct" | "linked" | "guest";
+};
+
+function selectComposerStopCommand(input: {
+  readonly runId: RunId | null;
+  readonly remoteComposerStopReadV1: boolean;
+  readonly remoteOnly: boolean;
+}) {
+  if (input.runId !== null) return { kind: "interrupt_run" as const, runId: input.runId };
+  if (input.remoteComposerStopReadV1 && input.remoteOnly)
+    return { kind: "guarded_remote" as const };
+  return { kind: "ordinary" as const };
+}
+
+export function presentComposerStopAction<C>(
+  facts: StopFacts<C>,
+  options: RouteOptions,
+  localWork: ComposerStopWork | null,
+  unsupported: boolean,
+): ComposerStopAction {
+  const disabled = (reason: StopUnavailable): ComposerStopAction => ({
+    kind: "none",
+    enabled: false,
+    reason,
+  });
+  if (options.access === "linked") return disabled("connect_directly");
+  if (options.access === "guest") return disabled("permission_denied");
+  if (facts.connection === null) return disabled("disconnected");
+  if (!facts.canOperate) return disabled("permission_denied");
+  if (!facts.work?.hasWork) return disabled("no_work");
+  const command = selectComposerStopCommand({
+    runId: options.client === "mobile" ? facts.work.runId : null,
+    remoteComposerStopReadV1: facts.guarded && !unsupported,
+    remoteOnly: facts.work.remoteOnly && localWork !== facts.work,
+  });
+  return {
+    ...command,
+    enabled: true,
+    label:
+      command.kind === "guarded_remote" || (command.kind === "ordinary" && facts.threadStop)
+        ? "stop_thread"
+        : "stop_agent",
+  };
+}
