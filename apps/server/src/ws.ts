@@ -2674,9 +2674,9 @@ export const layerWsRpc = (
           composerGate === undefined || remoteComposerStop === undefined
             ? Stream.fail(composerStopUnavailable)
             : Stream.unwrap(
-                startup.isCommandReady.pipe(
-                  Effect.map((ready) =>
-                    ready
+                Effect.all([composerGate.enabled, startup.isCommandReady]).pipe(
+                  Effect.map(([enabled, ready]) =>
+                    enabled && ready
                       ? remoteComposerStop.subscribe(input, currentSession)
                       : Stream.fail(composerStopUnavailable),
                   ),

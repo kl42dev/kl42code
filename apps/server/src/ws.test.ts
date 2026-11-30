@@ -53,6 +53,7 @@ import {
   ThreadTaskGeneration,
   ThreadTaskKey,
   ThreadTaskRequestId,
+  ThreadTasksError,
   WS_METHODS,
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
@@ -1381,7 +1382,10 @@ it.effect("publishes gateway key presence through settings changes and all key w
     const configRpcServices = Layer.mergeAll(
       layerSocketFixture,
       Layer.succeed(ServerEnvironment.PeerComposerStopGate, { enabled: Ref.get(composerEnabled) }),
-      Layer.mock(RemoteComposerStopService)({}),
+      Layer.mock(RemoteComposerStopService)({
+        dispatch: () => Effect.fail(new ThreadTasksError({ reason: "unavailable" })),
+        subscribe: () => Stream.fail(new ThreadTasksError({ reason: "unavailable" })),
+      }),
       Layer.succeed(ServerRuntimeStartup.ServerRuntimeStartup, {
         ...startup,
         markHttpListening: Effect.void,
@@ -1487,6 +1491,24 @@ it.effect("publishes gateway key presence through settings changes and all key w
     );
     assert.isTrue(readyOptIn.config.environment.capabilities.remoteComposerStopReadV1);
     assert.deepEqual(encodeConfigEvent(readyLegacy), encodeConfigEvent(snapshot));
+
+    yield* Ref.set(composerEnabled, false);
+    const stop = {
+      threadId: ThreadId.make("gateway-config-test"),
+      commandId: CommandId.make("gate-off-composer-stop"),
+    };
+    const dispatchError = yield* client[
+      ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop
+    ]({
+      ...stop,
+      type: "thread.stop",
+      remoteStopMode: "guarded",
+    }).pipe(Effect.flip);
+    assert.deepInclude(dispatchError, { _tag: "ThreadTasksError", reason: "unsupported" });
+    const subscribeError = yield* client[ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop](
+      stop,
+    ).pipe(Stream.runHead, Effect.flip);
+    assert.deepInclude(subscribeError, { _tag: "ThreadTasksError", reason: "unsupported" });
 
     const settings = yield* client[WS_METHODS.serverUpdateSettings]({
       patch: decodeClientSettingsPatch({
