@@ -1129,6 +1129,51 @@ describe("shapePiDurableCatalog", () => {
     }
   });
 
+  it("enforces staged input bounds before work and catches late duplicates beyond the 128-row cap", () => {
+    const route = mustResolve({ routeId: "openai-responses-v1" });
+    const makeRows = (count: number) =>
+      Array.from({ length: count }, (_, index) =>
+        stagedRow({ modelId: `m-${String(index).padStart(6, "0")}` }),
+      );
+
+    const atLimit = shapePiDurableCatalog({
+      route,
+      rows: makeRows(4096),
+      priorityModelIds: Array.from(
+        { length: 128 },
+        (_, index) => `m-${String(index).padStart(6, "0")}`,
+      ),
+    });
+    expect(atLimit.ok).toBe(true);
+    if (atLimit.ok) {
+      expect(atLimit.models).toHaveLength(128);
+      expect(atLimit.omittedCount).toBe(3968);
+    }
+
+    const overRowLimit = shapePiDurableCatalog({ route, rows: makeRows(4097) });
+    expect(overRowLimit.ok).toBe(false);
+    if (!overRowLimit.ok) expect(overRowLimit.reason).toBe("invalid-catalog");
+
+    const hugeProbe = shapePiDurableCatalog({ route, rows: makeRows(131_072) });
+    expect(hugeProbe.ok).toBe(false);
+    if (!hugeProbe.ok) expect(hugeProbe.reason).toBe("invalid-catalog");
+
+    const overPriorityLimit = shapePiDurableCatalog({
+      route,
+      rows: [stagedRow({ modelId: "m-0" })],
+      priorityModelIds: Array.from({ length: 129 }, (_, index) => `p-${index}`),
+    });
+    expect(overPriorityLimit.ok).toBe(false);
+    if (!overPriorityLimit.ok) expect(overPriorityLimit.reason).toBe("invalid-catalog");
+
+    const lateDuplicate = shapePiDurableCatalog({
+      route,
+      rows: [...makeRows(149), stagedRow({ modelId: "m-000000" })],
+    });
+    expect(lateDuplicate.ok).toBe(false);
+    if (!lateDuplicate.ok) expect(lateDuplicate.reason).toBe("invalid-catalog");
+  });
+
   it("checks the UTF-8 serialized JSON + newline byte budget before admitting each row", () => {
     const route = mustResolve({ routeId: "openrouter-chat-v1" });
     const rows = [

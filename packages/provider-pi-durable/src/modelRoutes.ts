@@ -144,6 +144,8 @@ const MAX_MODEL_NAME_LENGTH = 96;
 const MAX_SLUG_LENGTH = 256;
 const MIN_CUSTOM_CATALOG_MODELS = 1;
 const MAX_CUSTOM_CATALOG_MODELS = 32;
+const MAX_STAGED_CATALOG_INPUT_ROWS = 4096;
+const MAX_PRIORITY_MODEL_IDS = 128;
 const MAX_CATALOG_MODELS = 128;
 const MAX_CATALOG_BYTES = 256 * 1024;
 const DESTINATION_DIGEST_VERSION = "pi-durable-destination-v1";
@@ -633,18 +635,34 @@ export function shapePiDurableCatalog({
   if (!Array.isArray(rows)) {
     return invalidCatalog("Catalog rows must be an array.");
   }
+  if (
+    priorityModelIds !== undefined &&
+    (!Array.isArray(priorityModelIds) || priorityModelIds.length > MAX_PRIORITY_MODEL_IDS)
+  ) {
+    return invalidCatalog(
+      `Catalog priorityModelIds must contain at most ${MAX_PRIORITY_MODEL_IDS} entries.`,
+    );
+  }
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_CATALOG_BYTES) {
     return invalidCatalog(`Catalog byte budget must be an integer in 1..${MAX_CATALOG_BYTES}.`);
   }
 
-  const survivingById = new Map<string, PiDurableCatalogModel>();
-
-  if (usesDeclaredCatalog(route)) {
+  const declared = usesDeclaredCatalog(route);
+  if (declared) {
     if (rows.length < MIN_CUSTOM_CATALOG_MODELS || rows.length > MAX_CUSTOM_CATALOG_MODELS) {
       return invalidCatalog(
         `Custom catalog must declare ${MIN_CUSTOM_CATALOG_MODELS}..${MAX_CUSTOM_CATALOG_MODELS} models.`,
       );
     }
+  } else if (rows.length > MAX_STAGED_CATALOG_INPUT_ROWS) {
+    return invalidCatalog(
+      `Staged catalog input must contain at most ${MAX_STAGED_CATALOG_INPUT_ROWS} rows.`,
+    );
+  }
+
+  const survivingById = new Map<string, PiDurableCatalogModel>();
+
+  if (declared) {
     for (const row of rows) {
       if (typeof row !== "object" || row === null) {
         return invalidCatalog("Custom catalog contains a malformed row.");
@@ -698,7 +716,7 @@ export function shapePiDurableCatalog({
     }
   }
 
-  const ordered: PiDurableCatalogModel[] = [];
+  const prioritizedModels: PiDurableCatalogModel[] = [];
   const prioritized = new Set<string>();
   if (priorityModelIds !== undefined) {
     for (const modelId of priorityModelIds) {
@@ -706,7 +724,7 @@ export function shapePiDurableCatalog({
       const match = survivingById.get(modelId);
       if (match === undefined) continue;
       prioritized.add(modelId);
-      ordered.push(match);
+      prioritizedModels.push(match);
     }
   }
 
@@ -717,18 +735,27 @@ export function shapePiDurableCatalog({
     }
   }
   remaining.sort(compareSlugCodeUnits);
-  ordered.push(...remaining);
 
   const admitted: PiDurableCatalogModel[] = [];
   // Track exact UTF-8 byte length of `${JSON.stringify(admitted)}\n` (`[]\n` = 3 bytes).
   let totalBytes = 3;
-  for (const candidate of ordered) {
-    if (admitted.length >= MAX_CATALOG_MODELS) break;
-    const itemBytes = UTF8_ENCODER.encode(JSON.stringify(candidate)).byteLength;
-    const separatorBytes = admitted.length === 0 ? 0 : 1;
-    if (totalBytes + separatorBytes + itemBytes > maxBytes) break;
-    admitted.push(candidate);
-    totalBytes += separatorBytes + itemBytes;
+  let capped = false;
+  for (const group of [prioritizedModels, remaining]) {
+    for (const candidate of group) {
+      if (admitted.length >= MAX_CATALOG_MODELS) {
+        capped = true;
+        break;
+      }
+      const itemBytes = UTF8_ENCODER.encode(JSON.stringify(candidate)).byteLength;
+      const separatorBytes = admitted.length === 0 ? 0 : 1;
+      if (totalBytes + separatorBytes + itemBytes > maxBytes) {
+        capped = true;
+        break;
+      }
+      admitted.push(candidate);
+      totalBytes += separatorBytes + itemBytes;
+    }
+    if (capped) break;
   }
 
   if (admitted.length === 0) {
@@ -742,7 +769,7 @@ export function shapePiDurableCatalog({
   return {
     ok: true,
     models: admitted,
-    omittedCount: ordered.length - admitted.length,
+    omittedCount: survivingById.size - admitted.length,
     trafficEligible,
   };
 }
