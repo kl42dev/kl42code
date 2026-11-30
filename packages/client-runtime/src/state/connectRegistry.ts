@@ -1,4 +1,3 @@
-import { formatWsConnectTeamLabel, wsConnectTeamLabels } from "../relay/wsConnectTeamLabels.ts";
 import { type EnvironmentId, type ProjectId } from "@t3tools/contracts";
 import {
   ConnectRegistryGitReference,
@@ -175,9 +174,10 @@ interface RegistryPagination {
 
 export type ConnectRegistrySpaceKey = ConnectRegistryScope;
 
-export function connectRegistryTeamScope(teamId: string): ConnectRegistryScope {
-  return `team:${teamId}`;
-}
+export {
+  connectRegistryTeamScope,
+  formatConnectRegistryTeamChoices,
+} from "./connectRegistryAuthority.ts";
 
 export interface ConnectRegistryStoreKey {
   readonly accountId: string;
@@ -451,25 +451,6 @@ interface RegistrySelection {
   readonly teamsStatus: ConnectRegistryTeamsStatus;
 }
 
-const EMPTY_TEAMS: ReadonlyArray<WsConnectMyTeam> = [];
-const EMPTY_TEAM_CHOICES: ReadonlyArray<ConnectRegistryTeamChoice> = [];
-export function formatConnectRegistryTeamChoices(
-  teams: ReadonlyArray<WsConnectMyTeam>,
-): ReadonlyArray<ConnectRegistryTeamChoice> {
-  if (teams.length === 0) return EMPTY_TEAM_CHOICES;
-  const labelFor = wsConnectTeamLabels(teams);
-  return teams.map((team) => {
-    const label = labelFor(team.id);
-    return {
-      team,
-      scope: connectRegistryTeamScope(team.id),
-      ...label,
-      displayName: formatWsConnectTeamLabel(label, { isolateName: false }),
-      isUntouchedLegacyDefault: teams.length === 1 && team.legacyDefault && team.name === "Team",
-    };
-  });
-}
-
 export function describeConnectRegistrySpace(
   state: Pick<ConnectRegistryState, "space" | "teamChoices" | "activeTeamChoice">,
 ): ConnectRegistrySpaceDescriptor {
@@ -487,25 +468,6 @@ export function describeConnectRegistrySpace(
     disambiguator: choice.disambiguator,
     displayName: choice.displayName,
   };
-}
-
-function sameTeams(
-  left: ReadonlyArray<WsConnectMyTeam>,
-  right: ReadonlyArray<WsConnectMyTeam>,
-): boolean {
-  if (left === right) return true;
-  if (left.length !== right.length) return false;
-  return left.every((team, index) => {
-    const other = right[index];
-    return (
-      other !== undefined &&
-      team.id === other.id &&
-      team.name === other.name &&
-      team.archivedAt === other.archivedAt &&
-      team.legacyDefault === other.legacyDefault &&
-      team.role === other.role
-    );
-  });
 }
 
 function findTeamForScope(
@@ -610,30 +572,24 @@ class ConnectRegistrySharedStore {
   constructor(registry: AtomRegistry.AtomRegistry) {
     this.registry = registry;
     this.authority = getConnectRegistryAuthority(registry);
-    this.selection = this.projectSelection("private", EMPTY_TEAMS, EMPTY_TEAM_CHOICES);
+    this.selection = this.projectSelection("private");
     this.authority.subscribe((change) => this.project(change));
   }
 
-  private projectSelection(
-    space: ConnectRegistryScope,
-    previousTeams: ReadonlyArray<WsConnectMyTeam>,
-    previousChoices: ReadonlyArray<ConnectRegistryTeamChoice>,
-  ): RegistrySelection {
+  private projectSelection(space: ConnectRegistryScope): RegistrySelection {
     const { account, origin, probe, directory } = this.authority.snapshot;
     const teamScopes = probe?.capabilities.teamScopes === true;
-    const active = teamScopes
-      ? (directory.value?.teams.filter(({ archivedAt }) => archivedAt === null) ?? EMPTY_TEAMS)
-      : EMPTY_TEAMS;
-    const unchanged = sameTeams(previousTeams, active);
     return {
       account,
       origin,
       space,
       teamScopes,
-      teams: unchanged ? previousTeams : active,
-      teamChoices: unchanged ? previousChoices : formatConnectRegistryTeamChoices(active),
+      teams: teamScopes ? directory.teams : [],
+      teamChoices: teamScopes ? directory.choices : [],
       teamsStatus: teamScopes ? directory.status : "idle",
-      teamAvailable: teamScopes ? active.length > 0 : probe?.capabilities.teamLibrary === true,
+      teamAvailable: teamScopes
+        ? directory.teams.length > 0
+        : probe?.capabilities.teamLibrary === true,
     };
   }
 
@@ -643,7 +599,7 @@ class ConnectRegistrySharedStore {
     if (change.kind === "epoch") {
       this.entries.clear();
       this.version += 1;
-      this.selection = this.projectSelection("private", EMPTY_TEAMS, EMPTY_TEAM_CHOICES);
+      this.selection = this.projectSelection("private");
       const { account, terminal } = this.authority.snapshot;
       if (account && (terminal || change.originChanged)) {
         this.setNotice(
@@ -672,12 +628,10 @@ class ConnectRegistrySharedStore {
       }
       this.selection = this.projectSelection(
         previous.space === change.scope ? "private" : previous.space,
-        previous.teams,
-        previous.teamChoices,
       );
     } else if (change.kind !== "verified") {
-      const next = this.projectSelection(previous.space, previous.teams, previous.teamChoices);
-      const choices = new Set(next.teamChoices.map(({ scope }) => scope));
+      const next = this.projectSelection(previous.space);
+      const choices = this.authority.snapshot.directory.byScope;
       const allowed = (space: ConnectRegistryScope) =>
         space === "private" ||
         (next.teamScopes ? choices.has(space) : next.teamAvailable && space === "team");
@@ -805,7 +759,6 @@ class ConnectRegistrySharedStore {
         ),
       (account, scope) => this.invalidateScopePackages(account, scope),
       (account, delta) => this.changeWriteCount(account, delta),
-      formatConnectRegistryTeamChoices,
     ));
   }
 
@@ -911,6 +864,7 @@ class ConnectRegistrySharedStore {
   ): void {
     if (!sameAccountIdentity(this.selection.account, account)) return;
     if (guard?.expectedSlot !== undefined && !this.isSlotRefCurrent(guard.expectedSlot)) return;
+    const epoch = this.authority.snapshot.epoch;
     const named = this.selection.teamScopes && forbiddenSpace.startsWith("team:");
     this.authority.refuse(
       forbiddenSpace,
@@ -919,7 +873,7 @@ class ConnectRegistrySharedStore {
         : failure,
       guard?.initiatorPanelId,
     );
-    if (!named || !guard?.run) return;
+    if (!named || !guard?.run || !this.authority.isCurrent(account, epoch)) return;
     if (guard.fromSkills) {
       this.skillsCoordinator?.repairDirectory({ run: guard.run });
       return;
@@ -1263,7 +1217,7 @@ function combineState(
 ): ConnectRegistryState {
   const { account, space } = selection;
   const signedIn = account !== null;
-  const teamChoices = signedIn ? selection.teamChoices : EMPTY_TEAM_CHOICES;
+  const { teamChoices } = selection;
   const { activeTeamChoice, spaceDescriptor } = derived;
   const activeTeam = activeTeamChoice?.team ?? null;
   const visibleRefreshError =
@@ -1278,7 +1232,7 @@ function combineState(
     space,
     teamAvailable: selection.teamAvailable,
     teamScopes: selection.teamScopes,
-    teams: signedIn ? selection.teams : EMPTY_TEAMS,
+    teams: selection.teams,
     teamChoices,
     teamsStatus: signedIn ? selection.teamsStatus : "idle",
     activeTeam,
@@ -1308,7 +1262,7 @@ function deriveSelectionDescriptor(selection: RegistrySelection): {
   readonly spaceDescriptor: ConnectRegistrySpaceDescriptor;
 } {
   const signedIn = selection.account !== null;
-  const teamChoices = signedIn ? selection.teamChoices : EMPTY_TEAM_CHOICES;
+  const { teamChoices } = selection;
   const activeTeamChoice = signedIn
     ? (teamChoices.find((choice) => choice.scope === selection.space) ?? null)
     : null;

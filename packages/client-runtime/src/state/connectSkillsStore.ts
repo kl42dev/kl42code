@@ -14,7 +14,7 @@ import type {
   LibraryRevisionFile,
   LibraryRevisionId,
 } from "@t3tools/contracts/library";
-import type { WsConnectMyTeam, WsConnectTeamRole } from "@t3tools/contracts/wsConnectAuth";
+import type { WsConnectTeamRole } from "@t3tools/contracts/wsConnectAuth";
 import type { AtomRegistry } from "effect/reactivity";
 import { mFallback, msg } from "gt-i18n";
 
@@ -35,10 +35,7 @@ import {
   type RegistryApi,
   type RegistryHeaders,
 } from "./connectRegistryRequest.ts";
-import type {
-  ConnectRegistryTeamChoice,
-  ConnectRegistryWorkflowOptions,
-} from "./connectRegistry.ts";
+import type { ConnectRegistryWorkflowOptions } from "./connectRegistry.ts";
 import { runAtomCommand, squashAtomCommandFailure } from "./runtime.ts";
 
 export interface ConnectSkillsAccountRef {
@@ -508,12 +505,6 @@ export class ConnectSkillsCoordinator {
 
   private nextScopeGeneration = 1;
   private evictionGeneration = 0;
-  private teamChoices: ReadonlyArray<ConnectRegistryTeamChoice> = [];
-  private directoryValue: ConnectRegistryAuthority["snapshot"]["directory"]["value"] = null;
-  private readonly teamMetaByScope = new Map<
-    ConnectRegistryScope,
-    { readonly team: WsConnectMyTeam; readonly displayName: string }
-  >();
   private useSeq = 0;
   private wasAnyVisible = false;
   private verificationDemand = new AbortController();
@@ -534,9 +525,6 @@ export class ConnectSkillsCoordinator {
     scope: ConnectRegistryScope,
   ) => void;
   private readonly changeWriteCount: (account: RegistryAccount, delta: 1 | -1) => void;
-  private readonly formatTeamChoices: (
-    teams: ReadonlyArray<WsConnectMyTeam>,
-  ) => ReadonlyArray<ConnectRegistryTeamChoice>;
 
   constructor(
     registry: AtomRegistry.AtomRegistry,
@@ -548,17 +536,12 @@ export class ConnectSkillsCoordinator {
     ) => void,
     invalidatePackages: (account: RegistryAccount, scope: ConnectRegistryScope) => void,
     changeWriteCount: (account: RegistryAccount, delta: 1 | -1) => void,
-    formatTeamChoices: (
-      teams: ReadonlyArray<WsConnectMyTeam>,
-    ) => ReadonlyArray<ConnectRegistryTeamChoice>,
   ) {
     this.registry = registry;
     this.authority = authority;
     this.refuseScope = refuseScope;
     this.invalidatePackages = invalidatePackages;
     this.changeWriteCount = changeWriteCount;
-    this.formatTeamChoices = formatTeamChoices;
-    this.projectTeams();
     authority.subscribe((change) => this.project(change));
   }
 
@@ -597,17 +580,6 @@ export class ConnectSkillsCoordinator {
   private deleteSlot(scope: ConnectRegistryScope): void {
     this.slots.delete(scope);
     this.cachedScopeRefs.delete(scope);
-  }
-
-  private projectTeams(): void {
-    const value = this.capabilities?.teamScopes ? this.authority.snapshot.directory.value : null;
-    if (value === this.directoryValue) return;
-    this.directoryValue = value;
-    this.teamChoices = this.formatTeamChoices(
-      value?.teams.filter(({ archivedAt }) => archivedAt === null) ?? [],
-    );
-    this.teamMetaByScope.clear();
-    for (const choice of this.teamChoices) this.teamMetaByScope.set(choice.scope, choice);
   }
 
   private cancelScopeWorkOnGenerationChange(scope: ConnectRegistryScope): void {
@@ -720,7 +692,7 @@ export class ConnectSkillsCoordinator {
   private isScopeEligible(scope: ConnectRegistryScope): boolean {
     if (scope === "private") return true;
     return this.capabilities?.teamScopes === true
-      ? this.teamMetaByScope.has(scope)
+      ? this.authority.snapshot.directory.byScope.has(scope)
       : this.capabilities?.teamLibrary === true && scope === "team";
   }
 
@@ -736,19 +708,19 @@ export class ConnectSkillsCoordinator {
       if (role === "admin" || role === "member") return role;
       return this.account?.teamAdmin === true ? "admin" : null;
     }
-    return this.teamMetaByScope.get(scope)?.team.role ?? null;
+    return this.authority.snapshot.directory.byScope.get(scope)?.team.role ?? null;
   }
 
   private displayNameForScope(scope: ConnectRegistryScope): string {
     if (scope === "private") return mFallback(msg("Personal"));
     if (scope === "team") return mFallback(msg("Team"));
-    return this.teamMetaByScope.get(scope)?.displayName ?? scope;
+    return this.authority.snapshot.directory.byScope.get(scope)?.displayName ?? scope;
   }
 
   private activeOrderedSpaces(): ReadonlyArray<ConnectRegistryScope> {
     if (!this.account || this.terminalSignedOut) return [];
     if (this.capabilities?.teamScopes === true) {
-      return ["private", ...this.teamChoices.map(({ scope }) => scope)];
+      return ["private", ...this.authority.snapshot.directory.choices.map(({ scope }) => scope)];
     }
     return this.capabilities?.teamLibrary === true ? ["private", "team"] : ["private"];
   }
@@ -802,11 +774,9 @@ export class ConnectSkillsCoordinator {
           (task) => task.epoch !== this.epoch && task.kind !== "teams" && task.kind !== "probe",
           STALE,
         );
-        this.projectTeams();
         reconcile = !change.originChanged && !this.authority.snapshot.terminal;
         break;
       case "probe": {
-        this.projectTeams();
         this.removeIneligibleSlots();
         const { probeError } = this.authority.snapshot;
         if (probeError) {
@@ -833,7 +803,6 @@ export class ConnectSkillsCoordinator {
         break;
       }
       case "directory":
-        this.projectTeams();
         if (this.teamsStatus === "ready") {
           this.removeIneligibleSlots();
           this.scheduler.revalidatePending();
@@ -1334,23 +1303,27 @@ export class ConnectSkillsCoordinator {
     scope: ConnectRegistryScope,
     task: Omit<ScheduledTask<A>, "execute" | "epoch" | "scope">,
     request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
-    onDispatch?: () => void,
+    write?: { readonly onDispatch?: () => void },
   ): Promise<A> {
     const epoch = this.epoch;
     return this.scheduler.schedule({
       ...task,
       scope,
       epoch,
-      execute: (signal, dispatch) =>
-        this.authority.call(options.run, account, epoch, scope, request, {
+      execute: async (signal, dispatch) => {
+        const result = await this.authority.call(options.run, account, epoch, scope, request, {
           signal,
           beforeRequest: () => {
             const failure = task.validate?.();
             if (failure) return new DispatchRejectedError(failure);
-            onDispatch?.();
+            write?.onDispatch?.();
             dispatch();
           },
-        }),
+        });
+        if (write && this.authority.isCurrent(account, epoch))
+          this.invalidatePackages(account, scope);
+        return result;
+      },
     });
   }
 
@@ -1957,12 +1930,12 @@ export class ConnectSkillsCoordinator {
             params: { packageId },
             payload: { revision: revision!, sourceEnvironmentId: environmentId },
           }),
-        () => {
-          this.activeReviews.delete(review.reviewId);
+        {
+          onDispatch: () => {
+            this.activeReviews.delete(review.reviewId);
+          },
         },
       );
-      if (this.authority.isCurrent(account, destination.epoch))
-        this.invalidatePackages(account, destination.scope);
       return skillsOk(undefined);
     } catch (error) {
       return skillsFail(this.scopedFailure(options, account, destination, error));
@@ -2005,10 +1978,9 @@ export class ConnectSkillsCoordinator {
             validate,
           },
           (api, headers) => api.removeRevision({ headers, params: { packageId, revisionId } }),
+          {},
         ),
       );
-      if (this.authority.isCurrent(account, source.epoch))
-        this.invalidatePackages(account, source.scope);
       return skillsOk(undefined);
     } catch (error) {
       return skillsFail(this.scopedFailure(options, account, source, error, true));

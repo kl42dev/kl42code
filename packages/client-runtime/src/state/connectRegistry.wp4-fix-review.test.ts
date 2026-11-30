@@ -1016,6 +1016,86 @@ describe("Skills WP4 fix round", () => {
     ),
   );
 
+  it.effect("invalidates the package scope once for a joined removal", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const started = Promise.withResolvers<void>();
+        const deleted = Promise.withResolvers<Response>();
+        const { makeSkillsWorkflow, signIn, requests } = yield* harness({
+          ...readyRoutes,
+          [`DELETE ${revisionRoute}`]: () => {
+            started.resolve();
+            return deleted.promise;
+          },
+        });
+        signIn("account-1");
+        const skills = makeSkillsWorkflow();
+        const obs = skills.observeSkillSummaries({ visible: true, scopes: ["private"] });
+        yield* Effect.addFinalizer(() => Effect.sync(() => obs.dispose()));
+        const initial = yield* Effect.promise(() =>
+          waitForSpace(skills, (state) => state.spaces[0]?.status === "ready"),
+        );
+        const ref = { source: initial.spaces[0]!.ref, packageId, revisionId };
+        const first = skills.removeRevision(ref);
+        yield* Effect.promise(() => started.promise);
+        const second = skills.removeRevision(ref);
+        deleted.resolve(json(200, { removed: true }));
+        expect(yield* Effect.promise(() => Promise.all([first, second]))).toEqual([
+          { ok: true, value: undefined },
+          { ok: true, value: undefined },
+        ]);
+        expect(requests.filter(({ route }) => route === `DELETE ${revisionRoute}`)).toHaveLength(1);
+        expect(skills.getSnapshot().spaces[0]?.ref.generation).toBe(ref.source.generation + 1);
+      }),
+    ),
+  );
+
+  it.effect("waits for a new access refresh issued by a directory observer", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let reads = 0;
+        const next = Promise.withResolvers<Response>();
+        const later = Promise.withResolvers<Promise<WsConnectListMyTeamsResponse | null>>();
+        const { registry, workflow } = yield* harness({
+          ...readyRoutes,
+          "GET /v1/registry": () => json(200, { ...capabilities, teamScopes: true }),
+        });
+        yield* Effect.promise(() =>
+          signInWsFixture(registry, () => {
+            if (++reads === 1) return json(200, { teams: [teamA, teamB] });
+            if (reads === 2) return json(200, { teams: [teamA] });
+            return next.promise;
+          }),
+        );
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        const session = registry.get(managedRelaySessionAtom);
+        if (session?.kind !== "ws-connect" || !session.relayData)
+          throw new Error("Missing WS fixture");
+        const relay = session.relayData;
+        yield* Effect.promise(() => relay.listMyTeams());
+        let requested = false;
+        const stop = workflow.subscribe(() => {
+          const { teams, teamsStatus } = workflow.getSnapshot();
+          if (
+            requested ||
+            teamsStatus !== "ready" ||
+            teams.length !== 1 ||
+            teams[0]?.id !== teamA.id
+          )
+            return;
+          requested = true;
+          later.resolve(relay.refreshTeamAccess());
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(stop));
+
+        expect(yield* Effect.promise(() => relay.refreshTeamAccess())).toEqual({ teams: [teamA] });
+        next.resolve(json(200, { teams: [teamB] }));
+        expect(yield* Effect.promise(() => later.promise)).toEqual({ teams: [teamB] });
+        expect(reads).toBe(3);
+      }),
+    ),
+  );
+
   it.effect("keeps a newer teams failure current when an older teams read finishes", () =>
     Effect.scoped(
       Effect.gen(function* () {

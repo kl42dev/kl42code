@@ -2,7 +2,10 @@ import type {
   ConnectRegistryCapabilities,
   ConnectRegistryScope,
 } from "@t3tools/contracts/connectRegistry";
-import type { WsConnectListMyTeamsResponse } from "@t3tools/contracts/wsConnectAuth";
+import type {
+  WsConnectListMyTeamsResponse,
+  WsConnectMyTeam,
+} from "@t3tools/contracts/wsConnectAuth";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -15,9 +18,11 @@ import {
   withConnectRegistry,
   type ManagedRelaySession,
 } from "../relay/managedRelayState.ts";
+import { formatWsConnectTeamLabel, wsConnectTeamLabels } from "../relay/wsConnectTeamLabels.ts";
 import type {
   ConnectRegistryFailure,
   ConnectRegistrySessionContext,
+  ConnectRegistryTeamChoice,
   ConnectRegistryWorkflowOptions,
 } from "./connectRegistry.ts";
 import {
@@ -68,9 +73,54 @@ export function sameAccountIdentity(
   );
 }
 
+export function connectRegistryTeamScope(teamId: string): ConnectRegistryScope {
+  return `team:${teamId}`;
+}
+
+const EMPTY_TEAMS: ReadonlyArray<WsConnectMyTeam> = [];
+const EMPTY_TEAM_CHOICES: readonly ConnectRegistryTeamChoice[] = [];
+export function formatConnectRegistryTeamChoices(
+  teams: ReadonlyArray<WsConnectMyTeam>,
+): ReadonlyArray<ConnectRegistryTeamChoice> {
+  if (teams.length === 0) return EMPTY_TEAM_CHOICES;
+  const labelFor = wsConnectTeamLabels(teams);
+  return teams.map((team) => {
+    const label = labelFor(team.id);
+    return {
+      team,
+      scope: connectRegistryTeamScope(team.id),
+      ...label,
+      displayName: formatWsConnectTeamLabel(label, { isolateName: false }),
+      isUntouchedLegacyDefault: teams.length === 1 && team.legacyDefault && team.name === "Team",
+    };
+  });
+}
+
+function sameTeams(
+  left: ReadonlyArray<WsConnectMyTeam>,
+  right: ReadonlyArray<WsConnectMyTeam>,
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  return left.every((team, index) => {
+    const other = right[index];
+    return (
+      other !== undefined &&
+      team.id === other.id &&
+      team.name === other.name &&
+      team.archivedAt === other.archivedAt &&
+      team.legacyDefault === other.legacyDefault &&
+      team.role === other.role
+    );
+  });
+}
+
 interface DirectoryState {
   readonly status: "idle" | "loading" | "ready" | "error";
   readonly value: Teams | null;
+  readonly teams: readonly WsConnectMyTeam[];
+  readonly choices: readonly ConnectRegistryTeamChoice[];
+  readonly byScope: ReadonlyMap<ConnectRegistryScope, ConnectRegistryTeamChoice>;
   readonly verifiedAt: number | null;
 }
 
@@ -112,12 +162,40 @@ type AuthorityChange =
 
 type Projection = (change: AuthorityChange) => (() => void) | void;
 
-const emptyDirectory: DirectoryState = { status: "idle", value: null, verifiedAt: null };
+const emptyDirectory: DirectoryState = {
+  status: "idle",
+  value: null,
+  verifiedAt: null,
+  teams: EMPTY_TEAMS,
+  choices: EMPTY_TEAM_CHOICES,
+  byScope: new Map(),
+};
+
+function verifiedDirectory(
+  value: Teams,
+  previous: DirectoryState,
+  verifiedAt: number,
+): DirectoryState {
+  const teams = value.teams.filter(({ archivedAt }) => archivedAt === null);
+  if (sameTeams(teams, previous.teams)) return { ...previous, status: "ready", value, verifiedAt };
+  const choices = formatConnectRegistryTeamChoices(teams);
+  return {
+    status: "ready",
+    value,
+    verifiedAt,
+    teams,
+    choices,
+    byScope: new Map(choices.map((choice) => [choice.scope, choice])),
+  };
+}
 const emptyScope: ScopeState = { revision: 0, refusedAt: null };
 
 class SharedRead<A> {
   private readonly result = Promise.withResolvers<A>();
-  private readonly waiters = new Set<() => void>();
+  private readonly waiters = new Map<
+    AbortSignal,
+    { readonly result: PromiseWithResolvers<A>; readonly abort: () => void }
+  >();
   private uninterruptible = false;
 
   private readonly onEmpty: () => void;
@@ -133,26 +211,28 @@ class SharedRead<A> {
       return this.result.promise;
     }
     if (signal.aborted) return Promise.reject(CANCELLED);
+    const existing = this.waiters.get(signal);
+    if (existing) return existing.result.promise;
     const result = Promise.withResolvers<A>();
     const abort = () => {
-      dispose();
+      this.waiters.delete(signal);
       result.reject(CANCELLED);
       if (this.waiters.size === 0 && !this.uninterruptible) this.onEmpty();
     };
-    const dispose = () => {
-      signal.removeEventListener("abort", abort);
-      this.waiters.delete(dispose);
-    };
-    this.waiters.add(dispose);
+    this.waiters.set(signal, { result, abort });
     signal.addEventListener("abort", abort, { once: true });
-    void this.result.promise.then(result.resolve, result.reject);
     return result.promise;
   }
 
   finish(result: ReadResult<A>): void {
-    for (const dispose of this.waiters) dispose();
-    if (result.ok) this.result.resolve(result.value);
-    else this.result.reject(result.error);
+    const settle = (waiter: PromiseWithResolvers<A>) =>
+      result.ok ? waiter.resolve(result.value) : waiter.reject(result.error);
+    for (const [signal, waiter] of this.waiters) {
+      signal.removeEventListener("abort", waiter.abort);
+      settle(waiter.result);
+    }
+    this.waiters.clear();
+    settle(this.result);
   }
 }
 
@@ -183,6 +263,7 @@ interface DirectoryFlight {
 }
 
 interface ProbeFlight {
+  readonly origin: string;
   readonly force: boolean;
   readonly scheduled: boolean;
   readonly abort: AbortController;
@@ -204,7 +285,7 @@ class ConnectRegistryAuthority {
   private clock = Clock.Clock.defaultValue();
   private readonly projections = new Set<Projection>();
   private probeSequence = 0;
-  private readonly probes = new Map<string, ProbeFlight>();
+  private readonly probes = new Set<ProbeFlight>();
   private directoryGeneration = 0;
   private directoryCached = false;
   private directoryBeforeLoading = emptyDirectory;
@@ -249,6 +330,7 @@ class ConnectRegistryAuthority {
     publish?: () => void,
   ): void {
     this.state = { ...this.state, ...patch };
+    // Project both views before a listener can synchronously change the authority again.
     const notifications = Array.from(this.projections, (project) => project(change));
     Atom.batch(() => {
       publish?.();
@@ -319,7 +401,7 @@ class ConnectRegistryAuthority {
       session?.kind === "ws-connect" &&
       session.relayData !== undefined;
     if (!keepWsDirectory) this.abortDirectory();
-    for (const { abort, reads } of this.probes.values()) {
+    for (const { abort, reads } of this.probes) {
       abort.abort();
       reads.finish({ ok: false, error: STALE });
     }
@@ -422,7 +504,7 @@ class ConnectRegistryAuthority {
     if (signal?.aborted) throw CANCELLED;
     const origin = relay.relayUrl;
     if (this.state.origin !== null && this.state.origin !== origin) throw STALE;
-    const previous = this.probes.get(origin);
+    const previous = [...this.probes].findLast((probe) => probe.origin === origin);
     if (
       previous &&
       (!force || previous.sequence === 0 || (previous.force && previous.scheduled && admit))
@@ -430,12 +512,20 @@ class ConnectRegistryAuthority {
       return previous.reads.wait(signal);
     const abort = new AbortController();
     const reads = new SharedRead<ConnectRegistryCapabilities>(() => {
-      if (this.probes.get(origin) === flight) this.probes.delete(origin);
+      this.probes.delete(flight);
       abort.abort();
     });
-    const flight: ProbeFlight = { abort, reads, sequence: 0, force, scheduled: Boolean(admit) };
-    this.probes.set(origin, flight);
+    const flight: ProbeFlight = {
+      origin,
+      abort,
+      reads,
+      sequence: 0,
+      force,
+      scheduled: Boolean(admit),
+    };
+    this.probes.add(flight);
     const pending = reads.wait(signal);
+    const beforeDispatch = this.probeSequence;
     const self = this;
     const options = initiator ? { initiator } : {};
     const effect = Effect.gen(function* () {
@@ -458,7 +548,7 @@ class ConnectRegistryAuthority {
       ).pipe(Effect.provideService(ManagedRelay.ManagedRelayClient, relay));
     });
     const retire = () => {
-      if (this.probes.get(origin) === flight) this.probes.delete(origin);
+      this.probes.delete(flight);
     };
     const request = () => this.execute(run, effect, abort.signal);
     void (admit ? admit(request, abort.signal) : request()).then(
@@ -499,7 +589,7 @@ class ConnectRegistryAuthority {
           this.fail(account, epoch, "unauthorized");
           return;
         }
-        if (flight.sequence !== 0 && flight.sequence !== this.probeSequence) {
+        if ((flight.sequence || beforeDispatch) !== this.probeSequence) {
           reads.finish({ ok: false, error: STALE });
           return;
         }
@@ -664,7 +754,7 @@ class ConnectRegistryAuthority {
         } else {
           this.directoryCached = result.ok;
           const directory: DirectoryState = result.ok
-            ? { status: "ready", value: result.value, verifiedAt: this.nowMs() }
+            ? verifiedDirectory(result.value, this.state.directory, this.nowMs())
             : { ...this.state.directory, status: "error" };
           this.commit(
             { directory },
