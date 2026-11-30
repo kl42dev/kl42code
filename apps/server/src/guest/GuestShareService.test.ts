@@ -65,6 +65,10 @@ import {
 } from "../orchestration-v2/threadHistoryPaging.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import {
+  peerAdmissionSentinel,
+  runBirthWithPeerAdmission,
+} from "../orchestration-v2/testkit/PeerAdmissionFixtures.ts";
+import {
   ingestRealOmpTurns,
   softSourceId,
   REAL_OMP_DRIVER,
@@ -368,6 +372,38 @@ it.effect("streams the owner's thread events after the share and a snapshot", ()
       turnItems.flatMap((item) => (item.type === "user_message" ? [item.text] : [])),
       ["Fix the login bug"],
     );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("streams a run birth to a guest without its private peer admission", () =>
+  Effect.gen(function* () {
+    const { guestShares, credential } = yield* shareThread;
+    const { token } = yield* guestShares.redeem({ credential, name: "Guest" });
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const birth = runBirthWithPeerAdmission(yield* projections.getThread(threadId));
+    const opened = yield* Deferred.make<void>();
+    const stream = yield* guestShares.stream(token);
+    const receive = yield* stream.pipe(
+      Stream.tap((frame) =>
+        frame.type === "thread" && frame.item.kind === "snapshot"
+          ? Deferred.succeed(opened, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      ),
+      Stream.filter(
+        (frame) =>
+          frame.type === "thread" &&
+          frame.item.kind === "event" &&
+          frame.item.event.id === birth.id,
+      ),
+      Stream.runHead,
+      Effect.forkScoped,
+    );
+    yield* Deferred.await(opened);
+    yield* sink.write({ events: [birth] });
+    const frame = yield* Fiber.join(receive);
+    assert.equal(frame._tag, "Some");
+    assert.notInclude(JSON.stringify(frame), peerAdmissionSentinel);
   }).pipe(Effect.provide(layerTest)),
 );
 

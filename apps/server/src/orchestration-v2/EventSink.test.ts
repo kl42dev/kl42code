@@ -77,7 +77,7 @@ const sharedStoresLayer = Layer.mergeAll(
 );
 const sharedLayer = EventSink.layerFromStores.pipe(
   Layer.provideMerge(sharedStoresLayer),
-  Layer.provide(Sqlite.layerMemory),
+  Layer.provideMerge(Sqlite.layerMemory),
 );
 const encodeThreadProjection = Schema.encodeEffect(OrchestrationV2ThreadProjectionJson);
 const decodeThreadProjection = Schema.decodeEffect(OrchestrationV2ThreadProjectionJson);
@@ -1619,6 +1619,84 @@ it.effect(
         "cancelled",
       );
       assert.isTrue(Option.isSome(yield* stopStore.getOperation(opWin)));
+
+      const failedOperation = ThreadTaskRequestId.make("00000000-0000-4000-8000-000000000704");
+      const receiptFailure = yield* sink
+        .commitThreadTaskStop({
+          threadId,
+          commandId: CommandId.make("composer-receipt-write-failure"),
+          events: [
+            {
+              id: EventId.make("composer-rollback"),
+              type: "run.updated",
+              threadId,
+              runId: s3.run.id,
+              occurredAt: now,
+              payload: { ...s3.run, status: "interrupted", completedAt: now },
+            },
+          ],
+          cancelPendingStarts: [
+            {
+              effectId: s3.effectId,
+              runId: s3.run.id,
+              attemptId: s3.attempt.id,
+              reason: "fixture",
+            },
+          ],
+          verifyAuthorized: Effect.succeed(true),
+          beforeMutation: Effect.undefined,
+          writeReceipt: stopStore
+            .insertOperationInTransaction({
+              operationId: failedOperation,
+              threadId: ThreadId.make(`peer-receive:${threadId}`),
+              operationKind: "composer",
+              selectionKind: "row",
+              requestMethod: "composer.stop.receive.v3",
+              destinationEnvironmentId: EnvironmentId.make("env-local"),
+              principal: "peer",
+              audience: "linked",
+              canonicalRequestDigest: "a".repeat(64),
+              targets: [
+                {
+                  ordinal: 0,
+                  rowKey: ThreadTaskKey.make("1".repeat(64)),
+                  action: "cancelRemoteDelegateStart",
+                  targetKind: "sync",
+                  outcome: { state: "confirmed", disposition: "cancelled" },
+                },
+              ],
+            })
+            .pipe(Effect.andThen(Effect.fail("failed to write receipt"))),
+        })
+        .pipe(Effect.flip);
+      assert.equal(receiptFailure, "failed to write receipt");
+      assert.isTrue(Option.isNone(yield* stopStore.getOperation(failedOperation)));
+      assert.equal(Option.getOrThrow(yield* outbox.get(s3.effectId)).status, "pending");
+      const projected = yield* ProjectionStore.ProjectionStoreV2.use((store) =>
+        store.getThreadRecords(threadId, ["runs"], { runIds: [s3.run.id] }),
+      );
+      assert.equal(projected.runs[0]?.status, "starting");
+
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        INSERT INTO orchestration_v2_pi_durable_protected_steers
+          (effect_id, thread_id, message_id, source_effect_id, text, follow_run_id,
+            follow_attempt_id, follow_root_node_id, queue_ordinal, promoted, stop_sequence)
+        VALUES ('slot', ${threadId}, ${s3.run.userMessageId}, 'start', 'fixture',
+          ${s3.run.id}, ${s3.attempt.id}, ${s3.attempt.rootNodeId}, 3, 1, 0)
+      `;
+      const occupied = yield* sink.commitThreadTaskStop({
+        threadId,
+        commandId: CommandId.make("composer-occupied-slot"),
+        events: [],
+        cancelPendingStarts: [],
+        queueMutations: [{ runId: s3.run.id }],
+        guardQueueSlots: true,
+        verifyAuthorized: Effect.succeed(true),
+        beforeMutation: Effect.undefined,
+        writeReceipt: Effect.die("A protected slot must refuse before the receipt"),
+      });
+      assert.equal(occupied.status, "queue_cas_missed");
 
       // 4. Event-free receipt commit writes receipt without advancing orchestration sequence.
       const seqBeforeEventFree = yield* eventStore.latestSequence({ threadId });

@@ -473,6 +473,10 @@ export function projectDomainEventForWire(
 ): OrchestrationV2DomainEvent {
   if (event.type === "run.created" || event.type === "run.updated") {
     const payload = projectRunForWire(event.payload);
+    if (event.type === "run.created" && event.peerAdmission !== undefined) {
+      const { peerAdmission: _private, ...wireEvent } = event;
+      return { ...wireEvent, payload };
+    }
     return payload === event.payload ? event : { ...event, payload };
   }
   if (event.type === "provider-thread.updated" && event.contextPolicyBindingEpoch !== undefined) {

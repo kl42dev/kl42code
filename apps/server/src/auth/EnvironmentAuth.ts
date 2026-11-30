@@ -654,6 +654,12 @@ export class EnvironmentAuth extends Context.Service<
     readonly authenticateMcpClient: (
       request: HttpServerRequest.HttpServerRequest,
     ) => Effect.Effect<McpClientSession, ServerAuthCredentialError | ServerAuthInternalError>;
+    readonly verifyPeerBearer: (
+      request: HttpServerRequest.HttpServerRequest,
+    ) => Effect.Effect<
+      Pick<SessionStore.VerifiedSession, "sessionId" | "scopes" | "runtimeModeCeiling">,
+      ServerAuthCredentialError | ServerAuthInternalError
+    >;
     readonly issueMcpClientSession: (input: {
       readonly label: string;
       readonly access: AuthMcpClientAccess;
@@ -1727,18 +1733,41 @@ export const make = Effect.gen(function* () {
     return current.value;
   });
 
-  const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) => {
+  const verifyMcpBearer = Effect.fn("EnvironmentAuth.verifyMcpBearer")(function* (
+    request: HttpServerRequest.HttpServerRequest,
+  ) {
     const token = parseBearerToken(request);
-    if (token === null) return Effect.fail(new ServerAuthMissingCredentialError({}));
-    return sessions.verify(token).pipe(
-      mapSessionVerificationErrors,
+    if (token === null) return yield* new ServerAuthMissingCredentialError({});
+    const session = yield* sessions.verify(token).pipe(mapSessionVerificationErrors);
+    if (session.subject !== MCP_CLIENT_SUBJECT || session.method !== "bearer-access-token") {
+      return yield* new ServerAuthInvalidCredentialError({
+        diagnostic: "Only MCP client sessions are accepted here.",
+      });
+    }
+    return session;
+  });
+
+  const verifyPeerBearer: EnvironmentAuth["Service"]["verifyPeerBearer"] = Effect.fn(
+    "EnvironmentAuth.verifyPeerBearer",
+  )(function* (request) {
+    const session = yield* verifyMcpBearer(request);
+    if (session.peerLink !== true) {
+      return yield* new ServerAuthInvalidCredentialError({
+        diagnostic: "Only linked environment sessions are accepted here.",
+      });
+    }
+    const { sessionId, scopes, runtimeModeCeiling } = session;
+    return {
+      sessionId,
+      scopes,
+      ...(runtimeModeCeiling === undefined ? {} : { runtimeModeCeiling }),
+    };
+  });
+
+  const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) => {
+    return verifyMcpBearer(request).pipe(
       Effect.flatMap(
         Effect.fnUntraced(function* (session) {
-          if (session.subject !== MCP_CLIENT_SUBJECT || session.method !== "bearer-access-token") {
-            return yield* new ServerAuthInvalidCredentialError({
-              diagnostic: "Only MCP client sessions are accepted here.",
-            });
-          }
           const client = {
             sessionId: session.sessionId,
             label: session.client.label ?? "MCP client",
@@ -1866,6 +1895,7 @@ export const make = Effect.gen(function* () {
     issueWebSocketTicket,
     issueStartupPairingUrl,
     authenticateMcpClient,
+    verifyPeerBearer,
     issueMcpClientSession,
     consumeMcpApprovalCode,
   });

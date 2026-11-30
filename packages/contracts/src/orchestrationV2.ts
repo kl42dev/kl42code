@@ -8,6 +8,7 @@ import * as SchemaGetter from "effect/SchemaGetter";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import {
+  AuthSessionId,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -150,6 +151,18 @@ export const OrchestrationV2LinkOrigin = Schema.Struct({
   access: Schema.optional(AuthMcpClientAccess),
 });
 export type OrchestrationV2LinkOrigin = typeof OrchestrationV2LinkOrigin.Type;
+
+/** Private application-event metadata, stripped before projecting a run birth for a client. */
+export const PeerAdmission = Schema.Struct({
+  version: Schema.Literal(1),
+  sessionId: AuthSessionId,
+  parentEnvironmentId: EnvironmentId,
+  parentThreadId: ThreadId,
+  kind: Schema.Literals(["launch", "follow_up"]),
+  initialAttemptId: RunAttemptId,
+  userMessageId: MessageId,
+});
+export type PeerAdmission = typeof PeerAdmission.Type;
 
 /**
  * Work from a link paired below full access may change only work from the same
@@ -2298,6 +2311,16 @@ const OrchestrationV2EventBase = Schema.Struct({
   occurredAt: Schema.DateTimeUtc,
 });
 
+const WireRunCreatedEvent = Schema.Struct({
+  ...OrchestrationV2EventBase.fields,
+  type: Schema.Literal("run.created"),
+  payload: OrchestrationV2Run,
+});
+const StoredRunCreatedEvent = WireRunCreatedEvent.mapFields((fields) => ({
+  ...fields,
+  peerAdmission: Schema.optionalKey(PeerAdmission),
+}));
+
 export const OrchestrationV2DomainEvent = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
@@ -2344,11 +2367,7 @@ export const OrchestrationV2DomainEvent = Schema.Union([
     type: Schema.Literal("thread.visit-recorded"),
     payload: OrchestrationV2ThreadVisit,
   }),
-  Schema.Struct({
-    ...OrchestrationV2EventBase.fields,
-    type: Schema.Literal("run.created"),
-    payload: OrchestrationV2Run,
-  }),
+  StoredRunCreatedEvent,
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("run.updated"),
@@ -2461,6 +2480,12 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   }),
 ]);
 export type OrchestrationV2DomainEvent = typeof OrchestrationV2DomainEvent.Type;
+
+const WireDomainEvent = Schema.Union(
+  OrchestrationV2DomainEvent.members.map((member) =>
+    member === StoredRunCreatedEvent ? WireRunCreatedEvent : member,
+  ),
+);
 
 const EffectiveContextPolicy = ContextPolicySnapshot.mapFields(
   ({ key, policy, threadRevision }) => ({
@@ -3324,6 +3349,7 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("run.created"),
     payload: OrchestrationV2RunJson,
+    peerAdmission: Schema.optionalKey(PeerAdmission),
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
@@ -4662,7 +4688,7 @@ export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
     Schema.Struct({
       kind: Schema.Literal("event"),
       sequence: NonNegativeInt,
-      event: OrchestrationV2DomainEvent,
+      event: WireDomainEvent,
       effectiveContextPolicy: Schema.optionalKey(EffectiveContextPolicy),
     }),
     OrchestrationV2UnknownThreadStreamEvent,

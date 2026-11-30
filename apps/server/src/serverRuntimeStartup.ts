@@ -74,6 +74,7 @@ export class ServerRuntimeStartup extends Context.Service<
   ServerRuntimeStartup,
   {
     readonly awaitCommandReady: Effect.Effect<void, ServerRuntimeStartupError>;
+    readonly isCommandReady: Effect.Effect<boolean>;
     readonly markHttpListening: Effect.Effect<void>;
     readonly enqueueCommand: <A, E>(
       effect: Effect.Effect<A, E>,
@@ -89,6 +90,7 @@ type CommandReadinessState = "pending" | "ready" | ServerRuntimeStartupError;
 
 interface CommandGate {
   readonly awaitCommandReady: Effect.Effect<void, ServerRuntimeStartupError>;
+  readonly isCommandReady: Effect.Effect<boolean>;
   readonly signalCommandReady: Effect.Effect<void>;
   readonly failCommandReady: (error: ServerRuntimeStartupError) => Effect.Effect<void>;
   readonly enqueueCommand: <A, E>(
@@ -135,6 +137,7 @@ export const makeCommandGate = Effect.gen(function* () {
 
   return {
     awaitCommandReady: Deferred.await(commandReady),
+    isCommandReady: Ref.get(commandReadinessState).pipe(Effect.map((state) => state === "ready")),
     signalCommandReady: Effect.gen(function* () {
       yield* Ref.set(commandReadinessState, "ready");
       yield* Deferred.succeed(commandReady, undefined).pipe(Effect.orDie);
@@ -145,6 +148,13 @@ export const makeCommandGate = Effect.gen(function* () {
     }),
     enqueueCommand,
   } satisfies CommandGate;
+});
+
+export const peerComposerStopAvailable = Effect.gen(function* () {
+  const gate = yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate);
+  if (Option.isNone(gate) || !(yield* gate.value.enabled)) return false;
+  const startup = yield* Effect.serviceOption(ServerRuntimeStartup);
+  return Option.isSome(startup) && (yield* startup.value.isCommandReady);
 });
 
 const recordStartupHeartbeat = Effect.gen(function* () {
@@ -743,6 +753,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
 
   return {
     awaitCommandReady: commandGate.awaitCommandReady,
+    isCommandReady: commandGate.isCommandReady,
     markHttpListening: Deferred.succeed(httpListening, undefined),
     enqueueCommand: commandGate.enqueueCommand,
   } satisfies ServerRuntimeStartup["Service"];
