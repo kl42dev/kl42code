@@ -21217,6 +21217,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
 
         const emittedEvents = yield* Ref.get(eventsRef);
+        // An accepted provider stop allows the valid rescue cut to stop at commit time.
         const applyContextRescueStop =
           decision.selectionKind === "all" &&
           decision.contextRescueStop != null &&
