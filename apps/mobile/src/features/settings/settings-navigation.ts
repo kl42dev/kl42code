@@ -3,7 +3,7 @@ import type { NavigationState, PartialState } from "@react-navigation/native";
 import {
   resolveLibraryDeepLinkParams,
   type LibraryDeepLinkParams,
-} from "../skills/useSkillsManager";
+} from "../skills/skillsRouteParams";
 import {
   dispatchRootStackReset,
   resetRootStack,
