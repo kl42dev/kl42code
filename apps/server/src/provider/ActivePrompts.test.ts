@@ -2602,77 +2602,160 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       }),
   );
 
-  it.effect.each(["crowded catalog", "disabled owner", "missing managed file"] as const)(
-    "keeps an ordinary skill editable and deletable with a %s",
-    (scenario) =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const home = yield* fs.realPath(
-          yield* fs.makeTempDirectoryScoped({ prefix: "t3-user-skill-" }),
-        );
-        const cwd = path.join(home, "project");
-        const user = yield* writeSkill(cwd, "personal-rule", "Original.");
-        const ownerPath =
-          scenario === "missing managed file"
-            ? path.join(home, "absent", "SKILL.md")
-            : (yield* writeSkill(home, "managed", "Provider-owned.")).file;
-        const managed = {
-          name: scenario === "crowded catalog" ? "managed-rule" : "personal-rule",
-          path: ownerPath,
-          scope: "bundled",
-          enabled: true,
-        };
-        const others =
-          scenario === "crowded catalog"
-            ? yield* Effect.forEach(
-                Array.from({ length: 5_000 }, (_, index) => `filler-${index}`),
-                (name) => {
-                  const file = path.join(cwd, `${name}.md`);
-                  return fs
-                    .writeFileString(file, name)
-                    .pipe(Effect.as({ name, path: file, enabled: true }));
-                },
-                { concurrency: 16 },
-              )
-            : [];
-        const cursor = withSnapshot(providerOf("cursor", {}), cwd, [
-          { name: "personal-rule", path: user.file, enabled: true },
-          ...others,
-        ]);
-        const grok = providerOf("grok", {
-          enabled: scenario === "missing managed file",
-          skills: [managed],
-        });
-        const fixture = registryFixture({
-          discovering: ["cursor"],
-          providers: [cursor, grok],
-        });
-        yield* Effect.gen(function* () {
-          const service = yield* ActivePrompts.ActivePrompts;
-          const catalog = yield* service.listSkills({ cwd });
-          assert.lengthOf(catalog.skills, others.length + 1);
-          const at = { instanceId: cursor.instanceId, cwd, skillName: "personal-rule" };
-          const read = yield* service.readSkill(at);
-          assert.deepEqual([read.managed, read.editable, read.deletable], [undefined, true, true]);
-          yield* service.writeSkill({ ...at, expectedRevision: read.revision!, content: "Saved." });
-          assert.equal(yield* fs.readFileString(user.file), "Saved.");
-          assert.isTrue((yield* service.deleteSkill(at)).deleted);
-        }).pipe(
-          Effect.provide(
-            layerFixture(
-              fixture,
-              Layer.mergeAll(
-                Layer.succeed(HostProcess.HomeDirectory, home),
-                Layer.succeed(HostProcess.Environment, { HOME: home }),
-                Layer.mock(KnownWorkspaces)({
-                  contains: (real) => Effect.succeed(real === cwd),
-                }),
+  it.effect.each([
+    "crowded catalog",
+    "disabled owner",
+    "missing managed file",
+    "257 managed locators",
+    "257 declared roots",
+  ] as const)("keeps an ordinary skill editable and deletable with a %s", (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-user-skill-" }),
+      );
+      const cwd = path.join(home, "project");
+      const user = yield* writeSkill(cwd, "personal-rule", "Original.");
+      const atBudgetBoundary =
+        scenario === "257 managed locators" || scenario === "257 declared roots";
+      const late = atBudgetBoundary
+        ? yield* writeSkill(path.join(home, "provider-owned"), "late-rule", "Managed.")
+        : undefined;
+      const ownerPath =
+        scenario === "missing managed file"
+          ? path.join(home, "absent", "SKILL.md")
+          : (yield* writeSkill(home, "managed", "Provider-owned.")).file;
+      const managed = {
+        name: scenario === "crowded catalog" ? "managed-rule" : "personal-rule",
+        path: ownerPath,
+        scope: "bundled",
+        enabled: true,
+      };
+      const others =
+        scenario === "crowded catalog"
+          ? yield* Effect.forEach(
+              Array.from({ length: 5_000 }, (_, index) => `filler-${index}`),
+              (name) => {
+                const file = path.join(cwd, `${name}.md`);
+                return fs
+                  .writeFileString(file, name)
+                  .pipe(Effect.as({ name, path: file, enabled: true }));
+              },
+              { concurrency: 16 },
+            )
+          : [];
+      const cursor = withSnapshot(providerOf("cursor", {}), cwd, [
+        { name: "personal-rule", path: user.file, enabled: true },
+        ...(late === undefined ? [] : [{ name: "late-rule", path: late.file, enabled: true }]),
+        ...others,
+      ]);
+      const grok = providerOf("grok", {
+        enabled: scenario === "missing managed file",
+        skills:
+          scenario === "257 managed locators"
+            ? Array.from({ length: 257 }, (_, index) => ({
+                ...managed,
+                path:
+                  index === 256
+                    ? late!.file
+                    : path.join(home, "bundled", String(index), "SKILL.md"),
+              }))
+            : [managed],
+      });
+      const roots =
+        scenario === "257 declared roots"
+          ? layerInstances(["cursor"], () =>
+              Effect.succeed(
+                Array.from({ length: 257 }, (_, index) => ({
+                  directory:
+                    index === 256 ? late!.directory : path.join(home, "declared", String(index)),
+                  kind: "builtIn" as const,
+                })),
               ),
+            )
+          : Layer.empty;
+      const fixture = registryFixture({
+        discovering: ["cursor"],
+        providers: [cursor, grok],
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const catalog = yield* service.listSkills({ cwd });
+        assert.lengthOf(catalog.skills, others.length + (atBudgetBoundary ? 2 : 1));
+        const at = { instanceId: cursor.instanceId, cwd, skillName: "personal-rule" };
+        const read = yield* service.readSkill(at);
+        const written = yield* service
+          .writeSkill({
+            ...at,
+            expectedFileId: read.fileId!,
+            expectedRevision: read.revision!,
+            content: "Saved.",
+          })
+          .pipe(Effect.result);
+        const saved = yield* fs.readFileString(user.file);
+        const removed = yield* service
+          .deleteSkill({
+            ...at,
+            expectedFileId: read.fileId!,
+            expectedRevision:
+              written._tag === "Success" ? written.success.revision : read.revision!,
+          })
+          .pipe(Effect.result);
+        const created = atBudgetBoundary
+          ? yield* service
+              .createSkill({
+                instanceId: cursor.instanceId,
+                cwd,
+                scope: "project",
+                name: "new-rule",
+                body: "New.",
+              })
+              .pipe(Effect.result)
+          : null;
+        const protectedSkill = atBudgetBoundary
+          ? yield* service.readSkill({ ...at, skillName: "late-rule" })
+          : null;
+        assert.deepEqual(
+          {
+            read: [read.managed, read.editable, read.deletable],
+            saved,
+            remove: removed._tag === "Success" ? removed.success.deleted : removed.failure.code,
+            create:
+              created === null
+                ? null
+                : created._tag === "Success"
+                  ? created.success.filePath
+                  : created.failure.code,
+            late:
+              protectedSkill === null ? null : [protectedSkill.managed, protectedSkill.editable],
+          },
+          {
+            read: [undefined, true, true],
+            saved: "Saved.",
+            remove: true,
+            create: atBudgetBoundary
+              ? path.join(cwd, ".agents", "skills", "new-rule", "SKILL.md")
+              : null,
+            late: atBudgetBoundary ? ["builtIn", false] : null,
+          },
+        );
+      }).pipe(
+        Effect.provide(
+          layerFixture(
+            fixture,
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, { HOME: home }),
+              Layer.mock(KnownWorkspaces)({
+                contains: (real) => Effect.succeed(real === cwd),
+              }),
+              roots,
             ),
           ),
-        );
-      }),
+        ),
+      );
+    }),
   );
 
   it.effect.each([
