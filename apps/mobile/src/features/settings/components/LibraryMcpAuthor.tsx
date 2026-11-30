@@ -197,7 +197,6 @@ export function LibraryMcpAuthor(props: {
         editable={!state.busy && props.connected}
         autoCapitalize="none"
         autoCorrect={false}
-        className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
       />
       <AppTextInput
         accessibilityLabel={gt("Package name")}
@@ -208,7 +207,6 @@ export function LibraryMcpAuthor(props: {
           workflow.clear();
         }}
         editable={!state.busy && props.connected}
-        className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
       />
       <AppTextInput
         accessibilityLabel={gt("Component ID")}
@@ -221,7 +219,6 @@ export function LibraryMcpAuthor(props: {
         editable={!state.busy && props.connected}
         autoCapitalize="none"
         autoCorrect={false}
-        className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
       />
       <AppTextInput
         accessibilityLabel={gt("Version (optional)")}
@@ -234,7 +231,6 @@ export function LibraryMcpAuthor(props: {
         editable={!state.busy && props.connected}
         autoCapitalize="none"
         autoCorrect={false}
-        className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
       />
       {transport === "http" ? (
         <View className="gap-3">
@@ -250,7 +246,6 @@ export function LibraryMcpAuthor(props: {
             autoCapitalize="none"
             autoCorrect={false}
             keyboardType="url"
-            className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
           />
           <View className="flex-row flex-wrap gap-2">
             <Button
@@ -293,7 +288,6 @@ export function LibraryMcpAuthor(props: {
                     editable={!state.busy && props.connected}
                     autoCapitalize="none"
                     autoCorrect={false}
-                    className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
                   />
                   <AppTextInput
                     accessibilityLabel={gt("Secret slot name {index}", { index: index + 1 })}
@@ -310,7 +304,6 @@ export function LibraryMcpAuthor(props: {
                     editable={!state.busy && props.connected}
                     autoCapitalize="none"
                     autoCorrect={false}
-                    className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
                   />
                   <Button
                     size="compact"
@@ -352,7 +345,6 @@ export function LibraryMcpAuthor(props: {
             editable={!state.busy && props.connected}
             autoCapitalize="none"
             autoCorrect={false}
-            className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
           />
           <View className="gap-2">
             {args.map((row, index) => (
@@ -370,7 +362,6 @@ export function LibraryMcpAuthor(props: {
                   editable={!state.busy && props.connected}
                   autoCapitalize="none"
                   autoCorrect={false}
-                  className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
                 />
                 <Button
                   size="compact"
