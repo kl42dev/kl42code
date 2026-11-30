@@ -1198,7 +1198,9 @@ class ConnectRegistrySharedStore {
         : undefined;
     const accessRefresh =
       input.refresh === "access" && relayData ? relayData.refreshTeamAccess() : null;
-    if (this.teamsInFlight && !accessRefresh) return this.teamsInFlight;
+    if (this.teamsInFlight && input.refresh !== "manual" && !accessRefresh) {
+      return this.teamsInFlight;
+    }
 
     const epoch = this.teamsEpoch;
     const sequence = ++this.teamsSequence;

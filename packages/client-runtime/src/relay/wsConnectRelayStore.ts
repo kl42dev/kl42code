@@ -111,7 +111,7 @@ export function createWsConnectRelayStore(
     const scope = session;
     const current = () => session === scope && readClient() === client && readToken() === token;
     if (!client || !current()) return Promise.reject(unavailable());
-    if (teamsRequest?.token === token) return teamsRequest.promise;
+    if (!refresh && teamsRequest?.token === token) return teamsRequest.promise;
     if (teamsRequest) invalidateTeams();
     const previous = registry.get(wsConnectMyTeamsAtom);
     if (!refresh && teamsValid && previous.value) return Promise.resolve(previous.value);
