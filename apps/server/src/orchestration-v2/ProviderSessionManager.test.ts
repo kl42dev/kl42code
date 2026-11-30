@@ -2322,9 +2322,10 @@ it.effect("ProviderSessionManagerV2 still idles out a session releaseUnlessBusy 
   }),
 );
 
-it.effect("ProviderSessionManagerV2.peek leaves the idle-release deadline intact", () =>
+it.effect("ProviderSessionManagerV2 peek and capture keep the idle deadline", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
+    const fake = makeExactWorkAdapter(modelSelection.instanceId);
     yield* Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -2343,8 +2344,23 @@ it.effect("ProviderSessionManagerV2.peek leaves the idle-release deadline intact
         modelSelection,
         runtimePolicy,
       });
+      const providerThread = makeProviderThread({
+        idAllocator,
+        threadId,
+        providerSessionId,
+        now,
+        nativeThreadId: "native-thread:peek-idle",
+      });
+      const owner = { threadId, providerSessionId, providerThreadId: providerThread.id };
+      fake.setWork(
+        makeExactTurnCapture({
+          ...owner,
+          providerInstanceId: modelSelection.instanceId,
+          suffix: "peek-idle",
+        }),
+      );
+      yield* opened.resumeThread({ threadId, providerThread, modelSelection, runtimePolicy });
 
-      // Repeated peeks at 400 ms and 800 ms must not extend the original 1_000 ms deadline.
       yield* TestClock.adjust("400 millis");
       const firstPeek = yield* manager.peek(providerSessionId);
       assert.isTrue(Option.isSome(firstPeek));
@@ -2352,15 +2368,18 @@ it.effect("ProviderSessionManagerV2.peek leaves the idle-release deadline intact
         Option.getOrUndefined(firstPeek)?.providerSessionId,
         opened.providerSessionId,
       );
+      assert.lengthOf(manager.captureExactWork(owner).eligible, 1);
 
       yield* TestClock.adjust("400 millis");
       assert.isTrue(Option.isSome(yield* manager.peek(providerSessionId)));
       assert.isTrue(yield* manager.isLive(providerSessionId));
+      assert.lengthOf(manager.captureExactWork(owner).eligible, 1);
 
       yield* TestClock.adjust("250 millis");
       assert.isFalse(yield* manager.isLive(providerSessionId));
       assert.isTrue(Option.isNone(yield* manager.peek(providerSessionId)));
-    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
+      assert.deepEqual(manager.captureExactWork(owner), { prospective: false, eligible: [] });
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000, exactWork: fake.exactWork })));
   }),
 );
 
@@ -4989,6 +5008,7 @@ it.effect.each(["predecessor", "same runtime"] as const)(
   (holder) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
+      const fake = makeExactWorkAdapter(modelSelection.instanceId);
       const armed = yield* Ref.make(false);
       const paused = yield* Deferred.make<void>();
       const finish = yield* Deferred.make<void>();
@@ -5008,6 +5028,21 @@ it.effect.each(["predecessor", "same runtime"] as const)(
         yield* Deferred.succeed(finish, undefined);
         assert.isTrue(Exit.isFailure(yield* Fiber.join(attach)));
         assert.isTrue(yield* f.manager.isLive(f.successor));
+        const work = makeExactTurnCapture({
+          threadId: f.threadId,
+          providerInstanceId: modelSelection.instanceId,
+          suffix: "failed-attach",
+        });
+        fake.setWork(work);
+        const owner = {
+          threadId: f.threadId,
+          providerSessionId: f.successor,
+          providerThreadId: work.providerThreadId,
+        };
+        assert.isFalse(yield* f.manager.isLive(f.successor, undefined, f.threadId));
+        assert.deepEqual(f.manager.captureExactWork(owner), { prospective: false, eligible: [] });
+        assert.isUndefined(f.manager.openExactWorkInterest({ ...owner, onChange: () => {} }));
+        assert.equal(fake.watchCount(), 0);
         const stillHeld = holder === "same runtime";
         assert.equal((yield* f.registry.resolve(token)) !== undefined, stillHeld);
         assert.equal((yield* f.config) !== undefined, stillHeld);
@@ -5018,6 +5053,7 @@ it.effect.each(["predecessor", "same runtime"] as const)(
           layerTest({
             state,
             idleTimeoutMs: 60_000,
+            exactWork: fake.exactWork,
             pauseAttachWrite: {
               armed,
               paused,

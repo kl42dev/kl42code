@@ -140,28 +140,56 @@ it.effect("ignores repeated and stale reservation hooks without blocking provide
   }),
 );
 
-it.effect.each(["committing", "reserved"] as const)(
-  "pauses provider claims during recovery of a still-pending target from %s",
-  (state) =>
+it.effect.each([
+  ["pending from committing", "pending", "accepted", true, [50]],
+  ["pending from reserved", "pending", "accepted", false, [50]],
+  ["already settled", "settled", "ended", true, [50]],
+  ["already outstanding", "issued", "outstanding", true, [50]],
+  ["outstanding after busy reads", "issued", "outstanding", true, [50, 50, 150, 500]],
+] as const)(
+  "pauses provider claims during recovery of %s without rewriting the receipt",
+  ([, phase, outcomeState, beginCommit, delays]) =>
     Effect.gen(function* () {
       const notify = yield* Deferred.make<void>();
+      const reads = yield* Queue.unbounded<ReturnType<typeof key>>();
+      let attempts = 0;
+      let writes = 0;
       const settlement = yield* makeExactTaskStopSettlement.pipe(
         Effect.provide(
           Layer.mock(ThreadTaskStopStore)({
-            readExactClaim: () =>
-              Effect.succeedSome({ phase: "pending", outcomeState: "accepted" }),
+            readExactClaim: (target) =>
+              Queue.offer(reads, target).pipe(
+                Effect.andThen(
+                  Effect.suspend(() =>
+                    ++attempts < delays.length
+                      ? Effect.fail(fail)
+                      : Effect.succeedSome({ phase, outcomeState }),
+                  ),
+                ),
+              ),
+            writeExactOutcome: () =>
+              Effect.sync(() => {
+                writes++;
+              }),
             notifyAvailable: Deferred.succeed(notify, undefined).pipe(Effect.asVoid),
           }),
         ),
       );
       const reservation = settlement.reserve(key(4))!;
-      if (state === "committing") reservation.beginCommit();
+      if (beginCommit) reservation.beginCommit();
       reservation.uncertain();
-      assert.isTrue(settlement.providerClaimsBlocked());
-      assert.isUndefined(settlement.reserve(key(2)));
       yield* settlement.start;
-      yield* TestClock.adjust(50);
-      yield* Deferred.await(notify);
+      for (const delay of delays) {
+        yield* TestClock.adjust(delay - 1);
+        assert.deepEqual(yield* Queue.clear(reads), []);
+        assert.isFalse(yield* Deferred.isDone(notify));
+        assert.isTrue(settlement.providerClaimsBlocked());
+        assert.isUndefined(settlement.reserve(key(2)));
+        yield* TestClock.adjust(1);
+        assert.deepEqual(yield* Queue.clear(reads), [key(4)]);
+      }
+      assert.isTrue(yield* Deferred.isDone(notify));
+      assert.equal(writes, 0);
       assert.isFalse(settlement.providerClaimsBlocked());
       assert.deepEqual(settlement.activeKeys(), []);
       const next = settlement.reserve(key(2))!;
