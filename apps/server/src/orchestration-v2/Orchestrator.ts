@@ -8858,6 +8858,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(mapDispatchError(incoming));
     const deliveringSeed = rescue.phase === "claimed" || rescue.phase === "delivering";
     if (
+      preflightSuppressedTaggedIdleCompaction !== true &&
       (rescue.queueHeld || deliveringSeed) &&
       (continuationRequest !== undefined ||
         isNativeMaintenanceCommand(incoming) ||

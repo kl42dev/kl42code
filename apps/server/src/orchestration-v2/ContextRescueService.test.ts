@@ -2581,6 +2581,21 @@ effectIt.effect.each([
         human,
       );
       if (!tasksFirst) {
+        const held = yield* readRun();
+        const receipt = yield* service.status({ threadId }, human);
+        const suppressed = yield* orchestrator.dispatch({
+          ...prompt,
+          threadId,
+          commandId: CommandId.make("suppress-timer-under-rescue-hold"),
+          messageId: MessageId.make("suppressed-rescue-compaction"),
+          idleCompaction: "beforeCacheExpires",
+          text: "/compact",
+        });
+        expect(suppressed.storedEvents.map(({ event }) => event.type)).toEqual([
+          "thread.metadata-updated",
+        ]);
+        expect(yield* readRun()).toEqual(held);
+        expect(yield* service.status({ threadId }, human)).toEqual(receipt);
         const reservedStamp = yield* plan();
         expect(yield* service.runOne()).toBe(true);
         const rescueStore = yield* Store.ContextRescueStore;
