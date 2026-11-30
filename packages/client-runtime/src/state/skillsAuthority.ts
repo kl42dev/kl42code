@@ -2,12 +2,20 @@ import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
+  activePromptSkillCreationRoots,
+  activePromptSkillSlug,
   isManagedSettingPath,
+  resolveProjectProviderInstanceEnabled,
   sessionGrantsScope,
   type AuthSessionState,
   type EnvironmentId,
+  type ActivePromptSkillCreationRoots,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
   type ServerConfig,
 } from "@t3tools/contracts";
+import { isWindowsAbsolutePath } from "@t3tools/shared/path";
+import { joinPath } from "@t3tools/shared/fileLinks";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -23,6 +31,7 @@ import type { createThreadEnvironmentAtoms } from "./threadCommands.ts";
 import { createEnvironmentSessionAtoms } from "./session.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
 import { runAtomCommand, squashAtomCommandFailure, type AtomCommand } from "./runtime.ts";
+import type { SkillsCreationPathPrecision } from "./skillsManagerTypes.ts";
 export type Server = ReturnType<typeof createServerEnvironmentAtoms>;
 export type Library = ReturnType<typeof createLibraryCommands>;
 export type Commands = Pick<
@@ -52,8 +61,39 @@ export interface SkillsEnvironment {
   readonly config: ServerConfig | null;
   readonly authorization: Authorization | null;
   readonly waiting?: boolean;
+  readonly restricted?: boolean;
 }
 export type DestinationCatalog = ReturnType<typeof destinationCatalog>;
+export interface CreatableSkillInstance {
+  readonly instanceId: ProviderInstanceId;
+  readonly label: string;
+  readonly driver: ProviderDriverKind;
+  readonly roots: Omit<ActivePromptSkillCreationRoots, "project"> & {
+    readonly project: string | null;
+  };
+  readonly locations: {
+    readonly project: SkillCreationLocation | null;
+    readonly user: SkillCreationLocation;
+  };
+}
+
+type SkillCreationLocation = {
+  readonly root: string;
+  readonly pathPrecision: SkillsCreationPathPrecision;
+};
+const absolutePath = (root: string, windows: boolean) =>
+  windows ? isWindowsAbsolutePath(root) && !/^[a-z]:$/i.test(root) : root.startsWith("/");
+function joinSkillPath(root: string, segment: string, windows = /^[a-z]:|\\/i.test(root)) {
+  if (windows && /^[a-z]:$/i.test(root)) return root + segment.replaceAll("/", "\\");
+  return windows
+    ? joinPath(root.replaceAll("/", "\\"), segment, "\\")
+    : joinPath(root, segment, "/");
+}
+
+export function skillCreationPath(location: { readonly root: string | null } | null, name: string) {
+  const slug = activePromptSkillSlug(name);
+  return location?.root && slug ? joinSkillPath(location.root, `${slug}/SKILL.md`) : null;
+}
 
 export type CommandName = keyof Commands;
 export type CommandInput<K extends CommandName> = Parameters<Commands[K]["run"]>[1]["input"];
@@ -156,7 +196,8 @@ export function environmentAtoms<R, E>(
       if (connection._tag !== "Success") return { ...none, waiting: connection._tag === "Initial" };
       const socket = Option.getOrNull(connection.value[0]);
       const route = Option.getOrNull(connection.value[1]);
-      if (!socket || !route || route.target._tag === "TeamHostConnectionTarget") return none;
+      if (!socket || !route) return none;
+      if (route.target._tag === "TeamHostConnectionTarget") return { ...none, restricted: true };
       const bootstrap = get(bootstraps(socket));
       const checked = get(sessions.socketSessionStateAtom(id));
       return {
@@ -234,6 +275,14 @@ export function createSkillsAuthority(
   const { registry, environment, commands, destinations } = options;
   const mounts = new Map<EnvironmentId, () => void>();
   let stopCatalog: (() => void) | undefined;
+  let creation:
+    | {
+        config: ServerConfig;
+        project: SkillsResolvedLaunch["project"];
+        cwd: string | null;
+        instances: readonly CreatableSkillInstance[];
+      }
+    | undefined;
   const value = (id?: EnvironmentId) =>
     registry.get(environment(id ?? read().id, id === undefined));
   const disabled = (id: EnvironmentId) => {
@@ -241,19 +290,29 @@ export function createSkillsAuthority(
     return catalog?._tag === "Success" && !catalog.value.get(id)?.enabled;
   };
   const mount = (id: EnvironmentId) => {
-    if (!mounts.has(id)) mounts.set(id, registry.subscribe(environment(id), changed));
+    if (!mounts.has(id))
+      mounts.set(
+        id,
+        registry.subscribe(environment(id), () => {
+          if (read().visible) changed();
+        }),
+      );
   };
   const allows = (name: CommandName, payload?: unknown, destination?: EnvironmentId) => {
     const { id, launch, visible } = read();
     const target = destination ?? id;
-    if (!visible || (!destination && !launch.inventoryTarget) || disabled(target)) return false;
+    if (
+      !visible ||
+      (!destination && !launch.inventoryTarget && name !== "createActivePromptSkill") ||
+      disabled(target)
+    )
+      return false;
     if (projectCommands.has(name) && (!launch.project || target !== id)) return false;
     if (
       (name === "readThreadInstructions" || name === "setActivePrompts") &&
       (!launch.thread || target !== id)
     )
       return false;
-    mount(target);
     const command = commands[name];
     return allowsCommand(
       name,
@@ -264,21 +323,153 @@ export function createSkillsAuthority(
   };
   const settings = () => value().config?.settings;
   const paused = () => settings()?.activePromptsEnabled === false;
+  const defaultPinsLocked = () =>
+    isManagedSettingPath(value().config?.managedPolicy, "defaultActivePromptSkills");
   const locked = () => {
     const policy = value().config?.managedPolicy;
     return (
-      isManagedSettingPath(policy, "defaultActivePromptSkills") ||
-      (paused() && isManagedSettingPath(policy, "activePromptsEnabled"))
+      defaultPinsLocked() || (paused() && isManagedSettingPath(policy, "activePromptsEnabled"))
+    );
+  };
+  const environmentLabel = (id: EnvironmentId) => {
+    const catalog = destinations && registry.get(destinations);
+    return (
+      (catalog?._tag === "Success" ? catalog.value.get(id)?.target.label : undefined) ??
+      (id === read().id
+        ? value().config?.environment.label
+        : value(id).authorization?.config.environment.label) ??
+      id
     );
   };
   return {
     value,
+    environmentLabel: (id = read().id) => environmentLabel(id),
+    pullDestinations() {
+      if (!read().visible) return [];
+      const catalog = destinations && registry.get(destinations);
+      const ids =
+        catalog?._tag === "Success"
+          ? [...catalog.value].filter(([, entry]) => entry.enabled).map(([id]) => id)
+          : [read().id];
+      return ids.map(
+        (environmentId) =>
+          ({
+            environmentId,
+            label: environmentLabel(environmentId),
+            reason: allows("importRevision", undefined, environmentId)
+              ? null
+              : value(environmentId).waiting
+                ? "checking"
+                : "denied",
+          }) as const,
+      );
+    },
+    pinDrivers(requested?: ProviderDriverKind) {
+      const { project } = read().launch;
+      if (!project || !read().visible) return [];
+      const config = value().config;
+      const stored =
+        config?.settings.projectSettingsOverrides[project.projectId]?.activePromptSkillsByDriver;
+      return [
+        ...new Set([
+          ...(config?.providers.map(({ driver }) => driver) ?? []),
+          ...(Object.keys(stored ?? {}) as ProviderDriverKind[]),
+          ...(requested ? [requested] : []),
+        ]),
+      ].sort();
+    },
+    creatableInstances(cwd: string | null): readonly CreatableSkillInstance[] {
+      const project = cwd === null ? null : read().launch.project;
+      const config = value().config;
+      if (!config) return [];
+      if (creation?.config === config && creation.project === project && creation.cwd === cwd)
+        return creation.instances;
+      const windows =
+        config.environment.platform?.os === "windows" ||
+        (cwd !== null && isWindowsAbsolutePath(cwd));
+      const instances = config.providers.flatMap(
+        ({ enabled, driver, instanceId, displayName, status }) => {
+          const roots = activePromptSkillCreationRoots(driver);
+          if (
+            !enabled ||
+            status === "disabled" ||
+            !roots ||
+            !resolveProjectProviderInstanceEnabled(
+              config.settings,
+              project?.projectId ?? null,
+              instanceId,
+            )
+          )
+            return [];
+          const definition = config.settings.providerInstances[instanceId];
+          const instance = definition?.config;
+          const configuredHome =
+            roots.claudeConfig &&
+            instance &&
+            typeof instance === "object" &&
+            "homePath" in instance &&
+            typeof instance.homePath === "string"
+              ? instance.homePath.trim()
+              : "";
+          const variable =
+            roots.claudeConfig &&
+            definition?.environment?.findLast(
+              ({ name }) => (windows ? name.toUpperCase() : name) === "CLAUDE_CONFIG_DIR",
+            );
+          const override =
+            configuredHome ||
+            (variable &&
+            !variable.sensitive &&
+            !variable.valueRedacted &&
+            typeof variable.value === "string"
+              ? variable.value.trim()
+              : "");
+          const home = windows ? "~\\" : "~/";
+          const pathPrecision: SkillsCreationPathPrecision = override
+            ? absolutePath(override, windows)
+              ? "exact"
+              : "server-relative"
+            : windows
+              ? "windows-home"
+              : roots.claudeConfig
+                ? "host-override"
+                : "home-relative";
+          return [
+            {
+              instanceId,
+              driver,
+              label: displayName ?? instanceId,
+              roots: { ...roots, project: cwd === null ? null : roots.project },
+              locations: {
+                project:
+                  cwd === null
+                    ? null
+                    : {
+                        root: joinSkillPath(cwd, roots.project, windows),
+                        pathPrecision: absolutePath(cwd, windows)
+                          ? ("exact" as const)
+                          : ("server-relative" as const),
+                      },
+                user: {
+                  root: override
+                    ? joinSkillPath(override, "skills", windows)
+                    : joinSkillPath(home, roots.user, windows),
+                  pathPrecision,
+                },
+              },
+            },
+          ];
+        },
+      );
+      creation = { config, project, cwd, instances };
+      return instances;
+    },
     watchDestinations() {
       if (!destinations) return;
       stopCatalog = registry.subscribe(
         destinations,
         (result) => {
-          if (result._tag !== "Success") return;
+          if (!read().visible || result._tag !== "Success") return;
           for (const [id, stop] of mounts)
             if (!result.value.get(id)?.enabled) {
               stop();
@@ -290,12 +481,31 @@ export function createSkillsAuthority(
       );
     },
     allows,
+    createReason() {
+      const { config, authorization } = value();
+      const server = authorization?.config ?? config;
+      if (server && !capabilityFor.createActivePromptSkill(server)) return "unsupported" as const;
+      return allows("createActivePromptSkill") ? null : ("denied" as const);
+    },
+    checkoutPinReason(input: ReturnType<typeof checkoutInput>) {
+      const { config, authorization } = value();
+      const server = authorization?.config ?? config;
+      if (
+        server &&
+        (server.libraryCheckoutLock !== 1 ||
+          (input?.threadId && server.libraryCheckoutThreadInspect !== 1))
+      )
+        return "unsupported" as const;
+      return input && allows("inspectCheckout", input) ? null : ("denied" as const);
+    },
     settings,
     paused,
     locked,
+    defaultPinsLocked,
     observe: (id: EnvironmentId, listener: (value: SkillsEnvironment) => void) =>
       registry.subscribe(environment(id), listener),
     clear() {
+      creation = undefined;
       stopCatalog?.();
       stopCatalog = undefined;
       for (const stop of mounts.values()) stop();
@@ -304,11 +514,12 @@ export function createSkillsAuthority(
     packageAvailable: () => libraryCommands.some((name) => allows(name)),
     canUsePackageTools: (name: CommandName, input?: unknown, id?: EnvironmentId) =>
       libraryCommands.includes(name) && allows(name, input, id),
-    permissions: () =>
+    permissions: (enabled = true) =>
       Object.fromEntries(
         (Object.keys(capabilityFor) as CommandName[]).map((name) => [
           name,
-          allows(name, name === "inspectCheckout" ? checkoutInput(read().launch) : undefined),
+          enabled &&
+            allows(name, name === "inspectCheckout" ? checkoutInput(read().launch) : undefined),
         ]),
       ) as Record<CommandName, boolean>,
     async awaitDestination(name: CommandName, id: EnvironmentId, signal: AbortSignal) {

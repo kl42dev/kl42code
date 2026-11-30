@@ -1,0 +1,588 @@
+import type {
+  ActivePromptCreateSkillInput,
+  ActivePromptDeleteSkillResult,
+  EnvironmentId,
+  ProjectHarnessPinsView,
+  ProjectId,
+  ProviderDriverKind,
+  SkillInventoryPage,
+  SkillInventoryRow,
+  SkillReadFileResult,
+  SkillS0EditContext,
+  ThreadInstructionsReadResult,
+} from "@t3tools/contracts";
+import type {
+  ConnectRegistryRevisionSummary,
+  ConnectRegistryScope,
+} from "@t3tools/contracts/connectRegistry";
+import type {
+  LibraryComponentId,
+  LibraryPackageId,
+  LibraryProjectSelection,
+  LibraryRevisionId,
+  LibrarySelectionEntry,
+  LibrarySelectionPreview,
+} from "@t3tools/contracts/library";
+import type {
+  LibraryCheckoutPin,
+  LibraryRevisionView,
+  LibrarySkillSummaryPage,
+} from "@t3tools/contracts/libraryRpc";
+import type {
+  resolveSkillsPins,
+  SkillsLaunchContext,
+  SkillsResolvedLaunch,
+  SkillsTab,
+} from "../skillsManager.ts";
+import type {
+  ConnectSkillsActionRef,
+  ConnectSkillsPublishReview,
+  ConnectSkillsPullReview,
+  ConnectSkillsScopeRef,
+  ConnectSkillsSpace,
+  ConnectSkillsStore,
+} from "./connectRegistry.ts";
+import type { CommandCheck, CommandName, CreatableSkillInstance } from "./skillsAuthority.ts";
+import type {
+  SkillsRowRef,
+  SkillsRowView,
+  SkillsShellAdapter,
+  SkillsShellSnapshot,
+  SkillsSourceId,
+  SkillsSourceView,
+} from "./skillsManager.ts";
+
+export type LocalRef = Extract<SkillsRowRef, { kind: "local" }>;
+export type PinScope = "thread" | "project" | "environment" | "driver";
+
+export type SkillsDetail =
+  | { readonly kind: "loading" }
+  | {
+      readonly kind: "error";
+      readonly reason: SkillsFailure;
+      readonly operation: SkillsDetailOperation;
+    }
+  | {
+      readonly kind: "inventory";
+      readonly row: SkillsRowView;
+      readonly copyIdentity: SkillsCopyIdentity;
+      readonly content: string | null;
+      readonly status: SkillReadFileResult["status"] | "held";
+      readonly truncated: boolean;
+      readonly binding: SkillS0EditContext | null;
+      readonly saveError?: "conflict";
+      readonly validUtf8?: boolean | null;
+      readonly observations?: SkillInventoryRow["observations"];
+      readonly displayPath?: string;
+      readonly cleanupTarget?: SkillsPinTarget | null;
+      readonly reread?: SkillsCapability;
+    }
+  | (SkillsPinsView & {
+      readonly configured?: readonly string[];
+      readonly effective?: readonly string[];
+      readonly policyLocked?: boolean;
+      readonly edits?: SkillsPinEdits;
+    })
+  | {
+      readonly kind: "connect";
+      readonly row: SkillsRowView;
+      readonly action: ConnectSkillsActionRef | null;
+      readonly tools?: SkillsCapability;
+      readonly remoteActions?: readonly SkillsConnectActions[];
+    }
+  | { readonly kind: "instructions"; readonly value: ThreadInstructionsReadResult }
+  | {
+      readonly kind: "local";
+      readonly ref: LocalRef;
+      readonly revision: LibraryRevisionView;
+      readonly selection: LibraryProjectSelection | null;
+      readonly checkout: LibraryCheckoutPin | null;
+      readonly tools?: SkillsCapability;
+      readonly selected?: SkillsSelectedComponents;
+      readonly selectionEdits?: Readonly<
+        Record<SkillsSelectionIntent | "commit" | "discard", SkillsCapability>
+      >;
+      readonly removeSelectionEntries?: readonly (LibrarySelectionEntry & {
+        readonly remove: SkillsCapability;
+      })[];
+      readonly review?: {
+        readonly entries: readonly LibrarySelectionEntry[];
+        readonly preview: LibrarySelectionPreview;
+      };
+    }
+  | {
+      readonly kind: "checkout";
+      readonly registered: boolean;
+      readonly path: string;
+      readonly pin: LibraryCheckoutPin | null;
+      readonly pinUnavailableReason: SkillsCheckoutPinUnavailable | null;
+    }
+  | {
+      readonly kind: "package";
+      readonly target: SkillsPackageTarget;
+      readonly revisions: readonly ConnectRegistryRevisionSummary[];
+      readonly nextCursor: string | null;
+      readonly error: SkillsFailure | null;
+      readonly actions: readonly ConnectSkillsActionRef[];
+      readonly remoteActions?: readonly SkillsConnectActions[];
+    }
+  | {
+      readonly kind: "pull";
+      readonly review: ConnectSkillsPullReview;
+      readonly destination: EnvironmentId;
+      readonly destinationLabel: string;
+    }
+  | {
+      readonly kind: "publish";
+      readonly review: ConnectSkillsPublishReview;
+      readonly sourceEnvironmentLabel: string;
+    };
+
+export type SkillsPackageTarget =
+  | { readonly kind: "local"; readonly ref: LocalRef | null }
+  | {
+      readonly kind: "connect";
+      readonly scope: ConnectSkillsScopeRef["scope"] | null;
+      readonly source: ConnectSkillsScopeRef | null;
+      readonly packageId: LibraryPackageId | null;
+      readonly revisionId: LibraryRevisionId | null;
+    };
+
+export type SkillsCheckoutPinUnavailable = "denied" | "unsupported";
+
+export type SkillsDetailOperation =
+  | { readonly kind: "row"; readonly ref: SkillsRowRef }
+  | { readonly kind: "pins"; readonly driver: ProviderDriverKind }
+  | { readonly kind: "instructions" }
+  | { readonly kind: "checkout"; readonly registered: boolean }
+  | {
+      readonly kind: "pull";
+      readonly ref: ConnectSkillsActionRef;
+      readonly destination: EnvironmentId;
+    }
+  | {
+      readonly kind: "publish";
+      readonly ref: LocalRef;
+      readonly destination: ConnectSkillsScopeRef;
+    };
+export type SkillsSourceProgressReason =
+  | SkillsFailure
+  | SkillInventoryPage["coverage"]
+  | LibrarySkillSummaryPage["status"];
+export type SkillsSourceProgress = {
+  readonly reason: SkillsSourceProgressReason | null;
+  readonly mode: "held" | "skills" | "packages";
+  readonly inventory?: Pick<
+    SkillInventoryPage,
+    "coverage" | "checkout" | "instances" | "instancesTruncated"
+  >;
+};
+export type SkillsResult<A = void> =
+  | { readonly ok: true; readonly value: A }
+  | { readonly ok: false; readonly error: SkillsFailure };
+
+export const skillsUnavailableReasons = [
+  "busy",
+  "hidden",
+  "suspended",
+  "checking",
+  "stale",
+  "unavailable",
+  "unsupported",
+  "denied",
+  "inactive-lane",
+  "no-more",
+  "signed-out",
+  "no-public-config",
+  "unselected",
+  "needs-project",
+  "needs-pin-scope",
+  "no-providers",
+  "driver-mismatch",
+  "needs-thread",
+  "needs-detail",
+  "needs-choice",
+  "read-only",
+  "paused-add",
+  "policy-locked",
+  "pin-limit",
+  "invalid-pins",
+  "no-pins",
+  "already-inherited",
+  "catalog-pending",
+  "catalog-failed",
+  "missing-copy",
+  "no-review",
+  "blocked-selection",
+  "too-large",
+  "already-selected",
+  "not-applicable",
+  "already-visible",
+  "no-receipt",
+  "no-earlier-results",
+  "window-full",
+  "lock-current",
+  "lock-needs-inspection",
+  "lock-unwritable",
+  "not-selected",
+] as const;
+export type SkillsUnavailable = (typeof skillsUnavailableReasons)[number];
+
+export const skillsOperationFailures = [
+  "operation-failed",
+  "target-changed",
+  "offline",
+  "incompatible",
+  "cursor-invalid",
+  "cursor-expired",
+  "snapshot-changed",
+  "revision-gone",
+  "cancelled",
+  "destination-denied",
+  "target-unavailable",
+  "project-unavailable",
+  "revision-unavailable",
+  "checkout-unavailable",
+  "source-changed",
+  "selection-stale",
+  "lock-changed",
+  "io-error",
+  "conflict",
+  "already-exists",
+  "invalid-name",
+  "reduce-pins",
+] as const;
+export type SkillsFailure = SkillsUnavailable | (typeof skillsOperationFailures)[number];
+
+const failureNames: ReadonlySet<string> = new Set([
+  ...skillsOperationFailures,
+  ...skillsUnavailableReasons,
+]);
+const failureAliases = new Map<string, SkillsFailure>([
+  ["not_found", "missing-copy"],
+  ["not_editable", "read-only"],
+  ["already_exists", "already-exists"],
+  ["invalid_name", "invalid-name"],
+  ["missing_workspace", "needs-project"],
+  ["too_large", "too-large"],
+  ["io_error", "io-error"],
+  ["unsupported-driver", "unsupported"],
+  ["settings-unavailable", "unavailable"],
+]);
+function isSkillsFailure(value: string): value is SkillsFailure {
+  return failureNames.has(value);
+}
+export const failure = (e: unknown): SkillsFailure => {
+  if (typeof e !== "object" || e === null) return "operation-failed";
+  if ("_tag" in e && e._tag === "EnvironmentAuthorizationError") return "denied";
+  for (const key of ["reason", "error", "code"] as const) {
+    const value = (e as Partial<Record<typeof key, unknown>>)[key];
+    if (typeof value !== "string") continue;
+    const alias = failureAliases.get(value);
+    if (alias) return alias;
+    if (isSkillsFailure(value)) return value;
+  }
+  return "operation-failed";
+};
+
+export type SkillsCapability =
+  | { readonly enabled: true; readonly reason: null }
+  | { readonly enabled: false; readonly reason: SkillsUnavailable };
+
+const enabled = { enabled: true, reason: null } as const;
+const disabled = new Map<SkillsUnavailable, SkillsCapability>();
+export function skillCapability(reason?: SkillsUnavailable | null): SkillsCapability {
+  if (!reason) return enabled;
+  const previous = disabled.get(reason);
+  if (previous) return previous;
+  const capability = { enabled: false, reason } as const;
+  disabled.set(reason, capability);
+  return capability;
+}
+
+export type SkillsTargetId = string & { readonly __skillsTarget: unique symbol };
+export interface SkillsDraftTarget {
+  readonly id: SkillsTargetId;
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly project: SkillsResolvedLaunch["project"];
+  readonly checkout: {
+    readonly kind: NonNullable<SkillsResolvedLaunch["checkout"]>;
+    readonly path: string;
+  } | null;
+}
+
+export interface SkillsPinTarget {
+  readonly scope: PinScope;
+  readonly driver?: ProviderDriverKind;
+}
+
+export interface SkillsPinEdits {
+  readonly add: SkillsCapability;
+  readonly turnOff: SkillsCapability;
+  readonly reset: SkillsCapability;
+  readonly clear: SkillsCapability;
+}
+
+export interface SkillsPinsView extends SkillsPinTarget {
+  readonly kind: "pins";
+  readonly stored: readonly string[] | null;
+  readonly inherited: readonly string[];
+  readonly inheritedSource: ReturnType<typeof resolveSkillsPins>["source"];
+  readonly lockedByPolicy?: ProjectHarnessPinsView["lockedByPolicy"];
+}
+
+export interface SkillsInventoryPin {
+  readonly key: string;
+  readonly pinned: boolean;
+  readonly toggle: SkillsCapability;
+}
+
+export interface SkillsCopyIdentity {
+  readonly name: string;
+  readonly provenance: SkillInventoryRow["provenance"];
+  readonly copyId: string;
+  readonly path?: string;
+}
+
+export interface SkillsManagerRow extends SkillsRowView {
+  readonly copyIdentity?: SkillsCopyIdentity;
+  readonly pin?: SkillsInventoryPin;
+  readonly pinChoices?: readonly SkillsInventoryPin[];
+  readonly open: SkillsCapability;
+  readonly tools: SkillsCapability;
+  readonly connectActions: readonly SkillsConnectActions[];
+}
+
+export interface SkillsConnectActions {
+  readonly ref: ConnectSkillsActionRef;
+  readonly open: SkillsCapability;
+  readonly tools: SkillsCapability;
+  readonly continueHead: SkillsCapability;
+  readonly remove: SkillsCapability;
+  readonly pull: readonly {
+    readonly environmentId: EnvironmentId;
+    readonly label: string;
+    readonly capability: SkillsCapability;
+  }[];
+}
+
+export interface SkillsManagerSource extends SkillsSourceView {
+  readonly active: boolean;
+  readonly continuation: SkillsCapability;
+  readonly retry: SkillsCapability;
+}
+
+export interface SkillsTabOption {
+  readonly id: SkillsTab;
+  readonly available: boolean;
+  readonly selected: boolean;
+  readonly select: SkillsCapability;
+}
+
+export type SkillsControlName =
+  | "changeContext"
+  | "show"
+  | "hide"
+  | "suspend"
+  | "refresh"
+  | "revalidate"
+  | "search"
+  | "setTeams"
+  | "retryTeams"
+  | "setLocalPackageFilter"
+  | "backToFirstResults"
+  | "returnToGroup"
+  | "closeDetail"
+  | "openLocalTools"
+  | "openConnectTools"
+  | "closePackageTools"
+  | "openInstructions"
+  | "openCheckout"
+  | "openRegisteredCheckout"
+  | "writeLock"
+  | "loadPackageHistory"
+  | "saveFile"
+  | "createSkill"
+  | "deleteFile"
+  | "rereadFile"
+  | "retryDetail"
+  | "dismissFileReceipt"
+  | "confirmRelayReview"
+  | "previewSelection"
+  | "setPins";
+
+export type SkillsDeletedPin =
+  | { readonly kind: "removed" | "not-pinned" | "kept-copy" | "kept-unknown" | "kept-not-deleted" }
+  | { readonly kind: "failed"; readonly reason: SkillsFailure };
+export type SkillsCreationPinSkipReason = SkillsUnavailable | "not-requested" | "not-discovered";
+export type SkillsCreatedPin =
+  | { readonly kind: "pinned" }
+  | { readonly kind: "failed"; readonly reason: SkillsFailure }
+  | { readonly kind: "not-attempted"; readonly reason: SkillsCreationPinSkipReason };
+export type SkillsFileReceipt = (
+  | { readonly kind: "saved" }
+  | { readonly kind: "conflict"; readonly operation: "save" | "delete" }
+  | {
+      readonly kind: "failed";
+      readonly operation: "create" | "save" | "delete";
+      readonly reason: SkillsFailure;
+    }
+  | { readonly kind: "deleted" | "not-deleted"; readonly pin: SkillsDeletedPin }
+  | {
+      readonly kind: "created";
+      readonly discovered: boolean;
+      readonly pin: SkillsCreatedPin;
+    }
+) & { readonly target: SkillsTargetId; readonly name: string; readonly targetLabel: string };
+
+export interface SkillsCreationOption {
+  readonly root: string | null;
+  readonly pathPrecision: SkillsCreationPathPrecision | null;
+  readonly create: SkillsCapability;
+}
+export type SkillsCreationPathPrecision =
+  | "exact"
+  | "home-relative"
+  | "host-override"
+  | "windows-home"
+  | "server-relative";
+
+export type SkillsSelectionIntent = "component" | "whole" | "remove-component" | "remove-package";
+export type SkillsSelectedComponents =
+  | { readonly kind: "none" | "whole" }
+  | { readonly kind: "components"; readonly ids: readonly LibraryComponentId[] };
+
+export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
+  readonly target: SkillsDraftTarget;
+  readonly rows: readonly SkillsManagerRow[];
+  readonly sources: readonly SkillsManagerSource[];
+  readonly tabs: readonly SkillsTabOption[];
+  readonly projectChoices: readonly {
+    readonly project: NonNullable<SkillsResolvedLaunch["project"]>;
+    readonly select: SkillsCapability;
+  }[];
+  readonly launch: SkillsResolvedLaunch;
+  readonly detail: SkillsDetail | null;
+  readonly busy: boolean;
+  readonly visible: boolean;
+  readonly suspended?: true;
+  readonly detailStatus?: "checking" | "stale";
+  readonly query: string;
+  readonly window: number;
+  readonly localPackageFilter: LibraryPackageId | null;
+  readonly teamScopes: readonly ConnectRegistryScope[];
+  readonly teams: readonly (Pick<
+    ConnectSkillsSpace,
+    "ref" | "displayName" | "role" | "status" | "stale"
+  > & {
+    readonly selected: boolean;
+    readonly select: SkillsCapability;
+    readonly tools: SkillsCapability;
+    readonly publish: SkillsCapability;
+  })[];
+  readonly teamsStatus: ReturnType<ConnectSkillsStore["getSnapshot"]>["teamsStatus"];
+  readonly sourceProgress: Readonly<Partial<Record<SkillsSourceId, SkillsSourceProgress>>>;
+  readonly pins: ReturnType<typeof resolveSkillsPins>;
+  readonly pinTarget: SkillsPinTarget | null;
+  readonly configuredPins: readonly {
+    readonly key: string;
+    readonly status: "present" | "missing" | "unknown";
+    readonly remove: SkillsCapability;
+  }[];
+  readonly fileReceipt: SkillsFileReceipt | null;
+  readonly toolsTarget: SkillsPackageTarget | null;
+  readonly controls: Readonly<Record<SkillsControlName, SkillsCapability>>;
+  readonly pinEditors: readonly (SkillsPinTarget & { readonly open: SkillsCapability })[];
+  readonly pinEdits: SkillsPinEdits;
+  readonly filePins: readonly SkillsInventoryPin[];
+  readonly localSelectionEdits: Readonly<
+    Record<SkillsSelectionIntent | "commit" | "discard", SkillsCapability>
+  >;
+  readonly emptyReason:
+    | "signed-out"
+    | "loading"
+    | "no-match"
+    | "nothing-here"
+    | "unavailable"
+    | null;
+  readonly creatableInstances: readonly (Omit<CreatableSkillInstance, "locations"> & {
+    readonly create: SkillsCapability;
+    readonly locations: Readonly<Record<"user" | "project", SkillsCreationOption>>;
+    readonly pinAfterCreate: SkillsCapability;
+  })[];
+  readonly permissions: Readonly<
+    Record<
+      CommandName | "saveFile" | "deleteFile" | "writeLock" | "confirmPull" | "confirmPublish",
+      boolean
+    >
+  >;
+}
+
+export interface SkillsManagerAdapter extends SkillsShellAdapter {
+  readonly getSnapshot: () => SkillsManagerSnapshot;
+  setSuspended(suspended: boolean): void;
+  revalidate(): void;
+  setContext(context: SkillsLaunchContext): void;
+  selectProject(projectId: ProjectId): void;
+  returnToGroup(): void;
+  setTeamScope(scope: ConnectSkillsScopeRef["scope"], selected: boolean): void;
+  backToFirstResults(): void;
+  continueHead(ref: ConnectSkillsActionRef): void;
+  compareHead(
+    ref: ConnectSkillsActionRef,
+    componentId: LibraryComponentId,
+  ): "present" | "removed" | "unknown";
+  closePackageTools(): void;
+  retryDetail(): Promise<SkillsResult>;
+  openConnectTools(scope?: ConnectSkillsScopeRef["scope"]): void;
+  openLocalTools(): void;
+  loadPackageHistory(): Promise<SkillsResult>;
+  openPins(scope: PinScope, driver?: ProviderDriverKind): Promise<SkillsResult>;
+  openInstructions(): Promise<SkillsResult>;
+  openCheckout(registered?: boolean): Promise<SkillsResult>;
+  setPins(names: readonly string[] | null): Promise<SkillsResult>;
+  addPin(key: string): Promise<SkillsResult>;
+  removePin(key: string): Promise<SkillsResult>;
+  togglePin(ref: SkillsRowRef, key?: string): Promise<SkillsResult>;
+  turnOffPins(): Promise<SkillsResult>;
+  resetPins(): Promise<SkillsResult>;
+  clearPins(): Promise<SkillsResult>;
+  createSkill(
+    input: Omit<ActivePromptCreateSkillInput, "cwd">,
+    pinOnCreate: boolean | undefined,
+    target: SkillsTargetId,
+  ): Promise<
+    SkillsResult<{
+      readonly name: string;
+      readonly discovered: boolean;
+      readonly pinned: boolean;
+      readonly pinError?: SkillsFailure;
+    }>
+  >;
+  saveFile(content: string, target: SkillsTargetId): Promise<SkillsResult>;
+  deleteFile(): Promise<
+    SkillsResult<ActivePromptDeleteSkillResult & { readonly pinError?: SkillsFailure }>
+  >;
+  rereadFile(): Promise<SkillsResult>;
+  dismissFileReceipt(): void;
+  createFilePath(
+    instanceId: ActivePromptCreateSkillInput["instanceId"],
+    scope: ActivePromptCreateSkillInput["scope"],
+    name: string,
+  ): string | null;
+  previewSelection(entries: readonly LibrarySelectionEntry[]): Promise<SkillsResult>;
+  previewSelectionIntent(intent: SkillsSelectionIntent): Promise<SkillsResult>;
+  previewRemoveSelection(
+    entry: Pick<LibrarySelectionEntry, "packageId" | "revisionId">,
+  ): Promise<SkillsResult>;
+  discardSelectionReview(): void;
+  commitSelection(target: SkillsTargetId): Promise<SkillsResult>;
+  writeLock(): Promise<SkillsResult>;
+  previewPull(ref: ConnectSkillsActionRef, destination: EnvironmentId): Promise<SkillsResult>;
+  previewPublish(ref: LocalRef, destination: ConnectSkillsScopeRef): Promise<SkillsResult>;
+  confirmRelayReview(): Promise<SkillsResult>;
+  removeRevision(ref: ConnectSkillsActionRef): Promise<SkillsResult>;
+  retryTeams(): void;
+  canUsePackageTools: CommandCheck;
+}
