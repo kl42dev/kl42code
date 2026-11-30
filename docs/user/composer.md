@@ -281,6 +281,15 @@ a saved preference, but simultaneous same-name inputs remain separately selectab
 T3 Code deletes the temporary recording from your phone after transcription or
 cancellation. The transcript stays in your draft until you send the message to the agent.
 
+## Stop work on another environment
+
+To stop work in a child thread, open that thread and press **Stop** there. From a
+read-only linked view, choose **Connect to interact** first.
+
+When the composer shows a remote Stop result, check whether the stop was confirmed.
+An unverified result means T3 Code could not confirm that the work stopped. If the
+result offers **Open the child thread to stop it there**, follow that link to the child.
+
 ## Queued messages
 
 On web and desktop, **Stop** stays visible beside the send button while the agent is working. The
