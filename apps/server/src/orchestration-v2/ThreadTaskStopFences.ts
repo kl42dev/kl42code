@@ -93,6 +93,48 @@ export const readThreadTaskStopFences = Effect.fn("ThreadTasksService.readStopFe
         WHERE thread_id = ${threadId} AND config_generation <> ''
       `;
 
+  const startingAttempt = sql`
+    LEFT JOIN orchestration_v2_projection_run_attempts AS attempt
+      ON run.status = 'starting'
+      AND attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
+      AND attempt.thread_id = run.thread_id AND attempt.run_id = run.run_id
+  `;
+  const eligibleInitialStart = sql`
+    run.status = 'starting'
+    AND attempt.attempt_ordinal = 1
+    AND attempt.status = 'pending'
+    AND attempt.provider_turn_id IS NULL
+    AND COALESCE(json_extract(attempt.payload_json, '$.reason'), 'initial') = 'initial'
+    AND json_extract(run.payload_json, '$.restartContinuationOfRunId') IS NULL
+    AND json_extract(run.payload_json, '$.rootNodeId') IS NOT NULL
+    AND run.provider_thread_id IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_provider_turns AS turn
+      WHERE turn.thread_id = run.thread_id AND turn.run_attempt_id = attempt.attempt_id
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_turn_items AS item
+      WHERE item.thread_id = run.thread_id AND item.run_id = run.run_id
+        AND item.type = 'command_execution' AND item.status IN ('pending', 'running')
+        AND json_valid(item.payload_json)
+        AND json_extract(item.payload_json, '$.input') = 'Preparing workspace'
+    )
+  `;
+  const pendingStartRunIds = activeWork.pendingStartEffects.flatMap(({ runId }) =>
+    runId === null ? [] : [runId],
+  );
+  const eligibleStarts =
+    pendingStartRunIds.length === 0
+      ? []
+      : yield* sql<{ readonly run_id: string }>`
+          SELECT run.run_id
+          FROM orchestration_v2_projection_runs AS run
+          ${startingAttempt}
+          WHERE run.thread_id = ${threadId} AND json_valid(run.payload_json)
+            AND run.run_id IN (SELECT value FROM json_each(${encodeIdList(pendingStartRunIds)}))
+            AND ${eligibleInitialStart}
+        `;
+
   const childRuns =
     children.length === 0
       ? []
@@ -113,17 +155,7 @@ export const readThreadTaskStopFences = Effect.fn("ThreadTasksService.readStopFe
             json_extract(run.payload_json, '$.userMessageId') AS message_id,
             json_extract(run.payload_json, '$.activeAttemptId') AS attempt_id,
             json_extract(run.payload_json, '$.queueHeld') IS TRUE AS held,
-            CASE WHEN run.status = 'starting'
-              AND attempt.attempt_ordinal = 1
-              AND attempt.status = 'pending'
-              AND attempt.provider_turn_id IS NULL
-              AND json_extract(run.payload_json, '$.restartContinuationOfRunId') IS NULL
-              AND json_extract(run.payload_json, '$.rootNodeId') IS NOT NULL
-              AND run.provider_thread_id IS NOT NULL
-              AND NOT EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_provider_turns AS turn
-                WHERE turn.thread_id = run.thread_id AND turn.run_attempt_id = attempt.attempt_id
-              )
+            CASE WHEN ${eligibleInitialStart}
               THEN (
                 SELECT CASE WHEN COUNT(*) = 1 THEN MIN(start.effect_id) END
                 FROM orchestration_v2_effect_outbox AS start
@@ -142,10 +174,7 @@ export const readThreadTaskStopFences = Effect.fn("ThreadTasksService.readStopFe
             ON run.thread_id = child.thread_id
             AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
             AND json_valid(run.payload_json)
-          LEFT JOIN orchestration_v2_projection_run_attempts AS attempt
-            ON run.status = 'starting'
-            AND attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
-            AND attempt.thread_id = run.thread_id AND attempt.run_id = run.run_id
+          ${startingAttempt}
           WHERE json_extract(run.payload_json, '$.delegatedTaskId') = json_extract(binding.value, '$[1]')
             OR (run.ordinal = 1 AND json_extract(run.payload_json, '$.delegatedTaskId') IS NULL
               AND json_valid(child.payload_json)
@@ -191,6 +220,7 @@ export const readThreadTaskStopFences = Effect.fn("ThreadTasksService.readStopFe
   }
 
   return {
+    eligibleInitialStarts: new Set(eligibleStarts.map(({ run_id }) => RunId.make(run_id))),
     queueGenerations: new Map(
       queuedRuns.map((row) => [RunId.make(row.run_id), row.queue_generation]),
     ),

@@ -1649,7 +1649,7 @@ describe("ThreadTasksService", () => {
                   ordinal: 1,
                   providerInstanceId: instanceId,
                   modelSelection,
-                  providerThreadId: null,
+                  providerThreadId: ProviderThreadId.make("pt:claim:1"),
                   userMessageId: MessageId.make("msg:claim:1"),
                   rootNodeId: NodeId.make("node:claim:1"),
                   activeAttemptId: attemptId,

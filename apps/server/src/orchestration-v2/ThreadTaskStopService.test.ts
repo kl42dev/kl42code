@@ -9,6 +9,7 @@ import {
   EventId,
   MessageId,
   NodeId,
+  type OrchestrationV2DomainEvent,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -20,6 +21,7 @@ import {
   ScheduledTaskId,
   THREAD_TASKS_MAX_FRAME_BYTES,
   ThreadId,
+  TurnItemId,
   ThreadTaskGeneration,
   ThreadTaskKey,
   ThreadTaskRequestId,
@@ -2003,6 +2005,192 @@ const createQueuedFollowupDelegate = (
   });
 
 describe("ThreadTaskStopService integration", () => {
+  it.effect.each([
+    "native-turn",
+    "workspace-preparation",
+    "later-attempt",
+    "missing-root",
+    "missing-provider-thread",
+  ] as const)("withholds cancelStart for %s", (reason) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const tasks = yield* ThreadTasksService;
+      const now = yield* DateTime.now;
+      const actions = { enabled: Effect.succeed(true), changes: Stream.empty };
+      const tid = ThreadId.make(`thread:start-eligibility:${reason}`);
+      const input = {
+        owner: { environmentId: envId, threadId: tid },
+        authority: defaultAuthority,
+        actions,
+      };
+      yield* createThread(tid);
+      yield* sendMessage(tid, "start", "start_immediately");
+      const {
+        runs: [run],
+        attempts: [attempt],
+      } = yield* orchestrator.getThreadProjection(tid);
+      assert(run?.rootNodeId && run.providerThreadId && attempt);
+      const before = yield* tasks.readSnapshot(input);
+      assert.strictEqual(before.rows.find((row) => row.kind === "run")?.control.kind, "row");
+      assert.isDefined(before.stopAll);
+
+      const event = {
+        id: EventId.make(`event:start-eligibility:${reason}`),
+        threadId: tid,
+        runId: run.id,
+        occurredAt: now,
+      };
+      const baseItem = {
+        threadId: tid,
+        runId: run.id,
+        nodeId: run.rootNodeId,
+        providerThreadId: run.providerThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      };
+      const ineligible: OrchestrationV2DomainEvent =
+        reason === "native-turn"
+          ? {
+              ...event,
+              type: "provider-turn.updated",
+              payload: {
+                id: ProviderTurnId.make("pturn:start-eligibility"),
+                providerThreadId: run.providerThreadId,
+                nodeId: run.rootNodeId,
+                runAttemptId: attempt.id,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "pending",
+                startedAt: null,
+                completedAt: null,
+              },
+            }
+          : reason === "workspace-preparation"
+            ? {
+                ...event,
+                type: "turn-item.updated",
+                payload: {
+                  ...baseItem,
+                  id: TurnItemId.make("item:start-workspace-preparation"),
+                  type: "command_execution",
+                  status: "running",
+                  title: "Preparing workspace",
+                  input: "Preparing workspace",
+                },
+              }
+            : reason === "later-attempt"
+              ? {
+                  ...event,
+                  type: "run-attempt.updated",
+                  payload: { ...attempt, attemptOrdinal: 2 },
+                }
+              : {
+                  ...event,
+                  type: "run.updated",
+                  payload: {
+                    ...run,
+                    ...(reason === "missing-root"
+                      ? { rootNodeId: null }
+                      : { providerThreadId: null }),
+                  },
+                };
+      yield* sink.write({ events: [ineligible] });
+
+      const after = yield* tasks.readSnapshot(input);
+      assert.strictEqual(
+        after.rows.find((row) => row.kind === "run")?.control.kind,
+        "readOnly",
+        reason,
+      );
+      assert.isUndefined(after.stopAll, reason);
+    }).pipe(Effect.provide(makeIntegrationHarness({ useLiveTasks: true }))),
+  );
+
+  it.effect("withholds cancelDelegateStart while the child workspace is being prepared", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const tasks = yield* ThreadTasksService;
+      const now = yield* DateTime.now;
+      const tid = ThreadId.make("thread:delegate-start-workspace");
+      const input = {
+        owner: { environmentId: envId, threadId: tid },
+        authority: defaultAuthority,
+        actions: { enabled: Effect.succeed(true), changes: Stream.empty },
+      };
+      yield* createThread(tid);
+      yield* sendMessage(tid, "start a delegate", "start_immediately");
+      const [parentRun] = (yield* orchestrator.getThreadProjection(tid)).runs;
+      assert(parentRun?.rootNodeId);
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate:start-workspace"),
+        parentThreadId: tid,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId,
+        createdBy: "agent",
+        creationSource: "mcp",
+        task: "Prepare child workspace",
+        title: "Prepare child workspace",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      const [childTask] = (yield* orchestrator.getThreadProjection(tid)).subagents;
+      assert(childTask?.childThreadId);
+      const childId = childTask.childThreadId;
+      const [childRun] = (yield* orchestrator.getThreadProjection(childId)).runs;
+      assert(childRun?.rootNodeId);
+      const before = yield* tasks.readSnapshot(input);
+      assert.includeDeepMembers(
+        [...(before.stopAll?.targets ?? [])],
+        [{ kind: "delegate", count: 1 }],
+      );
+
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:delegate-start-workspace"),
+            type: "turn-item.updated",
+            threadId: childId,
+            runId: childRun.id,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("item:delegate-start-workspace"),
+              threadId: childId,
+              runId: childRun.id,
+              nodeId: childRun.rootNodeId,
+              providerThreadId: childRun.providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "pending",
+              type: "command_execution",
+              title: "Preparing workspace",
+              input: "Preparing workspace",
+              startedAt: null,
+              completedAt: null,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+      const after = yield* tasks.readSnapshot(input);
+      assert.strictEqual(
+        after.rows.find((row) => row.kind === "delegate")?.control.kind,
+        "readOnly",
+      );
+      assert.deepEqual(after.stopAll?.targets, [{ kind: "run", count: 1 }]);
+    }).pipe(Effect.provide(makeIntegrationHarness({ useLiveTasks: true }))),
+  );
+
   it.effect("closes a completion cohort after one sibling was acknowledged", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

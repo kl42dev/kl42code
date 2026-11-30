@@ -658,8 +658,7 @@ const make = Effect.gen(function* () {
       const runLocator: ThreadTaskLocator = { kind: "run", runId: run.id };
       const canAddressRun = locatorFits(runLocator);
 
-      // Exact unclaimed initial start candidate for WP2a/WP5 verification (includes runs whose
-      // workspacePreparation succeeded and transitioned from preparing to starting).
+      // Keep the original read-only phase hint when action fences are disabled.
       const matchingStarts = pendingStartsByRunId.get(run.id) ?? [];
       const hasUnclaimedInitialStart =
         run.status === "starting" &&
@@ -669,7 +668,9 @@ const make = Effect.gen(function* () {
         attempt.status === "pending" &&
         attempt.providerTurnId === null &&
         matchingStarts.length === 1;
-      if (hasUnclaimedInitialStart && canAddressRun) {
+      const canCancelStart =
+        hasUnclaimedInitialStart && stopFences?.eligibleInitialStarts.has(run.id) === true;
+      if (canCancelStart && canAddressRun) {
         const effectId = matchingStarts[0]!;
         candidates.push(
           makeRowStopCandidate({
@@ -741,7 +742,7 @@ const make = Effect.gen(function* () {
             ? "locator_too_long"
             : defaultReadOnlyReason(
                 authority,
-                hasUnclaimedInitialStart
+                (stopFences === undefined ? hasUnclaimedInitialStart : canCancelStart)
                   ? "read_only"
                   : status === "starting" || status === "draining" || status === "preparing"
                     ? "phase_unsupported"
