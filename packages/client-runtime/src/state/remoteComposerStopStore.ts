@@ -233,13 +233,8 @@ export function createComposerStopStore<C extends object, Legacy>(
       notify();
       try {
         const id = await transport.commandId();
-        const live = transport.read();
-        if (
-          press === ticket &&
-          live.connection === facts.connection &&
-          live.canOperate &&
-          live.guarded
-        ) {
+        const live = press === ticket ? transport.read() : null;
+        if (live?.connection === facts.connection && live.canOperate && live.guarded) {
           ticket.commandId = id;
           const result = await transport.guarded(facts.connection, id);
           if (press === ticket) {
