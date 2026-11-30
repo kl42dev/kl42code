@@ -534,7 +534,6 @@ const make = Effect.gen(function* () {
           ? persist(outcome)
           : persist(phaseUnsupported);
       },
-      writeStaleRefusal: () => persist(staleGeneration),
     });
     if (result.status === "thread_deleted") return yield* forbidden;
     return result.receipt;

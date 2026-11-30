@@ -563,22 +563,9 @@ type ExecuteLocalDelegateStopResult =
   | { readonly kind: "outcome"; readonly outcome: ThreadTaskOutcomeV1 }
   | { readonly kind: "issue_provider" };
 
-interface CommitThreadTaskStopPlanInput<Receipt, E> {
+type CommitThreadTaskStopPlanInput<Receipt, E> = {
   readonly threadId: ThreadId;
   readonly requestId: ThreadTaskRequestId;
-  readonly receiver?: {
-    readonly commandId: CommandId;
-    readonly withWriterGuard: <A, WriteError>(
-      commit: (guard: {
-        readonly verifyAuthorized: Effect.Effect<boolean, E>;
-        readonly beforeMutation: Effect.Effect<{ readonly receipt: Receipt } | undefined, E>;
-      }) => Effect.Effect<A, WriteError>,
-    ) => Effect.Effect<A, E | WriteError>;
-    readonly denied: Effect.Effect<never, E>;
-    readonly writeCasMiss: (
-      status: "start_cas_missed" | "queue_cas_missed",
-    ) => Effect.Effect<Receipt, E>;
-  };
   readonly getRunQueueGeneration: (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
@@ -591,11 +578,31 @@ interface CommitThreadTaskStopPlanInput<Receipt, E> {
   readonly writeReceipt: (input: {
     readonly outcomes: ReadonlyArray<ThreadTaskStopPlannedTargetOutcome>;
   }) => Effect.Effect<Receipt, E>;
-  readonly writeStaleRefusal: (input: {
-    readonly reason: "stale_generation" | "stale_action_set";
-  }) => Effect.Effect<Receipt, E>;
   readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
-}
+} & (
+  | {
+      readonly receiver?: undefined;
+      readonly writeStaleRefusal: (input: {
+        readonly reason: "stale_generation" | "stale_action_set";
+      }) => Effect.Effect<Receipt, E>;
+    }
+  | {
+      readonly receiver: {
+        readonly commandId: CommandId;
+        readonly withWriterGuard: <A, WriteError>(
+          commit: (guard: {
+            readonly verifyAuthorized: Effect.Effect<boolean, E>;
+            readonly beforeMutation: Effect.Effect<{ readonly receipt: Receipt } | undefined, E>;
+          }) => Effect.Effect<A, WriteError>,
+        ) => Effect.Effect<A, E | WriteError>;
+        readonly denied: Effect.Effect<never, E>;
+        readonly writeCasMiss: (
+          status: "start_cas_missed" | "queue_cas_missed",
+        ) => Effect.Effect<Receipt, E>;
+      };
+      readonly writeStaleRefusal?: never;
+    }
+);
 
 interface ExecuteLocalDelegateStopInput<E> {
   readonly parentThreadId: ThreadId;
@@ -20590,7 +20597,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadDispatch.withLock(
       input.threadId,
       Effect.gen(function* () {
-        type CommitInput = Parameters<typeof eventSink.commitThreadTaskStop<Receipt, E>>[0];
+        type CommitError = E | OrchestratorDispatchError;
+        type CommitInput = Parameters<
+          typeof eventSink.commitThreadTaskStop<Receipt, CommitError>
+        >[0];
         const receiver = input.receiver;
         const commandId =
           receiver?.commandId ?? CommandId.make(`command:tasks-stop:${input.requestId}`);
@@ -20607,31 +20617,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     () => receiver.denied,
                   ),
                 )
-          ).pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, "thread.stop")));
-        const receiverDecision = receiver === undefined ? undefined : yield* input.beforePlan;
-        if (receiverDecision?.kind === "receipt_only") {
+          ).pipe(Effect.mapError(mapTaskStopSinkError<CommitError>(commandId, "thread.stop")));
+        const findLiveThread = findThreadTaskStopState(input.threadId);
+        const ordinaryThread = receiver === undefined ? yield* findLiveThread : undefined;
+        if (receiver === undefined && (ordinaryThread === undefined || ordinaryThread.deleted)) {
+          return { status: "thread_deleted" } as const;
+        }
+        const decision = yield* input.beforePlan;
+        if (decision.kind === "receipt_only") {
+          if (receiver === undefined) return { status: "thread_deleted" } as const;
           const committed = yield* commit({
             threadId: input.threadId,
             commandId,
             events: [],
             cancelPendingStarts: [],
-            writeReceipt: input.writeReceipt({ outcomes: [] }),
+            writeReceipt: Effect.fail(
+              new OrchestratorDispatchError({
+                commandId,
+                commandType: "thread.stop",
+                cause: "The guarded writer did not return a receipt for a receipt-only Stop.",
+              }),
+            ),
           });
           return committed.status === "committed"
             ? ({ status: "committed", receipt: committed.receipt } as const)
             : ({ status: "thread_deleted" } as const);
         }
-        const liveThread = yield* findThreadTaskStopState(input.threadId);
+        const liveThread = ordinaryThread ?? (yield* findLiveThread);
         if (liveThread === undefined || liveThread.deleted) {
           return { status: "thread_deleted" } as const;
         }
 
-        const decision = receiverDecision ?? (yield* input.beforePlan);
         if (decision.kind === "short_circuit") {
           return { status: "short_circuited", receipt: decision.receipt } as const;
         }
 
-        if (decision.kind === "receipt_only") return { status: "thread_deleted" } as const;
         const syntheticCommand: Extract<
           OrchestrationV2ServerCommand,
           { readonly type: "thread.stop" }
@@ -20876,7 +20896,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             events: [],
             cancelPendingStarts: [],
             writeReceipt:
-              receiver?.writeCasMiss(status) ?? input.writeStaleRefusal({ reason: staleReason }),
+              input.receiver === undefined
+                ? input.writeStaleRefusal({ reason: staleReason })
+                : input.receiver.writeCasMiss(status),
             ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
           });
           if (staleCommitted.status === "committed") {

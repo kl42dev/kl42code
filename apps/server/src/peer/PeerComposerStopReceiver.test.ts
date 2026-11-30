@@ -706,6 +706,46 @@ it.effect.each([
   },
 );
 
+it.effect.each([true, false])(
+  "uses only the guarded writer for a receipt-only plan with a receipt present = %s",
+  (hasReceipt) =>
+    Effect.gen(function* () {
+      const t = yield* setup;
+      const { childThreadId } = yield* t.birth("receipt-only");
+      let receiptFactories = 0;
+      const result = yield* t.orchestrator
+        .commitThreadTaskStopPlan({
+          threadId: childThreadId,
+          requestId,
+          getRunQueueGeneration: () => Effect.succeedNone,
+          beforePlan: Effect.succeed({ kind: "receipt_only" }),
+          receiver: {
+            commandId: CommandId.make("receipt-only"),
+            denied: Effect.die("The fixture grants access"),
+            withWriterGuard: (commit) =>
+              commit({
+                verifyAuthorized: Effect.succeed(true),
+                beforeMutation: Effect.succeed(hasReceipt ? { receipt: "guarded" } : undefined),
+              }),
+            writeCasMiss: () => Effect.die("A receipt-only plan has no CAS"),
+          },
+          writeReceipt: () => {
+            receiptFactories++;
+            return Effect.succeed("unused");
+          },
+        })
+        .pipe(Effect.result);
+      if (hasReceipt) {
+        if (result._tag !== "Success") return assert.fail("Expected the guarded receipt");
+        assert.deepEqual(result.success, { status: "committed", receipt: "guarded" });
+      } else {
+        if (result._tag !== "Failure") return assert.fail("Expected a failure from the writer");
+        assert.equal(result.failure._tag, "OrchestratorDispatchError");
+      }
+      assert.equal(receiptFactories, 0);
+    }).pipe(Effect.provide(fixtureLayer())),
+);
+
 it.effect(
   "rejects oversized raw bodies, malformed envelopes and window errors without burning a key",
   () =>
