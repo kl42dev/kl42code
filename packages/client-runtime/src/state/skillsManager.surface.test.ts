@@ -26,11 +26,14 @@ import type {
   LibraryRevisionId,
 } from "@t3tools/contracts/library";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import capabilities from "../../../contracts/src/__fixtures__/skillsS1Capabilities.json" with { type: "json" };
 import inventory from "../../../contracts/src/__fixtures__/skillsS1Inventory.json" with { type: "json" };
+import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
+import { RelayConnectionTarget } from "../connection/model.ts";
 import type { SkillsHeldState, SkillsLaunchContext } from "../skillsManager.ts";
 import type {
   ConnectSkillsChunk,
@@ -207,6 +210,7 @@ function setup(
     readonly replies?: Partial<Record<CommandName, Reply>>;
     readonly connect?: ConnectSkillsSnapshot;
     readonly hasCloudPublicConfig?: boolean;
+    readonly destinations?: Inputs["destinations"];
   } = {},
 ) {
   const registry = AtomRegistry.make();
@@ -362,6 +366,7 @@ function setup(
     connect: () => store,
     commands,
     hasCloudPublicConfig: options.hasCloudPublicConfig ?? true,
+    ...(options.destinations && { destinations: options.destinations }),
   });
 
   const when = (predicate: (state: SkillsManagerSnapshot) => boolean) => {
@@ -404,6 +409,76 @@ function setup(
 }
 
 describe("Skills published surface", () => {
+  it("publishes late destinations and catalog changes to rows and the open Connect detail", async () => {
+    const linked = EnvironmentId.make("linked");
+    const third = EnvironmentId.make("third");
+    const entry = (environmentId: EnvironmentId, label: string, enabled = true) => ({
+      enabled,
+      target: new RelayConnectionTarget({ environmentId, label }),
+      profile: Option.none(),
+    });
+    const destinations = Atom.make<
+      AsyncResult.AsyncResult<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>
+    >(AsyncResult.initial());
+    using h = setup({
+      destinations,
+      connect: {
+        account,
+        spaces: [makeSpace("private")],
+        teamsStatus: "ready",
+        evictionGeneration: 0,
+      },
+    });
+    h.adapter.setTab("connect");
+    h.adapter.setVisible(true);
+    const row = (await h.when(({ rows }) => rows.length > 0)).rows[0]!;
+    h.adapter.openDetail(row.ref);
+    expect(row.connectActions[0]!.pull.map(({ environmentId }) => environmentId)).toEqual([host]);
+
+    const updates = vi.fn();
+    const stop = h.adapter.subscribe(updates);
+    const expectDestinations = (hostLabel: string, otherId: EnvironmentId, otherLabel: string) => {
+      const { target, rows, detail } = h.adapter.getSnapshot();
+      const capability = { enabled: true, reason: null };
+      const pull = [
+        { environmentId: host, label: hostLabel, capability },
+        { environmentId: otherId, label: otherLabel, capability },
+      ];
+      expect(target.environmentLabel).toBe(hostLabel);
+      expect(rows[0]?.connectActions[0]?.pull).toEqual(pull);
+      expect(detail).toMatchObject({ kind: "connect", remoteActions: [{ pull }] });
+    };
+    h.registry.set(
+      destinations,
+      AsyncResult.success(
+        new Map([
+          [host, entry(host, "Host")],
+          [linked, entry(linked, "Linked")],
+        ]),
+      ),
+    );
+    expect(updates).toHaveBeenCalledTimes(1);
+    expectDestinations("Host", linked, "Linked");
+
+    h.registry.set(
+      destinations,
+      AsyncResult.success(
+        new Map([
+          [host, entry(host, "Renamed Host")],
+          [linked, entry(linked, "Linked", false)],
+          [third, entry(third, "Third")],
+        ]),
+      ),
+    );
+    expect(updates).toHaveBeenCalledTimes(2);
+    expectDestinations("Renamed Host", third, "Third");
+    await expect(h.adapter.previewPull(row.chips[0]!.ref, linked)).resolves.toEqual({
+      ok: false,
+      error: "denied",
+    });
+    stop();
+  });
+
   it("R1 restores the tab's pin scope after closing Harness or Environment pins", async () => {
     using h = setup({
       context: { ...baseContext, savedThreadId: null, draftProjectId: project },
