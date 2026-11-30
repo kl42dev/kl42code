@@ -522,7 +522,7 @@ live("requires a shared independent scope to launch a managed Linux host", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("lets a thread take a settings snapshot while host Stop holds queues", () =>
+it.effect.each([false, true])("completes host Stop with an existing settings holder: %s", (held) =>
   Effect.gen(function* () {
     const settings = yield* ServerSettingsService;
     const epoch = "00000000-0000-4000-8000-000000000001";
@@ -550,6 +550,7 @@ it.effect("lets a thread take a settings snapshot while host Stop holds queues",
         Layer.mock(OrchestratorV2)({
           withProviderQueuesHeld: (_id, stop) =>
             Effect.gen(function* () {
+              if (held) return yield* stop;
               const acquired = yield* Deferred.make<void>();
               yield* settings
                 .withSettingsSnapshot(() => Deferred.succeed(acquired, undefined))
@@ -562,7 +563,22 @@ it.effect("lets a thread take a settings snapshot while host Stop holds queues",
     );
     const result = yield* Effect.gen(function* () {
       const service = yield* PiDurableProviderManagement.PiDurableProviderManagement;
-      return yield* service.stop({ instanceId, expectedEpoch: epoch });
+      const stop = service.stop({ instanceId, expectedEpoch: epoch });
+      if (!held) return yield* stop;
+      const acquired = yield* Deferred.make<void>();
+      yield* settings
+        .withSettingsSnapshot(() =>
+          Deferred.succeed(acquired, undefined).pipe(Effect.andThen(Effect.never)),
+        )
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(acquired);
+      const finished = yield* Deferred.make<void>();
+      const stopping = yield* stop.pipe(
+        Effect.tap(() => Deferred.succeed(finished, undefined)),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      expect(yield* Deferred.isDone(finished)).toBe(true);
+      return yield* Fiber.join(stopping);
     }).pipe(Effect.provide(management));
     expect(result.host).toEqual(PiDurableServer.emptyManagedHost());
   }).pipe(

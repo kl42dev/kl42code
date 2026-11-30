@@ -37,10 +37,10 @@ const make = Effect.gen(function* () {
 
   const stop = Effect.fn("PiDurableProviderManagement.stop")(
     function* ({ instanceId, expectedEpoch }: StopProviderHostInput) {
-      // Queue holds take thread locks. Release the settings permit before asking for either.
-      const instance = yield* settings
-        .withSettingsSnapshot((current) => Effect.succeed(current.providerInstances[instanceId]))
-        .pipe(Effect.mapError(() => new StopProviderHostError({ reason: "host-unreachable" })));
+      const instance = yield* settings.getSettings.pipe(
+        Effect.map((current) => current.providerInstances[instanceId]),
+        Effect.mapError(() => new StopProviderHostError({ reason: "host-unreachable" })),
+      );
       if (instance !== undefined && !isPiDurableDriver(instance.driver)) {
         return yield* new StopProviderHostError({ reason: "provider-mismatch" });
       }
