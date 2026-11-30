@@ -787,12 +787,20 @@ export function createSkillsSources(
         teamScopes: teams,
         sources,
         sourceProgress: progress,
-        teams: (shared?.spaces ?? []).map(({ ref, displayName, role, status }) => ({
-          ref,
-          displayName,
-          role,
-          status,
-        })),
+        teams: (shared?.spaces ?? []).map((s) => {
+          const { ref, displayName, role, status, stale } = s;
+          const selected = ref.scope === "private" || teams.includes(ref.scope);
+          const actionUnavailable = !selected
+            ? "unselected"
+            : stale
+              ? "stale"
+              : status === "denied"
+                ? "denied"
+                : !lanes.has(ref.scope) || !ready(s) || role === null
+                  ? "unavailable"
+                  : null;
+          return { ref, displayName, role, status, stale, selected, actionUnavailable };
+        }),
         teamsStatus: shared?.teamsStatus ?? ("idle" as const),
       };
     },

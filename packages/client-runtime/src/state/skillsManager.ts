@@ -238,7 +238,13 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
   readonly window: number;
   readonly localPackageFilter: LibraryPackageId | null;
   readonly teamScopes: readonly ConnectRegistryScope[];
-  readonly teams: readonly Pick<ConnectSkillsSpace, "ref" | "displayName" | "role" | "status">[];
+  readonly teams: readonly (Pick<
+    ConnectSkillsSpace,
+    "ref" | "displayName" | "role" | "status" | "stale"
+  > & {
+    readonly selected: boolean;
+    readonly actionUnavailable: "unselected" | "stale" | "denied" | "unavailable" | null;
+  })[];
   readonly teamsStatus: ReturnType<ConnectSkillsStore["getSnapshot"]>["teamsStatus"];
   readonly sourceProgress: Readonly<Partial<Record<SkillsSourceId, SkillsSourceProgress>>>;
   readonly pins: ReturnType<typeof resolveSkillsPins>;

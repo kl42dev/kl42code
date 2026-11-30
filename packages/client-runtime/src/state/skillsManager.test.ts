@@ -1015,6 +1015,33 @@ describe("Skills source replacement", () => {
   });
 });
 
+it("explains why stale and unselected Connect spaces cannot run actions", () => {
+  const personal = { ...space("private"), stale: true };
+  const named = space(team);
+  using h = setup({
+    connect: { account, spaces: [personal, named], teamsStatus: "ready", evictionGeneration: 0 },
+  });
+  h.adapter.setTab("connect");
+  h.open();
+  expect(h.adapter.getSnapshot().teams).toMatchObject([
+    { selected: true, stale: true, actionUnavailable: "stale" },
+    { selected: false, stale: false, actionUnavailable: "unselected" },
+  ]);
+  h.adapter.openPackageTools(undefined, personal.ref);
+  h.adapter.openPackageTools(undefined, named.ref);
+  expect(h.adapter.getSnapshot().detail).toBeNull();
+  h.adapter.setTeamScopes([team]);
+  expect(h.adapter.getSnapshot().teams[1]).toMatchObject({
+    selected: true,
+    actionUnavailable: null,
+  });
+  h.adapter.openPackageTools(undefined, named.ref);
+  expect(h.adapter.getSnapshot().detail).toMatchObject({
+    kind: "package",
+    target: { source: named.ref },
+  });
+});
+
 it("offers only eligible held providers for creation on an older server", () => {
   const provider = (name: string, enabled = true) => ({
     driver: ProviderDriverKind.make(name),

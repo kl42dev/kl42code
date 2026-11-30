@@ -98,7 +98,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       },
       {
         "ref": {
@@ -110,7 +113,10 @@
         },
         "displayName": "QA Team",
         "role": "member",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": false,
+        "actionUnavailable": "unselected"
       }
     ],
     "teamsStatus": "ready",
@@ -229,7 +235,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       },
       {
         "ref": {
@@ -241,7 +250,10 @@
         },
         "displayName": "QA Team",
         "role": "member",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": false,
+        "actionUnavailable": "unselected"
       }
     ],
     "teamsStatus": "ready",
@@ -453,7 +465,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       },
       {
         "ref": {
@@ -465,7 +480,10 @@
         },
         "displayName": "QA Team",
         "role": "member",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": false,
+        "actionUnavailable": "unselected"
       }
     ],
     "teamsStatus": "ready",
@@ -638,7 +656,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       },
       {
         "ref": {
@@ -650,7 +671,10 @@
         },
         "displayName": "QA Team",
         "role": "member",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": false,
+        "actionUnavailable": "unselected"
       }
     ],
     "teamsStatus": "ready",
@@ -830,7 +854,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       },
       {
         "ref": {
@@ -842,7 +869,10 @@
         },
         "displayName": "QA Team",
         "role": "member",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": false,
+        "actionUnavailable": "unselected"
       }
     ],
     "teamsStatus": "ready",
@@ -1068,7 +1098,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       },
       {
         "ref": {
@@ -1080,7 +1113,10 @@
         },
         "displayName": "QA Team",
         "role": "member",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       }
     ],
     "teamsStatus": "ready",
@@ -1345,7 +1381,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       },
       {
         "ref": {
@@ -1357,7 +1396,10 @@
         },
         "displayName": "QA Team",
         "role": "member",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       }
     ],
     "teamsStatus": "ready",
@@ -1653,7 +1695,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       },
       {
         "ref": {
@@ -1665,7 +1710,10 @@
         },
         "displayName": "QA Team",
         "role": null,
-        "status": "denied"
+        "status": "denied",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": "denied"
       }
     ],
     "teamsStatus": "ready",
@@ -1839,7 +1887,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       },
       {
         "ref": {
@@ -1851,7 +1902,10 @@
         },
         "displayName": "QA Team",
         "role": null,
-        "status": "denied"
+        "status": "denied",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": "denied"
       }
     ],
     "teamsStatus": "ready",
@@ -2073,7 +2127,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       },
       {
         "ref": {
@@ -2085,7 +2142,10 @@
         },
         "displayName": "QA Team",
         "role": null,
-        "status": "denied"
+        "status": "denied",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": "denied"
       }
     ],
     "teamsStatus": "ready",
@@ -2823,7 +2883,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "error"
+        "status": "error",
+        "stale": true,
+        "selected": true,
+        "actionUnavailable": "stale"
       }
     ],
     "teamsStatus": "error",
@@ -3082,7 +3145,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       }
     ],
     "teamsStatus": "ready",
@@ -3276,7 +3342,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       }
     ],
     "teamsStatus": "ready",
@@ -3625,7 +3694,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       }
     ],
     "teamsStatus": "ready",
@@ -3806,7 +3878,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       }
     ],
     "teamsStatus": "ready",
@@ -3972,7 +4047,10 @@
         },
         "displayName": "Personal",
         "role": "owner",
-        "status": "ready"
+        "status": "ready",
+        "stale": false,
+        "selected": true,
+        "actionUnavailable": null
       }
     ],
     "teamsStatus": "ready",
