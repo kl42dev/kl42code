@@ -1,88 +1,45 @@
 import {
-  ActivePromptSkillName,
   AuthOrchestrationReadScope,
   sessionGrantsScope,
-  type ActivePromptCatalogCopy,
-  type ActivePromptReadSkillInput,
-  type SkillInventoryRow,
   type SkillInventoryTarget,
 } from "@t3tools/contracts";
 import type { ConnectRegistryScope } from "@t3tools/contracts/connectRegistry";
 import type { LibraryComponentId, LibraryPackageId } from "@t3tools/contracts/library";
-import * as Schema from "effect/Schema";
 import { activePromptCopyInstance, localActivePromptCatalog } from "../providerSkills.ts";
 import type { SkillsAuthority } from "./skillsAuthority.ts";
 import type {
   SkillsSourceId,
-  SkillsRowView,
   SkillsRowRef,
   SkillsSourceProgress,
-  SkillsSourceStatus,
   SkillsManagerAdapter,
   SkillsManagerSnapshot,
+  SkillsOwner,
   SkillsView,
 } from "./skillsManager.ts";
 import type {
   ConnectSkillsActionRef,
   ConnectSkillsChunk,
-  ConnectSkillsContinuation,
   ConnectSkillsStore,
   ConnectSkillsSpace,
   ConnectSkillsScopeRef,
   ConnectSkillsObservation,
 } from "./connectRegistry.ts";
-import { reuseUnchanged } from "./serverConfigProjection.ts";
+import {
+  createSkillsLaneRows,
+  fileRecovery,
+  hasMore,
+  inventoryEvidence,
+  isSkillName,
+  lane,
+  laneStatus,
+  makeRow,
+  WINDOW,
+  type Head,
+  type Lane,
+  type Row,
+} from "./skillsSourceRows.ts";
+import { skillCapability, type SkillsUnavailable } from "./skillsManagerTypes.ts";
 
-type Row = {
-  readonly view: SkillsRowView;
-  readonly search: string;
-  readonly inventory?: SkillInventoryRow;
-  readonly legacy?: { copy: ActivePromptCatalogCopy; input: ActivePromptReadSkillInput };
-  readonly package?: { source: ConnectSkillsScopeRef; packageId: LibraryPackageId };
-};
-const makeRow = (
-  ref: SkillsRowRef,
-  keys: readonly (string | null)[],
-  name: string,
-  description: string | null | undefined,
-  badges: string[] = [],
-  chips: SkillsRowView["chips"] = [],
-): Row => ({
-  view: {
-    id: JSON.stringify([ref.kind, ...keys]),
-    ref,
-    name,
-    description: description?.slice(0, 256).replace(/[\uD800-\uDBFF]$/u, "") || null,
-    badges,
-    chips,
-  },
-  search: [name, description?.slice(0, 256), ...keys].join("\n").toLowerCase(),
-});
-type Head = Extract<ConnectSkillsContinuation, { kind: "head-skills" }>;
-type Lane = {
-  rows: Row[];
-  tail: Row[];
-  shifted: number;
-  stale?: true;
-  cursor: string | null;
-  heads: Map<LibraryPackageId, Head>;
-  state: SkillsSourceStatus;
-  progress: SkillsSourceProgress;
-  stamp?: string;
-  job?: AbortController;
-};
-const lane = (): Lane => ({
-  rows: [],
-  tail: [],
-  shifted: 0,
-  cursor: null,
-  heads: new Map(),
-  state: "loading",
-  progress: { mode: "skills", reason: null },
-});
-const hasMore = (l: Lane) => Boolean(l.tail.length || l.heads.size || l.cursor);
-const isSkillName = Schema.is(ActivePromptSkillName);
-const WINDOW = 1000;
 export const failure = (e: unknown) => {
   if (typeof e !== "object" || e === null) return "operation-failed";
   for (const key of ["reason", "error", "code"] as const) {
@@ -98,7 +55,8 @@ export function createSkillsSources(
   read: () => SkillsView,
   auth: SkillsAuthority,
   changed: () => void,
-  invalidate: (id?: SkillsSourceId, evicted?: boolean) => void,
+  invalidate: (id: SkillsOwner, evicted?: boolean) => void,
+  connectConfigured: () => boolean = () => true,
 ) {
   const lanes = new Map<SkillsSourceId, Lane>();
   const proofs = new Map<
@@ -128,6 +86,24 @@ export function createSkillsSources(
   const exact = (ref: ConnectSkillsScopeRef) => {
     const s = space(ref.scope);
     return lanes.has(ref.scope) && ready(s) && s?.ref === ref && s.role !== null ? s : null;
+  };
+  const connectReason = () =>
+    !connectConfigured() ? "no-public-config" : !shared?.account ? "signed-out" : null;
+  const surfaceReason = () => (read().suspended ? "suspended" : !read().visible ? "hidden" : null);
+  const scopeReason = (ref: ConnectSkillsScopeRef): SkillsUnavailable | null => {
+    const s = space(ref.scope);
+    return (
+      connectReason() ??
+      (ref.scope !== "private" && !teams.includes(ref.scope)
+        ? "unselected"
+        : s?.status === "denied"
+          ? "denied"
+          : s?.stale
+            ? "stale"
+            : exact(ref)
+              ? null
+              : "unavailable")
+    );
   };
   const drop = (id: SkillsSourceId, evicted = false) => {
     lanes.get(id)?.job?.abort();
@@ -259,11 +235,19 @@ export function createSkillsSources(
     const accountChanged = previous && snapshot.account !== previous.account;
     const resetDemand = accountChanged && teams.length > 0;
     if (accountChanged) {
+      const oldScopes = new Set<SkillsOwner>([
+        "connect-account",
+        "private",
+        ...teams,
+        ...previous.spaces.map(({ ref }) => ref.scope),
+      ]);
+      for (const id of lanes.keys()) if (id !== "inventory" && id !== "local") oldScopes.add(id);
       teams = [];
       proofs.clear();
-      invalidate(undefined, true);
-      const jobs = [...lanes].filter(([id, l]) => (id === "local" || id === "inventory") && l.job);
-      for (const [id] of jobs) start(id as "local" | "inventory");
+      for (const id of oldScopes) {
+        invalidate(id, true);
+        if (id !== "connect-account") drop(id);
+      }
     }
     const active = ["private", ...teams];
     for (const id of lanes.keys())
@@ -351,7 +335,10 @@ export function createSkillsSources(
               copyId: copy.id,
             } as const;
             const instanceId = activePromptCopyInstance(copy, launch.instanceId);
-            const row = makeRow(ref, [name, copy.id], name, copy.description, ["held"]);
+            const row = {
+              ...makeRow(ref, [name, copy.id], name, copy.description, ["held"]),
+              ...(isSkillName(name) && { pinKey: name }),
+            };
             return instanceId && isSkillName(name)
               ? { ...row, legacy: { copy, input: { instanceId, cwd, skillName: name } } }
               : row;
@@ -360,9 +347,10 @@ export function createSkillsSources(
       );
     } else
       l.state =
-        grant &&
-        (grant.teamHost ||
-          (launch.inventoryTarget && (id === "inventory" || rich || cap?.libraryManagement)))
+        auth.value().restricted ||
+        (grant &&
+          (grant.teamHost ||
+            (launch.inventoryTarget && (id === "inventory" || rich || cap?.libraryManagement))))
           ? "denied"
           : "unavailable";
   }
@@ -509,7 +497,7 @@ export function createSkillsSources(
   }
 
   const active = (id: SkillsSourceId) =>
-    read().query.trim() ||
+    Boolean(read().query.trim()) ||
     (read().tab === "library"
       ? id === "local"
       : read().tab === "connect"
@@ -544,13 +532,18 @@ export function createSkillsSources(
   }
   function more(id: SkillsSourceId, ref?: ConnectSkillsActionRef) {
     const l = lanes.get(id);
-    if (!l || !active(id)) return;
+    if (!l || moreReason(id, ref)) return;
+    if (ref) {
+      request(id, l, ref);
+      changed();
+      return;
+    }
     const advance = () =>
       windows.set(windowKey(), {
         index: Math.max(viewport()?.index ?? 0, l.shifted) + 1,
         first: id,
       });
-    if (overflowed.has(id)) {
+    if (overflowed(id)) {
       advance();
       changed();
       return;
@@ -572,6 +565,24 @@ export function createSkillsSources(
     }
     request(id, l, ref);
     changed();
+  }
+  function moreReason(id: SkillsSourceId, ref?: ConnectSkillsActionRef): SkillsUnavailable | null {
+    const l = lanes.get(id);
+    const reason =
+      surfaceReason() ?? (!ref && !active(id) ? "inactive-lane" : !l ? "unavailable" : null);
+    if (reason || !l) return reason ?? "unavailable";
+    if (ref) {
+      const scope = scopeReason(ref.source);
+      if (scope) return scope;
+      if (l.heads.get(ref.packageId)?.revisionId !== ref.revisionId) return "no-more";
+      if (l.tail.length || overflowed(id)) return "no-more";
+    } else {
+      if (overflowed(id) || l.tail.length) return null;
+      if (!hasMore(l)) return "no-more";
+    }
+    if (l.job) return "busy";
+    if (l.stale || space(id)?.stale) return "stale";
+    return id !== "inventory" && id !== "local" && !ready(space(id)) ? "unavailable" : null;
   }
   function retry(id: SkillsSourceId) {
     if (!read().visible) return;
@@ -596,94 +607,105 @@ export function createSkillsSources(
     pages = next = 0;
     windows.clear();
   }
-
-  let cached: ReadonlyMap<string, Row> = new Map();
-  const overflowed = new Set<SkillsSourceId>();
-  const actionRow = (ref: ConnectSkillsActionRef) =>
-    [...cached.values()].find((r) => r.view.chips.some((c) => c.ref === ref));
-  const query = () => read().query.trim().toLowerCase();
-  function rows() {
-    overflowed.clear();
-    const result = new Map<string, Row>();
-    const q = query();
-    const first = viewport()?.first;
-    const ordered = [...lanes].sort(([a], [b]) => Number(b === first) - Number(a === first));
-    for (const [id, l] of ordered)
-      if (active(id))
-        for (const row of l.rows) {
-          if (q && !row.search.includes(q)) continue;
-          const previous = result.get(row.view.id);
-          if (!previous && result.size === WINDOW) {
-            overflowed.add(id);
-            continue;
-          }
-          if (previous && row.view.ref.kind === "connect") {
-            const chips = [
-              ...new Map(
-                [...previous.view.chips, ...row.view.chips].map((c) => [c.ref.source.scope, c]),
-              ).values(),
-            ];
-            const prior = cached.get(row.view.id);
-            result.set(
-              row.view.id,
-              prior &&
-                chips.length === prior.view.chips.length &&
-                chips.every((c, i) => c === prior.view.chips[i])
-                ? prior
-                : {
-                    ...row,
-                    view: {
-                      ...row.view,
-                      chips,
-                      ref: { ...row.view.ref, actions: chips.map((c) => c.ref) },
-                    },
-                  },
-            );
-          } else result.set(row.view.id, row);
-        }
-    cached = result;
-    return [...result.values()].map((r) => r.view);
+  function setTeams(scopes: readonly ConnectRegistryScope[]) {
+    teams = [...new Set(scopes.filter((s) => s !== "private"))].slice(-4);
+    observation?.setDemand({ visible: true, scopes: ["private", ...teams] });
+    if (read().visible) sync();
+    else changed();
   }
-  return {
-    rows,
+  function detachConnect() {
+    subscription?.();
+    subscription = undefined;
+    observation?.dispose();
+    observation = undefined;
+  }
+
+  const laneRows = createSkillsLaneRows({
+    lanes,
+    read,
     exact,
+    active,
+    first: () => viewport()?.first,
+  });
+  const overflowed = laneRows.overflowed;
+  const query = () => read().query.trim().toLowerCase();
+  return {
+    ...laneRows,
+    exact,
+    space,
+    connectReason,
+    scopeReason,
+    moreReason,
     retry,
     more,
     reset,
-    row: (ref: SkillsRowRef) =>
-      ref.kind === "connect" || !lanes.get(ref.kind)?.stale
-        ? [...cached.values()].find((r) => r.view.ref === ref)
-        : undefined,
-    actionRow,
-    live: (ref: ConnectSkillsActionRef) => exact(ref.source) && Boolean(actionRow(ref)),
-    rebound(row: SkillsRowView, scope?: ConnectRegistryScope) {
-      const { ref } = row;
-      if (ref.kind !== "connect" && lanes.get(ref.kind)?.stale) return undefined;
-      if (ref.kind === "inventory")
-        return lanes.get("inventory")?.rows.find((r) => r.view.id === row.id);
-      if (ref.kind === "local")
-        return lanes.get("local")?.rows.find((r) => reuseUnchanged(ref, r.view.ref) === ref);
-      const scopes = scope ? [scope] : row.chips.map((chip) => chip.ref.source.scope);
+    rowReason(ref: SkillsRowRef): SkillsUnavailable | null {
       return (
-        cached.get(row.id) ??
-        scopes.flatMap((id) => lanes.get(id)?.rows ?? []).find((r) => r.view.id === row.id)
+        surfaceReason() ?? (ref.kind !== "connect" && lanes.get(ref.kind)?.stale ? "stale" : null)
       );
     },
-    settled(ids: readonly SkillsSourceId[]) {
-      return (
-        observation &&
-        ids.every((id) => {
-          const l = lanes.get(id);
-          const status = space(id)?.status;
-          return (
-            l &&
-            !l.job &&
-            status !== "loading" &&
-            status !== "idle" &&
-            ((id !== "inventory" && id !== "local") || !auth.value().waiting)
-          );
-        })
-      );
+    retryTeamsReason: () => surfaceReason() ?? connectReason(),
+    inventoryEvidence: () => inventoryEvidence(lanes.get("inventory")),
+    fileRecovery: (ref: Extract<SkillsRowRef, { kind: "inventory" }>) =>
+      fileRecovery(lanes.get("inventory"), auth, ref),
+    emptyReason(
+      sources: SkillsManagerSnapshot["sources"],
+    ): NonNullable<SkillsManagerSnapshot["emptyReason"]> {
+      const shown = sources.filter(({ id }) => active(id));
+      if (shown.some(({ status }) => status === "loading")) return "loading";
+      if (read().tab === "connect" && !query() && connectReason())
+        return connectConfigured() ? "signed-out" : "unavailable";
+      if (
+        !shown.some(
+          ({ status }) => status === "ready" || status === "partial" || status === "truncated",
+        )
+      )
+        return "unavailable";
+      return query() && [...lanes.values()].some((l) => l.rows.length)
+        ? "no-match"
+        : "nothing-here";
+    },
+    health(owners: readonly SkillsOwner[]) {
+      let checking = false;
+      for (const id of owners) {
+        if (id === "connect-account") {
+          if (connectReason()) return "stale";
+          continue;
+        }
+        const l = lanes.get(id);
+        const remote = id !== "inventory" && id !== "local";
+        const s = remote ? space(id) : undefined;
+        if (
+          l?.job ||
+          (!remote && auth.value().waiting) ||
+          s?.status === "loading" ||
+          s?.status === "idle" ||
+          !l
+        ) {
+          checking = true;
+        } else if (
+          l.stale ||
+          (remote
+            ? !ready(s)
+            : l.state === "error" || l.state === "denied" || l.state === "unavailable")
+        ) {
+          return "stale";
+        }
+      }
+      return checking ? "checking" : "ready";
+    },
+    paging(owners: readonly SkillsOwner[]) {
+      if (
+        viewport() ||
+        pages >= 4 ||
+        [...lanes.values()].reduce((n, l) => n + l.rows.length, 0) >= WINDOW
+      )
+        return false;
+      return owners.some((id) => {
+        if (id === "connect-account") return false;
+        const l = lanes.get(id);
+        return l && (l.cursor || l.heads.size) && l.state !== "error";
+      });
     },
     get store() {
       return store;
@@ -712,21 +734,27 @@ export function createSkillsSources(
       sync();
     },
     close(keep = false) {
-      subscription?.();
-      subscription = undefined;
-      observation?.dispose();
-      observation = undefined;
+      detachConnect();
       if (!keep) {
         store = shared = undefined;
         teams = [];
       }
       reset();
     },
-    setTeams(scopes: readonly ConnectRegistryScope[]) {
-      teams = [...new Set(scopes.filter((s) => s !== "private"))].slice(-4);
-      observation?.setDemand({ visible: true, scopes: ["private", ...teams] });
-      if (read().visible) sync();
-      else changed();
+    disableConnect() {
+      detachConnect();
+      invalidate("connect-account", true);
+      for (const id of lanes.keys()) if (id !== "inventory" && id !== "local") drop(id, true);
+      store = shared = undefined;
+      teams = [];
+      proofs.clear();
+      changed();
+    },
+    setTeams,
+    setTeamScope(scope: ConnectRegistryScope, selected: boolean) {
+      if (scope === "private") return;
+      const remaining = teams.filter((id) => id !== scope);
+      setTeams(selected ? [...remaining, scope] : remaining);
     },
     setFilter(id: LibraryPackageId | null, restart = true) {
       if (filter === id) return;
@@ -793,30 +821,25 @@ export function createSkillsSources(
         if (active(id)) window = Math.max(window, l.shifted);
         const s = space(id);
         progress[id] = s?.error ? { ...l.progress, reason: s.error } : l.progress;
-        const status =
-          id === "local" || id === "inventory"
-            ? l.job
-              ? "loading"
-              : l.state
-            : !s
-              ? shared?.account && id === "private"
-                ? "loading"
-                : "unavailable"
-              : s.status === "admission-refused"
-                ? "unavailable"
-                : s.status === "idle"
-                  ? "loading"
-                  : s.status === "ready"
-                    ? l.job
-                      ? "loading"
-                      : l.state
-                    : s.status;
+        const status = laneStatus(id, l, s, Boolean(shared?.account));
         return {
           id,
           status,
           label: s?.displayName ?? id,
-          hasMore: hasMore(l) || overflowed.has(id),
+          hasMore: moreReason(id) === null,
           stale: l.stale === true || s?.stale === true,
+          active: active(id),
+          continuation: skillCapability(moreReason(id)),
+          retry: skillCapability(
+            surfaceReason() ??
+              (l.job
+                ? "busy"
+                : status === "denied"
+                  ? "denied"
+                  : id !== "local" && id !== "inventory" && !s
+                    ? (connectReason() ?? "unavailable")
+                    : null),
+          ),
         } as const;
       });
       return {
@@ -837,7 +860,22 @@ export function createSkillsSources(
                 : !lanes.has(ref.scope) || !ready(s) || role === null
                   ? "unavailable"
                   : null;
-          return { ref, displayName, role, status, stale, selected, actionUnavailable };
+          return {
+            ref,
+            displayName,
+            role,
+            status,
+            stale,
+            selected,
+            actionUnavailable,
+            select: skillCapability(
+              surfaceReason() ??
+                connectReason() ??
+                (ref.scope === "private" ? "unavailable" : null),
+            ),
+            tools: skillCapability(surfaceReason() ?? scopeReason(ref)),
+            publish: skillCapability("needs-detail"),
+          };
         }),
         teamsStatus: shared?.teamsStatus ?? ("idle" as const),
       };

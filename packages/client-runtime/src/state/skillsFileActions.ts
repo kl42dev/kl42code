@@ -1,0 +1,373 @@
+import { activePromptSkillKey, type ProviderDriverKind } from "@t3tools/contracts";
+import {
+  activePromptCopyMatchesFilePath,
+  unpinsAfterActivePromptDelete,
+} from "../providerSkills.ts";
+import type { ActionPanel, Detail } from "./skillsActionPanel.ts";
+import type { SkillsActionRun } from "./skillsActions.ts";
+import type { SkillsAuthority } from "./skillsAuthority.ts";
+import { failure, invalidCursor, type SkillsSources } from "./skillsSources.ts";
+import type { SkillsView } from "./skillsManager.ts";
+import { configuredPins, pinTarget, type createSkillsPinEdits } from "./skillsPinEdits.ts";
+import {
+  skillCapability,
+  type SkillsFileReceipt,
+  type SkillsManagerAdapter,
+  type SkillsTargetId,
+  type SkillsUnavailable,
+} from "./skillsManagerTypes.ts";
+
+const denied = { ok: false, error: "denied" } as const;
+const stale = { ok: false, error: "stale" } as const;
+const changedTarget = { ok: false, error: "target-changed" } as const;
+const samePin = (a: string, b: string) => activePromptSkillKey(a) === activePromptSkillKey(b);
+type DeletedPin = Extract<SkillsFileReceipt, { kind: "deleted" | "not-deleted" }>["pin"];
+type CreatedPin = Extract<SkillsFileReceipt, { kind: "created" }>["pin"];
+
+export function createSkillsFileActions({
+  read,
+  auth,
+  sources,
+  panel,
+  pins,
+  close,
+  run,
+  blocked,
+  canAct,
+  targetId,
+  publishReceipt,
+  transition,
+}: {
+  read: () => SkillsView;
+  auth: SkillsAuthority;
+  sources: SkillsSources;
+  panel: () => ActionPanel | null;
+  pins: ReturnType<typeof createSkillsPinEdits>;
+  close: (id: "inventory") => void;
+  run: SkillsActionRun;
+  blocked: () => SkillsUnavailable | null;
+  canAct: () => boolean;
+  targetId: () => SkillsTargetId;
+  publishReceipt: (receipt: SkillsFileReceipt) => void;
+  transition: (p: ActionPanel, event: "conflict" | "recovered") => void;
+}) {
+  const targetChanged = (target: SkillsTargetId | undefined) =>
+    target !== undefined && target !== targetId();
+  async function write<A>(
+    operation: "create" | "save" | "delete",
+    target: SkillsTargetId,
+    execute: (signal: AbortSignal, receipt: AbortSignal) => Promise<A>,
+  ) {
+    let started = false;
+    const result = await run("write", (signal, receipt) => {
+      started = true;
+      return execute(signal, receipt);
+    });
+    if (started && !result.ok && (operation === "create" || result.error !== "conflict"))
+      publishReceipt({ kind: "failed", operation, reason: result.error, target });
+    return result;
+  }
+  const pinAfterCreate = (driver: ProviderDriverKind) => {
+    const scope = pins.current();
+    return scope?.driver && scope.driver !== driver
+      ? skillCapability("unavailable")
+      : pins.edits(scope, blocked()).add;
+  };
+  async function readInventory(
+    row: NonNullable<ReturnType<SkillsSources["row"]>>,
+    signal: AbortSignal,
+  ): Promise<Detail<"inventory">> {
+    const ref = row.view.ref;
+    if (ref.kind !== "inventory") throw stale;
+    const item = row.inventory;
+    const base = {
+      kind: "inventory",
+      row: row.view,
+      content: null,
+      truncated: false,
+      binding: null,
+      validUtf8: null,
+      observations: item?.observations ?? [],
+    } as const;
+    if (row.legacy && auth.allows("readActivePromptSkill", row.legacy.input)) {
+      const value = await auth.call("readActivePromptSkill", row.legacy.input, signal);
+      const found =
+        value.found &&
+        value.filePath &&
+        activePromptCopyMatchesFilePath(row.legacy.copy, value.filePath);
+      const binding =
+        found &&
+        !value.truncated &&
+        !value.managed &&
+        !row.legacy.copy.managed &&
+        value.fileId &&
+        value.revision
+          ? {
+              ...row.legacy.input,
+              fileId: value.fileId,
+              revision: value.revision,
+              canEdit: value.editable,
+              canDelete: value.deletable,
+            }
+          : null;
+      return {
+        ...base,
+        ...(found && value.filePath && { displayPath: value.filePath }),
+        status: found ? "found" : (value.unavailableReason ?? "missing"),
+        content: found ? value.rawContent : null,
+        truncated: value.truncated,
+        binding,
+      };
+    }
+    if (
+      item?.kind !== "file" ||
+      item.identityMode !== "canonical" ||
+      item.state !== "active" ||
+      !auth.allows("readSkillInventoryFile", ref)
+    )
+      return { ...base, status: item?.kind === "virtual" ? "virtual" : "held" };
+    const { target, snapshotId, copyId } = ref;
+    const value = await auth.call("readSkillInventoryFile", { target, snapshotId, copyId }, signal);
+    if (value.copyId !== copyId) throw stale;
+    if (value.status !== "found") return { ...base, status: value.status };
+    const page = sources.snapshot().sourceProgress.inventory?.inventory;
+    const binding =
+      !item.protected &&
+      page &&
+      page.checkout !== "worktree-missing" &&
+      page.checkout !== "held" &&
+      page.coverage !== "partial-pending" &&
+      page.coverage !== "partial-no-fs-read" &&
+      value.validUtf8 &&
+      !value.truncated
+        ? (value.s0EditContext ?? null)
+        : null;
+    return {
+      ...base,
+      status: "found",
+      content: value.content,
+      truncated: value.truncated,
+      binding,
+      validUtf8: value.validUtf8,
+    };
+  }
+
+  function recovery(value: Detail<"inventory">) {
+    if (!value.saveError || value.row.ref.kind !== "inventory")
+      return { reason: "unavailable" } as const;
+    if (read().suspended) return { reason: "suspended" } as const;
+    if (!read().visible) return { reason: "hidden" } as const;
+    if (blocked() === "busy") return { reason: "busy" } as const;
+    return sources.fileRecovery(value.row.ref);
+  }
+  const conflict = (
+    operation: "save" | "delete",
+    p: ActionPanel | null,
+    value: Detail<"inventory">,
+    target: SkillsTargetId,
+  ) => {
+    if (p && panel() === p && target === targetId()) {
+      p.detail = { ...value, saveError: "conflict" };
+      transition(p, "conflict");
+    }
+    publishReceipt({ kind: "conflict", operation, target });
+    if (p && panel() === p && read().visible && target === targetId()) sources.retry("inventory");
+  };
+  const methods = {
+    async createSkill(input, pinOnCreate = false, targetIdentity) {
+      if (targetChanged(targetIdentity)) return changedTarget;
+      const { launch, tab, context } = read();
+      if (!canAct()) return denied;
+      const identity = targetId();
+      const cwd = tab === "environment" ? null : launch.cwd;
+      const provider = auth.creatableInstances(cwd).find((p) => p.instanceId === input.instanceId);
+      if (!provider?.roots[input.scope]) return denied;
+      const scope = pins.current();
+      const capability = pinAfterCreate(provider.driver);
+      const target = pinTarget(launch);
+      let pin: CreatedPin = { kind: "not-attempted", reason: "not-requested" };
+      const result = await write("create", identity, async (s, receipt) => {
+        const created = await auth.call("createActivePromptSkill", { ...input, cwd }, receipt);
+        const value = { name: created.name, discovered: created.discovered, pinned: false };
+        if (!pinOnCreate) return value;
+        if (!created.discovered || !scope || !capability.enabled) {
+          pin = {
+            kind: "not-attempted",
+            reason: created.discovered ? (capability.reason ?? "unavailable") : "not-discovered",
+          };
+          return value;
+        }
+        if (read().context !== context || identity !== targetId() || s.aborted) {
+          pin = { kind: "failed", reason: "stale" };
+          return { ...value, pinError: "stale" };
+        }
+        const names = configuredPins(pins.current() ?? scope);
+        if (names.some((name) => samePin(name, created.name))) {
+          pin = { kind: "pinned" };
+          return { ...value, pinned: true };
+        }
+        try {
+          await pins.write(pins.current() ?? scope, [...names, created.name], s, target, receipt);
+          pin = { kind: "pinned" };
+          return { ...value, pinned: true };
+        } catch (error) {
+          const reason = failure(error);
+          pin = { kind: "failed", reason };
+          return { ...value, pinError: reason };
+        }
+      });
+      if (result.ok) {
+        const { name, discovered } = result.value;
+        publishReceipt({ kind: "created", target: identity, name, discovered, pin });
+        if (canAct() && read().context === context && identity === targetId())
+          sources.retry("inventory");
+      }
+      return result;
+    },
+    async saveFile(content, targetIdentity) {
+      if (targetChanged(targetIdentity)) return changedTarget;
+      const p = panel();
+      const value = p?.detail;
+      if (!p || value?.kind !== "inventory" || value.saveError || !value.binding?.canEdit)
+        return denied;
+      const target = targetId();
+      const binding = value.binding;
+      const { instanceId, cwd, skillName, fileId, revision } = binding;
+      const result = await write("save", target, async (_, receipt) => {
+        const saved = await auth.call(
+          "writeActivePromptSkill",
+          {
+            instanceId,
+            cwd,
+            skillName,
+            expectedFileId: fileId,
+            expectedRevision: revision,
+            content,
+          },
+          receipt,
+        );
+        if (panel() === p && !receipt.aborted)
+          p.detail = {
+            ...value,
+            content,
+            displayPath: saved.filePath,
+            binding: { ...binding, revision: saved.revision },
+          };
+      });
+      if (result.ok) publishReceipt({ kind: "saved", target });
+      else if (result.error === "conflict") conflict("save", p, value, target);
+      return result;
+    },
+    async deleteFile() {
+      const owner = panel();
+      const value = owner?.detail;
+      if (!canAct() || value?.kind !== "inventory" || value.saveError || !value.binding?.canDelete)
+        return denied;
+      const {
+        instanceId,
+        cwd,
+        skillName,
+        fileId: expectedFileId,
+        revision: expectedRevision,
+      } = value.binding;
+      const scope = pins.current();
+      const { context, launch } = read();
+      const identity = targetId();
+      const target = pinTarget(launch);
+      const hasCatalog =
+        auth.value().authorization?.config.environment.capabilities.activePromptsCatalog === true;
+      let pin: DeletedPin = { kind: "not-pinned" };
+      const result = await write("delete", identity, async (s, receipt) => {
+        const removed = await auth.call(
+          "deleteActivePromptSkill",
+          {
+            instanceId,
+            cwd,
+            skillName,
+            expectedFileId,
+            expectedRevision,
+          },
+          receipt,
+        );
+        if (!scope?.stored?.some((name) => samePin(name, skillName))) return removed;
+        if (!removed.deleted) {
+          pin = { kind: "kept-not-deleted" };
+          return removed;
+        }
+        if (!unpinsAfterActivePromptDelete(hasCatalog, removed)) {
+          pin = { kind: removed.remaining === "some" ? "kept-copy" : "kept-unknown" };
+          return removed;
+        }
+        try {
+          if (s.aborted || read().context !== context || identity !== targetId()) throw stale;
+          await pins.write(
+            scope,
+            scope.stored.filter((name) => !samePin(name, skillName)),
+            s,
+            target,
+            receipt,
+          );
+          pin = { kind: "removed" };
+        } catch (error) {
+          const reason = failure(error);
+          pin = { kind: "failed", reason };
+          return { ...removed, pinError: reason };
+        }
+        return removed;
+      });
+      if (result.ok) {
+        publishReceipt({
+          kind: result.value.deleted ? "deleted" : "not-deleted",
+          target: identity,
+          pin,
+        });
+        if (canAct() && panel()?.detail === value && result.value.deleted) {
+          close("inventory");
+          sources.retry("inventory");
+        }
+      } else if (result.error === "conflict") conflict("delete", owner, value, identity);
+      return result;
+    },
+    async rereadFile() {
+      const p = panel();
+      const value = p?.detail;
+      if (!p || value?.kind !== "inventory") return denied;
+      const candidate = recovery(value);
+      if (candidate.reason !== null) return { ok: false, error: candidate.reason } as const;
+      const result = await run(
+        "read",
+        async (signal) => {
+          const next = await readInventory(candidate.row, signal);
+          if (
+            signal.aborted ||
+            panel() !== p ||
+            sources.rebound(candidate.row.view) !== candidate.row
+          )
+            throw stale;
+          p.row = candidate.row.view;
+          p.detail = next;
+          transition(p, "recovered");
+        },
+        () => read().visible,
+      );
+      if (!result.ok && invalidCursor(result.error) && panel() === p) sources.retry("inventory");
+      return result;
+    },
+  } satisfies Pick<SkillsManagerAdapter, "createSkill" | "saveFile" | "deleteFile" | "rereadFile">;
+
+  return {
+    methods,
+    readInventory,
+    pinAfterCreate,
+    describe(value: Detail<"inventory">) {
+      const scope = pins.current();
+      return {
+        ...value,
+        cleanupTarget: scope
+          ? { scope: scope.scope, ...(scope.driver && { driver: scope.driver }) }
+          : null,
+        reread: skillCapability(recovery(value).reason),
+      };
+    },
+  };
+}

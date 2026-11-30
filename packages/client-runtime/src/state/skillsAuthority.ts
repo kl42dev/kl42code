@@ -3,6 +3,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
   activePromptSkillCreationRoots,
+  activePromptSkillSlug,
   isManagedSettingPath,
   resolveProjectProviderInstanceEnabled,
   sessionGrantsScope,
@@ -13,6 +14,8 @@ import {
   type ProviderInstanceId,
   type ServerConfig,
 } from "@t3tools/contracts";
+import { isWindowsAbsolutePath } from "@t3tools/shared/path";
+import { joinPath } from "@t3tools/shared/fileLinks";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -57,6 +60,7 @@ export interface SkillsEnvironment {
   readonly config: ServerConfig | null;
   readonly authorization: Authorization | null;
   readonly waiting?: boolean;
+  readonly restricted?: boolean;
 }
 export type DestinationCatalog = ReturnType<typeof destinationCatalog>;
 export interface CreatableSkillInstance {
@@ -66,6 +70,19 @@ export interface CreatableSkillInstance {
   readonly roots: Omit<ActivePromptSkillCreationRoots, "project"> & {
     readonly project: string | null;
   };
+  readonly locations: {
+    readonly project: SkillCreationLocation | null;
+    readonly user: SkillCreationLocation;
+  };
+}
+
+type SkillCreationLocation = { readonly root: string };
+const joinSkillPath = (root: string, segment: string) =>
+  joinPath(root, segment, isWindowsAbsolutePath(root) ? "\\" : "/");
+
+export function skillCreationPath(location: SkillCreationLocation | null, name: string) {
+  const slug = activePromptSkillSlug(name);
+  return location && slug ? joinSkillPath(location.root, `${slug}/SKILL.md`) : null;
 }
 
 export type CommandName = keyof Commands;
@@ -169,7 +186,8 @@ export function environmentAtoms<R, E>(
       if (connection._tag !== "Success") return { ...none, waiting: connection._tag === "Initial" };
       const socket = Option.getOrNull(connection.value[0]);
       const route = Option.getOrNull(connection.value[1]);
-      if (!socket || !route || route.target._tag === "TeamHostConnectionTarget") return none;
+      if (!socket || !route) return none;
+      if (route.target._tag === "TeamHostConnectionTarget") return { ...none, restricted: true };
       const bootstrap = get(bootstraps(socket));
       const checked = get(sessions.socketSessionStateAtom(id));
       return {
@@ -251,7 +269,7 @@ export function createSkillsAuthority(
     | {
         config: ServerConfig;
         project: SkillsResolvedLaunch["project"];
-        withProjectRoot: boolean;
+        cwd: string | null;
         instances: readonly CreatableSkillInstance[];
       }
     | undefined;
@@ -262,7 +280,13 @@ export function createSkillsAuthority(
     return catalog?._tag === "Success" && !catalog.value.get(id)?.enabled;
   };
   const mount = (id: EnvironmentId) => {
-    if (!mounts.has(id)) mounts.set(id, registry.subscribe(environment(id), changed));
+    if (!mounts.has(id))
+      mounts.set(
+        id,
+        registry.subscribe(environment(id), () => {
+          if (read().visible) changed();
+        }),
+      );
   };
   const allows = (name: CommandName, payload?: unknown, destination?: EnvironmentId) => {
     const { id, launch, visible } = read();
@@ -274,7 +298,6 @@ export function createSkillsAuthority(
       (!launch.thread || target !== id)
     )
       return false;
-    mount(target);
     const command = commands[name];
     return allowsCommand(
       name,
@@ -292,41 +315,100 @@ export function createSkillsAuthority(
       (paused() && isManagedSettingPath(policy, "activePromptsEnabled"))
     );
   };
+  const environmentLabel = (id: EnvironmentId) => {
+    const catalog = destinations && registry.get(destinations);
+    return (
+      (catalog?._tag === "Success" ? catalog.value.get(id)?.target.label : undefined) ??
+      (id === read().id
+        ? value().config?.environment.label
+        : value(id).authorization?.config.environment.label) ??
+      id
+    );
+  };
   return {
     value,
-    creatableInstances(cwd: string | null): readonly CreatableSkillInstance[] {
+    environmentLabel: () => environmentLabel(read().id),
+    pullDestinations() {
+      if (!read().visible) return [];
+      const catalog = destinations && registry.get(destinations);
+      const ids =
+        catalog?._tag === "Success"
+          ? [...catalog.value].filter(([, entry]) => entry.enabled).map(([id]) => id)
+          : [read().id];
+      return ids.map(
+        (environmentId) =>
+          ({
+            environmentId,
+            label: environmentLabel(environmentId),
+            reason: allows("importRevision", undefined, environmentId)
+              ? null
+              : value(environmentId).waiting
+                ? "checking"
+                : "denied",
+          }) as const,
+      );
+    },
+    pinDrivers() {
       const { project } = read().launch;
+      if (!project || !read().visible) return [];
+      const config = value().config;
+      const stored =
+        config?.settings.projectSettingsOverrides[project.projectId]?.activePromptSkillsByDriver;
+      return [
+        ...new Set([
+          ...(config?.providers.map(({ driver }) => driver) ?? []),
+          ...(Object.keys(stored ?? {}) as ProviderDriverKind[]),
+        ]),
+      ].sort();
+    },
+    creatableInstances(cwd: string | null): readonly CreatableSkillInstance[] {
+      const project = cwd === null ? null : read().launch.project;
       const config = value().config;
       if (!config) return [];
-      const withProjectRoot = cwd !== null;
-      if (
-        creation?.config === config &&
-        creation.project === project &&
-        creation.withProjectRoot === withProjectRoot
-      )
+      if (creation?.config === config && creation.project === project && creation.cwd === cwd)
         return creation.instances;
-      const instances = config.providers.flatMap(({ enabled, driver, instanceId, displayName }) => {
-        const roots = activePromptSkillCreationRoots(driver);
-        if (
-          !enabled ||
-          !roots ||
-          !resolveProjectProviderInstanceEnabled(
-            config.settings,
-            project?.projectId ?? null,
-            instanceId,
+      const instances = config.providers.flatMap(
+        ({ enabled, driver, instanceId, displayName, status }) => {
+          const roots = activePromptSkillCreationRoots(driver);
+          if (
+            !enabled ||
+            status === "disabled" ||
+            !roots ||
+            !resolveProjectProviderInstanceEnabled(
+              config.settings,
+              project?.projectId ?? null,
+              instanceId,
+            )
           )
-        )
-          return [];
-        return [
-          {
-            instanceId,
-            driver,
-            label: displayName ?? instanceId,
-            roots: { ...roots, project: withProjectRoot ? roots.project : null },
-          },
-        ];
-      });
-      creation = { config, project, withProjectRoot, instances };
+            return [];
+          const instance = config.settings.providerInstances[instanceId]?.config;
+          const configuredHome =
+            roots.claudeConfig &&
+            instance &&
+            typeof instance === "object" &&
+            "homePath" in instance &&
+            typeof instance.homePath === "string"
+              ? instance.homePath.trim()
+              : "";
+          return [
+            {
+              instanceId,
+              driver,
+              label: displayName ?? instanceId,
+              roots: { ...roots, project: cwd === null ? null : roots.project },
+              locations: {
+                project: cwd === null ? null : { root: joinSkillPath(cwd, roots.project) },
+                user: {
+                  root: configuredHome
+                    ? joinSkillPath(configuredHome, "skills")
+                    : `~/${roots.user}`,
+                },
+              },
+            },
+          ];
+        },
+      );
+      creation = { config, project, cwd, instances };
       return instances;
     },
     watchDestinations() {
@@ -334,7 +416,7 @@ export function createSkillsAuthority(
       stopCatalog = registry.subscribe(
         destinations,
         (result) => {
-          if (result._tag !== "Success") return;
+          if (!read().visible || result._tag !== "Success") return;
           for (const [id, stop] of mounts)
             if (!result.value.get(id)?.enabled) {
               stop();

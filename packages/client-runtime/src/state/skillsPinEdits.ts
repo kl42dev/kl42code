@@ -1,0 +1,256 @@
+import {
+  MAX_ACTIVE_PROMPT_SKILLS,
+  SERVER_OWNED_PROJECT_OVERRIDE_KEYS,
+  type ProviderDriverKind,
+} from "@t3tools/contracts";
+import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
+import * as Struct from "effect/Struct";
+import { resolveSkillsPins, validateSkillsPinEdit } from "../skillsManager.ts";
+import type { SkillsAuthority } from "./skillsAuthority.ts";
+import {
+  skillCapability,
+  type PinScope,
+  type SkillsPinsView,
+  type SkillsUnavailable,
+} from "./skillsManagerTypes.ts";
+import type { SkillsView } from "./skillsManager.ts";
+
+export const pinTarget = ({ project, thread }: SkillsView["launch"]) => ({
+  projectId: project?.projectId,
+  threadId: thread?.threadId,
+});
+export const configuredPins = (pins: SkillsPinsView) => pins.stored ?? pins.inherited;
+
+export function createSkillsPinEdits(
+  read: () => SkillsView,
+  auth: SkillsAuthority,
+  selectedDriver: () => ProviderDriverKind | undefined,
+) {
+  let selected: SkillsPinsView | null = null;
+  function scopePins(scope: PinScope): SkillsPinsView {
+    const { launch } = read();
+    const settings = auth.settings();
+    const projectId = launch.project?.projectId ?? null;
+    const inherited = resolveSkillsPins(
+      scope === "environment" ? undefined : settings,
+      scope === "driver" || scope === "thread" ? projectId : null,
+      scope === "thread" ? selectedDriver() : undefined,
+    );
+    const stored =
+      scope === "environment"
+        ? (settings?.defaultActivePromptSkills ?? [])
+        : scope === "project" && projectId
+          ? (settings?.projectSettingsOverrides[projectId]?.defaultActivePromptSkills ?? null)
+          : scope === "thread"
+            ? (launch.thread?.activePromptSkills ?? null)
+            : null;
+    return {
+      kind: "pins",
+      scope,
+      stored,
+      inherited: inherited.configured,
+      inheritedSource: inherited.source,
+    };
+  }
+  const policyLocked = (p: SkillsPinsView) =>
+    p.scope !== "thread" && (auth.locked() || (p.scope === "driver" && p.lockedByPolicy != null));
+  const command = (p: SkillsPinsView) =>
+    p.scope === "thread"
+      ? "setActivePrompts"
+      : p.scope === "driver"
+        ? "setProjectHarnessPins"
+        : "updateSettings";
+  function editError(p: SkillsPinsView, names: readonly string[] | null) {
+    if (!auth.allows(command(p))) return "denied";
+    const error = validateSkillsPinEdit(configuredPins(p), names, auth.paused());
+    if (error) return error;
+    if (
+      policyLocked(p) &&
+      (p.scope === "environment" ||
+        (names !== null &&
+          (p.scope === "driver" || validateSkillsPinEdit(p.stored ?? [], names, true))))
+    )
+      return "policy-locked";
+    return null;
+  }
+  function edits(p: SkillsPinsView | null, blocked?: SkillsUnavailable | null) {
+    const reason = blocked ?? (!p ? "needs-detail" : !auth.allows(command(p)) ? "denied" : null);
+    if (!p || reason) {
+      const cap = skillCapability(reason ?? "needs-detail");
+      return { add: cap, remove: cap, turnOff: cap, reset: cap, clear: cap };
+    }
+    const names = configuredPins(p);
+    const locked = policyLocked(p);
+    const pinned = names.length > 0;
+    const remove =
+      locked && (p.scope !== "project" || !p.stored)
+        ? "policy-locked"
+        : !pinned
+          ? "no-pins"
+          : names.some(
+                (_, i) =>
+                  !editError(
+                    p,
+                    names.filter((_, n) => n !== i),
+                  ),
+              )
+            ? null
+            : "pin-limit";
+    return {
+      add: skillCapability(
+        locked
+          ? "policy-locked"
+          : auth.paused()
+            ? "paused-add"
+            : names.length >= MAX_ACTIVE_PROMPT_SKILLS
+              ? "pin-limit"
+              : null,
+      ),
+      remove: skillCapability(remove),
+      turnOff: skillCapability(
+        p.scope === "environment"
+          ? "unavailable"
+          : locked && p.scope === "driver"
+            ? "policy-locked"
+            : p.stored?.length === 0
+              ? "no-pins"
+              : null,
+      ),
+      reset: skillCapability(
+        p.scope === "environment" ? "unavailable" : p.stored === null ? "already-inherited" : null,
+      ),
+      clear: skillCapability(
+        p.scope !== "environment"
+          ? "unavailable"
+          : locked
+            ? "policy-locked"
+            : pinned
+              ? null
+              : "no-pins",
+      ),
+    };
+  }
+  return {
+    scopePins,
+    edits,
+    editError,
+    select(p: SkillsPinsView | null) {
+      selected = p;
+    },
+    current(): SkillsPinsView | null {
+      const { tab, visible } = read();
+      if (!visible) return null;
+      const scope = selected?.scope ?? tab;
+      if (scope === "library" || scope === "connect") return null;
+      const base = scopePins(scope);
+      return scope === "driver" && selected
+        ? { ...selected, inherited: base.inherited, inheritedSource: base.inheritedSource }
+        : base;
+    },
+    describe(p: SkillsPinsView, blocked?: SkillsUnavailable | null) {
+      const configured = configuredPins(p);
+      return {
+        ...p,
+        configured,
+        effective: auth.paused() ? [] : configured,
+        policyLocked: policyLocked(p),
+        edits: edits(p, blocked),
+      };
+    },
+    async readDriver(
+      projectId: ReturnType<typeof pinTarget>["projectId"],
+      driver: ProviderDriverKind,
+      signal: AbortSignal,
+    ): Promise<SkillsPinsView> {
+      if (!projectId) throw { reason: "denied" };
+      let afterDriver: ProviderDriverKind | undefined;
+      for (;;) {
+        const view = await auth.call(
+          "getProjectHarnessPins",
+          { projectId, ...(afterDriver ? { afterDriver } : {}) },
+          signal,
+        );
+        if (signal.aborted) throw { reason: "stale" };
+        const entry = view.entries.find((e) => e.driver === driver);
+        if (entry || !view.nextDriver || view.nextDriver >= driver)
+          return {
+            ...scopePins("driver"),
+            driver,
+            stored: entry?.skillNames ?? null,
+            lockedByPolicy: view.lockedByPolicy,
+          };
+        if (afterDriver && afterDriver >= view.nextDriver) throw { reason: "stale" };
+        afterDriver = view.nextDriver;
+      }
+    },
+    async write(
+      p: SkillsPinsView,
+      names: readonly string[] | null,
+      signal: AbortSignal,
+      { projectId, threadId }: ReturnType<typeof pinTarget>,
+      receipt: AbortSignal,
+      ownsWrite: () => boolean = () => true,
+    ) {
+      if (signal.aborted) throw { reason: "stale" };
+      const error = editError(p, names);
+      if (error) throw { reason: error };
+      switch (p.scope) {
+        case "thread":
+          if (!threadId) throw { reason: "denied" };
+          await auth.call("setActivePrompts", { threadId, skillNames: names }, receipt);
+          return;
+        case "environment":
+          await auth.call(
+            "updateSettings",
+            { patch: { defaultActivePromptSkills: names ?? [] } },
+            receipt,
+          );
+          return;
+        case "project": {
+          const settings = auth.settings();
+          if (!projectId || !settings) throw { reason: "denied" };
+          const entry =
+            names === null
+              ? clearProjectSettingsOverrides(settings, projectId, ["defaultActivePromptSkills"])
+              : {
+                  ...settings.projectSettingsOverrides[projectId],
+                  defaultActivePromptSkills: names,
+                };
+          await auth.call(
+            "updateSettings",
+            {
+              patch: {
+                projectSettingsOverrides: {
+                  [projectId]: entry && Struct.omit(entry, SERVER_OWNED_PROJECT_OVERRIDE_KEYS),
+                },
+              },
+            },
+            receipt,
+          );
+          return;
+        }
+        case "driver": {
+          if (!projectId || !p.driver) throw { reason: "denied" };
+          const before = selected;
+          const result = await auth.call(
+            "setProjectHarnessPins",
+            {
+              projectId,
+              driver: p.driver,
+              skillNames: names,
+              expectedOverride: p.stored,
+            },
+            receipt,
+          );
+          if (
+            !receipt.aborted &&
+            ownsWrite() &&
+            selected === before &&
+            selected?.driver === p.driver
+          )
+            selected = { ...selected, stored: result.configuredOverride };
+        }
+      }
+    },
+  };
+}

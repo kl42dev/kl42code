@@ -1259,7 +1259,7 @@ describe("Skills WP5 QA reproductions (expected to FAIL on 9861af7aac)", () => {
     await h.adapter.openPins("driver", codex);
     h.adapter.openDetail(ready.rows[0]!.ref);
     await h.when(({ detail, busy }) => detail?.kind === "inventory" && !busy);
-    const result = await h.adapter.deleteFile(codex);
+    const result = await h.adapter.deleteFile();
     expect(result.ok).toBe(true);
     expect(result).toMatchObject({ value: { deleted: true, pinError: "conflict" } });
   });
