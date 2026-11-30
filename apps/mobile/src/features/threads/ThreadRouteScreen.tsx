@@ -75,6 +75,7 @@ import { useKnownTerminalSessions } from "../../state/use-terminal-session";
 import { uuidv4 } from "../../lib/uuid";
 import {
   isAtomCommandInterrupted,
+  reportAtomCommandResult,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
@@ -100,6 +101,7 @@ import { useSelectedThreadGitActions } from "../../state/use-selected-thread-git
 import { useSelectedThreadGitState } from "../../state/use-selected-thread-git-state";
 import { useSelectedThreadRequests } from "../../state/use-selected-thread-requests";
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
+import { useRetainMobileComposerStop } from "../../state/remoteComposerStop";
 import { useThreadComposerState } from "../../state/use-thread-composer-state";
 import { resolveMergeBackTargetThreadId } from "@t3tools/client-runtime/state/thread-relationships";
 import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-workflows";
@@ -142,6 +144,7 @@ import { openSettings } from "../settings/settings-navigation";
 import { ThreadInspectorHeader, type ThreadInspectorPresentation } from "./thread-inspector-header";
 import { InspectorContentScope, ThreadInspectorPreview } from "./thread-inspector-preview";
 import { useStartSideChat } from "./useStartSideChat";
+import { useOpenThreadLink } from "./useOpenThreadLink";
 import { useThreadStatusAnnouncements } from "./useThreadStatusAnnouncements";
 import type { ThreadInspectorMode, ThreadInspectorTarget } from "./thread-inspector-navigation";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
@@ -286,6 +289,11 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   const environmentIdRaw = firstRouteParam(params.environmentId);
   const threadIdRaw = firstRouteParam(params.threadId);
   const environmentId = environmentIdRaw ? EnvironmentId.make(environmentIdRaw) : null;
+  const routeThreadRef =
+    environmentId !== null && threadIdRaw !== null
+      ? { environmentId, threadId: ThreadId.make(threadIdRaw) }
+      : null;
+  useRetainMobileComposerStop(routeThreadRef, "direct");
   const routeEnvironmentRuntime = useRemoteEnvironmentRuntime(environmentId);
   const routeEnvironmentShellState = useEnvironmentShellReadiness(environmentId);
   const { onReconnectEnvironment } = useRemoteConnections();
@@ -448,6 +456,7 @@ function ThreadRouteContent({
     detailBehind: composer.selectedThreadDetailBehindShell,
   });
   const interruptThreadTurn = useAtomCommand(threadEnvironment.interruptTurn, "thread interrupt");
+  const openThreadLink = useOpenThreadLink(selectedThread?.environmentId ?? null);
   const resumeThreadQueue = useAtomCommand(threadEnvironment.resumeThreadQueue, {
     label: "resume queue",
     reportFailure: false,
@@ -649,6 +658,13 @@ function ThreadRouteContent({
     void navigation.navigate("Connections");
   };
   const handleStopThread = async () => {
+    if (composer.composerStop.handlesPress) {
+      const outcome = await composer.composerStop.press();
+      if (outcome.kind === "legacy" && outcome.result._tag === "Failure") {
+        reportAtomCommandResult(outcome.result, { label: "thread interrupt" });
+      }
+      return;
+    }
     if (
       !selectedThread ||
       !readEnvironmentScope(selectedThread.environmentId, AuthOrchestrationOperateScope) ||
@@ -657,6 +673,7 @@ function ThreadRouteContent({
       return;
     }
     const runId = composer.interruptibleRunId;
+    composer.composerStop.dismiss();
     composer.setStopPending(runId, true);
     const result = await interruptThreadTurn({
       environmentId: selectedThread.environmentId,
@@ -1106,7 +1123,13 @@ function ThreadRouteContent({
           managedHostRecovery={composer.managedHostRecovery}
           historyControls={historyControls}
           activeThreadBusy={composer.activeThreadBusy}
-          canStopThread={awaitingBootstrapTurn || composer.interruptibleRunId !== null}
+          canStopThread={
+            awaitingBootstrapTurn ||
+            composer.interruptibleRunId !== null ||
+            composer.composerStop.handlesPress
+          }
+          composerStop={composer.composerStop}
+          onOpenStopChild={(child) => openThreadLink(child)}
           hasInterruptibleRecovery={
             !awaitingBootstrapTurn && composer.hasInterruptibleManagedHostRecovery
           }

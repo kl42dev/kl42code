@@ -170,6 +170,7 @@ export interface ThreadComposerProps {
   readonly readPendingApprovalIds: () => ReadonlyArray<RuntimeRequestId>;
   readonly onApprovalChanged: () => void;
   readonly canStopThread: boolean;
+  readonly guardedStopHandlesPress?: boolean;
   readonly cancellingWorktreeSetup?: boolean;
   readonly environmentId: EnvironmentId;
   readonly projectCwd: string | null;
@@ -329,10 +330,13 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     draftMessage.trim().length > 0 ||
     hasAttachments ||
     (queuedEdit?.existingAttachments.length ?? 0) > 0;
+  const stopButtonDisabled = !props.canOperateThread && props.guardedStopHandlesPress !== true;
   const stopThreadAccessibilityLabel = resolveComposerStopAccessibilityLabel(
     {
       cancellingWorktreeSetup: props.cancellingWorktreeSetup === true,
-      supportsThreadStop: props.serverConfig?.environment.capabilities.threadStop === true,
+      supportsThreadStop:
+        props.serverConfig?.environment.capabilities.threadStop === true ||
+        props.guardedStopHandlesPress === true,
     },
     messages,
   );
@@ -1160,7 +1164,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     accessibilityLabel={stopThreadAccessibilityLabel}
                     icon="stop.fill"
                     variant="danger"
-                    disabled={!props.canOperateThread}
+                    disabled={stopButtonDisabled}
                     onPress={props.onStopThread}
                   />
                 ) : showResumeAction ? (
@@ -1186,7 +1190,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                         accessibilityLabel={gt("Stop agent")}
                         icon="stop.fill"
                         variant="danger"
-                        disabled={!props.canOperateThread}
+                        disabled={stopButtonDisabled}
                         onPress={props.onStopThread}
                       />
                     ) : null}
@@ -1248,7 +1252,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                       accessibilityLabel={stopThreadAccessibilityLabel}
                       icon="stop.fill"
                       variant="danger"
-                      disabled={!props.canOperateThread}
+                      disabled={stopButtonDisabled}
                       onPress={props.onStopThread}
                     />
                   ) : showResumeAction && voicePresentation.showsSend ? (
@@ -1274,7 +1278,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                           accessibilityLabel={gt("Stop agent")}
                           icon="stop.fill"
                           variant="danger"
-                          disabled={!props.canOperateThread}
+                          disabled={stopButtonDisabled}
                           onPress={props.onStopThread}
                         />
                       ) : null}

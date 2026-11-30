@@ -177,6 +177,10 @@ import {
   threadComposerErrorsAtom,
 } from "../../state/thread-composer-error";
 import {
+  EMPTY_COMPOSER_STOP_SNAPSHOT,
+  type MobileComposerStopBinding,
+} from "../../state/remoteComposerStop";
+import {
   environmentThreadDetails,
   environmentThreadShells,
   threadEnvironment,
@@ -218,6 +222,7 @@ import { ComposerErrorNotice } from "./ComposerErrorNotice";
 import { ManagedRuntimeModeNotice } from "./ManagedRuntimeModeNotice";
 import { FreshSessionNotice } from "./FreshSessionNotice";
 import { ComposerFeedback } from "./ComposerFeedback";
+import { ThreadComposerStopFeedback } from "./ThreadComposerStopFeedback";
 import { ComposerUsageLimits } from "./ComposerUsageLimits";
 import { PendingUserInputCard } from "./PendingUserInputCard";
 import { ProviderSubagentBar } from "./ProviderSubagentBar";
@@ -313,6 +318,8 @@ export interface ThreadDetailScreenProps {
   readonly historyControls?: ThreadFeedHistoryControls;
   readonly activeThreadBusy: boolean;
   readonly canStopThread: boolean;
+  readonly composerStop?: MobileComposerStopBinding;
+  readonly onOpenStopChild?: (child: ScopedThreadRef, destinationLabel: string | null) => void;
   readonly hasInterruptibleRecovery?: boolean;
   readonly cancellingWorktreeSetup?: boolean;
   readonly queuedRunEdit: QueuedRunEdit | null;
@@ -768,6 +775,20 @@ function ThreadDetailBody(
     props.selectedThread.pendingBackgroundTasks,
     useDeadlinePassed(statusRequest?.retryAt ?? null),
   );
+  const stopSnapshot = props.composerStop?.snapshot ?? EMPTY_COMPOSER_STOP_SNAPSHOT;
+  const stopHandlesPress = props.composerStop?.handlesPress === true;
+  const backgroundStopPending = statusPending || stopSnapshot.phase === "pending";
+  const handleOpenStopChild = (child: ScopedThreadRef, destinationLabel: string | null) => {
+    Keyboard.dismiss();
+    if (props.onOpenStopChild !== undefined) {
+      props.onOpenStopChild(child, destinationLabel);
+      return;
+    }
+    openLinkedThread({
+      environmentId: String(child.environmentId),
+      threadId: String(child.threadId),
+    });
+  };
   const [lifecycleNow, setLifecycleNow] = useState(() => new Date().toISOString());
   useFocusEffect(
     useCallback(() => {
@@ -811,6 +832,44 @@ function ThreadDetailBody(
     latestRunCompletedAt: props.selectedThread.latestRun?.completedAt ?? null,
   });
   const runStatusAction = async (action: "stop" | "wake" | "unsettle" | "dismiss") => {
+    if (action === "stop" && stopHandlesPress && props.composerStop !== undefined) {
+      if (backgroundStopPending) return;
+      const request: BackgroundWorkStopRequest = {
+        threadKey: selectedThreadKey,
+        taskIds: props.selectedThread.pendingBackgroundTasks.map((task) => task.taskId),
+        retryAt: null,
+      };
+      props.setStatusRequests((current) => ({ ...current, [request.threadKey]: request }));
+      const outcome = await props.composerStop.press();
+      if (outcome.kind !== "legacy") {
+        props.setStatusRequests((current) =>
+          current[request.threadKey] !== request
+            ? current
+            : { ...current, [request.threadKey]: undefined },
+        );
+        return;
+      }
+      const result = outcome.result;
+      props.setStatusRequests((current) =>
+        current[request.threadKey] !== request
+          ? current
+          : {
+              ...current,
+              [request.threadKey]:
+                result._tag !== "Failure"
+                  ? { ...request, retryAt: Date.now() + BACKGROUND_WORK_STOP_RETRY_AFTER_MS }
+                  : undefined,
+            },
+      );
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        const error = squashAtomCommandFailure(result);
+        Dialog.alert(
+          gt("Could not update thread"),
+          errorDisplayMessage(error, m) ?? gt("Try again."),
+        );
+      }
+      return;
+    }
     if (statusPending || !props.canOperateThread) return;
     const request: BackgroundWorkStopRequest = {
       threadKey: selectedThreadKey,
@@ -821,6 +880,7 @@ function ThreadDetailBody(
       retryAt: null,
     };
     props.setStatusRequests((current) => ({ ...current, [request.threadKey]: request }));
+    if (action === "stop") props.composerStop?.dismiss();
     const target = {
       environmentId: props.environmentId,
       input: { threadId: props.selectedThread.id },
@@ -901,9 +961,10 @@ function ThreadDetailBody(
     : null;
   const backgroundLine = ((): ThreadStatusLineModel | null => {
     if (pendingBackgroundWork === null || contentPresentationKind !== "ready") return null;
-    const stopLabel = supportsThreadStop
-      ? gt("Stop thread")
-      : gt("Stop", { $context: "verb, button" });
+    const stopLabel =
+      supportsThreadStop || stopHandlesPress
+        ? gt("Stop thread")
+        : gt("Stop", { $context: "verb, button" });
     return {
       key: "background",
       icon: pendingBackgroundWork.waiting ? "person.2" : "terminal",
@@ -923,9 +984,10 @@ function ThreadDetailBody(
         });
       },
       action: {
-        label: statusPending ? gt("Stopping...") : stopLabel,
-        accessibilityLabel: supportsThreadStop ? gt("Stop thread") : gt("Stop background work"),
-        disabled: !props.canOperateThread || statusPending,
+        label: backgroundStopPending ? gt("Stopping...") : stopLabel,
+        accessibilityLabel:
+          supportsThreadStop || stopHandlesPress ? gt("Stop thread") : gt("Stop background work"),
+        disabled: (!props.canOperateThread && !stopHandlesPress) || backgroundStopPending,
         onPress: () => void runStatusAction("stop"),
       },
     };
@@ -1448,12 +1510,13 @@ function ThreadDetailBody(
           ?.approvals.map((approval) => approval.requestId) ?? []);
   const showApprovalChanged = () =>
     setThreadComposerError(selectedThreadKey, messages(APPROVAL_CHANGED_DRAFT_NOTICE));
+  const composerStopPending = props.stopPending === true || stopSnapshot.phase === "pending";
   const handleSendMessage = async (
     submission: ComposerDeliverySubmission,
     stillSendable: () => boolean,
   ) => {
     const scope = threadScope.current.signal;
-    if (scope.aborted || props.stopPending || props.activePendingUserInput !== null) return null;
+    if (scope.aborted || composerStopPending || props.activePendingUserInput !== null) return null;
     if (
       !composerApprovalIdsMatch(pendingApprovalIds, submission.approvalIds) ||
       !composerApprovalIdsMatch(readPendingApprovalIds(), submission.approvalIds)
@@ -1938,6 +2001,13 @@ function ThreadDetailBody(
                         onDismiss={() => props.onDismissFeedback(submission.id)}
                       />
                     ))}
+                    {stopSnapshot.feedback !== null ? (
+                      <ThreadComposerStopFeedback
+                        snapshot={stopSnapshot}
+                        onDismiss={() => props.composerStop?.dismiss()}
+                        onOpenChild={handleOpenStopChild}
+                      />
+                    ) : null}
                     {freshSessionAvailable ? (
                       <FreshSessionNotice threadKey={selectedThreadKey} />
                     ) : null}
@@ -2142,7 +2212,10 @@ function ThreadDetailBody(
                         pendingApprovalIds={pendingApprovalIds}
                         readPendingApprovalIds={readPendingApprovalIds}
                         onApprovalChanged={showApprovalChanged}
-                        canStopThread={props.canStopThread}
+                        canStopThread={props.canStopThread || stopHandlesPress}
+                        guardedStopHandlesPress={
+                          props.cancellingWorktreeSetup !== true && stopHandlesPress
+                        }
                         hasInterruptibleRecovery={props.hasInterruptibleRecovery === true}
                         cancellingWorktreeSetup={props.cancellingWorktreeSetup === true}
                         environmentId={props.environmentId}
@@ -2162,7 +2235,7 @@ function ThreadDetailBody(
                           ? {}
                           : { resolveDelivery: props.resolveDelivery })}
                         activeRunTarget={props.activeRunTarget ?? null}
-                        stopPending={props.stopPending === true}
+                        stopPending={composerStopPending}
                         approvalSubmitLabel={
                           props.activePendingApprovals[0]?.supportsFeedback
                             ? gt("Send approval feedback")
