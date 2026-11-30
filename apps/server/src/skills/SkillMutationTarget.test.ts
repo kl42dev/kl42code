@@ -964,6 +964,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
     "fake bare shadow",
     "sibling head folder",
     "plain project head folder",
+    "plain project objects link",
   ] as const)("proves the registered root with %s", (layout) =>
     Effect.gen(function* () {
       const reads: VcsProcess.VcsProcessInput[] = [];
@@ -971,7 +972,9 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
       const parent = fx.path.join(fx.home, "vendor");
       const project = fx.path.join(parent, "app");
       if (layout === "dotfiles" || layout === "fake bare shadow") yield* fx.init(fx.home);
-      if (layout !== "plain project head folder") yield* fx.init(project);
+      const plain =
+        layout === "plain project head folder" || layout === "plain project objects link";
+      if (!plain) yield* fx.init(project);
       yield* fx.fs.makeDirectory(fx.neutral(project), { recursive: true });
       switch (layout) {
         case "fake bare shadow": {
@@ -1010,6 +1013,11 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             yield* fx.fs.makeDirectory(fx.path.join(cwd, "HEAD"));
           break;
         }
+        case "plain project objects link": {
+          yield* fx.fs.makeDirectory(fx.path.join(project, "build"));
+          yield* fx.fs.symlink(fx.path.join(project, "build"), fx.path.join(project, "objects"));
+          break;
+        }
       }
       fx.rows.project = { ...fx.rows.project!, workspaceRoot: project };
       yield* fx.use(
@@ -1022,12 +1030,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               : result.success.git.kind === "owned"
                 ? result.success.git.commonDir.path
                 : result.success.git.reason;
-          assert.strictEqual(
-            gitOwner,
-            layout === "plain project head folder"
-              ? "no-repository"
-              : fx.path.join(project, ".git"),
-          );
+          assert.strictEqual(gitOwner, plain ? "no-repository" : fx.path.join(project, ".git"));
           assert.lengthOf(reads, 0);
         }),
       );

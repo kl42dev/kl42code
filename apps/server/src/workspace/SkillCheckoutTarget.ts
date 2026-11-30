@@ -283,6 +283,15 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
   });
   const failReason = <const R extends "exhausted" | "unreadable" | "wrong-project">(reason: R) =>
     Effect.fail(reason);
+  const lstatExists = (target: string) =>
+    fileSystem.lstat(target).pipe(
+      Effect.as(true),
+      Effect.catchIf(
+        (e) => e.reason._tag === "NotFound",
+        () => Effect.succeed(false),
+      ),
+      Effect.orElseSucceed(() => true),
+    );
   const lstatDirectDir = (target: string) =>
     fileSystem.lstat(target).pipe(
       Effect.map((i) => i.type === "Directory"),
@@ -398,7 +407,12 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
       if (step === 0) {
         const readHead = readGitMetadata(path.join(current, "HEAD"));
         const head = strict ? null : yield* ignoreUnreadable(readHead);
-        if (strict || head?.trim()) {
+        // A bare candidate has both entries; one stray `objects` or `refs` link is not a repository.
+        const candidate =
+          !strict ||
+          ((yield* lstatExists(path.join(current, "objects"))) &&
+            (yield* lstatExists(path.join(current, "refs"))));
+        if (candidate && (strict || head?.trim())) {
           const objects = yield* resolveGitPath(path.join(current, "objects"));
           const refs =
             objects.status === "found" && objects.info.type === "Directory"
