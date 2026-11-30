@@ -3424,23 +3424,42 @@ describe("createConnectRegistryWorkflow", () => {
             1,
           );
 
-          // Single-flight: a scoped 403 while a teams request is already in flight joins it instead of issuing a second one.
+          // Post-refusal authority: a scoped 403 while an earlier teams request is still in flight
+          // supersedes the pre-refusal read and ignores its late reply.
           deferTeams = true;
           teamsDeferred = Promise.withResolvers<Response>();
           teamsStarted = Promise.withResolvers<void>();
-          const teamsBeforeSingleFlight = teamsRequestCount();
+          const teamsBeforeRefusal = teamsRequestCount();
           const retryPromise = workflow.retryTeams(version());
           yield* Effect.promise(() => teamsStarted.promise);
           yield* Effect.promise(() =>
             workflow.previewPublish(version(), { environmentId: source, packageId, revisionId }),
           );
           const publishReview2 = workflow.getSnapshot().publish!;
+          deferTeams = false;
+          currentTeams = [];
           yield* Effect.promise(() => workflow.confirmPublish(version(), publishReview2));
-          expect(teamsRequestCount()).toBe(teamsBeforeSingleFlight + 1);
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                if (workflow.getSnapshot().teams.length === 0) {
+                  resolve();
+                  return;
+                }
+                const stop = workflow.subscribe(() => {
+                  if (workflow.getSnapshot().teams.length === 0) {
+                    stop();
+                    resolve();
+                  }
+                });
+              }),
+          );
+          expect(teamsRequestCount()).toBe(teamsBeforeRefusal + 2);
           teamsDeferred.resolve(json(200, { teams: [betaMember] }));
           yield* Effect.promise(() => retryPromise);
           yield* Effect.promise(() => waitForActiveRuns());
-          expect(teamsRequestCount()).toBe(teamsBeforeSingleFlight + 1);
+          expect(workflow.getSnapshot().teams).toEqual([]);
+          expect(teamsRequestCount()).toBe(teamsBeforeRefusal + 2);
         }),
       ),
   );
@@ -4906,6 +4925,8 @@ describe("createConnectSkillsWorkflow", () => {
               (s) => s.spaces.length === 2 && s.spaces.every((sp) => sp.status === "ready"),
             ),
           );
+          const stopLegacy = workflow.observeLists({ packages: true, projects: true });
+          yield* Effect.addFinalizer(() => Effect.sync(stopLegacy));
           yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
           expect(workflow.getSnapshot().projects?.items).toEqual([project(1)]);
           expect(workflow.getSnapshot().packages?.items[0]?.head).toBeUndefined();
@@ -4944,7 +4965,7 @@ describe("createConnectSkillsWorkflow", () => {
             afterLegacyPublish.spaces.find((s) => s.ref.scope === teamAScope)?.ref.generation,
           ).toBe(teamABefore.ref.generation);
 
-          // Skills removeRevision on Private clears legacy packages/revisions while preserving legacy projects and Team A.
+          // Skills removeRevision on Private reloads mounted legacy packages while preserving legacy projects and Team A.
           richVersion = 3;
           expect(
             yield* Effect.promise(() =>
@@ -4956,7 +4977,9 @@ describe("createConnectSkillsWorkflow", () => {
             ),
           ).toEqual({ ok: true, value: undefined });
           yield* Effect.promise(() => waitForActiveRuns());
-          expect(workflow.getSnapshot().packages).toBeNull();
+          expect(workflow.getSnapshot().packages?.items.map((pkg) => pkg.packageId)).toEqual([
+            reviewKitId,
+          ]);
           expect(workflow.getSnapshot().projects?.items).toEqual([project(1)]);
           expect(
             skills.getSnapshot().spaces.find((s) => s.ref.scope === teamAScope)?.ref.generation,

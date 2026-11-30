@@ -25,9 +25,12 @@ import type {
 } from "@t3tools/contracts/library";
 import { LibraryOperationError } from "@t3tools/contracts/libraryRpc";
 import { RelayAuthInvalidError, RelayInternalError } from "@t3tools/contracts/relay";
-import type { WsConnectMyTeam, WsConnectTeamRole } from "@t3tools/contracts/wsConnectAuth";
+import type {
+  WsConnectListMyTeamsResponse,
+  WsConnectMyTeam,
+  WsConnectTeamRole,
+} from "@t3tools/contracts/wsConnectAuth";
 import * as Cause from "effect/Cause";
-import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -75,29 +78,68 @@ export interface ConnectSkillsSharedSelection {
   readonly teamsStatus: ConnectRegistryTeamsStatus;
 }
 
+export interface ConnectSkillsSharedProbeToken {
+  readonly accountEpoch: number;
+  readonly sequence: number;
+  readonly expectedOrigin: string | null;
+}
+
+export interface ConnectSkillsSharedTeamsToken {
+  readonly accountEpoch: number;
+  readonly teamsEpoch: number;
+  readonly sequence: number;
+  readonly expectedOrigin: string | null;
+}
+
 export interface ConnectSkillsSharedBridge {
+  nowMs(): number;
   readSelection(): ConnectSkillsSharedSelection;
   subscribeSelection(listener: () => void): () => void;
   syncAccount(account: ConnectSkillsRegistryAccount | null): void;
   withAccountWriteLock<A>(owner: ConnectSkillsRegistryAccount, task: () => Promise<A>): Promise<A>;
-  getLatestProbeCapabilities(
-    account: ConnectSkillsRegistryAccount,
-  ): ConnectRegistryCapabilities | null;
-  recordProbeFromSkills(
-    account: ConnectSkillsRegistryAccount,
-    origin: string,
-    capabilities: ConnectRegistryCapabilities,
-  ): void;
-  syncTeamsFromSkills(
-    account: ConnectSkillsRegistryAccount,
-    origin: string,
-    capabilities: ConnectRegistryCapabilities | null,
-    teams: ReadonlyArray<WsConnectMyTeam>,
-  ): void;
-  invalidateLegacyScopePackages(
-    account: ConnectSkillsRegistryAccount,
-    scope: ConnectRegistryScope,
-  ): void;
+  getEstablishedOrigin(account: ConnectSkillsRegistryAccount): string | null;
+  getLatestProbe(account: ConnectSkillsRegistryAccount): {
+    readonly origin: string;
+    readonly capabilities: ConnectRegistryCapabilities;
+    readonly verifiedAt: number;
+  } | null;
+  getLatestTeams(account: ConnectSkillsRegistryAccount): {
+    readonly teams: ReadonlyArray<WsConnectMyTeam>;
+    readonly teamChoices: ReadonlyArray<ConnectRegistryTeamChoice>;
+    readonly status: ConnectRegistryTeamsStatus;
+    readonly verifiedAt: number | null;
+  } | null;
+  beginProbe(account: ConnectSkillsRegistryAccount): ConnectSkillsSharedProbeToken | null;
+  commitProbe(input: {
+    readonly account: ConnectSkillsRegistryAccount;
+    readonly token: ConnectSkillsSharedProbeToken;
+    readonly origin: string;
+    readonly capabilities: ConnectRegistryCapabilities;
+    readonly verifiedAt: number;
+    readonly autoReconcile?: boolean;
+  }): {
+    readonly accepted: boolean;
+    readonly originMismatch: boolean;
+  };
+  beginTeamsLoad(account: ConnectSkillsRegistryAccount): ConnectSkillsSharedTeamsToken | null;
+  advanceTeamsWatermark(account: ConnectSkillsRegistryAccount): number;
+  commitTeams(input: {
+    readonly account: ConnectSkillsRegistryAccount;
+    readonly token: ConnectSkillsSharedTeamsToken;
+    readonly origin: string;
+    readonly teams: ReadonlyArray<WsConnectMyTeam>;
+    readonly verifiedAt: number;
+    readonly capabilities: ConnectRegistryCapabilities | null;
+    readonly rawResponse?: WsConnectListMyTeamsResponse;
+    readonly autoReconcile?: boolean;
+  }): {
+    readonly accepted: boolean;
+  };
+  failTeams(input: {
+    readonly account: ConnectSkillsRegistryAccount;
+    readonly token: ConnectSkillsSharedTeamsToken;
+  }): boolean;
+  invalidateScopePackages(account: ConnectSkillsRegistryAccount, scope: ConnectRegistryScope): void;
   applyOriginChanged(
     account: ConnectSkillsRegistryAccount,
     initiatorPanelId?: symbol,
@@ -368,10 +410,6 @@ const EMPTY_SKILLS_SPACES: readonly ConnectSkillsSpace[] = [];
 const CANCELLED = Symbol("connect-skills-cancelled");
 const BUSY = Symbol("connect-skills-busy");
 const INCOMPATIBLE = Symbol("connect-skills-incompatible");
-
-function skillsNowMs(): number {
-  return Effect.runSync(Clock.currentTimeMillis);
-}
 
 function skillsOk<A>(value: A): ConnectSkillsResult<A> {
   return { ok: true, value };
@@ -655,16 +693,14 @@ export class ConnectSkillsCoordinator {
   private account: ConnectSkillsRegistryAccount | null = null;
   private resolvedOrigin: string | null = null;
   private epoch = 0;
+  private nextScopeGeneration = 1;
   private evictionGeneration = 0;
   private terminalSignedOut = false;
   private capabilitiesState: SkillsCapabilitiesState = { status: "unknown" };
-  private probeSeq = 0;
   private teamsStatus: "idle" | "loading" | "ready" | "error" = "idle";
   private teams: ReadonlyArray<WsConnectMyTeam> = EMPTY_TEAMS;
   private teamChoices: ReadonlyArray<ConnectRegistryTeamChoice> = EMPTY_TEAM_CHOICES;
   private lastTeamsVerifiedAt: number | null = null;
-  private teamsGeneration = 0;
-  private pendingForcedTeamsGeneration: number | null = null;
   private useSeq = 0;
   private wasAnyVisible = false;
   private detachSelection: (() => void) | null = null;
@@ -676,6 +712,19 @@ export class ConnectSkillsCoordinator {
     this.registry = registry;
     this.sharedStore = sharedStore;
     this.syncFromRegistry(false);
+  }
+
+  private nowMs(): number {
+    return this.sharedStore.nowMs();
+  }
+
+  private allocateScopeGeneration(): number {
+    return this.nextScopeGeneration++;
+  }
+
+  private deleteSlot(scope: ConnectRegistryScope): void {
+    this.slots.delete(scope);
+    this.cachedScopeRefs.delete(scope);
   }
 
   private ensureAttached(): void {
@@ -723,7 +772,7 @@ export class ConnectSkillsCoordinator {
     if (!slot) {
       slot = {
         scope,
-        generation: 1,
+        generation: this.allocateScopeGeneration(),
         mode: this.getCurrentMode(),
         status: this.capabilitiesState.status === "unavailable" ? "unavailable" : "idle",
         stale: false,
@@ -789,16 +838,13 @@ export class ConnectSkillsCoordinator {
     if (!this.account || this.terminalSignedOut) return false;
     if (ref.epoch !== this.epoch || ref.accountId !== this.account.id) return false;
     const origin = this.resolvedOrigin ?? this.account.origin ?? "";
-    return ref.origin === origin || (ref.origin === "" && this.account.origin === null);
+    return ref.origin === origin;
   }
 
   private isScopeRefCurrent(ref: ConnectSkillsScopeRef): boolean {
     if (!this.isAccountRefCurrent(ref)) return false;
     const slot = this.slots.get(ref.scope);
     if (!slot || slot.generation !== ref.generation) return false;
-    if (this.resolvedOrigin !== null && ref.origin !== this.resolvedOrigin) {
-      return ref.origin === "" && this.account?.origin === null && slot.status !== "ready";
-    }
     return true;
   }
 
@@ -899,18 +945,18 @@ export class ConnectSkillsCoordinator {
     terminalSignedOut: boolean,
   ): void {
     this.account = nextAccount;
-    this.resolvedOrigin = nextAccount?.origin ?? null;
+    this.resolvedOrigin = nextAccount
+      ? (this.sharedStore.getEstablishedOrigin(nextAccount) ?? nextAccount.origin)
+      : null;
     this.epoch += 1;
+    this.nextScopeGeneration = 1;
     this.evictionGeneration += 1;
     this.terminalSignedOut = terminalSignedOut;
     this.capabilitiesState = { status: "unknown" };
-    this.probeSeq += 1;
     this.teamsStatus = "idle";
     this.teams = EMPTY_TEAMS;
     this.teamChoices = EMPTY_TEAM_CHOICES;
     this.lastTeamsVerifiedAt = null;
-    this.teamsGeneration += 1;
-    this.pendingForcedTeamsGeneration = null;
     this.slots.clear();
     this.activeReviews.clear();
     this.cachedAccountRef = null;
@@ -918,24 +964,22 @@ export class ConnectSkillsCoordinator {
     const currentEpoch = this.epoch;
     this.scheduler.cancelMatching((task) => task.epoch !== currentEpoch);
     if (nextAccount && !terminalSignedOut) {
-      const sharedCaps = this.sharedStore.getLatestProbeCapabilities(nextAccount);
-      const selection = this.sharedStore.readSelection();
-      if (selection.origin !== null && this.resolvedOrigin === null) {
-        this.resolvedOrigin = selection.origin;
-      }
-      if (sharedCaps) {
+      const sharedProbe = this.sharedStore.getLatestProbe(nextAccount);
+      const sharedTeams = this.sharedStore.getLatestTeams(nextAccount);
+      if (sharedProbe) {
+        if (this.resolvedOrigin === null) {
+          this.resolvedOrigin = sharedProbe.origin;
+        }
         this.capabilitiesState = {
           status: "ready",
-          capabilities: sharedCaps,
-          verifiedAt: skillsNowMs(),
+          capabilities: sharedProbe.capabilities,
+          verifiedAt: sharedProbe.verifiedAt,
         };
-        if (sharedCaps.teamScopes === true && selection.teams.length > 0) {
-          this.teams = selection.teams;
-          this.teamChoices = selection.teamChoices;
-          this.teamsStatus = selection.teamsStatus;
-          if (selection.teamsStatus === "ready") {
-            this.lastTeamsVerifiedAt = skillsNowMs();
-          }
+        if (sharedProbe.capabilities.teamScopes === true && sharedTeams) {
+          this.teams = sharedTeams.teams;
+          this.teamChoices = sharedTeams.teamChoices;
+          this.teamsStatus = sharedTeams.status;
+          this.lastTeamsVerifiedAt = sharedTeams.verifiedAt;
         }
       }
       this.getOrCreateSlot("private");
@@ -991,22 +1035,30 @@ export class ConnectSkillsCoordinator {
     this.applyRegistryUnavailable();
   }
 
-  handleExternalCapabilitiesUpdate(
+  handleCapabilitiesCommitted(
     account: ConnectSkillsRegistryAccount,
     origin: string,
     capabilities: ConnectRegistryCapabilities,
+    verifiedAt: number,
+    autoReconcile = true,
   ): void {
     if (!sameAccountIdentity(this.account, account) || this.terminalSignedOut) return;
-    this.applyCapabilities(origin, capabilities, false);
+    if (this.resolvedOrigin !== null && this.resolvedOrigin !== origin) return;
+    this.applyCapabilities(origin, capabilities, verifiedAt);
+    if (autoReconcile && this.hasVisibleObservers()) {
+      this.reconcileDemand(false);
+    }
   }
 
-  handleExternalTeamsUpdate(
+  handleTeamsCommitted(
     account: ConnectSkillsRegistryAccount,
     origin: string,
     teams: ReadonlyArray<WsConnectMyTeam>,
+    verifiedAt: number,
+    autoReconcile = true,
   ): void {
     if (!sameAccountIdentity(this.account, account) || this.terminalSignedOut) return;
-    if (this.pendingForcedTeamsGeneration !== null) return;
+    if (this.resolvedOrigin !== null && this.resolvedOrigin !== origin) return;
     if (
       this.capabilitiesState.status === "ready" &&
       this.capabilitiesState.capabilities.teamScopes !== true
@@ -1014,7 +1066,22 @@ export class ConnectSkillsCoordinator {
       return;
     }
     if (this.resolvedOrigin === null) this.resolvedOrigin = origin;
-    this.applyTeamsResult(teams, false);
+    this.applyTeamsResult(teams, verifiedAt);
+    if (autoReconcile && this.hasVisibleObservers()) {
+      this.reconcileDemand(false);
+    }
+  }
+
+  handleTeamsError(account: ConnectSkillsRegistryAccount): void {
+    if (!sameAccountIdentity(this.account, account) || this.terminalSignedOut) return;
+    // A teams 403/outage marks verified Team data stale while leaving Personal independent.
+    this.teamsStatus = "error";
+    for (const slot of this.slots.values()) {
+      if (slot.scope !== "private" && slot.first !== null) {
+        slot.stale = true;
+      }
+    }
+    this.emit();
   }
 
   handleExternalScopedRefusal(
@@ -1032,7 +1099,7 @@ export class ConnectSkillsCoordinator {
     if (!sameAccountIdentity(this.account, account) || this.terminalSignedOut) return;
     const slot = this.slots.get(scope);
     if (!slot) return;
-    slot.generation += 1;
+    slot.generation = this.allocateScopeGeneration();
     slot.loadSeq += 1;
     slot.first = null;
     slot.lastVerifiedAt = null;
@@ -1056,14 +1123,16 @@ export class ConnectSkillsCoordinator {
     this.teams = EMPTY_TEAMS;
     this.teamChoices = EMPTY_TEAM_CHOICES;
     this.lastTeamsVerifiedAt = null;
+    this.evictionGeneration += 1;
     this.activeReviews.clear();
     this.scheduler.cancelMatching((task) => task.cancellableOnHide);
     for (const [scope, slot] of this.slots) {
       if (scope !== "private") {
-        this.slots.delete(scope);
+        this.deleteSlot(scope);
         continue;
       }
-      slot.generation += 1;
+      slot.generation = this.allocateScopeGeneration();
+      slot.loadSeq += 1;
       slot.admitted = false;
       slot.first = null;
       slot.lastVerifiedAt = null;
@@ -1078,7 +1147,7 @@ export class ConnectSkillsCoordinator {
   private applyCapabilities(
     origin: string,
     capabilities: ConnectRegistryCapabilities,
-    fromSkills: boolean,
+    verifiedAt: number,
   ): void {
     if (this.resolvedOrigin === null) {
       this.resolvedOrigin = origin;
@@ -1093,25 +1162,22 @@ export class ConnectSkillsCoordinator {
     this.capabilitiesState = {
       status: "ready",
       capabilities,
-      verifiedAt: skillsNowMs(),
+      verifiedAt,
     };
     let evictedAny = false;
     const teamScopes = capabilities.teamScopes === true;
     const teamLibrary = capabilities.teamLibrary === true;
     if (!teamScopes) {
-      this.teamsGeneration += 1;
-      this.pendingForcedTeamsGeneration = null;
       this.teamsStatus = "idle";
       this.teams = EMPTY_TEAMS;
       this.teamChoices = EMPTY_TEAM_CHOICES;
       this.lastTeamsVerifiedAt = null;
-      for (const [scope, slot] of this.slots) {
+      for (const [scope] of this.slots) {
         if (scope === "private") continue;
         if (teamLibrary && scope === "team") continue;
-        slot.generation += 1;
         this.purgeReviewsForScope(scope);
         this.scheduler.cancelMatching((task) => task.scope === scope);
-        this.slots.delete(scope);
+        this.deleteSlot(scope);
         evictedAny = true;
       }
       if (teamLibrary) {
@@ -1120,10 +1186,9 @@ export class ConnectSkillsCoordinator {
     } else {
       const legacyTeam = this.slots.get("team");
       if (legacyTeam) {
-        legacyTeam.generation += 1;
         this.purgeReviewsForScope("team");
         this.scheduler.cancelMatching((task) => task.scope === "team");
-        this.slots.delete("team");
+        this.deleteSlot("team");
         evictedAny = true;
       }
     }
@@ -1134,7 +1199,7 @@ export class ConnectSkillsCoordinator {
       }
       if (previousMode !== null && slot.mode !== nextMode) {
         slot.mode = nextMode;
-        slot.generation += 1;
+        slot.generation = this.allocateScopeGeneration();
         slot.loadSeq += 1;
         slot.first = null;
         slot.lastVerifiedAt = null;
@@ -1155,31 +1220,20 @@ export class ConnectSkillsCoordinator {
     if (evictedAny) {
       this.evictionGeneration += 1;
     }
-    if (fromSkills && this.account) {
-      this.sharedStore.recordProbeFromSkills(this.account, origin, capabilities);
-    }
     this.emit();
   }
 
-  private applyTeamsResult(
-    teams: ReadonlyArray<WsConnectMyTeam>,
-    fromSkills: boolean,
-    autoReconcile = true,
-  ): void {
+  private applyTeamsResult(teams: ReadonlyArray<WsConnectMyTeam>, verifiedAt: number): void {
     const validTeamScopes = new Set<ConnectRegistryScope>(
       teams.map((team) => connectRegistryTeamScope(team.id)),
     );
     let evictedAny = false;
-    for (const [scope, slot] of this.slots) {
+    for (const [scope] of this.slots) {
       if (scope === "private") continue;
       if (!validTeamScopes.has(scope)) {
-        slot.generation += 1;
-        slot.loadSeq += 1;
-        slot.admitted = false;
-        slot.first = null;
         this.purgeReviewsForScope(scope);
         this.scheduler.cancelMatching((task) => task.scope === scope);
-        this.slots.delete(scope);
+        this.deleteSlot(scope);
         evictedAny = true;
       }
     }
@@ -1189,8 +1243,8 @@ export class ConnectSkillsCoordinator {
       this.teamChoices = this.sharedStore.formatTeamChoices(teams);
     }
     this.teamsStatus = "ready";
-    const now = skillsNowMs();
-    this.lastTeamsVerifiedAt = now;
+    this.lastTeamsVerifiedAt = verifiedAt;
+    const now = this.nowMs();
     for (const choice of this.teamChoices) {
       const slot = this.getOrCreateSlot(choice.scope);
       if (
@@ -1204,18 +1258,7 @@ export class ConnectSkillsCoordinator {
     if (evictedAny) {
       this.evictionGeneration += 1;
     }
-    if (fromSkills && this.account && this.resolvedOrigin !== null) {
-      this.sharedStore.syncTeamsFromSkills(
-        this.account,
-        this.resolvedOrigin,
-        this.capabilitiesState.status === "ready" ? this.capabilitiesState.capabilities : null,
-        teams,
-      );
-    }
     this.emit();
-    if (autoReconcile && this.hasVisibleObservers()) {
-      this.reconcileDemand(false);
-    }
   }
 
   private applyScopedRefusal(
@@ -1229,10 +1272,10 @@ export class ConnectSkillsCoordinator {
     const slot = this.slots.get(scope);
     if (!slot) return;
     if (expectedGeneration !== null && slot.generation !== expectedGeneration) return;
-    slot.generation += 1;
+    slot.generation = this.allocateScopeGeneration();
     slot.loadSeq += 1;
     slot.refusedAtSeq = slot.loadSeq;
-    slot.lastRefusedAt = skillsNowMs();
+    slot.lastRefusedAt = this.nowMs();
     slot.admitted = false;
     slot.first = null;
     slot.lastVerifiedAt = null;
@@ -1243,21 +1286,6 @@ export class ConnectSkillsCoordinator {
     this.purgeReviewsForScope(scope);
     this.scheduler.cancelMatching((task) => task.scope === scope);
 
-    if (
-      scope !== "private" &&
-      this.capabilitiesState.status === "ready" &&
-      this.capabilitiesState.capabilities.teamScopes === true
-    ) {
-      this.teamsGeneration += 1;
-      const nextTeamsGen = this.teamsGeneration;
-      this.pendingForcedTeamsGeneration = nextTeamsGen;
-      this.scheduler.cancelMatching((task) => task.key.includes(":teams:"));
-      const runnerOptions = options ?? this.anyVisibleObserverOptions();
-      if (runnerOptions) {
-        void this.runTeamsLoad(runnerOptions, { force: true, expectedTeamsGen: nextTeamsGen });
-      }
-    }
-
     if (fromSkills) {
       this.sharedStore.applySpaceForbidden(
         this.account,
@@ -1265,6 +1293,20 @@ export class ConnectSkillsCoordinator {
         { kind: "space-forbidden" },
         { fromSkills: true },
       );
+    }
+
+    if (
+      scope !== "private" &&
+      this.capabilitiesState.status === "ready" &&
+      this.capabilitiesState.capabilities.teamScopes === true
+    ) {
+      this.scheduler.cancelMatching((task) => task.key.includes(":teams:"));
+      if (fromSkills) {
+        const runnerOptions = options ?? this.anyVisibleObserverOptions();
+        if (runnerOptions) {
+          void this.runTeamsLoad(runnerOptions, { force: true });
+        }
+      }
     }
     this.emit();
   }
@@ -1280,7 +1322,7 @@ export class ConnectSkillsCoordinator {
   }
 
   private pruneExpiredReviews(): void {
-    const now = skillsNowMs();
+    const now = this.nowMs();
     for (const [reviewId, entry] of this.activeReviews) {
       if (now - entry.createdAt >= CONNECT_SKILLS_REVIEW_IDLE_TTL_MS) {
         this.activeReviews.delete(reviewId);
@@ -1477,7 +1519,7 @@ export class ConnectSkillsCoordinator {
       victim.first = null;
       victim.lastVerifiedAt = null;
       victim.stale = false;
-      victim.generation += 1;
+      victim.generation = this.allocateScopeGeneration();
       victim.loadSeq += 1;
       if (victim.status !== "denied" && victim.status !== "unavailable") {
         victim.status = "idle";
@@ -1505,7 +1547,7 @@ export class ConnectSkillsCoordinator {
 
     const demandedMap = this.visibleDemandedScopesWithOptions();
     const activeDemanded = new Set(demandedMap.keys());
-    const now = skillsNowMs();
+    const now = this.nowMs();
 
     // Clear admission-refused on scopes that are no longer demanded.
     let dirty = false;
@@ -1558,10 +1600,7 @@ export class ConnectSkillsCoordinator {
       if (this.teamsStatus === "idle") {
         void this.runTeamsLoad(anyOptions, { force: false });
       } else if (teamsStaleOnFocus) {
-        this.teamsGeneration += 1;
-        const nextGen = this.teamsGeneration;
-        this.pendingForcedTeamsGeneration = nextGen;
-        void this.runTeamsLoad(anyOptions, { force: true, expectedTeamsGen: nextGen });
+        void this.runTeamsLoad(anyOptions, { force: true });
       }
     }
 
@@ -1701,11 +1740,9 @@ export class ConnectSkillsCoordinator {
     const account = this.account;
     if (!account || this.terminalSignedOut) return skillsFail("signed-out");
     const expectedEpoch = this.epoch;
-    const expectedOrigin = this.resolvedOrigin ?? account.origin;
-    if (force) {
-      this.probeSeq += 1;
-    }
-    const seq = this.probeSeq;
+    const probeToken = this.sharedStore.beginProbe(account);
+    if (!probeToken) return skillsFail("stale");
+    const expectedOrigin = probeToken.expectedOrigin;
     const wasReady = this.capabilitiesState.status === "ready";
     if (!wasReady) {
       this.capabilitiesState = { status: "loading" };
@@ -1713,7 +1750,7 @@ export class ConnectSkillsCoordinator {
     }
     try {
       const { origin, value: capabilities } = await this.scheduler.schedule({
-        key: `${expectedEpoch}:probe:${seq}`,
+        key: `${expectedEpoch}:probe:${force ? probeToken.sequence : "ensure"}`,
         epoch: expectedEpoch,
         scope: null,
         demandScope: null,
@@ -1728,10 +1765,20 @@ export class ConnectSkillsCoordinator {
             (api, headers) => api.getCapabilities({ headers }),
           ),
       });
-      if (expectedEpoch !== this.epoch || seq !== this.probeSeq) {
+      if (expectedEpoch !== this.epoch) {
         return skillsFail("stale");
       }
-      this.applyCapabilities(origin, capabilities, true);
+      const committed = this.sharedStore.commitProbe({
+        account,
+        token: probeToken,
+        origin,
+        capabilities,
+        verifiedAt: this.nowMs(),
+        autoReconcile: false,
+      });
+      if (!committed.accepted) {
+        return skillsFail("stale");
+      }
       if (config.autoReconcile !== false && this.hasVisibleObservers()) {
         this.reconcileDemand(config.focusRecheckAfter === true);
       }
@@ -1746,11 +1793,11 @@ export class ConnectSkillsCoordinator {
       }
       const terminal = this.handleTerminalRelayError(error, expectedEpoch, account, false);
       if (terminal !== null) return skillsFail(terminal);
-      if (expectedEpoch !== this.epoch || seq !== this.probeSeq) {
+      if (expectedEpoch !== this.epoch) {
         return skillsFail("stale");
       }
       const failure = classifySkillsFailure(error);
-      if (!wasReady) {
+      if (!wasReady && this.capabilitiesState.status === "loading") {
         this.capabilitiesState =
           failure === "incompatible"
             ? { status: "incompatible" }
@@ -1774,7 +1821,6 @@ export class ConnectSkillsCoordinator {
     options: ConnectRegistryWorkflowOptions,
     input: {
       readonly force: boolean;
-      readonly expectedTeamsGen?: number;
       readonly autoReconcile?: boolean;
     },
   ): Promise<ConnectSkillsResult<ReadonlyArray<WsConnectMyTeam>>> {
@@ -1787,9 +1833,9 @@ export class ConnectSkillsCoordinator {
       return skillsFail("unavailable");
     }
     const expectedEpoch = this.epoch;
-    const expectedOrigin = this.resolvedOrigin ?? account.origin;
-    const teamsGen = input.expectedTeamsGen ?? this.teamsGeneration;
-    if (teamsGen !== this.teamsGeneration) return skillsFail("stale");
+    const teamsToken = this.sharedStore.beginTeamsLoad(account);
+    if (!teamsToken) return skillsFail("stale");
+    const expectedOrigin = teamsToken.expectedOrigin;
 
     if (this.teamsStatus !== "loading") {
       this.teamsStatus = "loading";
@@ -1807,7 +1853,7 @@ export class ConnectSkillsCoordinator {
 
     try {
       const { origin, value } = await this.scheduler.schedule({
-        key: `${expectedEpoch}:teams:${teamsGen}:${input.force ? "force" : "ensure"}`,
+        key: `${expectedEpoch}:teams:${input.force ? `force:${teamsToken.sequence}` : "ensure"}`,
         epoch: expectedEpoch,
         scope: null,
         demandScope: null,
@@ -1823,7 +1869,7 @@ export class ConnectSkillsCoordinator {
               Effect.gen(function* () {
                 if (relayData) {
                   return yield* Effect.tryPromise({
-                    try: () => relayData.listMyTeams(input.force),
+                    try: (signal) => relayData.listMyTeams(input.force, signal),
                     catch: (error) =>
                       isWsConnectRequestError(error)
                         ? error
@@ -1837,18 +1883,25 @@ export class ConnectSkillsCoordinator {
       });
       if (
         expectedEpoch !== this.epoch ||
-        teamsGen !== this.teamsGeneration ||
         this.capabilitiesState.status !== "ready" ||
         this.capabilitiesState.capabilities.teamScopes !== true
       ) {
         return skillsFail("stale");
       }
-      if (this.pendingForcedTeamsGeneration === teamsGen) {
-        this.pendingForcedTeamsGeneration = null;
-      }
-      if (this.resolvedOrigin === null) this.resolvedOrigin = origin;
       const activeTeams = value.teams.filter((team) => team.archivedAt === null);
-      this.applyTeamsResult(activeTeams, true, input.autoReconcile !== false);
+      const committed = this.sharedStore.commitTeams({
+        account,
+        token: teamsToken,
+        origin,
+        teams: activeTeams,
+        verifiedAt: this.nowMs(),
+        capabilities: this.capabilitiesState.capabilities,
+        rawResponse: value,
+        autoReconcile: input.autoReconcile !== false,
+      });
+      if (!committed.accepted) {
+        return skillsFail("stale");
+      }
       return skillsOk(activeTeams);
     } catch (error) {
       if (error === CANCELLED) {
@@ -1877,19 +1930,8 @@ export class ConnectSkillsCoordinator {
         this.emit();
         return skillsFail("signed-out");
       }
-      if (teamsGen !== this.teamsGeneration) return skillsFail("stale");
-      if (this.pendingForcedTeamsGeneration === teamsGen) {
-        this.pendingForcedTeamsGeneration = null;
-      }
-      // A teams 403/outage marks verified Team data stale while leaving Personal independent.
-      this.teamsStatus = "error";
-      for (const slot of this.slots.values()) {
-        if (slot.scope !== "private" && slot.first !== null) {
-          slot.stale = true;
-        }
-      }
-      this.emit();
-      return skillsFail(failure === "denied" ? "denied" : "offline");
+      this.sharedStore.failTeams({ account, token: teamsToken });
+      return skillsFail(failure === "denied" ? "denied" : failure === "busy" ? "busy" : "offline");
     }
   }
 
@@ -1989,7 +2031,7 @@ export class ConnectSkillsCoordinator {
       slot.status = "ready";
       slot.stale = false;
       slot.error = null;
-      slot.lastVerifiedAt = skillsNowMs();
+      slot.lastVerifiedAt = this.nowMs();
       slot.admitted = true;
       slot.lastUsedSeq = ++this.useSeq;
       slot.first = {
@@ -2050,15 +2092,22 @@ export class ConnectSkillsCoordinator {
     accountRef: ConnectSkillsAccountRef,
   ): Promise<ConnectSkillsResult<void>> {
     this.syncFromRegistry(false);
-    if (!this.account || this.terminalSignedOut) return skillsFail("signed-out");
+    const account = this.account;
+    if (!account || this.terminalSignedOut) return skillsFail("signed-out");
     if (!this.isAccountRefCurrent(accountRef)) return skillsFail("stale");
+    const expectedEpoch = this.epoch;
+    const isCurrent = () =>
+      this.epoch === expectedEpoch &&
+      !this.terminalSignedOut &&
+      sameAccountIdentity(this.account, account);
 
     const probeResult = await this.runProbe(options, true, { autoReconcile: false });
     if (!probeResult.ok) return probeResult;
+    if (!isCurrent()) return skillsFail(this.terminalSignedOut ? "signed-out" : "stale");
 
     const capabilities = probeResult.value;
     const demanded = this.visibleDemandedScopesWithOptions();
-    const promises: Array<Promise<unknown>> = [];
+    const promises: Array<Promise<ConnectSkillsResult<unknown>>> = [];
 
     // Fetch Personal immediately without awaiting teams.
     if (demanded.has("private")) {
@@ -2066,35 +2115,36 @@ export class ConnectSkillsCoordinator {
     }
 
     if (capabilities.teamScopes === true) {
-      this.teamsGeneration += 1;
-      const nextGen = this.teamsGeneration;
-      this.pendingForcedTeamsGeneration = nextGen;
       const teamsPromise = this.runTeamsLoad(options, {
         force: true,
-        expectedTeamsGen: nextGen,
         autoReconcile: false,
       });
       promises.push(
-        teamsPromise.then(async () => {
-          if (!this.account || this.terminalSignedOut || !this.isAccountRefCurrent(accountRef)) {
-            return;
+        teamsPromise.then(async (teamsResult) => {
+          if (!isCurrent()) {
+            return skillsFail(this.terminalSignedOut ? "signed-out" : "stale");
           }
           const latestDemanded = this.visibleDemandedScopesWithOptions();
-          const teamLoads: Array<Promise<unknown>> = [];
+          const teamLoads: Array<Promise<ConnectSkillsResult<void>>> = [];
           for (const scope of latestDemanded.keys()) {
             if (scope === "private" || !this.isScopeEligible(scope)) continue;
             teamLoads.push(this.runFirstPageLoad(options, scope, { force: true }));
           }
-          await Promise.all(teamLoads);
+          const teamResults = await Promise.all(teamLoads);
+          if (!teamsResult.ok) return teamsResult;
+          const firstFailed = teamResults.find((result) => !result.ok);
+          return firstFailed ?? skillsOk(undefined);
         }),
       );
     } else if (capabilities.teamLibrary === true && demanded.has("team")) {
       promises.push(this.runFirstPageLoad(options, "team", { force: true }));
     }
 
-    await Promise.all(promises);
+    const results = await Promise.all(promises);
     if (!this.account || this.terminalSignedOut) return skillsFail("signed-out");
-    if (!this.isAccountRefCurrent(accountRef)) return skillsFail("stale");
+    if (!isCurrent()) return skillsFail("stale");
+    const firstFailed = results.find((result) => !result.ok);
+    if (firstFailed && !firstFailed.ok) return firstFailed;
     return skillsOk(undefined);
   }
 
@@ -2103,11 +2153,20 @@ export class ConnectSkillsCoordinator {
     accountRef: ConnectSkillsAccountRef,
   ): Promise<ConnectSkillsResult<void>> {
     this.syncFromRegistry(false);
-    if (!this.account || this.terminalSignedOut) return skillsFail("signed-out");
+    const account = this.account;
+    if (!account || this.terminalSignedOut) return skillsFail("signed-out");
     if (!this.isAccountRefCurrent(accountRef)) return skillsFail("stale");
+    const expectedEpoch = this.epoch;
     if (this.capabilitiesState.status === "unknown") {
       const probeResult = await this.runProbe(options, true, { autoReconcile: false });
       if (!probeResult.ok) return probeResult;
+    }
+    if (
+      this.epoch !== expectedEpoch ||
+      !sameAccountIdentity(this.account, account) ||
+      this.terminalSignedOut
+    ) {
+      return skillsFail(this.terminalSignedOut ? "signed-out" : "stale");
     }
     if (
       this.capabilitiesState.status !== "ready" ||
@@ -2115,10 +2174,7 @@ export class ConnectSkillsCoordinator {
     ) {
       return skillsFail("unavailable");
     }
-    this.teamsGeneration += 1;
-    const nextGen = this.teamsGeneration;
-    this.pendingForcedTeamsGeneration = nextGen;
-    const result = await this.runTeamsLoad(options, { force: true, expectedTeamsGen: nextGen });
+    const result = await this.runTeamsLoad(options, { force: true });
     return result.ok ? skillsOk(undefined) : result;
   }
 
@@ -2140,10 +2196,7 @@ export class ConnectSkillsCoordinator {
       this.capabilitiesState.capabilities.teamScopes === true &&
       (this.teamsStatus === "error" || this.slots.get(scopeRef.scope)?.status === "denied")
     ) {
-      this.teamsGeneration += 1;
-      const nextGen = this.teamsGeneration;
-      this.pendingForcedTeamsGeneration = nextGen;
-      void this.runTeamsLoad(options, { force: true, expectedTeamsGen: nextGen });
+      void this.runTeamsLoad(options, { force: true });
     }
     if (!this.isScopeEligible(scopeRef.scope)) return skillsFail("denied");
     if (!this.isScopeRefCurrent(scopeRef)) return skillsFail("stale");
@@ -2425,7 +2478,7 @@ export class ConnectSkillsCoordinator {
       this.storeReview({
         kind: "pull",
         reviewId: review.reviewId,
-        createdAt: skillsNowMs(),
+        createdAt: this.nowMs(),
         review,
       });
       return skillsOk(review);
@@ -2640,7 +2693,7 @@ export class ConnectSkillsCoordinator {
     this.storeReview({
       kind: "publish",
       reviewId: review.reviewId,
-      createdAt: skillsNowMs(),
+      createdAt: this.nowMs(),
       review,
     });
     return skillsOk(review);
@@ -2847,7 +2900,7 @@ export class ConnectSkillsCoordinator {
   ): void {
     const slot = this.slots.get(scope);
     if (slot) {
-      slot.generation += 1;
+      slot.generation = this.allocateScopeGeneration();
       slot.loadSeq += 1;
       slot.first = null;
       slot.lastVerifiedAt = null;
@@ -2860,7 +2913,7 @@ export class ConnectSkillsCoordinator {
       this.purgeReviewsForScope(scope);
       this.scheduler.cancelMatching((task) => task.scope === scope && task.cancellableOnHide);
     }
-    this.sharedStore.invalidateLegacyScopePackages(account, scope);
+    this.sharedStore.invalidateScopePackages(account, scope);
     this.emit();
     if (this.hasVisibleDemandFor(scope)) {
       void this.runFirstPageLoad(options, scope, { force: true });

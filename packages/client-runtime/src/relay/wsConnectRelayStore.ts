@@ -35,7 +35,10 @@ type RelayClient = Pick<ReturnType<typeof createWsConnectAuthClient>, "discover"
 
 export interface WsConnectRelayData {
   readonly capabilities: (refresh?: boolean) => Promise<WsConnectCapabilities>;
-  readonly listMyTeams: (refresh?: boolean) => Promise<WsConnectListMyTeamsResponse>;
+  readonly listMyTeams: (
+    refresh?: boolean,
+    signal?: AbortSignal,
+  ) => Promise<WsConnectListMyTeamsResponse>;
   readonly invalidateDiscovery: () => void;
   readonly refreshTeamAccess: () => Promise<WsConnectListMyTeamsResponse | null>;
 }
@@ -55,6 +58,7 @@ export function createWsConnectRelayStore(
         readonly token: string;
         readonly promise: Promise<WsConnectListMyTeamsResponse>;
         readonly abort: AbortController;
+        waiters: number;
       }
     | undefined;
 
@@ -106,12 +110,62 @@ export function createWsConnectRelayStore(
     return request;
   }
 
-  function loadTeams(token: string, refresh = false): Promise<WsConnectListMyTeamsResponse> {
+  function attachTeamsWaiter(
+    entry: NonNullable<typeof teamsRequest>,
+    signal?: AbortSignal,
+  ): Promise<WsConnectListMyTeamsResponse> {
+    if (!signal) {
+      entry.waiters += 1;
+      return entry.promise;
+    }
+    if (signal.aborted) {
+      return Promise.reject(unavailable());
+    }
+    entry.waiters += 1;
+    return new Promise<WsConnectListMyTeamsResponse>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        entry.waiters -= 1;
+        if (entry.waiters <= 0 && teamsRequest === entry) {
+          teamsRequest = undefined;
+          entry.abort.abort();
+        }
+        reject(unavailable());
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      void entry.promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          entry.waiters -= 1;
+          resolve(value);
+        },
+        (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          entry.waiters -= 1;
+          reject(error);
+        },
+      );
+    });
+  }
+
+  function loadTeams(
+    token: string,
+    refresh = false,
+    signal?: AbortSignal,
+  ): Promise<WsConnectListMyTeamsResponse> {
     const client = readClient();
     const scope = session;
     const current = () => session === scope && readClient() === client && readToken() === token;
-    if (!client || !current()) return Promise.reject(unavailable());
-    if (!refresh && teamsRequest?.token === token) return teamsRequest.promise;
+    if (!client || !current() || signal?.aborted) return Promise.reject(unavailable());
+    if (!refresh && teamsRequest?.token === token) {
+      return attachTeamsWaiter(teamsRequest, signal);
+    }
     if (teamsRequest) invalidateTeams();
     const previous = registry.get(wsConnectMyTeamsAtom);
     if (!refresh && teamsValid && previous.value) return Promise.resolve(previous.value);
@@ -152,8 +206,9 @@ export function createWsConnectRelayStore(
       .finally(() => {
         if (teamsRequest?.promise === promise) teamsRequest = undefined;
       });
-    teamsRequest = { token, promise, abort };
-    return promise;
+    const entry = { token, promise, abort, waiters: 0 };
+    teamsRequest = entry;
+    return attachTeamsWaiter(entry, signal);
   }
 
   function invalidateTeams() {

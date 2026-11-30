@@ -395,9 +395,9 @@ export function createWsConnectSessionController({
             }
             return relayStore.loadCapabilities(refresh);
           },
-          listMyTeams: (refresh) =>
+          listMyTeams: (refresh, signal) =>
             issued === revision
-              ? relayStore.loadTeams(token, refresh)
+              ? relayStore.loadTeams(token, refresh, signal)
               : Promise.reject(new WsConnectRequestError({ status: "unavailable" })),
           invalidateDiscovery: () => {
             if (issued === revision && active?.token === token) relayStore.invalidateDiscovery();
@@ -705,14 +705,16 @@ export function createWsConnectSessionController({
       return refreshSession();
     }
     if (!current) return Promise.resolve(null);
-    if (refreshingTeamAccess?.token === token) return refreshingTeamAccess.request;
     const previous = registry.get(wsConnectMyTeamsAtom).value?.teams ?? [];
     const started = revision;
-    relayStore.invalidateTeams();
     const request = relayStore
-      .loadTeams(token)
+      .loadTeams(token, true)
       .then((result) => {
-        if (revision === started && active?.token === token) {
+        if (
+          revision === started &&
+          active?.token === token &&
+          refreshingTeamAccess?.request === request
+        ) {
           const roles = new Map(
             result.teams
               .filter(({ archivedAt }) => archivedAt === null)
