@@ -510,6 +510,7 @@ describe("RpcSessionFactory", () => {
   it.effect.each([
     { usageLimitSources: true },
     { environmentThemes: true, usageLimitSources: true },
+    { environmentThemes: true, usageLimitSources: true, acceptRemoteComposerStop: true },
   ])("replays usage sources and removal with %j", (options) =>
     Effect.gen(function* () {
       const { factory, sockets } = yield* makeFactory(options);
@@ -541,12 +542,17 @@ describe("RpcSessionFactory", () => {
         yield* publishConfigEvents(socket, [event]);
         expect(yield* Queue.take(observed)).toEqual(event);
         const started = yield* Deferred.make<void>();
-        const replay = yield* session.subscribeServerConfig(options).pipe(
-          Stream.tap(() => Deferred.succeed(started, undefined)),
-          Stream.takeUntil((item) => item.type === "keybindingsUpdated"),
-          Stream.runCollect,
-          Effect.forkChild,
-        );
+        const replay = yield* session
+          .subscribeServerConfig({
+            usageLimitSources: true,
+            ...(options.environmentThemes ? { environmentThemes: true } : {}),
+          })
+          .pipe(
+            Stream.tap(() => Deferred.succeed(started, undefined)),
+            Stream.takeUntil((item) => item.type === "keybindingsUpdated"),
+            Stream.runCollect,
+            Effect.forkChild,
+          );
         yield* Deferred.await(started);
         const marker: ServerConfigStreamEventType = {
           version: 1,

@@ -166,7 +166,7 @@ const fixture = Effect.gen(function* () {
   const register = Effect.fn("ComposerFeedbackTest.register")(function* (
     input: ReturnType<typeof press>,
     owner: AuthenticatedSession,
-    selection: ReadonlyArray<ThreadId> | "cohort_exceeded" = [child],
+    selection: ReadonlyArray<ThreadId> | "cohort_exceeded" | "local_work" = [child],
   ) {
     const operationId = composerStopOperationId(environmentId, input.threadId, input.commandId);
     yield* store.insertOperation({
@@ -181,7 +181,7 @@ const fixture = Effect.gen(function* () {
       canonicalRequestDigest: composerStopDigest([operationId, owner.sessionId]),
       requestedAt: now,
       targets: yield* Effect.forEach(
-        selection === "cohort_exceeded" ? [undefined] : selection,
+        typeof selection === "string" ? [undefined] : selection,
         (childId, ordinal) =>
           encodePayload({
             bootId,
@@ -200,12 +200,12 @@ const fixture = Effect.gen(function* () {
               principal: owner.subject,
             },
             deadlineNanos: String(mono + 20_000_000_000n),
-            ...(childId === undefined
-              ? { composerReason: "cohort_exceeded" as const }
+            ...(typeof selection === "string"
+              ? { composerReason: selection }
               : {
                   target: {
                     environmentId: destination,
-                    threadId: childId,
+                    threadId: childId!,
                     taskId: NodeId.make(`task-${ordinal}`),
                     runId: RunId.make(`run-${ordinal}`),
                     grantFingerprint: composerStopDigest("first-grant"),
@@ -400,42 +400,47 @@ it.effect.each([
   }).pipe(Effect.provide(database)),
 );
 
-it.effect.each(["lease", "enrollment"] as const)("redacts trusted operator feedback on %s", (cut) =>
-  Effect.gen(function* () {
-    const f = yield* fixture;
-    const input = press(cut);
-    const mono = yield* Clock.monotonicTimeNanos;
-    yield* f.register(input, trustedOperator(mono + 2_000_000_000n), twoChildren);
-    const feed = yield* f.observe(input, trustedOperator(mono + 30_000_000_000n));
-    if (cut === "lease") {
-      yield* TestClock.adjust(2_000);
-    } else {
-      yield* Ref.set(f.authorized, false);
-      yield* PubSub.publish(f.enrollments, undefined);
-    }
-    const frames = yield* Fiber.join(feed);
-    assert.deepEqual(frames, [
-      {
-        ...input,
-        version: 1,
-        audience: "trusted-operator",
-        settled: false,
-        presentationState: "pending",
-      },
-      {
+it.effect.each(["lease", "enrollment", "local work"] as const)(
+  "redacts trusted operator feedback on %s",
+  (cut) =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const input = press(cut);
+      const mono = yield* Clock.monotonicTimeNanos;
+      const settled = {
         ...input,
         version: 1,
         audience: "trusted-operator",
         settled: true,
         presentationState: "unverified",
-      },
-    ]);
-  }).pipe(Effect.provide(database)),
+      } as const;
+      if (cut === "local work") {
+        const owner = trustedOperator(mono + 30_000_000_000n);
+        yield* f.register(input, owner, "local_work");
+        assert.deepEqual(yield* f.service.subscribe(input, owner).pipe(Stream.runCollect), [
+          settled,
+        ]);
+        return;
+      }
+      yield* f.register(input, trustedOperator(mono + 2_000_000_000n), twoChildren);
+      const feed = yield* f.observe(input, trustedOperator(mono + 30_000_000_000n));
+      if (cut === "lease") {
+        yield* TestClock.adjust(2_000);
+      } else {
+        yield* Ref.set(f.authorized, false);
+        yield* PubSub.publish(f.enrollments, undefined);
+      }
+      const frames = yield* Fiber.join(feed);
+      assert.deepEqual(frames, [
+        { ...settled, settled: false, presentationState: "pending" },
+        settled,
+      ]);
+    }).pipe(Effect.provide(database)),
 );
 
 type FixtureCase = {
   readonly outcomes?: ReadonlyArray<ThreadTaskOutcomeV1 | "peer_offline">;
-  readonly cohortExceeded?: true;
+  readonly summary?: "cohort_exceeded" | "local_work";
   readonly accessLost?: true;
   readonly teamHost?: true;
 };
@@ -452,7 +457,8 @@ const fixtureCases: Record<FixtureEntry, FixtureCase> = {
   already_ended: { outcomes: [{ state: "ended" }] },
   peer_offline: { outcomes: ["peer_offline"] },
   peer_unsupported: { outcomes: [{ state: "unsupported", reason: "peer_unsupported" }] },
-  cohort_exceeded: { cohortExceeded: true },
+  cohort_exceeded: { summary: "cohort_exceeded" },
+  local_work: { summary: "local_work" },
   unverified: { outcomes: [REMOTE_COMPOSER_STOP_UNVERIFIED] },
   mixed: {
     outcomes: [
@@ -473,16 +479,12 @@ it.effect.each(Object.keys(fixtureCases) as FixtureEntry[])(
   "emits the frozen composer feedback fixture for %s",
   (key) =>
     Effect.gen(function* () {
-      const { outcomes = [], cohortExceeded, accessLost, teamHost } = fixtureCases[key];
+      const { outcomes = [], summary, accessLost, teamHost } = fixtureCases[key];
       const f = yield* fixture;
       const input = press("guarded-press");
       const mono = yield* Clock.monotonicTimeNanos;
       const owner = teamHost ? trustedOperator(mono + 30_000_000_000n) : first;
-      yield* f.register(
-        input,
-        owner,
-        cohortExceeded ? "cohort_exceeded" : outcomes.length > 1 ? twoChildren : [child],
-      );
+      yield* f.register(input, owner, summary ?? (outcomes.length > 1 ? twoChildren : [child]));
       for (const outcome of outcomes) {
         const { target } = Option.getOrThrow(
           yield* f.store.claimNextTarget({ workerId: "fixture" }),

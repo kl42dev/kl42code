@@ -72,6 +72,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeShell
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeThread
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks
+  | typeof ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop
   | typeof WS_METHODS.peerLinksSubscribeThread
   | typeof WS_METHODS.peerLinksSubscribeThreadTasks
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput
@@ -259,7 +260,7 @@ const authorizeRequest = Effect.fn("EnvironmentRpc.authorize")(function* (
 
 export const requestInSession = Effect.fn("EnvironmentRpc.request")(function* <
   TTag extends EnvironmentUnaryRpcTag,
->(session: RpcSession, tag: TTag, input: EnvironmentRpcInput<TTag>) {
+>(session: RpcSession, tag: TTag, input: EnvironmentRpcInput<TTag>, onRequest?: () => void) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   yield* Effect.annotateCurrentSpan({
     "environment.id": supervisor.target.environmentId,
@@ -275,6 +276,7 @@ export const requestInSession = Effect.fn("EnvironmentRpc.request")(function* <
     environmentLabel: supervisor.target.label,
     method: tag,
   });
+  onRequest?.();
   return yield* method(input).pipe(Effect.ensuring(completeObservation));
 });
 

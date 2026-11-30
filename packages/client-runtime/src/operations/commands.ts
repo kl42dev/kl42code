@@ -8,6 +8,7 @@ import {
   CheckpointScopeId,
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2CheckpointUnavailableError,
+  ThreadTasksError,
   WS_METHODS,
   type ChatAttachment,
   MessageId,
@@ -27,6 +28,10 @@ import {
   type RuntimeMode,
   type RuntimeRequestId,
   type ThreadId,
+  type EnvironmentId,
+  type ScopedThreadRef,
+  type DispatchGuardedRemoteComposerStopInput,
+  type RemoteComposerStopFeedbackV1,
   type ThreadEnvMode,
   type UploadChatAttachment,
   type GuestMessageId,
@@ -35,19 +40,36 @@ import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2Pend
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import type { Atom, AtomRegistry } from "effect/reactivity";
+import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
   EnvironmentRpcUnavailableError,
+  currentSession,
   getInitialServerConfig,
   isRpcClientError,
   request,
+  requestInSession,
+  subscribeInSession,
 } from "../rpc/client.ts";
+import type { RpcSession } from "../rpc/session.ts";
+import { runStreamInEnvironment } from "../state/environmentStreams.ts";
+import {
+  createEnvironmentRpcCommand,
+  provideAtomRuntime,
+  provideSessionRpcPermissionGuard,
+  runAtomCommand,
+  type AtomCommand,
+} from "../state/runtime.ts";
+import { createEnvironmentSessionAtoms } from "../state/session.ts";
 import { repositoryCheckpointScopeIds } from "../state/threadRepositories.ts";
 import {
   classifyComposerDeliveryCommand,
@@ -1022,6 +1044,156 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     input.onApprovalWaiting,
   );
 });
+
+const guardedStopMethod = ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop;
+const isThreadTasksError = Schema.is(ThreadTasksError);
+type GuardedStopCommand = DispatchGuardedRemoteComposerStopInput & {
+  readonly session: RpcSession;
+  readonly onRequest?: () => void;
+};
+
+export const dispatchGuardedComposerStop = Effect.fn(
+  "EnvironmentCommands.dispatchGuardedComposerStop",
+)(function* ({ session, onRequest, ...command }: GuardedStopCommand) {
+  if ((yield* currentSession()) !== session) return yield* Effect.interrupt;
+  return yield* requestInSession(session, guardedStopMethod, command, onRequest);
+});
+
+export function isUnsupportedGuardedStop(cause: Cause.Cause<unknown>): boolean {
+  const unknown = `Unknown request tag: ${guardedStopMethod}`;
+  const isUnknown = (error: unknown) =>
+    error === unknown || (error instanceof Error && error.message === unknown);
+  return cause.reasons.some((reason) => {
+    if (reason._tag === "Die") return isUnknown(reason.defect);
+    if (reason._tag !== "Fail") return false;
+    const error = reason.error;
+    if (isRpcClientError(error) && error.reason._tag === "RpcClientDefect") {
+      return isUnknown(error.reason.cause) || error.reason.message === unknown;
+    }
+    return isThreadTasksError(error) && error.reason === "unsupported";
+  });
+}
+
+export type ComposerStopDispatchOutcome = "accepted" | "uncertain" | "unsupported" | "unverified";
+
+export type ComposerStopRpc<C, Legacy> = {
+  readonly now: () => number;
+  readonly commandId: () => Promise<CommandId>;
+  readonly guarded: (session: C, id: CommandId) => Promise<ComposerStopDispatchOutcome>;
+  readonly legacy: (runId: RunId | undefined) => Promise<Legacy>;
+  readonly feedback: (
+    session: C,
+    id: CommandId,
+    receive: (frame: RemoteComposerStopFeedbackV1) => boolean,
+    signal: AbortSignal,
+  ) => Promise<void>;
+};
+
+export type ComposerInterruptTurn<A, E> = AtomCommand<
+  { readonly environmentId: EnvironmentId; readonly input: InterruptThreadTurnInput },
+  A,
+  E
+>;
+
+export function createComposerStopCommands<R, E, Legacy, LegacyError>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry | SecureRandom.SecureRandom | R, E>,
+  interruptTurn: ComposerInterruptTurn<Legacy, LegacyError>,
+) {
+  const sessionAtoms = createEnvironmentSessionAtoms(runtime);
+  const guarded = createEnvironmentRpcCommand(runtime, {
+    tag: guardedStopMethod,
+    label: "composer-stop:dispatch-guarded",
+    execute: dispatchGuardedComposerStop,
+  });
+
+  return {
+    permissionAtom: guarded.permissionAtom,
+    bind(registry: AtomRegistry.AtomRegistry, { environmentId, threadId }: ScopedThreadRef) {
+      const provide = provideAtomRuntime(registry, runtime);
+      const authorize = provideSessionRpcPermissionGuard(registry, sessionAtoms.sessionStateAtom);
+      return {
+        now: () => Number(Effect.runSync(Clock.monotonicTimeNanos) / 1_000_000n),
+        commandId: () =>
+          Effect.runPromise(
+            provide(
+              SecureRandom.SecureRandom.use((random) => random.uuidV4()).pipe(
+                Effect.map(CommandId.make),
+              ),
+            ),
+          ),
+        legacy: (runId: RunId | undefined) =>
+          runAtomCommand(
+            registry,
+            interruptTurn,
+            {
+              environmentId,
+              input: { threadId, ...(runId === undefined ? {} : { runId }) },
+            },
+            { reportFailure: false },
+          ),
+        guarded: async (
+          session: RpcSession,
+          commandId: CommandId,
+        ): Promise<ComposerStopDispatchOutcome> => {
+          let started = false;
+          const result = await runAtomCommand(
+            registry,
+            guarded,
+            {
+              environmentId,
+              input: {
+                type: "thread.stop",
+                remoteStopMode: "guarded",
+                threadId,
+                commandId,
+                session,
+                onRequest: () => {
+                  started = true;
+                },
+              },
+            },
+            { reportFailure: false, reportDefect: false },
+          );
+          if (result._tag === "Success") return "accepted";
+          if (isUnsupportedGuardedStop(result.cause)) return "unsupported";
+          const lostReply =
+            Cause.hasInterruptsOnly(result.cause) ||
+            result.cause.reasons.some(
+              (reason) =>
+                reason._tag === "Fail" &&
+                (isRpcClientError(reason.error) || Cause.isTimeoutError(reason.error)),
+            );
+          return started && lostReply ? "uncertain" : "unverified";
+        },
+        feedback: async (
+          session: RpcSession,
+          commandId: CommandId,
+          receive: (frame: RemoteComposerStopFeedbackV1) => boolean,
+          signal: AbortSignal,
+        ) => {
+          await Effect.runPromiseExit(
+            provide(
+              authorize(
+                runStreamInEnvironment(
+                  environmentId,
+                  subscribeInSession(
+                    session,
+                    ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop,
+                    {
+                      threadId,
+                      commandId,
+                    },
+                  ),
+                ).pipe(Stream.map(receive), Stream.takeUntil(Boolean), Stream.runDrain),
+              ),
+            ),
+            { signal },
+          );
+        },
+      };
+    },
+  };
+}
 
 export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThreadTurn")(function* (
   input: InterruptThreadTurnInput,

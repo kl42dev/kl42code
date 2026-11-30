@@ -29,13 +29,22 @@ import type { RpcSession } from "../rpc/session.ts";
 import { createEnvironmentSessionAtoms } from "./session.ts";
 
 const applyTasks = ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction;
+const guardedStop = ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop;
 const hasTaskSelection = Schema.is(Schema.Struct({ selection: ThreadTaskSelectionV1 }));
 
 function taskClass(input: unknown): ThreadTaskPermissionClass | null {
   return hasTaskSelection(input) ? threadTaskPermissionClass(input.selection) : null;
 }
 
-function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>) {
+function makeThreadWorkPermissions<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
+  method: typeof applyTasks | typeof guardedStop,
+) {
+  const taskAction = method === applyTasks;
+  const allows = (audience: ThreadTaskAudience, action: ThreadTaskPermissionClass | null) =>
+    taskAction
+      ? action !== null && resolveThreadTaskPermission(audience, action) !== null
+      : audience === "ordinary" || audience === "trusted-operator";
   const sessions = createEnvironmentSessionAtoms(runtime);
   const connections = Atom.family((environmentId: EnvironmentId) =>
     runtime.atom(
@@ -64,8 +73,9 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
       if (Option.isNone(socket) || Option.isNone(route)) return Effect.succeed(null);
 
       const currentSocket = socket.value;
-      const checkSupport = (audience: ThreadTaskAudience) =>
-        supportedSocket === currentSocket
+      const taskCapability = (audience: ThreadTaskAudience) => {
+        if (!taskAction) return Effect.succeed(audience);
+        return supportedSocket === currentSocket
           ? Effect.succeed(supportedActions ? audience : null)
           : currentSocket.initialConfig.pipe(
               Effect.map((config) => {
@@ -75,6 +85,7 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
               }),
               Effect.orElseSucceed(() => null),
             );
+      };
 
       if (route.value.target._tag === "TeamHostConnectionTarget") {
         const lease = route.value.httpAuthorization;
@@ -82,7 +93,7 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
           lease?._tag === "TeamHost" ? teamHostProfileForPermissions(lease.permissions) : undefined;
         return profile === "trusted-operator" && lease?._tag === "TeamHost"
           ? lease.valid.pipe(
-              Effect.andThen(checkSupport(profile)),
+              Effect.andThen(taskCapability(profile)),
               Effect.orElseSucceed(() => null),
             )
           : Effect.succeed(null);
@@ -90,6 +101,7 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
 
       const result = get(sessions.socketSessionStateAtom(environmentId));
       if (result._tag === "Initial") return Effect.never;
+      if (!taskAction && result._tag === "Failure") return Effect.succeed(null);
       const checked = AsyncResult.getOrElse(result, () => null);
       if (checked === null) return Effect.succeed(null);
       if (checked.socket !== currentSocket) {
@@ -98,26 +110,26 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
       if ("rejection" in checked) return Effect.succeed(null);
       const { session } = checked;
       return sessionGrantsScope(session, AuthOrchestrationOperateScope)
-        ? checkSupport(session.teamHost?.profile ?? "ordinary")
+        ? taskCapability(session.teamHost?.profile ?? "ordinary")
         : Effect.succeed(null);
     });
   });
   const atoms = Atom.family((environmentId: EnvironmentId | null) =>
     Atom.family((action: ThreadTaskPermissionClass | null) =>
       Atom.make((get) => {
-        if (environmentId === null || action === null) return false;
+        if (environmentId === null || (taskAction && action === null)) return false;
         const access = get(authority(environmentId));
         return (
           access._tag === "Success" &&
           !access.waiting &&
           access.value !== null &&
-          resolveThreadTaskPermission(access.value, action) !== null
+          allows(access.value, action)
         );
       }),
     ),
   );
   return {
-    requiredScopes: (input?: unknown) => clientRpcRequiredScopes(applyTasks, input),
+    requiredScopes: (input?: unknown) => clientRpcRequiredScopes(method, input),
     permissionAtom: (environmentId: EnvironmentId | null, input?: unknown) =>
       atoms(environmentId)(taskClass(input)),
     authorize: (
@@ -129,7 +141,7 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
         Effect.gen(function* () {
           const action = taskClass(input);
           const atom = authority(environmentId);
-          if (action !== null) {
+          if (!taskAction || action !== null) {
             yield* AtomRegistry.mount(registry, atom);
             const access = yield* AtomRegistry.getResult(registry, atom, {
               suspendOnWaiting: true,
@@ -137,13 +149,10 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
               Effect.timeoutOption(6_000),
               Effect.orElseSucceed(() => Option.none()),
             );
-            if (
-              Option.isSome(access) &&
-              access.value !== null &&
-              resolveThreadTaskPermission(access.value, action) !== null
-            )
+            if (Option.isSome(access) && access.value !== null && allows(access.value, action))
               return;
           }
+          if (!taskAction) return yield* scopeRequiredError(AuthOrchestrationOperateScope);
           return yield* new EnvironmentAuthorizationError({
             ...authScopeRequiredResponse(AuthOrchestrationOperateScope),
             message: "This connection does not allow the selected Tasks action.",
@@ -157,7 +166,8 @@ function makeCommandPermissions<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
   method: string,
 ) {
-  if (method === applyTasks) return makeTaskPermissions(runtime);
+  if (method === applyTasks || method === guardedStop)
+    return makeThreadWorkPermissions(runtime, method);
   const sessions = createEnvironmentSessionAtoms(runtime);
   const requiredScopes = (input?: unknown) => clientRpcRequiredScopes(method, input);
   const atomsByEnvironment = Atom.family((environmentId: EnvironmentId | null) =>

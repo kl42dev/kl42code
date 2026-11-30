@@ -370,7 +370,7 @@ export const ComposerStopTargetPayload = Schema.Struct({
   bootId: Schema.String,
   deadlineNanos: Schema.String.check(Schema.isPattern(/^\d{1,24}$/)),
   composerReason: Schema.optionalKey(
-    Schema.Literals(["cohort_exceeded", "peer_offline", "access_lost"]),
+    Schema.Literals(["cohort_exceeded", "local_work", "peer_offline", "access_lost"]),
   ),
   target: Schema.optionalKey(
     Schema.Struct({

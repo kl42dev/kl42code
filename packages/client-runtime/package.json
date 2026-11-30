@@ -499,6 +499,11 @@
       "types": "./src/state/composerDispatch.ts",
       "default": "./src/state/composerDispatch.ts"
     },
+    "./state/remote-composer-stop": {
+      "types": "./src/state/remoteComposerStop.ts",
+      "default": "./src/state/remoteComposerStop.ts"
+    },
+    "./state/remote-composer-stop.fixture.json": "./src/state/remoteComposerStop.fixture.json",
     "./state/context-window": {
       "types": "./src/state/contextWindow.ts",
       "default": "./src/state/contextWindow.ts"
