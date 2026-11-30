@@ -1,7 +1,6 @@
 import type {
   SkillsDetail,
-  SkillsManagerAdapter,
-  SkillsManagerSnapshot,
+  SkillsDetailOperation,
 } from "@t3tools/client-runtime/state/skillsManager";
 import {
   describeThreadInstruction,
@@ -10,17 +9,16 @@ import {
   keyedThreadInstructions,
   summarizeThreadInstructions,
 } from "@t3tools/client-runtime/thread-instructions";
-import { useGT, useLocale, useMessages } from "gt-react";
+import { msg, useGT, useLocale, useMessages } from "gt-react";
 import { useId } from "react";
 
 import { formatProviderDriverKindLabel } from "../../providerModels";
-import { Button } from "../ui/button";
 import {
   SkillsConnectDetail,
   SkillsConnectPackages,
   SkillsRelayReview,
 } from "./SkillsConnectDetails";
-import { isInstructionsError, useSkillsReason } from "./SkillsFeedback";
+import { SkillsAction, useSkillsFeedback, useSkillsReason } from "./SkillsFeedback";
 import { SkillsInventoryDetail } from "./SkillsFiles";
 import {
   SkillsCheckoutDetail,
@@ -35,10 +33,12 @@ function revealDetail(panel: HTMLElement | null) {
   panel?.scrollIntoView({ block: "nearest" });
 }
 
-function detailKey(detail: SkillsDetail | null) {
-  switch (detail?.kind) {
+function detailKey(detail: SkillsDetail) {
+  switch (detail.kind) {
     case "inventory":
-      return detail.row.id;
+      return JSON.stringify(["inventory", detail.copyIdentity.copyId]);
+    case "error":
+      return JSON.stringify(["error", detail.operation]);
     case "connect":
       return JSON.stringify([detail.row.id, detail.action?.source.scope]);
     case "pins":
@@ -53,16 +53,21 @@ function detailKey(detail: SkillsDetail | null) {
     case "publish":
       return JSON.stringify([detail.kind, detail.review.reviewId]);
     default:
-      return detail?.kind ?? "package";
+      return detail.kind;
   }
 }
 
-export function SkillsDetailPanel({ adapter, snapshot }: SkillsViewProps) {
+interface DetailProps extends SkillsViewProps {
+  readonly onOpenFile?: ((path: string) => void) | undefined;
+}
+
+export function SkillsDetailPanel({ adapter, snapshot, onOpenFile }: DetailProps) {
   const gt = useGT();
+  const reason = useSkillsReason();
   const titleId = useId();
-  const { detail, packageTools } = snapshot;
-  if (!detail && !packageTools) return null;
-  const tools = packageTools && (detail === null || detail.kind === "package");
+  const { controls, detail, detailStatus, toolsTarget } = snapshot;
+  if (!detail) return null;
+  const tools = detail.kind === "package" ? toolsTarget : null;
   return (
     <section
       key={detailKey(detail)}
@@ -71,63 +76,70 @@ export function SkillsDetailPanel({ adapter, snapshot }: SkillsViewProps) {
       aria-labelledby={titleId}
       className="min-w-0 space-y-3 rounded-xl border border-border p-3"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-start justify-between gap-2">
         <h2 id={titleId} className="font-semibold">
           {tools ? gt("Package tools") : gt("Skill details")}
         </h2>
-        <Button
-          size="xs"
-          variant="ghost"
-          onClick={tools ? adapter.closePackageTools : adapter.closeDetail}
-        >
-          {tools ? gt("Close Package tools") : gt("Close details")}
-        </Button>
+        {tools ? (
+          <SkillsAction
+            capability={controls.closePackageTools}
+            size="xs"
+            variant="ghost"
+            onClick={adapter.closePackageTools}
+          >
+            {gt("Close Package tools")}
+          </SkillsAction>
+        ) : (
+          <SkillsAction
+            capability={controls.closeDetail}
+            size="xs"
+            variant="ghost"
+            onClick={adapter.closeDetail}
+          >
+            {gt("Close details")}
+          </SkillsAction>
+        )}
       </div>
-      {detail ? (
-        <Detail detail={detail} adapter={adapter} snapshot={snapshot} />
-      ) : snapshot.tab === "connect" ? (
-        <SkillsConnectPackages adapter={adapter} snapshot={snapshot} />
-      ) : (
-        <SkillsLocalPackageTools adapter={adapter} snapshot={snapshot} />
-      )}
+      {detailStatus ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          {reason(detailStatus)}
+        </p>
+      ) : null}
+      <Detail detail={detail} adapter={adapter} snapshot={snapshot} onOpenFile={onOpenFile} />
     </section>
   );
 }
+
+const operationLabels = {
+  row: null,
+  pins: msg("Harness pins"),
+  instructions: msg("T3 instructions"),
+  checkout: msg("Inspect checkout pin"),
+  pull: msg("Review pull"),
+  publish: msg("Review publish"),
+} satisfies Record<SkillsDetailOperation["kind"], string | null>;
 
 function Detail({
   detail,
   adapter,
   snapshot,
-}: {
-  readonly detail: SkillsDetail;
-  readonly adapter: SkillsManagerAdapter;
-  readonly snapshot: SkillsManagerSnapshot;
-}) {
+  onOpenFile,
+}: DetailProps & { readonly detail: SkillsDetail }) {
   const gt = useGT();
-  const reason = useSkillsReason();
   switch (detail.kind) {
     case "loading":
       return <p role="status">{gt("Loading skill details…")}</p>;
     case "error":
-      return (
-        <>
-          <p role="alert" className="text-sm wrap-anywhere text-destructive">
-            {reason(detail.reason)}
-          </p>
-          {isInstructionsError(detail.reason) ? (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!snapshot.permissions.readThreadInstructions}
-              onClick={() => void adapter.openInstructions()}
-            >
-              {gt("Retry")}
-            </Button>
-          ) : null}
-        </>
-      );
+      return <SkillsDetailError detail={detail} adapter={adapter} snapshot={snapshot} />;
     case "inventory":
-      return <SkillsInventoryDetail detail={detail} adapter={adapter} snapshot={snapshot} />;
+      return (
+        <SkillsInventoryDetail
+          detail={detail}
+          adapter={adapter}
+          snapshot={snapshot}
+          onOpenFile={onOpenFile}
+        />
+      );
     case "pins":
       return <SkillsPins detail={detail} adapter={adapter} snapshot={snapshot} />;
     case "connect":
@@ -138,16 +150,47 @@ function Detail({
       return <SkillsLocalDetail detail={detail} adapter={adapter} snapshot={snapshot} />;
     case "checkout":
       return <SkillsCheckoutDetail detail={detail} adapter={adapter} snapshot={snapshot} />;
-    case "package":
-      return detail.target.kind === "local" ? (
-        <SkillsLocalPackageTools detail={detail} adapter={adapter} snapshot={snapshot} />
+    case "package": {
+      const tools = snapshot.toolsTarget;
+      if (!tools) return null;
+      return tools.kind === "local" ? (
+        <SkillsLocalPackageTools target={tools} adapter={adapter} snapshot={snapshot} />
       ) : (
-        <SkillsConnectPackages detail={detail} adapter={adapter} snapshot={snapshot} />
+        <SkillsConnectPackages
+          target={tools}
+          detail={detail}
+          adapter={adapter}
+          snapshot={snapshot}
+        />
       );
+    }
     case "pull":
     case "publish":
       return <SkillsRelayReview detail={detail} adapter={adapter} snapshot={snapshot} />;
   }
+}
+
+function SkillsDetailError({ detail, adapter, snapshot }: SkillsDetailProps<"error">) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const reason = useSkillsReason();
+  const feedback = useSkillsFeedback();
+  const operation = operationLabels[detail.operation.kind];
+  return (
+    <>
+      {operation ? <h3 className="font-medium">{resolve(operation)}</h3> : null}
+      <p role="alert" className="text-sm wrap-anywhere text-destructive">
+        {reason(detail.reason)}
+      </p>
+      <SkillsAction
+        capability={snapshot.controls.retryDetail}
+        size="xs"
+        onClick={() => void adapter.retryDetail().then(feedback)}
+      >
+        {gt("Retry")}
+      </SkillsAction>
+    </>
+  );
 }
 
 function SkillsInstructionsDetail({
@@ -160,18 +203,18 @@ function SkillsInstructionsDetail({
   const locale = useLocale();
   const { driver, source, sections } = detail.value;
   const total = summarizeThreadInstructions(sections);
+  const feedback = useSkillsFeedback();
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-medium">{gt("T3 instructions")}</h3>
-        <Button
+        <SkillsAction
           size="xs"
-          variant="outline"
-          disabled={snapshot.busy || !snapshot.permissions.readThreadInstructions}
-          onClick={() => void adapter.openInstructions()}
+          capability={snapshot.controls.openInstructions}
+          onClick={() => void adapter.openInstructions().then(feedback)}
         >
           {gt("Refresh")}
-        </Button>
+        </SkillsAction>
       </div>
       <p className="text-sm wrap-anywhere text-muted-foreground">
         {formatProviderDriverKindLabel(driver)} ·{" "}

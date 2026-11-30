@@ -45,7 +45,7 @@ vi.mock("../skills/SkillsManager", () => ({
 it.each([
   { query: "", label: "All projects", thread: null, project: onlyMember.id },
   { query: "?thread=saved", label: "Thread · saved", thread: "saved", project: onlyMember.id },
-  { query: "?draftProject=draft", label: "Project · draft", thread: null, project: "draft" },
+  { query: "?draftProject=draft", label: null, thread: null, project: "draft" },
 ])("launches the concrete Skills target for $query", async ({ query, label, thread, project }) => {
   launch.mockClear();
   const root = createRootRoute();
@@ -65,7 +65,7 @@ it.each([
   // This route tree provides the Skills-specific search context.
   await using screen = await render(<RouterProvider router={router} />, { router: false });
   await expect.element(screen.getByText("Skills view")).toBeVisible();
-  expect(screen.container.textContent).toContain(label);
+  if (label) expect(screen.container.textContent).toContain(label);
   if (query) expect(screen.container.textContent).not.toContain("All projects");
   const target = launch.mock.lastCall?.[0] as SkillsTarget;
   expect(target.groupProjectIds).toBeUndefined();

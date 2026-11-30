@@ -1,13 +1,16 @@
-import type { SkillsSourceView } from "@t3tools/client-runtime/state/skillsManager";
+import type {
+  SkillsManagerSource,
+  SkillsManagerSnapshot,
+} from "@t3tools/client-runtime/state/skillsManager";
 import { LibraryPackageId } from "@t3tools/contracts/library";
 import * as Schema from "effect/Schema";
 import { msg, useGT, useMessages } from "gt-react";
+import { useId } from "react";
 
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { Input } from "../ui/input";
-import { useSkillsReason } from "./SkillsFeedback";
+import { SkillsAction, SkillsDisabledReason, useSkillsReason } from "./SkillsFeedback";
 import type { SkillsViewProps } from "./useSkillsManager";
 
 const sourceStatus = {
@@ -18,7 +21,7 @@ const sourceStatus = {
   error: msg("Request failed"),
   denied: msg("Access denied"),
   unavailable: msg("Unavailable"),
-} satisfies Record<SkillsSourceView["status"], string>;
+} satisfies Record<SkillsManagerSource["status"], string>;
 
 const instanceStatus = {
   held: msg("Held"),
@@ -32,7 +35,7 @@ const isPackageId = Schema.is(LibraryPackageId);
 
 export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
   const gt = useGT();
-  const m = useMessages();
+  const resolve = useMessages();
   const reason = useSkillsReason();
   return (
     <section aria-label={gt("Skill sources")} className="min-w-0 space-y-3">
@@ -47,20 +50,12 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
                 : source.id === "private"
                   ? gt("Personal")
                   : source.label;
-          const hasRelatedResults =
-            snapshot.query.trim() !== "" ||
-            (snapshot.tab === "library"
-              ? source.id === "local"
-              : snapshot.tab === "connect"
-                ? source.id !== "inventory" && source.id !== "local"
-                : source.id === "inventory");
-          const pageAvailable = source.hasMore || progress?.reason === "indexing";
           return (
-            <li key={source.id} className="min-w-0 space-y-1 rounded-lg border border-border p-2.5">
+            <li key={source.id} className="min-w-0 space-y-2 rounded-lg border border-border p-2.5">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm">
                 <span className="font-medium wrap-anywhere">{name}</span>
                 <Badge size="sm" variant={source.status === "denied" ? "warning" : "secondary"}>
-                  {m(sourceStatus[source.status])}
+                  {resolve(sourceStatus[source.status])}
                 </Badge>
                 {source.stale ? (
                   <Badge size="sm" variant="warning">
@@ -83,7 +78,7 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
                     key={instance.instanceId}
                     className="text-xs wrap-anywhere text-muted-foreground"
                   >
-                    {instance.instanceId} · {m(instanceStatus[instance.status])}
+                    {instance.instanceId} · {resolve(instanceStatus[instance.status])}
                   </p>
                 ))}
               {progress?.inventory?.instancesTruncated ? (
@@ -94,31 +89,20 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
               {progress?.mode === "packages" ? (
                 <p className="text-xs text-muted-foreground">{gt("Package summaries only")}</p>
               ) : null}
-              <div className="flex flex-wrap gap-1">
-                {source.status === "error" ||
-                source.status === "denied" ||
-                source.stale ||
-                progress?.reason === "admission-refused" ? (
-                  <Button
+              <div className="flex flex-wrap items-start gap-2">
+                <SkillsAction
+                  size="xs"
+                  capability={source.retry}
+                  label={gt("Retry {source}", { source: name })}
+                  onClick={() => adapter.retry(source.id)}
+                >
+                  {gt("Retry")}
+                </SkillsAction>
+                {source.active ? (
+                  <SkillsAction
                     size="xs"
-                    variant="outline"
-                    aria-label={gt("Retry {source}", { source: name })}
-                    onClick={() => adapter.retry(source.id)}
-                  >
-                    {gt("Retry")}
-                  </Button>
-                ) : null}
-                {hasRelatedResults && pageAvailable ? (
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={
-                      source.status === "loading" ||
-                      source.status === "error" ||
-                      source.status === "denied" ||
-                      source.status === "unavailable"
-                    }
-                    aria-label={
+                    capability={source.continuation}
+                    label={
                       progress?.reason === "indexing"
                         ? gt("Continue search")
                         : gt("Load more from {source}", { source: name })
@@ -126,50 +110,15 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
                     onClick={() => adapter.loadMore(source.id)}
                   >
                     {progress?.reason === "indexing" ? gt("Continue search") : gt("Load more")}
-                  </Button>
+                  </SkillsAction>
                 ) : null}
               </div>
             </li>
           );
         })}
       </ul>
-      {snapshot.sourceProgress.local?.reason === "index-too-large" ||
-      snapshot.localPackageFilter ? (
-        <form
-          key={snapshot.localPackageFilter}
-          className="flex flex-wrap items-center gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const id = new FormData(event.currentTarget).get("packageId")?.toString().trim();
-            if (isPackageId(id)) {
-              adapter.setLocalPackageFilter(id);
-            } else {
-              const input = event.currentTarget.querySelector("input");
-              input?.setCustomValidity(gt("Enter a valid package ID."));
-              input?.reportValidity();
-            }
-          }}
-        >
-          <div className="min-w-0 flex-1 basis-48">
-            <Input
-              name="packageId"
-              size="sm"
-              required
-              aria-label={gt("Exact package ID")}
-              placeholder={gt("Exact package ID")}
-              defaultValue={snapshot.localPackageFilter ?? ""}
-              onChange={(event) => event.currentTarget.setCustomValidity("")}
-            />
-          </div>
-          <Button type="submit" size="sm" variant="outline">
-            {gt("Filter")}
-          </Button>
-          {snapshot.localPackageFilter ? (
-            <Button size="sm" variant="ghost" onClick={() => adapter.setLocalPackageFilter(null)}>
-              {gt("Clear filter")}
-            </Button>
-          ) : null}
-        </form>
+      {snapshot.tab === "library" || snapshot.localPackageFilter || snapshot.query ? (
+        <LocalFilter key={snapshot.localPackageFilter} adapter={adapter} snapshot={snapshot} />
       ) : null}
       {snapshot.tab === "connect" || snapshot.query ? (
         <ConnectTeamFilter adapter={adapter} snapshot={snapshot} />
@@ -178,44 +127,115 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
   );
 }
 
+function LocalFilter({ adapter, snapshot }: SkillsViewProps) {
+  const gt = useGT();
+  const capability = snapshot.controls.setLocalPackageFilter;
+  const reasonId = useId();
+  return (
+    <form
+      className="flex flex-wrap items-start gap-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!capability.enabled) return;
+        const input = event.currentTarget.elements.namedItem("packageId");
+        if (!(input instanceof HTMLInputElement)) return;
+        const id = input.value.trim();
+        if (isPackageId(id)) adapter.setLocalPackageFilter(id);
+        else {
+          input.setCustomValidity(gt("Enter a valid package ID."));
+          input.reportValidity();
+        }
+      }}
+    >
+      <div className="min-w-0 flex-1 basis-48">
+        <Input
+          name="packageId"
+          size="sm"
+          required
+          readOnly={!capability.enabled}
+          aria-label={gt("Exact package ID")}
+          aria-describedby={capability.enabled ? undefined : reasonId}
+          placeholder={gt("Exact package ID")}
+          defaultValue={snapshot.localPackageFilter ?? ""}
+          onChange={(event) => event.currentTarget.setCustomValidity("")}
+        />
+      </div>
+      <div id={reasonId}>
+        <SkillsAction type="submit" capability={capability}>
+          {gt("Filter")}
+        </SkillsAction>
+      </div>
+      {snapshot.localPackageFilter ? (
+        <SkillsAction
+          variant="ghost"
+          capability={capability}
+          onClick={() => adapter.setLocalPackageFilter(null)}
+        >
+          {gt("Clear filter")}
+        </SkillsAction>
+      ) : null}
+    </form>
+  );
+}
+
 function ConnectTeamFilter({ adapter, snapshot }: SkillsViewProps) {
   const gt = useGT();
-  const teams = snapshot.teams.filter((team) => team.ref.scope !== "private");
-  if (teams.length === 0 && snapshot.teamsStatus !== "error") return null;
   return (
-    <fieldset className="min-w-0 space-y-1">
+    <fieldset className="min-w-0 space-y-2">
       <legend className="text-sm font-medium">{gt("Search teams")}</legend>
       <p className="text-xs text-muted-foreground">
         {gt(
           "Search includes Personal and up to four selected teams. Selecting another replaces the oldest choice.",
         )}
       </p>
-      <div className="flex flex-wrap items-center gap-3">
-        {teams.map((team) => {
-          const scope = team.ref.scope;
-          const checked = snapshot.teamScopes.includes(scope);
-          return (
-            <label key={scope} className="flex min-w-0 items-center gap-2 text-sm wrap-anywhere">
-              <Checkbox
-                checked={checked}
-                onCheckedChange={(next) =>
-                  adapter.setTeamScopes(
-                    next
-                      ? [...snapshot.teamScopes, scope]
-                      : snapshot.teamScopes.filter((entry) => entry !== scope),
-                  )
-                }
-              />
-              {team.displayName}
-            </label>
-          );
-        })}
-        {snapshot.teamsStatus === "error" ? (
-          <Button size="xs" variant="outline" onClick={adapter.retryTeams}>
-            {gt("Retry teams")}
-          </Button>
-        ) : null}
+      <div className="flex flex-wrap items-start gap-3">
+        {snapshot.teams.map((team) =>
+          team.ref.scope === "private" ? null : (
+            <TeamChoice key={team.ref.scope} team={team} adapter={adapter} />
+          ),
+        )}
+        <SkillsAction
+          size="xs"
+          capability={snapshot.controls.retryTeams}
+          onClick={adapter.retryTeams}
+        >
+          {gt("Retry teams")}
+        </SkillsAction>
       </div>
     </fieldset>
+  );
+}
+
+function TeamChoice({
+  adapter,
+  team,
+}: {
+  readonly adapter: SkillsViewProps["adapter"];
+  readonly team: SkillsManagerSnapshot["teams"][number];
+}) {
+  const gt = useGT();
+  const reasonId = useId();
+  return (
+    <div className="space-y-1">
+      <label className="flex min-w-0 items-center gap-2 text-sm wrap-anywhere">
+        <Checkbox
+          checked={team.selected}
+          disabled={!team.select.enabled}
+          aria-describedby={team.select.enabled ? undefined : reasonId}
+          onCheckedChange={(selected) => adapter.setTeamScope(team.ref.scope, selected)}
+        />
+        {team.displayName}
+      </label>
+      <SkillsDisabledReason id={reasonId} capability={team.select} />
+      <SkillsAction
+        size="xs"
+        opensDetail
+        capability={team.tools}
+        label={gt("Package tools for {source}", { source: team.displayName })}
+        onClick={() => adapter.openConnectTools(team.ref.scope)}
+      >
+        {gt("Package tools")}
+      </SkillsAction>
+    </div>
   );
 }

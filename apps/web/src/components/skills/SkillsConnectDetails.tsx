@@ -1,123 +1,149 @@
+import type { ConnectSkillsScopeRef } from "@t3tools/client-runtime/state/connectRegistry";
 import type {
-  ConnectSkillsActionRef,
-  ConnectSkillsScopeRef,
-} from "@t3tools/client-runtime/state/connectRegistry";
-import type {
-  SkillsDetail,
+  SkillsConnectActions,
   SkillsManagerAdapter,
   SkillsManagerSnapshot,
+  SkillsPackageTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
-import { useHasConnectRegistryPublicConfig } from "../../cloud/wsConnect";
 import { useGT } from "gt-react";
 import { useState } from "react";
 
-import { LibrarySettings } from "../settings/LibrarySettings";
 import { useRevisionPublisherText } from "../settings/ConnectRegistryParts";
-import { SkillsAction, useSkillsFeedback, useSkillsReason } from "./SkillsFeedback";
-import { isSkillsConnectSignedOut, useSkillChipLabel } from "./SkillsRows";
+import { LibrarySettings } from "../settings/LibrarySettings";
+import { Button } from "../ui/button";
+import {
+  SkillsAction,
+  SkillsDisabledReason,
+  useSkillsFeedback,
+  useSkillsReason,
+} from "./SkillsFeedback";
+import { useSkillChipLabel } from "./SkillsRows";
 import type { SkillsDetailProps } from "./useSkillsManager";
 
 function useConnectScopeLabel(snapshot: SkillsManagerSnapshot) {
   const gt = useGT();
-  return (source: ConnectSkillsScopeRef) =>
-    source.scope === "private"
+  return (scope: ConnectSkillsScopeRef["scope"] | null) =>
+    scope === "private"
       ? gt("Personal")
-      : (snapshot.teams.find((team) => team.ref.scope === source.scope)?.displayName ??
-        source.scope);
+      : (snapshot.teams.find((team) => team.ref.scope === scope)?.displayName ?? gt("WS Connect"));
 }
 
 export function SkillsConnectDetail({ detail, adapter, snapshot }: SkillsDetailProps<"connect">) {
   const gt = useGT();
   const chipLabel = useSkillChipLabel();
   const publisher = useRevisionPublisherText();
-  const registryConfigured = useHasConnectRegistryPublicConfig();
+  const scopeLabel = useConnectScopeLabel(snapshot);
   const { action, row } = detail;
   const chip = row.chips.find((entry) => entry.ref.source.scope === action?.source.scope);
+  const selected = detail.remoteActions?.find(
+    ({ ref }) => ref.source.scope === action?.source.scope,
+  );
+  const component = "componentId" in row.ref ? row.ref.componentId : null;
+  const comparison = selected && component ? adapter.compareHead(selected.ref, component) : null;
   return (
     <>
       <h3 className="font-medium wrap-anywhere">{row.name}</h3>
       {row.description ? <p className="text-sm wrap-anywhere">{row.description}</p> : null}
       {chip && action ? (
-        <>
-          <div className="space-y-1 text-sm wrap-anywhere text-muted-foreground">
-            <p>
-              {chipLabel(chip)} · {publisher(chip.publisher ?? undefined)}
-            </p>
-            <p>
-              <time dateTime={chip.publishedAt}>{chip.publishedAt}</time>
-            </p>
-            <p>
-              {action.packageId} · {action.revisionId}
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <SkillsPullAction action={action} adapter={adapter} snapshot={snapshot} />
-            {registryConfigured ? (
-              <SkillsAction onClick={() => adapter.openPackageTools(row.ref, action.source)}>
-                {gt("Package tools")}
-              </SkillsAction>
-            ) : null}
-            {chip.skillsNextCursor ? (
-              <SkillsAction onClick={() => adapter.continueHead(action)}>
-                {gt("Continue revision")}
-              </SkillsAction>
-            ) : null}
-          </div>
-        </>
-      ) : row.chips.length === 0 ? (
-        registryConfigured ? (
-          <SkillsAction onClick={() => adapter.openPackageTools(row.ref)}>
-            {gt("Package tools")}
-          </SkillsAction>
-        ) : null
-      ) : (
-        <p className="text-sm text-muted-foreground">{gt("Choose a source for this skill.")}</p>
-      )}
-      {row.chips.length > 1 ? (
-        <div className="flex flex-wrap gap-2">
-          {row.chips.map((entry) => (
-            <SkillsAction
-              key={entry.ref.source.scope}
-              onClick={() => adapter.openDetail(row.ref, entry.ref.source)}
-            >
-              {chipLabel(entry)}
-            </SkillsAction>
-          ))}
+        <div className="space-y-1 text-sm wrap-anywhere text-muted-foreground">
+          <p>
+            {chipLabel(chip)} · {publisher(chip.publisher ?? undefined)}
+          </p>
+          <p>
+            <time dateTime={chip.publishedAt}>{chip.publishedAt}</time>
+          </p>
+          <p>
+            {action.packageId} · {action.revisionId}
+          </p>
+          {comparison === "present" ? (
+            <p>{gt("The latest revision includes this skill.")}</p>
+          ) : null}
+          {comparison === "removed" ? (
+            <p>{gt("The latest revision no longer includes this skill.")}</p>
+          ) : null}
         </div>
       ) : null}
+      {selected ? (
+        <RevisionActions key={JSON.stringify(selected.ref)} action={selected} adapter={adapter} />
+      ) : null}
+      <div className="flex flex-wrap items-start gap-2">
+        {detail.tools ? (
+          <SkillsAction
+            capability={detail.tools}
+            onClick={() => adapter.openPackageTools(row.ref, action?.source)}
+          >
+            {gt("Package tools")}
+          </SkillsAction>
+        ) : null}
+        {!selected || row.chips.length > 1
+          ? detail.remoteActions?.map((entry) => (
+              <SkillsAction
+                key={entry.ref.source.scope}
+                capability={entry.open}
+                onClick={() => adapter.openDetail(row.ref, entry.ref.source)}
+              >
+                {scopeLabel(entry.ref.source.scope)}
+              </SkillsAction>
+            ))
+          : null}
+      </div>
     </>
   );
 }
 
-function SkillsPullAction({
+function RevisionActions({
   action,
   adapter,
-  snapshot,
 }: {
-  readonly action: ConnectSkillsActionRef;
+  readonly action: SkillsConnectActions;
   readonly adapter: SkillsManagerAdapter;
-  readonly snapshot: SkillsManagerSnapshot;
 }) {
   const gt = useGT();
-  const reason = useSkillsReason();
   const feedback = useSkillsFeedback();
-  const status = snapshot.sources.find((source) => source.id === action.source.scope);
-  const blocked = snapshot.busy
-    ? reason("busy")
-    : status?.stale
-      ? reason("offline")
-      : !snapshot.permissions.importRevision
-        ? reason("destination-denied")
-        : undefined;
+  const [confirmRemove, setConfirmRemove] = useState(false);
   return (
-    <SkillsAction
-      reason={blocked}
-      onClick={() =>
-        void adapter.previewPull(action, snapshot.context.environmentId).then(feedback)
-      }
-    >
-      {gt("Review pull")}
-    </SkillsAction>
+    <div className="flex flex-wrap items-start gap-2">
+      {action.pull.map((destination) => (
+        <SkillsAction
+          key={destination.environmentId}
+          capability={destination.capability}
+          onClick={() =>
+            void adapter.previewPull(action.ref, destination.environmentId).then(feedback)
+          }
+        >
+          {gt("Review pull to {destination}", { destination: destination.label })}
+        </SkillsAction>
+      ))}
+      <SkillsAction
+        capability={action.continueHead}
+        onClick={() => adapter.continueHead(action.ref)}
+      >
+        {gt("Continue revision")}
+      </SkillsAction>
+      {confirmRemove ? (
+        <>
+          <SkillsAction
+            variant="destructive"
+            capability={action.remove}
+            onClick={() => {
+              void adapter.removeRevision(action.ref).then((result) => {
+                feedback(result);
+                if (result.ok) setConfirmRemove(false);
+              });
+            }}
+          >
+            {gt("Confirm removal")}
+          </SkillsAction>
+          <Button size="sm" variant="ghost" onClick={() => setConfirmRemove(false)}>
+            {gt("Cancel")}
+          </Button>
+        </>
+      ) : (
+        <SkillsAction capability={action.remove} onClick={() => setConfirmRemove(true)}>
+          {gt("Remove revision")}
+        </SkillsAction>
+      )}
+    </div>
   );
 }
 
@@ -127,24 +153,14 @@ export function SkillsRelayReview({
   snapshot,
 }: SkillsDetailProps<"pull" | "publish">) {
   const gt = useGT();
-  const reason = useSkillsReason();
   const feedback = useSkillsFeedback();
   const label = useConnectScopeLabel(snapshot);
   const { review } = detail;
   const coordinates = detail.kind === "pull" ? detail.review.ref : detail.review;
   const source =
-    detail.kind === "pull" ? label(detail.review.ref.source) : detail.review.environmentId;
+    detail.kind === "pull" ? label(detail.review.ref.source.scope) : detail.sourceEnvironmentLabel;
   const destination =
-    detail.kind === "pull" ? detail.destination : label(detail.review.destination);
-  const allowed =
-    detail.kind === "pull" ? snapshot.permissions.confirmPull : snapshot.permissions.confirmPublish;
-  const blocked = snapshot.busy
-    ? reason("busy")
-    : detail.kind === "publish" && detail.review.tooLarge
-      ? gt("This revision exceeds the registry limits.")
-      : !allowed
-        ? reason("denied")
-        : undefined;
+    detail.kind === "pull" ? detail.destinationLabel : label(detail.review.destination.scope);
   return (
     <>
       <h3 className="font-medium">
@@ -172,14 +188,16 @@ export function SkillsRelayReview({
           ))}
         </ul>
       ) : null}
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-start gap-2">
         <SkillsAction
-          reason={blocked}
+          capability={snapshot.controls.confirmRelayReview}
           onClick={() => void adapter.confirmRelayReview().then(feedback)}
         >
           {detail.kind === "pull" ? gt("Import confirmed revision") : gt("Publish revision")}
         </SkillsAction>
-        <SkillsAction onClick={adapter.closeDetail}>{gt("Cancel")}</SkillsAction>
+        <SkillsAction capability={snapshot.controls.closeDetail} onClick={adapter.closeDetail}>
+          {gt("Cancel")}
+        </SkillsAction>
       </div>
     </>
   );
@@ -187,29 +205,42 @@ export function SkillsRelayReview({
 
 export function SkillsConnectPackages({
   detail,
+  target,
   adapter,
   snapshot,
-}: {
-  readonly detail?: Extract<SkillsDetail, { kind: "package" }>;
-  readonly adapter: SkillsManagerAdapter;
-  readonly snapshot: SkillsManagerSnapshot;
+}: SkillsDetailProps<"package"> & {
+  readonly target: Extract<SkillsPackageTarget, { kind: "connect" }>;
 }) {
   const gt = useGT();
   const label = useConnectScopeLabel(snapshot);
   const reason = useSkillsReason();
   const publisher = useRevisionPublisherText();
   const feedback = useSkillsFeedback();
-  const [remove, setRemove] = useState<ConnectSkillsActionRef | null>(null);
-  if (isSkillsConnectSignedOut(snapshot)) return <p>{gt("Sign in to browse Connect skills.")}</p>;
-  if (detail?.target.kind !== "connect" || detail.target.packageId === null) {
-    return <LibrarySettings />;
+  if (target.packageId === null) {
+    const capability =
+      target.scope === null
+        ? snapshot.controls.openConnectTools
+        : snapshot.teams.find((team) => team.ref.scope === target.scope)?.tools;
+    return (
+      <>
+        {target.scope === null ? null : <h3 className="font-medium">{label(target.scope)}</h3>}
+        {capability ? (
+          <>
+            <SkillsDisabledReason capability={capability} />
+            <div inert={!capability.enabled}>
+              <LibrarySettings scope={target.scope} enabled={capability.enabled} />
+            </div>
+          </>
+        ) : (
+          <p>{gt("This Connect space is unavailable.")}</p>
+        )}
+      </>
+    );
   }
-  const scope = detail.target.source.scope;
-  const role = snapshot.teams.find((team) => team.ref.scope === scope)?.role;
   return (
     <>
       <h3 className="font-medium wrap-anywhere">
-        {label(detail.target.source)} · {detail.target.packageId}
+        {label(target.scope)} · {target.packageId}
       </h3>
       {detail.error ? (
         <p role="alert" className="wrap-anywhere">
@@ -217,7 +248,9 @@ export function SkillsConnectPackages({
         </p>
       ) : null}
       {detail.revisions.map((revision) => {
-        const action = detail.actions.find((entry) => entry.revisionId === revision.revisionId);
+        const action = detail.remoteActions?.find(
+          ({ ref }) => ref.revisionId === revision.revisionId,
+        );
         return (
           <div
             key={revision.revisionId}
@@ -229,45 +262,16 @@ export function SkillsConnectPackages({
             <p className="text-muted-foreground">
               {publisher(revision.publisher)} · {revision.publishedAt}
             </p>
-            {action ? (
-              <div className="flex flex-wrap items-start gap-2">
-                <SkillsPullAction action={action} adapter={adapter} snapshot={snapshot} />
-                {role === "admin" || role === "owner" ? (
-                  remove === action ? (
-                    <>
-                      <SkillsAction
-                        variant="destructive"
-                        reason={snapshot.busy ? reason("busy") : undefined}
-                        onClick={() =>
-                          void adapter.removeRevision(action).then((result) => {
-                            feedback(result);
-                            if (result.ok) setRemove(null);
-                          })
-                        }
-                      >
-                        {gt("Confirm removal")}
-                      </SkillsAction>
-                      <SkillsAction onClick={() => setRemove(null)}>{gt("Cancel")}</SkillsAction>
-                    </>
-                  ) : (
-                    <SkillsAction onClick={() => setRemove(action)}>
-                      {gt("Remove revision")}
-                    </SkillsAction>
-                  )
-                ) : null}
-              </div>
-            ) : null}
+            {action ? <RevisionActions action={action} adapter={adapter} /> : null}
           </div>
         );
       })}
-      {detail.nextCursor || detail.error ? (
-        <SkillsAction
-          reason={snapshot.busy ? reason("busy") : undefined}
-          onClick={() => void adapter.loadPackageHistory().then(feedback)}
-        >
-          {detail.error ? gt("Retry") : gt("Load more")}
-        </SkillsAction>
-      ) : null}
+      <SkillsAction
+        capability={snapshot.controls.loadPackageHistory}
+        onClick={() => void adapter.loadPackageHistory().then(feedback)}
+      >
+        {detail.error ? gt("Retry") : gt("Load more")}
+      </SkillsAction>
     </>
   );
 }

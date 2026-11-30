@@ -457,6 +457,17 @@ it.effect(
           await expect
             .element(screen.getByRole("button", { name: "Remove from registry" }).first())
             .toBeDisabled();
+
+          await screen.rerender(
+            <RegistryContext.Provider value={harness.registry}>
+              <LibrarySettings scope={`team:${alphaTeam.id}`} />
+            </RegistryContext.Provider>,
+          );
+          await expect.element(picker).not.toBeInTheDocument();
+          await screen.getByRole("button", { name: "Show revisions" }).click();
+          await expect
+            .element(screen.getByRole("button", { name: "Remove from registry" }).first())
+            .toBeEnabled();
         });
       }),
     ),

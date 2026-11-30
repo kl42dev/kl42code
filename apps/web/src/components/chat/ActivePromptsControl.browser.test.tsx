@@ -14,13 +14,16 @@ import { page } from "vite-plus/test/browser";
 import { act, render } from "../../../test/render";
 import { mockSkillsFocus, skillsTestAdapter } from "../../../test/skillsAdapter";
 import { makeThreadFixture } from "../../test-fixtures";
+import { useRightPanelStore } from "../../rightPanelStore";
 import { serverEnvironment } from "../../state/server";
-import { toastManager } from "../ui/toast";
 import { ActivePromptsControl } from "./ActivePromptsControl";
 import { ActivePromptsManagerDialog } from "./ActivePromptsManagerDialog";
 
 const { create } = vi.hoisted(() => ({ create: vi.fn() }));
-vi.mock("@t3tools/client-runtime/state/skillsManager", () => ({ createSkillsManager: create }));
+vi.mock(import("@t3tools/client-runtime/state/skillsManager"), async (original) => ({
+  ...(await original()),
+  createSkillsManager: create,
+}));
 
 const held = vi.hoisted(() => ({
   thread: null as EnvironmentThreadShell | null,
@@ -39,7 +42,11 @@ vi.mock(import("../../state/environments"), async (original) => ({
     held.thread ? new Map([[held.thread.environmentId, held.providers]]) : new Map(),
 }));
 
-function ThreadSkills({ fixture }: { readonly fixture: "inventory" | "draft" | "savedWorktree" }) {
+function ThreadSkills({
+  fixture,
+}: {
+  readonly fixture: "inventory" | "draft" | "savedWorktree" | "creationOptions" | "heldFilePath";
+}) {
   const [open, setOpen] = useState(false);
   const { context } = fixtures[fixture];
   return (
@@ -50,7 +57,7 @@ function ThreadSkills({ fixture }: { readonly fixture: "inventory" | "draft" | "
   );
 }
 
-function setup(key: "inventory" | "draft" | "savedWorktree") {
+function setup(key: "inventory" | "draft" | "savedWorktree" | "creationOptions" | "heldFilePath") {
   held.thread = null;
   held.config = undefined;
   held.providers = [];
@@ -102,28 +109,25 @@ it("reads supplied instruction IDs and routes a file edit and confirmed delete t
   await editor.fill("# Updated\n");
   const failed = Promise.withResolvers<Awaited<ReturnType<typeof adapter.saveFile>>>();
   adapter.saveFile.mockImplementationOnce(() => {
-    update({ busy: true });
+    update({ controls: fixtures.checkingDetail.controls });
     return failed.promise;
   });
   await save.click();
   await expect.element(editor).toHaveAttribute("readonly");
   await act(() => {
-    update({ busy: false });
+    update({ controls: fixtures.inventory.controls });
     failed.resolve({ ok: false, error: "conflict" });
   });
   await expect.element(editor).toHaveValue("# Updated\n");
-  using toast = vi.spyOn(toastManager, "add");
   await save.click();
-  expect(adapter.saveFile).toHaveBeenLastCalledWith("# Updated\n");
-  expect(toast).toHaveBeenCalledWith(
-    expect.objectContaining({ title: "Skill file saved", type: "success" }),
-  );
+  expect(adapter.saveFile).toHaveBeenLastCalledWith("# Updated\n", fixtures.inventory.target.id);
   await dialog.getByRole("button", { name: "Delete prompt" }).click();
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   expect(adapter.deleteFile).not.toHaveBeenCalled();
   await dialog.getByRole("button", { name: "Delete prompt" }).click();
+  await expect.element(dialog.getByText("Pin list to check · Thread")).toBeVisible();
   await dialog.getByRole("button", { name: "Delete", exact: true }).click();
-  expect(adapter.deleteFile).toHaveBeenCalledWith(undefined);
+  expect(adapter.deleteFile).toHaveBeenCalledWith();
 
   await dialog.getByRole("button", { name: "T3 instructions", exact: true }).click();
   expect(adapter.openInstructions).toHaveBeenCalledOnce();
@@ -167,22 +171,16 @@ it("reads supplied instruction IDs and routes a file edit and confirmed delete t
   await dialog.getByText("future.instruction", { exact: true }).click();
   await expect.element(dialog.getByText("Instruction body", { exact: true })).toBeVisible();
   expect(panel.element().textContent).toContain("future-channel · Always included");
-  await act(() => update({ detail: { kind: "error", reason: "provider" } }));
-  await expect
-    .element(panel.getByRole("alert"))
-    .toHaveTextContent("This thread's provider is not available.");
-  await panel.getByRole("button", { name: "Retry" }).click();
-  expect(adapter.openInstructions).toHaveBeenCalledTimes(3);
 });
 
-it("creates in the draft checkout and makes pin-on-discovery opt-in", async () => {
+it("resets the create draft and its opt-in pin after success", async () => {
   using _focus = mockSkillsFocus();
-  const { adapter } = setup("draft");
+  const { adapter } = setup("creationOptions");
   adapter.createSkill.mockResolvedValueOnce({
     ok: true,
     value: { name: "test-skill", discovered: true, pinned: false, pinError: "stale" },
   });
-  await using screen = await render(<ThreadSkills fixture="draft" />);
+  await using screen = await render(<ThreadSkills fixture="creationOptions" />);
   await screen.getByRole("button", { name: "Skills" }).click();
   const dialog = page.getByRole("dialog", { name: "Skills" });
   await dialog.getByText("Create new prompt skill", { exact: true }).click();
@@ -205,6 +203,7 @@ it("creates in the draft checkout and makes pin-on-discovery opt-in", async () =
       body: "Read this first.",
     },
     true,
+    fixtures.creationOptions.target.id,
   );
   await expect.element(dialog.getByRole("textbox", { name: "Skill name" })).toHaveValue("");
   await expect.element(location).toHaveTextContent("Project");
@@ -254,4 +253,20 @@ it("shows held pin count and missing evidence before making any Skills read", as
   expect(adapter.setVisible).not.toHaveBeenCalled();
   expect(listInventory).not.toHaveBeenCalled();
   expect(readFile).not.toHaveBeenCalled();
+});
+
+it("opens the published display path in the saved thread's file viewer", async () => {
+  using _focus = mockSkillsFocus();
+  setup("heldFilePath");
+  await using screen = await render(<ThreadSkills fixture="heldFilePath" />);
+  using openFile = vi.spyOn(useRightPanelStore.getState(), "openFile").mockImplementation(() => {});
+  await screen.getByRole("button", { name: "Skills" }).click();
+  const dialog = page.getByRole("dialog", { name: "Skills" });
+  await dialog.getByRole("button", { name: "Open file", exact: true }).click();
+  const { environmentId, savedThreadId } = fixtures.heldFilePath.context;
+  expect(openFile).toHaveBeenCalledWith(
+    { environmentId, threadId: savedThreadId },
+    "/user/review-helper/SKILL.md",
+  );
+  await expect.element(dialog).not.toBeInTheDocument();
 });

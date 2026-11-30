@@ -1,12 +1,13 @@
 import type { SkillsTab } from "@t3tools/client-runtime/skillsManager";
-import { validateSkillsPinEdit } from "@t3tools/client-runtime/skillsManager";
+import type { SkillsPinTarget } from "@t3tools/client-runtime/state/skillsManager";
 import { msg, useGT, useMessages } from "gt-react";
+import { useId } from "react";
 
 import { formatProviderDriverKindLabel } from "../../providerModels";
-import { Button } from "../ui/button";
+import { Badge } from "../ui/badge";
 import { Input } from "../ui/input";
 import { SkillsAction, useSkillsFeedback, useSkillsReason } from "./SkillsFeedback";
-import type { SkillsDetailProps } from "./useSkillsManager";
+import type { SkillsDetailProps, SkillsViewProps } from "./useSkillsManager";
 
 export const skillsTabLabels = {
   thread: msg("Thread"),
@@ -16,90 +17,127 @@ export const skillsTabLabels = {
   connect: msg("WS Connect"),
 } satisfies Record<SkillsTab, string>;
 
+const pinStatus = {
+  present: msg("In this inventory"),
+  missing: msg("Not in this inventory"),
+  unknown: msg("Inventory status unknown"),
+} satisfies Record<SkillsViewProps["snapshot"]["configuredPins"][number]["status"], string>;
+
+export function usePinTargetLabel() {
+  const gt = useGT();
+  const resolve = useMessages();
+  return ({ scope, driver }: SkillsPinTarget) =>
+    scope !== "driver"
+      ? resolve(skillsTabLabels[scope])
+      : driver
+        ? formatProviderDriverKindLabel(driver)
+        : gt("Harness pins");
+}
+
+export function SkillsConfiguredPins({
+  adapter,
+  snapshot,
+  editor,
+}: SkillsViewProps & { readonly editor?: true }) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const targetLabel = usePinTargetLabel();
+  const { configuredPins, pinTarget } = snapshot;
+  if (!configuredPins.length) return null;
+  return (
+    <div className="space-y-2">
+      {editor ? null : (
+        <h3 className="text-sm font-medium">
+          {gt("Configured pins")}
+          {pinTarget ? <> · {targetLabel(pinTarget)}</> : null}
+        </h3>
+      )}
+      <ul className="space-y-2">
+        {configuredPins.map((pin, index) => (
+          <li
+            key={JSON.stringify([pin.key, index])}
+            className="flex min-w-0 flex-wrap items-start gap-2 text-sm wrap-anywhere"
+          >
+            <span className="min-w-0">{pin.key}</span>
+            <Badge size="sm" variant={pin.status === "missing" ? "warning" : "secondary"}>
+              {resolve(pinStatus[pin.status])}
+            </Badge>
+            {editor ? <SkillsRemovePin adapter={adapter} pin={pin} /> : null}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function SkillsRemovePin({
+  adapter,
+  pin,
+}: {
+  readonly adapter: SkillsViewProps["adapter"];
+  readonly pin: SkillsViewProps["snapshot"]["configuredPins"][number];
+}) {
+  const gt = useGT();
+  const feedback = useSkillsFeedback();
+  return (
+    <SkillsAction
+      size="xs"
+      capability={pin.remove}
+      onClick={() => void adapter.removePin(pin.key).then(feedback)}
+    >
+      {gt("Unpin {name}", { name: pin.key })}
+    </SkillsAction>
+  );
+}
+
 export function SkillsPins({ detail, adapter, snapshot }: SkillsDetailProps<"pins">) {
   const gt = useGT();
-  const m = useMessages();
+  const targetLabel = usePinTargetLabel();
   const reason = useSkillsReason();
   const feedback = useSkillsFeedback();
-  const { busy, paused, locked, permissions } = snapshot;
-  const { scope, stored, driver } = detail;
-  const permitted =
-    scope === "thread"
-      ? permissions.setActivePrompts
-      : scope === "driver"
-        ? permissions.setProjectHarnessPins
-        : permissions.updateSettings;
-  const policyLocked = locked || detail.lockedByPolicy != null;
-  const fixed = policyLocked && (scope === "driver" || scope === "environment");
-  const blocked = busy ? reason("busy") : !permitted ? reason("denied") : undefined;
-  const blockedAdd =
-    blocked ??
-    (paused
-      ? reason("paused-add")
-      : policyLocked && scope !== "thread"
-        ? reason("policy-locked")
-        : undefined);
-  const scopedPins =
-    scope === snapshot.tab && (scope !== "project" || snapshot.pins.source !== "driver");
-  const names = stored ?? (scopedPins ? snapshot.pins.configured : []);
-  const save = (next: readonly string[] | null) => void adapter.setPins(next).then(feedback);
-  const invalid = (next: readonly string[]) => validateSkillsPinEdit(names, next, paused);
+  const reasonId = useId();
+  const { pinEdits: edits } = snapshot;
+  const { configured, inherited, inheritedSource, stored } = detail;
   return (
     <>
       <h3 className="font-medium wrap-anywhere">
-        {gt("Active prompt pins")} ·{" "}
-        {scope === "driver"
-          ? driver && formatProviderDriverKindLabel(driver)
-          : m(skillsTabLabels[scope])}
+        {gt("Active prompt pins")} · {targetLabel(detail)}
       </h3>
-      {policyLocked ? (
+      {detail.policyLocked ? (
         <p className="text-sm text-muted-foreground">{reason("policy-locked")}</p>
       ) : null}
-      {stored === null ? <p className="text-sm text-muted-foreground">{gt("Inherits")}</p> : null}
-      {stored?.length === 0 ? <p className="text-sm text-muted-foreground">{gt("Off")}</p> : null}
-      <ul className="space-y-2">
-        {names.map((name, index) => {
-          const next = names.filter((_, at) => at !== index);
-          const invalidEdit = invalid(next);
-          return (
-            <li
-              key={JSON.stringify([name, index])}
-              className="flex min-w-0 flex-wrap items-start gap-2"
-            >
-              <span className="min-w-0 flex-1 basis-24 self-center text-sm wrap-anywhere">
-                {name}
-              </span>
-              <SkillsAction
-                reason={
-                  blocked ??
-                  (fixed ? reason("policy-locked") : invalidEdit ? reason(invalidEdit) : undefined)
-                }
-                onClick={() => save(next)}
-              >
-                {gt("Unpin {name}", { name })}
-              </SkillsAction>
-            </li>
-          );
-        })}
-      </ul>
+      {stored === null ? (
+        <p className="text-sm text-muted-foreground">
+          {inheritedSource === "none"
+            ? gt("Inherits")
+            : gt("Inherits from {scope}", { scope: targetLabel({ scope: inheritedSource }) })}
+        </p>
+      ) : stored.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{gt("Off")}</p>
+      ) : null}
+      {stored !== null && inherited.length > 0 ? (
+        <p className="text-sm wrap-anywhere text-muted-foreground">
+          {gt("Inherited pins")} · {inherited.join(", ")}
+        </p>
+      ) : null}
+      {configured ? (
+        <p className="text-sm text-muted-foreground">
+          {gt("{count} configured", { count: configured.length })}
+        </p>
+      ) : null}
+      <SkillsConfiguredPins adapter={adapter} snapshot={snapshot} editor />
       <form
-        className="flex flex-wrap gap-2"
+        className="flex flex-wrap items-start gap-2"
         onSubmit={(event) => {
           event.preventDefault();
-          if (blockedAdd) return;
+          if (!edits.add.enabled) return;
           const input = event.currentTarget.elements.namedItem("pin");
           if (!(input instanceof HTMLInputElement)) return;
-          const next = [...names, input.value.trim()];
-          const error = invalid(next);
-          if (error) {
-            input.setCustomValidity(reason(error));
-            input.reportValidity();
-          } else {
-            void adapter.setPins(next).then((result) => {
-              feedback(result);
-              if (result.ok) input.value = "";
-            });
-          }
+          const key = input.value;
+          void adapter.addPin(key.trim()).then((result) => {
+            feedback(result);
+            if (result.ok && input.value === key) input.value = "";
+          });
         }}
       >
         <div className="min-w-0 flex-1 basis-36">
@@ -107,31 +145,42 @@ export function SkillsPins({ detail, adapter, snapshot }: SkillsDetailProps<"pin
             name="pin"
             required
             size="sm"
-            disabled={blockedAdd !== undefined}
+            disabled={!edits.add.enabled}
             aria-label={gt("Skill pin key")}
+            aria-describedby={edits.add.enabled ? undefined : reasonId}
             placeholder={gt("Skill pin key")}
-            onChange={(event) => event.currentTarget.setCustomValidity("")}
           />
         </div>
-        <Button type="submit" size="sm" variant="outline" disabled={blockedAdd !== undefined}>
-          {gt("Pin skill")}
-        </Button>
+        <div id={reasonId}>
+          <SkillsAction type="submit" capability={edits.add}>
+            {gt("Pin skill")}
+          </SkillsAction>
+        </div>
       </form>
-      {blockedAdd ? <p className="text-xs text-muted-foreground">{blockedAdd}</p> : null}
-      <div className="flex flex-wrap gap-2">
-        {scope !== "environment" && stored !== null ? (
-          <SkillsAction reason={blocked} onClick={() => save(null)}>
-            {gt("Reset to inherited pins")}
-          </SkillsAction>
-        ) : null}
-        {names.length > 0 || stored === null ? (
+      <div className="flex flex-wrap items-start gap-2">
+        {detail.scope === "environment" ? (
           <SkillsAction
-            reason={blocked ?? (fixed ? reason("policy-locked") : undefined)}
-            onClick={() => save([])}
+            capability={edits.clear}
+            onClick={() => void adapter.clearPins().then(feedback)}
           >
-            {gt("Turn pins off")}
+            {gt("Clear default pins")}
           </SkillsAction>
-        ) : null}
+        ) : (
+          <>
+            <SkillsAction
+              capability={edits.reset}
+              onClick={() => void adapter.resetPins().then(feedback)}
+            >
+              {gt("Reset to inherited pins")}
+            </SkillsAction>
+            <SkillsAction
+              capability={edits.turnOff}
+              onClick={() => void adapter.turnOffPins().then(feedback)}
+            >
+              {gt("Turn pins off")}
+            </SkillsAction>
+          </>
+        )}
       </div>
     </>
   );

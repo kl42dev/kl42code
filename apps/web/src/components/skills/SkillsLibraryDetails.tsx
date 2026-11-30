@@ -1,18 +1,27 @@
 import type {
-  SkillsDetail,
-  SkillsManagerAdapter,
-  SkillsManagerSnapshot,
+  SkillsPackageTarget,
+  SkillsSelectionIntent,
+  SkillsTargetId,
 } from "@t3tools/client-runtime/state/skillsManager";
-import { canCommitLibrarySelection } from "@t3tools/client-runtime/state/libraryWorkflow";
-import type { LibrarySelectionEntry } from "@t3tools/contracts/library";
+import type {
+  LibraryBlockedMcpComponent,
+  LibraryLockedComponent,
+  LibrarySelectionEntry,
+  LibrarySelectionPreview,
+} from "@t3tools/contracts/library";
 import type { LibraryCheckoutPin as CheckoutPin } from "@t3tools/contracts/libraryRpc";
 import { msg, useGT, useMessages } from "gt-react";
+import { useState } from "react";
 
-import { LibraryCheckoutPin } from "../settings/LibraryCheckoutPin";
 import { LibraryMcpAuthor } from "../settings/LibraryMcpAuthor";
 import { ProjectLibrary } from "../settings/ProjectLibrary";
-import { SkillsAction, useSkillsFeedback, useSkillsReason } from "./SkillsFeedback";
-import type { SkillsDetailProps } from "./useSkillsManager";
+import {
+  SkillsAction,
+  SkillsDisabledReason,
+  useSkillsFeedback,
+  useSkillsReason,
+} from "./SkillsFeedback";
+import type { SkillsDetailProps, SkillsViewProps } from "./useSkillsManager";
 
 const lockLabels = {
   absent: msg("No checkout lock"),
@@ -25,14 +34,69 @@ const lockLabels = {
   "declaration-invalid": msg("Invalid t3.json declaration"),
 } satisfies Record<CheckoutPin["status"], string>;
 
+function SelectionEntryText({ entry }: { readonly entry: LibrarySelectionEntry }) {
+  const gt = useGT();
+  return (
+    <>
+      {entry.packageId} · {entry.revisionId} ·{" "}
+      {entry.componentIds?.join(", ") ?? gt("Whole package")}
+    </>
+  );
+}
+
+function LockedComponents({
+  components,
+}: {
+  readonly components: readonly LibraryLockedComponent[];
+}) {
+  const gt = useGT();
+  if (!components.length) return null;
+  return (
+    <ul className="space-y-1">
+      {components.map((component) => (
+        <li
+          key={JSON.stringify([component.packageId, component.revisionId, component.componentId])}
+        >
+          {component.exposedName} · {component.packageId}/{component.componentId} ·{" "}
+          {component.revisionId} · {component.digest} ·{" "}
+          {component.via === "dependency" ? gt("Dependency") : gt("Selected")}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function BlockedMcp({
+  components,
+}: {
+  readonly components: readonly LibraryBlockedMcpComponent[];
+}) {
+  const gt = useGT();
+  const reason = useSkillsReason();
+  if (!components.length) return null;
+  return (
+    <ul className="space-y-1">
+      {components.map((component) => (
+        <li
+          key={JSON.stringify([component.packageId, component.revisionId, component.componentId])}
+        >
+          {gt("Blocked MCP")} · {component.packageId}/{component.componentId} ·{" "}
+          {component.revisionId}
+          {component.reason ? <> · {reason(component.reason)}</> : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function SkillsCheckoutSummary({ pin }: { readonly pin: CheckoutPin | null }) {
   const gt = useGT();
-  const m = useMessages();
+  const resolve = useMessages();
   if (pin?.checkoutState === "worktree-missing") return <p>{gt("Worktree missing")}</p>;
   if (pin === null) return <p>{gt("Checkout lock status unknown")}</p>;
   return (
     <div className="space-y-1 text-sm wrap-anywhere text-muted-foreground">
-      <p>{m(lockLabels[pin.status])}</p>
+      <p>{resolve(lockLabels[pin.status])}</p>
       <p>
         {pin.applies === "repository"
           ? gt("Applies: checkout declaration (t3.json)")
@@ -40,16 +104,26 @@ function SkillsCheckoutSummary({ pin }: { readonly pin: CheckoutPin | null }) {
             ? gt("Applies: environment selection")
             : gt("Applies: nothing selected")}
       </p>
-      {pin.lockDigest ? <p>{pin.lockDigest}</p> : null}
-      {pin.locked.length ? (
-        <ul>
-          {pin.locked.map((component) => (
-            <li key={JSON.stringify([component.packageId, component.componentId])}>
-              {component.exposedName} · {component.revisionId} · {component.digest}
-            </li>
-          ))}
-        </ul>
+      {pin.applies === "repository" && pin.lockGeneration !== null ? (
+        <p>
+          {gt("Lock generation")} · {pin.lockGeneration}
+        </p>
       ) : null}
+      {pin.lockDigest ? <p>{pin.lockDigest}</p> : null}
+      {pin.selection.length ? (
+        <>
+          <p>{gt("Declared selection")}</p>
+          <ul>
+            {pin.selection.map((entry) => (
+              <li key={JSON.stringify([entry.packageId, entry.revisionId])}>
+                <SelectionEntryText entry={entry} />
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+      <LockedComponents components={pin.locked} />
+      {pin.blockedMcp ? <BlockedMcp components={pin.blockedMcp} /> : null}
     </div>
   );
 }
@@ -58,7 +132,7 @@ export function SkillsCheckoutDetail({ detail, adapter, snapshot }: SkillsDetail
   const gt = useGT();
   const reason = useSkillsReason();
   const feedback = useSkillsFeedback();
-  const worktree = !detail.registered && snapshot.launch.checkout === "worktree";
+  const worktree = !detail.registered && snapshot.target.checkout?.kind === "worktree";
   return (
     <>
       <h3 className="font-medium">
@@ -66,18 +140,15 @@ export function SkillsCheckoutDetail({ detail, adapter, snapshot }: SkillsDetail
       </h3>
       <p className="text-sm wrap-anywhere">{detail.path}</p>
       <SkillsCheckoutSummary pin={detail.pin} />
+      {detail.pinUnavailableReason ? (
+        <p className="text-sm text-muted-foreground">{reason(detail.pinUnavailableReason)}</p>
+      ) : null}
       {worktree ? (
         <p className="text-sm text-muted-foreground">{gt("Worktree locks are read-only here.")}</p>
       ) : null}
-      {detail.registered && snapshot.packageTools ? (
+      {detail.registered ? (
         <SkillsAction
-          reason={
-            snapshot.busy
-              ? reason("busy")
-              : snapshot.permissions.writeLock
-                ? undefined
-                : reason("denied")
-          }
+          capability={snapshot.controls.writeLock}
           onClick={() => void adapter.writeLock().then(feedback)}
         >
           {gt("Write checkout lock")}
@@ -87,36 +158,31 @@ export function SkillsCheckoutDetail({ detail, adapter, snapshot }: SkillsDetail
   );
 }
 
+const selectionLabels = {
+  component: msg("Select component"),
+  whole: msg("Select whole package"),
+  "remove-component": msg("Remove component"),
+  "remove-package": msg("Remove package"),
+} satisfies Record<SkillsSelectionIntent, string>;
+
 export function SkillsLocalDetail({ detail, adapter, snapshot }: SkillsDetailProps<"local">) {
   const gt = useGT();
+  const resolve = useMessages();
   const reason = useSkillsReason();
   const feedback = useSkillsFeedback();
-  const { ref, revision, selection, review } = detail;
-  const { permissions, busy } = snapshot;
-  const readOnly = busy
-    ? reason("busy")
-    : !permissions.previewSelection
-      ? reason("denied")
-      : undefined;
-  const entries = review?.entries ?? selection?.entries ?? [];
-  const matching = (entry: LibrarySelectionEntry) =>
-    entry.packageId === ref.packageId && entry.revisionId === ref.revisionId;
-  const preview = (next: readonly LibrarySelectionEntry[]) =>
-    void adapter.previewSelection(next).then(feedback);
-  const add = (componentId: typeof ref.componentId) => {
-    const existing = entries.find(matching);
-    if (componentId && existing && !existing.componentIds) return;
-    preview([
-      ...entries.filter((entry) => !matching(entry)),
-      {
-        packageId: ref.packageId,
-        revisionId: ref.revisionId,
-        ...(componentId
-          ? { componentIds: [...new Set([...(existing?.componentIds ?? []), componentId])] }
-          : {}),
-      },
-    ]);
-  };
+  const { ref, revision, review, selection, selected, tools, removeSelectionEntries } = detail;
+  const { target, localSelectionEdits: edits } = snapshot;
+  const [reviewTarget, setReviewTarget] = useState<SkillsTargetId | null>(() =>
+    review ? target.id : null,
+  );
+  const [targetChanged, setTargetChanged] = useState(false);
+
+  function preview(run: () => ReturnType<typeof adapter.previewSelectionIntent>) {
+    if (!review) setReviewTarget(target.id);
+    setTargetChanged(false);
+    void run().then(feedback);
+  }
+
   return (
     <>
       <h3 className="font-medium wrap-anywhere">{revision.summary.name ?? ref.packageId}</h3>
@@ -130,181 +196,227 @@ export function SkillsLocalDetail({ detail, adapter, snapshot }: SkillsDetailPro
           </li>
         ))}
       </ul>
-      {snapshot.launch.project ? <SkillsCheckoutSummary pin={detail.checkout} /> : null}
-      {selection ? (
-        <div className="space-y-3 border-t border-border pt-3">
-          <h4 className="font-medium">{gt("Saved project selection")}</h4>
-          <ul className="space-y-1 text-sm wrap-anywhere">
-            {selection.entries.map((entry) => (
-              <li key={JSON.stringify([entry.packageId, entry.revisionId])}>
-                {entry.packageId} · {entry.revisionId} ·{" "}
-                {entry.componentIds?.join(", ") ?? gt("Whole package")}
-              </li>
-            ))}
-          </ul>
-          <div className="flex flex-wrap gap-2">
-            {ref.componentId ? (
-              <SkillsAction reason={readOnly} onClick={() => add(ref.componentId)}>
-                {gt("Select component")}
-              </SkillsAction>
+      {target.project ? <SkillsCheckoutSummary pin={detail.checkout} /> : null}
+      <div className="space-y-3 border-t border-border pt-3">
+        {selection ? (
+          <>
+            <h4 className="font-medium">{gt("Saved project selection")}</h4>
+            {selected ? (
+              <p className="text-sm wrap-anywhere text-muted-foreground">
+                {selected.kind === "whole"
+                  ? gt("Whole package")
+                  : selected.kind === "components"
+                    ? selected.ids.join(", ")
+                    : gt("Not selected")}
+              </p>
             ) : null}
-            <SkillsAction reason={readOnly} onClick={() => add(null)}>
-              {gt("Select whole package")}
-            </SkillsAction>
-            {entries.length ? (
-              <SkillsAction reason={readOnly} onClick={() => preview([])}>
-                {gt("Clear selection draft")}
+          </>
+        ) : null}
+        <div className="flex flex-wrap items-start gap-2">
+          {(["component", "whole", "remove-component", "remove-package"] as const).map((intent) =>
+            !ref.componentId && (intent === "component" || intent === "remove-component") ? null : (
+              <SkillsAction
+                key={intent}
+                capability={edits[intent]}
+                onClick={() => preview(() => adapter.previewSelectionIntent(intent))}
+              >
+                {resolve(selectionLabels[intent])}
               </SkillsAction>
-            ) : null}
-          </div>
-          {review ? (
-            <>
-              <h4 className="font-medium">{gt("Review selection changes")}</h4>
-              <ul className="space-y-1 text-sm wrap-anywhere">
-                {review.preview.changes.map((change) => (
-                  <li key={JSON.stringify([change.packageId, change.componentId, change.change])}>
-                    {change.packageId}/{change.componentId} · {reason(change.change)}
-                  </li>
-                ))}
-                {review.preview.conflicts.map((conflict) => (
-                  <li key={JSON.stringify(conflict)}>
-                    {conflict._tag === "ExposedNameCollision"
-                      ? conflict.exposedName
-                      : `${conflict.packageId}/${conflict.componentId}`}
-                  </li>
-                ))}
-                {review.preview.blockedMcp?.map((component) => (
-                  <li
-                    key={JSON.stringify([
-                      component.packageId,
-                      component.revisionId,
-                      component.componentId,
-                    ])}
-                  >
-                    {gt("Blocked MCP")} · {component.packageId}/{component.componentId}
-                  </li>
-                ))}
-              </ul>
-              <div className="flex flex-wrap gap-2">
-                <SkillsAction
-                  reason={
-                    busy
-                      ? reason("busy")
-                      : !permissions.commitSelection
-                        ? reason("denied")
-                        : !canCommitLibrarySelection(review.preview)
-                          ? gt("Resolve selection conflicts before saving.")
-                          : undefined
-                  }
-                  onClick={() => void adapter.commitSelection().then(feedback)}
-                >
-                  {gt("Save reviewed selection")}
-                </SkillsAction>
-                <SkillsAction onClick={() => adapter.openDetail(ref)}>
-                  {gt("Discard selection review")}
-                </SkillsAction>
-              </div>
-            </>
-          ) : null}
+            ),
+          )}
         </div>
-      ) : null}
-      <div className="flex flex-wrap gap-2">
-        <SkillsAction
-          reason={
-            snapshot.permissions.list || snapshot.permissions.previewExport
-              ? undefined
-              : reason("denied")
-          }
-          onClick={() => adapter.openPackageTools(ref)}
-        >
-          {gt("Package tools")}
-        </SkillsAction>
-        {snapshot.teams
-          .filter((team) => team.status === "ready")
-          .map((team) => (
-            <SkillsAction
-              key={team.ref.scope}
-              reason={
-                busy ? reason("busy") : permissions.previewExport ? undefined : reason("denied")
-              }
-              onClick={() => void adapter.previewPublish(ref, team.ref).then(feedback)}
-            >
-              {gt("Review publish to {source}", {
-                source: team.ref.scope === "private" ? gt("Personal") : team.displayName,
-              })}
-            </SkillsAction>
-          ))}
+        {removeSelectionEntries?.length ? (
+          <div className="space-y-1 text-sm">
+            <h4 className="font-medium">
+              {review ? gt("Draft selection") : gt("Selection entries")}
+            </h4>
+            <ul className="space-y-1">
+              {removeSelectionEntries.map((entry) => (
+                <li
+                  key={JSON.stringify([entry.packageId, entry.revisionId])}
+                  className="flex flex-wrap items-start gap-2 wrap-anywhere"
+                >
+                  <span>
+                    <SelectionEntryText entry={entry} />
+                  </span>
+                  <SkillsAction
+                    size="xs"
+                    capability={entry.remove}
+                    onClick={() => preview(() => adapter.previewRemoveSelection(entry))}
+                  >
+                    {gt("Remove {name}", { name: entry.packageId })}
+                  </SkillsAction>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        {review ? (
+          <>
+            <h4 className="font-medium">{gt("Review selection changes")}</h4>
+            <SelectionPreview preview={review.preview} />
+            {targetChanged ? (
+              <p role="alert" className="text-sm">
+                {reason("target-changed")}
+              </p>
+            ) : null}
+            <div className="flex flex-wrap items-start gap-2">
+              <SkillsAction
+                capability={edits.commit}
+                onClick={() => {
+                  if (reviewTarget === null) return;
+                  void adapter.commitSelection(reviewTarget).then((result) => {
+                    if (!result.ok && result.error === "target-changed") setTargetChanged(true);
+                    else feedback(result);
+                  });
+                }}
+              >
+                {gt("Save reviewed selection")}
+              </SkillsAction>
+              <SkillsAction
+                capability={edits.discard}
+                onClick={() => {
+                  adapter.discardSelectionReview();
+                  setTargetChanged(false);
+                  setReviewTarget(null);
+                }}
+              >
+                {gt("Discard selection review")}
+              </SkillsAction>
+            </div>
+          </>
+        ) : null}
+      </div>
+      <div className="flex flex-wrap items-start gap-2">
+        {tools ? (
+          <SkillsAction capability={tools} onClick={() => adapter.openPackageTools(ref)}>
+            {gt("Package tools")}
+          </SkillsAction>
+        ) : null}
+        {snapshot.teams.map((team) => (
+          <SkillsAction
+            key={team.ref.scope}
+            capability={team.publish}
+            onClick={() => void adapter.previewPublish(ref, team.ref).then(feedback)}
+          >
+            {gt("Review publish to {source}", {
+              source: team.ref.scope === "private" ? gt("Personal") : team.displayName,
+            })}
+          </SkillsAction>
+        ))}
       </div>
     </>
   );
 }
 
-export function SkillsLocalPackageTools({
-  detail,
-  adapter,
-  snapshot,
-}: {
-  readonly detail?: Extract<SkillsDetail, { kind: "package" }>;
-  readonly adapter: SkillsManagerAdapter;
-  readonly snapshot: SkillsManagerSnapshot;
-}) {
+function SelectionPreview({ preview }: { readonly preview: LibrarySelectionPreview }) {
   const gt = useGT();
   const reason = useSkillsReason();
+  return (
+    <div className="space-y-2 text-sm wrap-anywhere">
+      <p>
+        {gt("Project")} · {preview.projectId} · {gt("Selection generation")} ·{" "}
+        {preview.baseGeneration}
+      </p>
+      <ul className="space-y-1">
+        {preview.changes.map((change) => (
+          <li key={JSON.stringify([change.packageId, change.componentId, change.change])}>
+            {change.packageId}/{change.componentId} · {reason(change.change)}
+            {change.fromRevisionId ? (
+              <>
+                {" "}
+                · {gt("From revision")} {change.fromRevisionId}
+              </>
+            ) : null}
+            {change.toRevisionId ? (
+              <>
+                {" "}
+                · {gt("To revision")} {change.toRevisionId}
+              </>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {preview.conflicts.map((conflict) => (
+        <div key={JSON.stringify(conflict)} className="space-y-1 text-destructive">
+          {conflict._tag === "ExposedNameCollision" ? (
+            <>
+              <p>
+                {gt("Exposed name collision")} · {conflict.exposedName}
+              </p>
+              <ul>
+                {conflict.components.map((item) => (
+                  <li key={JSON.stringify([item.packageId, item.componentId])}>
+                    {item.packageId}/{item.componentId}
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p>
+              {gt("Component version conflict")} · {conflict.packageId}/{conflict.componentId} ·{" "}
+              {conflict.revisionIds.join(", ")}
+            </p>
+          )}
+        </div>
+      ))}
+      {preview.blockedMcp ? <BlockedMcp components={preview.blockedMcp} /> : null}
+      {preview.locked.length ? <h5 className="font-medium">{gt("Locked components")}</h5> : null}
+      <LockedComponents components={preview.locked} />
+    </div>
+  );
+}
+
+export function SkillsLocalPackageTools({
+  target,
+  adapter,
+  snapshot,
+}: SkillsViewProps & {
+  readonly target: Extract<SkillsPackageTarget, { kind: "local" }>;
+}) {
+  const gt = useGT();
   const feedback = useSkillsFeedback();
-  const { project } = snapshot.launch;
-  const { environmentId } = snapshot.context;
-  const readRevision = adapter.canUsePackageTools("readRevision");
-  const localRef = detail?.target.kind === "local" ? detail.target.ref : null;
-  const revision = localRef && snapshot.rows.find((row) => row.ref === localRef);
+  const { controls } = snapshot;
+  const { environmentId, project } = snapshot.target;
+  const selected = target.ref && snapshot.rows.find((row) => row.ref === target.ref);
   return (
     <div className="min-w-0 space-y-4">
       {project ? (
         <>
-          <h4 className="font-medium">{gt("Registered checkout")}</h4>
+          <h3 className="font-medium">{gt("Registered checkout")}</h3>
           <p className="text-sm wrap-anywhere text-muted-foreground">{project.workspaceRoot}</p>
-          {adapter.canUsePackageTools("inspectCheckout") ? (
-            <>
-              <SkillsAction onClick={() => void adapter.openCheckout(true).then(feedback)}>
-                {gt("Inspect registered checkout")}
-              </SkillsAction>
-              <LibraryCheckoutPin
-                key={project.projectId}
-                environmentId={environmentId}
-                projectId={project.projectId}
-                connected
-              />
-            </>
-          ) : (
-            <p className="text-sm text-muted-foreground">{reason("denied")}</p>
-          )}
-          {adapter.canUsePackageTools("list") ||
-          adapter.canUsePackageTools("inspect") ||
-          adapter.canUsePackageTools("inspectSource") ||
-          adapter.canUsePackageTools("previewTransfer") ? (
-            <ProjectLibrary
-              key={project.projectId}
-              environmentId={environmentId}
-              projectId={project.projectId}
-              connected
-            />
-          ) : null}
+          <SkillsAction
+            capability={controls.openRegisteredCheckout}
+            onClick={() => void adapter.openCheckout(true).then(feedback)}
+          >
+            {gt("Inspect registered checkout")}
+          </SkillsAction>
+          <SkillsDisabledReason capability={controls.openLocalTools} />
+          <ProjectLibrary
+            key={project.projectId}
+            environmentId={environmentId}
+            projectId={project.projectId}
+            connected={controls.openLocalTools.enabled}
+          />
         </>
       ) : (
         <>
           <p className="text-sm text-muted-foreground">
             {gt("Choose a project checkout for saved Library selections.")}
           </p>
-          {adapter.canUsePackageTools("list") ? (
-            <LibraryMcpAuthor
-              environmentId={environmentId}
-              connected
-              onAuthored={adapter.refresh}
-            />
-          ) : null}
+          <SkillsDisabledReason capability={controls.openLocalTools} />
+          <LibraryMcpAuthor
+            key={environmentId}
+            environmentId={environmentId}
+            connected={controls.openLocalTools.enabled}
+            onAuthored={adapter.refresh}
+          />
         </>
       )}
-      {localRef && revision && readRevision ? (
-        <SkillsAction onClick={() => adapter.openDetail(localRef)}>{revision.name}</SkillsAction>
+      {selected ? (
+        <SkillsAction capability={selected.open} onClick={() => adapter.openDetail(selected.ref)}>
+          {selected.name}
+        </SkillsAction>
       ) : null}
     </div>
   );

@@ -1,13 +1,17 @@
+import { LegendList } from "@legendapp/list/react";
 import type {
+  SkillsCopyIdentity,
+  SkillsInventoryPin,
   SkillsManagerAdapter,
+  SkillsManagerRow,
+  SkillsManagerSnapshot,
   SkillsRemoteChip,
-  SkillsRowView,
+  SkillsRowRef,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { msg, useGT, useMessages } from "gt-react";
 
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
-import { useSkillsReason } from "./SkillsFeedback";
+import { SkillsAction, useSkillsFeedback } from "./SkillsFeedback";
 import type { SkillsViewProps } from "./useSkillsManager";
 
 const badgeLabels: Readonly<Record<string, string>> = {
@@ -31,9 +35,18 @@ const badgeLabels: Readonly<Record<string, string>> = {
   "manifest-missing": msg("Manifest missing"),
 };
 
+const emptyLabels = {
+  "signed-out": msg("Sign in to browse Connect skills."),
+  loading: msg("Loading…"),
+  "no-match": msg("No matching skills."),
+  "nothing-here": msg("No skills here yet."),
+  unavailable: msg("Skill results are unavailable."),
+} satisfies Record<NonNullable<SkillsManagerSnapshot["emptyReason"]>, string>;
+
 export function useSkillBadgeLabel() {
-  const m = useMessages();
-  return (tag: string) => (Object.hasOwn(badgeLabels, tag) ? m(badgeLabels[tag]!) : tag);
+  const resolve = useMessages();
+  return (tag: string) =>
+    resolve((Object.hasOwn(badgeLabels, tag) && badgeLabels[tag]) || badgeLabels.unknown!);
 }
 
 export function useSkillChipLabel() {
@@ -42,102 +55,163 @@ export function useSkillChipLabel() {
     chip.ref.source.scope === "private" ? gt("Personal") : chip.displayName;
 }
 
-export function isSkillsConnectSignedOut(snapshot: SkillsViewProps["snapshot"]) {
+export function SkillsCopyLabel({ identity }: { readonly identity: SkillsCopyIdentity }) {
+  const gt = useGT();
+  const badge = useSkillBadgeLabel();
   return (
-    snapshot.teamsStatus === "idle" &&
-    snapshot.sources.some((source) => source.id === "private" && source.status === "unavailable") &&
-    !snapshot.sourceProgress.private?.reason
+    <p className="text-xs wrap-anywhere text-muted-foreground">
+      {badge(identity.provenance)} · {gt("Copy {id}", { id: identity.copyId })}
+      {identity.path ? (
+        <>
+          {" "}
+          · <code>{identity.path}</code>
+        </>
+      ) : null}
+    </p>
   );
 }
 
+export function SkillsPinButton({
+  adapter,
+  pin,
+  rowRef,
+}: {
+  readonly adapter: SkillsManagerAdapter;
+  readonly pin: SkillsInventoryPin;
+  readonly rowRef: SkillsRowRef;
+}) {
+  const gt = useGT();
+  const feedback = useSkillsFeedback();
+  return (
+    <SkillsAction
+      capability={pin.toggle}
+      pressed={pin.pinned}
+      size="xs"
+      onClick={() => void adapter.togglePin(rowRef, pin.key).then(feedback)}
+    >
+      {pin.pinned ? gt("Unpin {name}", { name: pin.key }) : gt("Pin {name}", { name: pin.key })}
+    </SkillsAction>
+  );
+}
+
+const rowKey = (row: SkillsManagerRow) => row.id;
+
 export function SkillsRows({ adapter, snapshot }: SkillsViewProps) {
   const gt = useGT();
-  if (snapshot.rows.length === 0) {
-    return (
-      <p role="status" className="py-3 text-sm text-muted-foreground">
-        {snapshot.tab === "connect" && isSkillsConnectSignedOut(snapshot)
-          ? gt("Sign in to browse Connect skills.")
-          : snapshot.sources.some((source) => source.status === "loading")
-            ? gt("Loading…")
-            : gt("No matching skills.")}
-      </p>
-    );
-  }
-  return (
-    <ul aria-label={gt("Skill results")} className="min-w-0 divide-y divide-border">
-      {snapshot.rows.map((row) => (
-        <SkillsRow
-          key={row.id}
-          row={row}
-          adapter={adapter}
-          canReadRevision={snapshot.permissions.readRevision}
-        />
-      ))}
-    </ul>
+  const resolve = useMessages();
+  return snapshot.emptyReason ? (
+    <p role="status" className="py-3 text-sm text-muted-foreground">
+      {resolve(emptyLabels[snapshot.emptyReason])}
+    </p>
+  ) : (
+    <LegendList
+      data={snapshot.rows}
+      keyExtractor={rowKey}
+      renderItem={({ item }) => <SkillsRow row={item} adapter={adapter} />}
+      estimatedItemSize={100}
+      drawDistance={240}
+      recycleItems={false}
+      role="list"
+      aria-label={gt("Skill results")}
+      className="min-w-0 max-h-[min(60vh,32rem)] overflow-x-hidden overscroll-y-contain"
+    />
   );
 }
 
 function SkillsRow({
   row,
   adapter,
-  canReadRevision,
 }: {
-  readonly row: SkillsRowView;
+  readonly row: SkillsManagerRow;
   readonly adapter: SkillsManagerAdapter;
-  readonly canReadRevision: boolean;
 }) {
   const gt = useGT();
   const label = useSkillBadgeLabel();
   const chipLabel = useSkillChipLabel();
-  const reason = useSkillsReason();
-  const disabled = row.ref.kind === "local" && !canReadRevision;
   return (
-    <li className="min-w-0 space-y-1.5 px-1 py-2.5 [content-visibility:auto] [contain-intrinsic-block-size:auto_4rem]">
-      <Button
-        size="sm-multiline"
-        variant="ghost"
-        disabled={disabled}
-        data-skills-detail-trigger
-        onClick={() => adapter.openDetail(row.ref)}
-      >
-        <span className="text-start wrap-anywhere">{row.name}</span>
-      </Button>
-      {disabled ? <p className="text-xs text-muted-foreground">{reason("denied")}</p> : null}
+    <div role="listitem" className="min-w-0 space-y-1.5 border-b border-border p-2.5">
+      <div className="flex flex-wrap items-start gap-2">
+        <SkillsAction
+          capability={row.open}
+          opensDetail
+          variant="ghost"
+          onClick={() => adapter.openDetail(row.ref)}
+        >
+          {row.name}
+        </SkillsAction>
+        {row.pin ? <SkillsPinButton adapter={adapter} pin={row.pin} rowRef={row.ref} /> : null}
+        {row.pinChoices?.map((pin) => (
+          <SkillsPinButton key={pin.key} adapter={adapter} pin={pin} rowRef={row.ref} />
+        ))}
+        {!row.copyIdentity && row.connectActions.length === 0 ? (
+          <SkillsAction
+            capability={row.tools}
+            opensDetail
+            size="xs"
+            onClick={() => adapter.openPackageTools(row.ref)}
+          >
+            {gt("Package tools")}
+          </SkillsAction>
+        ) : null}
+      </div>
       {row.description ? (
         <p className="text-sm wrap-anywhere text-muted-foreground">{row.description}</p>
       ) : null}
-      {row.badges.length > 0 || row.chips.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {row.badges
-            .filter((badge) => !row.chips.some((chip) => chip.ref.source.scope === badge))
-            .map((badge) => (
-              <Badge key={badge} size="sm" variant="secondary">
-                <span className="wrap-anywhere">{label(badge)}</span>
-              </Badge>
-            ))}
-          {row.chips.map((chip) => (
-            <div
-              key={chip.ref.source.scope}
-              className="flex min-w-0 flex-wrap items-center gap-1.5"
-            >
-              <Button
-                size="sm-multiline"
-                variant="outline"
-                aria-label={gt("{name} in {source}", { name: row.name, source: chipLabel(chip) })}
-                data-skills-detail-trigger
-                onClick={() => adapter.openDetail(row.ref, chip.ref.source)}
-              >
-                <span className="wrap-anywhere">{chipLabel(chip)}</span>
-              </Button>
-              {chip.skillsNextCursor ? (
-                <Button size="xs" variant="ghost" onClick={() => adapter.continueHead(chip.ref)}>
-                  {gt("Continue revision")}
-                </Button>
-              ) : null}
-            </div>
+      {row.copyIdentity ? <SkillsCopyLabel identity={row.copyIdentity} /> : null}
+      <div className="flex flex-wrap items-start gap-1.5">
+        {row.badges
+          .filter(
+            (badge) =>
+              badge !== row.copyIdentity?.provenance &&
+              !row.chips.some((chip) => chip.ref.source.scope === badge),
+          )
+          .map((badge) => (
+            <Badge key={badge} size="sm" variant="secondary">
+              {label(badge)}
+            </Badge>
           ))}
-        </div>
-      ) : null}
-    </li>
+        {row.connectActions.map((action) => {
+          const chip = row.chips.find(
+            (entry) => entry.ref.source.scope === action.ref.source.scope,
+          );
+          const source = chip ? chipLabel(chip) : gt("WS Connect");
+          return (
+            <div key={action.ref.source.scope} className="space-y-1">
+              <SkillsAction
+                capability={action.open}
+                opensDetail
+                size="xs"
+                label={gt("{name} in {source}", { name: row.name, source })}
+                onClick={() => adapter.openDetail(row.ref, action.ref.source)}
+              >
+                {source}
+              </SkillsAction>
+              <details>
+                <summary className="cursor-pointer text-xs text-muted-foreground">
+                  {gt("Revision actions")}
+                </summary>
+                <div className="flex flex-wrap items-start gap-1 pt-1">
+                  <SkillsAction
+                    capability={action.tools}
+                    opensDetail
+                    size="xs"
+                    onClick={() => adapter.openPackageTools(row.ref, action.ref.source)}
+                  >
+                    {gt("Package tools")}
+                  </SkillsAction>
+                  <SkillsAction
+                    capability={action.continueHead}
+                    size="xs"
+                    onClick={() => adapter.continueHead(action.ref)}
+                  >
+                    {gt("Continue revision")}
+                  </SkillsAction>
+                </div>
+              </details>
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }

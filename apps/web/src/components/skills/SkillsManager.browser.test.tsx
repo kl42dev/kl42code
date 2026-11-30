@@ -1,208 +1,160 @@
 import "~/index.css";
-import { skillsManagerFixture as fixtures } from "@t3tools/client-runtime/state/skillsManager.fixture";
-import { ProviderDriverKind } from "@t3tools/contracts";
+import {
+  skillsManagerFixture as fixtures,
+  skillsManagerFixtureResults as results,
+} from "@t3tools/client-runtime/state/skillsManager.fixture";
+import { useMessages } from "gt-react";
 import { StrictMode } from "react";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { mockSkillsFocus, skillsTestAdapter } from "../../../test/skillsAdapter";
+import { skillsReasonLabels } from "./SkillsFeedback";
 import { SkillsManager } from "./SkillsManager";
 
-const { create, registryConfigured } = vi.hoisted(() => ({
-  create: vi.fn(),
-  registryConfigured: vi.fn(),
-}));
-vi.mock(import("../../cloud/wsConnect"), async (original) => ({
+const { create } = vi.hoisted(() => ({ create: vi.fn() }));
+vi.mock(import("@t3tools/client-runtime/state/skillsManager"), async (original) => ({
   ...(await original()),
-  useHasConnectRegistryPublicConfig: registryConfigured,
+  createSkillsManager: create,
 }));
-vi.mock("@t3tools/client-runtime/state/skillsManager", () => ({ createSkillsManager: create }));
+vi.mock(import("../settings/LibrarySettings"), () => ({ LibrarySettings: () => null }));
+vi.mock(import("../settings/ProjectLibrary"), () => ({ ProjectLibrary: () => <></> }));
+vi.mock(import("../settings/LibraryMcpAuthor"), () => ({ LibraryMcpAuthor: () => null }));
 
-const fixtureText = {
-  savedWorktree: "Thread worktree · /worktree",
-  draft: "Registered checkout · /registered",
-  scratch: "Active prompt pins",
-  groupPicker: "Choose project checkout",
-  heldOfflineQuery: "Stale results",
-  truncatedHead: "Continue revision",
-  nextResultWindow: "Back to first results",
-  policyClear: "Reset to inherited pins",
-  coalesced: "Remote Review",
-  scopedEviction: "Access denied",
-  globalEviction: "Sign in to browse Connect skills.",
-  loading: "Loading skill details…",
-  inventory: "Skill pin key",
-  instructions: "No instructions were reported.",
-  checkout: "Worktree locks are read-only here.",
-  connect: "Review pull",
-  pull: "Import confirmed revision",
-  package: "Personal · review-kit",
-  local: "Saved project selection",
-  publish: "Publish revision",
-  error: "Offline",
-} satisfies Record<keyof typeof fixtures, string>;
-
-function setup(key: keyof typeof fixtures, overrides?: Partial<(typeof fixtures)[typeof key]>) {
-  registryConfigured.mockReset().mockReturnValue(true);
-  const mock = skillsTestAdapter({ ...fixtures[key], ...overrides });
+function setup(key: keyof typeof fixtures) {
+  const mock = skillsTestAdapter(fixtures[key]);
   create.mockReset().mockReturnValue(mock.adapter);
   return mock;
 }
 
-describe("Skills renders the shared snapshots", () => {
-  it.each(Object.keys(fixtureText) as (keyof typeof fixtureText)[])("%s", async (key) => {
-    using _focus = mockSkillsFocus();
-    const { adapter } = setup(key);
-    await using screen = await render(<SkillsManager context={fixtures[key].context} />);
+const fixtureNames = Object.keys(fixtures) as (keyof typeof fixtures)[];
+const rawLabels = new Set([
+  ...Object.keys(skillsReasonLabels),
+  "manifest-invalid",
+  "manifest-missing",
+  "account-synced",
+  "worktree-missing",
+  "home-relative",
+  "host-override",
+  "windows-home",
+  "server-relative",
+  "resolved-settings",
+  "live-mcp-session",
+  "system-prompt-append",
+  "no-match",
+  "nothing-here",
+  "selected",
+  "dependency",
+  "thread",
+  "environment",
+  "private",
+]);
 
-    const detail = screen.getByRole("region", {
-      name: key === "package" ? "Package tools" : "Skill details",
-      exact: true,
-    });
-    const expected = fixtures[key].detail
-      ? detail
-      : key === "globalEviction"
-        ? screen.getByRole("region", { name: "Results" })
-        : screen;
-    await expect.element(expected.getByText(fixtureText[key], { exact: true })).toBeVisible();
-
-    switch (key) {
-      case "groupPicker": {
-        expect(
-          screen
-            .getByRole("region", { name: "Skill sources" })
-            .getByText("Unavailable", { exact: true })
-            .elements(),
-        ).toHaveLength(3);
-        await screen.getByRole("combobox", { name: "Choose project checkout" }).click();
-        await page.getByRole("option", { name: "/second" }).click();
-        expect(adapter.selectProject).toHaveBeenCalledWith(
-          fixtures.groupPicker.launch.choices[1]?.projectId,
-        );
-        break;
-      }
-      case "heldOfflineQuery":
-        await expect.element(screen.getByRole("button", { name: "review-helper" })).toBeVisible();
-        await expect.element(screen.getByText("Showing held provider observations.")).toBeVisible();
-        await screen.getByRole("button", { name: "Retry Personal" }).click();
-        expect(adapter.retry).toHaveBeenCalledWith("private");
-        break;
-      case "truncatedHead":
-        await screen.getByRole("button", { name: "Continue revision" }).click();
-        expect(adapter.continueHead).toHaveBeenCalledWith(
-          fixtures.truncatedHead.rows[0]?.chips[0]?.ref,
-        );
-        await screen.getByRole("button", { name: "Load more from Personal" }).click();
-        expect(adapter.loadMore).toHaveBeenCalledWith("private");
-        break;
-      case "nextResultWindow":
-        await expect.element(screen.getByRole("button", { name: "Skill 1000" })).toBeVisible();
-        await screen.getByRole("button", { name: "Back to first results" }).click();
-        expect(adapter.backToFirstResults).toHaveBeenCalledOnce();
-        break;
-      case "policyClear":
-        await expect.element(detail.getByRole("button", { name: "Pin skill" })).toBeDisabled();
-        await expect
-          .element(detail.getByText("Turn on Active prompts in Labs to add pins."))
-          .toBeVisible();
-        await expect.element(detail.getByText("Managed by policy").first()).toBeVisible();
-        await detail.getByRole("button", { name: "Reset to inherited pins" }).click();
-        expect(adapter.setPins).toHaveBeenCalledWith(null);
-        break;
-      case "coalesced":
-        await screen.getByRole("button", { name: "Remote Review in QA Team" }).click();
-        expect(adapter.openDetail).toHaveBeenCalledWith(
-          fixtures.coalesced.rows[0]?.ref,
-          fixtures.coalesced.rows[0]?.chips[1]?.ref.source,
-        );
-        break;
-      case "scopedEviction":
-        await expect
-          .element(screen.getByRole("button", { name: "Remote Review in Personal" }))
-          .toBeVisible();
-        await expect
-          .element(screen.getByRole("button", { name: "Remote Review in QA Team" }))
-          .not.toBeInTheDocument();
-        break;
-      case "globalEviction":
-        await expect
-          .element(screen.getByRole("list", { name: "Skill results" }))
-          .not.toBeInTheDocument();
-        await expect.element(detail).not.toBeInTheDocument();
-        await expect
-          .element(screen.getByRole("button", { name: "Close Package tools" }))
-          .not.toBeInTheDocument();
-        break;
-      case "checkout":
-        await expect
-          .element(detail.getByRole("button", { name: "Write checkout lock" }))
-          .not.toBeInTheDocument();
-        break;
-      case "scratch":
-        await expect
-          .element(
-            screen
-              .getByRole("group", { name: "Skills views" })
-              .getByRole("button", { name: "Project" }),
-          )
-          .not.toBeInTheDocument();
-        await expect
-          .element(screen.getByRole("button", { name: "Inspect checkout pin" }))
-          .not.toBeInTheDocument();
-        break;
-      case "pull":
-        await detail.getByRole("button", { name: "Cancel" }).click();
-        await expect.element(detail).not.toBeInTheDocument();
-        expect(adapter.closeDetail).toHaveBeenCalledOnce();
-        break;
-      default:
-        break;
-    }
-  });
+it.each(fixtureNames)("renders the published %s snapshot without wire labels", async (key) => {
+  using _focus = mockSkillsFocus();
+  setup(key);
+  await using screen = await render(<SkillsManager context={fixtures[key].context} />);
+  const surface = screen.getByRole("region", { name: "Skills", exact: true });
+  await expect.element(surface.getByRole("heading", { name: "Results" })).toBeVisible();
+  const text = (surface.element() as HTMLElement).innerText;
+  const untranslated = text.split(/\n|\s+·\s+/).filter((line) => rawLabels.has(line.trim()));
+  expect(untranslated).toEqual([]);
 });
 
-it("withdraws demand on hide and unmount and stays active through window blur in Strict Mode", async () => {
+function LocalizedReasons() {
+  const resolve = useMessages();
+  return (
+    <ul>
+      {Object.entries(skillsReasonLabels).map(([code, label]) => (
+        <li key={code} data-reason={code}>
+          {resolve(label)}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+it("localizes every typed reason", async () => {
+  await using screen = await render(<LocalizedReasons />);
+  const translations = screen.getByRole("listitem").elements();
+  expect(translations).toHaveLength(Object.keys(skillsReasonLabels).length);
+  for (const reason of translations) {
+    expect(reason.textContent?.trim()).toBeTruthy();
+    expect(reason.textContent).not.toBe(reason.getAttribute("data-reason"));
+  }
+});
+
+it("suspends on document hide, revalidates on return and closes only on host exit", async () => {
   using focus = mockSkillsFocus();
-  const { adapter, listeners } = setup("draft");
+  const { adapter, listeners } = setup("inventory");
   const content = (visible: boolean) => (
     <StrictMode>
-      <SkillsManager context={fixtures.draft.context} visible={visible} />
+      <SkillsManager context={fixtures.inventory.context} visible={visible} />
     </StrictMode>
   );
   await using screen = await render(content(true));
   expect(adapter.setVisible.mock.calls).toEqual([[true]]);
-  expect(adapter.dispose).not.toHaveBeenCalled();
+  const editor = screen.getByRole("textbox", { name: "Skill file" });
+  await editor.fill("# Unsaved\n");
+  focus.focused.mockReturnValue(false);
+  await act(() => window.dispatchEvent(new Event("blur")));
+  expect(adapter.setVisible.mock.calls).toEqual([[true]]);
+  expect(adapter.setSuspended).not.toHaveBeenCalled();
+  expect(adapter.revalidate).not.toHaveBeenCalled();
+
+  focus.visibility.mockReturnValue("hidden");
+  await act(() => document.dispatchEvent(new Event("visibilitychange")));
+  expect(adapter.setSuspended.mock.calls).toEqual([[true]]);
+  focus.focused.mockReturnValue(true);
+  await act(() => window.dispatchEvent(new Event("focus")));
+  expect(adapter.revalidate).not.toHaveBeenCalled();
+  expect(adapter.setVisible.mock.calls).toEqual([[true]]);
+  expect(editor.element()).toHaveValue("# Unsaved\n");
+
+  focus.visibility.mockReturnValue("visible");
+  await act(() => document.dispatchEvent(new Event("visibilitychange")));
+  expect(adapter.setSuspended.mock.calls).toEqual([[true], [false]]);
+  expect(editor.element()).toHaveValue("# Unsaved\n");
+  const beforeFocus = adapter.revalidate.mock.calls.length;
+  await act(() => window.dispatchEvent(new Event("focus")));
+  expect(adapter.revalidate).toHaveBeenCalledTimes(beforeFocus + 1);
+
   await screen.rerender(content(false));
   expect(adapter.setVisible.mock.calls).toEqual([[true], [false]]);
   await act(() => window.dispatchEvent(new Event("focus")));
-  expect(adapter.setVisible).toHaveBeenCalledTimes(2);
-  await screen.rerender(content(true));
-  expect(adapter.setVisible.mock.calls).toEqual([[true], [false], [true]]);
-  focus.focused.mockReturnValue(false);
-  await act(() => window.dispatchEvent(new Event("blur")));
-  expect(adapter.setVisible).toHaveBeenCalledTimes(3);
-  focus.visibility.mockReturnValue("hidden");
-  await act(() => document.dispatchEvent(new Event("visibilitychange")));
-  focus.focused.mockReturnValue(true);
-  await act(() => window.dispatchEvent(new Event("focus")));
-  expect(adapter.setVisible.mock.calls).toEqual([[true], [false], [true], [false]]);
-  focus.visibility.mockReturnValue("visible");
-  await act(() => document.dispatchEvent(new Event("visibilitychange")));
+  expect(adapter.revalidate).toHaveBeenCalledTimes(beforeFocus + 1);
   await screen.unmount();
-  expect(adapter.setVisible.mock.calls).toEqual([
-    [true],
-    [false],
-    [true],
-    [false],
-    [true],
-    [false],
-  ]);
   expect(adapter.dispose).toHaveBeenCalledOnce();
   expect(listeners.size).toBe(0);
 });
 
-it("renders 1,000 scrollable rows and long reviewed IDs without horizontal overflow", async () => {
+it("keeps a file draft through stale detail and a rejected target change", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace } = setup("inventory");
+  const { target, context } = fixtures.inventory;
+  adapter.saveFile.mockResolvedValueOnce(results.targetChanged);
+  await using screen = await render(<SkillsManager context={context} />);
+  const editor = screen.getByRole("textbox", { name: "Skill file" });
+  await editor.fill("# Unsaved\n");
+  await act(() => replace(fixtures.recoverableFileConflict));
+  expect(editor.element()).toHaveValue("# Unsaved\n");
+  expect(screen.getByRole("button", { name: "Save skill file" }).element()).toBeDisabled();
+  await screen.getByRole("button", { name: "Reload skill file" }).click();
+  expect(adapter.rereadFile).toHaveBeenCalledOnce();
+  await act(() =>
+    replace({
+      ...fixtures.inventory,
+      target: fixtures.draft.target,
+    }),
+  );
+  await screen.getByRole("button", { name: "Save skill file" }).click();
+  expect(adapter.saveFile).toHaveBeenCalledWith("# Unsaved\n", target.id);
+  expect(editor.element()).toHaveValue("# Unsaved\n");
+  await expect.element(screen.getByText("The target changed. Your draft was kept.")).toBeVisible();
+});
+
+it("keeps 1,000-row results bounded through scrolling and typing", async () => {
   using _focus = mockSkillsFocus();
   const { update } = setup("publish");
   const row = fixtures.local.rows[0]!;
@@ -218,139 +170,179 @@ it("renders 1,000 scrollable rows and long reviewed IDs without horizontal overf
     container,
   });
   await act(() => update({ rows }));
-  const results = screen.getByRole("list", { name: "Skill results" });
-  expect(results.getByRole("listitem").elements()).toHaveLength(1_000);
-  expect(getComputedStyle(results.getByRole("listitem").last().element()).contentVisibility).toBe(
-    "auto",
-  );
-  results.getByRole("listitem").last().element().scrollIntoView();
-  await expect.element(results.getByRole("button", { name: /^Skill 999 / })).toBeVisible();
+  const list = screen.getByRole("list", { name: "Skill results" });
+  await expect.element(list.getByRole("button", { name: /^Skill 0 / })).toBeVisible();
+  expect(list.getByRole("listitem").elements().length).toBeLessThan(80);
+  const viewport = list.element();
+  await act(() => {
+    viewport.scrollTop = viewport.scrollHeight;
+  });
+  await expect.element(list.getByRole("button", { name: /^Skill 999 / })).toBeVisible();
+  expect(list.getByRole("listitem").elements().length).toBeLessThan(80);
+  await screen.getByRole("searchbox", { name: "Search skills" }).fill("Skill");
+  expect(list.getByRole("listitem").elements().length).toBeLessThan(80);
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
   container.style.width = "1080px";
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
 });
 
-it("routes pin edits and Local selection review actions through the adapter", async () => {
+it("keeps the file receipt after details close and the target changes", async () => {
   using _focus = mockSkillsFocus();
-  const { adapter, update } = setup("draft");
-  await using screen = await render(<SkillsManager context={fixtures.draft.context} />);
-  await screen.getByRole("button", { name: "Active prompt pins" }).click();
-  expect(adapter.openPins).toHaveBeenCalledWith("project");
-  await act(() => update({ detail: { kind: "pins", scope: "project", stored: ["review"] } }));
-  const detail = screen.getByRole("region", { name: "Skill details" });
-  await detail.getByRole("textbox", { name: "Skill pin key" }).fill("concise");
-  await detail.getByRole("button", { name: "Pin skill" }).click();
-  expect(adapter.setPins).toHaveBeenLastCalledWith(["review", "concise"]);
-  await detail.getByRole("button", { name: "Unpin review" }).click();
-  expect(adapter.setPins).toHaveBeenLastCalledWith([]);
-  await detail.getByRole("button", { name: "Close details" }).click();
-  await expect.element(detail).not.toBeInTheDocument();
-
-  const local = fixtures.local.detail;
-  if (local?.kind !== "local" || !local.selection)
-    throw new Error("Missing Local selection fixture");
-  await act(() =>
-    update({ tab: "library", detail: local, permissions: fixtures.local.permissions }),
-  );
-  await detail.getByRole("button", { name: "Select component" }).click();
-  expect(adapter.previewSelection).toHaveBeenCalledWith([
-    {
-      packageId: local.ref.packageId,
-      revisionId: local.ref.revisionId,
-      componentIds: [local.ref.componentId],
-    },
-  ]);
-  await act(() =>
-    update({
-      detail: {
-        ...local,
-        review: {
-          entries: [{ packageId: local.ref.packageId, revisionId: local.ref.revisionId }],
-          preview: {
-            projectId: local.selection!.projectId,
-            baseGeneration: 0,
-            changes: [],
-            conflicts: [],
-            locked: [],
-          },
-        },
-      },
-    }),
-  );
-  await detail.getByRole("button", { name: "Clear selection draft" }).click();
-  expect(adapter.previewSelection).toHaveBeenLastCalledWith([]);
-  await detail.getByRole("button", { name: "Save reviewed selection" }).click();
-  expect(adapter.commitSelection).toHaveBeenCalledOnce();
-  await detail.getByRole("button", { name: "Discard selection review" }).click();
-  expect(adapter.openDetail).toHaveBeenLastCalledWith(local.ref);
-  await detail.getByRole("button", { name: "Package tools" }).click();
-  expect(adapter.openPackageTools).toHaveBeenCalledWith(local.ref);
+  const { adapter, update } = setup("savedFileReceipt");
+  await using screen = await render(<SkillsManager context={fixtures.savedFileReceipt.context} />);
+  const result = screen.getByRole("status", { name: "Skill file result" });
+  await expect.element(result.getByText("Skill file saved", { exact: true })).toBeVisible();
+  await screen.getByRole("button", { name: "Close details" }).click();
+  await act(() => update({ target: fixtures.draft.target }));
+  expect(screen.getByRole("region", { name: "Skill details" }).elements()).toHaveLength(0);
+  expect(result.element().textContent).toContain("review · host · /worktree");
+  await screen.getByRole("button", { name: "Dismiss", exact: true }).click();
+  expect(adapter.dismissFileReceipt).toHaveBeenCalledOnce();
+  await expect.element(result).not.toBeInTheDocument();
 });
 
-it("edits unlocked harness pins across add, unpin, and turn off", async () => {
+it("uses published copy pins and harness edit intents", async () => {
   using _focus = mockSkillsFocus();
-  const { adapter } = setup("draft", {
-    detail: {
-      kind: "pins",
-      scope: "driver",
-      driver: ProviderDriverKind.make("claudeAgent"),
-      stored: ["review"],
-      lockedByPolicy: null,
-    },
-  });
-  await using screen = await render(<SkillsManager context={fixtures.draft.context} />);
-  const detail = screen.getByRole("region", { name: "Skill details" });
-  await detail.getByRole("textbox", { name: "Skill pin key" }).fill("concise");
-  await detail.getByRole("button", { name: "Pin skill" }).click();
-  await detail.getByRole("button", { name: "Unpin review" }).click();
-  await detail.getByRole("button", { name: "Turn pins off" }).click();
-  expect(adapter.setPins.mock.calls).toEqual([[["review", "concise"]], [[]], [[]]]);
-  await expect.element(detail.getByRole("heading", { name: /Claude/ })).toBeVisible();
-});
-
-it("keeps typed file and create drafts across blur and hide with a retained detail", async () => {
-  using focus = mockSkillsFocus();
-  const { adapter } = setup("inventory");
+  const { adapter, replace } = setup("inventory");
   await using screen = await render(<SkillsManager context={fixtures.inventory.context} />);
-  const editor = screen.getByRole("textbox", { name: "Skill file" });
-  await editor.fill("# Unsaved\n");
-  await screen.getByText("Create new prompt skill", { exact: true }).click();
-  const name = screen.getByRole("textbox", { name: "Skill name" });
-  await name.fill("unfinished");
-  focus.focused.mockReturnValue(false);
-  await act(() => window.dispatchEvent(new Event("blur")));
-  expect(adapter.setVisible.mock.calls).toEqual([[true]]);
-  focus.visibility.mockReturnValue("hidden");
-  await act(() => document.dispatchEvent(new Event("visibilitychange")));
-  await expect.element(editor).toHaveValue("# Unsaved\n");
-  await expect.element(name).toHaveValue("unfinished");
-  focus.visibility.mockReturnValue("visible");
-  await act(() => document.dispatchEvent(new Event("visibilitychange")));
-  await expect.element(editor).toHaveValue("# Unsaved\n");
-  await expect.element(name).toHaveValue("unfinished");
-});
-
-it("keeps create fields while the inventory reloads without a launch instance", async () => {
-  using _focus = mockSkillsFocus();
-  const { update } = setup("draft");
-  await using screen = await render(<SkillsManager context={fixtures.draft.context} />);
-  await screen.getByText("Create new prompt skill", { exact: true }).click();
-  const name = screen.getByRole("textbox", { name: "Skill name" });
-  await name.fill("unfinished");
-  await act(() =>
-    update({
-      sourceProgress: {
-        ...fixtures.draft.sourceProgress,
-        inventory: { mode: "skills", reason: null },
-      },
-    }),
+  const results = screen.getByRole("list", { name: "Skill results" });
+  const detail = screen.getByRole("region", { name: "Skill details" });
+  await results.getByRole("button", { name: "Pin review" }).click();
+  expect(adapter.togglePin).toHaveBeenLastCalledWith(fixtures.inventory.rows[0]!.ref, "review");
+  await act(() => replace(fixtures.savedFileReceipt));
+  await detail.getByRole("button", { name: "Unpin review" }).click();
+  expect(adapter.togglePin).toHaveBeenLastCalledWith(
+    fixtures.savedFileReceipt.rows[0]!.ref,
+    "review",
   );
-  await expect.element(name).toHaveValue("unfinished");
-  await act(() => update({ sourceProgress: fixtures.draft.sourceProgress }));
-  await expect.element(name).toHaveValue("unfinished");
+
+  await act(() => replace(fixtures.unlockedDriverPins));
+  await detail.getByRole("textbox", { name: "Skill pin key" }).fill("concise");
+  await detail.getByRole("button", { name: "Pin skill" }).click();
+  expect(adapter.addPin).toHaveBeenCalledWith("concise");
+  await detail.getByRole("button", { name: "Unpin review" }).click();
+  expect(adapter.removePin).toHaveBeenCalledWith("review");
+  await detail.getByRole("button", { name: "Turn pins off" }).click();
+  expect(adapter.turnOffPins).toHaveBeenCalledOnce();
+  expect(adapter.setPins).not.toHaveBeenCalled();
+  await act(() => replace(fixtures.configuredPinsNoMatch));
+  await expect.element(screen.getByText("Not in this inventory", { exact: true })).toBeVisible();
 });
 
-it("restores keyboard focus to the opener and focuses a different entity of the same kind", async () => {
+it("keeps create input and sends the target captured at the first keystroke", async () => {
+  using focus = mockSkillsFocus();
+  const { adapter, replace } = setup("creationOptions");
+  const { target, context } = fixtures.creationOptions;
+  adapter.createSkill.mockImplementationOnce(async () => ({ ok: false, error: "target-changed" }));
+  await using screen = await render(<SkillsManager context={context} />);
+  await screen.getByText("Create new prompt skill", { exact: true }).click();
+  const name = screen.getByRole("textbox", { name: "Skill name" });
+  const body = screen.getByRole("textbox", { name: "Skill instructions" });
+  const scope = screen.getByRole("combobox", { name: "Skill location" });
+  await name.fill("unfinished");
+  await body.fill("Keep these instructions.");
+  await expect
+    .element(screen.getByText("/worktree/.agents/skills/unfinished/SKILL.md", { exact: true }))
+    .toBeVisible();
+  focus.visibility.mockReturnValue("hidden");
+  await act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    replace(fixtures.suspendedCreationOptions);
+  });
+  expect(name.element()).toHaveValue("unfinished");
+  expect(name.element()).toHaveAttribute("readonly");
+  focus.visibility.mockReturnValue("visible");
+  await act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    replace({ ...fixtures.creationOptions, target: fixtures.draft.target });
+  });
+  await scope.click();
+  await page.getByRole("option", { name: "Personal", exact: true }).click();
+  await expect
+    .element(screen.getByText("~/.agents/skills/unfinished/SKILL.md", { exact: true }))
+    .toBeVisible();
+  await screen.getByRole("button", { name: "Create prompt" }).click();
+  expect(adapter.createSkill).toHaveBeenCalledWith(
+    { instanceId: "codex", name: "unfinished", body: "Keep these instructions.", scope: "user" },
+    false,
+    target.id,
+  );
+  expect(body.element()).toHaveValue("Keep these instructions.");
+  await expect.element(screen.getByText("The target changed. Your draft was kept.")).toBeVisible();
+});
+
+it("reviews model selection intents and keeps the review on a rejected target change", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace } = setup("local");
+  const { context, target } = fixtures.local;
+  adapter.commitSelection.mockResolvedValueOnce(results.targetChanged);
+  await using screen = await render(<SkillsManager context={context} />);
+  const detail = screen.getByRole("region", { name: "Skill details" });
+  await detail.getByRole("button", { name: "Select component" }).click();
+  expect(adapter.previewSelectionIntent).toHaveBeenLastCalledWith("component");
+  await act(() => replace(fixtures.localComponentReview));
+  await expect.element(detail.getByText(/Blocked MCP/)).toBeVisible();
+  await expect
+    .element(detail.getByRole("button", { name: "Save reviewed selection" }))
+    .toBeDisabled();
+  await detail.getByRole("button", { name: "Remove review-kit" }).click();
+  expect(adapter.previewRemoveSelection).toHaveBeenCalledWith(
+    expect.objectContaining({ packageId: "review-kit" }),
+  );
+  await detail.getByRole("button", { name: "Select whole package" }).click();
+  expect(adapter.previewSelectionIntent).toHaveBeenLastCalledWith("whole");
+  await act(() => replace({ ...fixtures.localReviewReady, target: fixtures.draft.target }));
+  await detail.getByRole("button", { name: "Save reviewed selection" }).click();
+  expect(adapter.commitSelection).toHaveBeenCalledWith(target.id);
+  await expect.element(detail.getByText("The target changed. Your draft was kept.")).toBeVisible();
+  await expect.element(detail.getByText("Review selection changes")).toBeVisible();
+  await detail.getByRole("button", { name: "Discard selection review" }).click();
+  expect(adapter.discardSelectionReview).toHaveBeenCalledOnce();
+  expect(adapter.previewSelection).not.toHaveBeenCalled();
+});
+
+it("explains disabled Connect tools and retries the model's failed detail in place", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace } = setup("noRegistryConfig");
+  await using screen = await render(<SkillsManager context={fixtures.noRegistryConfig.context} />);
+  const tools = screen.getByRole("button", { name: "Package tools", exact: true });
+  await expect.element(tools).toBeDisabled();
+  await expect
+    .element(tools)
+    .toHaveAccessibleDescription("The Connect registry is not configured.");
+  await act(() => replace(fixtures["pullError-incompatible"]));
+  const detail = screen.getByRole("region", { name: "Skill details" });
+  await expect
+    .element(detail.getByRole("alert"))
+    .toHaveTextContent("Update the server to use this feature.");
+  await detail.getByRole("button", { name: "Retry", exact: true }).click();
+  expect(adapter.retryDetail).toHaveBeenCalledOnce();
+  expect(adapter.openDetail).not.toHaveBeenCalled();
+  expect(adapter.previewPull).not.toHaveBeenCalled();
+});
+
+it("passes a named Connect space and package filter to the adapter", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter } = setup("coalesced");
+  const team = fixtures.coalesced.teams.find((entry) => entry.ref.scope !== "private")!;
+  const localPackageFilter = "review-kit" as NonNullable<
+    (typeof fixtures.local)["localPackageFilter"]
+  >;
+  await using _screen = await render(
+    <SkillsManager
+      context={fixtures.coalesced.context}
+      connectScope={team.ref.scope}
+      localPackageFilter={localPackageFilter}
+    />,
+  );
+  expect(adapter.setLocalPackageFilter).toHaveBeenCalledExactlyOnceWith(localPackageFilter);
+  expect(adapter.openConnectTools).toHaveBeenCalledExactlyOnceWith(team.ref.scope);
+  expect(adapter.setLocalPackageFilter.mock.invocationCallOrder[0]).toBeLessThan(
+    adapter.setVisible.mock.invocationCallOrder[0]!,
+  );
+});
+
+it("restores keyboard focus to a result, or the Results heading if it has gone", async () => {
   using _focus = mockSkillsFocus();
   const { update } = setup("coalesced");
   const connect = fixtures.connect.detail;
@@ -359,142 +351,106 @@ it("restores keyboard focus to the opener and focuses a different entity of the 
   const opener = screen.getByRole("button", { name: "Remote Review", exact: true });
   await opener.click();
   const detail = screen.getByRole("region", { name: "Skill details" });
-  await act(() => update({ detail: connect }));
+  await act(() => update({ detail: connect, controls: fixtures.connect.controls }));
   expect(document.activeElement).toBe(detail.element());
   await screen.getByRole("searchbox", { name: "Search skills" }).click();
   await detail.getByRole("button", { name: "Close details" }).click();
   expect(document.activeElement).toBe(opener.element());
-  await act(() => update({ detail: connect }));
   await opener.click();
+  await act(() => update({ detail: connect }));
   await act(() => update({ detail: { ...connect, row: { ...connect.row, id: "another" } } }));
   expect(document.activeElement).toBe(detail.element());
-  await act(() => update({ rows: [] }));
+  await act(() => update({ rows: [], emptyReason: "no-match" }));
   await detail.getByRole("button", { name: "Close details" }).click();
   expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Results" }).element());
 });
 
-it("explains Connect sign-in inside Package tools and omits the entry without registry configuration", async () => {
+it("chooses a published checkout and returns to the group", async () => {
   using _focus = mockSkillsFocus();
-  const { update } = setup("globalEviction", { packageTools: true });
-  await using screen = await render(<SkillsManager context={fixtures.globalEviction.context} />);
-  const tools = screen.getByRole("region", { name: "Package tools" });
-  await expect.element(tools.getByText("Sign in to browse Connect skills.")).toBeVisible();
-  registryConfigured.mockReturnValue(false);
-  await act(() => update({ busy: true }));
-  await expect.element(tools).not.toBeInTheDocument();
-  await expect
-    .element(screen.getByRole("button", { name: "Package tools", exact: true }))
-    .not.toBeInTheDocument();
-});
-
-it("shows degraded inventory and checkout states", async () => {
-  using _focus = mockSkillsFocus();
-  const inventory = fixtures.savedWorktree.sourceProgress.inventory?.inventory;
-  if (!inventory) throw new Error("Missing inventory fixture");
-  setup("savedWorktree", {
-    sourceProgress: {
-      inventory: {
-        mode: "skills",
-        reason: null,
-        inventory: {
-          ...inventory,
-          checkout: "worktree-missing",
-          instancesTruncated: true,
-          instances: inventory.instances.map((instance) => ({ ...instance, status: "stale" })),
-        },
-      },
-    },
-  });
-  await using screen = await render(<SkillsManager context={fixtures.savedWorktree.context} />);
-  const sources = screen.getByRole("region", { name: "Skill sources" });
-  await expect.element(sources.getByText("Worktree missing")).toBeVisible();
-  await expect.element(sources.getByText("Additional provider instances omitted.")).toBeVisible();
-  await expect.element(sources.getByText(/codex · Stale/)).toBeVisible();
-});
-
-it("routes all available view tabs, inventory and Local rows, and Refresh", async () => {
-  using _focus = mockSkillsFocus();
-  const { adapter, update } = setup("savedWorktree");
-  await using screen = await render(<SkillsManager context={fixtures.savedWorktree.context} />);
-  const views = screen.getByRole("group", { name: "Skills views" });
-  for (const [label, tab] of [
-    ["Project", "project"],
-    ["Environment", "environment"],
-    ["Local Library", "library"],
-    ["WS Connect", "connect"],
-    ["Thread", "thread"],
-  ] as const) {
-    await views.getByRole("button", { name: label, exact: true }).click();
-    expect(adapter.setTab).toHaveBeenLastCalledWith(tab);
-  }
+  const { adapter, replace } = setup("groupPicker");
+  await using screen = await render(<SkillsManager context={fixtures.groupPicker.context} />);
+  await screen.getByRole("button", { name: "/second", exact: true }).click();
+  expect(adapter.selectProject).toHaveBeenCalledWith(
+    fixtures.groupPicker.projectChoices[1]!.project.projectId,
+  );
+  await act(() => replace(fixtures.groupProjectSelected));
+  await screen.getByRole("button", { name: "Choose another checkout" }).click();
+  expect(adapter.returnToGroup).toHaveBeenCalledOnce();
   await screen.getByRole("button", { name: "Refresh", exact: true }).click();
   expect(adapter.refresh).toHaveBeenCalledOnce();
-  await screen
-    .getByRole("list", { name: "Skill results" })
-    .getByRole("button", { name: "Review" })
-    .click();
-  expect(adapter.openDetail).toHaveBeenLastCalledWith(fixtures.savedWorktree.rows[0]?.ref);
-  await views.getByRole("button", { name: "Local Library", exact: true }).click();
-  await act(() => update({ rows: fixtures.local.rows }));
-  await screen.getByRole("list", { name: "Skill results" }).getByRole("button").click();
-  expect(adapter.openDetail).toHaveBeenLastCalledWith(fixtures.local.rows[0]?.ref);
+
+  await act(() => replace(fixtures.scratch));
+  const views = screen.getByRole("group", { name: "Skills views" });
+  expect(views.getByRole("button", { name: "Project" }).elements()).toHaveLength(0);
+  expect(screen.getByRole("button", { name: "Inspect checkout pin" }).elements()).toHaveLength(0);
 });
 
-it("localizes disabled observations and manifest states", async () => {
+it("uses the chosen Connect chip, review destination and removal reference", async () => {
   using _focus = mockSkillsFocus();
-  const detail = fixtures.inventory.detail;
-  if (detail?.kind !== "inventory") throw new Error("Missing inventory fixture");
-  setup("inventory", {
-    detail: {
-      ...detail,
-      observations:
-        detail.observations?.map((row) => ({
-          ...row,
-          enabled: false,
-          disabledReason: "provider-disabled",
-          resolution: "disabled",
-        })) ?? [],
-    },
-    rows: fixtures.inventory.rows.map((row) => ({
-      ...row,
-      badges: ["too-large", "manifest-missing"],
-    })),
-  });
-  await using screen = await render(<SkillsManager context={fixtures.inventory.context} />);
-  await expect.element(screen.getByText(/Disabled by the provider/)).toBeVisible();
-  await expect.element(screen.getByText("Manifest too large", { exact: true })).toBeVisible();
-  await expect.element(screen.getByText("Manifest missing", { exact: true })).toBeVisible();
-});
-
-it("routes reviewed Pull and confirmed removal to the exact Connect revision", async () => {
-  using _focus = mockSkillsFocus();
-  const pull = fixtures.pull.detail;
-  const tools = fixtures.package.detail;
-  const connect = fixtures.connect.detail;
-  if (pull?.kind !== "pull" || tools?.kind !== "package" || connect?.kind !== "connect")
-    throw new Error("Missing Connect fixtures");
-  const action = fixtures.scopedEviction.rows[0]!.chips[0]!.ref;
-  const { adapter, update } = setup("scopedEviction", {
-    detail: { ...connect, row: fixtures.scopedEviction.rows[0]!, action },
-  });
-  await using screen = await render(<SkillsManager context={fixtures.scopedEviction.context} />);
+  const { adapter, replace } = setup("coalesced");
+  const row = fixtures.coalesced.rows[0]!;
+  const team = fixtures.coalesced.teams.find((entry) => entry.ref.scope !== "private")!;
+  await using screen = await render(<SkillsManager context={fixtures.coalesced.context} />);
+  await screen.getByRole("button", { name: "Remote Review in QA Team" }).click();
+  expect(adapter.openDetail).toHaveBeenCalledWith(row.ref, row.connectActions[1]!.ref.source);
+  await screen.getByRole("checkbox", { name: "QA Team" }).click();
+  expect(adapter.setTeamScope).toHaveBeenCalledWith(team.ref.scope, false);
+  await act(() => replace(fixtures.connect));
+  const value = fixtures.connect.detail;
+  if (value?.kind !== "connect") throw new Error("Missing Connect detail");
+  const action = value.remoteActions?.find(({ ref }) => ref.source.scope === team.ref.scope);
+  const personal = value.remoteActions?.find(({ ref }) => ref.source.scope === "private");
+  if (!action || !personal) throw new Error("Missing Connect actions");
   const detail = screen.getByRole("region", { name: "Skill details" });
-  await detail.getByRole("button", { name: "Review pull" }).click();
-  expect(adapter.previewPull.mock.calls).toEqual([
-    [action, fixtures.scopedEviction.context.environmentId],
-  ]);
-  await act(() => update({ detail: pull, permissions: fixtures.pull.permissions }));
+  await detail.getByRole("button", { name: /^Review pull to / }).click();
+  expect(adapter.previewPull).toHaveBeenCalledExactlyOnceWith(
+    action.ref,
+    action.pull[0]!.environmentId,
+  );
+  await expect.element(detail.getByRole("button", { name: "Remove revision" })).toBeDisabled();
+  await act(() => replace({ ...fixtures.connect, detail: { ...value, action: personal.ref } }));
+  await detail.getByRole("button", { name: "Remove revision" }).click();
+  expect(adapter.removeRevision).not.toHaveBeenCalled();
+  await detail.getByRole("button", { name: "Confirm removal" }).click();
+  expect(adapter.removeRevision).toHaveBeenCalledExactlyOnceWith(personal.ref);
+  await act(() => replace(fixtures.pull));
   await detail.getByRole("button", { name: "Import confirmed revision" }).click();
   expect(adapter.confirmRelayReview).toHaveBeenCalledOnce();
-  await act(() =>
-    update({
-      packageTools: true,
-      detail: { ...tools, revisions: [pull.review.summary], actions: [action] },
-    }),
+  await act(() => replace(fixtures.publishTooLarge));
+  await expect
+    .element(detail.getByRole("button", { name: "Publish revision" }))
+    .toHaveAccessibleDescription("This revision exceeds the registry limits.");
+});
+
+it("uses exact continuation capabilities for sources and revision heads", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace } = setup("truncatedHead");
+  await using screen = await render(<SkillsManager context={fixtures.truncatedHead.context} />);
+  await screen.getByRole("button", { name: "Load more from Personal" }).click();
+  expect(adapter.loadMore).toHaveBeenCalledExactlyOnceWith("private");
+  const row = screen.getByRole("list", { name: "Skill results" }).getByRole("listitem");
+  await row.getByText("Revision actions").click();
+  await row.getByRole("button", { name: "Continue revision" }).click();
+  expect(adapter.continueHead).toHaveBeenCalledExactlyOnceWith(
+    fixtures.truncatedHead.rows[0]!.connectActions[0]!.ref,
   );
-  const packageTools = screen.getByRole("region", { name: "Package tools" });
-  await packageTools.getByRole("button", { name: "Remove revision" }).click();
-  expect(adapter.removeRevision).not.toHaveBeenCalled();
-  await packageTools.getByRole("button", { name: "Confirm removal" }).click();
-  expect(adapter.removeRevision.mock.calls).toEqual([[action]]);
+  await act(() => replace(fixtures.suspendedWindow));
+  const pager = screen.getByRole("button", { name: "Back to first results" });
+  await expect.element(pager).toBeDisabled();
+  await expect.element(pager).toHaveAccessibleDescription("Return to Skills to continue.");
+  await act(() => replace(fixtures.nextResultWindow));
+  await pager.click();
+  expect(adapter.backToFirstResults).toHaveBeenCalledOnce();
+});
+
+it("closes a nested checkout with the detail command", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace } = setup("checkout");
+  await using screen = await render(<SkillsManager context={fixtures.checkout.context} />);
+  const detail = screen.getByRole("region", { name: "Skill details" });
+  expect(detail.getByRole("button", { name: "Write checkout lock" }).elements()).toHaveLength(0);
+  await act(() => replace(fixtures.registeredCheckoutTools));
+  await detail.getByRole("button", { name: "Close details" }).click();
+  expect(adapter.closeDetail).toHaveBeenCalledOnce();
+  expect(adapter.closePackageTools).not.toHaveBeenCalled();
 });

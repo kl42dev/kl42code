@@ -1,8 +1,8 @@
-import { getRouteApi, useLocation } from "@tanstack/react-router";
+import { getRouteApi, useLocation, useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 
-import { useProject, useQuietThreadShell } from "../../state/entities";
-import { useEnvironments } from "../../state/environments";
+import { useRightPanelStore } from "../../rightPanelStore";
+import { useQuietThreadShell } from "../../state/entities";
 import { SkillsManager } from "../skills/SkillsManager";
 import { skillsSearchAnchor } from "../skills/skillsRouteSearch";
 import { useSettingsScope } from "./SettingsScopeContext";
@@ -12,10 +12,11 @@ const route = getRouteApi("/_chat/settings/skills");
 
 export function SkillsSettings() {
   const gt = useGT();
+  const navigate = useNavigate();
   const search = route.useSearch();
+  const threadId = search.thread;
   const hash = useLocation({ select: (location) => location.hash });
   const { scope, environment } = useSettingsScope();
-  const { environments } = useEnvironments();
   const environmentId =
     (scope.kind === "environment" || scope.kind === "checkout" || scope.kind === "project"
       ? scope.environmentId
@@ -35,15 +36,8 @@ export function SkillsSettings() {
     scope.kind === "project" && !singleMember && !search.thread && !search.draftProject
       ? scope.members.map((member) => member.id)
       : undefined;
-  const label =
-    environments.find((entry) => entry.environmentId === environmentId)?.label ?? environmentId;
   const thread = useQuietThreadShell(
     environmentId && search.thread ? { environmentId, threadId: search.thread } : null,
-  );
-  const draftProject = useProject(
-    environmentId && !search.thread && search.draftProject
-      ? { environmentId, projectId: search.draftProject }
-      : null,
   );
   return (
     <SettingsPageContainer
@@ -57,18 +51,11 @@ export function SkillsSettings() {
           </p>
         ) : (
           <div className="min-w-0 space-y-3">
-            <p className="text-sm wrap-anywhere text-muted-foreground">
-              {search.thread ? (
-                <>
-                  {gt("Thread")} · {thread?.title ?? search.thread} ·{" "}
-                </>
-              ) : search.draftProject ? (
-                <>
-                  {gt("Project")} · {draftProject?.title ?? search.draftProject} ·{" "}
-                </>
-              ) : null}
-              {gt("Environment")} · {label}
-            </p>
+            {search.thread ? (
+              <p className="text-sm wrap-anywhere text-muted-foreground">
+                {gt("Thread")} · {thread?.title ?? search.thread}
+              </p>
+            ) : null}
             <SkillsManager
               context={{
                 environmentId,
@@ -77,16 +64,33 @@ export function SkillsSettings() {
                 isScratch: false,
                 requestedTab:
                   search.tab ??
-                  (search.thread
-                    ? "thread"
-                    : search.draftProject || projectScope
-                      ? "project"
-                      : "environment"),
+                  (search.connectScope
+                    ? "connect"
+                    : search.localPackageFilter
+                      ? "library"
+                      : search.thread
+                        ? "thread"
+                        : search.draftProject || projectScope
+                          ? "project"
+                          : "environment"),
                 ...(search.driver ? { requestedDriver: search.driver } : {}),
-                ...(search.packageTools ? { packageTools: true } : {}),
+                ...(search.packageTools && !search.connectScope ? { packageTools: true } : {}),
               }}
               {...(groupProjectIds ? { groupProjectIds } : {})}
               {...(search.instance ? { draftInstanceId: search.instance } : {})}
+              {...(search.connectScope ? { connectScope: search.connectScope } : {})}
+              {...(search.localPackageFilter
+                ? { localPackageFilter: search.localPackageFilter }
+                : {})}
+              onOpenFile={
+                threadId
+                  ? (path) => {
+                      const ref = { environmentId, threadId };
+                      useRightPanelStore.getState().openFile(ref, path);
+                      void navigate({ to: "/$environmentId/$threadId", params: ref });
+                    }
+                  : undefined
+              }
             />
           </div>
         )}

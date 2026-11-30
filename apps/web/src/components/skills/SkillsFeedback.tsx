@@ -1,46 +1,101 @@
 import type {
-  ActivePromptSkillError,
-  ProjectHarnessPinsError,
-  SkillInventoryError,
-  SKILL_INVENTORY_DISABLED_REASONS,
-  ThreadInstructionsReadError,
-} from "@t3tools/contracts";
-import type { ConnectSkillsFailure } from "@t3tools/client-runtime/state/connectRegistry";
-import type { LibraryOperationError } from "@t3tools/contracts/libraryRpc";
-import { describeThreadInstructionsError } from "@t3tools/client-runtime/thread-instructions";
-import type { SkillsResult } from "@t3tools/client-runtime/state/skillsManager";
+  SkillsCapability,
+  SkillsCreationPinSkipReason,
+  SkillsFailure,
+  SkillsFileReceipt,
+  SkillsResult,
+  SkillsSourceProgressReason,
+} from "@t3tools/client-runtime/state/skillsManager";
+import type { SKILL_INVENTORY_DISABLED_REASONS } from "@t3tools/contracts";
+import type { LibraryBlockedMcpReason, LibraryLockChange } from "@t3tools/contracts/library";
 import { msg, useGT, useMessages } from "gt-react";
 import { useId, type ReactNode } from "react";
 
-import { Button, type ButtonVariant } from "../ui/button";
+import { Button, type ButtonSize, type ButtonVariant } from "../ui/button";
 import { toastManager } from "../ui/toast";
+import type { SkillsViewProps } from "./useSkillsManager";
 
-type ContractSkillsReason =
-  | ConnectSkillsFailure
+type SkillsReason =
+  | SkillsFailure
+  | SkillsCreationPinSkipReason
+  | SkillsSourceProgressReason
   | (typeof SKILL_INVENTORY_DISABLED_REASONS)[number]
-  | SkillInventoryError["reason"]
-  | ProjectHarnessPinsError["reason"]
-  | LibraryOperationError["reason"]
-  | ActivePromptSkillError["code"];
+  | LibraryBlockedMcpReason
+  | LibraryLockChange["change"];
 
-const reasonLabels = {
-  added: msg("Added"),
-  removed: msg("Removed"),
-  changed: msg("Changed"),
-  "access-denied": msg("Access denied"),
-  "operation-failed": msg("Request failed"),
+export const skillsReasonLabels = {
   busy: msg("A Skills action is already in progress."),
+  hidden: msg("Open Skills to use this action."),
+  suspended: msg("Return to Skills to continue."),
+  checking: msg("Checking that these details are still current…"),
+  stale: msg("These details are out of date."),
+  unavailable: msg("Unavailable"),
+  unsupported: msg("Update the server to use this feature."),
   denied: msg("This action is unavailable for the current connection or target."),
-  "destination-denied": msg("This action is unavailable for the current connection or target."),
+  "inactive-lane": msg("This source is outside the current view."),
+  "no-more": msg("There are no more results."),
+  "signed-out": msg("Sign in to browse Connect skills."),
+  "no-public-config": msg("The Connect registry is not configured."),
+  unselected: msg("Select this team to use its skills."),
+  "needs-project": msg("Choose a project checkout first."),
+  "needs-pin-scope": msg("Open a Thread, Project, or Environment view to pin skills."),
+  "no-providers": msg("No provider instance is available for skill creation."),
+  "driver-mismatch": msg("This instance uses a different harness from the pin editor."),
+  "needs-thread": msg("Open a saved thread first."),
+  "needs-detail": msg("Open the relevant details first."),
+  "needs-choice": msg("Choose a source for this skill."),
+  "read-only": msg("Read-only"),
+  "paused-add": msg("Turn on Active prompts in Labs to add pins."),
   "policy-locked": msg("Managed by policy"),
+  "pin-limit": msg("Remove a pin before adding another."),
+  "invalid-pins": msg("Enter valid skill names."),
+  "no-pins": msg("There are no pins to remove."),
+  "already-inherited": msg("This scope already inherits its pins."),
+  "catalog-pending": msg("Waiting for the skill inventory."),
+  "catalog-failed": msg("Retry the skill inventory before reloading this file."),
+  "missing-copy": msg("This skill copy is no longer available."),
+  "no-review": msg("Open a review first."),
+  "blocked-selection": msg("Resolve selection conflicts before saving."),
+  "too-large": msg("This revision exceeds the registry limits."),
+  "already-selected": msg("Already selected"),
+  "not-applicable": msg("This action does not apply here."),
+  "already-visible": msg("Skills is already open."),
+  "no-receipt": msg("There is no file result to dismiss."),
+  "no-earlier-results": msg("You are already at the first results."),
+  "window-full": msg("Advance the results before continuing this revision."),
+  "lock-current": msg("Lock is current."),
+  "lock-needs-inspection": msg("Inspect the checkout again before writing the lock."),
+  "lock-unwritable": msg(
+    "Lock cannot be written. Check the t3.json declaration and the lock file.",
+  ),
+  "not-selected": msg("Not selected"),
+  "operation-failed": msg("Request failed"),
+  "target-changed": msg("The target changed. Your draft was kept."),
   offline: msg("Offline"),
   incompatible: msg("Update the server to use this feature."),
-  unavailable: msg("Unavailable"),
-  "signed-out": msg("Sign in to browse Connect skills."),
-  stale: msg("The target changed. Open it again and retry."),
-  "paused-add": msg("Turn on Active prompts in Labs to add pins."),
-  "invalid-pins": msg("Enter valid skill names."),
+  "cursor-invalid": msg("Results changed. Refresh and try again."),
+  "cursor-expired": msg("Results changed. Refresh and try again."),
+  "snapshot-changed": msg("Results changed. Refresh and try again."),
+  "revision-gone": msg("This revision is no longer available."),
+  cancelled: msg("Cancelled"),
+  "destination-denied": msg("This action is unavailable for the current connection or target."),
+  "target-unavailable": msg("The selected target is unavailable."),
+  "project-unavailable": msg("Project no longer exists on this environment."),
+  "revision-unavailable": msg("This revision is no longer available."),
+  "checkout-unavailable": msg("The checkout is unavailable."),
+  "source-changed": msg("Source changed. Inspect it again before importing."),
+  "selection-stale": msg("Selection changed elsewhere. Preview again before saving."),
+  "lock-changed": msg("Lock changed on disk. Review the current state, then try again."),
+  "io-error": msg("Could not read or write the skill file."),
+  conflict: msg("The file changed on disk. Reload it to review the current version."),
+  "already-exists": msg("A skill with this name already exists."),
+  "invalid-name": msg("Enter valid skill names."),
   "reduce-pins": msg("Remove invalid pins or reset before adding new ones."),
+  "not-requested": msg("Pinning was not requested."),
+  "not-discovered": msg("The provider has not reported this skill yet."),
+  "provider-disabled": msg("Disabled by the provider"),
+  shadowed: msg("Another copy takes precedence"),
+  invalid: msg("Invalid skill"),
   "partial-no-fs-read": msg(
     "Showing held information. File inspection requires filesystem access.",
   ),
@@ -51,118 +106,160 @@ const reasonLabels = {
   ),
   indexing: msg("The Library index is incomplete."),
   held: msg("Showing held provider observations."),
-  "admission-refused": msg(
-    "This source is at its open-view limit. Close another Skills view and retry.",
-  ),
-  "revision-gone": msg("This revision is no longer available."),
-  conflict: msg("The file or selection changed. Open it again and retry."),
-  "provider-disabled": msg("Disabled by the provider"),
-  shadowed: msg("Another copy takes precedence"),
-  invalid: msg("Invalid skill"),
-  "target-unavailable": msg("The selected target is unavailable."),
-  "cursor-invalid": msg("Results changed. Refresh and try again."),
-  "cursor-expired": msg("Results changed. Refresh and try again."),
-  "snapshot-changed": msg("Results changed. Refresh and try again."),
-  "io-error": msg("Could not read the skill inventory."),
-  "project-unavailable": msg("Project no longer exists on this environment."),
-  "unsupported-driver": msg("This provider does not support harness pins."),
-  "settings-unavailable": msg("Settings are unavailable."),
-  "revision-unavailable": msg("This revision is no longer available."),
-  "checkout-unavailable": msg("The checkout is unavailable."),
-  "lock-changed": msg("Lock changed on disk. Review the current state, then try again."),
-  "lock-unwritable": msg(
-    "Lock cannot be written. Check the t3.json declaration and the lock file.",
-  ),
-  "source-changed": msg("Source changed. Inspect it again before importing."),
-  "selection-stale": msg("Selection changed elsewhere. Preview again before saving."),
-  "portable-invalid": msg("The portable revision is invalid."),
-  "transfer-unavailable": msg("Transfer is unavailable."),
-  "transfer-denied": msg("Access denied"),
-  "transfer-unsupported": msg("This destination does not support portable revisions."),
-  "import-unsupported": msg("Directory import is unavailable on this server's platform."),
-  "source-invalid": msg(
-    "Source rejected. Use an absolute package directory with a valid manifest and no sensitive or unsafe files.",
-  ),
-  "url-invalid": msg("Invalid source URL"),
-  "ref-not-found": msg("Git reference not found"),
-  "ref-ambiguous": msg("The Git reference is ambiguous."),
-  "path-not-found": msg("Path not found"),
-  "layout-mismatch": msg("The source does not match the selected layout."),
-  "source-limit": msg("The source exceeds the import limits."),
-  "source-unreachable": msg("The source could not be reached."),
-  "rate-limited": msg("Too many requests. Try again later."),
-  not_found: msg("File missing"),
-  not_editable: msg("Read-only"),
-  already_exists: msg("A skill with this name already exists."),
-  invalid_name: msg("Enter valid skill names."),
-  missing_workspace: msg("The checkout is unavailable."),
-  unsupported: msg("Unavailable"),
-  too_large: msg("The skill file is too large."),
-  io_error: msg("Could not read or write the skill file."),
-  cancelled: msg("Cancelled"),
-  "revision-filter-requires-skills": msg("This server cannot filter skill revisions."),
-} satisfies Record<ContractSkillsReason, string> & Record<string, string>;
-
-export function isInstructionsError(tag: string): tag is ThreadInstructionsReadError["reason"] {
-  return tag === "thread" || tag === "provider" || tag === "workspace";
-}
+  ready: msg("Ready", { $context: "Skills source status" }),
+  "broker-required": msg("Requires MCP broker (off in this release)"),
+  "definition-missing": msg("MCP definition file missing"),
+  "definition-too-large": msg("MCP definition exceeds 64 KiB"),
+  "definition-invalid": msg("MCP definition invalid"),
+  added: msg("Added"),
+  removed: msg("Removed"),
+  changed: msg("Changed"),
+} satisfies Record<SkillsReason, string>;
 
 export function useSkillsReason() {
-  const m = useMessages();
-  return (tag: string) => {
-    if (isInstructionsError(tag)) return describeThreadInstructionsError(tag, m);
-    const label = Object.hasOwn(reasonLabels, tag)
-      ? reasonLabels[tag as keyof typeof reasonLabels]
-      : undefined;
-    return label ? m(label) : tag;
-  };
+  const gt = useGT();
+  const resolve = useMessages();
+  return (reason: SkillsReason, context?: "file") =>
+    context === "file" && reason === "too-large"
+      ? gt("The skill file is too large.")
+      : resolve(skillsReasonLabels[reason]);
 }
 
-export function useSkillsFeedback() {
+export function useSkillsFeedback(context?: "file") {
   const gt = useGT();
   const reason = useSkillsReason();
   return (result: SkillsResult<unknown>) => {
-    if (!result.ok && result.error !== "cancelled" && result.error !== "stale") {
+    if (!result.ok && result.error !== "cancelled") {
       toastManager.add({
         type: "error",
         title: gt("Skills action failed"),
-        description: reason(result.error),
+        description: reason(result.error, context),
       });
     }
   };
 }
 
+export function SkillsDisabledReason({
+  capability,
+  id,
+}: {
+  readonly capability: SkillsCapability;
+  readonly id?: string;
+}) {
+  const reason = useSkillsReason();
+  return capability.enabled ? null : (
+    <span id={id} className="block text-xs wrap-anywhere text-muted-foreground">
+      {reason(capability.reason)}
+    </span>
+  );
+}
+
 export function SkillsAction({
-  reason,
+  capability,
   onClick,
   children,
   variant = "outline",
+  size = "sm-multiline",
+  type = "button",
+  label,
+  pressed,
   opensDetail,
 }: {
-  readonly reason?: string | undefined;
-  readonly onClick: () => void;
+  readonly capability: SkillsCapability;
+  readonly onClick?: () => void;
   readonly children: ReactNode;
   readonly variant?: ButtonVariant;
+  readonly size?: ButtonSize;
+  readonly type?: "button" | "submit";
+  readonly label?: string;
+  readonly pressed?: boolean;
   readonly opensDetail?: true;
 }) {
   const reasonId = useId();
   return (
-    <div className="min-w-0">
+    <div className="min-w-0 space-y-1">
       <Button
-        size="sm-multiline"
+        size={size}
         variant={variant}
-        disabled={reason !== undefined}
+        type={type}
+        disabled={!capability.enabled}
+        aria-label={label}
+        aria-pressed={pressed}
+        aria-describedby={capability.enabled ? undefined : reasonId}
         data-skills-detail-trigger={opensDetail}
-        aria-describedby={reason ? reasonId : undefined}
         onClick={onClick}
       >
         <span className="wrap-anywhere">{children}</span>
       </Button>
-      {reason ? (
-        <p id={reasonId} className="mt-1 text-xs wrap-anywhere text-muted-foreground">
-          {reason}
+      <SkillsDisabledReason id={reasonId} capability={capability} />
+    </div>
+  );
+}
+
+const receiptLabel = {
+  saved: msg("Skill file saved"),
+  conflict: msg("Skill file changed"),
+  failed: msg("Skills action failed"),
+  deleted: msg("Skill file deleted"),
+  "not-deleted": msg("Skill file was not deleted"),
+  created: msg("Skill file created"),
+} satisfies Record<SkillsFileReceipt["kind"], string>;
+
+export function SkillsReceipt({ adapter, snapshot }: SkillsViewProps) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const reason = useSkillsReason();
+  const receipt = snapshot.fileReceipt;
+  if (!receipt) return null;
+  let note: string | undefined;
+  switch (receipt.kind) {
+    case "conflict":
+      note = reason("conflict");
+      break;
+    case "failed":
+      note = reason(receipt.reason, "file");
+      break;
+    case "created":
+      if (receipt.pin.kind === "pinned") note = gt("The skill was pinned.");
+      if (receipt.pin.kind === "failed")
+        note = gt("The pin could not be updated. {reason}", { reason: reason(receipt.pin.reason) });
+      if (receipt.pin.kind === "not-attempted" && receipt.pin.reason !== "not-requested")
+        note = reason(receipt.pin.reason);
+      if (!note && !receipt.discovered) note = reason("not-discovered");
+      break;
+    case "deleted":
+    case "not-deleted":
+      if (receipt.pin.kind === "removed") note = gt("The pin was removed.");
+      if (receipt.pin.kind === "kept-copy")
+        note = gt("The pin was kept because another copy exists.");
+      if (receipt.pin.kind === "kept-unknown")
+        note = gt("The pin was kept because other copies could not be checked.");
+      if (receipt.pin.kind === "kept-not-deleted") note = gt("The pin was kept.");
+      if (receipt.pin.kind === "failed")
+        note = gt("The pin could not be updated. {reason}", { reason: reason(receipt.pin.reason) });
+      break;
+  }
+  return (
+    <div className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-border p-3">
+      <div
+        role="status"
+        aria-label={gt("Skill file result")}
+        className="min-w-0 space-y-1 wrap-anywhere"
+      >
+        <p className="text-sm font-medium">{resolve(receiptLabel[receipt.kind])}</p>
+        <p className="text-sm text-muted-foreground">
+          {receipt.name} · {receipt.targetLabel}
         </p>
-      ) : null}
+        {note ? <p className="text-sm text-muted-foreground">{note}</p> : null}
+      </div>
+      <SkillsAction
+        capability={snapshot.controls.dismissFileReceipt}
+        size="xs"
+        variant="ghost"
+        onClick={adapter.dismissFileReceipt}
+      >
+        {gt("Dismiss")}
+      </SkillsAction>
     </div>
   );
 }
