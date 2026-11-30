@@ -72,6 +72,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeShell
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeThread
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks
+  | typeof ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop
   | typeof WS_METHODS.peerLinksSubscribeThread
   | typeof WS_METHODS.peerLinksSubscribeThreadTasks
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput

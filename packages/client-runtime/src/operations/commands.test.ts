@@ -15,10 +15,12 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  ThreadTasksError,
   ThreadId,
   TurnItemId,
   WS_METHODS,
   type OrchestrationV2Command,
+  type DispatchGuardedRemoteComposerStopInput,
   type OrchestrationV2ThreadLaunchInput,
   type OrchestrationV2ThreadProjection,
   type ProjectMutation,
@@ -35,6 +37,7 @@ import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import { RpcClientError } from "effect/rpc";
+import { RpcClientDefect } from "effect/rpc/RpcClientError";
 
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -43,12 +46,15 @@ import {
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { RpcPermissionGuard } from "../rpc/client.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
 import {
   archiveThread,
+  dispatchGuardedComposerStop,
   interruptThreadTurn,
+  isUnsupportedGuardedStop,
   revertThreadCheckpoint,
   resumeThreadQueue,
   startThreadTurn,
@@ -81,12 +87,20 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
   readonly advertiseMessageInteractionMode?: boolean;
+  readonly guardedStops?: DispatchGuardedRemoteComposerStopInput[];
 }) {
   const client = {
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
       Effect.sync(() => {
         input.commands.push(command);
         return { sequence: input.commands.length };
+      }),
+    [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: (
+      command: DispatchGuardedRemoteComposerStopInput,
+    ) =>
+      Effect.sync(() => {
+        input.guardedStops?.push(command);
+        return { sequence: 17 };
       }),
     [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (requestInput: {
       readonly threadId: ThreadId;
@@ -1182,13 +1196,55 @@ describe("V2 environment commands", () => {
 
       expect(result).toEqual({ sequence: 1 });
       expect(projectionRequests).toEqual([]);
-      expect(commands).toEqual([
-        {
-          type: "thread.stop",
-          commandId: "stop-outside-history-window",
-          threadId: v2ThreadId,
-        },
-      ]);
+      expect(JSON.stringify(commands)).toBe(
+        `[{"type":"thread.stop","commandId":"stop-outside-history-window","threadId":"${v2ThreadId}"}]`,
+      );
     }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("sends guarded Stop on its own RPC only on the captured session", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const guardedStops: DispatchGuardedRemoteComposerStopInput[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [], guardedStops });
+      const session = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      const payload = {
+        type: "thread.stop",
+        remoteStopMode: "guarded",
+        threadId: v2ThreadId,
+        commandId: CommandId.make("guarded"),
+      } as const;
+      const send = (on: RpcSession.RpcSession) =>
+        dispatchGuardedComposerStop({ ...payload, session: on }).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+        );
+      expect(yield* send(session)).toEqual({ sequence: 17 });
+      expect(Exit.hasInterrupts(yield* Effect.exit(send({ ...session })))).toBe(true);
+      expect(guardedStops).toEqual([payload]);
+      expect(commands).toEqual([]);
+    }),
+  );
+
+  const unknown = `Unknown request tag: ${ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop}`;
+  it.each([
+    ["unknown method", Cause.die(unknown), true],
+    [
+      "wrapped unknown method",
+      Cause.fail(
+        new RpcClientError.RpcClientError({
+          reason: new RpcClientDefect({ message: "Invalid response", cause: new Error(unknown) }),
+        }),
+      ),
+      true,
+    ],
+    ["disabled gate", Cause.fail(new ThreadTasksError({ reason: "unsupported" })), true],
+    ["startup or transport", Cause.fail(new ThreadTasksError({ reason: "unavailable" })), false],
+    ["unrelated method", Cause.die("Unknown request tag: orchestration.dispatch"), false],
+  ] as const)(
+    "downgrades for the next press only on the expected error (%s)",
+    (_name, cause, expected) => {
+      expect(isUnsupportedGuardedStop(cause)).toBe(expected);
+    },
   );
 });
