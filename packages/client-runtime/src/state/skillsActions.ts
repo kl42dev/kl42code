@@ -270,9 +270,10 @@ export function createSkillsActions(
   }
   const live = (ref: Parameters<SkillsManagerAdapter["removeRevision"]>[0]) => {
     const value = detail();
+    const history = value?.kind === "package" ? value : tools?.detail;
     return (
       sources.live(ref) ||
-      (sources.exact(ref.source) && value?.kind === "package" && value.actions.includes(ref))
+      (sources.exact(ref.source) && history?.kind === "package" && history.actions.includes(ref))
     );
   };
   const relay = createSkillsRelayReview({
@@ -366,6 +367,16 @@ export function createSkillsActions(
     checkoutReason,
     lockReason,
   });
+  const rowToolsReason = (
+    ref: SkillsRowView["ref"],
+    source?: NonNullable<Extract<SkillsPackageTarget, { kind: "connect" }>["source"]>,
+  ) =>
+    sources.rowReason(ref) ??
+    (ref.kind === "connect"
+      ? source
+        ? connectToolsReason(source)
+        : "needs-choice"
+      : localToolsReason());
   function openTools(target: SkillsPackageTarget, row?: SkillsRowView, notify = true) {
     seedTools = false;
     const owners =
@@ -433,7 +444,7 @@ export function createSkillsActions(
     if (!operation) return "needs-detail" as const;
     switch (operation.kind) {
       case "row":
-        return actionRow(operation.ref) ? null : ("stale" as const);
+        return sources.openRowReason(operation.ref) ?? (actionRow(operation.ref) ? null : "stale");
       case "pins":
         return pinsReason("driver", operation.driver);
       case "instructions":
@@ -455,7 +466,7 @@ export function createSkillsActions(
   }
   const methods = {
     openDetail(ref, source) {
-      if (!read().visible) return;
+      if (sources.openRowReason(ref)) return;
       const row = sources.openRow(ref);
       if (!row) return;
       if (ref.kind === "connect") {
@@ -730,15 +741,7 @@ export function createSkillsActions(
     pinAffordance,
     remoteAffordance,
     currentDetail: detail,
-    rowToolsReason: (
-      ref: SkillsRowView["ref"],
-      source?: NonNullable<Extract<SkillsPackageTarget, { kind: "connect" }>["source"]>,
-    ) =>
-      ref.kind === "connect"
-        ? source
-          ? connectToolsReason(source)
-          : "needs-choice"
-        : localToolsReason(),
+    rowToolsReason,
     spaceToolsReason: connectToolsReason,
     files,
     selection,
@@ -796,11 +799,23 @@ export function createSkillsActions(
             : current?.kind === "inventory"
               ? files.describe(current)
               : current?.kind === "local"
-                ? selection.describe(current)
+                ? {
+                    ...selection.describe(current),
+                    tools: skillCapability(rowToolsReason(current.ref)),
+                  }
                 : current?.kind === "package"
                   ? { ...current, remoteActions: current.actions.map(remote) }
                   : current?.kind === "connect"
-                    ? { ...current, remoteActions: current.row.chips.map(({ ref }) => remote(ref)) }
+                    ? {
+                        ...current,
+                        tools: skillCapability(
+                          rowToolsReason(
+                            current.row.ref,
+                            current.action?.source ?? actionRow(current.row.ref)?.package?.source,
+                          ),
+                        ),
+                        remoteActions: current.row.chips.map(({ ref }) => remote(ref)),
+                      }
                     : current,
         busy: busy || p?.kind === "loading",
         detailStatus: panel?.state.kind === "current" ? undefined : panel?.state.kind,

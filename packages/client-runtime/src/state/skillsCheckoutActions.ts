@@ -43,11 +43,14 @@ export function createSkillsCheckoutActions({
       const path = registered
         ? launch.project.workspaceRoot
         : (launch.cwd ?? launch.project.workspaceRoot);
+      const input = checkoutInput(launch, registered);
+      const pinUnavailableReason = auth.checkoutPinReason(input);
       return open(["local"], undefined, { kind: "checkout", registered }, async (s) => ({
         kind: "checkout",
         registered,
         path,
-        pin: await inspect(launch, registered, s),
+        pin: input && !pinUnavailableReason ? await auth.call("inspectCheckout", input, s) : null,
+        pinUnavailableReason,
       }));
     },
     writeLock() {

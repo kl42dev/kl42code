@@ -135,11 +135,14 @@ export function revalidateSkillsDetail(
         : current();
     case "checkout": {
       const input = checkoutInput(launch, detail.registered);
-      return input && auth.allows("inspectCheckout", input)
+      const pinUnavailableReason = auth.checkoutPinReason(input);
+      return input && !pinUnavailableReason
         ? auth
             .call("inspectCheckout", input, controller.signal)
-            .then((pin) => current({ ...detail, pin } satisfies Detail<"checkout">))
-        : current();
+            .then((pin) =>
+              current({ ...detail, pin, pinUnavailableReason } satisfies Detail<"checkout">),
+            )
+        : current({ ...detail, pinUnavailableReason });
     }
     case "pull":
       return sources.exact(detail.review.ref.source) ? current() : sourceFailed;

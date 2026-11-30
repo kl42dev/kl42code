@@ -78,6 +78,7 @@ export type SkillsDetail =
       readonly kind: "connect";
       readonly row: SkillsRowView;
       readonly action: ConnectSkillsActionRef | null;
+      readonly tools?: SkillsCapability;
       readonly remoteActions?: readonly SkillsConnectActions[];
     }
   | { readonly kind: "instructions"; readonly value: ThreadInstructionsReadResult }
@@ -87,6 +88,7 @@ export type SkillsDetail =
       readonly revision: LibraryRevisionView;
       readonly selection: LibraryProjectSelection | null;
       readonly checkout: LibraryCheckoutPin | null;
+      readonly tools?: SkillsCapability;
       readonly selected?: SkillsSelectedComponents;
       readonly selectionEdits?: Readonly<
         Record<SkillsSelectionIntent | "commit" | "discard", SkillsCapability>
@@ -104,6 +106,7 @@ export type SkillsDetail =
       readonly registered: boolean;
       readonly path: string;
       readonly pin: LibraryCheckoutPin | null;
+      readonly pinUnavailableReason: SkillsCheckoutPinUnavailable | null;
     }
   | {
       readonly kind: "package";
@@ -130,6 +133,8 @@ export type SkillsPackageTarget =
       readonly packageId: LibraryPackageId | null;
       readonly revisionId: LibraryRevisionId | null;
     };
+
+export type SkillsCheckoutPinUnavailable = "denied" | "unsupported";
 
 export type SkillsDetailOperation =
   | { readonly kind: "row"; readonly ref: SkillsRowRef }
@@ -165,6 +170,7 @@ export type SkillsUnavailable =
   | "checking"
   | "stale"
   | "unavailable"
+  | "unsupported"
   | "denied"
   | "inactive-lane"
   | "no-more"

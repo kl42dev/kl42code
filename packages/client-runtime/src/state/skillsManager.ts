@@ -372,7 +372,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         parent?.source ?? (row.chips.length === 1 ? row.chips[0]?.ref.source : undefined);
       const result = reuseUnchanged(rowViews.get(row), {
         ...row,
-        open: skillCapability(sources.rowReason(row.ref)),
+        open: skillCapability(sources.openRowReason(row.ref)),
         tools: skillCapability(actions.rowToolsReason(row.ref, source)),
         connectActions: row.chips.map(({ ref }) => remote(ref)),
         ...(options.length === 1 && { pin: options[0]! }),

@@ -428,6 +428,17 @@ export function createSkillsAuthority(
       );
     },
     allows,
+    checkoutPinReason(input: ReturnType<typeof checkoutInput>) {
+      const { config, authorization } = value();
+      const server = authorization?.config ?? config;
+      if (
+        server &&
+        (server.libraryCheckoutLock !== 1 ||
+          (input?.threadId && server.libraryCheckoutThreadInspect !== 1))
+      )
+        return "unsupported" as const;
+      return input && allows("inspectCheckout", input) ? null : ("denied" as const);
+    },
     settings,
     paused,
     locked,

@@ -587,7 +587,7 @@ export function createSkillsSources(
     else {
       const s = space(id);
       const l = lanes.get(id);
-      if (s && l)
+      if (s && l && !connectReason())
         void store!.retrySpace(s.ref).then((result) => {
           if (lanes.get(id) === l && !result.ok) {
             l.state = "error";
@@ -626,6 +626,8 @@ export function createSkillsSources(
   });
   const overflowed = laneRows.overflowed;
   const query = () => read().query.trim().toLowerCase();
+  const rowReason = (ref: SkillsRowRef): SkillsUnavailable | null =>
+    surfaceReason() ?? (ref.kind !== "connect" && lanes.get(ref.kind)?.stale ? "stale" : null);
   return {
     ...laneRows,
     exact,
@@ -636,9 +638,10 @@ export function createSkillsSources(
     retry,
     more,
     reset,
-    rowReason(ref: SkillsRowRef): SkillsUnavailable | null {
+    rowReason,
+    openRowReason(ref: SkillsRowRef): SkillsUnavailable | null {
       return (
-        surfaceReason() ?? (ref.kind !== "connect" && lanes.get(ref.kind)?.stale ? "stale" : null)
+        rowReason(ref) ?? (ref.kind === "local" && !auth.allows("readRevision") ? "denied" : null)
       );
     },
     retryTeamsReason: () => surfaceReason() ?? connectReason(),
@@ -828,11 +831,15 @@ export function createSkillsSources(
             surfaceReason() ??
               (l.job
                 ? "busy"
-                : status === "denied"
-                  ? "denied"
-                  : id !== "local" && id !== "inventory" && !s
-                    ? (connectReason() ?? "unavailable")
-                    : null),
+                : id === "local" || id === "inventory"
+                  ? status === "unavailable"
+                    ? read().launch.inventoryTarget
+                      ? "unavailable"
+                      : "needs-project"
+                    : status === "denied"
+                      ? "denied"
+                      : null
+                  : (connectReason() ?? (s ? null : "unavailable"))),
           ),
         } as const;
       });

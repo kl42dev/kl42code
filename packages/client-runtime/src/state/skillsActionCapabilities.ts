@@ -1,6 +1,6 @@
 import type { ProviderDriverKind } from "@t3tools/contracts";
 import type { Detail } from "./skillsActionPanel.ts";
-import type { SkillsAuthority } from "./skillsAuthority.ts";
+import { checkoutInput, type SkillsAuthority } from "./skillsAuthority.ts";
 import type { SkillsRowRef, SkillsView } from "./skillsManager.ts";
 import {
   skillCapability,
@@ -69,7 +69,9 @@ export function skillActionCapabilities({
       ? "needs-project"
       : registered && toolsTarget()?.kind !== "local"
         ? "unavailable"
-        : null);
+        : registered
+          ? auth.checkoutPinReason(checkoutInput(read().launch, true))
+          : null);
   const fileEditReason = (p: SkillsDetail | null, kind: "save" | "delete") =>
     blocked() ??
     (p?.kind !== "inventory"
