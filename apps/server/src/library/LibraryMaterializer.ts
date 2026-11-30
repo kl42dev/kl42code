@@ -30,7 +30,6 @@ import {
   type HeldDirectory,
   type StagingLaunch,
 } from "./libraryProjectionStaging.ts";
-import { sha256Digest } from "./libraryRevision.ts";
 import {
   SKILL_MATERIALIZATION_LIMITS,
   planSkillMaterialization,
@@ -114,13 +113,8 @@ const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const refKey = (ref: LibraryMaterializeRef) =>
   `${ref.packageId}\u0000${ref.revisionId}\u0000${ref.componentId}`;
 
-const bytesEqual = (left: Uint8Array, right: Uint8Array): boolean => {
-  if (left.byteLength !== right.byteLength) return false;
-  for (let index = 0; index < left.byteLength; index += 1) {
-    if (left[index] !== right[index]) return false;
-  }
-  return true;
-};
+const bytesEqual = (left: Uint8Array, right: Uint8Array) =>
+  left.byteLength === right.byteLength && left.every((byte, index) => byte === right[index]);
 
 const errorCode = (cause: unknown): string | undefined =>
   typeof cause === "object" && cause !== null && "code" in cause && typeof cause.code === "string"
@@ -196,9 +190,7 @@ const make = Effect.gen(function* () {
     cause?: unknown,
   ) =>
     Effect.fail(
-      cause === undefined
-        ? new LibraryMaterializerError({ ref, reason })
-        : new LibraryMaterializerError({ ref, reason, cause }),
+      new LibraryMaterializerError(cause === undefined ? { ref, reason } : { ref, reason, cause }),
     );
 
   // Per-call helpers share the materialize span; tracing every directory/file step only adds noise.
@@ -222,31 +214,24 @@ const make = Effect.gen(function* () {
     if (component.kind !== "skill") return yield* fail(ref, "not-skill");
     if (!isPortablePackagePath(component.path)) return yield* fail(ref, "unsafe-path");
 
-    const skillMdPath = `${component.path}/SKILL.md`;
-    const skillMdFile = opened.revision.files.find((item) => item.path === skillMdPath);
+    const skillMdFile = opened.revision.files.find(
+      (item) => item.path === `${component.path}/SKILL.md`,
+    );
     if (skillMdFile === undefined) return yield* fail(ref, "unsupported-layout");
     if (skillMdFile.size > SKILL_MATERIALIZATION_LIMITS.maxFileBytes) {
       return yield* fail(ref, "limit");
     }
 
-    const readRevisionMember = Effect.fnUntraced(function* (memberPath: string) {
-      return yield* opened.readFile(memberPath).pipe(
+    const readRevisionMember = (memberPath: string) =>
+      opened.readFile(memberPath).pipe(
         Effect.catchTags({
           LibraryRevisionFileNotFoundError: (cause) => fail(ref, "revision-unavailable", cause),
           LibraryRevisionCorruptError: (cause) => fail(ref, "revision-unavailable", cause),
           LibraryStorageError: (cause) => fail(ref, "io", cause),
         }),
       );
-    });
 
     const skillMdBytes = yield* readRevisionMember(skillMdFile.path);
-    if (
-      skillMdBytes.byteLength !== skillMdFile.size ||
-      sha256Digest(skillMdBytes) !== skillMdFile.sha256
-    ) {
-      return yield* fail(ref, "revision-unavailable");
-    }
-
     const skillMdText = yield* Effect.try({
       try: () => strictUtf8Decoder.decode(skillMdBytes),
       catch: (cause) => new LibraryMaterializerError({ ref, reason: "unsupported-layout", cause }),
@@ -298,39 +283,33 @@ const make = Effect.gen(function* () {
 
     const expectedReceiptBytes = textEncoder.encode(`v1 ${plan.treeDigest}\n`);
     const expectedFiles = new Map<string, ExpectedFile>(
-      plan.files.map((entry) => [
-        entry.relativePath,
-        {
-          size: entry.descriptor.size,
-          sha256: entry.descriptor.sha256,
-          executable: entry.descriptor.executable,
-        },
+      plan.files.map(({ relativePath, descriptor }) => [
+        relativePath,
+        { size: descriptor.size, sha256: descriptor.sha256, executable: descriptor.executable },
       ]),
     );
 
-    const runStaging = <A>(run: () => Promise<A>) =>
+    const runStaging = <A>(
+      run: () => Promise<A>,
+      mapCode?: (code: string | undefined) => LibraryMaterializerErrorReason | undefined,
+    ) =>
       Effect.tryPromise({
         try: run,
         catch: (cause) =>
           new LibraryMaterializerError({
             ref,
-            reason: isUnsafeStagingEntry(cause) ? "cache-conflict" : "io",
+            reason:
+              mapCode?.(errorCode(cause)) ??
+              (isUnsafeStagingEntry(cause) ? "cache-conflict" : "io"),
             cause,
           }),
       });
-
-    const ensureOwnerOnlyDir = Effect.fnUntraced(function* (parent: HeldDirectory, name: string) {
-      const directory = yield* runStaging(() =>
-        tree.makeDirectory(parent, name, "if-missing", OWNER_DIR_MODE, { exactMode: true }),
-      );
-      const stat = yield* runStaging(() => tree.statDirectory(directory));
-      if (stat.mode !== OWNER_DIR_MODE) return yield* fail(ref, "cache-conflict");
-      return directory;
-    });
+    const runStagedCreate = <A>(run: () => Promise<A>) =>
+      runStaging(run, (code) => (code === "EEXIST" ? "unsafe-path" : undefined));
 
     const verifyTree = Effect.fnUntraced(function* (target: HeldDirectory, createdHere: boolean) {
-      const valid = yield* Effect.tryPromise({
-        try: () =>
+      const valid = yield* runStaging(
+        () =>
           tree.matches(target, expectedFiles, {
             createdHere,
             directoryMode: PUBLISHED_DIR_MODE,
@@ -339,51 +318,27 @@ const make = Effect.gen(function* () {
             strictDirectories: true,
             maxEntriesPerDirectory: SKILL_MATERIALIZATION_LIMITS.maxFiles,
           }),
-        catch: (cause) =>
-          new LibraryMaterializerError({
-            ref,
-            reason:
-              isUnsafeStagingEntry(cause) || errorCode(cause) === "ENOENT"
-                ? "cache-conflict"
-                : "io",
-            cause,
-          }),
-      });
+        (code) => (code === "ENOENT" ? "cache-conflict" : undefined),
+      );
       if (!valid) return yield* fail(ref, "cache-conflict");
     });
 
     const writeOrVerifyReceipt = Effect.fnUntraced(function* (revisionDir: HeldDirectory) {
-      const created = yield* Effect.tryPromise({
-        try: async () => {
-          try {
-            await tree.writeFile(
-              revisionDir,
-              receiptName,
-              expectedReceiptBytes,
-              RECEIPT_FILE_MODE,
-              { fsync: true, unpublished: false },
-            );
-            return true;
-          } catch (cause) {
-            if (errorCode(cause) === "EEXIST") return false;
-            throw cause;
-          }
-        },
-        catch: (cause) =>
-          new LibraryMaterializerError({
-            ref,
-            reason: isUnsafeStagingEntry(cause) ? "cache-conflict" : "io",
-            cause,
-          }),
+      const created = yield* runStaging(async () => {
+        try {
+          await tree.writeFile(revisionDir, receiptName, expectedReceiptBytes, RECEIPT_FILE_MODE, {
+            fsync: true,
+            unpublished: false,
+          });
+          return true;
+        } catch (cause) {
+          if (errorCode(cause) === "EEXIST") return false;
+          throw cause;
+        }
       });
       if (!created) {
-        const existingReceipt = yield* runStaging(() =>
-          tree.readSmallFile(revisionDir, receiptName),
-        );
-        if (
-          existingReceipt.status !== "ok" ||
-          !bytesEqual(existingReceipt.bytes, expectedReceiptBytes)
-        ) {
+        const existing = yield* runStaging(() => tree.readSmallFile(revisionDir, receiptName));
+        if (existing.status !== "ok" || !bytesEqual(existing.bytes, expectedReceiptBytes)) {
           return yield* fail(ref, "cache-conflict");
         }
       }
@@ -400,46 +355,21 @@ const make = Effect.gen(function* () {
         return yield* fail(ref, "cache-conflict");
       }
 
-      const existing = yield* Effect.tryPromise({
-        try: () => tree.openExisting(revisionDir, ref.componentId),
-        catch: (cause) =>
-          new LibraryMaterializerError({
-            ref,
-            reason:
-              isUnsafeStagingEntry(cause) || errorCode(cause) === "EACCES"
-                ? "cache-conflict"
-                : "io",
-            cause,
-          }),
-      });
+      const existing = yield* runStaging(
+        () => tree.openExisting(revisionDir, ref.componentId),
+        (code) => (code === "EACCES" ? "cache-conflict" : undefined),
+      );
       if (existing === null && receipt.status === "missing") return false;
       if (existing === null) return yield* fail(ref, "cache-conflict");
 
       yield* verifyTree(existing, false);
       if (receipt.status === "missing") {
-        // Flush the published directory entry in revisionDir before writing its receipt.
         yield* runStaging(() => tree.fsyncDirectory(revisionDir));
         yield* writeOrVerifyReceipt(revisionDir);
       }
       yield* runStaging(() => tree.confirmPath(directory, existing));
       return true;
     });
-
-    const runStagedCreate = <A>(run: () => Promise<A>) =>
-      Effect.tryPromise({
-        try: run,
-        catch: (cause) =>
-          new LibraryMaterializerError({
-            ref,
-            reason:
-              errorCode(cause) === "EEXIST"
-                ? "unsafe-path"
-                : isUnsafeStagingEntry(cause)
-                  ? "cache-conflict"
-                  : "io",
-            cause,
-          }),
-      });
 
     const stageAndPublish = Effect.fnUntraced(function* (
       revisionDir: HeldDirectory,
@@ -449,58 +379,46 @@ const make = Effect.gen(function* () {
       const staging = yield* runStaging(() =>
         tree.makeDirectory(revisionDir, stagingName, "new", OWNER_DIR_MODE, { exactMode: true }),
       );
-
-      type StagedDir = {
+      const dirsByKey = new Map<string, HeldDirectory>([["", staging]]);
+      const subdirs: Array<{
         readonly dir: HeldDirectory;
         readonly parent: HeldDirectory;
         readonly name: string;
         readonly depth: number;
-      };
-      const dirsByKey = new Map<string, HeldDirectory>([["", staging]]);
-      const subdirs: Array<StagedDir> = [];
-
-      const ensureStagedParent = Effect.fnUntraced(function* (segments: ReadonlyArray<string>) {
-        let current = staging;
-        for (let index = 0; index < segments.length; index += 1) {
-          const key = segments.slice(0, index + 1).join("/");
-          const known = dirsByKey.get(key);
-          if (known !== undefined) {
-            current = known;
-            continue;
-          }
-          const parent = current;
-          const name = segments[index]!;
-          current = yield* runStagedCreate(() =>
-            tree.makeDirectory(parent, name, "new", OWNER_DIR_MODE, { exactMode: true }),
-          );
-          dirsByKey.set(key, current);
-          subdirs.push({ dir: current, parent, name, depth: index + 1 });
-        }
-        return current;
-      });
+      }> = [];
 
       for (const { relativePath, descriptor } of plan.files) {
         const bytes =
           relativePath === "SKILL.md" ? skillMdBytes : yield* readRevisionMember(descriptor.path);
-        if (bytes.byteLength !== descriptor.size || sha256Digest(bytes) !== descriptor.sha256) {
-          return yield* fail(ref, "revision-unavailable");
-        }
         const segments = relativePath.split("/");
-        const parent = yield* ensureStagedParent(segments.slice(0, -1));
+        let parent = staging;
+        for (let index = 0; index < segments.length - 1; index += 1) {
+          const key = segments.slice(0, index + 1).join("/");
+          const known = dirsByKey.get(key);
+          if (known !== undefined) {
+            parent = known;
+            continue;
+          }
+          const dirParent = parent;
+          const name = segments[index]!;
+          parent = yield* runStagedCreate(() =>
+            tree.makeDirectory(dirParent, name, "new", OWNER_DIR_MODE, { exactMode: true }),
+          );
+          dirsByKey.set(key, parent);
+          subdirs.push({ dir: parent, parent: dirParent, name, depth: index + 1 });
+        }
         const mode = descriptor.executable ? PUBLISHED_EXEC_MODE : PUBLISHED_FILE_MODE;
         yield* runStagedCreate(() =>
           tree.writeFile(parent, segments.at(-1)!, bytes, mode, { fsync: true }),
         );
       }
 
-      // Lock down subdirectories bottom-up, then staging root, and verify before renaming.
       for (const subdir of subdirs.toSorted((left, right) => right.depth - left.depth)) {
         yield* runStaging(() =>
           tree.chmodDirectory(subdir.parent, subdir.name, subdir.dir, PUBLISHED_DIR_MODE),
         );
         yield* runStaging(() => tree.fsyncDirectory(subdir.dir));
       }
-
       yield* runStaging(() =>
         tree.chmodDirectory(revisionDir, stagingName, staging, PUBLISHED_DIR_MODE),
       );
@@ -522,37 +440,35 @@ const make = Effect.gen(function* () {
       return false;
     });
 
-    const build = Effect.fnUntraced(function* (): Effect.fn.Return<
-      LibraryMaterializedSkill,
-      LibraryMaterializerError
-    > {
+    return yield* Effect.gen(function* () {
       const stateRoot = yield* runStaging(() => tree.openRoot(canonicalStateDir));
-      const libraryDir = yield* runStaging(() =>
+      let revisionDir = yield* runStaging(() =>
         tree.makeDirectory(stateRoot, "library", "if-missing", OWNER_DIR_MODE),
       );
-      const materializedDir = yield* ensureOwnerOnlyDir(libraryDir, "materialized");
-      const v1Dir = yield* ensureOwnerOnlyDir(materializedDir, "v1");
-      const packageDir = yield* ensureOwnerOnlyDir(v1Dir, ref.packageId);
-      const revisionDir = yield* ensureOwnerOnlyDir(packageDir, revisionHex);
+      for (const segment of ["materialized", "v1", ref.packageId, revisionHex]) {
+        const parent = revisionDir;
+        revisionDir = yield* runStaging(() =>
+          tree.makeDirectory(parent, segment, "if-missing", OWNER_DIR_MODE, { exactMode: true }),
+        );
+        if ((yield* runStaging(() => tree.statDirectory(revisionDir))).mode !== OWNER_DIR_MODE) {
+          return yield* fail(ref, "cache-conflict");
+        }
+      }
 
       const directory = path.join(revisionDir.path, ref.componentId);
-      const skillFile = path.join(directory, "SKILL.md");
-      const finish = (reused: boolean): LibraryMaterializedSkill => ({
+      const reused =
+        (yield* verifyPublishedOrAdopt(revisionDir, directory)) ||
+        (yield* stageAndPublish(revisionDir, directory));
+      return {
         ref,
         directory,
-        skillFile,
+        skillFile: path.join(directory, "SKILL.md"),
         treeDigest: plan.treeDigest,
         fileCount: plan.fileCount,
         totalBytes: plan.totalBytes,
         reused,
-      });
-
-      if (yield* verifyPublishedOrAdopt(revisionDir, directory)) return finish(true);
-      const reusedWinner = yield* stageAndPublish(revisionDir, directory);
-      return finish(reusedWinner);
-    });
-
-    return yield* build().pipe(Effect.ensuring(Effect.promise(() => tree.close())));
+      } satisfies LibraryMaterializedSkill;
+    }).pipe(Effect.ensuring(Effect.promise(() => tree.close())));
   });
 
   const claim = (
@@ -569,44 +485,31 @@ const make = Effect.gen(function* () {
     if (closed) return { action: "closed" };
     const existing = inFlightByRef.get(key);
     if (existing !== undefined) {
-      if (existing.state === "cancelling") {
-        return { action: "wait-cancelling", entry: existing };
-      }
+      if (existing.state === "cancelling") return { action: "wait-cancelling", entry: existing };
       existing.waiters += 1;
       return { action: "join", entry: existing };
     }
-    if (executing < MAX_EXECUTING) {
-      const entry: CoalescedEntry = {
-        key,
-        ref,
-        platform,
-        launch,
-        done: Deferred.makeUnsafe<LibraryMaterializedSkill, LibraryMaterializerError>(),
-        state: "executing",
-        waiters: 1,
-        fiber: null,
-      };
+    const nextState =
+      executing < MAX_EXECUTING ? "executing" : queued.length < MAX_QUEUED ? "queued" : null;
+    if (nextState === null) return { action: "limit" };
+    const entry: CoalescedEntry = {
+      key,
+      ref,
+      platform,
+      launch,
+      done: Deferred.makeUnsafe<LibraryMaterializedSkill, LibraryMaterializerError>(),
+      state: nextState,
+      waiters: 1,
+      fiber: null,
+    };
+    inFlightByRef.set(key, entry);
+    if (nextState === "executing") {
       executing += 1;
       activeEntries.add(entry);
-      inFlightByRef.set(key, entry);
       return { action: "start", entry };
     }
-    if (queued.length < MAX_QUEUED) {
-      const entry: CoalescedEntry = {
-        key,
-        ref,
-        platform,
-        launch,
-        done: Deferred.makeUnsafe<LibraryMaterializedSkill, LibraryMaterializerError>(),
-        state: "queued",
-        waiters: 1,
-        fiber: null,
-      };
-      inFlightByRef.set(key, entry);
-      queued.push(entry);
-      return { action: "join", entry };
-    }
-    return { action: "limit" };
+    queued.push(entry);
+    return { action: "join", entry };
   };
 
   // Internal queue worker launcher; each materialization already runs under materialize's span.
