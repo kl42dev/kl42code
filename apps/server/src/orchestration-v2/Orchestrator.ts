@@ -5887,41 +5887,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadProviderContext(command.threadId)
         .pipe(mapDispatchError(command));
       if (
-        command.apply !== "cancel" &&
-        isRuntimeModeAbove(thread.runtimeMode, command.runtimeMode)
-      ) {
-        const durableSessions = context.providerSessions.filter(
-          (session) => session.driver === "piDurable",
-        );
-        if (durableSessions.length > 0) {
-          for (const session of durableSessions) {
-            const runtime = yield* providerSessions.get(session.id).pipe(mapDispatchError(command));
-            if (Option.isSome(runtime) && runtime.value.tightenRuntimeMode !== undefined) {
-              yield* runtime.value
-                .tightenRuntimeMode(command.runtimeMode)
-                .pipe(mapDispatchError(command));
-            }
-          }
-          const now = yield* DateTime.now;
-          yield* emit(
-            events,
-            command,
-          )({
-            type: "thread.runtime-mode-updated",
-            threadId: command.threadId,
-            providerInstanceId: thread.providerInstanceId,
-            occurredAt: now,
-            payload: {
-              ...thread,
-              updatedAt: now,
-              runtimeMode: command.runtimeMode,
-              runtimeModeChange: null,
-            },
-          });
-          return;
-        }
-      }
-      if (
         context.providerSessions.length > 0 ||
         (thread.runtimeModeChange != null && thread.runtimeModeChange.status !== "applied")
       ) {
