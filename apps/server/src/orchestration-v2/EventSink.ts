@@ -545,12 +545,15 @@ export interface EventSinkV2Shape {
       readonly requestId: OrchestrationV2TurnItem["id"];
       readonly resultId: OrchestrationV2TurnItem["id"];
     };
+    /** Also refuse if the thread's committed contextPolicyRevision moved since the decision read. */
+    readonly expectedThreadContextPolicyRevision?: CommandId | null;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
   }) => Effect.Effect<
     {
       readonly committed: boolean;
       readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
+      readonly threadContextPolicyChanged?: boolean;
     },
     EventSinkV2Error
   >;
@@ -1460,6 +1463,33 @@ const layerBase: Layer.Layer<
                 return {
                   committed: false as const,
                   storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                };
+              }
+            }
+            if (input.expectedThreadContextPolicyRevision !== undefined) {
+              const threadRows = yield* sql<{
+                readonly context_policy_revision: string | null;
+              }>`
+                SELECT
+                  json_extract(payload_json, '$.contextPolicyRevision') AS context_policy_revision
+                FROM orchestration_v2_projection_threads
+                WHERE thread_id = ${input.threadId}
+                LIMIT 1
+              `;
+              const currentThread = threadRows[0];
+              if (currentThread === undefined) {
+                return {
+                  committed: false as const,
+                  storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                };
+              }
+              if (
+                currentThread.context_policy_revision !== input.expectedThreadContextPolicyRevision
+              ) {
+                return {
+                  committed: false as const,
+                  storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                  threadContextPolicyChanged: true as const,
                 };
               }
             }

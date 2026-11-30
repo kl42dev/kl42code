@@ -1057,7 +1057,11 @@ export const layer: Layer.Layer<
           .getThread(projection.thread.id)
           .pipe(Effect.option);
         if (Option.isNone(freshThread)) {
-          return { suppressed: false, currentProviderThread: providerThread };
+          return {
+            suppressed: false,
+            currentProviderThread: providerThread,
+            threadContextPolicyRevision: undefined as CommandId | null | undefined,
+          };
         }
         const currentProviderThread =
           run.freshContext === true
@@ -1078,7 +1082,14 @@ export const layer: Layer.Layer<
           providerThread: currentProviderThread,
           providerSessions,
         });
-        return { suppressed, currentProviderThread: currentProviderThread ?? providerThread };
+        return {
+          suppressed,
+          currentProviderThread: currentProviderThread ?? providerThread,
+          threadContextPolicyRevision: (freshThread.value.contextPolicyRevision ?? null) as
+            | CommandId
+            | null
+            | undefined,
+        };
       });
       const cancelSuppressedIdleCompaction = Effect.fn(
         "ProviderTurnStartService.cancelSuppressedIdleCompaction",
@@ -2550,13 +2561,24 @@ export const layer: Layer.Layer<
           const admission = yield* serverSettings
             .withSettingsSnapshot((settings) =>
               Effect.gen(function* () {
-                const decision = yield* checkTaggedIdleCompactionSuppressed(settings);
-                if (decision.suppressed) {
-                  yield* cancelSuppressedIdleCompaction(decision.currentProviderThread);
-                  return "suppressed" as const;
+                while (true) {
+                  const decision = yield* checkTaggedIdleCompactionSuppressed(settings);
+                  if (decision.suppressed) {
+                    yield* cancelSuppressedIdleCompaction(decision.currentProviderThread);
+                    return "suppressed" as const;
+                  }
+                  const written = yield* eventSink.writeIfRunCurrent({
+                    ...runningWrite,
+                    ...(decision.threadContextPolicyRevision === undefined
+                      ? {}
+                      : {
+                          expectedThreadContextPolicyRevision: decision.threadContextPolicyRevision,
+                        }),
+                  });
+                  if (written.committed) return "committed" as const;
+                  if (written.threadContextPolicyChanged === true) continue;
+                  return "stale" as const;
                 }
-                const { committed } = yield* eventSink.writeIfRunCurrent(runningWrite);
-                return committed ? ("committed" as const) : ("stale" as const);
               }),
             )
             .pipe(

@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import {
   CommandId,
   EventId,
@@ -913,6 +914,185 @@ describe("Claude legacy idle compaction suppression", () => {
             dispatchMode: "start_immediately",
           });
           assert.deepEqual(harness.counts(), { getSettings: 0, withSettingsSnapshot: 0 });
+        }),
+      ),
+  );
+
+  it.effect(
+    "re-evaluates and cancels a starting tagged compaction when a thread override clears before the running write, advancing unheld work and keeping held work held",
+    () =>
+      withClaudeHarness("p1-1-thread-policy-admission-cut", {}, (harness) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+          const threadId = ThreadId.make("p1-1-admission-thread");
+          yield* harness.createThread(threadId);
+          yield* harness.settings.updateSettings({
+            projectContextDefaults: { [harness.projectId]: { contextPolicy: { mode: "off" } } },
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.context-policy.set",
+            commandId: CommandId.make("p1-1:bypass-1"),
+            threadId,
+            contextPolicy: { mode: "providerDefaults" },
+          });
+          yield* dispatchPrompt(threadId, "p1-1-seed", "Seed", {
+            dispatchMode: "start_immediately",
+          });
+          yield* worker.drain();
+          yield* harness.completeLatestTurn(threadId);
+
+          // Case 1: unheld real prompt behind the starting tagged compaction advances after cancel.
+          yield* dispatchTaggedCompact(threadId, "p1-1-tag-unheld", "onReturn", {
+            dispatchMode: "start_immediately",
+          });
+          yield* dispatchPrompt(threadId, "p1-1-unheld-real", "Unheld real prompt", {
+            dispatchMode: "queue_after_active",
+          });
+          const pendingUnheld = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.userMessageId === MessageId.make("msg:p1-1-tag-unheld"),
+          )!;
+          assert.equal(pendingUnheld.status, "starting");
+          {
+            const cutEntered = yield* Deferred.make<void>();
+            const releaseCut = yield* Deferred.make<void>();
+            const writeIfRunCurrent = eventSink.writeIfRunCurrent;
+            let gatedOnce = false;
+            using _gate = vi.spyOn(eventSink, "writeIfRunCurrent").mockImplementation((input) => {
+              const write = writeIfRunCurrent(input);
+              if (
+                !gatedOnce &&
+                input.runId === pendingUnheld.id &&
+                input.events.some(
+                  (event) => event.type === "run.updated" && event.payload.status === "running",
+                )
+              ) {
+                gatedOnce = true;
+                return Deferred.succeed(cutEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseCut)),
+                  Effect.andThen(write),
+                );
+              }
+              return write;
+            });
+            const inFlight = yield* worker.drain().pipe(Effect.forkScoped);
+            yield* Deferred.await(cutEntered);
+            const resetId1 = CommandId.make("p1-1:reinstate-off-1");
+            yield* orchestrator.dispatch({
+              type: "thread.context-policy.set",
+              commandId: resetId1,
+              threadId,
+              contextPolicy: null,
+            });
+            assert.equal(
+              (yield* projectionStore.getThread(threadId)).contextPolicyRevision,
+              resetId1,
+            );
+            yield* Deferred.succeed(releaseCut, undefined);
+            yield* Fiber.join(inFlight);
+          }
+          yield* orchestrator.resumeQueuedRuns;
+          yield* worker.drain();
+          const afterCase1 = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            afterCase1.runs.find((run) => run.id === pendingUnheld.id)?.status,
+            "cancelled",
+          );
+          assert.deepEqual(
+            harness.calls.map(({ kind, text }) => [kind, text]),
+            [
+              ["startTurn", "Seed"],
+              ["startTurn", "Unheld real prompt"],
+            ],
+          );
+          yield* harness.completeLatestTurn(threadId);
+
+          // Case 2: held queued real prompt behind the starting tagged compaction stays held.
+          yield* orchestrator.dispatch({
+            type: "thread.context-policy.set",
+            commandId: CommandId.make("p1-1:bypass-2"),
+            threadId,
+            contextPolicy: { mode: "providerDefaults" },
+          });
+          yield* dispatchTaggedCompact(threadId, "p1-1-tag-held", "onReturn", {
+            dispatchMode: "start_immediately",
+          });
+          yield* dispatchPrompt(threadId, "p1-1-held-real", "Held real prompt", {
+            dispatchMode: "queue_after_active",
+          });
+          const beforeHold = yield* orchestrator.getThreadProjection(threadId);
+          const pendingHeld = beforeHold.runs.find(
+            (run) => run.userMessageId === MessageId.make("msg:p1-1-tag-held"),
+          )!;
+          const queuedHeldReal = beforeHold.runs.find(
+            (run) => run.userMessageId === MessageId.make("msg:p1-1-held-real"),
+          )!;
+          const now = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                type: "run.updated",
+                id: EventId.make("p1-1-mark-real-held"),
+                threadId,
+                runId: queuedHeldReal.id,
+                occurredAt: now,
+                payload: { ...queuedHeldReal, queueHeld: true },
+              },
+            ],
+          });
+          {
+            const cutEntered = yield* Deferred.make<void>();
+            const releaseCut = yield* Deferred.make<void>();
+            const writeIfRunCurrent = eventSink.writeIfRunCurrent;
+            let gatedOnce = false;
+            using _gate = vi.spyOn(eventSink, "writeIfRunCurrent").mockImplementation((input) => {
+              const write = writeIfRunCurrent(input);
+              if (
+                !gatedOnce &&
+                input.runId === pendingHeld.id &&
+                input.events.some(
+                  (event) => event.type === "run.updated" && event.payload.status === "running",
+                )
+              ) {
+                gatedOnce = true;
+                return Deferred.succeed(cutEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseCut)),
+                  Effect.andThen(write),
+                );
+              }
+              return write;
+            });
+            const inFlight = yield* worker.drain().pipe(Effect.forkScoped);
+            yield* Deferred.await(cutEntered);
+            const resetId2 = CommandId.make("p1-1:reinstate-off-2");
+            yield* orchestrator.dispatch({
+              type: "thread.context-policy.set",
+              commandId: resetId2,
+              threadId,
+              contextPolicy: null,
+            });
+            yield* Deferred.succeed(releaseCut, undefined);
+            yield* Fiber.join(inFlight);
+          }
+          yield* orchestrator.resumeQueuedRuns;
+          yield* worker.drain();
+          const afterCase2 = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(
+            afterCase2.runs.find((run) => run.id === pendingHeld.id)?.status,
+            "cancelled",
+          );
+          const heldRealAfter = afterCase2.runs.find((run) => run.id === queuedHeldReal.id)!;
+          assert.equal(heldRealAfter.status, "queued");
+          assert.isTrue(heldRealAfter.queueHeld);
+          assert.deepEqual(
+            harness.calls.map(({ kind, text }) => [kind, text]),
+            [
+              ["startTurn", "Seed"],
+              ["startTurn", "Unheld real prompt"],
+            ],
+          );
         }),
       ),
   );
