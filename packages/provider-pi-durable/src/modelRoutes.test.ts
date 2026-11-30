@@ -1,5 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- destination digest tests cross-check SHA-256 directly.
-import * as NodeCrypto from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 
 import {
@@ -56,15 +54,17 @@ function customRow(
 }
 
 describe("PI_DURABLE_ROUTE_SPECS and resolvePiDurableRoute", () => {
-  it("exposes exactly the six allowlisted route definitions", () => {
-    expect(Object.keys(PI_DURABLE_ROUTE_SPECS)).toEqual([
-      "openai-responses-v1",
-      "custom-responses-v1",
-      "custom-chat-v1",
-      "openrouter-chat-v1",
-      "kimi-coding-chat-candidate-v1",
-      "zai-coding-chat-candidate-v1",
-    ]);
+  it("exposes exactly the six allowlisted route IDs", () => {
+    expect(new Set(Object.keys(PI_DURABLE_ROUTE_SPECS))).toEqual(
+      new Set([
+        "openai-responses-v1",
+        "custom-responses-v1",
+        "custom-chat-v1",
+        "openrouter-chat-v1",
+        "kimi-coding-chat-candidate-v1",
+        "zai-coding-chat-candidate-v1",
+      ]),
+    );
   });
 
   it.each([
@@ -117,126 +117,85 @@ describe("PI_DURABLE_ROUTE_SPECS and resolvePiDurableRoute", () => {
       reportedCostEligible: false,
     },
   ])("resolves built-in route $routeId with exact base, suffix, URL, and policy", (expected) => {
-    const spec = PI_DURABLE_ROUTE_SPECS[expected.routeId];
-    expect(spec).toEqual({
+    const byRouteId = resolvePiDurableRoute({ routeId: expected.routeId });
+    expect(byRouteId).toEqual({
+      ok: true,
+      route: {
+        ...expected,
+        method: "POST",
+        authKind: "bearer-key",
+        billing: expected.defaultBilling,
+      },
+    });
+    expect(PI_DURABLE_ROUTE_SPECS[expected.routeId]).toEqual({
       ...expected,
       method: "POST",
       authKind: "bearer-key",
     });
-
-    const expectedResolved = {
-      ...expected,
-      method: "POST",
-      authKind: "bearer-key",
-      billing: expected.defaultBilling,
-    };
-    expect(resolvePiDurableRoute({ routeId: expected.routeId })).toEqual({
-      ok: true,
-      route: expectedResolved,
-    });
-    expect(resolvePiDurableRoute({ vendor: expected.vendor })).toEqual({
-      ok: true,
-      route: expectedResolved,
-    });
+    expect(resolvePiDurableRoute({ vendor: expected.vendor })).toEqual(byRouteId);
     expect(
       resolvePiDurableRoute({
         routeId: expected.routeId,
         vendor: expected.vendor,
         billing: expected.defaultBilling,
       }),
-    ).toEqual({
-      ok: true,
-      route: expectedResolved,
-    });
+    ).toEqual(byRouteId);
   });
 
   it.each([
-    {
-      label: "omitted endpoint",
-      endpoint: undefined,
-      expectedRouteId: "openai-responses-v1" as const,
-      expectedBase: "https://api.openai.com/v1",
-      expectedFullUrl: "https://api.openai.com/v1/responses",
-      expectedCandidateState: "official" as const,
-      expectedPricingClass: "official" as const,
-    },
-    {
-      label: "exact official base",
-      endpoint: "https://api.openai.com/v1",
-      expectedRouteId: "openai-responses-v1" as const,
-      expectedBase: "https://api.openai.com/v1",
-      expectedFullUrl: "https://api.openai.com/v1/responses",
-      expectedCandidateState: "official" as const,
-      expectedPricingClass: "official" as const,
-    },
-    {
-      label: "official base normalized from case, :443, and trailing slash",
-      endpoint: "HTTPS://API.OPENAI.COM:443/v1/",
-      expectedRouteId: "openai-responses-v1" as const,
-      expectedBase: "https://api.openai.com/v1",
-      expectedFullUrl: "https://api.openai.com/v1/responses",
-      expectedCandidateState: "official" as const,
-      expectedPricingClass: "official" as const,
-    },
-    {
-      label: "same-origin root path",
-      endpoint: "https://api.openai.com/",
-      expectedRouteId: "custom-responses-v1" as const,
-      expectedBase: "https://api.openai.com",
-      expectedFullUrl: "https://api.openai.com/responses",
-      expectedCandidateState: "custom" as const,
-      expectedPricingClass: "custom" as const,
-    },
-    {
-      label: "same-origin alternate path",
-      endpoint: "https://api.openai.com/v1/proxy/",
-      expectedRouteId: "custom-responses-v1" as const,
-      expectedBase: "https://api.openai.com/v1/proxy",
-      expectedFullUrl: "https://api.openai.com/v1/proxy/responses",
-      expectedCandidateState: "custom" as const,
-      expectedPricingClass: "custom" as const,
-    },
-    {
-      label: "same-origin case-distinct path",
-      endpoint: "https://api.openai.com/V1",
-      expectedRouteId: "custom-responses-v1" as const,
-      expectedBase: "https://api.openai.com/V1",
-      expectedFullUrl: "https://api.openai.com/V1/responses",
-      expectedCandidateState: "custom" as const,
-      expectedPricingClass: "custom" as const,
-    },
-    {
-      label: "same host with non-default port",
-      endpoint: "https://api.openai.com:8443/v1",
-      expectedRouteId: "custom-responses-v1" as const,
-      expectedBase: "https://api.openai.com:8443/v1",
-      expectedFullUrl: "https://api.openai.com:8443/v1/responses",
-      expectedCandidateState: "custom" as const,
-      expectedPricingClass: "custom" as const,
-    },
-    {
-      label: "tailnet custom Responses gateway",
-      endpoint: "https://gateway.tailnet-01.ts.net/openai/v1/",
-      expectedRouteId: "custom-responses-v1" as const,
-      expectedBase: "https://gateway.tailnet-01.ts.net/openai/v1",
-      expectedFullUrl: "https://gateway.tailnet-01.ts.net/openai/v1/responses",
-      expectedCandidateState: "custom" as const,
-      expectedPricingClass: "custom" as const,
-    },
-  ])(
-    "classifies vendor 'openai' with $label as $expectedRouteId",
-    ({
-      endpoint,
-      expectedRouteId,
-      expectedBase,
-      expectedFullUrl,
-      expectedCandidateState,
-      expectedPricingClass,
-    }) => {
-      const result = resolvePiDurableRoute(
-        endpoint === undefined ? { vendor: "openai" } : { vendor: "openai", endpoint },
-      );
-      expect(result).toEqual({
+    [
+      "exact official base",
+      "https://api.openai.com/v1",
+      "openai-responses-v1",
+      "https://api.openai.com/v1",
+      "official",
+    ],
+    [
+      "official base normalized from case, :443, and trailing slash",
+      "HTTPS://API.OPENAI.COM:443/v1/",
+      "openai-responses-v1",
+      "https://api.openai.com/v1",
+      "official",
+    ],
+    [
+      "same-origin root path",
+      "https://api.openai.com/",
+      "custom-responses-v1",
+      "https://api.openai.com",
+      "custom",
+    ],
+    [
+      "same-origin alternate path",
+      "https://api.openai.com/v1/proxy/",
+      "custom-responses-v1",
+      "https://api.openai.com/v1/proxy",
+      "custom",
+    ],
+    [
+      "same-origin case-distinct path",
+      "https://api.openai.com/V1",
+      "custom-responses-v1",
+      "https://api.openai.com/V1",
+      "custom",
+    ],
+    [
+      "same host with non-default port",
+      "https://api.openai.com:8443/v1",
+      "custom-responses-v1",
+      "https://api.openai.com:8443/v1",
+      "custom",
+    ],
+    [
+      "tailnet custom Responses gateway",
+      "https://gateway.tailnet-01.ts.net/openai/v1/",
+      "custom-responses-v1",
+      "https://gateway.tailnet-01.ts.net/openai/v1",
+      "custom",
+    ],
+  ] as const)(
+    "classifies vendor 'openai' with %s as %s",
+    (_label, endpoint, expectedRouteId, expectedBase, expectedClass) => {
+      expect(resolvePiDurableRoute({ vendor: "openai", endpoint })).toEqual({
         ok: true,
         route: {
           routeId: expectedRouteId,
@@ -244,11 +203,11 @@ describe("PI_DURABLE_ROUTE_SPECS and resolvePiDurableRoute", () => {
           api: "openai-responses",
           canonicalBase: expectedBase,
           pathSuffix: "/responses",
-          expectedFullUrl,
+          expectedFullUrl: `${expectedBase}/responses`,
           method: "POST",
           authKind: "bearer-key",
-          candidateState: expectedCandidateState,
-          pricingClass: expectedPricingClass,
+          candidateState: expectedClass,
+          pricingClass: expectedClass,
           defaultBilling: "pay-per-use",
           billing: "pay-per-use",
           reportedCostEligible: false,
@@ -258,91 +217,72 @@ describe("PI_DURABLE_ROUTE_SPECS and resolvePiDurableRoute", () => {
   );
 
   it.each([
-    {
-      label: "custom-responses-v1 default pay-per-use",
-      input: {
-        routeId: "custom-responses-v1",
-        endpoint: "https://proxy.internal.example/v1/",
-      } satisfies PiDurableRouteInput,
-      expectedRouteId: "custom-responses-v1",
-      expectedVendor: "openai",
-      expectedApi: "openai-responses",
-      expectedBase: "https://proxy.internal.example/v1",
-      expectedSuffix: "/responses",
-      expectedFullUrl: "https://proxy.internal.example/v1/responses",
-      expectedBilling: "pay-per-use",
-    },
-    {
-      label: "custom-responses-v1 explicit subscription",
-      input: {
+    [
+      "custom-responses-v1 default pay-per-use",
+      { routeId: "custom-responses-v1", endpoint: "https://proxy.internal.example/v1/" },
+      "custom-responses-v1",
+      "openai",
+      "openai-responses",
+      "https://proxy.internal.example/v1",
+      "/responses",
+      "pay-per-use",
+    ],
+    [
+      "custom-responses-v1 explicit subscription and already suffixed base with trailing slash",
+      {
         vendor: "openai",
-        endpoint: "https://proxy.internal.example/v1",
+        endpoint: "https://proxy.internal.example/v1/responses/",
         billing: "subscription",
-      } satisfies PiDurableRouteInput,
-      expectedRouteId: "custom-responses-v1",
-      expectedVendor: "openai",
-      expectedApi: "openai-responses",
-      expectedBase: "https://proxy.internal.example/v1",
-      expectedSuffix: "/responses",
-      expectedFullUrl: "https://proxy.internal.example/v1/responses",
-      expectedBilling: "subscription",
-    },
-    {
-      label: "custom-chat-v1 via vendor with root base",
-      input: {
-        vendor: "openai-compatible",
-        endpoint: "https://100.64.0.10:8443/",
-      } satisfies PiDurableRouteInput,
-      expectedRouteId: "custom-chat-v1",
-      expectedVendor: "openai-compatible",
-      expectedApi: "openai-completions",
-      expectedBase: "https://100.64.0.10:8443",
-      expectedSuffix: "/chat/completions",
-      expectedFullUrl: "https://100.64.0.10:8443/chat/completions",
-      expectedBilling: "pay-per-use",
-    },
-    {
-      label: "custom-chat-v1 explicit subscription and unconditional suffix append",
-      input: {
+      },
+      "custom-responses-v1",
+      "openai",
+      "openai-responses",
+      "https://proxy.internal.example/v1/responses",
+      "/responses",
+      "subscription",
+    ],
+    [
+      "custom-chat-v1 via vendor with root base",
+      { vendor: "openai-compatible", endpoint: "https://100.64.0.10:8443/" },
+      "custom-chat-v1",
+      "openai-compatible",
+      "openai-completions",
+      "https://100.64.0.10:8443",
+      "/chat/completions",
+      "pay-per-use",
+    ],
+    [
+      "custom-chat-v1 explicit subscription and already suffixed base with trailing slash",
+      {
         routeId: "custom-chat-v1",
-        endpoint: "https://llm.local.example/v1/chat/completions",
+        endpoint: "https://llm.local.example/v1/chat/completions/",
         billing: "subscription",
-      } satisfies PiDurableRouteInput,
-      expectedRouteId: "custom-chat-v1",
-      expectedVendor: "openai-compatible",
-      expectedApi: "openai-completions",
-      expectedBase: "https://llm.local.example/v1/chat/completions",
-      expectedSuffix: "/chat/completions",
-      expectedFullUrl: "https://llm.local.example/v1/chat/completions/chat/completions",
-      expectedBilling: "subscription",
-    },
-  ])(
-    "resolves custom route ($label)",
-    ({
-      input,
-      expectedRouteId,
-      expectedVendor,
-      expectedApi,
-      expectedBase,
-      expectedSuffix,
-      expectedFullUrl,
-      expectedBilling,
-    }) => {
+      },
+      "custom-chat-v1",
+      "openai-compatible",
+      "openai-completions",
+      "https://llm.local.example/v1/chat/completions",
+      "/chat/completions",
+      "subscription",
+    ],
+  ] as const)(
+    "resolves custom route (%s)",
+    (_label, input, routeId, vendor, api, canonicalBase, pathSuffix, billing) => {
       expect(resolvePiDurableRoute(input)).toEqual({
         ok: true,
         route: {
-          routeId: expectedRouteId,
-          vendor: expectedVendor,
-          api: expectedApi,
-          canonicalBase: expectedBase,
-          pathSuffix: expectedSuffix,
-          expectedFullUrl,
+          routeId,
+          vendor,
+          api,
+          canonicalBase,
+          pathSuffix,
+          expectedFullUrl: `${canonicalBase}${pathSuffix}`,
           method: "POST",
           authKind: "bearer-key",
           candidateState: "custom",
           pricingClass: "custom",
           defaultBilling: "pay-per-use",
-          billing: expectedBilling,
+          billing,
           reportedCostEligible: false,
         },
       });
@@ -350,101 +290,77 @@ describe("PI_DURABLE_ROUTE_SPECS and resolvePiDurableRoute", () => {
   );
 
   it.each([
-    {
-      label: "unsupported routeId",
-      input: { routeId: "anthropic-messages-v1" },
-      reason: "unsupported-route" as const,
-    },
-    {
-      label: "prototype property routeId",
-      input: { routeId: "toString" },
-      reason: "unsupported-route" as const,
-    },
-    {
-      label: "unsupported vendor anthropic",
-      input: { vendor: "anthropic" },
-      reason: "unsupported-route" as const,
-    },
-    {
-      label: "unsupported vendor deepseek",
-      input: { vendor: "deepseek" },
-      reason: "unsupported-route" as const,
-    },
-    {
-      label: "mismatched routeId and vendor",
-      input: { routeId: "openrouter-chat-v1", vendor: "openai" },
-      reason: "unsupported-route" as const,
-    },
-    {
-      label: "invalid billing string",
-      input: { routeId: "openai-responses-v1", billing: "free" },
-      reason: "unsupported-route" as const,
-    },
-    {
-      label: "subscription billing on official openai-responses-v1",
-      input: { routeId: "openai-responses-v1", billing: "subscription" },
-      reason: "unsupported-route" as const,
-    },
-    {
-      label: "subscription billing on vendor openai with official URL",
-      input: {
-        vendor: "openai",
-        endpoint: "https://api.openai.com:443/v1/",
-        billing: "subscription",
-      },
-      reason: "unsupported-route" as const,
-    },
-    {
-      label: "pay-per-use billing on kimi subscription candidate",
-      input: { routeId: "kimi-coding-chat-candidate-v1", billing: "pay-per-use" },
-      reason: "unsupported-route" as const,
-    },
-    {
-      label: "missing endpoint on custom-chat-v1",
-      input: { routeId: "custom-chat-v1" },
-      reason: "invalid-endpoint" as const,
-    },
-    {
-      label: "missing endpoint on vendor openai-compatible",
-      input: { vendor: "openai-compatible" },
-      reason: "invalid-endpoint" as const,
-    },
-    {
-      label: "missing endpoint on custom-responses-v1",
-      input: { routeId: "custom-responses-v1" },
-      reason: "invalid-endpoint" as const,
-    },
-    {
-      label: "official OpenAI base passed to custom-responses-v1",
-      input: { routeId: "custom-responses-v1", endpoint: "HTTPS://API.OPENAI.COM:443/v1/" },
-      reason: "invalid-endpoint" as const,
-    },
-    {
-      label: "explicit endpoint on built-in openai-responses-v1",
-      input: { routeId: "openai-responses-v1", endpoint: "https://api.openai.com/v1" },
-      reason: "invalid-endpoint" as const,
-    },
-    {
-      label: "explicit endpoint on built-in openrouter-chat-v1",
-      input: { routeId: "openrouter-chat-v1", endpoint: "https://openrouter.ai/api/v1" },
-      reason: "invalid-endpoint" as const,
-    },
-    {
-      label: "explicit endpoint on vendor openrouter",
-      input: { vendor: "openrouter", endpoint: "https://openrouter.ai/api/v1" },
-      reason: "invalid-endpoint" as const,
-    },
-    {
-      label: "explicit endpoint on vendor kimi-coding",
-      input: { vendor: "kimi-coding", endpoint: "https://api.kimi.com/coding/v1" },
-      reason: "invalid-endpoint" as const,
-    },
-    {
-      label: "explicit endpoint on vendor zai",
-      input: { vendor: "zai", endpoint: "https://api.z.ai/api/coding/paas/v4" },
-      reason: "invalid-endpoint" as const,
-    },
-  ])("rejects $label with $reason", ({ input, reason }) => {
+    ["unsupported routeId", { routeId: "anthropic-messages-v1" }, "unsupported-route"],
+    ["prototype property routeId", { routeId: "toString" }, "unsupported-route"],
+    ["unsupported vendor anthropic", { vendor: "anthropic" }, "unsupported-route"],
+    ["unsupported vendor deepseek", { vendor: "deepseek" }, "unsupported-route"],
+    [
+      "mismatched routeId and vendor",
+      { routeId: "openrouter-chat-v1", vendor: "openai" },
+      "unsupported-route",
+    ],
+    [
+      "invalid billing string",
+      { routeId: "openai-responses-v1", billing: "free" },
+      "unsupported-route",
+    ],
+    [
+      "subscription billing on official openai-responses-v1",
+      { routeId: "openai-responses-v1", billing: "subscription" },
+      "unsupported-route",
+    ],
+    [
+      "subscription billing on vendor openai with official URL",
+      { vendor: "openai", endpoint: "https://api.openai.com:443/v1/", billing: "subscription" },
+      "unsupported-route",
+    ],
+    [
+      "pay-per-use billing on kimi subscription candidate",
+      { routeId: "kimi-coding-chat-candidate-v1", billing: "pay-per-use" },
+      "unsupported-route",
+    ],
+    ["missing endpoint on custom-chat-v1", { routeId: "custom-chat-v1" }, "invalid-endpoint"],
+    [
+      "missing endpoint on vendor openai-compatible",
+      { vendor: "openai-compatible" },
+      "invalid-endpoint",
+    ],
+    [
+      "missing endpoint on custom-responses-v1",
+      { routeId: "custom-responses-v1" },
+      "invalid-endpoint",
+    ],
+    [
+      "official OpenAI base passed to custom-responses-v1",
+      { routeId: "custom-responses-v1", endpoint: "HTTPS://API.OPENAI.COM:443/v1/" },
+      "invalid-endpoint",
+    ],
+    [
+      "explicit endpoint on built-in openai-responses-v1",
+      { routeId: "openai-responses-v1", endpoint: "https://api.openai.com/v1" },
+      "invalid-endpoint",
+    ],
+    [
+      "explicit endpoint on built-in openrouter-chat-v1",
+      { routeId: "openrouter-chat-v1", endpoint: "https://openrouter.ai/api/v1" },
+      "invalid-endpoint",
+    ],
+    [
+      "explicit endpoint on vendor openrouter",
+      { vendor: "openrouter", endpoint: "https://openrouter.ai/api/v1" },
+      "invalid-endpoint",
+    ],
+    [
+      "explicit endpoint on vendor kimi-coding",
+      { vendor: "kimi-coding", endpoint: "https://api.kimi.com/coding/v1" },
+      "invalid-endpoint",
+    ],
+    [
+      "explicit endpoint on vendor zai",
+      { vendor: "zai", endpoint: "https://api.z.ai/api/coding/paas/v4" },
+      "invalid-endpoint",
+    ],
+  ] as const)("rejects %s", (_label, input, reason) => {
     const result = resolvePiDurableRoute(input);
     expect(result.ok).toBe(false);
     if (!result.ok) {
@@ -457,88 +373,78 @@ describe("PI_DURABLE_ROUTE_SPECS and resolvePiDurableRoute", () => {
     "rejects extra own route input property '%s' without echoing key or value",
     (extraKey) => {
       const sentinel = "sk-synthetic-sentinel-do-not-echo";
-      const input = {
+      const result = resolvePiDurableRoute({
         vendor: "openai",
         [extraKey]: sentinel,
-      } as PiDurableRouteInput;
-      const result = resolvePiDurableRoute(input);
+      } as PiDurableRouteInput);
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.reason).toBe("unsupported-route");
         expect(result.detail).not.toContain(extraKey);
         expect(result.detail).not.toContain(sentinel);
       }
-
       const withUndefined = resolvePiDurableRoute({
         vendor: "openai",
         [extraKey]: undefined,
       } as PiDurableRouteInput);
       expect(withUndefined.ok).toBe(false);
-      if (!withUndefined.ok) {
-        expect(withUndefined.reason).toBe("unsupported-route");
-      }
+      if (!withUndefined.ok) expect(withUndefined.reason).toBe("unsupported-route");
     },
   );
 });
 
 describe("canonicalizePiDurableHttpsBase", () => {
   it.each([
-    { label: "http scheme", raw: "http://example.com/v1" },
-    { label: "ftp scheme", raw: "ftp://example.com/v1" },
-    { label: "relative path", raw: "/v1/responses" },
-    { label: "scheme-relative URL", raw: "//example.com/v1" },
-    { label: "missing double slash", raw: "https:/example.com/v1" },
-    { label: "empty string", raw: "" },
-    { label: "length 513 exceeds 512", raw: `https://example.com/${"a".repeat(493)}` },
-    { label: "NUL control character", raw: "https://example.com/v1\u0000" },
-    { label: "ESC control character", raw: "https://example.com/v1\u001b" },
-    { label: "US control character", raw: "https://example.com/v1\u001f" },
-    { label: "DEL control character", raw: "https://example.com/v1\u007f" },
-    { label: "tab control character", raw: "https://example.com/v1\t" },
-    { label: "newline control character", raw: "https://example.com/v1\n" },
-    { label: "carriage return control character", raw: "https://example.com/v1\r" },
-    { label: "leading space whitespace", raw: " https://example.com/v1" },
-    { label: "trailing space whitespace", raw: "https://example.com/v1 " },
-    { label: "internal space whitespace", raw: "https://example.com/v1 /v2" },
-    { label: "non-breaking space whitespace", raw: "https://example.com/v1\u00a0" },
-    { label: "Unicode NEXT LINE U+0085", raw: "https://example.com/v1\u0085" },
-    { label: "Unicode LINE SEPARATOR U+2028", raw: "https://example.com/v1\u2028" },
-    { label: "Unicode BOM U+FEFF", raw: "https://example.com/v1\ufeff" },
-    { label: "query string '?'", raw: "https://example.com/v1?api_key=sk-secret" },
-    { label: "fragment '#'", raw: "https://example.com/v1#section" },
-    { label: "backslash '\\' in path", raw: "https://example.com/v1\\v2" },
-    { label: "backslash '\\' after host", raw: "https://example.com\\@evil.example/v1" },
-    { label: "userinfo '@' with password", raw: "https://user:pass@example.com/v1" },
-    { label: "bare '@' in path", raw: "https://example.com/@v1" },
-    { label: "lowercase %2f", raw: "https://example.com/v1%2fadmin" },
-    { label: "uppercase %2F", raw: "https://example.com/v1%2Fadmin" },
-    { label: "lowercase %5c", raw: "https://example.com/v1%5cadmin" },
-    { label: "uppercase %5C", raw: "https://example.com/v1%5Cadmin" },
-    { label: "lowercase %2e", raw: "https://example.com/%2e%2e/v1" },
-    { label: "uppercase %2E", raw: "https://example.com/%2E%2E/v1" },
-    { label: "percent-encoded NUL %00 in path", raw: "https://example.com/v1%00" },
-    { label: "percent-encoded NUL %00 in host", raw: "https://example.com%00.evil/v1" },
-    { label: "raw '.' segment at root", raw: "https://example.com/." },
-    { label: "raw '.' segment with trailing slash", raw: "https://example.com/./" },
-    { label: "raw '.' segment mid-path", raw: "https://example.com/v1/./v2" },
-    { label: "raw '..' segment at root", raw: "https://example.com/.." },
-    { label: "raw '..' segment with trailing slash", raw: "https://example.com/../" },
-    { label: "raw '..' segment mid-path", raw: "https://example.com/v1/../v2" },
-    { label: "empty '//' immediately after scheme", raw: "https:///v1" },
-    { label: "empty '//' double root slash", raw: "https://example.com//" },
-    { label: "empty '//' double trailing slash", raw: "https://example.com/v1//" },
-    { label: "empty '//' mid-path", raw: "https://example.com/v1//v2" },
-    { label: "empty host after scheme", raw: "https://" },
-    { label: "invalid port", raw: "https://example.com:99999/v1" },
-    {
-      label: "canonical length 513 after Unicode expansion",
-      raw: `https://example.com/${"é".repeat(82)}a`,
-    },
-    {
-      label: "canonical length 620 after Unicode expansion",
-      raw: `https://example.com/${"é".repeat(100)}`,
-    },
-  ])("rejects $label", ({ raw }) => {
+    ["http scheme", "http://example.com/v1"],
+    ["ftp scheme", "ftp://example.com/v1"],
+    ["relative path", "/v1/responses"],
+    ["scheme-relative URL", "//example.com/v1"],
+    ["missing double slash", "https:/example.com/v1"],
+    ["empty string", ""],
+    ["length 513 exceeds 512", `https://example.com/${"a".repeat(493)}`],
+    ["NUL control character", "https://example.com/v1\u0000"],
+    ["ESC control character", "https://example.com/v1\u001b"],
+    ["US control character", "https://example.com/v1\u001f"],
+    ["DEL control character", "https://example.com/v1\u007f"],
+    ["tab control character", "https://example.com/v1\t"],
+    ["newline control character", "https://example.com/v1\n"],
+    ["carriage return control character", "https://example.com/v1\r"],
+    ["leading space whitespace", " https://example.com/v1"],
+    ["trailing space whitespace", "https://example.com/v1 "],
+    ["internal space whitespace", "https://example.com/v1 /v2"],
+    ["non-breaking space whitespace", "https://example.com/v1\u00a0"],
+    ["Unicode NEXT LINE U+0085", "https://example.com/v1\u0085"],
+    ["Unicode LINE SEPARATOR U+2028", "https://example.com/v1\u2028"],
+    ["Unicode BOM U+FEFF", "https://example.com/v1\ufeff"],
+    ["query string '?'", "https://example.com/v1?api_key=sk-secret"],
+    ["fragment '#'", "https://example.com/v1#section"],
+    ["backslash '\\' in path", "https://example.com/v1\\v2"],
+    ["backslash '\\' after host", "https://example.com\\@evil.example/v1"],
+    ["userinfo '@' with password", "https://user:pass@example.com/v1"],
+    ["bare '@' in path", "https://example.com/@v1"],
+    ["lowercase %2f", "https://example.com/v1%2fadmin"],
+    ["uppercase %2F", "https://example.com/v1%2Fadmin"],
+    ["lowercase %5c", "https://example.com/v1%5cadmin"],
+    ["uppercase %5C", "https://example.com/v1%5Cadmin"],
+    ["lowercase %2e", "https://example.com/%2e%2e/v1"],
+    ["uppercase %2E", "https://example.com/%2E%2E/v1"],
+    ["percent-encoded NUL %00 in path", "https://example.com/v1%00"],
+    ["percent-encoded NUL %00 in host", "https://example.com%00.evil/v1"],
+    ["raw '.' segment at root", "https://example.com/."],
+    ["raw '.' segment with trailing slash", "https://example.com/./"],
+    ["raw '.' segment mid-path", "https://example.com/v1/./v2"],
+    ["raw '..' segment at root", "https://example.com/.."],
+    ["raw '..' segment with trailing slash", "https://example.com/../"],
+    ["raw '..' segment mid-path", "https://example.com/v1/../v2"],
+    ["empty '//' immediately after scheme", "https:///v1"],
+    ["empty '//' double root slash", "https://example.com//"],
+    ["empty '//' double trailing slash", "https://example.com/v1//"],
+    ["empty '//' mid-path", "https://example.com/v1//v2"],
+    ["empty host after scheme", "https://"],
+    ["invalid port", "https://example.com:99999/v1"],
+    ["canonical length 513 after Unicode expansion", `https://example.com/${"é".repeat(82)}a`],
+    ["canonical length 620 after Unicode expansion", `https://example.com/${"é".repeat(100)}`],
+  ] as const)("rejects %s", (_label, raw) => {
     const result = canonicalizePiDurableHttpsBase(raw);
     expect(result.ok).toBe(false);
     if (!result.ok) {
@@ -549,71 +455,73 @@ describe("canonicalizePiDurableHttpsBase", () => {
   });
 
   it.each([
-    {
-      label: "scheme, host, default :443, and trailing slash normalization",
-      raw: "HTTPS://API.OpenAI.COM:443/v1/",
-      expected: "https://api.openai.com/v1",
-    },
-    {
-      label: "root path without trailing slash",
-      raw: "https://example.com",
-      expected: "https://example.com",
-    },
-    {
-      label: "root path with default :443 and trailing slash",
-      raw: "https://example.com:443/",
-      expected: "https://example.com",
-    },
-    {
-      label: "preserves path case and non-default port",
-      raw: "https://Gateway.Example.COM:8443/OpenAI/V1/",
-      expected: "https://gateway.example.com:8443/OpenAI/V1",
-    },
-    {
-      label: "preserves safe dotted path segments",
-      raw: "https://example.com/v1.2/.well-known/v2",
-      expected: "https://example.com/v1.2/.well-known/v2",
-    },
-    {
-      label: "accepts RFC 1918 private LAN IPv4 host",
-      raw: "https://192.168.1.40:8443/v1/",
-      expected: "https://192.168.1.40:8443/v1",
-    },
-    {
-      label: "accepts Tailscale CGNAT IPv4 host",
-      raw: "https://100.64.0.12/v1",
-      expected: "https://100.64.0.12/v1",
-    },
-    {
-      label: "accepts Tailscale MagicDNS host",
-      raw: "https://studio.tailnet-abc.ts.net/v1/",
-      expected: "https://studio.tailnet-abc.ts.net/v1",
-    },
-    {
-      label: "accepts Tailscale IPv6 host",
-      raw: "https://[fd7a:115c:a1e0::1]:8443/v1/",
-      expected: "https://[fd7a:115c:a1e0::1]:8443/v1",
-    },
-    {
-      label: "accepts loopback IPv6 with default :443 stripped",
-      raw: "https://[::1]:443/v1/",
-      expected: "https://[::1]/v1",
-    },
-    {
-      label: "accepts exact 512-character HTTPS URL",
-      raw: `https://example.com/${"a".repeat(492)}`,
-      expected: `https://example.com/${"a".repeat(492)}`,
-    },
-    {
-      label: "accepts exact 512-unit canonical URL after Unicode expansion",
-      raw: `https://example.com/${"é".repeat(82)}`,
-      expected: `https://example.com/${"%C3%A9".repeat(82)}`,
-    },
-  ])("canonicalizes $label", ({ raw, expected }) => {
-    expect(canonicalizePiDurableHttpsBase(raw)).toEqual({
-      ok: true,
-      canonicalBase: expected,
-    });
+    [
+      "scheme, host, default :443, and trailing slash",
+      "HTTPS://API.OpenAI.COM:443/v1/",
+      "https://api.openai.com/v1",
+    ],
+    ["root path without trailing slash", "https://example.com", "https://example.com"],
+    [
+      "root path with default :443 and trailing slash",
+      "https://example.com:443/",
+      "https://example.com",
+    ],
+    [
+      "path case and non-default port",
+      "https://Gateway.Example.COM:8443/OpenAI/V1/",
+      "https://gateway.example.com:8443/OpenAI/V1",
+    ],
+    [
+      "safe dotted path segments",
+      "https://example.com/v1.2/.well-known/v2",
+      "https://example.com/v1.2/.well-known/v2",
+    ],
+    ["IDN punycode host", "https://bücher.example/v1/", "https://xn--bcher-kva.example/v1"],
+    [
+      "ordinary percent-encoded path",
+      "https://gateway.example/%76%31",
+      "https://gateway.example/%76%31",
+    ],
+    ["IPv4 hex literal", "https://0xc0.0x00.0x02.0x01/v1", "https://192.0.2.1/v1"],
+    ["IPv4 integer literal", "https://3221225985/v1", "https://192.0.2.1/v1"],
+    [
+      "expanded mixed-case IPv6 literal with :443",
+      "https://[FD7A:115C:0000:0000::1]:443/v1/",
+      "https://[fd7a:115c::1]/v1",
+    ],
+    [
+      "already suffixed base with trailing slash",
+      "https://gateway.example/v1/responses/",
+      "https://gateway.example/v1/responses",
+    ],
+    [
+      "RFC 1918 private LAN IPv4 host",
+      "https://192.168.1.40:8443/v1/",
+      "https://192.168.1.40:8443/v1",
+    ],
+    ["Tailscale CGNAT IPv4 host", "https://100.64.0.12/v1", "https://100.64.0.12/v1"],
+    [
+      "Tailscale MagicDNS host",
+      "https://studio.tailnet-abc.ts.net/v1/",
+      "https://studio.tailnet-abc.ts.net/v1",
+    ],
+    ["loopback IPv6 with default :443 stripped", "https://[::1]:443/v1/", "https://[::1]/v1"],
+    [
+      "exact 512-unit ASCII URL",
+      `https://example.com/${"a".repeat(492)}`,
+      `https://example.com/${"a".repeat(492)}`,
+    ],
+    [
+      "exact 512-unit canonical URL after Unicode expansion",
+      `https://example.com/${"é".repeat(82)}`,
+      `https://example.com/${"%C3%A9".repeat(82)}`,
+    ],
+  ] as const)("canonicalizes %s and round-trips both full URLs", (_label, raw, expected) => {
+    expect(canonicalizePiDurableHttpsBase(raw)).toEqual({ ok: true, canonicalBase: expected });
+    for (const vendor of ["openai", "openai-compatible"] as const) {
+      const resolved = mustResolve({ vendor, endpoint: raw });
+      expect(new URL(resolved.expectedFullUrl).href).toBe(resolved.expectedFullUrl);
+    }
   });
 });
 
@@ -624,74 +532,11 @@ describe("computePiDurableDestinationDigest", () => {
     route: mustResolve({ routeId: "openrouter-chat-v1" }),
   };
 
-  it("pins the golden SHA-256 hex digest and stays stable across calls", () => {
+  it("pins the golden SHA-256 hex digest, stays stable across calls, and ignores billing", () => {
     const digest = computePiDurableDestinationDigest(goldenInput);
     expect(digest).toBe("9404a7c449a9ca4924c3b24e48a892eb9356fa4b02162188dc337b8e17b62183");
     expect(digest).toMatch(/^[0-9a-f]{64}$/);
     expect(computePiDurableDestinationDigest(goldenInput)).toBe(digest);
-  });
-
-  it.each([
-    {
-      label: "environmentId",
-      mutated: { ...goldenInput, environmentId: "env-studio-02" },
-    },
-    {
-      label: "instanceId",
-      mutated: { ...goldenInput, instanceId: "pi-durable-openrouter-2" },
-    },
-    {
-      label: "route.routeId",
-      mutated: {
-        ...goldenInput,
-        route: { ...goldenInput.route, routeId: "custom-chat-v1" as PiDurableRouteId },
-      },
-    },
-    {
-      label: "route.vendor",
-      mutated: {
-        ...goldenInput,
-        route: { ...goldenInput.route, vendor: "openai-compatible" as PiDurableVendor },
-      },
-    },
-    {
-      label: "route.canonicalBase",
-      mutated: {
-        ...goldenInput,
-        route: { ...goldenInput.route, canonicalBase: "https://openrouter.ai/api/v2" },
-      },
-    },
-    {
-      label: "route.expectedFullUrl",
-      mutated: {
-        ...goldenInput,
-        route: {
-          ...goldenInput.route,
-          expectedFullUrl: "https://openrouter.ai/api/v1/responses",
-        },
-      },
-    },
-  ])("changes when $label changes", ({ mutated }) => {
-    const baseline = computePiDurableDestinationDigest(goldenInput);
-    expect(computePiDurableDestinationDigest(mutated)).not.toBe(baseline);
-  });
-
-  it("binds to the version tag 'pi-durable-destination-v1' and ignores billing", () => {
-    const baseline = computePiDurableDestinationDigest(goldenInput);
-    const v2Digest = NodeCrypto.createHash("sha256")
-      .update(
-        JSON.stringify([
-          "pi-durable-destination-v2",
-          goldenInput.environmentId,
-          goldenInput.instanceId,
-          goldenInput.route.routeId,
-          goldenInput.route.vendor,
-          goldenInput.route.canonicalBase,
-          goldenInput.route.expectedFullUrl,
-        ]),
-      )
-      .digest("hex");
-    expect(baseline).not.toBe(v2Digest);
 
     const payPerUse = mustResolve({
       routeId: "custom-chat-v1",
@@ -717,89 +562,89 @@ describe("computePiDurableDestinationDigest", () => {
       }),
     );
   });
+
+  it.each([
+    ["environmentId", { ...goldenInput, environmentId: "env-studio-02" }],
+    ["instanceId", { ...goldenInput, instanceId: "pi-durable-openrouter-2" }],
+    [
+      "route.routeId",
+      {
+        ...goldenInput,
+        route: { ...goldenInput.route, routeId: "custom-chat-v1" as PiDurableRouteId },
+      },
+    ],
+    [
+      "route.vendor",
+      {
+        ...goldenInput,
+        route: { ...goldenInput.route, vendor: "openai-compatible" as PiDurableVendor },
+      },
+    ],
+    [
+      "route.canonicalBase",
+      {
+        ...goldenInput,
+        route: { ...goldenInput.route, canonicalBase: "https://openrouter.ai/api/v2" },
+      },
+    ],
+    [
+      "route.expectedFullUrl",
+      {
+        ...goldenInput,
+        route: { ...goldenInput.route, expectedFullUrl: "https://openrouter.ai/api/v1/responses" },
+      },
+    ],
+  ] as const)("changes when %s changes", (_label, mutated) => {
+    expect(computePiDurableDestinationDigest(mutated)).not.toBe(
+      computePiDurableDestinationDigest(goldenInput),
+    );
+  });
 });
 
 describe("isOpenRouterDynamicAlias", () => {
   it.each([
-    { modelId: "openrouter/auto", expected: true },
-    { modelId: "auto", expected: true },
-    { modelId: "OpenRouter/Auto", expected: false },
-    { modelId: "AUTO", expected: false },
-    { modelId: "provider:group/model", expected: false },
-    { modelId: "provider:group/model:free", expected: true },
-    { modelId: "openai/gpt-4o:free", expected: true },
-    { modelId: "anthropic/claude-sonnet-4:custom-routing", expected: true },
-    { modelId: "openai/gpt-4o:", expected: true },
-    { modelId: ":free", expected: true },
-    { modelId: "openai/gpt-4o", expected: false },
-    { modelId: "openai/gpt-4o-auto", expected: false },
-  ])("classifies '$modelId' as dynamic alias = $expected", ({ modelId, expected }) => {
+    ["openrouter/auto", true],
+    ["auto", true],
+    ["OpenRouter/Auto", false],
+    ["AUTO", false],
+    ["provider:group/model", false],
+    ["provider:group/model:free", true],
+    ["openai/gpt-4o:free", true],
+    ["anthropic/claude-sonnet-4:custom-routing", true],
+    ["openai/gpt-4o:", true],
+    [":free", true],
+    ["openai/gpt-4o", false],
+    ["openai/gpt-4o-auto", false],
+  ] as const)("classifies '%s' as dynamic alias = %s", (modelId, expected) => {
     expect(isOpenRouterDynamicAlias(modelId)).toBe(expected);
   });
 });
 
 describe("shapePiDurableCatalog", () => {
-  it("filters official OpenRouter rows to valid chat models, excluding dynamic aliases and wrong partitions", () => {
+  it("filters official OpenRouter rows to valid chat models, excluding aliases, missing/wrong vendor, and malformed metadata", () => {
     const route = mustResolve({ routeId: "openrouter-chat-v1" });
+    const orRow = (overrides: Partial<PiDurableCatalogInputRow> & { readonly modelId: string }) =>
+      stagedRow({
+        vendor: "openrouter",
+        api: "openai-completions",
+        modelType: "chat",
+        ...overrides,
+      });
     const result = shapePiDurableCatalog({
       route,
       rows: [
-        stagedRow({
-          modelId: "openai/gpt-4o",
-          name: "  GPT-4o  ",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "chat",
-        }),
-        stagedRow({
+        orRow({ modelId: "openai/gpt-4o", name: "  GPT-4o  " }),
+        orRow({
           modelId: "openai/gpt-4o",
           name: "Ignored wrong API duplicate",
-          vendor: "openrouter",
           api: "anthropic-messages",
-          modelType: "chat",
         }),
-        stagedRow({
-          modelId: "openrouter/auto",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "chat",
-        }),
-        stagedRow({
-          modelId: "auto",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "chat",
-        }),
-        stagedRow({
-          modelId: "openai/gpt-4o:free",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "chat",
-        }),
-        stagedRow({
-          modelId: "openai/gpt-4o:nitro",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "chat",
-        }),
-        stagedRow({
-          modelId: "black-forest-labs/flux-pro",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "image",
-        }),
-        stagedRow({
-          modelId: "meta/llama-guard-3",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "classifier",
-        }),
-        stagedRow({
-          modelId: "openai/wrong-vendor",
-          vendor: "openai",
-          api: "openai-completions",
-          modelType: "chat",
-        }),
+        orRow({ modelId: "openrouter/auto" }),
+        orRow({ modelId: "auto" }),
+        orRow({ modelId: "openai/gpt-4o:free" }),
+        orRow({ modelId: "black-forest-labs/flux-pro", modelType: "image" }),
+        orRow({ modelId: "meta/llama-guard-3", modelType: "classifier" }),
+        orRow({ modelId: "openai/wrong-vendor", vendor: "openai" }),
         {
           modelId: "example/missing-vendor",
           name: "Missing vendor",
@@ -810,41 +655,14 @@ describe("shapePiDurableCatalog", () => {
           contextWindow: 128_000,
           maxOutputTokens: 16_384,
         },
-        stagedRow({
-          modelId: "../escape",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "chat",
-        }),
-        stagedRow({
-          modelId: "openai/bad-bounds",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "chat",
-          contextWindow: 1000,
-          maxOutputTokens: 1001,
-        }),
-        stagedRow({
-          modelId: "openai/control-name",
-          name: "Bad\u0000Name",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "chat",
-        }),
-        stagedRow({
-          modelId: "openai/blank-name",
-          name: "   ",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "chat",
-        }),
-        stagedRow({
-          modelId: "openai/bad-thinking",
-          vendor: "openrouter",
-          api: "openai-completions",
-          modelType: "chat",
-          thinking: ["low", "low"],
-        }),
+        orRow({ modelId: "../escape" }),
+        orRow({ modelId: 123 as unknown as string }),
+        orRow({ modelId: "openai/bad-bounds", contextWindow: 1000, maxOutputTokens: 1001 }),
+        orRow({ modelId: "openai/nan-window", contextWindow: Number.NaN }),
+        orRow({ modelId: "openai/inf-window", contextWindow: Number.POSITIVE_INFINITY }),
+        orRow({ modelId: "openai/control-name", name: "Bad\u0000Name" }),
+        orRow({ modelId: "openai/blank-name", name: "   " }),
+        orRow({ modelId: "openai/bad-thinking", thinking: ["low", "low"] }),
       ],
       priorityModelIds: ["openrouter/auto", "openai/gpt-4o:free", "openai/gpt-4o"],
     });
@@ -870,10 +688,7 @@ describe("shapePiDurableCatalog", () => {
   });
 
   it("shapes custom-responses-v1 with staged official filtering above 32 rows while keeping custom route pricing", () => {
-    const route = mustResolve({
-      vendor: "openai",
-      endpoint: "https://proxy.tailnet-01.ts.net/v1",
-    });
+    const route = mustResolve({ vendor: "openai", endpoint: "https://proxy.tailnet-01.ts.net/v1" });
     expect(route.candidateState).toBe("custom");
     expect(route.pricingClass).toBe("custom");
     expect(route.reportedCostEligible).toBe(false);
@@ -899,69 +714,46 @@ describe("shapePiDurableCatalog", () => {
   });
 
   it.each([
-    {
-      label: "trimmed whitespace",
-      rawName: "  GPT-5 Mini  ",
-      expectedName: "GPT-5 Mini",
-    },
-    {
-      label: "exact 96-character cap",
-      rawName: "A".repeat(120),
-      expectedName: "A".repeat(96),
-    },
-    {
-      label: "trim before 96-character cap",
-      rawName: `  ${"B".repeat(96)}  `,
-      expectedName: "B".repeat(96),
-    },
-    {
-      label: "trailing space dropped after 96-character slice",
-      rawName: `${"C".repeat(95)} trailing`,
-      expectedName: "C".repeat(95),
-    },
-    {
-      label: "unpaired high surrogate dropped at 96-character boundary",
-      rawName: `${"D".repeat(95)}😀`,
-      expectedName: "D".repeat(95),
-    },
-  ])("normalizes official model name ($label)", ({ rawName, expectedName }) => {
+    ["trimmed whitespace", "  GPT-5 Mini  ", "GPT-5 Mini"],
+    ["exact 96-character cap", "A".repeat(120), "A".repeat(96)],
+    ["trim before 96-character cap", `  ${"B".repeat(96)}  `, "B".repeat(96)],
+    [
+      "trailing space dropped after 96-character slice",
+      `${"C".repeat(95)} trailing`,
+      "C".repeat(95),
+    ],
+    [
+      "unpaired high surrogate dropped at 96-character boundary",
+      `${"D".repeat(95)}😀`,
+      "D".repeat(95),
+    ],
+  ] as const)("normalizes official model name (%s)", (_label, rawName, expectedName) => {
     const route = mustResolve({ routeId: "openai-responses-v1" });
     const result = shapePiDurableCatalog({
       route,
       rows: [stagedRow({ modelId: "gpt-5", name: rawName })],
     });
     expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.models[0]?.name).toBe(expectedName);
-    }
+    if (result.ok) expect(result.models[0]?.name).toBe(expectedName);
   });
 
   it("rejects duplicate surviving IDs and zero surviving rows on official routes as invalid-catalog", () => {
     const route = mustResolve({ routeId: "openai-responses-v1" });
-
-    const duplicate = shapePiDurableCatalog({
-      route,
-      rows: [
+    for (const rows of [
+      [
         stagedRow({ modelId: "gpt-5", name: "First" }),
         stagedRow({ modelId: "gpt-5", name: "Second" }),
       ],
-    });
-    expect(duplicate.ok).toBe(false);
-    if (!duplicate.ok) expect(duplicate.reason).toBe("invalid-catalog");
-
-    const empty = shapePiDurableCatalog({ route, rows: [] });
-    expect(empty.ok).toBe(false);
-    if (!empty.ok) expect(empty.reason).toBe("invalid-catalog");
-
-    const allFiltered = shapePiDurableCatalog({
-      route,
-      rows: [
+      [],
+      [
         stagedRow({ modelId: "gpt-legacy", api: "openai-completions" }),
         stagedRow({ modelId: "gpt-image", modelType: "image" }),
       ],
-    });
-    expect(allFiltered.ok).toBe(false);
-    if (!allFiltered.ok) expect(allFiltered.reason).toBe("invalid-catalog");
+    ]) {
+      const result = shapePiDurableCatalog({ route, rows });
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.reason).toBe("invalid-catalog");
+    }
   });
 
   it("accepts 1 to 32 valid custom-chat-v1 rows including colon-tagged model IDs", () => {
@@ -969,12 +761,12 @@ describe("shapePiDurableCatalog", () => {
       routeId: "custom-chat-v1",
       endpoint: "https://192.168.1.50:8443/v1",
     });
-
-    const single = shapePiDurableCatalog({
-      route,
-      rows: [customRow({ modelId: "qwen2.5-coder:32b", name: "Qwen 2.5 Coder 32B" })],
-    });
-    expect(single).toEqual({
+    expect(
+      shapePiDurableCatalog({
+        route,
+        rows: [customRow({ modelId: "qwen2.5-coder:32b", name: "Qwen 2.5 Coder 32B" })],
+      }),
+    ).toEqual({
       ok: true,
       omittedCount: 0,
       trafficEligible: true,
@@ -1007,99 +799,97 @@ describe("shapePiDurableCatalog", () => {
   });
 
   it.each([
-    { label: "0 rows", rows: [] },
-    {
-      label: "33 rows",
-      rows: Array.from({ length: 33 }, (_, index) => customRow({ modelId: `m-${index}` })),
-    },
-    {
-      label: "duplicate modelId",
-      rows: [customRow({ modelId: "dup" }), customRow({ modelId: "dup", name: "Other" })],
-    },
-    {
-      label: "invalid modelId with leading dash",
-      rows: [customRow({ modelId: "good" }), customRow({ modelId: "-bad" })],
-    },
-    {
-      label: "invalid modelId exceeding 192 chars",
-      rows: [customRow({ modelId: "good" }), customRow({ modelId: "a".repeat(193) })],
-    },
-    {
-      label: "empty ModelName",
-      rows: [customRow({ modelId: "good" }), customRow({ modelId: "bad", name: "" })],
-    },
-    {
-      label: "leading whitespace ModelName",
-      rows: [customRow({ modelId: "good" }), customRow({ modelId: "bad", name: " Leading" })],
-    },
-    {
-      label: "overlong 97-char ModelName",
-      rows: [customRow({ modelId: "good" }), customRow({ modelId: "bad", name: "N".repeat(97) })],
-    },
-    {
-      label: "control character in ModelName",
-      rows: [customRow({ modelId: "good" }), customRow({ modelId: "bad", name: "Bad\nName" })],
-    },
-    {
-      label: "unknown thinking level",
-      rows: [
-        customRow({ modelId: "good" }),
-        customRow({ modelId: "bad", thinking: ["low", "turbo"] }),
-      ],
-    },
-    {
-      label: "duplicate thinking level",
-      rows: [
-        customRow({ modelId: "good" }),
-        customRow({ modelId: "bad", thinking: ["high", "high"] }),
-      ],
-    },
-    {
-      label: "maxOutputTokens exceeding contextWindow",
-      rows: [
+    ["0 rows", []],
+    ["33 rows", Array.from({ length: 33 }, (_, index) => customRow({ modelId: `m-${index}` }))],
+    [
+      "duplicate modelId",
+      [customRow({ modelId: "dup" }), customRow({ modelId: "dup", name: "Other" })],
+    ],
+    [
+      "non-string modelId",
+      [customRow({ modelId: "good" }), customRow({ modelId: 123 as unknown as string })],
+    ],
+    [
+      "invalid modelId with leading dash",
+      [customRow({ modelId: "good" }), customRow({ modelId: "-bad" })],
+    ],
+    [
+      "invalid modelId exceeding 192 chars",
+      [customRow({ modelId: "good" }), customRow({ modelId: "a".repeat(193) })],
+    ],
+    ["empty ModelName", [customRow({ modelId: "good" }), customRow({ modelId: "bad", name: "" })]],
+    [
+      "leading whitespace ModelName",
+      [customRow({ modelId: "good" }), customRow({ modelId: "bad", name: " Leading" })],
+    ],
+    [
+      "overlong 97-char ModelName",
+      [customRow({ modelId: "good" }), customRow({ modelId: "bad", name: "N".repeat(97) })],
+    ],
+    [
+      "control character in ModelName",
+      [customRow({ modelId: "good" }), customRow({ modelId: "bad", name: "Bad\nName" })],
+    ],
+    [
+      "unknown thinking level",
+      [customRow({ modelId: "good" }), customRow({ modelId: "bad", thinking: ["low", "turbo"] })],
+    ],
+    [
+      "duplicate thinking level",
+      [customRow({ modelId: "good" }), customRow({ modelId: "bad", thinking: ["high", "high"] })],
+    ],
+    [
+      "maxOutputTokens exceeding contextWindow",
+      [
         customRow({ modelId: "good" }),
         customRow({ modelId: "bad", contextWindow: 4096, maxOutputTokens: 4097 }),
       ],
-    },
-    {
-      label: "zero contextWindow",
-      rows: [
+    ],
+    [
+      "zero contextWindow",
+      [
         customRow({ modelId: "good" }),
         customRow({ modelId: "bad", contextWindow: 0, maxOutputTokens: 0 }),
       ],
-    },
-    {
-      label: "fractional maxOutputTokens",
-      rows: [
+    ],
+    [
+      "NaN contextWindow",
+      [customRow({ modelId: "good" }), customRow({ modelId: "bad", contextWindow: Number.NaN })],
+    ],
+    [
+      "Infinity contextWindow",
+      [
+        customRow({ modelId: "good" }),
+        customRow({ modelId: "bad", contextWindow: Number.POSITIVE_INFINITY }),
+      ],
+    ],
+    [
+      "fractional maxOutputTokens",
+      [
         customRow({ modelId: "good" }),
         customRow({ modelId: "bad", contextWindow: 4096, maxOutputTokens: 1024.5 }),
       ],
-    },
-    {
-      label: "mismatched declared vendor",
-      rows: [customRow({ modelId: "good" }), customRow({ modelId: "bad", vendor: "openai" })],
-    },
-    {
-      label: "mismatched declared api",
-      rows: [
-        customRow({ modelId: "good" }),
-        customRow({ modelId: "bad", api: "openai-responses" }),
-      ],
-    },
-    {
-      label: "non-chat modelType",
-      rows: [customRow({ modelId: "good" }), customRow({ modelId: "bad", modelType: "embedding" })],
-    },
-  ])("fails custom-chat-v1 atomically on $label", ({ rows }) => {
+    ],
+    [
+      "mismatched declared vendor",
+      [customRow({ modelId: "good" }), customRow({ modelId: "bad", vendor: "openai" })],
+    ],
+    [
+      "mismatched declared api",
+      [customRow({ modelId: "good" }), customRow({ modelId: "bad", api: "openai-responses" })],
+    ],
+    [
+      "non-chat modelType",
+      [customRow({ modelId: "good" }), customRow({ modelId: "bad", modelType: "embedding" })],
+    ],
+  ] as const)("fails custom-chat-v1 atomically on %s", (_label, rows) => {
     const route = mustResolve({
       routeId: "custom-chat-v1",
       endpoint: "https://gateway.tailnet-01.ts.net/v1",
     });
     const result = shapePiDurableCatalog({ route, rows });
     expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.reason).toBe("invalid-catalog");
-    }
+    if (!result.ok) expect(result.reason).toBe("invalid-catalog");
   });
 
   it("orders validated deduplicated priorityModelIds first in caller order, then UTF-16 code-unit slug order", () => {
@@ -1141,11 +931,7 @@ describe("shapePiDurableCatalog", () => {
       }),
     );
 
-    const result = shapePiDurableCatalog({
-      route,
-      rows,
-      priorityModelIds: ["m-134"],
-    });
+    const result = shapePiDurableCatalog({ route, rows, priorityModelIds: ["m-134"] });
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.models).toHaveLength(128);
@@ -1153,8 +939,9 @@ describe("shapePiDurableCatalog", () => {
       expect(result.models[0]?.modelId).toBe("m-134");
       expect(result.models[1]?.modelId).toBe("m-000");
       expect(result.models[127]?.modelId).toBe("m-126");
-      const serializedBytes = UTF8_ENCODER.encode(`${JSON.stringify(result.models)}\n`).byteLength;
-      expect(serializedBytes).toBeLessThanOrEqual(256 * 1024);
+      expect(
+        UTF8_ENCODER.encode(`${JSON.stringify(result.models)}\n`).byteLength,
+      ).toBeLessThanOrEqual(256 * 1024);
     }
   });
 
@@ -1179,28 +966,20 @@ describe("shapePiDurableCatalog", () => {
       expect(atLimit.omittedCount).toBe(3968);
     }
 
-    const overRowLimit = shapePiDurableCatalog({ route, rows: makeRows(4097) });
-    expect(overRowLimit.ok).toBe(false);
-    if (!overRowLimit.ok) expect(overRowLimit.reason).toBe("invalid-catalog");
-
-    const hugeProbe = shapePiDurableCatalog({ route, rows: makeRows(131_072) });
-    expect(hugeProbe.ok).toBe(false);
-    if (!hugeProbe.ok) expect(hugeProbe.reason).toBe("invalid-catalog");
-
-    const overPriorityLimit = shapePiDurableCatalog({
-      route,
-      rows: [stagedRow({ modelId: "m-0" })],
-      priorityModelIds: Array.from({ length: 129 }, (_, index) => `p-${index}`),
-    });
-    expect(overPriorityLimit.ok).toBe(false);
-    if (!overPriorityLimit.ok) expect(overPriorityLimit.reason).toBe("invalid-catalog");
-
-    const lateDuplicate = shapePiDurableCatalog({
-      route,
-      rows: [...makeRows(149), stagedRow({ modelId: "m-000000" })],
-    });
-    expect(lateDuplicate.ok).toBe(false);
-    if (!lateDuplicate.ok) expect(lateDuplicate.reason).toBe("invalid-catalog");
+    for (const input of [
+      { route, rows: makeRows(4097) },
+      { route, rows: makeRows(131_072) },
+      {
+        route,
+        rows: [stagedRow({ modelId: "m-0" })],
+        priorityModelIds: Array.from({ length: 129 }, (_, index) => `p-${index}`),
+      },
+      { route, rows: [...makeRows(149), stagedRow({ modelId: "m-000000" })] },
+    ]) {
+      const rejected = shapePiDurableCatalog(input);
+      expect(rejected.ok).toBe(false);
+      if (!rejected.ok) expect(rejected.reason).toBe("invalid-catalog");
+    }
   });
 
   it("checks the UTF-8 serialized JSON + newline byte budget and validates optional maxBytes lowering", () => {
@@ -1271,29 +1050,19 @@ describe("shapePiDurableCatalog", () => {
   });
 
   it.each([
-    {
-      routeId: "kimi-coding-chat-candidate-v1" as const,
-      vendor: "kimi-coding" as const,
-      otherCandidate: "zai-coding-chat-candidate-v1" as const,
-      modelId: "kimi-for-coding",
-    },
-    {
-      routeId: "zai-coding-chat-candidate-v1" as const,
-      vendor: "zai" as const,
-      otherCandidate: "kimi-coding-chat-candidate-v1" as const,
-      modelId: "glm-5",
-    },
-  ])(
-    "marks requires-qualification route $routeId traffic-eligible only when listed in qualifiedRoutes",
-    ({ routeId, vendor, otherCandidate, modelId }) => {
+    [
+      "kimi-coding-chat-candidate-v1",
+      "kimi-coding",
+      "zai-coding-chat-candidate-v1",
+      "kimi-for-coding",
+    ],
+    ["zai-coding-chat-candidate-v1", "zai", "kimi-coding-chat-candidate-v1", "glm-5"],
+  ] as const)(
+    "marks requires-qualification route %s traffic-eligible only when listed in qualifiedRoutes",
+    (routeId, vendor, otherCandidate, modelId) => {
       const route = mustResolve({ routeId });
       const rowWithExtraFlag = {
-        ...stagedRow({
-          modelId,
-          vendor,
-          api: "openai-completions",
-          modelType: "chat",
-        }),
+        ...stagedRow({ modelId, vendor, api: "openai-completions", modelType: "chat" }),
         qualified: true,
       } as PiDurableCatalogInputRow;
 
@@ -1310,9 +1079,7 @@ describe("shapePiDurableCatalog", () => {
         qualifiedRoutes: new Set<PiDurableRouteId>([otherCandidate]),
       });
       expect(wrongQualification.ok).toBe(true);
-      if (wrongQualification.ok) {
-        expect(wrongQualification.trafficEligible).toBe(false);
-      }
+      if (wrongQualification.ok) expect(wrongQualification.trafficEligible).toBe(false);
 
       const qualified = shapePiDurableCatalog({
         route,
@@ -1342,9 +1109,7 @@ describe("shapePiDurableCatalog", () => {
         qualifiedRoutes: new Set<PiDurableRouteId>([routeId]),
       });
       expect(missingVendor.ok).toBe(false);
-      if (!missingVendor.ok) {
-        expect(missingVendor.reason).toBe("invalid-catalog");
-      }
+      if (!missingVendor.ok) expect(missingVendor.reason).toBe("invalid-catalog");
     },
   );
 });

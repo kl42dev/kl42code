@@ -177,86 +177,92 @@ const ALLOWED_ROUTE_INPUT_KEYS: ReadonlySet<PropertyKey> = new Set([
 
 const UTF8_ENCODER = new TextEncoder();
 
+function makeBuiltInRouteSpec<
+  const TSpec extends Omit<PiDurableBuiltInRouteSpec, "method" | "authKind" | "expectedFullUrl">,
+>(spec: TSpec) {
+  return Object.freeze({
+    ...spec,
+    expectedFullUrl: `${spec.canonicalBase}${spec.pathSuffix}`,
+    method: "POST" as const,
+    authKind: "bearer-key" as const,
+  });
+}
+
+function makeCustomRouteSpec<
+  const TSpec extends Omit<
+    PiDurableCustomRouteSpec,
+    "method" | "authKind" | "canonicalBase" | "expectedFullUrl"
+  >,
+>(spec: TSpec) {
+  return Object.freeze({
+    ...spec,
+    canonicalBase: null,
+    expectedFullUrl: null,
+    method: "POST" as const,
+    authKind: "bearer-key" as const,
+  });
+}
+
 export const PI_DURABLE_ROUTE_SPECS = Object.freeze({
-  "openai-responses-v1": Object.freeze({
+  "openai-responses-v1": makeBuiltInRouteSpec({
     routeId: "openai-responses-v1",
     vendor: "openai",
     api: "openai-responses",
     canonicalBase: "https://api.openai.com/v1",
     pathSuffix: "/responses",
-    expectedFullUrl: "https://api.openai.com/v1/responses",
-    method: "POST",
-    authKind: "bearer-key",
     candidateState: "official",
     pricingClass: "official",
     defaultBilling: "pay-per-use",
     reportedCostEligible: false,
   }),
-  "custom-responses-v1": Object.freeze({
+  "custom-responses-v1": makeCustomRouteSpec({
     routeId: "custom-responses-v1",
     vendor: "openai",
     api: "openai-responses",
-    canonicalBase: null,
     pathSuffix: "/responses",
-    expectedFullUrl: null,
-    method: "POST",
-    authKind: "bearer-key",
     candidateState: "custom",
     pricingClass: "custom",
     defaultBilling: "pay-per-use",
     reportedCostEligible: false,
   }),
-  "custom-chat-v1": Object.freeze({
+  "custom-chat-v1": makeCustomRouteSpec({
     routeId: "custom-chat-v1",
     vendor: "openai-compatible",
     api: "openai-completions",
-    canonicalBase: null,
     pathSuffix: "/chat/completions",
-    expectedFullUrl: null,
-    method: "POST",
-    authKind: "bearer-key",
     candidateState: "custom",
     pricingClass: "custom",
     defaultBilling: "pay-per-use",
     reportedCostEligible: false,
   }),
-  "openrouter-chat-v1": Object.freeze({
+  "openrouter-chat-v1": makeBuiltInRouteSpec({
     routeId: "openrouter-chat-v1",
     vendor: "openrouter",
     api: "openai-completions",
     canonicalBase: "https://openrouter.ai/api/v1",
     pathSuffix: "/chat/completions",
-    expectedFullUrl: "https://openrouter.ai/api/v1/chat/completions",
-    method: "POST",
-    authKind: "bearer-key",
     candidateState: "official",
     pricingClass: "reported-eligible",
     defaultBilling: "pay-per-use",
     reportedCostEligible: true,
   }),
-  "kimi-coding-chat-candidate-v1": Object.freeze({
+  "kimi-coding-chat-candidate-v1": makeBuiltInRouteSpec({
     routeId: "kimi-coding-chat-candidate-v1",
     vendor: "kimi-coding",
     api: "openai-completions",
     canonicalBase: "https://api.kimi.com/coding/v1",
     pathSuffix: "/chat/completions",
-    expectedFullUrl: "https://api.kimi.com/coding/v1/chat/completions",
-    method: "POST",
-    authKind: "bearer-key",
     candidateState: "requires-qualification",
     pricingClass: "official",
     defaultBilling: "subscription",
     reportedCostEligible: false,
   }),
-  "zai-coding-chat-candidate-v1": Object.freeze({
+  "zai-coding-chat-candidate-v1": makeBuiltInRouteSpec({
     routeId: "zai-coding-chat-candidate-v1",
     vendor: "zai",
     api: "openai-completions",
     canonicalBase: "https://api.z.ai/api/coding/paas/v4",
     pathSuffix: "/chat/completions",
-    expectedFullUrl: "https://api.z.ai/api/coding/paas/v4/chat/completions",
-    method: "POST",
-    authKind: "bearer-key",
     candidateState: "requires-qualification",
     pricingClass: "official",
     defaultBilling: "subscription",
