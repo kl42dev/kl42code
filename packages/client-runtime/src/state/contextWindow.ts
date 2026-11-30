@@ -312,7 +312,7 @@ export function suppressesClientLegacyIdleCompaction(input: {
   const resolved =
     effective !== undefined
       ? {
-          policy: effective.policy,
+          ...(effective.policy === undefined ? {} : { policy: effective.policy }),
           key: effective.key,
           ...(thread.contextPolicyRevision === undefined
             ? {}
