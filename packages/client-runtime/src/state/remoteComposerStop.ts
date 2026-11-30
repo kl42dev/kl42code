@@ -3,6 +3,7 @@ import {
   type RemoteComposerStopFeedbackV1,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
+import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { Atom, type AtomRegistry } from "effect/reactivity";
@@ -13,6 +14,7 @@ import {
   type ComposerStopRpc,
 } from "../operations/commands.ts";
 import {
+  composerStopWorkInputs,
   deriveComposerStopWork,
   presentRemoteComposerStop,
   presentComposerStopAction,
@@ -40,6 +42,7 @@ interface StopTransport<C, Legacy> extends ComposerStopRpc<C, Legacy> {
 
 interface Press<C> {
   readonly work: ComposerStopWork | null;
+  readonly dispatchedOn: C;
   readonly startedAt: number;
   commandId: CommandId | null;
   accepted: boolean;
@@ -141,6 +144,7 @@ export function createComposerStopStore<C extends object, Legacy>(
             frame.audience === "ordinary" &&
             frame.entries.length === 1 &&
             frame.entries[0]?.reason === "local_work" &&
+            socket === ticket.dispatchedOn &&
             ticket.work === facts.work
           ) {
             localWork = ticket.work;
@@ -222,6 +226,7 @@ export function createComposerStopStore<C extends object, Legacy>(
       stopReading();
       const ticket: Press<C> = {
         work: facts.work,
+        dispatchedOn: facts.connection,
         startedAt: transport.now(),
         phase: "pending",
         commandId: null,
@@ -263,11 +268,21 @@ export function createComposerStopStore<C extends object, Legacy>(
 }
 
 export function composerStopWorkAtom(quiet: Atom.Atom<EnvironmentThreadStructure | null>) {
+  let previous: ReturnType<typeof composerStopWorkInputs> | undefined;
+  let work: ComposerStopWork | null = null;
   return Atom.make((get) => {
     const projection = get(quiet)?.projection;
-    return projection === undefined || projection.thread.deletedAt !== null
-      ? null
-      : deriveComposerStopWork(projection);
+    if (projection === undefined || projection.thread.deletedAt !== null) {
+      previous = undefined;
+      work = null;
+      return null;
+    }
+    const inputs = composerStopWorkInputs(projection);
+    if (!Equal.equals(previous, inputs)) {
+      previous = inputs;
+      work = deriveComposerStopWork(projection);
+    }
+    return work;
   });
 }
 

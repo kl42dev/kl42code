@@ -5,8 +5,11 @@ import {
   type RunId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import type { ThreadStructure } from "./state/models.ts";
+import {
+  derivePendingBackgroundWork,
+  isPersistentDynamicToolInput,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import type { ThreadStructure, ThreadStructureTurnItem } from "./state/models.ts";
 import {
   deriveThreadStructureRuntime,
   threadRuntimeHasInterruptibleRun,
@@ -16,6 +19,86 @@ export interface ComposerStopWork {
   readonly remoteOnly: boolean;
   readonly hasWork: boolean;
   readonly runId: RunId | null;
+}
+
+function stopItemInputs(item: ThreadStructureTurnItem) {
+  const identity = [item.type, item.id];
+  if (item.type === "link_request") return [...identity, item.linkStatus];
+  if (item.type === "error") {
+    return [
+      ...identity,
+      item.status,
+      item.runId,
+      item.nodeId,
+      item.ordinal,
+      item.updatedAt,
+      item.failure.class,
+      item.failure.message,
+    ];
+  }
+  const background = [...identity, item.runId, item.status, item.nativeItemRef?.nativeId];
+  switch (item.type) {
+    case "command_execution":
+      return [...background, item.monitor === true];
+    case "dynamic_tool":
+      return [...background, isPersistentDynamicToolInput(item.input)];
+    case "subagent":
+      return [
+        ...background,
+        item.subagentId,
+        item.origin,
+        item.childThreadId,
+        item.remoteChild !== undefined,
+      ];
+    default:
+      return null;
+  }
+}
+
+// Keep the inputs to Stop's work and run selection. The runtime and background
+// summaries also read display fields that never influence this action.
+export function composerStopWorkInputs(projection: ThreadStructure) {
+  const { thread, runs, subagents, turnItems, providerThreads, providerSessions } = projection;
+  return [
+    thread.activeProviderThreadId,
+    thread.providerInstanceId,
+    thread.limitRecovery?.autoResume === true,
+    providerSessions.findLast((session) => session.providerInstanceId === thread.providerInstanceId)
+      ?.lastError ?? null,
+    runs.map((run) => [
+      run.id,
+      run.ordinal,
+      run.status,
+      run.queueHeld === true,
+      run.managedHostRecovery?.state,
+      run.startedAt !== null,
+      run.completedAt,
+      run.rootNodeId,
+    ]),
+    subagents.map(({ id, origin, status, result, childThreadId, remoteChild }) => [
+      id,
+      origin,
+      status,
+      result === null,
+      childThreadId,
+      remoteChild && [remoteChild.environmentId, remoteChild.threadId, remoteChild.runId],
+    ]),
+    turnItems.map(stopItemInputs).filter((inputs) => inputs !== null),
+    providerThreads.map(({ id, pendingBackgroundTasks }) => [
+      id,
+      pendingBackgroundTasks?.map((task) => [
+        task.taskId,
+        task.kind,
+        task.awaited,
+        task.kind === "subagent" ? task.childThreadId : null,
+      ]),
+    ]),
+    thread.pullRequests?.flatMap(({ host, repository, number, source, watch, snapshot }) =>
+      watch === undefined || source === "stack-dismissed"
+        ? []
+        : [[host, repository, number, watch.checksPending, watch.until, snapshot?.state]],
+    ),
+  ] as const;
 }
 
 export function deriveComposerStopWork(projection: ThreadStructure): ComposerStopWork {

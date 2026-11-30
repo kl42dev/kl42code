@@ -180,7 +180,7 @@ function isLatestRunSettledForBackgroundWait(
   return SETTLED_FOR_BACKGROUND_WAIT_RUN_STATUSES.has(latestRun.status);
 }
 
-function isPersistentDynamicToolInput(input: unknown): boolean {
+export function isPersistentDynamicToolInput(input: unknown): boolean {
   if (input === null || typeof input !== "object" || Array.isArray(input)) {
     return false;
   }

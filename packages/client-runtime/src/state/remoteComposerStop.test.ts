@@ -532,6 +532,26 @@ it("keeps the guarded hint if local_work arrives for an older work slice", async
   view.unmount();
 });
 
+it("keeps the guarded hint when reconnect replays historical local_work", async () => {
+  const view = setup();
+  await view.press();
+  view.reads[0]!.emit(decode(wire.local_work));
+  expect(view.getSnapshot().action.kind).toBe("ordinary");
+  view.update({ connection: null });
+  view.advance(60 * 60_000);
+  view.update({ connection: { generation: 2 }, work });
+  expect(view.reads[1]!.id).toBe(view.reads[0]!.id);
+  view.reads[1]!.emit(decode(wire.local_work));
+  expect(view.getSnapshot()).toMatchObject({
+    action: { kind: "guarded_remote" },
+    phase: "settled",
+    notice: null,
+    feedback: { headline: "unverified" },
+  });
+  expect(view.mutations).toHaveLength(1);
+  view.unmount();
+});
+
 it("offers legacy Stop on a later press when guarded dispatch is unsupported", async () => {
   const view = setup({ guarded: async () => "unsupported" });
   await view.press();
