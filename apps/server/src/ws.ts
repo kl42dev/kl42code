@@ -30,6 +30,7 @@ import * as Path from "effect/Path";
 import * as NetAddress from "effect/net/NetAddress";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
@@ -1682,7 +1683,6 @@ export const layerWsRpc = (
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
-      yield* Effect.addFinalizer(() => library.releaseSkillSummaryIndexes(currentSessionId));
       yield* Effect.addFinalizer(() =>
         Ref.get(rpcClientIds).pipe(
           Effect.flatMap((clientIds) =>
@@ -4060,6 +4060,9 @@ export const layer = Layer.unwrap(
     const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
     const tasksPolicyOpt = yield* Effect.serviceOption(ThreadTasksPolicyService);
     const sql = yield* SqlClient.SqlClient;
+    const library = yield* LibraryManagement.LibraryManagement;
+    const rpcSocketsBySession = new Map<AuthSessionId, number>();
+    const socketChange = yield* Semaphore.make(1);
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -4112,6 +4115,29 @@ export const layer = Layer.unwrap(
         const clientAnalyticsProps = readClientAnalyticsProps(request);
         yield* analytics.recordOwners(readClientOwners(request), "client");
         const reportProfiles = yield* serverBrowser.profileReporter;
+        // Register before forking the RPC server so its requests end before index cleanup.
+        yield* Effect.acquireRelease(
+          socketChange.withPermit(
+            Effect.sync(() => {
+              rpcSocketsBySession.set(
+                session.sessionId,
+                (rpcSocketsBySession.get(session.sessionId) ?? 0) + 1,
+              );
+            }),
+          ),
+          () =>
+            socketChange.withPermit(
+              Effect.gen(function* () {
+                const remaining = rpcSocketsBySession.get(session.sessionId)! - 1;
+                if (remaining > 0) {
+                  rpcSocketsBySession.set(session.sessionId, remaining);
+                } else {
+                  rpcSocketsBySession.delete(session.sessionId);
+                  yield* library.releaseSkillSummaryIndexes(session.sessionId);
+                }
+              }),
+            ),
+        );
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
           yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(

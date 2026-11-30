@@ -1629,6 +1629,125 @@ it.live.each([
     }).pipe(Effect.scoped),
 );
 
+it.live("releases Library indexes only after the last socket for a session ends", () =>
+  Effect.gen(function* () {
+    const sessionId = AuthSessionId.make("library-socket-test");
+    const events: string[] = [];
+    const firstDisconnected = yield* Deferred.make<void>();
+    const started = yield* Deferred.make<void>();
+    const released = yield* Deferred.make<void>();
+    let disconnected = 0;
+    const services = Layer.mergeAll(
+      layerSocketFixture,
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+        authenticateWebSocketUpgrade: () =>
+          Effect.succeed({
+            sessionId,
+            subject: "library-socket-test",
+            method: "bearer-access-token",
+            scopes: [AuthFilesystemReadScope],
+          }),
+      }),
+      Layer.mock(SessionStore.SessionStore)({
+        cookieName: "library-socket-test",
+        legacyCookieName: undefined,
+        markConnected: () => Effect.void,
+        markDisconnected: () =>
+          Effect.suspend(() => {
+            events.push("socket-ended");
+            return ++disconnected === 1
+              ? Deferred.succeed(firstDisconnected, undefined).pipe(Effect.asVoid)
+              : Effect.void;
+          }),
+        awaitInvalidation: () => Effect.never,
+      }),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      Layer.mock(LibraryManagement.LibraryManagement)({
+        listSkillSummaries: ({ limit }, owner) => {
+          assert.equal(owner, sessionId);
+          if (limit !== 2)
+            return Effect.succeed({ status: "indexing", items: [], nextCursor: "fixtureCursor" });
+          return Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.ensuring(
+              Effect.sync(() => {
+                events.push("rpc-ended");
+              }),
+            ),
+          );
+        },
+        releaseSkillSummaryIndexes: (owner) =>
+          Effect.sync(() => {
+            assert.equal(owner, sessionId);
+            events.push("released");
+          }).pipe(Effect.andThen(Deferred.succeed(released, undefined)), Effect.asVoid),
+      }),
+    );
+    const context = yield* Layer.build(
+      HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+        Layer.provideMerge(
+          NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 }),
+        ),
+        Layer.provide(services),
+        Layer.provide(layerConfigSources),
+      ),
+    );
+    const server = Context.get(context, HttpServer.HttpServer);
+    const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+    const openSocket = Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<WebSocket>((resolve, reject) => {
+            const socket = new WebSocket(
+              `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`,
+            );
+            socket.once("error", reject);
+            socket.once("open", () => resolve(socket));
+          }),
+      ),
+      (socket) => Effect.sync(() => socket.terminate()),
+    );
+    const frame = (id: string, limit: number) =>
+      encodeSocketFrame({
+        _tag: "Request",
+        id,
+        tag: WS_METHODS.libraryListSkillSummaries,
+        payload: { limit },
+        headers: [],
+      });
+    const list = (socket: WebSocket, id: string) =>
+      Effect.promise(
+        () =>
+          new Promise<unknown>((resolve, reject) => {
+            socket.once("error", reject);
+            socket.once("message", (data) => resolve(decodeSocketFrame(data.toString())));
+            socket.send(frame(id, 1));
+          }),
+      );
+
+    const first = yield* openSocket;
+    assert.equal(decodeSocketExit(yield* list(first, "first")).exit._tag, "Success");
+    assert.deepEqual(events, []);
+    const second = yield* openSocket;
+    assert.equal(decodeSocketExit(yield* list(second, "second")).exit._tag, "Success");
+    assert.deepEqual(events, []);
+
+    first.terminate();
+    yield* Deferred.await(firstDisconnected);
+    assert.equal(decodeSocketExit(yield* list(second, "still-open")).exit._tag, "Success");
+    assert.deepEqual(events, ["socket-ended"]);
+
+    second.send(frame("in-flight", 2));
+    yield* Deferred.await(started);
+    second.terminate();
+    yield* Deferred.await(released);
+    assert.deepEqual(
+      events.filter((event) => event !== "socket-ended"),
+      ["rpc-ended", "released"],
+    );
+  }).pipe(Effect.scoped),
+);
+
 it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] as const)(
   "closes an idle team RPC socket on %s and denies other audiences",
   (end) =>
