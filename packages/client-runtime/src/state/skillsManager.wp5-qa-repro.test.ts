@@ -6,7 +6,6 @@ import {
   AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
-  ProjectHarnessPinsError,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -81,7 +80,7 @@ type CommandName = keyof Inputs["commands"];
 type Request = { readonly environmentId: EnvironmentId; readonly input: unknown };
 type Reply = (
   request: Request,
-) => Effect.Effect<unknown, SkillInventoryError | ProjectHarnessPinsError | LibraryOperationError>;
+) => Effect.Effect<unknown, SkillInventoryError | LibraryOperationError>;
 
 const host = EnvironmentId.make("host");
 const linked = EnvironmentId.make("linked");
@@ -394,6 +393,7 @@ function makeHarness(
 
   const adapter = createSkillsShellAdapter({
     registry,
+    hasCloudPublicConfig: true,
     context: options.context ?? baseContext,
     held: () => projection,
     environment: envs,
@@ -1197,6 +1197,7 @@ describe("Skills WP5 QA reproductions (expected to FAIL on 9861af7aac)", () => {
       skills: [],
     } satisfies ServerConfig["providers"][number];
     using h = makeHarness({
+      context: { ...baseContext, savedThreadId: null, draftProjectId: project },
       capabilities: { providers: [claudeProvider] },
       replies: {
         getProjectHarnessPins: fake({
@@ -1225,43 +1226,48 @@ describe("Skills WP5 QA reproductions (expected to FAIL on 9861af7aac)", () => {
       value: undefined,
     });
     h.adapter.closeDetail();
+    expect(h.adapter.getSnapshot().pinTarget).toEqual({ scope: "project" });
     const created = await h.adapter.createSkill(
       { instanceId: claudeProvider.instanceId, scope: "user", name: "Claude Skill", body: "Body" },
       true,
+      h.adapter.getSnapshot().target.id,
     );
-    expect(created.ok).toBe(true);
+    expect(created).toMatchObject({ ok: true, value: { pinned: true } });
+    expect(h.counts.find(({ name }) => name === "updateSettings")?.request.input).toMatchObject({
+      patch: {
+        projectSettingsOverrides: { [project]: { defaultActivePromptSkills: ["claude-skill"] } },
+      },
+    });
     const driverPinWrites = h.counts.filter(({ name }) => name === "setProjectHarnessPins");
     expect(driverPinWrites).toEqual([]);
   });
 
-  it("R8b: deleteFile preserves the disk-delete result even if follow-up driver unpin hits CAS conflict", async () => {
-    const codex = ProviderDriverKind.make("codex");
+  it("R8b: deleteFile preserves the disk result when unpinning from the active Project fails", async () => {
     using h = makeHarness({
+      context: { ...baseContext, savedThreadId: null, draftProjectId: project },
+      capabilities: {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          projectSettingsOverrides: { [project]: { defaultActivePromptSkills: ["review"] } },
+        },
+      },
       replies: {
         readSkillInventoryFile: fake(inventory.found),
-        getProjectHarnessPins: fake({
-          projectId: project,
-          entries: [{ driver: codex, skillNames: ["review"] }],
-          nextDriver: null,
-          lockedByPolicy: null,
-        }),
         deleteActivePromptSkill: fake({
           deleted: true,
           remaining: "none",
           filePath: "/x/SKILL.md",
         }),
-        setProjectHarnessPins: () =>
-          Effect.fail(new ProjectHarnessPinsError({ reason: "conflict", lockedByPolicy: null })),
+        updateSettings: () => Effect.fail(new SkillInventoryError({ reason: "io-error" })),
       },
     });
     h.adapter.setVisible(true);
     const ready = await h.when(({ rows }) => rows.length > 0);
-    await h.adapter.openPins("driver", codex);
     h.adapter.openDetail(ready.rows[0]!.ref);
     await h.when(({ detail, busy }) => detail?.kind === "inventory" && !busy);
-    const result = await h.adapter.deleteFile(codex);
-    expect(result.ok).toBe(true);
-    expect(result).toMatchObject({ value: { deleted: true, pinError: "conflict" } });
+    const result = await h.adapter.deleteFile();
+    expect(result).toMatchObject({ ok: true, value: { deleted: true, pinError: "io-error" } });
   });
 
   it("R9a: Connect continuation is rejected if space turned stale/error (same ref/first) while in flight", async () => {
