@@ -479,6 +479,87 @@ describe("Skills published surface", () => {
     stop();
   });
 
+  it("updates Connect chips and rechecks the open detail when the space changes with the same page", async () => {
+    const personal = makeSpace("private");
+    const team = makeSpace(team1, { displayName: "Team A", role: "admin" });
+    const connect = {
+      account,
+      spaces: [personal, team],
+      teamsStatus: "ready",
+      evictionGeneration: 0,
+    } as const;
+    using h = setup({ connect });
+    h.adapter.setTab("connect");
+    h.adapter.setTeamScopes([team1]);
+    h.adapter.setVisible(true);
+    const row = (await h.when(({ rows }) => rows[0]?.chips.length === 2)).rows[0]!;
+    h.adapter.openDetail(row.ref, team.ref);
+
+    const publish = (next: ConnectSkillsSpace) =>
+      h.publishConnect({ ...connect, spaces: [personal, next] });
+    const expectChip = (displayName: string, role: "admin" | "member") => {
+      const { rows, detail } = h.adapter.getSnapshot();
+      const chip = { displayName, role };
+      expect.soft(rows[0]?.chips[1]).toMatchObject(chip);
+      if (detail?.kind !== "connect") throw new Error("Expected Connect detail");
+      expect.soft(detail.row.chips[1]).toMatchObject(chip);
+    };
+    expectChip("Team A", "admin");
+    const renamed = { ...team, displayName: "Core Team" };
+    publish(renamed);
+    expectChip("Core Team", "admin");
+
+    const demoted = { ...renamed, role: "member" } as const;
+    publish(demoted);
+    expectChip("Core Team", "member");
+    expect(h.adapter.getSnapshot().rows[0]?.connectActions[1]?.remove).toEqual({
+      enabled: false,
+      reason: "denied",
+    });
+
+    publish({ ...demoted, stale: true });
+    expect(h.adapter.getSnapshot().detailStatus).toBe("stale");
+    publish(demoted);
+    expect(h.adapter.getSnapshot().detailStatus).toBeUndefined();
+    expectChip("Core Team", "member");
+  });
+
+  it("uses the current Connect space name when an already requested page arrives", async () => {
+    const team = makeSpace(team1, { displayName: "Team A" });
+    const first = team.first;
+    if (first?.kind !== "packages") throw new Error("Expected a package page");
+    const connect = {
+      account,
+      spaces: [{ ...team, first: { ...first, nextCursor: "next" } }],
+      teamsStatus: "ready",
+      evictionGeneration: 0,
+    } as const;
+    const entered = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<Awaited<ReturnType<ConnectSkillsStore["loadMore"]>>>();
+    using h = setup({ connect });
+    h.loadMore.mockImplementation(() => {
+      entered.resolve();
+      return reply.promise;
+    });
+    h.adapter.setTab("connect");
+    h.adapter.setTeamScopes([team1]);
+    h.adapter.setVisible(true);
+    await entered.promise;
+    h.publishConnect({
+      ...connect,
+      spaces: [{ ...connect.spaces[0], displayName: "Core Team" }],
+    });
+    reply.resolve({
+      ok: true,
+      value: {
+        ...first,
+        packages: [{ ...first.packages[0]!, packageId: "another-kit" as LibraryPackageId }],
+      },
+    });
+    const { rows } = await h.when(({ rows }) => rows.length === 2);
+    expect(rows.map(({ chips }) => chips[0]?.displayName)).toEqual(["Core Team", "Core Team"]);
+  });
+
   it("R1 restores the tab's pin scope after closing Harness or Environment pins", async () => {
     using h = setup({
       context: { ...baseContext, savedThreadId: null, draftProjectId: project },

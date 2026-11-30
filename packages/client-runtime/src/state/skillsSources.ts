@@ -259,11 +259,26 @@ export function createSkillsSources(
         const l = lane();
         lanes.set(id, l);
         if (s?.first) remote(l, s, s.first);
-      } else if (!ready(s) || s?.role !== before?.role) {
+      } else {
         const l = lanes.get(id)!;
-        l.job?.abort();
-        delete l.job;
-        if (ready(before)) invalidate(id);
+        if (!ready(s) || s?.role !== before?.role) {
+          l.job?.abort();
+          delete l.job;
+        }
+        const metadataChanged =
+          s && (s.displayName !== before?.displayName || s.role !== before?.role);
+        if (metadataChanged) {
+          const { displayName, role } = s;
+          const withMetadata = (row: Row): Row => {
+            const chip = row.view.chips[0];
+            return chip
+              ? { ...row, view: { ...row.view, chips: [{ ...chip, displayName, role }] } }
+              : row;
+          };
+          l.rows = l.rows.map(withMetadata);
+          l.tail = l.tail.map(withMetadata);
+        }
+        if (metadataChanged || ready(s) !== ready(before)) invalidate(id);
       }
     }
     if (resetDemand) observation?.setDemand({ visible: true, scopes: ["private"] });
@@ -461,9 +476,10 @@ export function createSkillsSources(
           );
         }
       } else {
-        const s = space(id)!;
-        const result = await store!.loadMore(s.ref, head ?? { kind: "packages", cursor: cursor! });
-        if (!current() || !ready(space(id))) return;
+        const ref = space(id)!.ref;
+        const result = await store!.loadMore(ref, head ?? { kind: "packages", cursor: cursor! });
+        const s = space(id);
+        if (!current() || !s || !ready(s)) return;
         if (!result.ok) throw result;
         remote(l, s, result.value);
       }
