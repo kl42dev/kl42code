@@ -376,6 +376,7 @@ export function createSkillsSources(
           inventory: { coverage, checkout, instances, instancesTruncated },
         };
         l.state =
+          l.state === "truncated" ||
           coverage === "partial-truncated" ||
           instancesTruncated ||
           page.rows.some((r) => r.aliasesTruncated || r.observationsTruncated)
