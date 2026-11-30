@@ -26,6 +26,8 @@ export const THREAD_TASKS_MAX_ROW_BYTES = 768;
 /** @public Budget for the Tasks planner. */
 export const THREAD_TASKS_MAX_LOCATOR_BYTES = 192;
 
+export const REMOTE_COMPOSER_STOP_MAX_TARGETS = 8;
+
 type RemoteComposerStopState = "pending" | "confirmed" | "unverified";
 type RemoteComposerStopReason =
   | "removed"
