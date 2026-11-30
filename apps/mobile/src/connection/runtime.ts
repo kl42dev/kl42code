@@ -46,6 +46,7 @@ type ConnectionLayerSource =
 const layerProvidedClientConnection = layerSnapshotLoader.pipe(
   Layer.provideMerge(
     Connection.layerWithOptions({
+      acceptRemoteComposerStop: true,
       usageLimitSources: true,
       usageLimitsCommand: true,
       providerCatalogsOnDemand: true,

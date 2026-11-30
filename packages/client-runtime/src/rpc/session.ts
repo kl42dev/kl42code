@@ -69,6 +69,7 @@ export interface RpcSession {
 }
 
 export interface RpcSessionOptions {
+  readonly acceptRemoteComposerStop?: boolean;
   readonly environmentThemes?: boolean;
   readonly usageLimitSources?: boolean;
   readonly usageLimitsCommand?: boolean;
@@ -181,6 +182,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
 ) {
   const webSocketConstructor = yield* Socket.WebSocketConstructor;
   const serverConfigInput: ServerConfigSubscriptionInput = {
+    ...(options.acceptRemoteComposerStop === true ? { acceptRemoteComposerStop: true } : {}),
     ...(options.environmentThemes === true ? { environmentThemes: true } : {}),
     ...(options.usageLimitSources === true ? { usageLimitSources: true } : {}),
     ...(options.usageLimitsCommand === true ? { usageLimitsCommand: true } : {}),
@@ -461,16 +463,22 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           }),
       ),
     );
-    const subscribeServerConfig = (input: ServerConfigSubscriptionInput = serverConfigInput) =>
-      Stream.unwrap(
+    const subscribeServerConfig = (input: ServerConfigSubscriptionInput = serverConfigInput) => {
+      const request =
+        serverConfigInput.acceptRemoteComposerStop === true &&
+        input.acceptRemoteComposerStop === undefined
+          ? { ...input, acceptRemoteComposerStop: true }
+          : input;
+      return Stream.unwrap(
         validatedInitialConfig.pipe(
           Effect.as(
-            Equal.equals(input, serverConfigInput)
+            Equal.equals(request, serverConfigInput)
               ? serverConfigEvents
-              : protocolClient[WS_METHODS.subscribeServerConfig](onDemandSnapshots(input)),
+              : protocolClient[WS_METHODS.subscribeServerConfig](onDemandSnapshots(request)),
           ),
         ),
       );
+    };
     const probe = initialConfig.pipe(
       Effect.flatMap(() =>
         protocolClient[WS_METHODS.serverProbe]({}).pipe(Effect.mapError(mapRpcError)),
