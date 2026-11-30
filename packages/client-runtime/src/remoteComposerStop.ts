@@ -199,7 +199,7 @@ export interface ComposerStopSnapshot {
   readonly action: ComposerStopAction;
   readonly phase: "pending" | "settled" | "cleared";
   readonly feedback: ComposerStopPresentation | null;
-  readonly notice: "local_work" | "disconnected" | null;
+  readonly notice: "local_work" | "unsupported" | "disconnected" | null;
   readonly canDismiss: boolean;
 }
 

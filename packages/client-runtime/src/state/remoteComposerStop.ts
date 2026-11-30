@@ -50,7 +50,6 @@ interface Press<C> {
   readOn: C | null;
   phase: "pending" | "settled";
   frame: RemoteComposerStopFeedbackV1 | null;
-  disconnected: boolean;
 }
 
 export function createComposerStopStore<C extends object, Legacy>(
@@ -76,30 +75,31 @@ export function createComposerStopStore<C extends object, Legacy>(
   const buildSnapshot = (): ComposerStopSnapshot => {
     const facts = transport.read();
     const action = actionFor(facts);
+    if (press === null) {
+      return { action, phase: "cleared", feedback: null, notice: null, canDismiss: false };
+    }
     const mixed = localWork !== null && localWork === facts.work && action.kind === "ordinary";
     const live =
       facts.canOperate &&
       facts.guarded &&
       facts.connection !== null &&
       facts.connection === connection;
-    let feedback: ComposerStopSnapshot["feedback"] = null;
-    if (press !== null) {
-      feedback = unverified;
-      if (live) {
-        if (press.frame !== null) feedback = presentRemoteComposerStop(press.frame);
-        else if (press.phase === "pending") feedback = pending;
-      }
+    let feedback: NonNullable<ComposerStopSnapshot["feedback"]> = unverified;
+    if (live) {
+      if (press.frame !== null) feedback = presentRemoteComposerStop(press.frame);
+      else if (press.phase === "pending") feedback = pending;
     }
+    let notice: ComposerStopSnapshot["notice"] = null;
+    if (facts.connection === null) notice = "disconnected";
+    else if (mixed) notice = "local_work";
+    else if (press.outcome === "unsupported" && action.enabled && unsupported === facts.connection)
+      notice = "unsupported";
     return {
       action,
-      phase: press === null ? "cleared" : feedback?.headline === "pending" ? "pending" : "settled",
+      phase: feedback.headline === "pending" ? "pending" : "settled",
       feedback,
-      notice: mixed
-        ? "local_work"
-        : press?.disconnected || (press !== null && facts.connection === null)
-          ? "disconnected"
-          : null,
-      canDismiss: press !== null,
+      notice,
+      canDismiss: true,
     };
   };
   let snapshot = buildSnapshot();
@@ -138,7 +138,6 @@ export function createComposerStopStore<C extends object, Legacy>(
           if (!current(facts) || ticket.frame?.settled) return true;
           if (frame.threadId !== thread.threadId || frame.commandId !== id) return false;
           ticket.frame = frame;
-          ticket.disconnected = false;
           ticket.phase = frame.settled ? "settled" : "pending";
           if (
             frame.settled &&
@@ -170,7 +169,6 @@ export function createComposerStopStore<C extends object, Legacy>(
       press.readOn = null;
       press.frame = null;
       press.phase = "settled";
-      press.disconnected ||= moved || facts.connection === null;
       if (facts.work === null) press = null;
     }
     const ticket = press;
@@ -237,7 +235,6 @@ export function createComposerStopStore<C extends object, Legacy>(
         frame: null,
         outcome: "unverified",
         readOn: null,
-        disconnected: false,
       };
       press = ticket;
       notify();

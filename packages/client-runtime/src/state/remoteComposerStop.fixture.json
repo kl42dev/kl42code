@@ -509,6 +509,20 @@
     "notice": null,
     "canDismiss": false
   },
+  "unsupported_dispatch": {
+    "action": {
+      "kind": "ordinary",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": []
+    },
+    "notice": "unsupported",
+    "canDismiss": true
+  },
   "ordinary_no_capability": {
     "action": {
       "kind": "ordinary",

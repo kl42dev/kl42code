@@ -357,6 +357,7 @@ function setup(
     connection: typeof socket;
     signal: AbortSignal;
     emit: (frame: RemoteComposerStopFeedbackV1) => boolean;
+    end: () => void;
     fail: (cause: unknown) => void;
   }[] = [];
   const model = createComposerStopStore(
@@ -392,6 +393,7 @@ function setup(
             if (ended) result.resolve();
             return ended;
           },
+          end: result.resolve,
           fail: result.reject,
         });
         return result.promise;
@@ -491,6 +493,28 @@ it("strips destination data on disconnect and rereads the same command on reconn
   expect(view.getSnapshot().feedback?.headline).toBe("confirmed");
   view.unmount();
 });
+
+it.each(["ends", "fails"] as const)(
+  "clears the disconnected notice when a live feedback stream %s without a frame",
+  async (finish) => {
+    const view = setup();
+    await view.press();
+    view.update({ connection: null });
+    expect(view.getSnapshot().notice).toBe("disconnected");
+    view.update({ connection: { generation: 2 } });
+    const replay = view.reads[1]!;
+    if (finish === "ends") replay.end();
+    else replay.fail(new Error("stream closed"));
+    await Promise.resolve();
+    expect(view.getSnapshot()).toMatchObject({
+      action: { kind: "guarded_remote" },
+      phase: "settled",
+      feedback: { headline: "unverified", entries: [] },
+      notice: null,
+    });
+    view.unmount();
+  },
+);
 
 it("does not reopen feedback after the seven-day horizon", async () => {
   const view = setup();
@@ -661,12 +685,14 @@ it("offers legacy Stop on a later press when guarded dispatch is unsupported", a
   expect(view.getSnapshot()).toMatchObject({
     action: { kind: "ordinary" },
     phase: "settled",
-    feedback: { headline: "unverified" },
+    feedback: { headline: "unverified", entries: [] },
+    notice: "unsupported",
   });
   expect(view.mutations).toHaveLength(1);
   expect(view.reads).toEqual([]);
   await view.press();
   expect(view.mutations[1]).toEqual({ kind: "legacy", runId: undefined });
+  expect(view.getSnapshot()).toMatchObject({ feedback: null, notice: null, canDismiss: false });
   view.unmount();
 });
 
@@ -719,6 +745,8 @@ it("pins the complete composer presentation fixture", async () => {
   const linked = setup({ options: { client: "web", access: "linked" } });
   const idle = setup({ facts: { work: null } });
   const olderServer = setup({ facts: { guarded: false, threadStop: false } });
+  const unsupported = setup({ guarded: async () => "unsupported" });
+  await unsupported.press();
   const knownRun = setup({
     options: { client: "mobile", access: "direct" },
     facts: { work: { ...work, runId: RunId.make("live") } },
@@ -731,12 +759,14 @@ it("pins the complete composer presentation fixture", async () => {
     permission_denied: viewer.getSnapshot(),
     connect_directly: linked.getSnapshot(),
     no_work: idle.getSnapshot(),
+    unsupported_dispatch: unsupported.getSnapshot(),
     ordinary_no_capability: olderServer.getSnapshot(),
     known_mobile_run: knownRun.getSnapshot(),
   };
   viewer.unmount();
   linked.unmount();
   idle.unmount();
+  unsupported.unmount();
   olderServer.unmount();
   knownRun.unmount();
   expect(actual).toEqual(presentation);
