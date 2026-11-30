@@ -30,7 +30,7 @@ import {
   type ThreadTaskStopSummaryV1,
 } from "@t3tools/contracts";
 import type {
-  ProviderAdapterV2ExactWorkHandle,
+  HostedExactWorkCapture,
   ProviderAdapterV2SessionRuntime,
 } from "@t3tools/provider-core/server/ProviderAdapter";
 import { queuedRunsInDeliveryOrder } from "@t3tools/shared/queuedRunOrder";
@@ -69,8 +69,13 @@ import {
 import type { ThreadTaskCandidate, ThreadTaskStopReader } from "./ThreadTaskStopService.ts";
 import { ThreadTaskProviderStopIssuer } from "./ThreadTaskProviderStopIssuer.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
-import { readThreadTaskStopFences, threadTaskWatchKey } from "./ThreadTaskStopFences.ts";
 import {
+  readExactProviderOwner,
+  readThreadTaskStopFences,
+  threadTaskWatchKey,
+} from "./ThreadTaskStopFences.ts";
+import {
+  canonicalJson,
   classifyThreadTaskQueueOrigin,
   completionCohortMembers,
   computeThreadTaskGeneration,
@@ -358,6 +363,19 @@ interface RemotePeerState {
   readonly oversizedChildIds: ReadonlySet<ThreadId>;
 }
 
+type ExactRunCapture = {
+  readonly capture: HostedExactWorkCapture;
+  readonly current: () => boolean;
+};
+
+type ExactWorkWatches = {
+  readonly open: (
+    owner: ProviderSessionManager.HostedExactWorkOwner,
+    runtime: ProviderAdapterV2SessionRuntime,
+  ) => ProviderSessionManager.ExactWorkInterest | undefined;
+  readonly retain: (owners?: ReadonlySet<ProviderThreadId>) => void;
+};
+
 const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const eventSink = yield* EventSink.EventSinkV2;
@@ -367,8 +385,11 @@ const make = Effect.gen(function* () {
   const remoteChildObserver = yield* ThreadTasksRemoteChildObserver;
   const receiptReader = yield* ThreadTasksReceiptReader;
   const random = yield* SecureRandom.SecureRandom;
-  const canIssueProviderStop = Option.isSome(
-    yield* Effect.serviceOption(ThreadTaskProviderStopIssuer),
+  const canIssueProviderStop =
+    Option.getOrUndefined(yield* Effect.serviceOption(ThreadTaskProviderStopIssuer))?.exact !==
+    undefined;
+  const exactGate = Option.getOrUndefined(
+    yield* Effect.serviceOption(ServerEnvironment.ThreadTaskActionsGate),
   );
   const sql = yield* SqlClient.SqlClient;
   const policy = Option.getOrElse(
@@ -377,36 +398,115 @@ const make = Effect.gen(function* () {
   );
 
   const peekSessions = Effect.fnUntraced(function* (
-    threadId: ThreadId,
     providerSessionIds: ReadonlyArray<ProviderSessionId>,
-    providerThreads: ReadonlyArray<ProjectionStore.ProjectionActiveWorkProviderThread>,
   ) {
     const liveRuntimes = new Map<ProviderSessionId, ProviderAdapterV2SessionRuntime>();
-    const handles: Array<ProviderAdapterV2ExactWorkHandle> = [];
     for (const sessionId of providerSessionIds) {
       const runtime = yield* sessionManager.peek(sessionId);
-      if (Option.isNone(runtime)) continue;
-      liveRuntimes.set(sessionId, runtime.value);
+      if (Option.isSome(runtime)) liveRuntimes.set(sessionId, runtime.value);
     }
-    for (const pt of providerThreads) {
-      if (pt.providerSessionId === null) continue;
-      const runtime = liveRuntimes.get(pt.providerSessionId);
+    return liveRuntimes;
+  });
+
+  const exactAllowed = (authority: ThreadTasksAuthority) =>
+    canIssueProviderStop &&
+    exactGate?.isEnabledSync() === true &&
+    (authority.audience === "ordinary" || authority.audience === "trusted-operator") &&
+    threadTaskPermissionFor(authority, "interruptTurn", policy) !== null;
+
+  const readExactRunCaptures = Effect.fn("ThreadTasksService.readExactRunCaptures")(function* (
+    owner: ThreadTaskOwner,
+    activeWork: ProjectionStore.ProjectionThreadActiveWork,
+    liveRuntimes: ReadonlyMap<ProviderSessionId, ProviderAdapterV2SessionRuntime>,
+    watches?: ExactWorkWatches,
+  ) {
+    const captures = new Map<OrchestrationV2Run["id"], ExactRunCapture>();
+    const watched = new Set<ProviderThreadId>();
+    let raced = false;
+    for (const run of activeWork.runs) {
+      if (
+        run.status !== "running" ||
+        activeWork.unresponsiveRunIds.has(run.id) ||
+        !locatorFits({ kind: "run", runId: run.id })
+      )
+        continue;
+      const providerThread = activeWork.providerThreads.find(
+        (thread) => thread.id === run.providerThreadId,
+      );
+      if (
+        providerThread?.appThreadId !== owner.threadId ||
+        providerThread.driver !== "codex" ||
+        providerThread.providerSessionId === null ||
+        !activeWork.boundProviderSessionIds.has(providerThread.providerSessionId) ||
+        providerThread.nativeThreadRef?.strength !== "strong" ||
+        providerThread.nativeThreadRef.driver !== "codex"
+      )
+        continue;
+      const runtime = liveRuntimes.get(providerThread.providerSessionId);
       if (runtime?.exactWork === undefined) continue;
-      const listed = yield* runtime.exactWork
-        .listHandles({ threadId, providerThreadId: pt.id })
-        .pipe(
-          Effect.catchCause(() =>
-            Effect.succeed([] as ReadonlyArray<ProviderAdapterV2ExactWorkHandle>),
-          ),
+      const attempt = activeWork.attempts.find((attempt) => attempt.id === run.activeAttemptId);
+      if (
+        attempt?.runId !== run.id ||
+        attempt.status !== "running" ||
+        attempt.providerTurnId === null
+      ) {
+        continue;
+      }
+      const turn = activeWork.providerTurns.find((turn) => turn.id === attempt.providerTurnId);
+      if (turn?.status !== "running" || turn.runAttemptId !== attempt.id) continue;
+
+      const key = {
+        threadId: owner.threadId,
+        providerThreadId: providerThread.id,
+        providerSessionId: providerThread.providerSessionId,
+      };
+      const read = () => sessionManager.captureExactWork(key);
+      const matching = (view: ReturnType<typeof read>) =>
+        view.eligible.filter(
+          ({ native }) =>
+            native.action === "interruptTurn" &&
+            native.runId === run.id &&
+            native.attemptId === attempt.id &&
+            native.providerTurnId === turn.id &&
+            native.providerInstanceId === providerThread.providerInstanceId &&
+            native.nativeThreadId === providerThread.nativeThreadRef?.nativeId,
         );
-      handles.push(...listed);
+      const previous = read();
+      if (!previous.prospective && previous.eligible.length === 0) continue;
+
+      const interest = watches?.open(key, runtime);
+      if (watches !== undefined && interest === undefined) continue;
+      if (interest !== undefined) watched.add(key.providerThreadId);
+
+      const position = interest?.position();
+      const candidates = matching(interest === undefined ? previous : read());
+      const capture = candidates[0];
+      if (capture === undefined || candidates.length !== 1) continue;
+      const signature = canonicalJson(capture);
+      const current = () => {
+        if (exactGate?.isEnabledSync() !== true || position !== interest?.position()) return false;
+        const live = matching(read());
+        return live.length === 1 && canonicalJson(live[0]) === signature;
+      };
+
+      const valid = yield* readExactProviderOwner(capture).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.orElseSucceed(() => false),
+      );
+      if (!current()) {
+        raced = true;
+        continue;
+      }
+      if (valid) captures.set(run.id, { capture, current });
     }
-    return { liveRuntimes, handles };
+    watches?.retain(watched);
+    return { captures, raced };
   });
 
   const readLocalInputs = Effect.fn("ThreadTasksService.readLocalInputs")(function* (
     input: ThreadTasksSnapshotInput,
     withActions: boolean,
+    exactWatches?: ExactWorkWatches,
   ) {
     const { owner, authority, targets } = input;
     const activeWorkOptions: ProjectionStore.ProjectionThreadActiveWorkOptions | undefined =
@@ -467,17 +567,10 @@ const make = Effect.gen(function* () {
       : undefined;
     const activeWork = actionCut?.activeWork ?? (yield* readProjection);
 
-    const { liveRuntimes, handles } =
+    const liveRuntimes =
       activeWorkOptions?.includeProviderDetails === false
-        ? {
-            liveRuntimes: new Map<ProviderSessionId, ProviderAdapterV2SessionRuntime>(),
-            handles: [] as ReadonlyArray<ProviderAdapterV2ExactWorkHandle>,
-          }
-        : yield* peekSessions(
-            owner.threadId,
-            activeWork.providerSessionIds,
-            activeWork.providerThreads,
-          );
+        ? new Map<ProviderSessionId, ProviderAdapterV2SessionRuntime>()
+        : yield* peekSessions(activeWork.providerSessionIds);
 
     const boundSchedules =
       actionCut === undefined ? yield* readSchedules : actionCut.boundSchedules;
@@ -534,10 +627,18 @@ const make = Effect.gen(function* () {
       ]),
     ];
 
+    const exact =
+      withActions &&
+      exactAllowed(authority) &&
+      [...liveRuntimes.values()].some((runtime) => runtime.exactWork !== undefined)
+        ? yield* readExactRunCaptures(owner, activeWork, liveRuntimes, exactWatches)
+        : undefined;
+    if (exact === undefined) exactWatches?.retain();
+
     return {
       activeWork,
       liveRuntimes,
-      handles,
+      exact,
       needSchedules,
       boundSchedules,
       remotePeerGroups,
@@ -558,7 +659,7 @@ const make = Effect.gen(function* () {
     peerStates?: ReadonlyMap<EnvironmentId, RemotePeerState>,
   ): ThreadTaskActiveWork => {
     const { owner, authority } = input;
-    const { activeWork, liveRuntimes, handles, needSchedules, boundSchedules, stopFences } = local;
+    const { activeWork, liveRuntimes, exact, needSchedules, boundSchedules, stopFences } = local;
     const redact = isTeamHostAudience(authority.audience);
 
     const rows: Array<ThreadTasksRowV1> = [];
@@ -672,49 +773,16 @@ const make = Effect.gen(function* () {
         );
       }
 
-      // Exact live turn interrupt handle from peeked runtime (for WP2b).
-      if (
-        canIssueProviderStop &&
-        run.status === "running" &&
-        attempt !== undefined &&
-        attempt.providerTurnId !== null &&
-        canAddressRun
-      ) {
-        const turnHandle = handles.find(
-          (
-            handle,
-          ): handle is Extract<
-            ProviderAdapterV2ExactWorkHandle,
-            { readonly action: "interruptTurn" }
-          > =>
-            handle.action === "interruptTurn" &&
-            handle.threadId === owner.threadId &&
-            handle.runId === run.id &&
-            handle.attemptId === attempt.id &&
-            handle.providerTurnId === attempt.providerTurnId,
-        );
-        if (turnHandle !== undefined) {
-          const expectedGeneration = threadTasksSha256([
-            "interruptTurn",
-            owner.environmentId,
-            owner.threadId,
-            run.id,
-            attempt.id,
-            turnHandle.incarnation,
-          ]);
-          candidates.push({
-            kind: "row",
+      const exactRun = exact?.captures.get(run.id);
+      if (exactRun !== undefined) {
+        candidates.push(
+          makeRowStopCandidate({
             owner,
             rowKey: key,
-            selection: {
-              kind: "row",
-              action: "interruptTurn",
-              locator: runLocator,
-              expectedGeneration,
-            },
-            fence: { kind: "provider", handle: turnHandle },
-          });
-        }
+            selection: { action: "interruptTurn", locator: runLocator },
+            fence: { kind: "provider", capture: exactRun.capture },
+          }),
+        );
       }
 
       const row: ThreadTasksRowV1 = {
@@ -960,39 +1028,6 @@ const make = Effect.gen(function* () {
         }
       }
 
-      const exactHandle = handles.find(
-        (
-          handle,
-        ): handle is Extract<
-          ProviderAdapterV2ExactWorkHandle,
-          { readonly action: "stopNativeChild" | "stopWorkflow" }
-        > =>
-          (handle.action === "stopNativeChild" || handle.action === "stopWorkflow") &&
-          handle.threadId === owner.threadId &&
-          handle.taskId === subagent.id,
-      );
-      if (canIssueProviderStop && exactHandle !== undefined && subagentFits) {
-        const expectedGeneration = threadTasksSha256([
-          exactHandle.action,
-          owner.environmentId,
-          owner.threadId,
-          subagent.id,
-          exactHandle.incarnation,
-        ]);
-        candidates.push({
-          kind: "row",
-          owner,
-          rowKey: key,
-          selection: {
-            kind: "row",
-            action: exactHandle.action,
-            locator: subagentLocator,
-            expectedGeneration,
-          },
-          fence: { kind: "provider", handle: exactHandle },
-        });
-      }
-
       const activePhase = sanitizeTasksTitle(subagent.workflowActivePhaseTitle, {
         redactTeamHost: redact,
       });
@@ -1011,7 +1046,6 @@ const make = Effect.gen(function* () {
         ...(subagentFits ? { subagent: subagentLocator } : {}),
         ...(title === undefined ? {} : { title }),
         ...(activePhase === undefined ? {} : { phase: activePhase }),
-        ...(exactHandle?.disposesNestedWork === true ? { disposesNestedWork: true } : {}),
         ...(subagent.startedAt !== null ? { startedAt: subagent.startedAt } : {}),
         control: {
           kind: "readOnly",
@@ -1230,40 +1264,6 @@ const make = Effect.gen(function* () {
             : (task.description ?? task.command),
           { redactTeamHost: redact },
         );
-
-        const shellHandle = handles.find(
-          (
-            handle,
-          ): handle is Extract<
-            ProviderAdapterV2ExactWorkHandle,
-            { readonly action: "stopBackgroundCommand" }
-          > =>
-            handle.action === "stopBackgroundCommand" &&
-            handle.threadId === owner.threadId &&
-            handle.providerThreadId === pt.id &&
-            handle.nativeTaskId === task.taskId,
-        );
-        if (canIssueProviderStop && shellHandle !== undefined && sessionAlive) {
-          const expectedGeneration = threadTasksSha256([
-            "stopBackgroundCommand",
-            owner.environmentId,
-            owner.threadId,
-            shellHandle.registrationKey,
-            shellHandle.incarnation,
-          ]);
-          candidates.push({
-            kind: "row",
-            owner,
-            rowKey: key,
-            selection: {
-              kind: "row",
-              action: "stopBackgroundCommand",
-              locator: { kind: "registration", registrationKey: shellHandle.registrationKey },
-              expectedGeneration,
-            },
-            fence: { kind: "provider", handle: shellHandle },
-          });
-        }
 
         const row: ThreadTasksRowV1 = {
           key,
@@ -1843,6 +1843,14 @@ const make = Effect.gen(function* () {
     } satisfies ThreadTaskActiveWork;
   };
 
+  type LocalInputs = Effect.Success<ReturnType<typeof readLocalInputs>>;
+  const exactCutRaced = (local: LocalInputs) =>
+    local.exact?.raced === true ||
+    (local.exact !== undefined &&
+      [...local.exact.captures.values()].some(({ current }) => !current()));
+  const withoutExact = (local: LocalInputs) =>
+    local.exact === undefined ? local : { ...local, exact: undefined };
+
   const readLocal: ThreadTasksService["Service"]["readLocal"] = Effect.fn(
     "ThreadTasksService.readLocal",
   )(function* (input) {
@@ -1850,7 +1858,7 @@ const make = Effect.gen(function* () {
       input,
       threadTaskPermissionFor(input.authority, "removeQueued", policy) !== null,
     );
-    return projectNormalized(input, local);
+    return projectNormalized(input, exactCutRaced(local) ? withoutExact(local) : local);
   });
 
   const actionGateFor = (input: ThreadTasksSnapshotInput) =>
@@ -1905,7 +1913,7 @@ const make = Effect.gen(function* () {
           Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<ThreadTaskStopSummaryV1>)),
         ),
     ]);
-    return buildSnapshot(input, local, receipts);
+    return buildSnapshot(input, exactCutRaced(local) ? withoutExact(local) : local, receipts);
   });
 
   const subscribe: ThreadTasksService["Service"]["subscribe"] = (input) =>
@@ -2083,6 +2091,46 @@ const make = Effect.gen(function* () {
           }
         });
 
+        const watchedExact = new Map<
+          ProviderThreadId,
+          {
+            readonly runtime: ProviderAdapterV2SessionRuntime;
+            readonly providerSessionId: ProviderSessionId;
+            readonly interest: ProviderSessionManager.ExactWorkInterest;
+          }
+        >();
+        const exactWatches: ExactWorkWatches = {
+          open: (owner, runtime) => {
+            const old = watchedExact.get(owner.providerThreadId);
+            if (old?.runtime === runtime && old.providerSessionId === owner.providerSessionId)
+              return old.interest;
+            old?.interest.close();
+            watchedExact.delete(owner.providerThreadId);
+            const interest = sessionManager.openExactWorkInterest({
+              ...owner,
+              onChange: tasksReader.markDirtySync,
+            });
+            if (interest !== undefined) {
+              watchedExact.set(owner.providerThreadId, {
+                runtime,
+                providerSessionId: owner.providerSessionId,
+                interest,
+              });
+            }
+            return interest;
+          },
+          retain: (owners) => {
+            for (const [providerThreadId, { interest }] of watchedExact) {
+              if (owners?.has(providerThreadId) === true) continue;
+              interest.close();
+              watchedExact.delete(providerThreadId);
+            }
+          },
+        };
+        if (canIssueProviderStop) {
+          yield* Effect.addFinalizer(() => Effect.sync(() => exactWatches.retain()));
+        }
+
         let scheduleExpiryFiber: Fiber.Fiber<void, never> | undefined;
         let scheduledExpiryMs: number | null = null;
         const syncScheduleExpiryTimer = Effect.fnUntraced(function* (
@@ -2121,7 +2169,7 @@ const make = Effect.gen(function* () {
           const withActions = yield* actionsEnabled;
           childStartsDuringCut = withActions ? new Set() : undefined;
           const [local, receipts] = yield* Effect.all([
-            readLocalInputs(input, withActions),
+            readLocalInputs(input, withActions, exactWatches),
             receiptReader
               .recent({ owner: input.owner, authority: input.authority })
               .pipe(
@@ -2141,7 +2189,11 @@ const make = Effect.gen(function* () {
             },
             posBefore,
           );
-          return { local, receipts, raced: raced || racedChildStart };
+          const exactRaced =
+            exactCutRaced(local) ||
+            ((local.exact?.captures.size ?? 0) > 0 && tasksReader.position() !== posBefore);
+          if (exactRaced) yield* markDirtyAfterCommit;
+          return { local, receipts, posBefore, raced: raced || racedChildStart || exactRaced };
         });
 
         const loadCut = Effect.fnUntraced(function* (initial = false) {
@@ -2154,7 +2206,17 @@ const make = Effect.gen(function* () {
           yield* syncScheduleExpiryTimer(local.nearestScheduleExpiryAt);
           yield* syncPeerObservers(local.remotePeerGroups);
           const peerStates = yield* Ref.get(peerStatesRef);
-          return buildSnapshot(input, local, receipts, peerStates);
+          const suppressExact =
+            cut.raced ||
+            exactCutRaced(local) ||
+            ((local.exact?.captures.size ?? 0) > 0 && tasksReader.position() !== cut.posBefore);
+          if (suppressExact && local.exact !== undefined) yield* markDirtyAfterCommit;
+          return buildSnapshot(
+            input,
+            suppressExact ? withoutExact(local) : local,
+            receipts,
+            peerStates,
+          );
         });
 
         const outQueue = yield* Queue.bounded<ThreadTasksFrameV1, ThreadTasksError | Cause.Done>(

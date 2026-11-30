@@ -245,6 +245,7 @@ import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as ThreadTasksService from "./orchestration-v2/ThreadTasksService.ts";
+import { ThreadTaskProviderStopIssuer } from "./orchestration-v2/ThreadTaskProviderStopIssuer.ts";
 import * as ThreadTaskStopService from "./orchestration-v2/ThreadTaskStopService.ts";
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
 import * as IdleCompactionService from "./orchestration-v2/IdleCompactionService.ts";
@@ -914,6 +915,14 @@ const layerCommandReadiness = HttpRouter.middleware(
   { global: true },
 );
 
+/** Tasks reads and applies through the same issuer exported by the production runtime core. */
+export const layerThreadTasksForRoutes = Layer.fresh(ThreadTaskStopService.layer).pipe(
+  Layer.provideMerge(
+    ThreadTasksService.layer.pipe(Layer.provide(ThreadTasksService.layerReceiptReader)),
+  ),
+  Layer.provide(Layer.effect(ThreadTaskProviderStopIssuer, ThreadTaskProviderStopIssuer)),
+);
+
 const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
@@ -943,11 +952,8 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer.pipe(
       Layer.provide(
-        Layer.merge(
-          ThreadToolsService.layer.pipe(
-            Layer.provide(Layer.merge(ProjectionStoreV2.layer, McpCatalogEvidence.layer)),
-          ),
-          ThreadTaskStopService.layer,
+        ThreadToolsService.layer.pipe(
+          Layer.provide(Layer.merge(ProjectionStoreV2.layer, McpCatalogEvidence.layer)),
         ),
       ),
     ),
@@ -985,13 +991,8 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(PreviewBrowser.layer),
   // Active-work read/streaming service, wired with PeerThreadRelay for remote delegated children.
   Layer.provide(
-    ThreadTasksService.layer.pipe(
-      Layer.provide(
-        Layer.merge(
-          PeerThreadRelay.layerThreadTasksRemoteChildObserver,
-          ThreadTasksService.layerReceiptReader,
-        ),
-      ),
+    layerThreadTasksForRoutes.pipe(
+      Layer.provide(PeerThreadRelay.layerThreadTasksRemoteChildObserver),
     ),
   ),
   // Links to other environments, shared by clients (WebSocket) and agents (/mcp).

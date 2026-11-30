@@ -301,6 +301,17 @@ type ThreadToolsAttachment =
       readonly facts: ProviderAdapter.ProviderThreadToolsFacts | undefined;
     };
 
+/** Tasks addresses one loaded app/provider thread in one hosted session. */
+export type HostedExactWorkOwner = ProviderAdapter.ExactWorkOwnerKey & {
+  readonly providerSessionId: ProviderSessionId;
+};
+
+/** The Tasks subscription owns this registration and closes it when the route is irrelevant. */
+export interface ExactWorkInterest {
+  readonly position: () => number;
+  readonly close: () => void;
+}
+
 export interface ProviderSessionManagerV2Shape {
   readonly readInstructionSessionContext: (
     threadId: ThreadId,
@@ -343,6 +354,19 @@ export interface ProviderSessionManagerV2Shape {
     providerSessionId: ProviderSessionId,
     continuationGeneration?: string,
   ) => Effect.Effect<Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>>;
+  /** Read current hosted and native identity without idle activity, locks or native I/O. */
+  readonly captureExactWork: (owner: HostedExactWorkOwner) => {
+    readonly prospective: boolean;
+    readonly eligible: ReadonlyArray<ProviderAdapter.HostedExactWorkCapture>;
+  };
+  /** The issuer prepares outside SQLite; the manager adds a final synchronous hosted check. */
+  readonly prepareExactStop: (
+    capture: ProviderAdapter.HostedExactWorkCapture,
+  ) => Effect.Effect<ProviderAdapter.Preparation>;
+  /** Tasks registers before its decisive capture; a falsey result means there is no route to watch. */
+  readonly openExactWorkInterest: (
+    owner: HostedExactWorkOwner & { readonly onChange: () => void },
+  ) => ExactWorkInterest | undefined;
   readonly sessionChanges: Stream.Stream<ThreadId>;
   readonly peekThreadToolsAttachment: (input: {
     readonly providerSessionId: ProviderSessionId | null;
@@ -1760,6 +1784,7 @@ export const layerWithOptions = (
           );
           if (outcome === "changed") return yield* removeLiveEntry(input);
           if (outcome === "removed") {
+            candidate.runtime.exactWork?.retire();
             yield* notifySessionChanged(candidate.attachedThreadIds);
           }
           return [
@@ -1774,6 +1799,7 @@ export const layerWithOptions = (
       const closeScopeWithin = Effect.fn("ProviderSessionManager.closeScopeWithin")(function* (
         scope: Scope.Closeable,
         annotations: { readonly providerSessionId?: ProviderSessionId; readonly reason: string },
+        retireExactWork?: () => void,
       ) {
         const closeFiber = yield* Scope.close(scope, Exit.void).pipe(
           Effect.exit,
@@ -1783,6 +1809,7 @@ export const layerWithOptions = (
           Effect.timeoutOption(RELEASE_SCOPE_CLOSE_TIMEOUT_MS),
         );
         if (Option.isNone(closeExit)) {
+          retireExactWork?.();
           yield* Effect.logWarning("orchestration-v2.provider-session-scope-close-timeout", {
             ...annotations,
             timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
@@ -1858,10 +1885,11 @@ export const layerWithOptions = (
                       input.detachedThreadId,
                     );
                   }
-                  const closeExit = yield* closeScopeWithin(entry.scope, {
-                    providerSessionId: input.providerSessionId,
-                    reason: input.reason,
-                  });
+                  const closeExit = yield* closeScopeWithin(
+                    entry.scope,
+                    { providerSessionId: input.providerSessionId, reason: input.reason },
+                    entry.runtime.exactWork?.retire,
+                  );
                   const records = {
                     entry,
                     reason: input.reason,
@@ -2224,7 +2252,13 @@ export const layerWithOptions = (
             linkedEnvironmentsByThread,
           });
           return updated;
-        });
+        }).pipe(
+          Effect.tap(() =>
+            input.runtime.exactWork === undefined
+              ? Effect.void
+              : notifySessionChanged([input.threadId]),
+          ),
+        );
 
       const loadNatively = <A, E>(load: Effect.Effect<A, E>) =>
         readLinkedEnvironments.pipe(
@@ -3842,6 +3876,123 @@ export const layerWithOptions = (
         },
       );
 
+      const exactRoute = ({
+        threadId,
+        providerSessionId,
+        providerThreadId,
+      }: HostedExactWorkOwner) => {
+        const entry = Ref.getUnsafe(sessions).get(sessionKey(providerSessionId));
+        const adapter = entry?.runtime.exactWork;
+        if (
+          entry === undefined ||
+          adapter === undefined ||
+          !entry.attachedThreadIds.has(threadId)
+        ) {
+          return undefined;
+        }
+        const attachment = entry.toolsIncarnations.get(threadId);
+        const load = entry.loadedProviderThreadKeyByThread.get(threadId);
+        if (
+          attachment?.loaded === undefined ||
+          load?.cacheKey !== attachment.loaded.key ||
+          attachment.loaded.providerThreadId !== providerThreadId
+        )
+          return undefined;
+
+        return { entry, adapter, attachment, load };
+      };
+
+      const captureExactWork: ProviderSessionManagerV2Shape["captureExactWork"] = (owner) => {
+        const route = exactRoute(owner);
+        if (route === undefined) return { prospective: false, eligible: [] };
+        const { entry, adapter, attachment, load } = route;
+        const native = adapter.capture({
+          threadId: owner.threadId,
+          providerThreadId: owner.providerThreadId,
+        });
+        return {
+          prospective: native.prospective,
+          eligible: native.eligible
+            .filter(
+              (capture) =>
+                capture.providerInstanceId === entry.runtime.instanceId &&
+                (capture.action !== "interruptTurn" ||
+                  capture.nativeThreadId === load.nativeThreadId),
+            )
+            .map((capture) => ({
+              threadId: owner.threadId,
+              providerThreadId: owner.providerThreadId,
+              providerSessionId: owner.providerSessionId,
+              continuationGeneration: entry.continuationGeneration,
+              toolsIncarnation: attachment.incarnation,
+              loadedCacheKey: load.cacheKey,
+              loadedProviderThreadId: owner.providerThreadId,
+              native: capture,
+            })),
+        };
+      };
+
+      const prepareExactStop: ProviderSessionManagerV2Shape["prepareExactStop"] = Effect.fn(
+        "ProviderSessionManager.prepareExactStop",
+      )(function* (capture) {
+        const initial = exactRoute(capture);
+        const stale = { state: "refused", reason: "stale_generation" } as const;
+        const stillHosted = (current: ReturnType<typeof exactRoute>) =>
+          current !== undefined &&
+          current.entry.runtime === initial?.entry.runtime &&
+          current.entry.runtime.instanceId === capture.native.providerInstanceId &&
+          current.entry.continuationGeneration === capture.continuationGeneration &&
+          current.attachment.incarnation === capture.toolsIncarnation &&
+          current.load.cacheKey === capture.loadedCacheKey &&
+          capture.loadedProviderThreadId === capture.providerThreadId &&
+          (capture.native.action !== "interruptTurn" ||
+            current.load.nativeThreadId === capture.native.nativeThreadId);
+        if (initial === undefined || !stillHosted(initial)) {
+          return { kind: "zero_send", outcome: stale };
+        }
+        const preparation = yield* initial.adapter.prepareStop(capture.native);
+        if (preparation.kind === "zero_send") return preparation;
+        const { request } = preparation;
+        return {
+          kind: "prepared",
+          request: {
+            tryOffer: (checkAuthority, admission) =>
+              request.tryOffer(
+                () => (stillHosted(exactRoute(capture)) ? checkAuthority() : stale),
+                admission,
+              ),
+            afterOffer: request.afterOffer,
+            dispose: request.dispose,
+          },
+        };
+      });
+
+      const openExactWorkInterest: ProviderSessionManagerV2Shape["openExactWorkInterest"] = (
+        owner,
+      ) => {
+        const route = exactRoute(owner);
+        if (route === undefined) return undefined;
+        const key = { threadId: owner.threadId, providerThreadId: owner.providerThreadId };
+        const native = route.adapter.capture(key);
+        if (!native.prospective && native.eligible.length === 0) return undefined;
+
+        let position = 0;
+        let closed = false;
+        const release = route.adapter.watch(key, () => {
+          if (closed) return;
+          position++;
+          owner.onChange();
+        });
+        return {
+          position: () => position,
+          close: () => {
+            if (closed) return;
+            closed = true;
+            release();
+          },
+        };
+      };
+
       const peekThreadToolsAttachment: ProviderSessionManagerV2Shape["peekThreadToolsAttachment"] =
         Effect.fn("ProviderSessionManager.peekThreadToolsAttachment")(function* (input) {
           const { providerSessionId, threadId, providerThreadId, instanceId, cwd } = input;
@@ -3898,6 +4049,9 @@ export const layerWithOptions = (
 
       return ProviderSessionManagerV2.of({
         peek,
+        captureExactWork,
+        prepareExactStop,
+        openExactWorkInterest,
         peekThreadToolsAttachment,
         readInstructionSessionContext,
         shutdown,

@@ -19,7 +19,6 @@ import {
   OrchestrationV2PlanArtifact,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderFailure,
-  type OrchestrationV2ProviderRef,
   OrchestrationV2ProviderRetry,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
@@ -43,8 +42,6 @@ import {
   RunId,
   type ServerProviderCapabilities,
   ThreadId,
-  type ThreadTaskKey,
-  type ThreadTaskOutcomeV1,
   TurnItemId,
   UsageTokenTotals,
 } from "@t3tools/contracts";
@@ -993,6 +990,7 @@ type ReadInstructionOverrides = (
   threadId: ThreadId,
 ) => Effect.Effect<T3InstructionOverrides>;
 
+/** Retained by the legacy Force issuer as its hosted binding identity. */
 export interface ProviderAdapterV2ExactWorkOwner {
   readonly threadId: ThreadId;
   readonly providerInstanceId: ProviderInstanceId;
@@ -1002,49 +1000,124 @@ export interface ProviderAdapterV2ExactWorkOwner {
   readonly bindingIncarnation: string;
 }
 
-export type ProviderAdapterV2ExactWorkHandle = ProviderAdapterV2ExactWorkOwner & {
-  readonly registrationKey: ThreadTaskKey;
-  readonly incarnation: string;
-} & (
-    | {
-        readonly action: "interruptTurn";
-        readonly runId: RunId;
-        readonly attemptId: RunAttemptId;
-        readonly providerTurnId: ProviderTurnId;
-        readonly nativeThreadId: string;
-        readonly nativeTurnId: string;
-      }
-    | {
-        readonly action: "stopNativeChild" | "stopWorkflow";
-        readonly runId: RunId;
-        readonly taskId: NodeId;
-        readonly nativeTaskRef: OrchestrationV2ProviderRef & {
-          readonly strength: "strong";
-          readonly nativeId: string;
-        };
-        readonly disposesNestedWork?: true;
-      }
-    | {
-        readonly action: "stopBackgroundCommand";
-        readonly runId?: RunId;
-        readonly nativeTaskId: string;
-      }
-  );
+/** Adapters capture native start identity; the manager passes it back verbatim for preparation. */
+export type ProviderAdapterV2ExactNativeCapture =
+  | {
+      readonly action: "interruptTurn";
+      readonly providerInstanceId: ProviderInstanceId;
+      readonly runId: RunId;
+      readonly attemptId: RunAttemptId;
+      readonly providerTurnId: ProviderTurnId;
+      readonly routeIncarnation: string;
+      readonly nativeThreadId: string;
+      readonly nativeTurnId: string;
+    }
+  | {
+      readonly action: "stopNativeChild" | "stopWorkflow";
+      readonly providerInstanceId: ProviderInstanceId;
+      readonly runId: RunId;
+      readonly taskId: NodeId;
+      readonly nativeTaskId: string;
+      readonly queryIncarnation: string;
+      readonly startToken: string;
+    };
 
-export type ProviderAdapterV2ExactWorkEvidence = {
-  readonly terminalStatus: "interrupted" | "cancelled" | "completed" | "failed";
-};
+/** The hosted issuer, not the adapter, stamps the current placement around the native capture. */
+export interface HostedExactWorkCapture {
+  readonly threadId: ThreadId;
+  readonly providerThreadId: ProviderThreadId;
+  readonly providerSessionId: ProviderSessionId;
+  readonly continuationGeneration: string;
+  readonly toolsIncarnation: number;
+  readonly loadedCacheKey: string;
+  readonly loadedProviderThreadId: ProviderThreadId;
+  readonly native: ProviderAdapterV2ExactNativeCapture;
+}
 
-export interface ProviderAdapterV2ExactWork {
-  /** Inspect existing registrations without touching activity or calling the provider. */
-  readonly listHandles: (
-    owner: Pick<ProviderAdapterV2ExactWorkOwner, "threadId" | "providerThreadId">,
-  ) => Effect.Effect<ReadonlyArray<ProviderAdapterV2ExactWorkHandle>>;
-  /** Check the captured handle and register evidence at the native request boundary. */
-  readonly issueStop: (input: {
-    readonly handle: ProviderAdapterV2ExactWorkHandle;
-    readonly onEvidence: (evidence: ProviderAdapterV2ExactWorkEvidence) => Effect.Effect<void>;
-  }) => Effect.Effect<Exclude<ThreadTaskOutcomeV1, { readonly state: "confirmed" }>>;
+/** The manager uses this owner to address only the currently placed adapter context. */
+export type ExactWorkOwnerKey = Pick<
+  ProviderAdapterV2ExactWorkOwner,
+  "threadId" | "providerThreadId"
+>;
+
+export type NativeTerminal = "completed" | "failed" | "interrupted" | "cancelled";
+
+/** Issuer/adapter reasons the server dispatcher can durably settle before transport admission. */
+export type ZeroSend =
+  | {
+      readonly state: "refused";
+      readonly reason:
+        | "thread_deleted"
+        | "policy_denied"
+        | "stale_generation"
+        | "ownership_mismatch";
+    }
+  | {
+      readonly state: "unsupported";
+      readonly reason: "provider_unsupported" | "phase_unsupported";
+    }
+  | {
+      readonly state: "failed";
+      readonly reason: "unissued_runtime_lost";
+      readonly retryable: false;
+    }
+  | {
+      readonly state: "failed";
+      readonly reason: "execution_failed";
+      readonly retryable: boolean;
+    }
+  | { readonly state: "ended"; readonly terminalStatus: NativeTerminal };
+
+/** The adapter reports one synchronous offer decision to the committed issuer. */
+export type OfferResult =
+  | { readonly kind: "zero_send"; readonly outcome: ZeroSend }
+  | { readonly kind: "recheck" }
+  | { readonly kind: "admitted" };
+
+/** The adapter reports only decoded replies and evidence matched to the admitted native start. */
+export type NativeObservation =
+  | { readonly kind: "ack" }
+  | { readonly kind: "rejected" }
+  | { readonly kind: "terminal"; readonly status: NativeTerminal }
+  | { readonly kind: "lost" };
+
+/** The receipt slot implements this port; the adapter calls it under its nonwaiting permit. */
+export interface ExactStopAdmission {
+  /** Both callbacks are synchronous and nonthrowing. True commits the arm and queue offer. */
+  readonly offer: (enqueue: () => boolean, retirePendingReply?: () => void) => boolean;
+  /** Call after admission. Reply retirement is idempotent and keeps terminal observation armed. */
+  readonly observe: (event: NativeObservation) => void;
+}
+
+/** The adapter prepares outside SQLite and offers inside the issuer's authority transaction. */
+export interface PreparedExactStop {
+  /** Check current hosted/authority state in the same synchronous step as offer. */
+  readonly tryOffer: (
+    checkHostedAndAuthority: () => ZeroSend | undefined,
+    admission: ExactStopAdmission,
+  ) => Effect.Effect<OfferResult>;
+  /** Best-effort logging after the transaction and adapter permit release. */
+  readonly afterOffer: Effect.Effect<void>;
+  /** Release preparation state only if the offer did not win. */
+  readonly dispose: () => void;
+}
+
+/** The adapter returns a prepared request or a definite zero-send reason to the issuer. */
+export type Preparation =
+  | { readonly kind: "zero_send"; readonly outcome: ZeroSend }
+  | { readonly kind: "prepared"; readonly request: PreparedExactStop };
+
+/** Qualified adapters implement this port; the session manager owns its hosted routing/lifetime. */
+export interface AdapterExactWork<NativeCapture> {
+  /** Observe existing state only. Prospective contexts can wake readers but cannot be selected. */
+  readonly capture: (owner: ExactWorkOwnerKey) => {
+    readonly prospective: boolean;
+    readonly eligible: ReadonlyArray<NativeCapture>;
+  };
+  readonly watch: (owner: ExactWorkOwnerKey, changed: () => void) => () => void;
+  readonly prepareStop: (capture: NativeCapture) => Effect.Effect<Preparation>;
+  /** The manager calls this idempotent cut on release/discard; the adapter reports remaining loss. */
+  readonly retire: () => void;
 }
 
 export interface ProviderAdapterV2ContextPolicyReopen {
@@ -1145,7 +1218,7 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly title: string;
   }) => Effect.Effect<void, ProviderAdapterV2Error>;
-  readonly exactWork?: ProviderAdapterV2ExactWork;
+  readonly exactWork?: AdapterExactWork<ProviderAdapterV2ExactNativeCapture>;
   readonly stopTask?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly taskId: string;

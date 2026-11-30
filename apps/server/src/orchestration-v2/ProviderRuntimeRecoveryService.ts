@@ -26,7 +26,7 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { runUsesPiDurable } from "@t3tools/provider-pi-durable/server";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
+import { ThreadTaskStopStore, type ExactStopTargetKey } from "./ThreadTaskStopStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   restartContinuationBlocked,
@@ -84,11 +84,17 @@ export interface ProviderRuntimeReconciliationSummary {
   readonly requeuedEffects: number;
 }
 
+/** Shutdown passes slot keys still owned by the dispatcher; startup reconciles all targets. */
+export interface ProviderRuntimeReconcileOptions {
+  readonly excludeStopTargets?: ReadonlyArray<ExactStopTargetKey>;
+}
+
 export class ProviderRuntimeRecoveryService extends Context.Service<
   ProviderRuntimeRecoveryService,
   {
     readonly reconcile: (
       trigger: "startup" | "shutdown",
+      options?: ProviderRuntimeReconcileOptions,
     ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
     readonly prepareForShutdown: Effect.Effect<void, ProviderRuntimeRecoveryError>;
     readonly recover: Effect.Effect<ProviderRuntimeRecoverySummary, ProviderRuntimeRecoveryError>;
@@ -1144,6 +1150,7 @@ export const make = Effect.gen(function* () {
 
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
+    options?: ProviderRuntimeReconcileOptions,
   ) {
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     const threadIds = yield* projections
@@ -1217,7 +1224,11 @@ export const make = Effect.gen(function* () {
     );
     if (Option.isSome(stopStoreOpt)) {
       yield* stopStoreOpt.value
-        .reconcileAfterProcessLoss()
+        .reconcileAfterProcessLoss(
+          options?.excludeStopTargets === undefined
+            ? undefined
+            : { excludeTargets: options.excludeStopTargets },
+        )
         .pipe(
           Effect.mapError(
             (cause) => new ProviderRuntimeRecoveryError({ operation: "drain-outbox", cause }),

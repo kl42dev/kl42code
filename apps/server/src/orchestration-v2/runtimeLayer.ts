@@ -68,6 +68,7 @@ import * as ThreadContextFiles from "./ThreadContextFiles.ts";
 import * as ThreadInstructions from "./ThreadInstructions.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
+import { layerExactTaskStopIssuer } from "./ThreadTaskProviderStopIssuer.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -390,9 +391,15 @@ const layerEffectExecutorProvided = EffectWorker.layerExecutor.pipe(
     ),
   ),
 );
-const layerThreadTaskStopWorkerProvided = ThreadTaskStopService.layerWorker.pipe(
+/** Production and graph tests assemble the worker and its shared issuer together. */
+export const layerThreadTaskStopRuntime = Layer.fresh(ThreadTaskStopService.layerWorker).pipe(
+  Layer.provideMerge(layerExactTaskStopIssuer),
+);
+
+const layerThreadTaskStopWorkerProvided = layerThreadTaskStopRuntime.pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerProviderSessionManagerProvided,
       layerOrchestratorProvided,
       ThreadTaskStopStore.layer,
       AuthSessions.layer,
@@ -464,7 +471,7 @@ const layerCore = Layer.mergeAll(
   ProjectionStore.layer,
 );
 
-export const layer = Layer.merge(layerCore, layerThreadTaskStopServiceBase);
+export const layer = layerThreadTaskStopServiceBase.pipe(Layer.provideMerge(layerCore));
 
 export const layerProduction = Layer.mergeAll(
   ThreadContextFiles.layer.pipe(
