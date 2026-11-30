@@ -407,7 +407,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       : resolveSkillsPins(undefined, null, undefined);
     const next: SkillsManagerSnapshot = {
       ...view,
-      detail,
+      detail: detail?.kind === "pins" ? reuseUnchanged(previous?.detail, detail) : detail,
       busy,
       packageTools,
       ...reuseUnchanged(previous, sources.snapshot()),
