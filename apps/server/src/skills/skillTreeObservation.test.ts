@@ -151,7 +151,9 @@ it.effect.each(["depth", "count", "entries", "single-file-bytes", "total-bytes"]
           for (let index = 0; index < limits.maxFiles * (limits.maxDepth + 1); index++) {
             NodeFS.mkdirSync(path.join(skill, String(index)));
           }
-          exceed = () => { NodeFS.mkdirSync(path.join(skill, "extra")); };
+          exceed = () => {
+            NodeFS.mkdirSync(path.join(skill, "extra"));
+          };
           break;
         case "single-file-bytes":
           file("big", limits.maxFileBytes);
