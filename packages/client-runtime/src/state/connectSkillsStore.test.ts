@@ -1483,7 +1483,9 @@ describe("createConnectSkillsWorkflow", () => {
           yield* TestClock.adjust("5 minutes");
           probeMode = "offline";
           obs.setDemand({ visible: true, scopes: ["private"] });
-          yield* Effect.promise(() => waitForActiveRuns());
+          yield* Effect.promise(() =>
+            waitForSpace(skills, (state) => state.spaces[0]?.stale === true),
+          );
           expect(skills.getSnapshot().spaces[0]?.stale).toBe(true);
 
           // 5. Disabled registry bumps evictionGeneration and rejects an older in-flight probe from before unavailable.

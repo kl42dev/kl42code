@@ -1,21 +1,8 @@
-import { isWsConnectRequestError, WsConnectRequestError } from "../relay/wsConnectHttp.ts";
-import { wsConnectMyTeamsAtom } from "../relay/wsConnectRelayStore.ts";
 import { formatWsConnectTeamLabel, wsConnectTeamLabels } from "../relay/wsConnectTeamLabels.ts";
+import { type EnvironmentId, type ProjectId } from "@t3tools/contracts";
 import {
-  EnvironmentAuthorizationError,
-  type EnvironmentId,
-  type ProjectId,
-} from "@t3tools/contracts";
-import {
-  CONNECT_REGISTRY_SPACE_HEADER,
-  ConnectRegistryConflictError,
-  ConnectRegistryDisabledError,
   ConnectRegistryGitReference,
-  ConnectRegistryInvalidRevisionError,
-  ConnectRegistryLimitExceededError,
-  ConnectRegistryNotFoundError,
   ConnectRegistryProjectId,
-  ConnectRegistrySpaceForbiddenError,
   type ConnectRegistryCapabilities,
   type ConnectRegistryConflictReason,
   type ConnectRegistryInvalidRevisionReason,
@@ -40,28 +27,34 @@ import {
   type LibraryImportView,
   type LibraryInspectionView,
 } from "@t3tools/contracts/libraryRpc";
-import { RelayAuthInvalidError, RelayInternalError } from "@t3tools/contracts/relay";
-import type {
-  WsConnectListMyTeamsResponse,
-  WsConnectMyTeam,
-} from "@t3tools/contracts/wsConnectAuth";
-import * as Cause from "effect/Cause";
-import * as Clock from "effect/Clock";
+import type { WsConnectMyTeam } from "@t3tools/contracts/wsConnectAuth";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
+import type * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as HttpClientError from "effect/http/HttpClientError";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import * as ManagedRelay from "../relay/managedRelay.ts";
+import { managedRelaySessionAtom } from "../relay/managedRelayState.ts";
 import {
-  ManagedRelaySessionError,
-  managedRelaySessionAtom,
-  withConnectRegistry,
-  type ManagedRelaySession,
-} from "../relay/managedRelayState.ts";
+  getConnectRegistryAuthority,
+  registryAccountAtom,
+  sameAccountIdentity,
+  type AuthorityChange,
+  type ConnectRegistryAuthority,
+  type RegistryAccount,
+} from "./connectRegistryAuthority.ts";
+import {
+  CANCELLED,
+  CLIENT_MISSING,
+  ORIGIN_CHANGED,
+  STALE,
+  registryFailure,
+  sameFiles,
+  type RegistryApi,
+  type RegistryHeaders,
+} from "./connectRegistryRequest.ts";
 import type { createLibraryCommands } from "./library.ts";
 import {
   ConnectSkillsCoordinator,
@@ -76,20 +69,12 @@ import {
   type ConnectSkillsPullReview,
   type ConnectSkillsResult,
   type ConnectSkillsScopeRef,
-  type ConnectSkillsSharedBridge,
-  type ConnectSkillsSharedProbeToken,
-  type ConnectSkillsSharedTeamsToken,
   type ConnectSkillsSnapshot,
   type ConnectSkillsSpace,
   type ConnectSkillsStore,
 } from "./connectSkillsStore.ts";
 import { runAtomCommand, squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
 
-type RegistryApi = NonNullable<ManagedRelay.ManagedRelayClient["Service"]["registry"]>;
-interface RegistryHeaders {
-  readonly authorization: string;
-  readonly [CONNECT_REGISTRY_SPACE_HEADER]?: ConnectRegistryScope;
-}
 type LibraryCommands = Pick<
   ReturnType<typeof createLibraryCommands>,
   "previewExport" | "exportRevision" | "importRevision"
@@ -300,21 +285,8 @@ export interface ConnectRegistryWorkflowOptions {
   readonly newProjectId: () => string;
 }
 
-const isDisabled = Schema.is(ConnectRegistryDisabledError);
-const isNotFound = Schema.is(ConnectRegistryNotFoundError);
-const isSpaceForbidden = Schema.is(ConnectRegistrySpaceForbiddenError);
-const isConflict = Schema.is(ConnectRegistryConflictError);
-const isLimit = Schema.is(ConnectRegistryLimitExceededError);
-const isInvalidRevision = Schema.is(ConnectRegistryInvalidRevisionError);
-const isAuthInvalid = Schema.is(RelayAuthInvalidError);
-const isRelayInternal = Schema.is(RelayInternalError);
-const isLibraryError = Schema.is(LibraryOperationError);
-const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
-const isSessionError = Schema.is(ManagedRelaySessionError);
 const decodeGitReference = Schema.decodeUnknownOption(ConnectRegistryGitReference);
 const decodeProjectId = Schema.decodeUnknownSync(ConnectRegistryProjectId);
-
-const CLIENT_MISSING = { _tag: "ConnectRegistryClientMissing" } as const;
 
 class InputFailure {
   readonly failure: ConnectRegistryFailure;
@@ -325,42 +297,10 @@ class InputFailure {
 
 function classifyConnectRegistryFailure(error: unknown): ConnectRegistryFailure {
   if (error instanceof InputFailure) return error.failure;
-  if (error === CLIENT_MISSING) return { kind: "unsupported" };
-  if (isDisabled(error)) return { kind: "disabled" };
-  if (isNotFound(error)) return { kind: "not-found", resource: error.resource };
-  if (isSpaceForbidden(error)) return { kind: "space-forbidden" };
-  if (isConflict(error)) {
-    return {
-      kind: "conflict",
-      reason: error.reason,
-      currentRevision: error.currentRevision ?? null,
-      referencedBy: error.referencedBy ?? [],
-    };
-  }
-  if (isLimit(error)) return { kind: "limit", limit: error.limit };
-  if (isInvalidRevision(error)) {
-    return { kind: "invalid-revision", reason: error.reason, path: error.path ?? null };
-  }
-  if (isAuthInvalid(error) || (isWsConnectRequestError(error) && error.status === 401))
-    return { kind: "unauthorized" };
-  if (isRelayInternal(error)) return { kind: "offline" };
-  if (isLibraryError(error)) return { kind: "library", reason: error.reason };
-  if (isAuthorizationError(error)) return { kind: "access-denied" };
-  if (HttpClientError.isHttpClientError(error)) {
-    const status = error.response?.status;
-    // Relays without the registry answer every registry path with an empty 404.
-    if (status === 404) return { kind: "unsupported" };
-    if (status === 401) return { kind: "unauthorized" };
-    if (status === 403) return { kind: "space-forbidden" };
-    if (status === 413) return { kind: "limit", limit: "request_body" };
-    if (status !== undefined && status >= 200 && status < 300) return { kind: "incompatible" };
-    if (status !== undefined && status >= 400 && status < 500) return { kind: "request-failed" };
-    return { kind: "offline" };
-  }
-  // Token reads and the request timeout; account changes are detected before this.
-  if (isSessionError(error)) return { kind: "offline" };
-  if (Schema.isSchemaError(error)) return { kind: "incompatible" };
-  return { kind: "request-failed" };
+  const failure = registryFailure(error);
+  return failure.kind === "cursor-invalid" || failure.kind === "invalid-space"
+    ? { kind: "request-failed" }
+    : failure;
 }
 
 function availabilityFor(failure: ConnectRegistryFailure): AvailabilityFailure | null {
@@ -495,27 +435,9 @@ function draftFrom(project: ConnectRegistryProject): ConnectRegistryProjectDraft
   };
 }
 
-function sameFiles(
-  left: ReadonlyArray<LibraryRevisionFile>,
-  right: ReadonlyArray<LibraryRevisionFile>,
-): boolean {
-  const key = (file: LibraryRevisionFile) =>
-    JSON.stringify([file.path, file.size, file.executable, file.sha256]);
-  const a = left.map(key).sort();
-  const b = right.map(key).sort();
-  return a.length === b.length && a.every((entry, index) => entry === b[index]);
-}
-
 export interface ConnectRegistrySessionContext {
   readonly registryOrigin?: string;
   readonly registryRole?: "admin" | "member";
-}
-
-interface RegistryAccount {
-  readonly id: string;
-  readonly origin: string | null;
-  readonly teamAdmin: boolean;
-  readonly lifetime: ManagedRelaySession | symbol;
 }
 
 interface RegistrySelection {
@@ -567,17 +489,6 @@ export function describeConnectRegistrySpace(
   };
 }
 
-function sameAccountIdentity(left: RegistryAccount | null, right: RegistryAccount | null): boolean {
-  return (
-    left === right ||
-    (left !== null &&
-      right !== null &&
-      left.id === right.id &&
-      left.origin === right.origin &&
-      left.lifetime === right.lifetime)
-  );
-}
-
 function sameTeams(
   left: ReadonlyArray<WsConnectMyTeam>,
   right: ReadonlyArray<WsConnectMyTeam>,
@@ -625,52 +536,6 @@ export function connectRegistryStoreKey(key: ConnectRegistryStoreKey): string {
   return JSON.stringify([key.accountId, key.origin ?? "", key.spaceKey]);
 }
 
-function isTeamSpaceKey(spaceKey: ConnectRegistrySpaceKey): boolean {
-  return spaceKey === "team" || spaceKey.startsWith("team:");
-}
-
-function headersForScope(
-  bearer: { readonly authorization: string },
-  scope?: ConnectRegistryScope,
-): RegistryHeaders {
-  // Older hosted relays omit this header from their CORS policy; missing header means private.
-  return scope !== undefined && scope !== "private"
-    ? { ...bearer, [CONNECT_REGISTRY_SPACE_HEADER]: scope }
-    : bearer;
-}
-
-const selectedRegistrySpaceAtom = Atom.make<RegistrySelection | null>(null).pipe(Atom.keepAlive);
-const registryAccountAtom = Atom.make((get): RegistryAccount | null => {
-  const session: (ManagedRelaySession & ConnectRegistrySessionContext) | null =
-    get(managedRelaySessionAtom);
-  return (
-    session && {
-      id: session.accountId,
-      origin: session.registryOrigin ?? null,
-      teamAdmin: session.registryRole === "admin",
-      lifetime: (session.kind === "ws-connect" ? session.registryLifetime : undefined) ?? session,
-    }
-  );
-}).pipe(Atom.keepAlive);
-
-const registrySelectionAtom = Atom.make((get): RegistrySelection => {
-  const account = get(registryAccountAtom);
-  const selected = get(selectedRegistrySpaceAtom);
-  if (selected && sameAccountIdentity(selected.account, account)) {
-    return selected.account === account ? selected : { ...selected, account };
-  }
-  return {
-    account,
-    origin: account?.origin ?? null,
-    space: "private",
-    teamAvailable: false,
-    teamScopes: false,
-    teams: EMPTY_TEAMS,
-    teamChoices: EMPTY_TEAM_CHOICES,
-    teamsStatus: "idle",
-  };
-}).pipe(Atom.keepAlive);
-
 const registryWritesAtom = Atom.make<ReadonlyMap<RegistryAccount["lifetime"], number>>(
   new Map(),
 ).pipe(Atom.keepAlive);
@@ -705,14 +570,13 @@ function isSharedFallbackNotice(failure: ConnectRegistryFailure | null): boolean
 }
 
 interface SpaceSlot {
-  readonly key: string;
   readonly spaceKey: ConnectRegistrySpaceKey;
-  generation: number;
-  packagesGeneration: number;
   snapshot: ConnectRegistrySpaceSnapshot;
   noticeOwner: symbol | null;
   inFlight: InFlightSpaceLoad | null;
   readonly pendingPages: WeakSet<object>;
+  historyPackageId: LibraryPackageId | null;
+  historyRead: number;
 }
 
 interface VisibleLegacyListObserver {
@@ -720,112 +584,153 @@ interface VisibleLegacyListObserver {
   readonly run?: ConnectRegistryWorkflowOptions["run"];
 }
 
-interface SpaceSlotRef {
-  readonly slot: SpaceSlot;
-  readonly generation: number;
-}
-
 interface SharedStoreLoadInput {
   readonly account: RegistryAccount;
   readonly spaceKey: ConnectRegistrySpaceKey;
-  readonly expectedOrigin: string | null;
   readonly mode: "ensure" | "refresh";
   readonly include: ConnectRegistryListOptions;
   readonly run: ConnectRegistryWorkflowOptions["run"];
   readonly initiatorPanelId?: symbol;
 }
 
-const STALE = Symbol("connect-registry-stale");
-const ORIGIN_CHANGED = Symbol("connect-registry-origin-changed");
 const SPACE_FORBIDDEN_HANDLED = Symbol("connect-registry-space-forbidden-handled");
 
-/**
- * Shared read state for Connect registry spaces per AtomRegistry, keyed by account, origin, and
- * space key (including future multi-team keys like `team:<id>`). Single-flight per key; no polling.
- */
 class ConnectRegistrySharedStore {
-  private readonly registry: AtomRegistry.AtomRegistry;
-  private clock: Clock.Clock = Clock.Clock.defaultValue();
-  private account: RegistryAccount | null = null;
-  private accountEpoch = 0;
-  private establishedOrigin: string | null = null;
+  readonly authority: ConnectRegistryAuthority;
+  private selection: RegistrySelection;
   private version = 0;
-  private probeSequence = 0;
-  private teamsEpoch = 0;
-  private teamsSequence = 0;
-  private teamsAcceptedSequence = 0;
-  private teamsRefusalWatermark = 0;
-  private teamsVerifiedAt: number | null = null;
-  private lastCommittedTeamsResponse: WsConnectListMyTeamsResponse | null = null;
-  private teamsInFlight: Promise<{
-    readonly ok: boolean;
-    readonly teams: ReadonlyArray<WsConnectMyTeam> | null;
-  }> | null = null;
-  private latestProbe: {
-    readonly sequence: number;
-    readonly origin: string;
-    readonly capabilities: ConnectRegistryCapabilities;
-    readonly verifiedAt: number;
-  } | null = null;
-  private readonly entries = new Map<string, SpaceSlot>();
+  private readonly entries = new Map<ConnectRegistryScope, SpaceSlot>();
   private readonly listeners = new Set<() => void>();
   private readonly activePanels = new Set<symbol>();
   private readonly visibleLists = new Set<VisibleLegacyListObserver>();
   private skillsCoordinator: ConnectSkillsCoordinator | null = null;
 
+  private readonly registry: AtomRegistry.AtomRegistry;
+
   constructor(registry: AtomRegistry.AtomRegistry) {
     this.registry = registry;
-    // The account can change while every registry panel is closed.
-    registry.subscribe(
-      registryAccountAtom,
-      (account) => {
-        if (this.syncAccount(account)) this.emit();
-      },
-      { immediate: true },
-    );
-    registry.subscribe(wsConnectMyTeamsAtom, ({ value }) => {
-      const account = this.account;
-      const session = registry.get(managedRelaySessionAtom);
-      if (
-        !value ||
-        !account ||
-        account.origin === null ||
-        !this.isNamedTeamMode() ||
-        session?.kind !== "ws-connect" ||
-        !session.relayData ||
-        session.accountId !== account.id ||
-        session.registryOrigin !== account.origin ||
-        (session.registryLifetime ?? session) !== account.lifetime
-      )
-        return;
-      const teams = value.teams.filter(({ archivedAt }) => archivedAt === null);
-      if (
-        value !== this.lastCommittedTeamsResponse &&
-        (!sameTeams(this.registry.get(registrySelectionAtom).teams, teams) ||
-          this.registry.get(registrySelectionAtom).teamsStatus !== "ready")
-      ) {
-        const token = this.beginTeamsLoad(account);
-        if (token) {
-          this.commitTeams({
-            account,
-            token,
-            origin: account.origin,
-            teams,
-            verifiedAt: this.nowMs(),
-            capabilities: this.latestProbe?.capabilities ?? null,
-            rawResponse: value,
-          });
+    this.authority = getConnectRegistryAuthority(registry);
+    this.selection = this.projectSelection("private", EMPTY_TEAMS, EMPTY_TEAM_CHOICES);
+    this.authority.subscribe((change) => this.project(change));
+  }
+
+  private projectSelection(
+    space: ConnectRegistryScope,
+    previousTeams: ReadonlyArray<WsConnectMyTeam>,
+    previousChoices: ReadonlyArray<ConnectRegistryTeamChoice>,
+  ): RegistrySelection {
+    const { account, origin, probe, directory } = this.authority.snapshot;
+    const teamScopes = probe?.capabilities.teamScopes === true;
+    const active = teamScopes
+      ? (directory.value?.teams.filter(({ archivedAt }) => archivedAt === null) ?? EMPTY_TEAMS)
+      : EMPTY_TEAMS;
+    const unchanged = sameTeams(previousTeams, active);
+    return {
+      account,
+      origin,
+      space,
+      teamScopes,
+      teams: unchanged ? previousTeams : active,
+      teamChoices: unchanged ? previousChoices : formatConnectRegistryTeamChoices(active),
+      teamsStatus: teamScopes ? directory.status : "idle",
+      teamAvailable: teamScopes ? active.length > 0 : probe?.capabilities.teamLibrary === true,
+    };
+  }
+
+  private project(change: AuthorityChange): () => void {
+    const previous = this.selection;
+    let reload: (() => void) | undefined;
+    if (change.kind === "epoch") {
+      this.entries.clear();
+      this.version += 1;
+      this.selection = this.projectSelection("private", EMPTY_TEAMS, EMPTY_TEAM_CHOICES);
+      const { account, terminal } = this.authority.snapshot;
+      if (account && (terminal || change.originChanged)) {
+        this.setNotice(
+          terminal ? { kind: terminal } : { kind: "origin-changed" },
+          change.initiator,
+          terminal ? { status: terminal } : undefined,
+        );
+      }
+    } else if (change.kind === "mutated") {
+      if (change.reloadLegacy) {
+        const slot = this.entries.get(change.scope);
+        if (slot) reload = this.invalidateLegacyPackages(slot);
+      }
+    } else if (change.kind === "refused") {
+      this.entries.delete(change.scope);
+      if (previous.space === change.scope) {
+        this.version += 1;
+        const { capabilities } = this.authority.snapshot.probe ?? {};
+        this.setNotice(
+          change.failure,
+          change.initiator,
+          change.scope !== "private" && capabilities
+            ? { status: "ready", capabilities }
+            : undefined,
+        );
+      }
+      this.selection = this.projectSelection(
+        previous.space === change.scope ? "private" : previous.space,
+        previous.teams,
+        previous.teamChoices,
+      );
+    } else if (change.kind !== "verified") {
+      const next = this.projectSelection(previous.space, previous.teams, previous.teamChoices);
+      const choices = new Set(next.teamChoices.map(({ scope }) => scope));
+      const allowed = (space: ConnectRegistryScope) =>
+        space === "private" ||
+        (next.teamScopes ? choices.has(space) : next.teamAvailable && space === "team");
+      for (const scope of this.entries.keys()) {
+        if (!allowed(scope)) this.entries.delete(scope);
+      }
+      const selectedLost = !allowed(previous.space);
+      if (selectedLost || (previous.teamAvailable && !next.teamAvailable)) {
+        if (selectedLost) this.version += 1;
+        const caps = this.authority.snapshot.probe?.capabilities;
+        const privateSlot = this.getOrCreateSlot("private");
+        if (privateSlot.snapshot.refreshError?.kind !== "space-forbidden") {
+          this.setNotice(
+            { kind: "team-unavailable" },
+            change.kind === "account" ? undefined : change.initiator,
+            caps ? { status: "ready", capabilities: caps } : undefined,
+          );
         }
       }
-    });
+      this.selection = selectedLost ? { ...next, space: "private" } : next;
+    }
+    return () => {
+      this.emit();
+      reload?.();
+    };
   }
 
-  captureClock(clock: Clock.Clock): void {
-    this.clock = clock;
+  private setNotice(
+    refreshError: ConnectRegistryFailure,
+    initiator?: symbol,
+    availability?: ConnectRegistryAvailability,
+  ): void {
+    const slot = this.getOrCreateSlot("private");
+    slot.noticeOwner = initiator ?? null;
+    const current = slot.snapshot;
+    slot.snapshot = {
+      ...current,
+      ...(availability && current.availability.status === "unknown" ? { availability } : {}),
+      refreshError,
+    };
   }
 
-  nowMs(): number {
-    return this.clock.currentTimeMillisUnsafe();
+  readSelection(): RegistrySelection {
+    return this.selection;
+  }
+
+  selectSpace(space: ConnectRegistryScope): void {
+    this.selection = { ...this.selection, space };
+    this.emit();
+  }
+
+  get scopeVersion(): number {
+    return this.version;
   }
 
   private emit() {
@@ -864,7 +769,7 @@ class ConnectRegistrySharedStore {
     panelId: symbol,
   ): boolean {
     if (!account) return true;
-    const slot = this.getOrCreateSlot(account, spaceKey);
+    const slot = this.getOrCreateSlot(spaceKey);
     if (!isSharedFallbackNotice(slot.snapshot.refreshError)) return true;
     if (slot.noticeOwner !== null && this.activePanels.has(slot.noticeOwner)) {
       return slot.noticeOwner === panelId;
@@ -887,566 +792,110 @@ class ConnectRegistrySharedStore {
     };
   }
 
-  private createSkillsBridge(): ConnectSkillsSharedBridge {
-    return {
-      captureClock: (clock) => this.captureClock(clock),
-      nowMs: () => this.nowMs(),
-      readSelection: () => this.registry.get(registrySelectionAtom),
-      subscribeSelection: (listener) => this.registry.subscribe(registrySelectionAtom, listener),
-      syncAccount: (account) => {
-        this.syncAccount(account);
-      },
-      withAccountWriteLock: (owner, task) => {
-        const ownerKey = owner.lifetime;
-        const change = (delta: 1 | -1) => {
-          const writes = new Map(this.registry.get(registryWritesAtom));
-          const count = (writes.get(ownerKey) ?? 0) + delta;
-          if (count > 0) writes.set(ownerKey, count);
-          else writes.delete(ownerKey);
-          this.registry.set(registryWritesAtom, writes);
-        };
-        change(1);
-        return task().finally(() => change(-1));
-      },
-      getEstablishedOrigin: (account) =>
-        sameAccountIdentity(this.account, account) ? this.establishedOrigin : null,
-      getLatestProbe: (account) =>
-        sameAccountIdentity(this.account, account) && this.latestProbe
-          ? {
-              origin: this.latestProbe.origin,
-              capabilities: this.latestProbe.capabilities,
-              verifiedAt: this.latestProbe.verifiedAt,
-            }
-          : null,
-      getLatestTeams: (account) => {
-        if (!sameAccountIdentity(this.account, account)) return null;
-        const selection = this.registry.get(registrySelectionAtom);
-        return {
-          teams: selection.teams,
-          teamChoices: selection.teamChoices,
-          status: selection.teamsStatus,
-          verifiedAt: this.teamsVerifiedAt,
-        };
-      },
-      beginProbe: (account) => this.beginProbe(account),
-      commitProbe: (input) => {
-        const outcome = this.commitProbe({
-          account: input.account,
-          token: input.token,
-          origin: input.origin,
-          capabilities: input.capabilities,
-          verifiedAt: input.verifiedAt,
-          ...(input.autoReconcile !== undefined ? { autoReconcile: input.autoReconcile } : {}),
-        });
-        return {
-          accepted: outcome.accepted,
-          originMismatch: outcome.originMismatch,
-        };
-      },
-      beginTeamsLoad: (account) => this.beginTeamsLoad(account),
-      advanceTeamsWatermark: (account) => this.advanceTeamsWatermark(account),
-      commitTeams: (input) => {
-        const outcome = this.commitTeams({
-          account: input.account,
-          token: input.token,
-          origin: input.origin,
-          teams: input.teams,
-          verifiedAt: input.verifiedAt,
-          capabilities: input.capabilities,
-          ...(input.rawResponse !== undefined ? { rawResponse: input.rawResponse } : {}),
-          ...(input.autoReconcile !== undefined ? { autoReconcile: input.autoReconcile } : {}),
-        });
-        return { accepted: outcome.accepted };
-      },
-      failTeams: (input) => this.failTeams(input),
-      invalidateScopePackages: (account, scope) =>
-        this.invalidateScopePackages(account, scope, { fromSkills: true }),
-      applyOriginChanged: (account, initiatorPanelId, fromSkills) =>
-        this.applyOriginChanged(account, initiatorPanelId, fromSkills),
-      applySpaceForbidden: (account, forbiddenSpace, failure, guard) =>
-        this.applySpaceForbidden(account, forbiddenSpace, failure, guard),
-      applyTerminalFailure: (account, status, failure, fromSkills) =>
-        this.applyTerminalFailure(account, status, failure, fromSkills),
-      formatTeamChoices: formatConnectRegistryTeamChoices,
-    };
-  }
-
   getSkillsCoordinator(): ConnectSkillsCoordinator {
-    if (!this.skillsCoordinator) {
-      this.skillsCoordinator = new ConnectSkillsCoordinator(
-        this.registry,
-        this.createSkillsBridge(),
-      );
-    }
-    return this.skillsCoordinator;
+    return (this.skillsCoordinator ??= new ConnectSkillsCoordinator(
+      this.registry,
+      this.authority,
+      (account, scope, run) =>
+        this.applySpaceForbidden(
+          account,
+          scope,
+          { kind: "space-forbidden" },
+          { run, fromSkills: true },
+        ),
+      (account, scope) => this.invalidateScopePackages(account, scope),
+      (account, delta) => this.changeWriteCount(account, delta),
+      formatConnectRegistryTeamChoices,
+    ));
   }
 
-  beginProbe(account: RegistryAccount): ConnectSkillsSharedProbeToken | null {
-    if (!sameAccountIdentity(this.account, account)) return null;
-    return {
-      accountEpoch: this.accountEpoch,
-      sequence: ++this.probeSequence,
-      expectedOrigin: this.establishedOrigin ?? account.origin,
-    };
-  }
-
-  commitProbe(input: {
-    readonly account: RegistryAccount;
-    readonly token: ConnectSkillsSharedProbeToken;
-    readonly origin: string;
-    readonly capabilities: ConnectRegistryCapabilities;
-    readonly verifiedAt: number;
-    readonly requestedSpace?: ConnectRegistryScope;
-    readonly initiatorPanelId?: symbol;
-    readonly autoReconcile?: boolean;
-  }): {
-    readonly accepted: boolean;
-    readonly originMismatch: boolean;
-    readonly requestedLost: boolean;
-    readonly effectiveCapabilities: ConnectRegistryCapabilities | null;
-  } {
-    if (
-      !sameAccountIdentity(this.account, input.account) ||
-      input.token.accountEpoch !== this.accountEpoch
-    ) {
-      return {
-        accepted: false,
-        originMismatch: false,
-        requestedLost: false,
-        effectiveCapabilities: null,
-      };
-    }
-    if (this.establishedOrigin !== null && this.establishedOrigin !== input.origin) {
-      return {
-        accepted: false,
-        originMismatch: true,
-        requestedLost: false,
-        effectiveCapabilities: this.latestProbe?.capabilities ?? null,
-      };
-    }
-    if (this.latestProbe !== null && input.token.sequence <= this.latestProbe.sequence) {
-      return {
-        accepted: false,
-        originMismatch: false,
-        requestedLost: false,
-        effectiveCapabilities: this.latestProbe.capabilities,
-      };
-    }
-
-    if (this.establishedOrigin === null) {
-      this.establishedOrigin = input.origin;
-    }
-    this.latestProbe = {
-      sequence: input.token.sequence,
-      origin: input.origin,
-      capabilities: input.capabilities,
-      verifiedAt: input.verifiedAt,
-    };
-
-    const selection = this.registry.get(registrySelectionAtom);
-    const teamScopes = input.capabilities.teamScopes === true;
-    let requestedLost = false;
-    if (!teamScopes) {
-      this.teamsEpoch += 1;
-      this.teamsSequence += 1;
-      this.teamsAcceptedSequence = 0;
-      this.teamsRefusalWatermark = this.teamsSequence;
-      this.teamsVerifiedAt = null;
-      this.lastCommittedTeamsResponse = null;
-      this.teamsInFlight = null;
-
-      const teamAvailable = input.capabilities.teamLibrary === true;
-      const validTeamScopes = new Set<ConnectRegistryScope>(teamAvailable ? ["team"] : []);
-      let evictedSelected = false;
-      for (const [key, entry] of this.entries) {
-        if (isTeamSpaceKey(entry.spaceKey) && !validTeamScopes.has(entry.spaceKey)) {
-          entry.generation += 1;
-          entry.packagesGeneration += 1;
-          entry.inFlight = null;
-          this.entries.delete(key);
-          if (entry.spaceKey === selection.space) evictedSelected = true;
-        }
-      }
-
-      const selectedLost = selection.space !== "private" && !validTeamScopes.has(selection.space);
-      requestedLost =
-        input.requestedSpace !== undefined &&
-        input.requestedSpace !== "private" &&
-        !validTeamScopes.has(input.requestedSpace);
-      const lostTeam = selectedLost || requestedLost || (!teamAvailable && selection.teamAvailable);
-      const nextSpace: ConnectRegistryScope = selectedLost ? "private" : selection.space;
-
-      if (lostTeam) {
-        if (selectedLost || evictedSelected) this.version += 1;
-        const privateSlot = this.getOrCreateSlot(input.account, "private");
-        privateSlot.noticeOwner = input.initiatorPanelId ?? null;
-        privateSlot.snapshot = {
-          ...privateSlot.snapshot,
-          availability: { status: "ready", capabilities: input.capabilities },
-          refreshError: { kind: "team-unavailable" },
-        };
-      }
-      if (
-        selection.origin !== input.origin ||
-        selection.teamAvailable !== teamAvailable ||
-        selection.teamScopes !== false ||
-        selection.teamsStatus !== "idle" ||
-        selection.space !== nextSpace ||
-        !sameTeams(selection.teams, EMPTY_TEAMS)
-      ) {
-        this.registry.set(selectedRegistrySpaceAtom, {
-          ...selection,
-          origin: input.origin,
-          teamAvailable,
-          teamScopes: false,
-          teams: EMPTY_TEAMS,
-          teamChoices: EMPTY_TEAM_CHOICES,
-          teamsStatus: "idle",
-          space: nextSpace,
-        });
-      }
-    } else if (selection.origin !== input.origin || selection.teamScopes !== true) {
-      this.registry.set(selectedRegistrySpaceAtom, {
-        ...selection,
-        origin: input.origin,
-        teamScopes: true,
-      });
-    }
-
-    this.skillsCoordinator?.handleCapabilitiesCommitted(
-      input.account,
-      input.origin,
-      input.capabilities,
-      input.verifiedAt,
-      input.autoReconcile ?? true,
-    );
-    this.emit();
-    return {
-      accepted: true,
-      originMismatch: false,
-      requestedLost,
-      effectiveCapabilities: input.capabilities,
-    };
-  }
-
-  advanceTeamsWatermark(account: RegistryAccount): number {
-    if (!sameAccountIdentity(this.account, account)) return this.teamsRefusalWatermark;
-    this.teamsSequence += 1;
-    this.teamsRefusalWatermark = this.teamsSequence;
-    this.teamsInFlight = null;
-    return this.teamsRefusalWatermark;
-  }
-
-  beginTeamsLoad(account: RegistryAccount): ConnectSkillsSharedTeamsToken | null {
-    if (!sameAccountIdentity(this.account, account)) return null;
-    return {
-      accountEpoch: this.accountEpoch,
-      teamsEpoch: this.teamsEpoch,
-      sequence: ++this.teamsSequence,
-      expectedOrigin: this.establishedOrigin ?? account.origin,
-    };
-  }
-
-  commitTeams(input: {
-    readonly account: RegistryAccount;
-    readonly token: ConnectSkillsSharedTeamsToken;
-    readonly origin: string;
-    readonly teams: ReadonlyArray<WsConnectMyTeam>;
-    readonly verifiedAt: number;
-    readonly capabilities: ConnectRegistryCapabilities | null;
-    readonly requestedSpace?: ConnectRegistryScope;
-    readonly initiatorPanelId?: symbol;
-    readonly rawResponse?: WsConnectListMyTeamsResponse;
-    readonly autoReconcile?: boolean;
-  }): { readonly accepted: boolean; readonly requestedLost: boolean } {
-    if (
-      !sameAccountIdentity(this.account, input.account) ||
-      input.token.accountEpoch !== this.accountEpoch ||
-      input.token.teamsEpoch !== this.teamsEpoch ||
-      !this.isNamedTeamMode()
-    ) {
-      return { accepted: false, requestedLost: false };
-    }
-    if (this.establishedOrigin !== null && this.establishedOrigin !== input.origin) {
-      return { accepted: false, requestedLost: false };
-    }
-    const alreadyCommittedFromWsAtom =
-      input.rawResponse !== undefined &&
-      input.rawResponse === this.lastCommittedTeamsResponse &&
-      input.token.sequence >= this.teamsRefusalWatermark;
-    if (
-      !alreadyCommittedFromWsAtom &&
-      (input.token.sequence <= this.teamsAcceptedSequence ||
-        input.token.sequence < this.teamsRefusalWatermark)
-    ) {
-      return { accepted: false, requestedLost: false };
-    }
-
-    if (alreadyCommittedFromWsAtom) {
-      const validTeamScopes = new Set<ConnectRegistryScope>(
-        input.teams.map((team) => connectRegistryTeamScope(team.id)),
-      );
-      const requestedLost =
-        input.requestedSpace !== undefined &&
-        input.requestedSpace !== "private" &&
-        !validTeamScopes.has(input.requestedSpace);
-      return { accepted: true, requestedLost };
-    }
-
-    this.teamsAcceptedSequence = input.token.sequence;
-    this.teamsVerifiedAt = input.verifiedAt;
-    if (input.rawResponse !== undefined) {
-      this.lastCommittedTeamsResponse = input.rawResponse;
-    }
-    const requestedLost = this.reconcileTeams(
-      input.account,
-      input.origin,
-      input.capabilities,
-      input.teams,
-      input.verifiedAt,
-      input.requestedSpace,
-      input.initiatorPanelId,
-      input.autoReconcile ?? true,
-    );
-    return { accepted: true, requestedLost };
-  }
-
-  failTeams(input: {
-    readonly account: RegistryAccount;
-    readonly token: ConnectSkillsSharedTeamsToken;
-  }): boolean {
-    if (
-      !sameAccountIdentity(this.account, input.account) ||
-      input.token.accountEpoch !== this.accountEpoch ||
-      input.token.teamsEpoch !== this.teamsEpoch ||
-      !this.isNamedTeamMode()
-    ) {
-      return false;
-    }
-    if (
-      input.token.sequence < this.teamsSequence ||
-      input.token.sequence < this.teamsRefusalWatermark ||
-      input.token.sequence <= this.teamsAcceptedSequence
-    ) {
-      return false;
-    }
-    const latestSelection = this.registry.get(registrySelectionAtom);
-    if (latestSelection.teamsStatus !== "error") {
-      this.registry.set(selectedRegistrySpaceAtom, {
-        ...latestSelection,
-        teamsStatus: "error",
-      });
-    }
-    this.skillsCoordinator?.handleTeamsError(input.account);
-    this.emit();
-    return true;
-  }
-
-  private findMountedPackagesRunner(
-    scope: ConnectRegistryScope,
-  ): ConnectRegistryWorkflowOptions["run"] | null {
-    if (this.registry.get(registrySelectionAtom).space !== scope) return null;
-    for (const visible of this.visibleLists) {
-      if ((visible.include.packages ?? true) && visible.run) {
-        return visible.run;
-      }
-    }
-    return null;
-  }
-
-  private reloadLegacyPackages(
-    account: RegistryAccount,
-    scope: ConnectRegistryScope,
-    slot: SpaceSlot,
-    run: ConnectRegistryWorkflowOptions["run"],
-  ): void {
-    const generation = slot.generation;
-    const packagesGen = slot.packagesGeneration;
-    const expectedOrigin = this.establishedOrigin ?? account.origin;
-    const registry = this.registry;
-    const captureClock = (clock: Clock.Clock) => this.captureClock(clock);
-    const isCurrent = () =>
-      this.isSlotCurrent(slot, generation) && slot.packagesGeneration === packagesGen;
-
-    void run(
-      Effect.gen(function* () {
-        captureClock(yield* Clock.Clock);
-        if (!isCurrent()) return yield* Effect.fail(STALE);
-        const relay = yield* ManagedRelay.ManagedRelayClient;
-        if (expectedOrigin !== null && relay.relayUrl !== expectedOrigin) {
-          return yield* Effect.fail(ORIGIN_CHANGED);
-        }
-        if (!relay.registry) return yield* Effect.fail(CLIENT_MISSING);
-        return yield* withConnectRegistry(registry, account.id, (api, bearer) =>
-          Effect.gen(function* () {
-            if (!isCurrent()) return yield* Effect.fail(STALE);
-            return yield* api.listPackages({
-              headers: headersForScope(bearer, scope),
-              query: {},
-            });
-          }),
-        );
-      }),
-    ).then((exit) => {
-      if (!isCurrent()) return;
-      if (Exit.isSuccess(exit)) {
-        this.updateSlot(slot, generation, {
-          packages: { items: exit.value.packages, nextCursor: exit.value.nextCursor },
-        });
-        return;
-      }
-      const error = Cause.squash(exit.cause);
-      if (error === STALE) return;
-      if (error === ORIGIN_CHANGED) {
-        this.applyOriginChanged(account);
-        return;
-      }
-      const failure = classifyConnectRegistryFailure(error);
-      const status = availabilityFor(failure);
-      if (status === "disabled" || status === "unauthorized" || error === CLIENT_MISSING) {
-        this.applyTerminalFailure(account, status ?? "unsupported", failure);
-        return;
-      }
-      if (failure.kind === "space-forbidden") {
-        this.applySpaceForbidden(account, scope, failure, {
-          expectedSlot: { slot, generation },
-          run,
-        });
-      }
-    });
+  changeWriteCount(account: RegistryAccount, delta: 1 | -1): void {
+    const writes = new Map(this.registry.get(registryWritesAtom));
+    const count = (writes.get(account.lifetime) ?? 0) + delta;
+    if (count > 0) writes.set(account.lifetime, count);
+    else writes.delete(account.lifetime);
+    this.registry.set(registryWritesAtom, writes);
   }
 
   invalidateScopePackages(
     account: RegistryAccount,
     scope: ConnectRegistryScope,
-    options?: { readonly fromSkills?: boolean; readonly skipLegacyReload?: boolean },
+    reloadLegacy = true,
   ): void {
-    if (!sameAccountIdentity(this.account, account)) return;
-    const key = connectRegistryStoreKey({
-      accountId: account.id,
-      origin: account.origin,
-      spaceKey: scope,
-    });
-    const slot = this.entries.get(key);
-    if (slot) {
-      slot.packagesGeneration += 1;
-      if (!options?.skipLegacyReload) {
-        const runner =
-          slot.snapshot.availability.status === "ready"
-            ? this.findMountedPackagesRunner(scope)
-            : null;
-        if (runner) {
-          if (slot.snapshot.revisions !== null) {
-            slot.snapshot = { ...slot.snapshot, revisions: null };
-            this.emit();
-          }
-          this.reloadLegacyPackages(account, scope, slot, runner);
-        } else if (slot.snapshot.packages !== null || slot.snapshot.revisions !== null) {
-          slot.snapshot = { ...slot.snapshot, packages: null, revisions: null };
-          this.emit();
+    if (sameAccountIdentity(this.selection.account, account))
+      this.authority.mutate(scope, reloadLegacy);
+  }
+
+  private invalidateLegacyPackages(slot: SpaceSlot): (() => void) | undefined {
+    const account = this.selection.account;
+    const runner =
+      account &&
+      this.selection.space === slot.spaceKey &&
+      slot.snapshot.availability.status === "ready"
+        ? [...this.visibleLists].find(({ include, run }) => (include.packages ?? true) && run)?.run
+        : undefined;
+    const history = slot.historyPackageId;
+    slot.snapshot = { ...slot.snapshot, revisions: null, ...(runner ? {} : { packages: null }) };
+    if (!account || !runner) return;
+    const epoch = this.authority.snapshot.epoch;
+    const revision = this.authority.scope(slot.spaceKey).revision;
+    const current = () =>
+      this.isSlotCurrent(slot) && this.authority.scope(slot.spaceKey).revision === revision;
+    return () => {
+      if (!current()) return;
+      const read = async <A, E>(
+        request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
+        guard = current,
+      ) => {
+        try {
+          return await this.authority.call(runner, account, epoch, slot.spaceKey, request, {
+            guard,
+          });
+        } catch (error) {
+          this.handleRequestFailure(error, account, epoch, slot, runner);
+          return null;
         }
+      };
+      void read((api, headers) => api.listPackages({ headers, query: {} })).then((page) => {
+        if (page && current())
+          this.updateSlot(slot, {
+            packages: { items: page.packages, nextCursor: page.nextCursor },
+          });
+      });
+      if (history !== null) {
+        const historyRead = slot.historyRead;
+        const currentHistory = () => current() && slot.historyRead === historyRead;
+        void read(
+          (api, headers) =>
+            api.listRevisions({ headers, params: { packageId: history }, query: {} }),
+          currentHistory,
+        ).then((page) => {
+          if (page && currentHistory()) {
+            this.updateSlot(slot, {
+              revisions: { packageId: history, items: page.revisions, nextCursor: page.nextCursor },
+            });
+          }
+        });
       }
-    }
-    if (!options?.fromSkills) {
-      this.skillsCoordinator?.handleScopePackagesMutated(account, scope);
-    }
-  }
-
-  syncAccount(account: RegistryAccount | null): boolean {
-    if (sameAccountIdentity(this.account, account)) {
-      if (this.account?.teamAdmin !== account?.teamAdmin) {
-        this.account = account;
-        this.skillsCoordinator?.syncAccount(account);
-      }
-      return false;
-    }
-    this.account = account;
-    this.invalidateAll();
-    this.skillsCoordinator?.syncAccount(account);
-    return true;
-  }
-
-  private invalidateAll() {
-    this.accountEpoch += 1;
-    this.establishedOrigin = this.account?.origin ?? null;
-    this.version += 1;
-    this.probeSequence += 1;
-    this.latestProbe = null;
-    this.teamsEpoch += 1;
-    this.teamsSequence += 1;
-    this.teamsAcceptedSequence = 0;
-    this.teamsRefusalWatermark = this.teamsSequence;
-    this.teamsVerifiedAt = null;
-    this.lastCommittedTeamsResponse = null;
-    this.teamsInFlight = null;
-    for (const slot of this.entries.values()) {
-      slot.generation += 1;
-      slot.packagesGeneration += 1;
-      slot.inFlight = null;
-    }
-    this.entries.clear();
-    if (this.registry.get(selectedRegistrySpaceAtom) !== null) {
-      this.registry.set(selectedRegistrySpaceAtom, null);
-    }
-  }
-
-  get scopeVersion() {
-    return this.version;
-  }
-
-  applyOriginChanged(
-    account: RegistryAccount,
-    initiatorPanelId?: symbol,
-    fromSkills = false,
-  ): void {
-    this.invalidateAll();
-    const slot = this.getOrCreateSlot(account, "private");
-    slot.noticeOwner = initiatorPanelId ?? null;
-    slot.snapshot = { ...emptySpaceSnapshot, refreshError: { kind: "origin-changed" } };
-    this.registry.set(selectedRegistrySpaceAtom, {
-      account,
-      origin: account.origin,
-      space: "private",
-      teamAvailable: false,
-      teamScopes: false,
-      teams: EMPTY_TEAMS,
-      teamChoices: EMPTY_TEAM_CHOICES,
-      teamsStatus: "idle",
-    });
-    if (!fromSkills) {
-      this.skillsCoordinator?.handleExternalOriginChanged(account);
-    }
-    this.emit();
+    };
   }
 
   clearOneTimeNotice(account: RegistryAccount, spaceKey: ConnectRegistrySpaceKey): void {
-    if (!sameAccountIdentity(this.account, account)) return;
-    const key = connectRegistryStoreKey({
-      accountId: account.id,
-      origin: account.origin,
-      spaceKey,
-    });
-    const slot = this.entries.get(key);
+    if (!sameAccountIdentity(this.selection.account, account)) return;
+    const slot = this.entries.get(spaceKey);
     const kind = slot?.snapshot.refreshError?.kind;
     if (!slot || (kind !== "space-forbidden" && kind !== "team-unavailable")) return;
-    slot.noticeOwner = null;
-    slot.snapshot = { ...slot.snapshot, refreshError: null };
-    this.emit();
+    this.updateSlot(slot, { refreshError: null });
   }
 
-  getSlotRef(account: RegistryAccount, spaceKey: ConnectRegistrySpaceKey): SpaceSlotRef | null {
-    if (!sameAccountIdentity(this.account, account)) return null;
-    const key = connectRegistryStoreKey({
-      accountId: account.id,
-      origin: account.origin,
-      spaceKey,
-    });
-    const slot = this.entries.get(key);
-    return slot ? { slot, generation: slot.generation } : null;
+  getSlotRef(account: RegistryAccount, spaceKey: ConnectRegistrySpaceKey): SpaceSlot | null {
+    return sameAccountIdentity(this.selection.account, account)
+      ? (this.entries.get(spaceKey) ?? null)
+      : null;
   }
 
-  isSlotRefCurrent(ref: SpaceSlotRef | null): boolean {
-    return ref !== null && this.isSlotCurrent(ref.slot, ref.generation);
+  isSlotRefCurrent(slot: SpaceSlot | null): boolean {
+    return slot !== null && this.isSlotCurrent(slot);
   }
 
   applySpaceForbidden(
@@ -1454,121 +903,48 @@ class ConnectRegistrySharedStore {
     forbiddenSpace: ConnectRegistryScope,
     failure: ConnectRegistryFailure = { kind: "space-forbidden" },
     guard?: {
-      readonly expectedOrigin?: string | null;
-      readonly expectedSlot?: SpaceSlotRef | null;
+      readonly expectedSlot?: SpaceSlot | null;
       readonly initiatorPanelId?: symbol;
       readonly run?: ConnectRegistryWorkflowOptions["run"];
       readonly fromSkills?: boolean;
     },
   ): void {
-    if (!sameAccountIdentity(this.account, account)) return;
-    const selection = this.registry.get(registrySelectionAtom);
-    if (
-      guard?.expectedOrigin !== undefined &&
-      guard.expectedOrigin !== null &&
-      selection.origin !== null &&
-      selection.origin !== guard.expectedOrigin
-    ) {
-      return;
-    }
-    const key = connectRegistryStoreKey({
-      accountId: account.id,
-      origin: account.origin,
-      spaceKey: forbiddenSpace,
-    });
-    const existing = this.entries.get(key);
-    if (
-      guard?.expectedSlot !== undefined &&
-      (guard.expectedSlot === null ||
-        !this.isSlotCurrent(guard.expectedSlot.slot, guard.expectedSlot.generation))
-    ) {
-      return;
-    }
-    const resolvedFailure: ConnectRegistryFailure =
+    if (!sameAccountIdentity(this.selection.account, account)) return;
+    if (guard?.expectedSlot !== undefined && !this.isSlotRefCurrent(guard.expectedSlot)) return;
+    const named = this.selection.teamScopes && forbiddenSpace.startsWith("team:");
+    this.authority.refuse(
+      forbiddenSpace,
       failure.kind === "space-forbidden"
         ? { kind: "space-forbidden", target: forbiddenSpace === "private" ? "private" : "team" }
-        : failure;
-    if (forbiddenSpace === "private") {
-      if (existing) {
-        existing.generation += 1;
-        existing.packagesGeneration += 1;
-        existing.inFlight = null;
-        this.entries.delete(key);
-      }
-      if (selection.space === "private") {
-        this.version += 1;
-        const slot = this.getOrCreateSlot(account, "private");
-        slot.noticeOwner = guard?.initiatorPanelId ?? null;
-        slot.snapshot = { ...emptySpaceSnapshot, refreshError: resolvedFailure };
-      }
-      if (!guard?.fromSkills) {
-        this.skillsCoordinator?.handleExternalScopedRefusal(account, forbiddenSpace);
-      }
-      this.emit();
+        : failure,
+      guard?.initiatorPanelId,
+    );
+    if (!named || !guard?.run) return;
+    if (guard.fromSkills) {
+      this.skillsCoordinator?.repairDirectory({ run: guard.run });
       return;
     }
-    if (existing) {
-      existing.generation += 1;
-      existing.packagesGeneration += 1;
-      existing.inFlight = null;
-      this.entries.delete(key);
-    }
-    if (selection.space === forbiddenSpace) {
-      this.version += 1;
-      const privateSlot = this.getOrCreateSlot(account, "private");
-      privateSlot.noticeOwner = guard?.initiatorPanelId ?? null;
-      privateSlot.snapshot = {
-        ...privateSlot.snapshot,
-        ...(privateSlot.snapshot.availability.status === "unknown" && this.latestProbe
-          ? { availability: { status: "ready", capabilities: this.latestProbe.capabilities } }
-          : {}),
-        refreshError: resolvedFailure,
-      };
-      this.registry.set(selectedRegistrySpaceAtom, {
-        ...selection,
-        space: "private",
-      });
-    }
-    if (selection.teamScopes && forbiddenSpace.startsWith("team:")) {
-      this.advanceTeamsWatermark(account);
-    }
-    if (!guard?.fromSkills) {
-      this.skillsCoordinator?.handleExternalScopedRefusal(account, forbiddenSpace);
-    }
-    this.emit();
-    if (selection.teamScopes && forbiddenSpace.startsWith("team:") && guard?.run) {
-      void this.loadTeams({
-        account,
-        expectedOrigin: this.establishedOrigin ?? selection.origin,
-        run: guard.run,
-        refresh: "access",
-        ...(guard.initiatorPanelId !== undefined
-          ? { initiatorPanelId: guard.initiatorPanelId }
-          : {}),
-      });
+    const session = this.registry.get(managedRelaySessionAtom);
+    if (session?.kind === "ws-connect" && session.relayData) {
+      void session.relayData.refreshTeamAccess();
+    } else {
+      void this.loadTeams(account, guard.run, true, guard.initiatorPanelId);
     }
   }
 
-  private getOrCreateSlot(account: RegistryAccount, spaceKey: ConnectRegistrySpaceKey): SpaceSlot {
-    this.syncAccount(account);
-    const key = connectRegistryStoreKey({
-      accountId: account.id,
-      origin: account.origin,
-      spaceKey,
-    });
-    let slot = this.entries.get(key);
+  private getOrCreateSlot(spaceKey: ConnectRegistrySpaceKey): SpaceSlot {
+    let slot = this.entries.get(spaceKey);
     if (!slot) {
       slot = {
-        key,
         spaceKey,
-        generation: 0,
-        packagesGeneration: 0,
         snapshot: emptySpaceSnapshot,
         noticeOwner: null,
         inFlight: null,
         pendingPages: new WeakSet(),
+        historyPackageId: null,
+        historyRead: 0,
       };
-      this.entries.set(key, slot);
+      this.entries.set(spaceKey, slot);
     }
     return slot;
   }
@@ -1577,57 +953,58 @@ class ConnectRegistrySharedStore {
     account: RegistryAccount | null,
     spaceKey: ConnectRegistrySpaceKey,
   ): ConnectRegistrySpaceSnapshot {
-    this.syncAccount(account);
-    if (!account) return emptySpaceSnapshot;
-    return this.getOrCreateSlot(account, spaceKey).snapshot;
+    return account ? this.getOrCreateSlot(spaceKey).snapshot : emptySpaceSnapshot;
   }
 
   getSpaceSnapshot(spaceKey: ConnectRegistrySpaceKey): ConnectRegistrySpaceSnapshot {
-    return this.getSnapshot(this.registry.get(registryAccountAtom), spaceKey);
+    return this.getSnapshot(this.selection.account, spaceKey);
   }
 
-  private isSlotCurrent(slot: SpaceSlot, generation: number): boolean {
-    return this.entries.get(slot.key) === slot && slot.generation === generation;
+  private isSlotCurrent(slot: SpaceSlot): boolean {
+    return this.entries.get(slot.spaceKey) === slot;
   }
 
-  private updateSlot(
-    slot: SpaceSlot,
-    generation: number,
-    patch: Partial<ConnectRegistrySpaceSnapshot>,
-  ): boolean {
-    if (!this.isSlotCurrent(slot, generation)) return false;
-    if ("refreshError" in patch && patch.refreshError === null) {
-      slot.noticeOwner = null;
-    }
+  private updateSlot(slot: SpaceSlot, patch: Partial<ConnectRegistrySpaceSnapshot>): void {
+    if (!this.isSlotCurrent(slot)) return;
+    if (patch.refreshError === null) slot.noticeOwner = null;
     slot.snapshot = { ...slot.snapshot, ...patch };
     this.emit();
-    return true;
   }
 
   patchActiveSlot(
-    account: RegistryAccount,
     spaceKey: ConnectRegistrySpaceKey,
     patch: Partial<ConnectRegistrySpaceSnapshot>,
   ): void {
-    const slot = this.getOrCreateSlot(account, spaceKey);
-    slot.snapshot = { ...slot.snapshot, ...patch };
-    this.emit();
+    this.updateSlot(this.getOrCreateSlot(spaceKey), patch);
+  }
+
+  packageRead(space: ConnectRegistryScope, history?: LibraryPackageId): () => boolean {
+    const slot = this.getOrCreateSlot(space);
+    const revision = this.authority.scope(space).revision;
+    if (history !== undefined) {
+      slot.historyPackageId = history;
+      slot.historyRead += 1;
+    }
+    const historyRead = slot.historyRead;
+    return () =>
+      this.isSlotCurrent(slot) &&
+      this.authority.scope(space).revision === revision &&
+      (history === undefined || slot.historyRead === historyRead);
   }
 
   async loadPage(
-    account: RegistryAccount,
     space: ConnectRegistryScope,
     list: PaginatedRegistryList,
     load: (pagination: RegistryPagination) => Promise<void>,
   ): Promise<void> {
-    const slot = this.getOrCreateSlot(account, space);
+    const slot = this.getOrCreateSlot(space);
     const page = slot.snapshot[list];
     const cursor = page?.nextCursor;
-    if (!page || !cursor) return;
-    if (slot.pendingPages.has(page)) return;
+    if (!page || !cursor || slot.pendingPages.has(page)) return;
 
-    const generation = slot.generation;
-    const isCurrent = () => this.isSlotCurrent(slot, generation) && slot.snapshot[list] === page;
+    const currentPackages = list === "projects" ? undefined : this.packageRead(space);
+    const isCurrent = () =>
+      this.isSlotCurrent(slot) && slot.snapshot[list] === page && (currentPackages?.() ?? true);
     slot.pendingPages.add(page);
     try {
       await load({ cursor, isCurrent });
@@ -1638,269 +1015,64 @@ class ConnectRegistrySharedStore {
     }
   }
 
-  applyTerminalFailure(
+  private handleRequestFailure(
+    error: unknown,
     account: RegistryAccount,
-    status: AvailabilityFailure,
-    failure: ConnectRegistryFailure,
-    fromSkills = false,
-  ): void {
-    const selection = this.registry.get(registrySelectionAtom);
-    const space: ConnectRegistryScope =
-      selection.teamAvailable || selection.space !== "private" ? "private" : selection.space;
-    this.invalidateAll();
-    const slot = this.getOrCreateSlot(account, space);
-    slot.snapshot = {
-      ...emptySpaceSnapshot,
-      availability: { status },
-      refreshError: failure,
-    };
+    epoch: number,
+    slot: SpaceSlot,
+    run: ConnectRegistryWorkflowOptions["run"],
+    initiator?: symbol,
+  ): ConnectRegistryFailure | null {
+    if (!this.authority.isCurrent(account, epoch) || error === STALE || error === CANCELLED)
+      return null;
+    if (error === ORIGIN_CHANGED) {
+      this.authority.originChanged(account, epoch, initiator);
+      return null;
+    }
+    const failure = classifyConnectRegistryFailure(error);
     if (
-      selection.teamAvailable ||
-      selection.teamScopes ||
-      selection.teamsStatus !== "idle" ||
-      selection.space !== "private"
+      failure.kind === "disabled" ||
+      failure.kind === "unauthorized" ||
+      error === CLIENT_MISSING
     ) {
-      this.registry.set(selectedRegistrySpaceAtom, {
-        ...selection,
-        space,
-        teamAvailable: false,
-        teamScopes: false,
-        teams: EMPTY_TEAMS,
-        teamChoices: EMPTY_TEAM_CHOICES,
-        teamsStatus: "idle",
+      this.authority.fail(
+        account,
+        epoch,
+        error === CLIENT_MISSING
+          ? "unsupported"
+          : failure.kind === "unauthorized"
+            ? "unauthorized"
+            : "disabled",
+      );
+      return null;
+    }
+    if (!this.isSlotCurrent(slot)) return null;
+    if (failure.kind === "space-forbidden" && this.authority.snapshot.probe) {
+      this.applySpaceForbidden(account, slot.spaceKey, failure, {
+        expectedSlot: slot,
+        run,
+        ...(initiator !== undefined ? { initiatorPanelId: initiator } : {}),
       });
+      return null;
     }
-    if (!fromSkills) {
-      if (status === "unauthorized") {
-        this.skillsCoordinator?.handleExternalUnauthorized(account);
-      } else if (status === "disabled" || status === "unsupported") {
-        this.skillsCoordinator?.handleExternalUnavailable(account);
-      }
-    }
-    this.emit();
+    return failure;
   }
 
-  private isNamedTeamMode(): boolean {
-    return (
-      this.registry.get(registrySelectionAtom).teamScopes === true &&
-      (this.latestProbe === null || this.latestProbe.capabilities.teamScopes === true)
-    );
-  }
-
-  private reconcileTeams(
+  async loadTeams(
     account: RegistryAccount,
-    origin: string,
-    capabilities: ConnectRegistryCapabilities | null,
-    teams: ReadonlyArray<WsConnectMyTeam>,
-    verifiedAt: number,
-    requestedSpace?: ConnectRegistryScope,
-    initiatorPanelId?: symbol,
-    autoReconcile = true,
-  ): boolean {
-    if (!this.isNamedTeamMode()) return false;
-    const selection = this.registry.get(registrySelectionAtom);
-    const teamAvailable = teams.length > 0;
-    const validTeamScopes = new Set<ConnectRegistryScope>(
-      teams.map((team) => connectRegistryTeamScope(team.id)),
-    );
-
-    let evictedSelected = false;
-    for (const [key, entry] of this.entries) {
-      if (isTeamSpaceKey(entry.spaceKey) && !validTeamScopes.has(entry.spaceKey)) {
-        entry.generation += 1;
-        entry.packagesGeneration += 1;
-        entry.inFlight = null;
-        this.entries.delete(key);
-        if (entry.spaceKey === selection.space) evictedSelected = true;
-      }
+    run: ConnectRegistryWorkflowOptions["run"],
+    force = false,
+    initiator?: symbol,
+  ): Promise<void> {
+    try {
+      await this.authority.loadDirectory(run, account, force, undefined, initiator);
+    } catch {
+      // The shared directory exposes verification errors without taking Private offline.
     }
-
-    const selectedLost = selection.space !== "private" && !validTeamScopes.has(selection.space);
-    const requestedLost =
-      requestedSpace !== undefined &&
-      requestedSpace !== "private" &&
-      !validTeamScopes.has(requestedSpace);
-    const lostTeam = selectedLost || requestedLost || (!teamAvailable && selection.teamAvailable);
-    const nextSpace: ConnectRegistryScope = selectedLost ? "private" : selection.space;
-
-    if (lostTeam) {
-      if (selectedLost || evictedSelected) this.version += 1;
-      const privateSlot = this.getOrCreateSlot(account, "private");
-      if (privateSlot.snapshot.refreshError?.kind !== "space-forbidden") {
-        privateSlot.noticeOwner = initiatorPanelId ?? null;
-        privateSlot.snapshot = {
-          ...privateSlot.snapshot,
-          ...(capabilities ? { availability: { status: "ready", capabilities } } : {}),
-          refreshError: { kind: "team-unavailable" },
-        };
-      }
-    }
-
-    const teamsUnchanged = sameTeams(selection.teams, teams);
-    if (
-      selection.origin !== origin ||
-      selection.teamAvailable !== teamAvailable ||
-      selection.teamScopes !== true ||
-      selection.space !== nextSpace ||
-      selection.teamsStatus !== "ready" ||
-      !teamsUnchanged
-    ) {
-      this.registry.set(selectedRegistrySpaceAtom, {
-        ...selection,
-        origin,
-        teamAvailable,
-        teamScopes: true,
-        teams: teamsUnchanged ? selection.teams : teams,
-        teamChoices: teamsUnchanged
-          ? selection.teamChoices
-          : formatConnectRegistryTeamChoices(teams),
-        teamsStatus: "ready",
-        space: nextSpace,
-      });
-    }
-    this.skillsCoordinator?.handleTeamsCommitted(account, origin, teams, verifiedAt, autoReconcile);
-    this.emit();
-    return requestedLost;
-  }
-
-  loadTeams(input: {
-    readonly account: RegistryAccount;
-    readonly expectedOrigin: string | null;
-    readonly run: ConnectRegistryWorkflowOptions["run"];
-    readonly capabilities?: ConnectRegistryCapabilities;
-    readonly refresh?: "manual" | "access";
-    readonly requestedSpace?: ConnectRegistryScope;
-    readonly initiatorPanelId?: symbol;
-  }): Promise<{ readonly ok: boolean; readonly teams: ReadonlyArray<WsConnectMyTeam> | null }> {
-    if (!sameAccountIdentity(this.account, input.account)) {
-      return Promise.resolve({ ok: false, teams: null });
-    }
-    const { account } = input;
-    const expectedOrigin = this.establishedOrigin ?? input.expectedOrigin;
-    const session = this.registry.get(managedRelaySessionAtom);
-    const relayData =
-      session?.kind === "ws-connect" && session.registryOrigin === expectedOrigin
-        ? session.relayData
-        : undefined;
-    if (this.teamsInFlight && input.refresh !== "manual" && input.refresh !== "access") {
-      return this.teamsInFlight;
-    }
-
-    const token = this.beginTeamsLoad(account);
-    if (!token) {
-      return Promise.resolve({ ok: false, teams: null });
-    }
-    const accessRefresh =
-      input.refresh === "access" && relayData ? relayData.refreshTeamAccess() : null;
-    const registry = this.registry;
-    const currentSelection = registry.get(registrySelectionAtom);
-    if (currentSelection.teamsStatus !== "loading") {
-      registry.set(selectedRegistrySpaceAtom, {
-        ...currentSelection,
-        teamsStatus: "loading",
-      });
-      this.emit();
-    }
-
-    const captureClock = (clock: Clock.Clock) => this.captureClock(clock);
-    const execute = async (): Promise<{
-      readonly ok: boolean;
-      readonly teams: ReadonlyArray<WsConnectMyTeam> | null;
-    }> => {
-      try {
-        const exit = await input.run(
-          Effect.gen(function* () {
-            captureClock(yield* Clock.Clock);
-            const relay = yield* ManagedRelay.ManagedRelayClient;
-            if (expectedOrigin !== null && relay.relayUrl !== expectedOrigin) {
-              return yield* Effect.fail(ORIGIN_CHANGED);
-            }
-            const origin = relay.relayUrl;
-            const value = yield* withConnectRegistry(
-              registry,
-              account.id,
-              (_api, bearer, relayService) =>
-                Effect.gen(function* () {
-                  if (relayData) {
-                    if (accessRefresh) {
-                      const result = yield* Effect.promise(() => accessRefresh);
-                      if (!result) return yield* Effect.fail(new InputFailure({ kind: "offline" }));
-                      return result;
-                    }
-                    return yield* Effect.tryPromise({
-                      try: () => relayData.listMyTeams(input.refresh === "manual"),
-                      catch: (error) =>
-                        isWsConnectRequestError(error)
-                          ? error
-                          : new WsConnectRequestError({ status: "unavailable" }),
-                    });
-                  }
-                  if (!relayService.listMyTeams) return yield* Effect.fail(CLIENT_MISSING);
-                  return yield* relayService.listMyTeams({ headers: bearer });
-                }),
-            );
-            return { origin, value };
-          }),
-        );
-        if (
-          !sameAccountIdentity(this.account, account) ||
-          this.accountEpoch !== token.accountEpoch ||
-          this.teamsEpoch !== token.teamsEpoch ||
-          !this.isNamedTeamMode()
-        ) {
-          return { ok: false, teams: null };
-        }
-        if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
-        const teams = exit.value.value.teams.filter((team) => team.archivedAt === null);
-        const outcome = this.commitTeams({
-          account,
-          token,
-          origin: exit.value.origin,
-          teams,
-          verifiedAt: this.nowMs(),
-          capabilities: input.capabilities ?? this.latestProbe?.capabilities ?? null,
-          ...(input.requestedSpace !== undefined ? { requestedSpace: input.requestedSpace } : {}),
-          ...(input.initiatorPanelId !== undefined
-            ? { initiatorPanelId: input.initiatorPanelId }
-            : {}),
-          rawResponse: exit.value.value,
-        });
-        return outcome.accepted ? { ok: true, teams } : { ok: false, teams: null };
-      } catch (error) {
-        if (
-          !sameAccountIdentity(this.account, account) ||
-          this.accountEpoch !== token.accountEpoch ||
-          this.teamsEpoch !== token.teamsEpoch
-        ) {
-          return { ok: false, teams: null };
-        }
-        if (error === ORIGIN_CHANGED) {
-          this.applyOriginChanged(account, input.initiatorPanelId);
-          return { ok: false, teams: null };
-        }
-        const failure = classifyConnectRegistryFailure(error);
-        if (failure.kind === "unauthorized") {
-          this.applyTerminalFailure(account, "unauthorized", failure);
-          return { ok: false, teams: null };
-        }
-        // A 403 or outage from GET /v1/ws-connect/teams never refuses a Library space or takes Private offline.
-        this.failTeams({ account, token });
-        return { ok: false, teams: null };
-      } finally {
-        if (this.teamsInFlight === promise) {
-          this.teamsInFlight = null;
-        }
-      }
-    };
-
-    const promise = Promise.resolve().then(execute);
-    this.teamsInFlight = promise;
-    return promise;
   }
 
   load(input: SharedStoreLoadInput): Promise<void> {
-    const { account, spaceKey, mode, include } = input;
-    let expectedOrigin = this.establishedOrigin ?? input.expectedOrigin;
+    const { account, spaceKey, mode, include, run, initiatorPanelId } = input;
     let wantPackages = include.packages ?? true;
     let wantProjects = include.projects ?? true;
     if (mode === "refresh") {
@@ -1909,221 +1081,116 @@ class ConnectRegistrySharedStore {
         wantProjects ||= visible.include.projects ?? true;
       }
     }
-    const slot = this.getOrCreateSlot(account, spaceKey);
-
+    const slot = this.getOrCreateSlot(spaceKey);
     if (slot.inFlight) {
-      if (wantPackages) slot.inFlight.needPackages = true;
-      if (wantProjects) slot.inFlight.needProjects = true;
+      slot.inFlight.needPackages ||= wantPackages;
+      slot.inFlight.needProjects ||= wantProjects;
       return slot.inFlight.promise;
     }
-
-    let needProbe: boolean;
-    let needPackages: boolean;
-    let needProjects: boolean;
-
-    if (mode === "ensure") {
-      if (slot.snapshot.refreshError !== null) return Promise.resolve();
-      const status = slot.snapshot.availability.status;
-      if (status === "unknown") {
-        needProbe = true;
-        needPackages = wantPackages;
-        needProjects = wantProjects;
-      } else if (status === "ready") {
-        needPackages = wantPackages && slot.snapshot.packages === null;
-        needProjects = wantProjects && slot.snapshot.projects === null;
-        if (!needPackages && !needProjects) return Promise.resolve();
-        needProbe = false;
-      } else {
-        return Promise.resolve();
-      }
-    } else {
-      needProbe = true;
-      needPackages = wantPackages;
-      needProjects = wantProjects;
+    const status = slot.snapshot.availability.status;
+    const wasReady = status === "ready";
+    if (
+      mode === "ensure" &&
+      (slot.snapshot.refreshError !== null || (!wasReady && status !== "unknown"))
+    ) {
+      return Promise.resolve();
     }
+    const needProbe = mode === "refresh" || !wasReady;
+    const needPackages = wantPackages && (mode === "refresh" || slot.snapshot.packages === null);
+    const needProjects = wantProjects && (mode === "refresh" || slot.snapshot.projects === null);
+    if (!needProbe && !needPackages && !needProjects) return Promise.resolve();
 
-    const generation = slot.generation;
-    const wasReady = slot.snapshot.availability.status === "ready";
-    const inFlight: InFlightSpaceLoad = {
-      promise: Promise.resolve(),
-      needPackages,
-      needProjects,
-    };
+    const epoch = this.authority.snapshot.epoch;
+    const current = () => this.isSlotCurrent(slot) && this.authority.isCurrent(account, epoch);
+    const inFlight: InFlightSpaceLoad = { promise: Promise.resolve(), needPackages, needProjects };
     slot.inFlight = inFlight;
-
-    const guard = () => {
-      if (!this.isSlotCurrent(slot, generation)) throw STALE;
-    };
-    const captureClock = (clock: Clock.Clock) => this.captureClock(clock);
-    const currentRelay = Effect.gen(function* () {
-      captureClock(yield* Clock.Clock);
-      const relay = yield* ManagedRelay.ManagedRelayClient;
-      if (expectedOrigin !== null && relay.relayUrl !== expectedOrigin) {
-        return yield* Effect.fail(ORIGIN_CHANGED);
-      }
-      if (!relay.registry) return yield* Effect.fail(CLIENT_MISSING);
-      return relay;
-    });
-    const runEffect = async <A, E>(
-      effect: Effect.Effect<A, E, ManagedRelay.ManagedRelayClient>,
-    ) => {
-      guard();
-      const exit = await input.run(effect);
-      guard();
-      if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
-      return exit.value;
-    };
-    const registry = this.registry;
-    const isCurrentSlot = () => this.isSlotCurrent(slot, generation);
-    const withRegistry = <A, E>(
-      request: (
-        api: RegistryApi,
-        headers: RegistryHeaders,
-        relay: ManagedRelay.ManagedRelayClient["Service"],
-      ) => Effect.Effect<A, E>,
-      scopedSpace?: ConnectRegistryScope,
-    ) =>
-      runEffect(
-        Effect.gen(function* () {
-          const relay = yield* currentRelay;
-          const origin = relay.relayUrl;
-          const value = yield* withConnectRegistry(
-            registry,
-            account.id,
-            (api, bearer, relayService) =>
-              Effect.suspend((): Effect.Effect<A, E | typeof STALE> => {
-                if (!isCurrentSlot()) return Effect.fail(STALE);
-                return request(api, headersForScope(bearer, scopedSpace), relayService);
-              }),
-          );
-          return { origin, value };
-        }),
-      );
-
     const execute = async () => {
-      let probed = !needProbe;
       let packages: ConnectRegistrySpaceSnapshot["packages"] = null;
-      let packagesGenAtFetch: number | null = null;
+      let packagesCurrent: (() => boolean) | null = null;
       let projects: ConnectRegistrySpaceSnapshot["projects"] = null;
-      let loadedLists: Pick<Partial<ConnectRegistrySpaceSnapshot>, "packages" | "projects"> = {};
+      let succeeded = false;
       try {
-        guard();
         if (needProbe) {
-          const probeToken = this.beginProbe(account);
-          if (!probeToken) throw STALE;
-          const { origin, value: capabilities } = await withRegistry((api, headers) =>
-            api.getCapabilities({ headers }),
-          );
-          guard();
-          probed = true;
-          const commit = this.commitProbe({
-            account,
-            token: probeToken,
-            origin,
-            capabilities,
-            verifiedAt: this.nowMs(),
-            requestedSpace: spaceKey,
-            ...(input.initiatorPanelId !== undefined
-              ? { initiatorPanelId: input.initiatorPanelId }
-              : {}),
-          });
-          if (commit.originMismatch) throw STALE;
-          if (commit.requestedLost) return;
-          expectedOrigin = this.establishedOrigin ?? origin;
-          const effectiveCapabilities = commit.effectiveCapabilities ?? capabilities;
-          this.updateSlot(slot, generation, {
-            availability: {
-              status: "ready",
-              capabilities: effectiveCapabilities,
-            },
-          });
-
-          if (capabilities.teamScopes === true && commit.accepted) {
-            const teamsRequest = this.loadTeams({
-              account,
-              expectedOrigin: expectedOrigin,
-              run: input.run,
-              capabilities,
-              requestedSpace: spaceKey,
-              ...(input.mode === "refresh" ? ({ refresh: "manual" } as const) : {}),
-              ...(input.initiatorPanelId !== undefined
-                ? { initiatorPanelId: input.initiatorPanelId }
-                : {}),
+          const capabilities = await this.authority
+            .readProbe(run, account, true, undefined, initiatorPanelId)
+            .catch((error: unknown) => {
+              const { probe, probeError } = this.authority.snapshot;
+              if (error === STALE && current() && probe && probeError === null)
+                return probe.capabilities;
+              throw error;
             });
-            if (spaceKey !== "private") {
-              await teamsRequest;
-              guard();
-            } else {
-              void teamsRequest;
-            }
+          if (!current()) return;
+          this.updateSlot(slot, { availability: { status: "ready", capabilities } });
+          if (capabilities.teamScopes === true) {
+            const teams = this.loadTeams(account, run, mode === "refresh", initiatorPanelId);
+            if (spaceKey !== "private") await teams;
           }
         }
-
-        // Loop once more if a second panel joined mid-flight and requested the other list.
-        while ((inFlight.needPackages && !packages) || (inFlight.needProjects && !projects)) {
+        while (
+          current() &&
+          ((inFlight.needPackages && !packages) || (inFlight.needProjects && !projects))
+        ) {
           if (inFlight.needPackages && !packages) {
-            const pkgGen = slot.packagesGeneration;
-            const { value: page } = await withRegistry(
-              (api, headers) => api.listPackages({ headers, query: {} }),
+            packagesCurrent = this.packageRead(spaceKey);
+            const revision = this.authority.scope(spaceKey).revision;
+            const page = await this.authority.call(
+              run,
+              account,
+              epoch,
               spaceKey,
+              (api, headers) => api.listPackages({ headers, query: {} }),
+              { guard: current },
             );
+            if (packagesCurrent()) this.authority.verify(spaceKey, revision);
             packages = { items: page.packages, nextCursor: page.nextCursor };
-            packagesGenAtFetch = pkgGen;
           }
           if (inFlight.needProjects && !projects) {
-            const { value: page } = await withRegistry(
-              (api, headers) => api.listProjects({ headers, query: {} }),
+            const revision = this.authority.scope(spaceKey).revision;
+            const page = await this.authority.call(
+              run,
+              account,
+              epoch,
               spaceKey,
+              (api, headers) => api.listProjects({ headers, query: {} }),
+              { guard: current },
             );
+            this.authority.verify(spaceKey, revision);
             projects = { items: page.projects, nextCursor: page.nextCursor };
           }
         }
-        const commitPackages =
-          packages !== null && packagesGenAtFetch === slot.packagesGeneration ? packages : null;
-        loadedLists = {
-          ...(commitPackages ? { packages: commitPackages } : {}),
-          ...(projects ? { projects } : {}),
-        };
+        succeeded = true;
       } catch (error) {
-        if (error === STALE || !this.isSlotCurrent(slot, generation)) return;
-        if (error === ORIGIN_CHANGED) {
-          this.applyOriginChanged(account, input.initiatorPanelId);
-          return;
-        }
-        const failure = classifyConnectRegistryFailure(error);
-        const status = availabilityFor(failure);
-        if (
-          status === "disabled" ||
-          status === "unauthorized" ||
-          (status === "unsupported" && (!probed || error === CLIENT_MISSING))
-        ) {
-          this.applyTerminalFailure(account, status, failure);
-          return;
-        }
-        if (probed && failure.kind === "space-forbidden") {
-          this.applySpaceForbidden(account, spaceKey, failure, {
-            expectedSlot: { slot, generation },
-            run: input.run,
-            ...(input.initiatorPanelId !== undefined
-              ? { initiatorPanelId: input.initiatorPanelId }
+        const failure = this.handleRequestFailure(
+          error,
+          account,
+          epoch,
+          slot,
+          run,
+          initiatorPanelId,
+        );
+        if (failure)
+          this.updateSlot(slot, {
+            refreshError: failure,
+            ...(!wasReady
+              ? { availability: { status: availabilityFor(failure) ?? "offline" } }
               : {}),
           });
-          return;
-        }
-        this.updateSlot(slot, generation, {
-          refreshError: failure,
-          ...(!wasReady ? { availability: { status: status ?? "offline" } } : {}),
-        });
       } finally {
         if (slot.inFlight === inFlight) {
           slot.inFlight = null;
-          this.updateSlot(slot, generation, { ...loadedLists, refreshing: false });
+          this.updateSlot(slot, {
+            refreshing: false,
+            ...(slot.snapshot.availability.status === "checking"
+              ? { availability: { status: "unknown" } }
+              : {}),
+            ...(succeeded && packages && packagesCurrent?.() ? { packages } : {}),
+            ...(succeeded && projects ? { projects } : {}),
+          });
         }
       }
     };
-
     inFlight.promise = Promise.resolve().then(execute);
-    this.updateSlot(slot, generation, {
+    this.updateSlot(slot, {
       refreshing: true,
       refreshError: null,
       ...(!wasReady ? { availability: { status: "checking" } } : {}),
@@ -2264,8 +1331,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
   const { registry, commands } = options;
   const sharedStore = getConnectRegistryStore(registry);
   const panelId = Symbol("connect-registry-panel");
-  let selection = registry.get(registrySelectionAtom);
-  sharedStore.syncAccount(selection.account);
+  let selection = sharedStore.readSelection();
   let panel = emptyPanelState(0);
   let storeScopeVersion = sharedStore.scopeVersion;
   let lastSelection = selection;
@@ -2279,7 +1345,6 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
   );
   let state = combineState(selection, lastDerived, lastShared, panel, lastAnnouncesNotice);
   const listeners = new Set<() => void>();
-  let detachSelection: (() => void) | null = null;
   let detachShared: (() => void) | null = null;
 
   const rebuildIfChanged = (): boolean => {
@@ -2316,22 +1381,17 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
   };
   const updateShared = (patch: Partial<ConnectRegistrySpaceSnapshot>) => {
     if (!selection.account) return;
-    sharedStore.patchActiveSlot(selection.account, selection.space, patch);
+    sharedStore.patchActiveSlot(selection.space, patch);
     rebuildIfChanged();
   };
   const sync = () => {
-    const next = registry.get(registrySelectionAtom);
-    sharedStore.syncAccount(next.account);
+    const next = sharedStore.readSelection();
     if (storeScopeVersion !== sharedStore.scopeVersion || scopeChanged(selection, next)) {
       panel = emptyPanelState(panel.scopeVersion + 1);
     }
     storeScopeVersion = sharedStore.scopeVersion;
     selection = next;
     if (rebuildIfChanged()) emit();
-  };
-  const setSelection = (next: RegistrySelection) => {
-    registry.set(selectedRegistrySpaceAtom, next);
-    sync();
   };
   const isCurrent = (scopeVersion: number) => {
     sync();
@@ -2373,15 +1433,17 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
   interface Context {
     readonly call: <A, E>(
       request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
+      isCurrent?: () => boolean,
     ) => Promise<A>;
     readonly write: Context["call"];
+    readonly packageRead: (history?: LibraryPackageId) => () => boolean;
     readonly loadPage: (
       list: PaginatedRegistryList,
       load: (pagination: RegistryPagination) => Promise<void>,
     ) => Promise<void>;
     readonly guard: () => void;
-    readonly guardScopeSlot: (slotRef: SpaceSlotRef | null) => void;
-    readonly captureScopeSlot: () => SpaceSlotRef | null;
+    readonly guardScopeSlot: (slotRef: SpaceSlot | null) => void;
+    readonly captureScopeSlot: () => SpaceSlot | null;
     readonly environment: <A, E>(
       command: () => Promise<AtomCommandResult<A, E>>,
       mode?: "write",
@@ -2393,80 +1455,47 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
   const run = async <A>(scopeVersion: number, operation: (context: Context) => Promise<A>) => {
     if (!isCurrent(scopeVersion) || state.busy) return;
     const activeSelection = selection;
-    const { account: owner, space, origin: expectedOrigin } = activeSelection;
+    const { account: owner, space } = activeSelection;
     if (!owner) {
       updatePanel({ error: { kind: "signed-out" } });
       return;
     }
-    const ownerKey = owner.lifetime;
+    const epoch = sharedStore.authority.snapshot.epoch;
     let writeStarted = false;
-    const changeWriteCount = (delta: 1 | -1) => {
-      const writes = new Map(registry.get(registryWritesAtom));
-      const count = (writes.get(ownerKey) ?? 0) + delta;
-      if (count > 0) writes.set(ownerKey, count);
-      else writes.delete(ownerKey);
-      registry.set(registryWritesAtom, writes);
-    };
     const startWrite = () => {
       if (writeStarted) return;
       writeStarted = true;
-      changeWriteCount(1);
+      sharedStore.changeWriteCount(owner, 1);
     };
     const guard = () => {
       if (!isCurrent(scopeVersion)) throw STALE;
     };
-    const currentRelay = Effect.gen(function* () {
-      if (!isCurrent(scopeVersion)) return yield* Effect.fail(STALE);
-      const relay = yield* ManagedRelay.ManagedRelayClient;
-      if (expectedOrigin !== null && relay.relayUrl !== expectedOrigin) {
-        return yield* Effect.fail(ORIGIN_CHANGED);
-      }
-      if (!relay.registry) return yield* Effect.fail(CLIENT_MISSING);
-      return relay;
-    });
-    const runEffect = async <A, E>(
-      effect: Effect.Effect<A, E, ManagedRelay.ManagedRelayClient>,
-    ) => {
-      guard();
-      const exit = await options.run(effect);
-      if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
-      guard();
-      return exit.value;
-    };
-    const withRegistry = <A, E>(
-      request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
-      scopedSpace?: ConnectRegistryScope,
-      mode?: "write",
-    ) =>
-      runEffect(
-        Effect.gen(function* () {
-          const relay = yield* currentRelay;
-          const origin = relay.relayUrl;
-          const value = yield* withConnectRegistry(registry, owner.id, (api, bearer) =>
-            Effect.suspend((): Effect.Effect<A, E | typeof STALE> => {
-              if (!isCurrent(scopeVersion)) return Effect.fail(STALE);
-              const headers = headersForScope(bearer, scopedSpace);
-              if (mode === "write") startWrite();
-              return request(api, headers);
-            }),
-          );
-          return { origin, value };
-        }),
-      );
     const scopedCall = async <A, E>(
       request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
       mode?: "write",
+      currentRead?: () => boolean,
     ) => {
       if (!ready() || !isSelectableScope(activeSelection, space)) throw STALE;
       const expectedSlot = sharedStore.getSlotRef(owner, space);
       try {
-        return (await withRegistry(request, space, mode)).value;
+        return await sharedStore.authority.call(options.run, owner, epoch, space, request, {
+          guard: () => isCurrent(scopeVersion) && (currentRead?.() ?? true),
+          beforeRequest: () => {
+            if (mode === "write") startWrite();
+            return isCurrent(scopeVersion) ? undefined : STALE;
+          },
+        });
       } catch (error) {
+        if (!sharedStore.authority.isCurrent(owner, epoch)) throw STALE;
         if (error !== STALE && error !== ORIGIN_CHANGED) {
           const failure = classifyConnectRegistryFailure(error);
+          if (failure.kind === "unauthorized") {
+            sharedStore.authority.fail(owner, epoch, "unauthorized");
+            throw STALE;
+          }
+          if (!(currentRead?.() ?? true)) throw STALE;
           if (failure.kind === "space-forbidden") {
             sharedStore.applySpaceForbidden(owner, space, failure, {
-              expectedOrigin,
               expectedSlot,
               initiatorPanelId: panelId,
               run: options.run,
@@ -2479,9 +1508,10 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       }
     };
     const context: Context = {
-      call: scopedCall,
+      call: (request, current) => scopedCall(request, undefined, current),
       write: (request) => scopedCall(request, "write"),
-      loadPage: (list, load) => sharedStore.loadPage(owner, space, list, load),
+      packageRead: (history) => sharedStore.packageRead(space, history),
+      loadPage: (list, load) => sharedStore.loadPage(space, list, load),
       guard,
       captureScopeSlot: () => sharedStore.getSlotRef(owner, space),
       guardScopeSlot: (slotRef) => {
@@ -2497,6 +1527,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       environment: async (command, mode) => {
         guard();
         if (mode === "write") startWrite();
+        guard();
         const result = await command();
         guard();
         if (result._tag === "Success") return result.value;
@@ -2519,7 +1550,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     } catch (error) {
       if (error === STALE || error === SPACE_FORBIDDEN_HANDLED || !isCurrent(scopeVersion)) return;
       if (error === ORIGIN_CHANGED) {
-        sharedStore.applyOriginChanged(owner, panelId);
+        sharedStore.authority.originChanged(owner, epoch, panelId);
         return;
       }
       const failure = classifyConnectRegistryFailure(error);
@@ -2529,7 +1560,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         status === "unauthorized" ||
         (status === "unsupported" && error === CLIENT_MISSING)
       ) {
-        sharedStore.applyTerminalFailure(owner, status, failure);
+        sharedStore.authority.fail(owner, epoch, status);
         sync();
       } else if (failure.kind === "space-forbidden") {
         sharedStore.applySpaceForbidden(owner, space, failure, {
@@ -2541,17 +1572,19 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         updatePanel({ error: failure });
       }
     } finally {
-      if (writeStarted) changeWriteCount(-1);
+      if (writeStarted) sharedStore.changeWriteCount(owner, -1);
       if (isCurrent(scopeVersion)) updatePanel({ busy: false });
     }
   };
 
   const listPackages = async (context: Context, pagination?: RegistryPagination) => {
     const cursor = pagination?.cursor;
-    const page = await context.call((api, headers) =>
-      api.listPackages({ headers, query: cursor ? { cursor } : {} }),
+    const current = pagination?.isCurrent ?? context.packageRead();
+    const page = await context.call(
+      (api, headers) => api.listPackages({ headers, query: cursor ? { cursor } : {} }),
+      current,
     );
-    if (pagination && !pagination.isCurrent()) return;
+    if (!current()) return;
     context.updateShared({
       packages: {
         items: cursor ? [...(state.packages?.items ?? []), ...page.packages] : page.packages,
@@ -2577,10 +1610,13 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     pagination?: RegistryPagination,
   ) => {
     const cursor = pagination?.cursor;
-    const page = await context.call((api, headers) =>
-      api.listRevisions({ headers, params: { packageId }, query: cursor ? { cursor } : {} }),
+    const current = pagination?.isCurrent ?? context.packageRead(packageId);
+    const page = await context.call(
+      (api, headers) =>
+        api.listRevisions({ headers, params: { packageId }, query: cursor ? { cursor } : {} }),
+      current,
     );
-    if (pagination && !pagination.isCurrent()) return;
+    if (!current()) return;
     context.updateShared({
       revisions: {
         packageId,
@@ -2599,7 +1635,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     include: ConnectRegistryListOptions = {},
   ): Promise<void> => {
     if (!isCurrent(scopeVersion)) return Promise.resolve();
-    const { account: owner, space, origin: expectedOrigin } = selection;
+    const { account: owner, space } = selection;
     if (!owner) {
       if (mode === "refresh") updatePanel({ error: { kind: "signed-out" } });
       return Promise.resolve();
@@ -2610,7 +1646,6 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     return sharedStore.load({
       account: owner,
       spaceKey: space,
-      expectedOrigin,
       mode,
       include,
       run: options.run,
@@ -2625,23 +1660,19 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
 
   return {
     getSnapshot: () => {
-      if (!detachSelection) sync();
-      else rebuildIfChanged();
+      sync();
       return state;
     },
     subscribe: (listener: () => void) => {
       listeners.add(listener);
-      if (!detachSelection) {
-        detachSelection = registry.subscribe(registrySelectionAtom, sync);
+      if (!detachShared) {
         detachShared = sharedStore.subscribe(sync, panelId);
         sync();
       }
       return () => {
         listeners.delete(listener);
-        if (listeners.size === 0 && detachSelection) {
-          detachSelection();
-          detachSelection = null;
-          detachShared?.();
+        if (listeners.size === 0 && detachShared) {
+          detachShared();
           detachShared = null;
         }
       };
@@ -2652,15 +1683,9 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     refresh,
     retryTeams: async (scopeVersion: number) => {
       if (!isCurrent(scopeVersion)) return;
-      const { account: owner, origin: expectedOrigin, teamScopes } = selection;
+      const { account: owner, teamScopes } = selection;
       if (!owner || !teamScopes) return;
-      await sharedStore.loadTeams({
-        account: owner,
-        expectedOrigin,
-        run: options.run,
-        refresh: "manual",
-        initiatorPanelId: panelId,
-      });
+      await sharedStore.loadTeams(owner, options.run, true, panelId);
     },
     selectSpace: async (
       scopeVersion: number,
@@ -2679,7 +1704,8 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         sharedStore.clearOneTimeNotice(selection.account, "private");
       }
       const next = { ...selection, space };
-      setSelection(next);
+      sharedStore.selectSpace(space);
+      sync();
       if (selection.space === space && sameAccountIdentity(selection.account, next.account)) {
         await ensureLoaded(panel.scopeVersion, include);
       }
@@ -2793,16 +1819,13 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             payload: { revision, sourceEnvironmentId: review.environmentId },
           }),
         );
+        if (selection.account) {
+          sharedStore.invalidateScopePackages(selection.account, selection.space, false);
+        }
         context.update({
           publish: null,
           published: { summary: result.revision, created: result.created },
         });
-        if (selection.account) {
-          sharedStore.invalidateScopePackages(selection.account, selection.space, {
-            fromSkills: false,
-            skipLegacyReload: true,
-          });
-        }
         if (state.packages) await listPackages(context);
         if (state.revisions?.packageId === packageId) await listRevisions(context, packageId);
       }),
@@ -2851,25 +1874,26 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           throw new InputFailure({ kind: "portable-unsupported" });
         }
         const expectedSlot = context.captureScopeSlot();
+        const current = context.packageRead();
         let fresh: ConnectRegistryPullResponse;
         try {
-          fresh = await context.call((api, headers) =>
-            api.pullRevision({
-              headers,
-              params: { packageId: review.packageId, revisionId: review.revisionId },
-            }),
+          fresh = await context.call(
+            (api, headers) =>
+              api.pullRevision({
+                headers,
+                params: { packageId: review.packageId, revisionId: review.revisionId },
+              }),
+            current,
           );
         } catch (error) {
-          if (isNotFound(error) && error.resource === "revision") {
+          const failure = classifyConnectRegistryFailure(error);
+          if (failure.kind === "not-found" && failure.resource === "revision") {
             context.guardScopeSlot(expectedSlot);
             if (state.pull === review) {
               context.update({ pull: null });
             }
             if (selection.account) {
-              sharedStore.invalidateScopePackages(selection.account, selection.space, {
-                fromSkills: false,
-                skipLegacyReload: true,
-              });
+              sharedStore.invalidateScopePackages(selection.account, selection.space, false);
             }
             try {
               if (state.packages) await listPackages(context);
@@ -2898,7 +1922,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           throw error;
         }
         context.guardScopeSlot(expectedSlot);
-        if (state.pull !== review) return;
+        if (!current() || state.pull !== review) return;
         if (
           fresh.revision.packageId !== review.packageId ||
           fresh.revision.revisionId !== review.revisionId ||
@@ -2913,24 +1937,23 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         if (!options.portableAvailable(destinationEnvironmentId)) {
           throw new InputFailure({ kind: "portable-unsupported" });
         }
-        const view = await context.environment(
-          () =>
-            runAtomCommand(
-              registry,
-              commands.importRevision,
-              {
-                environmentId: destinationEnvironmentId,
-                input: {
-                  packageId: review.packageId,
-                  revisionId: review.revisionId,
-                  revision: fresh.revision,
-                  confirmed: true,
-                },
+        const view = await context.environment(() => {
+          if (!current()) throw STALE;
+          return runAtomCommand(
+            registry,
+            commands.importRevision,
+            {
+              environmentId: destinationEnvironmentId,
+              input: {
+                packageId: review.packageId,
+                revisionId: review.revisionId,
+                revision: fresh.revision,
+                confirmed: true,
               },
-              { reportFailure: false },
-            ),
-          "write",
-        );
+            },
+            { reportFailure: false },
+          );
+        }, "write");
         context.update({ pull: null, pulled: { environmentId: destinationEnvironmentId, view } });
       }),
 
@@ -2952,13 +1975,10 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
                 params: { packageId: removal.packageId, revisionId: removal.revisionId },
               }),
             );
-            context.update({ removal: null });
             if (selection.account) {
-              sharedStore.invalidateScopePackages(selection.account, selection.space, {
-                fromSkills: false,
-                skipLegacyReload: true,
-              });
+              sharedStore.invalidateScopePackages(selection.account, selection.space, false);
             }
+            context.update({ removal: null });
             if (state.packages) await listPackages(context);
             if (state.revisions?.packageId === removal.packageId) {
               await listRevisions(context, removal.packageId);

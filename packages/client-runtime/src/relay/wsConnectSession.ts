@@ -395,9 +395,9 @@ export function createWsConnectSessionController({
             }
             return relayStore.loadCapabilities(refresh);
           },
-          listMyTeams: (refresh, signal) =>
+          listMyTeams: (refresh, signal, admit) =>
             issued === revision
-              ? relayStore.loadTeams(token, refresh, signal)
+              ? relayStore.loadTeams(token, refresh, signal, admit)
               : Promise.reject(new WsConnectRequestError({ status: "unavailable" })),
           invalidateDiscovery: () => {
             if (issued === revision && active?.token === token) relayStore.invalidateDiscovery();
@@ -683,7 +683,7 @@ export function createWsConnectSessionController({
 
   function refreshAfterAccessChange(
     scope: "team",
-    token: string,
+    token: string | undefined,
   ): Promise<WsConnectListMyTeamsResponse | null>;
   function refreshAfterAccessChange(
     scope: "installation",
@@ -700,21 +700,22 @@ export function createWsConnectSessionController({
       if (!current) return Promise.resolve();
       update({
         users: null,
-        ...(installationAdminRefused ? { installationAdminRefused } : {}),
+        ...(installationAdminRefused ? { installationAdminRefused: true } : {}),
       });
       return refreshSession();
     }
     if (!current) return Promise.resolve(null);
     const previous = registry.get(wsConnectMyTeamsAtom).value?.teams ?? [];
     const started = revision;
-    const request = relayStore
-      .loadTeams(token, true)
+    relayStore.invalidateTeams();
+    const teams = relayStore.loadTeams(token, true);
+    if (refreshingTeamAccess?.token === token) {
+      void teams.catch(() => undefined);
+      return refreshingTeamAccess.request;
+    }
+    const request = teams
       .then((result) => {
-        if (
-          revision === started &&
-          active?.token === token &&
-          refreshingTeamAccess?.request === request
-        ) {
+        if (revision === started && active?.token === token) {
           const roles = new Map(
             result.teams
               .filter(({ archivedAt }) => archivedAt === null)

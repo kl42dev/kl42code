@@ -476,7 +476,15 @@ describe("createConnectRegistryWorkflow", () => {
                 revisionId,
               });
               await workflow.confirmPublish(version, workflow.getSnapshot().publish!);
-              await waitForActiveRuns();
+              if (workflow.getSnapshot().teamsStatus === "loading") {
+                await new Promise<void>((resolve) => {
+                  const stop = workflow.subscribe(() => {
+                    if (workflow.getSnapshot().teamsStatus === "loading") return;
+                    stop();
+                    resolve();
+                  });
+                });
+              }
               expect(workflow.getSnapshot().error).toMatchObject({ kind: "space-forbidden" });
               expect(requests.filter(({ route }) => route === `POST ${publishRoute}`)).toHaveLength(
                 1,
@@ -3997,7 +4005,7 @@ describe("formatConnectRegistryTeamChoices and describeConnectRegistrySpace", ()
     );
   });
 
-  it.effect("aborts and replaces an in-flight teams load when forced refresh is requested", () =>
+  it.effect("joins forced teams refreshes and replaces only a read that predates a refusal", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const origin = "https://relay.test";
@@ -4059,78 +4067,27 @@ describe("formatConnectRegistryTeamChoices and describeConnectRegistrySpace", ()
           throw new Error("Missing WS Connect fixture session");
         }
 
-        // 1. Direct relayData.listMyTeams(true) must abort and replace an in-flight request (C-11).
-        const directFirst = session.relayData.listMyTeams(false);
-        const directSignal = yield* Effect.promise(() => firstStarted.promise);
-        expect(directSignal?.aborted).toBe(false);
-        const directForced = session.relayData.listMyTeams(true);
-        try {
-          expect(directSignal?.aborted).toBe(true);
-          expect(teamFetchCount).toBe(2);
-          const forcedResult = yield* Effect.promise(() => directForced);
-          expect(forcedResult.teams.map(({ id }) => id)).toEqual([beta.id]);
-          firstReply.resolve(Response.json({ teams: [alpha, beta] }));
-          const lateResult = yield* Effect.promise(() => directFirst);
-          expect(lateResult.teams.map(({ id }) => id)).toEqual([beta.id]);
-        } finally {
-          firstReply.resolve(Response.json({ teams: [alpha, beta] }));
-        }
-
-        // 2. workflow.retryTeams must also supersede an in-flight non-forced workflow teams load.
-        const thirdStarted = Promise.withResolvers<AbortSignal | null | undefined>();
-        const thirdReply = Promise.withResolvers<Response>();
-        let workflowFetch = 0;
-        const { workflow: wf2, registry: reg2 } = yield* harness({
-          ...readyRoutes,
-          "GET /v1/registry": () => json(200, { ...capabilities, teamScopes: true }),
-        });
-        const ctrl2 = createWsConnectSessionController({
-          registry: reg2,
-          origin,
-          fetch: async (input, init) => {
-            const path = new URL(String(input)).pathname;
-            if (path.endsWith("/capabilities")) return Response.json({ teamsV1: true });
-            if (path.endsWith("/login")) {
-              return Response.json({
-                account: {
-                  userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
-                  username: "rowan",
-                  role: "member",
-                },
-                accessToken: "U".repeat(43),
-                expiresAt: "2099-01-01T00:00:00.000Z",
-              });
-            }
-            if (path === WS_CONNECT_TEAM_PATHS.teams) {
-              workflowFetch += 1;
-              if (workflowFetch === 1) {
-                thirdStarted.resolve(init?.signal);
-                return thirdReply.promise;
-              }
-              return Response.json({ teams: [beta] });
-            }
-            return new Response(null, { status: 404 });
-          },
-        });
-        yield* Effect.promise(() => ctrl2.discoverSettings());
-        yield* Effect.promise(() => ctrl2.signIn({ username: "rowan", password: "fixture" }));
         yield* Effect.promise(() =>
-          wf2.ensureLoaded(wf2.getSnapshot().scopeVersion, { packages: false, projects: false }),
+          workflow.ensureLoaded(workflow.getSnapshot().scopeVersion, {
+            packages: false,
+            projects: false,
+          }),
         );
-        const wfSignal = yield* Effect.promise(() => thirdStarted.promise);
-        expect(wfSignal?.aborted).toBe(false);
-        try {
-          yield* Effect.promise(() => wf2.retryTeams(wf2.getSnapshot().scopeVersion));
-          expect(wfSignal?.aborted).toBe(true);
-          expect(workflowFetch).toBe(2);
-          expect(wf2.getSnapshot().teams.map(({ id }) => id)).toEqual([beta.id]);
-          thirdReply.resolve(Response.json({ teams: [alpha, beta] }));
-          yield* Effect.promise(() => Promise.resolve());
-          expect(wf2.getSnapshot().teams.map(({ id }) => id)).toEqual([beta.id]);
-        } finally {
-          thirdReply.resolve(Response.json({ teams: [alpha, beta] }));
-        }
-        void workflow;
+        const directSignal = yield* Effect.promise(() => firstStarted.promise);
+        const directForced = session.relayData.listMyTeams(true);
+        const settingsForced = workflow.retryTeams(workflow.getSnapshot().scopeVersion);
+        expect(directSignal?.aborted).toBe(false);
+        expect(teamFetchCount).toBe(1);
+
+        const access1 = session.relayData.refreshTeamAccess();
+        const access2 = session.relayData.refreshTeamAccess();
+        const results = yield* Effect.promise(() => Promise.all([directForced, access1, access2]));
+        yield* Effect.promise(() => settingsForced);
+        expect(directSignal?.aborted).toBe(true);
+        expect(teamFetchCount).toBe(2);
+        expect(results).toEqual([{ teams: [beta] }, { teams: [beta] }, { teams: [beta] }]);
+        firstReply.resolve(Response.json({ teams: [alpha, beta] }));
+        expect(workflow.getSnapshot().teams.map(({ id }) => id)).toEqual([beta.id]);
       }),
     ),
   );
@@ -5167,6 +5124,10 @@ describe("createConnectSkillsWorkflow", () => {
             },
           );
 
+          yield* Effect.promise(() =>
+            waitForSpace(skills, (state) => state.teamsStatus === "ready"),
+          );
+
           // 4. Role downgrade (admin -> member) updates role immediately and denies removeRevision.
           teamsList = [{ ...teamA, role: "member" }, teamB];
           expect(
@@ -5573,19 +5534,17 @@ describe("createConnectSkillsWorkflow", () => {
                 status: relayFixture.bareRegistryMissing.status,
               }),
           ] as const) {
-            const {
-              makeSkillsWorkflow: makeUnavailableSkills,
-              signIn: signInUnavailable,
-              waitForActiveRuns: waitUnavailable,
-            } = yield* harness({
-              "GET /v1/registry": disabledReply,
-            });
+            const { makeSkillsWorkflow: makeUnavailableSkills, signIn: signInUnavailable } =
+              yield* harness({
+                "GET /v1/registry": disabledReply,
+              });
             signInUnavailable("account-1", { registryOrigin: "https://relay.test" });
             const uSkills = makeUnavailableSkills();
             const uObs = uSkills.observeSkillSummaries({ visible: true, scopes: ["private"] });
             yield* Effect.addFinalizer(() => Effect.sync(() => uObs.dispose()));
-            yield* Effect.promise(() => waitUnavailable());
-            const uSnap = uSkills.getSnapshot();
+            const uSnap = yield* Effect.promise(() =>
+              waitForSpace(uSkills, (state) => state.spaces[0]?.status === "unavailable"),
+            );
             expect(uSnap.account).not.toBeNull();
             expect(uSnap.spaces[0]).toMatchObject({
               status: "unavailable",
@@ -5698,6 +5657,9 @@ describe("createConnectSkillsWorkflow", () => {
           // 3. confirmPull still works when teamsStatus === "error" (stale teams list), and rejects local generation mismatch mid-flight.
           pullStatus = 200;
           deferTeamAPackages = false;
+          yield* Effect.promise(() =>
+            waitForSpace(skills, (state) => state.teamsStatus === "ready"),
+          );
           const teamBRef = skills.getSnapshot().spaces.find((s) => s.ref.scope === teamBScope)!.ref;
           teamsFail = true;
           yield* Effect.promise(() => skills.retryTeams(skills.getSnapshot().account!));

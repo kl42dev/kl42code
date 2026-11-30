@@ -4,6 +4,11 @@ import type {
 } from "@t3tools/contracts/wsConnectAuth";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
+import {
+  getConnectRegistryAuthority,
+  type DirectoryAdmission,
+} from "../state/connectRegistryAuthority.ts";
+import { CANCELLED, STALE } from "../state/connectRegistryRequest.ts";
 import type { createWsConnectAuthClient } from "./wsConnectAuthClient.ts";
 import { isWsConnectRequestError, WsConnectRequestError } from "./wsConnectHttp.ts";
 import { wsConnectSettingsIssue, type WsConnectSettingsIssue } from "./wsConnectSettings.ts";
@@ -38,6 +43,7 @@ export interface WsConnectRelayData {
   readonly listMyTeams: (
     refresh?: boolean,
     signal?: AbortSignal,
+    admit?: DirectoryAdmission,
   ) => Promise<WsConnectListMyTeamsResponse>;
   readonly invalidateDiscovery: () => void;
   readonly refreshTeamAccess: () => Promise<WsConnectListMyTeamsResponse | null>;
@@ -52,15 +58,7 @@ export function createWsConnectRelayStore(
   let session = {};
   let capabilitiesValid = false;
   let capabilitiesRequest: Promise<WsConnectCapabilities> | undefined;
-  let teamsValid = false;
-  let teamsRequest:
-    | {
-        readonly token: string;
-        readonly promise: Promise<WsConnectListMyTeamsResponse>;
-        readonly abort: AbortController;
-        waiters: number;
-      }
-    | undefined;
+  const authority = getConnectRegistryAuthority(registry);
 
   const unavailable = () => new WsConnectRequestError({ status: "unavailable" });
 
@@ -110,128 +108,61 @@ export function createWsConnectRelayStore(
     return request;
   }
 
-  function attachTeamsWaiter(
-    entry: NonNullable<typeof teamsRequest>,
-    signal?: AbortSignal,
-  ): Promise<WsConnectListMyTeamsResponse> {
-    if (!signal) {
-      entry.waiters += 1;
-      return entry.promise;
-    }
-    if (signal.aborted) {
-      return Promise.reject(unavailable());
-    }
-    entry.waiters += 1;
-    return new Promise<WsConnectListMyTeamsResponse>((resolve, reject) => {
-      let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        entry.waiters -= 1;
-        if (entry.waiters <= 0 && teamsRequest === entry) {
-          teamsRequest = undefined;
-          entry.abort.abort();
-        }
-        reject(unavailable());
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      void entry.promise.then(
-        (value) => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener("abort", onAbort);
-          entry.waiters -= 1;
-          resolve(value);
-        },
-        (error: unknown) => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener("abort", onAbort);
-          entry.waiters -= 1;
-          reject(error);
-        },
-      );
-    });
-  }
-
   function loadTeams(
     token: string,
     refresh = false,
     signal?: AbortSignal,
+    admit?: DirectoryAdmission,
   ): Promise<WsConnectListMyTeamsResponse> {
     const client = readClient();
     const scope = session;
     const current = () => session === scope && readClient() === client && readToken() === token;
-    if (!client || !current() || signal?.aborted) return Promise.reject(unavailable());
-    if (!refresh && teamsRequest?.token === token) {
-      return attachTeamsWaiter(teamsRequest, signal);
-    }
-    if (teamsRequest) invalidateTeams();
-    const previous = registry.get(wsConnectMyTeamsAtom);
-    if (!refresh && teamsValid && previous.value) return Promise.resolve(previous.value);
-
-    const superseded = () => {
-      const latest = registry.get(wsConnectMyTeamsAtom);
-      return (
-        teamsRequest?.promise ??
-        (teamsValid && latest.value ? latest.value : Promise.reject(unavailable()))
-      );
-    };
-    const abort = new AbortController();
-    const promise: Promise<WsConnectListMyTeamsResponse> = client
-      .listMyTeams(token, abort.signal)
-      .then(
-        (value) => {
-          if (!current()) throw unavailable();
-          if (teamsRequest?.promise !== promise) return superseded();
-          teamsValid = true;
-          registry.set(wsConnectMyTeamsAtom, { value, issue: null });
-          return value;
+    if (!client || !current()) return Promise.reject(unavailable());
+    return authority
+      .readDirectory(
+        {
+          ...(admit ? { admit } : {}),
+          current,
+          request: (transportSignal, start) => {
+            if (!current() || !start() || !current()) return Promise.reject(STALE);
+            return client.listMyTeams(token, transportSignal);
+          },
+          publish: (result) => {
+            if (!current()) return;
+            if (result.ok) {
+              registry.set(wsConnectMyTeamsAtom, { value: result.value, issue: null });
+            } else if (isWsConnectRequestError(result.error) && result.error.status === 401) {
+              void onUnauthorized();
+            } else {
+              registry.set(wsConnectMyTeamsAtom, {
+                value: registry.get(wsConnectMyTeamsAtom).value,
+                issue: wsConnectSettingsIssue(result.error),
+              });
+            }
+          },
         },
-        async (error: unknown) => {
-          if (!current()) throw unavailable();
-          if (teamsRequest?.promise !== promise) return superseded();
-          if (isWsConnectRequestError(error) && error.status === 401) {
-            await onUnauthorized();
-          } else {
-            teamsValid = false;
-            registry.set(wsConnectMyTeamsAtom, {
-              value: previous.value,
-              issue: wsConnectSettingsIssue(error),
-            });
-          }
-          throw error;
-        },
+        refresh,
+        signal,
       )
-      .finally(() => {
-        if (teamsRequest?.promise === promise) teamsRequest = undefined;
+      .catch((error: unknown) => {
+        throw error === CANCELLED || error === STALE ? unavailable() : error;
       });
-    const entry = { token, promise, abort, waiters: 0 };
-    teamsRequest = entry;
-    return attachTeamsWaiter(entry, signal);
-  }
-
-  function invalidateTeams() {
-    teamsValid = false;
-    const obsolete = teamsRequest;
-    teamsRequest = undefined;
-    obsolete?.abort.abort();
   }
 
   return {
     loadCapabilities,
     pendingCapabilities: () => capabilitiesRequest,
     loadTeams,
-    invalidateTeams,
+    invalidateTeams: () => authority.invalidateDirectory(),
     invalidateDiscovery() {
       capabilitiesValid = false;
-      teamsValid = false;
+      authority.expireDirectoryCache();
     },
     reset(originChanged: boolean) {
       session = {};
       capabilitiesValid = false;
       capabilitiesRequest = undefined;
-      invalidateTeams();
+      authority.resetDirectory();
       registry.set(wsConnectMyTeamsAtom, emptyWsConnectMyTeams);
       registry.set(
         wsConnectSettingsCapabilitiesAtom,
