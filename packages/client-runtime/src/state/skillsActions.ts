@@ -263,8 +263,9 @@ export function createSkillsActions(
     name: "importRevision" | "previewExport",
     load: () => Promise<Detail<"pull" | "publish">>,
   ) {
-    if (!auth.allows(name, undefined, id)) return Promise.resolve(denied);
+    if (!read().visible) return Promise.resolve(denied);
     return open(owners, async (signal, p) => {
+      if (!(await auth.awaitDestination(name, id, signal))) throw denied;
       const before = auth.value(id).authorization;
       p.stop = auth.observe(id, ({ authorization }) => {
         if (
@@ -743,7 +744,7 @@ export function createSkillsActions(
       return (
         packageTools &&
         (p?.kind !== "package" || p.target.kind === "local") &&
-        auth.allows(name, input, destination)
+        auth.canUsePackageTools(name, input, destination)
       );
     },
   } satisfies Pick<

@@ -12,7 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import type { SkillsResolvedLaunch } from "../skillsManager.ts";
@@ -220,15 +220,14 @@ export function createSkillsAuthority(
   };
   const allows = (name: CommandName, payload?: unknown, destination?: EnvironmentId) => {
     const { id, launch, visible } = read();
-    if (!visible) return false;
+    const target = destination ?? id;
+    if (!visible || (!destination && !launch.inventoryTarget)) return false;
+    if (projectCommands.has(name) && (!launch.project || target !== id)) return false;
     if (
-      !destination &&
-      (!launch.inventoryTarget ||
-        (projectCommands.has(name) && !launch.project) ||
-        ((name === "readThreadInstructions" || name === "setActivePrompts") && !launch.thread))
+      (name === "readThreadInstructions" || name === "setActivePrompts") &&
+      (!launch.thread || target !== id)
     )
       return false;
-    const target = destination ?? id;
     mount(target);
     const command = commands[name];
     return allowsCommand(
@@ -261,6 +260,8 @@ export function createSkillsAuthority(
       mounts.clear();
     },
     packageAvailable: () => libraryCommands.some((name) => allows(name)),
+    canUsePackageTools: (name: CommandName, input?: unknown, id?: EnvironmentId) =>
+      libraryCommands.includes(name) && allows(name, input, id),
     permissions: () =>
       Object.fromEntries(
         (Object.keys(capabilityFor) as CommandName[]).map((name) => [
@@ -268,6 +269,18 @@ export function createSkillsAuthority(
           allows(name, name === "inspectCheckout" ? checkoutInput(read().launch) : undefined),
         ]),
       ) as Record<CommandName, boolean>,
+    async awaitDestination(name: CommandName, id: EnvironmentId, signal: AbortSignal) {
+      mount(id);
+      await Effect.runPromise(
+        AtomRegistry.toStream(registry, environment(id)).pipe(
+          Stream.filter((state) => !state.waiting),
+          Stream.runHead,
+          Effect.timeoutOption("6 seconds"),
+        ),
+        { signal },
+      );
+      return allows(name, undefined, id);
+    },
     async call<K extends CommandName>(name: K, input: CommandInput<K>, signal: AbortSignal) {
       if (signal.aborted || !allows(name, input)) throw { reason: "denied" };
       const command = commands[name] as AtomCommand<
