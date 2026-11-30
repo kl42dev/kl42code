@@ -1,20 +1,22 @@
 import type {
   SkillsManagerAdapter,
+  SkillsManagerRow,
   SkillsManagerSnapshot,
-  SkillsRowView,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
 import { Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
-import { Button } from "../../components/ui/Button";
+import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
 import {
   badgeLabel,
+  copyIdentitySummary,
   sourceDisplayLabel,
   sourceProgressSummary,
   sourceStatusLabel,
 } from "./skillsLabels";
 import { compareHeadLabel, connectRoleLabel } from "./skillsLibraryLabels";
+import { unavailableReasonLabel } from "./skillsReasonLabels";
 
 export function SkillsSourceStrip(props: {
   readonly adapter: SkillsManagerAdapter;
@@ -30,13 +32,13 @@ export function SkillsSourceStrip(props: {
       {snapshot.sources.map((source) => {
         const progress = snapshot.sourceProgress[source.id];
         const detailText = sourceProgressSummary(source, progress, gt);
-        const canRetry =
-          source.status === "error" ||
-          source.status === "partial" ||
-          source.status === "denied" ||
-          source.stale;
         const isIndexing = source.id === "local" && progress?.reason === "indexing";
         const label = sourceDisplayLabel(source, gt);
+        const showContinuation =
+          source.continuation.enabled ||
+          (source.continuation.reason !== "no-more" &&
+            source.continuation.reason !== "not-applicable");
+
         return (
           <View
             key={source.id}
@@ -48,40 +50,34 @@ export function SkillsSourceStrip(props: {
               </Text>
               <Text className="text-xs text-foreground-muted">
                 {sourceStatusLabel(source.status, gt, source.hasMore)}
+                {!source.active ? ` · ${gt("Inactive")}` : ""}
                 {source.stale ? ` · ${gt("Stale")}` : ""}
               </Text>
             </View>
             {detailText ? (
               <Text className="text-xs text-foreground-muted">{detailText}</Text>
             ) : null}
-            {canRetry || source.hasMore ? (
-              <View className="flex-row flex-wrap gap-2 pt-0.5">
-                {canRetry ? (
-                  <Button
-                    size="compact"
-                    tone="secondary"
-                    disabled={snapshot.busy}
-                    accessibilityLabel={gt("Retry {source}", { source: label })}
-                    label={gt("Retry")}
-                    onPress={() => adapter.retry(source.id)}
-                  />
-                ) : null}
-                {source.hasMore ? (
-                  <Button
-                    size="compact"
-                    tone="secondary"
-                    disabled={snapshot.busy}
-                    accessibilityLabel={
-                      isIndexing
-                        ? gt("Continue search in {source}", { source: label })
-                        : gt("Load more from {source}", { source: label })
-                    }
-                    label={isIndexing ? gt("Continue search") : gt("Load more")}
-                    onPress={() => adapter.loadMore(source.id)}
-                  />
-                ) : null}
-              </View>
-            ) : null}
+            <View className="flex-row flex-wrap items-start gap-2 pt-0.5">
+              <SkillsActionButton
+                hideWhenNotApplicable
+                capability={source.retry}
+                accessibilityLabel={gt("Retry {source}", { source: label })}
+                label={gt("Retry")}
+                onPress={() => adapter.retry(source.id)}
+              />
+              {showContinuation ? (
+                <SkillsActionButton
+                  capability={source.continuation}
+                  accessibilityLabel={
+                    isIndexing
+                      ? gt("Continue search in {source}", { source: label })
+                      : gt("Load more from {source}", { source: label })
+                  }
+                  label={isIndexing ? gt("Continue search") : gt("Load more")}
+                  onPress={() => adapter.loadMore(source.id)}
+                />
+              ) : null}
+            </View>
           </View>
         );
       })}
@@ -90,30 +86,38 @@ export function SkillsSourceStrip(props: {
 }
 
 export function SkillsRowItem(props: {
-  readonly row: SkillsRowView;
+  readonly row: SkillsManagerRow;
   readonly adapter: SkillsManagerAdapter;
-  readonly busy: boolean;
-  readonly onOpenRow?: (() => void) | undefined;
 }) {
-  const { row, adapter, busy, onOpenRow } = props;
+  const { row, adapter } = props;
   const gt = useGT();
   const componentId = row.ref.kind === "connect" ? row.ref.componentId : null;
+  const identityLine = row.copyIdentity ? copyIdentitySummary(row.copyIdentity, gt) : null;
+  const openDisabled = !row.open.enabled;
+  const openReason = openDisabled ? unavailableReasonLabel(row.open.reason, gt) : undefined;
+  const pins = row.pin ? [row.pin] : (row.pinChoices ?? []);
 
   return (
     <View className="gap-2 rounded-xl border border-border bg-card p-3.5">
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={row.name}
-        onPress={() => {
-          onOpenRow?.();
-          adapter.openDetail(row.ref);
-        }}
+        accessibilityLabel={identityLine ? `${row.name} · ${identityLine}` : row.name}
+        accessibilityHint={openReason}
+        accessibilityState={{ disabled: openDisabled }}
+        disabled={openDisabled}
+        onPress={() => adapter.openDetail(row.ref)}
         className="min-w-0 gap-1 active:opacity-70"
       >
         <Text className="text-sm font-t3-semibold text-foreground">{row.name}</Text>
+        {identityLine ? (
+          <Text selectable className="text-xs text-foreground-muted">
+            {identityLine}
+          </Text>
+        ) : null}
         {row.description ? (
           <Text className="text-xs text-foreground-muted">{row.description}</Text>
         ) : null}
+        {openReason ? <Text className="text-xs text-foreground-muted">{openReason}</Text> : null}
       </Pressable>
       {row.badges.length > 0 ? (
         <View className="flex-row flex-wrap gap-1.5">
@@ -124,15 +128,40 @@ export function SkillsRowItem(props: {
           ))}
         </View>
       ) : null}
+      {pins.length > 0 ? (
+        <View className="border-t border-border-subtle pt-1.5">
+          {pins.map((pin) => (
+            <SkillsCapabilitySwitch
+              key={pin.key}
+              capability={pin.toggle}
+              label={gt("Pin {key}", { key: pin.key })}
+              value={pin.pinned}
+              onValueChange={() => void adapter.togglePin(row.ref, pin.key)}
+            />
+          ))}
+        </View>
+      ) : null}
       {row.chips.length > 0 ? (
         <View className="gap-2 border-t border-border-subtle pt-2">
-          {row.chips.map((chip) => {
+          {row.chips.map((chip, index) => {
+            const action =
+              row.connectActions.find((item) => item.ref === chip.ref) ?? row.connectActions[index];
+            const chipDisabled = action ? !action.open.enabled : false;
+            const chipReason =
+              action && !action.open.enabled
+                ? unavailableReasonLabel(action.open.reason, gt)
+                : undefined;
             const headStatus =
               componentId !== null ? adapter.compareHead(chip.ref, componentId) : null;
+            const continueCap = action?.continueHead;
+            const showContinue =
+              continueCap !== undefined &&
+              (continueCap.enabled ||
+                (continueCap.reason !== "no-more" && continueCap.reason !== "not-applicable"));
             return (
               <View
                 key={`${chip.ref.source.scope}:${chip.ref.revisionId}`}
-                className="flex-row flex-wrap items-center justify-between gap-2"
+                className="flex-row flex-wrap items-start justify-between gap-2"
               >
                 <Pressable
                   accessibilityRole="button"
@@ -140,10 +169,10 @@ export function SkillsRowItem(props: {
                     name: row.name,
                     space: chip.displayName,
                   })}
-                  onPress={() => {
-                    onOpenRow?.();
-                    adapter.openDetail(row.ref, chip.ref.source);
-                  }}
+                  accessibilityHint={chipReason}
+                  accessibilityState={{ disabled: chipDisabled }}
+                  disabled={chipDisabled}
+                  onPress={() => adapter.openDetail(row.ref, chip.ref.source)}
                   className="min-w-0 flex-1 active:opacity-70"
                 >
                   <Text className="text-xs font-t3-medium text-foreground">
@@ -161,12 +190,13 @@ export function SkillsRowItem(props: {
                       {compareHeadLabel(headStatus, gt)}
                     </Text>
                   ) : null}
+                  {chipReason ? (
+                    <Text className="text-xs text-foreground-muted">{chipReason}</Text>
+                  ) : null}
                 </Pressable>
-                {!chip.skillsComplete && chip.skillsNextCursor ? (
-                  <Button
-                    size="compact"
-                    tone="secondary"
-                    disabled={busy}
+                {showContinue && continueCap ? (
+                  <SkillsActionButton
+                    capability={continueCap}
                     label={gt("Continue head")}
                     onPress={() => adapter.continueHead(chip.ref)}
                   />

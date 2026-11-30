@@ -51,7 +51,10 @@ export function resolveLibraryDeepLinkParams(
     environmentId: params?.environmentId ? EnvironmentId.make(params.environmentId) : undefined,
     draftProjectId: params?.projectId ? ProjectId.make(params.projectId) : undefined,
     localPackageFilter: params?.packageId ? (params.packageId as LibraryPackageId) : undefined,
-    teamScope: scope?.startsWith("team:") ? (scope as ConnectRegistryScope) : undefined,
+    teamScope:
+      scope === "private" || scope?.startsWith("team:")
+        ? (scope as ConnectRegistryScope)
+        : undefined,
   };
   if (tab === "skills") {
     return {

@@ -31,6 +31,7 @@ import { library } from "../../state/library";
 import { environmentProjects } from "../../state/projects";
 import { serverEnvironment } from "../../state/server";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
+import { hasCloudPublicConfig } from "../cloud/publicConfig";
 
 export {
   resolveLibraryDeepLinkParams,
@@ -63,10 +64,7 @@ export interface SkillsVisibilityInput {
   readonly detailOpen: boolean;
 }
 
-/**
- * Pure three-state visibility mapping from focus, AppState, split-pane placement, and sheet state.
- * Round B wires `"suspended"` to the adapter; until then `useSkillsManager` maps it to `setVisible`.
- */
+/** Pure three-state visibility mapping from focus, AppState, split-pane placement, and sheet state. */
 export function computeSkillsVisibility(input: SkillsVisibilityInput): SkillsVisibilityState {
   if (!input.sheetOpen) return "hidden";
   if (input.headerOnly) return input.hasOpened ? "suspended" : "hidden";
@@ -184,6 +182,7 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
         server: serverEnvironment,
         library,
         threads: threadEnvironment,
+        hasCloudPublicConfig: hasCloudPublicConfig(),
         connect: { run: (effect) => runtime.runPromiseExit(effect), newProjectId: uuidv4 },
       }),
     };
@@ -194,7 +193,7 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
     state.adapter.getSnapshot,
     state.adapter.getSnapshot,
   );
-  const detailOpen = snapshot.detail !== null || snapshot.packageTools || createSheetOpen;
+  const detailOpen = snapshot.detail !== null || snapshot.toolsTarget !== null || createSheetOpen;
   const visibility = computeSkillsVisibility({
     sheetOpen: options.visible ?? true,
     hasOpened,
@@ -209,14 +208,13 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   });
   if (!hasOpened && visibility === "visible") setHasOpened(true);
 
-  // Round B replaces this line with native suspended support on the adapter.
-  const adapterVisible = visibility === "visible" || (visibility === "suspended" && detailOpen);
   const routeSeedKey = [
     options.context.environmentId,
     options.context.savedThreadId ?? "",
     options.context.draftProjectId ?? "",
     options.context.isScratch ? "1" : "0",
     options.context.requestedTab ?? "",
+    options.context.packageTools ? "1" : "0",
     options.localPackageFilter ?? "",
     options.teamScope ?? "",
   ].join("|");
@@ -226,10 +224,10 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
     draftInstanceId: options.draftInstanceId,
     groupProjectIds: options.groupProjectIds,
   });
-  const seedStateRef = useRef<{ key: string | null; wasVisible: boolean }>({
-    key: null,
-    wasVisible: false,
-  });
+  const lastVisibilityRef = useRef<SkillsVisibilityState | null>(null);
+  const lastFocusedRef = useRef(focused);
+  const hasBeenVisibleRef = useRef(false);
+  const seededRouteKeyRef = useRef<string | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- updates external held metadata atom for the mounted adapter
   useEffect(() => {
@@ -251,32 +249,51 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
     }
   }, [options.context, state.adapter]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs visibility state and per-route deep-link intent to the WP5 adapter
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drives WP5 adapter visibility, suspension, revalidation, and one-time per-route deep-link seeding
   useEffect(() => {
-    state.adapter.setVisible(adapterVisible);
-    if (!adapterVisible) {
-      seedStateRef.current = { ...seedStateRef.current, wasVisible: false };
-      return;
+    const prevVisibility = lastVisibilityRef.current;
+    const prevFocused = lastFocusedRef.current;
+    lastVisibilityRef.current = visibility;
+    lastFocusedRef.current = focused;
+
+    if (prevVisibility !== visibility) {
+      if (visibility === "visible") {
+        const resuming = prevVisibility === "suspended" && hasBeenVisibleRef.current;
+        hasBeenVisibleRef.current = true;
+        state.adapter.setVisible(true);
+        state.adapter.setSuspended(false);
+        if (resuming) state.adapter.revalidate();
+      } else if (visibility === "suspended") {
+        state.adapter.setSuspended(true);
+      } else {
+        state.adapter.setVisible(false);
+      }
+    } else if (visibility === "visible" && focused && !prevFocused) {
+      state.adapter.revalidate();
     }
-    const isNewRoute = seedStateRef.current.key !== routeSeedKey;
-    const isResumed = !seedStateRef.current.wasVisible;
-    if (isNewRoute) {
-      seedStateRef.current = { key: routeSeedKey, wasVisible: true };
+
+    if (visibility === "visible" && seededRouteKeyRef.current !== routeSeedKey) {
+      seededRouteKeyRef.current = routeSeedKey;
       if (options.localPackageFilter !== undefined) {
         state.adapter.setLocalPackageFilter(options.localPackageFilter);
       }
-      if (options.teamScope) state.adapter.setTeamScopes([options.teamScope]);
-    } else if (isResumed) {
-      seedStateRef.current = { key: routeSeedKey, wasVisible: true };
-      const current = state.adapter.getSnapshot();
-      if (options.localPackageFilter && current.localPackageFilter === null) {
-        state.adapter.setLocalPackageFilter(options.localPackageFilter);
+      if (options.teamScope && options.teamScope !== "private") {
+        state.adapter.setTeamScope(options.teamScope, true);
       }
-      if (options.teamScope && current.teamScopes.length === 0) {
-        state.adapter.setTeamScopes([options.teamScope]);
+      if (options.context.packageTools && options.context.requestedTab === "connect") {
+        state.adapter.openConnectTools(options.teamScope);
       }
     }
-  }, [adapterVisible, routeSeedKey, options.localPackageFilter, options.teamScope, state.adapter]);
+  }, [
+    visibility,
+    focused,
+    routeSeedKey,
+    options.localPackageFilter,
+    options.teamScope,
+    options.context.packageTools,
+    options.context.requestedTab,
+    state.adapter,
+  ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the WP5 adapter and withdraws demand on unmount
   useEffect(() => () => state.adapter.dispose(), [state.adapter]);
