@@ -23,6 +23,13 @@ import {
   ActivePromptWriteSkillResult,
 } from "./activePrompts.ts";
 import {
+  SkillInventoryError,
+  SkillInventoryInput,
+  SkillInventoryPage,
+  SkillReadFileInput,
+  SkillReadFileResult,
+} from "./skillInventory.ts";
+import {
   GatewayConfigurationError,
   GatewayMutation,
   GatewayMutationResult,
@@ -576,6 +583,8 @@ export const WS_METHODS = {
   activePromptsWriteSkill: "activePrompts.writeSkill",
   activePromptsCreateSkill: "activePrompts.createSkill",
   activePromptsDeleteSkill: "activePrompts.deleteSkill",
+  skillsListInventory: SKILLS_S1_WS_METHODS.skillsListInventory,
+  skillsReadFile: SKILLS_S1_WS_METHODS.skillsReadFile,
   threadInstructionsRead: "thread.instructions.read",
   threadContextFilesList: "thread.contextFiles.list",
   projectsListEntries: "projects.listEntries",
@@ -1855,6 +1864,18 @@ const WsActivePromptsDeleteSkillRpc = Rpc.make(WS_METHODS.activePromptsDeleteSki
   error: Schema.Union([ActivePromptSkillError, EnvironmentAuthorizationError]),
 });
 
+const WsSkillsListInventoryRpc = Rpc.make(WS_METHODS.skillsListInventory, {
+  payload: SkillInventoryInput,
+  success: SkillInventoryPage,
+  error: Schema.Union([SkillInventoryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillsReadFileRpc = Rpc.make(WS_METHODS.skillsReadFile, {
+  payload: SkillReadFileInput,
+  success: SkillReadFileResult,
+  error: Schema.Union([SkillInventoryError, EnvironmentAuthorizationError]),
+});
+
 const WsLibraryPreviewExportRpc = Rpc.make(WS_METHODS.libraryPreviewExport, {
   payload: LibraryRpc.LibraryRevisionInput,
   success: LibraryRpc.LibraryInspectionView,
@@ -2924,6 +2945,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsActivePromptsWriteSkillRpc,
   WsActivePromptsCreateSkillRpc,
   WsActivePromptsDeleteSkillRpc,
+  WsSkillsListInventoryRpc,
+  WsSkillsReadFileRpc,
   WsThreadInstructionsReadRpc,
   WsThreadContextFilesListRpc,
   WsProjectsCreateNewRpc,

@@ -6,6 +6,7 @@ import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
+import skillsInventory from "./__fixtures__/skillsS1Inventory.json" with { type: "json" };
 import skillsLibrary from "./__fixtures__/skillsS1Library.json" with { type: "json" };
 import { AssetCreateUrlResult, AttachmentCreateUploadUrlResult } from "./assets.ts";
 import { clientRpcRequiredScopes } from "./clientRpcPermissions.ts";
@@ -51,6 +52,37 @@ describe("WebSocket RPC contracts", () => {
       activePromptsSetProjectHarnessPins: "activePrompts.setProjectHarnessPins",
       libraryListSkillSummaries: "library.listSkillSummaries",
     });
+  });
+
+  it("registers skills.listInventory and skills.readFile with their scopes and schemas", () => {
+    expect(clientRpcRequiredScopes(WS_METHODS.skillsListInventory, skillsInventory.first)).toEqual([
+      "orchestration:read",
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.skillsReadFile, skillsInventory.read)).toEqual([
+      "orchestration:read",
+      "filesystem:read",
+    ]);
+
+    const listRpc = WsRpcGroup.requests.get(WS_METHODS.skillsListInventory);
+    if (listRpc === undefined) throw new Error("skills.listInventory is not registered");
+    const decodeListInput = Schema.decodeUnknownSync(listRpc.payloadSchema);
+    const decodeListSuccess = Schema.decodeUnknownSync(listRpc.successSchema);
+    expect(decodeListInput(skillsInventory.first)).toEqual(skillsInventory.first);
+    expect(decodeListInput(skillsInventory.next)).toEqual(skillsInventory.next);
+    expect(decodeListSuccess(skillsInventory.page)).toEqual(skillsInventory.page);
+    expect(decodeListSuccess(skillsInventory.final)).toEqual(skillsInventory.final);
+
+    const readRpc = WsRpcGroup.requests.get(WS_METHODS.skillsReadFile);
+    if (readRpc === undefined) throw new Error("skills.readFile is not registered");
+    const decodeReadInput = Schema.decodeUnknownSync(readRpc.payloadSchema);
+    const decodeReadSuccess = Schema.decodeUnknownSync(readRpc.successSchema);
+    expect(decodeReadInput(skillsInventory.read)).toEqual(skillsInventory.read);
+    expect(decodeReadSuccess(skillsInventory.found)).toEqual(skillsInventory.found);
+    expect(decodeReadSuccess(skillsInventory.truncated)).toEqual(skillsInventory.truncated);
+    expect(decodeReadSuccess(skillsInventory.invalidUtf8)).toEqual(skillsInventory.invalidUtf8);
+    for (const unavailable of skillsInventory.unavailable) {
+      expect(decodeReadSuccess(unavailable)).toEqual(unavailable);
+    }
   });
 
   it("redacts model gateway key input, including full malformed RPC payloads", () => {

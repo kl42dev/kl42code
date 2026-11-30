@@ -34,6 +34,9 @@ import {
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
   EnvironmentId,
+  SkillInventoryError,
+  SkillRowId,
+  SkillSnapshotId,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
@@ -54,6 +57,7 @@ import {
   requiredScopeForDeviceList,
 } from "./RpcAuthorization.ts";
 import * as RpcAuthorization from "./RpcAuthorization.ts";
+import { teamHostServerConfig } from "../cloud/TeamHostView.ts";
 import { serverThreadTasksFixtures } from "../orchestration-v2/testkit/ThreadTasksFixtures.ts";
 
 describe("RPC authorization scopes", () => {
@@ -1637,6 +1641,147 @@ describe("Tasks RPC authorization", () => {
           expect((yield* viewer[dispatchMethod](watchCommand).pipe(Effect.flip))._tag).toBe(
             "EnvironmentAuthorizationError",
           );
+        }
+      }).pipe(Effect.scoped),
+  );
+});
+
+describe("Skills S1 inventory RPC authorization", () => {
+  it.effect(
+    "enforces orchestration:read on listInventory, dual scopes on readFile, and denies both on Team Host",
+    () =>
+      Effect.gen(function* () {
+        const listMethod = WS_METHODS.skillsListInventory;
+        const readMethod = WS_METHODS.skillsReadFile;
+        const group = WsRpcGroup.omit(
+          ...[...WsRpcGroup.requests.keys()].filter(
+            (
+              tag,
+            ): tag is Exclude<
+              keyof typeof RPC_REQUIRED_SCOPES,
+              typeof listMethod | typeof readMethod
+            > => tag !== listMethod && tag !== readMethod,
+          ),
+        );
+
+        const handled: Array<string> = [];
+        const makeClientFor = (
+          scopes: ReadonlyArray<typeof AuthOrchestrationReadScope | typeof AuthFilesystemReadScope>,
+          profile?: "viewer" | "trusted-operator",
+        ) =>
+          RpcTest.makeClient(group).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                group.toLayerHandler(listMethod, () =>
+                  Effect.sync(() => {
+                    handled.push(listMethod);
+                  }).pipe(
+                    Effect.andThen(
+                      Effect.fail(new SkillInventoryError({ reason: "target-unavailable" })),
+                    ),
+                  ),
+                ),
+                group.toLayerHandler(readMethod, () =>
+                  Effect.sync(() => {
+                    handled.push(readMethod);
+                  }).pipe(
+                    Effect.andThen(
+                      Effect.fail(new SkillInventoryError({ reason: "target-unavailable" })),
+                    ),
+                  ),
+                ),
+                RpcAuthorization.layer(
+                  scopes,
+                  undefined,
+                  profile === undefined ? undefined : { profile, isActive: Effect.succeed(true) },
+                ),
+              ),
+            ),
+          );
+
+        const listInput = { target: { kind: "environment" as const } };
+        const readInput = {
+          target: { kind: "environment" as const },
+          snapshotId: SkillSnapshotId.make("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+          copyId: SkillRowId.make("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        };
+
+        // Filesystem-only client is rejected before either handler runs.
+        const fsOnly = yield* makeClientFor([AuthFilesystemReadScope]);
+        expect(yield* fsOnly[listMethod](listInput).pipe(Effect.flip)).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthOrchestrationReadScope,
+        });
+        expect(yield* fsOnly[readMethod](readInput).pipe(Effect.flip)).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthOrchestrationReadScope,
+        });
+        expect(handled).toEqual([]);
+
+        // Narrow orchestration:read client reaches listInventory, but is rejected on readFile before handler runs.
+        const narrow = yield* makeClientFor([AuthOrchestrationReadScope]);
+        expect(yield* narrow[listMethod](listInput).pipe(Effect.flip)).toMatchObject({
+          _tag: "SkillInventoryError",
+          reason: "target-unavailable",
+        });
+        expect(yield* narrow[readMethod](readInput).pipe(Effect.flip)).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthFilesystemReadScope,
+        });
+        expect(handled).toEqual([listMethod]);
+        handled.length = 0;
+
+        // Full client reaches both handlers.
+        const full = yield* makeClientFor([AuthOrchestrationReadScope, AuthFilesystemReadScope]);
+        expect(yield* full[listMethod](listInput).pipe(Effect.flip)).toMatchObject({
+          _tag: "SkillInventoryError",
+        });
+        expect(yield* full[readMethod](readInput).pipe(Effect.flip)).toMatchObject({
+          _tag: "SkillInventoryError",
+        });
+        expect(handled).toEqual([listMethod, readMethod]);
+        handled.length = 0;
+
+        // Team Host viewer and trusted-operator are denied both methods before handlers run.
+        for (const profile of ["viewer", "trusted-operator"] as const) {
+          const teamClient = yield* makeClientFor(
+            [AuthOrchestrationReadScope, AuthFilesystemReadScope],
+            profile,
+          );
+          expect(yield* teamClient[listMethod](listInput).pipe(Effect.flip)).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+          });
+          expect(yield* teamClient[readMethod](readInput).pipe(Effect.flip)).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+          });
+        }
+        expect(handled).toEqual([]);
+
+        // Team Host ServerConfig omits skillInventory even when the host advertises it.
+        const hostEnv = {
+          environmentId: EnvironmentId.make("env:skills-team-host"),
+          label: "Host",
+          serverVersion: "0.0.0-test",
+          platform: { os: "darwin" as const, arch: "arm64" as const },
+          capabilities: {
+            repositoryIdentity: true,
+            skillInventory: true,
+          },
+        };
+        const auth = {
+          policy: "remote-reachable" as const,
+          bootstrapMethods: ["one-time-token" as const],
+          sessionMethods: ["bearer-access-token" as const],
+          sessionCookieName: "t3_session",
+        };
+        for (const profile of ["viewer", "trusted-operator"] as const) {
+          const cfg = teamHostServerConfig({
+            environment: hostEnv,
+            auth,
+            serverTime: "2026-11-30T12:00:00.000Z",
+            profile,
+          });
+          expect(cfg.environment.capabilities.skillInventory).toBeUndefined();
         }
       }).pipe(Effect.scoped),
   );

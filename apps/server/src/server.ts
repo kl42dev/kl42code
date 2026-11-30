@@ -235,6 +235,7 @@ import * as ResourceMonitorBinary from "./resourceTelemetry/ResourceMonitorBinar
 import * as ProcessGroupMetrics from "./resourceTelemetry/ProcessGroupMetrics.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as AntigravityUsage from "./provider/Drivers/AntigravityUsage.ts";
+import * as SkillInventory from "./provider/SkillInventory.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
@@ -943,11 +944,15 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer.pipe(
       Layer.provide(
-        Layer.merge(
+        Layer.mergeAll(
           ThreadToolsService.layer.pipe(
             Layer.provide(Layer.merge(ProjectionStoreV2.layer, McpCatalogEvidence.layer)),
           ),
           ThreadTaskStopService.layer,
+          // Share one server-wide queue and 16-entry inventory snapshot cache across WS connections.
+          SkillInventory.layer.pipe(
+            Layer.provide(Layer.merge(ProjectionStoreV2.layer, TaskFolderStore.layer)),
+          ),
         ),
       ),
     ),
