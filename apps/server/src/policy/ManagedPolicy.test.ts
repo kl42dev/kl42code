@@ -17,6 +17,7 @@ import { BUILT_IN_DRIVERS } from "../provider/builtInDrivers.ts";
 import * as ManagedPolicy from "./ManagedPolicy.ts";
 import {
   disallowedDriverReason,
+  knownDriverHasDefaultInstance,
   makeManagedProviders,
   providerHostEnvironment,
 } from "./managedProviders.ts";
@@ -487,6 +488,229 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
       );
     },
   );
+
+  it("reports which known drivers carry an implicit default instance", () => {
+    assert.isTrue(knownDriverHasDefaultInstance(ProviderDriverKind.make("codex")));
+    assert.isTrue(knownDriverHasDefaultInstance(ProviderDriverKind.make("claudeAgent")));
+    assert.isTrue(knownDriverHasDefaultInstance(ProviderDriverKind.make("omlx")));
+    assert.isFalse(knownDriverHasDefaultInstance(ProviderDriverKind.make("acpRegistry")));
+    assert.isFalse(knownDriverHasDefaultInstance(ProviderDriverKind.make("piDurable")));
+    assert.isFalse(knownDriverHasDefaultInstance(ProviderDriverKind.make("devReplay")));
+    assert.isFalse(knownDriverHasDefaultInstance(ProviderDriverKind.make("retired")));
+  });
+
+  it("resolves project harness pin policy locks and organization bounds", () => {
+    assert.isNull(
+      ManagedSettings.resolveProjectHarnessPinsLock({
+        lockedPaths: ["activePromptsEnabled"],
+        activePromptsEnabled: true,
+        organization: "Example",
+      }),
+    );
+    assert.deepEqual(
+      ManagedSettings.resolveProjectHarnessPinsLock({
+        lockedPaths: ["activePromptsEnabled", "defaultActivePromptSkills"],
+        activePromptsEnabled: false,
+        organization: "Example",
+      }),
+      { path: "activePromptsEnabled", organization: "Example" },
+    );
+    assert.deepEqual(
+      ManagedSettings.resolveProjectHarnessPinsLock({
+        lockedPaths: ["defaultActivePromptSkills"],
+        activePromptsEnabled: true,
+        organization: "   ",
+      }),
+      { path: "defaultActivePromptSkills" },
+    );
+    assert.deepEqual(
+      ManagedSettings.resolveProjectHarnessPinsLock({
+        lockedPaths: ["defaultActivePromptSkills"],
+        activePromptsEnabled: true,
+        organization: "a".repeat(257),
+      }),
+      { path: "defaultActivePromptSkills" },
+    );
+    assert.deepEqual(
+      ManagedSettings.resolveProjectHarnessPinsLock({
+        lockedPaths: ["defaultActivePromptSkills"],
+        activePromptsEnabled: true,
+        organization: "a".repeat(256),
+      }),
+      { path: "defaultActivePromptSkills", organization: "a".repeat(256) },
+    );
+  });
+
+  it.each([
+    {
+      name: "activePromptsEnabled locked false",
+      settings: { activePromptsEnabled: { value: false, locked: true } },
+      expectedLockPath: "activePromptsEnabled" as const,
+    },
+    {
+      name: "both activePromptsEnabled false and defaultActivePromptSkills locked",
+      settings: {
+        activePromptsEnabled: { value: false, locked: true },
+        defaultActivePromptSkills: { value: ["corp"], locked: true },
+      },
+      expectedLockPath: "activePromptsEnabled" as const,
+    },
+    {
+      name: "defaultActivePromptSkills locked",
+      settings: { defaultActivePromptSkills: { value: ["corp"], locked: true } },
+      expectedLockPath: "defaultActivePromptSkills" as const,
+    },
+  ])(
+    "suppresses project harness pins in effective settings and vets pin writes when $name",
+    ({ settings, expectedLockPath }) => {
+      const configured = ManagedSettings.makeManagedSettings(settings);
+      if (configured._tag !== "Valid") throw new Error(configured.reason);
+      const managed = configured.settings;
+      const onlyPinsProject = ProjectId.make("project-only-pins");
+      const mixedProject = ProjectId.make("project-mixed");
+      const codex = ProviderDriverKind.make("codex");
+      const omlx = ProviderDriverKind.make("omlx");
+      const current = {
+        ...DEFAULT_SERVER_SETTINGS,
+        projectSettingsOverrides: {
+          [onlyPinsProject]: {
+            activePromptSkillsByDriver: { [codex]: ["review"] },
+          },
+          [mixedProject]: {
+            defaultAutoPull: true,
+            defaultActivePromptSkills: ["user-pin"],
+            activePromptSkillsByDriver: { [codex]: ["review"], [omlx]: [] },
+          },
+        },
+      };
+
+      const effective = managed.applyLocks(current);
+      assert.isUndefined(effective.projectSettingsOverrides[onlyPinsProject]);
+      assert.isUndefined(
+        effective.projectSettingsOverrides[mixedProject]?.activePromptSkillsByDriver,
+      );
+      assert.equal(effective.projectSettingsOverrides[mixedProject]?.defaultAutoPull, true);
+
+      // Non-null write including a same-value resend is refused under either lock.
+      assert.deepEqual(
+        managed.vetWrite(
+          current,
+          current,
+          {},
+          {
+            kind: "project-harness-pins",
+            projectId: mixedProject,
+            driver: codex,
+            clearing: false,
+          },
+        ),
+        { _tag: "Locked", path: expectedLockPath },
+      );
+
+      // Exact clear survives lock restoration and removes only that driver key.
+      const clearedOne = {
+        ...current,
+        projectSettingsOverrides: {
+          ...current.projectSettingsOverrides,
+          [mixedProject]: {
+            defaultAutoPull: true,
+            defaultActivePromptSkills: ["user-pin"],
+            activePromptSkillsByDriver: { [omlx]: [] },
+          },
+        },
+      };
+      const vettedClearOne = managed.vetWrite(
+        current,
+        clearedOne,
+        {},
+        {
+          kind: "project-harness-pins",
+          projectId: mixedProject,
+          driver: codex,
+          clearing: true,
+        },
+      );
+      assert.equal(vettedClearOne._tag, "Allowed");
+      if (vettedClearOne._tag !== "Allowed") return;
+      assert.deepEqual(vettedClearOne.settings.projectSettingsOverrides[mixedProject], {
+        defaultAutoPull: true,
+        defaultActivePromptSkills: ["user-pin"],
+        activePromptSkillsByDriver: { [omlx]: [] },
+      });
+
+      const clearedOnly = {
+        ...current,
+        projectSettingsOverrides: {
+          [mixedProject]: current.projectSettingsOverrides[mixedProject]!,
+        },
+      };
+      const vettedClearOnly = managed.vetWrite(
+        current,
+        clearedOnly,
+        {},
+        {
+          kind: "project-harness-pins",
+          projectId: onlyPinsProject,
+          driver: codex,
+          clearing: true,
+        },
+      );
+      assert.equal(vettedClearOnly._tag, "Allowed");
+      if (vettedClearOnly._tag !== "Allowed") return;
+      assert.isUndefined(vettedClearOnly.settings.projectSettingsOverrides[onlyPinsProject]);
+
+      // Generic vetoes on top-level and project defaults stay enforced.
+      const genericPatch =
+        expectedLockPath === "activePromptsEnabled"
+          ? { activePromptsEnabled: true }
+          : {
+              projectSettingsOverrides: {
+                [mixedProject]: { defaultActivePromptSkills: ["other"] },
+              },
+            };
+      assert.deepEqual(managed.vetWrite(current, current, genericPatch), {
+        _tag: "Locked",
+        path: expectedLockPath,
+      });
+    },
+  );
+
+  it("keeps project harness pins visible when activePromptsEnabled is locked true or defaults are unlocked", () => {
+    const projectId = ProjectId.make("project-visible");
+    const codex = ProviderDriverKind.make("codex");
+    const current = {
+      ...DEFAULT_SERVER_SETTINGS,
+      projectSettingsOverrides: {
+        [projectId]: { activePromptSkillsByDriver: { [codex]: ["review"] } },
+      },
+    };
+    for (const settings of [
+      { activePromptsEnabled: { value: true, locked: true } },
+      { defaultActivePromptSkills: { value: ["corp"], locked: false } },
+    ]) {
+      const configured = ManagedSettings.makeManagedSettings(settings);
+      if (configured._tag !== "Valid") throw new Error(configured.reason);
+      assert.deepEqual(
+        configured.settings.applyLocks(current).projectSettingsOverrides[projectId]
+          ?.activePromptSkillsByDriver,
+        { [codex]: ["review"] },
+      );
+      assert.equal(
+        configured.settings.vetWrite(
+          current,
+          current,
+          {},
+          {
+            kind: "project-harness-pins",
+            projectId,
+            driver: codex,
+            clearing: false,
+          },
+        )._tag,
+        "Allowed",
+      );
+    }
+  });
 
   it.effect("refuses provider limits it cannot enforce", () =>
     Effect.gen(function* () {
