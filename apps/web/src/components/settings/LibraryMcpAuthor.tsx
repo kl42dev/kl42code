@@ -97,7 +97,7 @@ export function LibraryMcpAuthor(props: {
         return gt("Each header name must be unique (case-insensitive).");
       case "invalid-secret-name":
         return gt(
-          "Enter a portable secret slot name (letters, numbers, dots, underscores, or hyphens), not a secret value.",
+          "Enter a secret slot name, not a secret value: capital letters, numbers, and underscores, starting with a letter (e.g. API_TOKEN).",
         );
       case "invalid-command":
         return gt(

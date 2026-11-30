@@ -10244,7 +10244,7 @@
   "6397239332c091af": "At most 8 secret header rows are allowed.",
   "6a2397970878d4d4": "Header name is invalid or reserved (transport headers such as host, cookie, content-type, proxy-*, sec-*, and mcp-* are disallowed).",
   "075745f5063f2413": "Each header name must be unique (case-insensitive).",
-  "b2150031d60cfbce": "Enter a portable secret slot name (letters, numbers, dots, underscores, or hyphens), not a secret value.",
+  "2a851cc778d899af": "Enter a secret slot name, not a secret value: capital letters, numbers, and underscores, starting with a letter (e.g. API_TOKEN).",
   "7571bcea02550b87": "Command must be a bare executable name without slashes or spaces (up to 128 characters).",
   "169b255a9a28adcb": "At most 64 arguments are allowed.",
   "0440db8b9c830845": "Arguments cannot exceed 1,024 UTF-8 bytes or contain control characters or template expressions.",
