@@ -1011,7 +1011,20 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         }
 
         // Fresh default settings: codex and claudeAgent are eligible without persisted rows; omlx and devReplay are not.
-        yield* service.updateSettings({ activePromptsEnabled: true });
+        const generatorId = ProviderInstanceId.make("rescue-generator");
+        const generatorSelection = { instanceId: generatorId, model: "fixture-summary" };
+        const generatorConfig = {
+          kind: "openaiCompatible",
+          baseUrl: "https://generator.example.invalid/v1",
+          enabled: true,
+        } as const;
+        yield* service.updateSettings({
+          activePromptsEnabled: true,
+          textGenerationModelSelection: generatorSelection,
+          textGenerators: { [generatorId]: generatorConfig },
+        });
+        const beforePins = yield* service.readConfiguredRescueGenerator!({ projectId });
+        assert.deepInclude(beforePins, { type: "configured", selection: generatorSelection });
         assert.deepEqual(yield* service.getProjectHarnessPins({ projectId }), {
           projectId,
           entries: [],
@@ -1043,6 +1056,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             effectiveOverride: ["Review", "review", "Review"],
           },
         );
+        assert.deepEqual(yield* service.readConfiguredRescueGenerator!({ projectId }), beforePins);
         for (const unsupported of ["omlx", "devReplay", "acpRegistry", "retired-harness"]) {
           assert.deepEqual(
             yield* service
