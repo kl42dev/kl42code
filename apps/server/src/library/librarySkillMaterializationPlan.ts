@@ -96,6 +96,14 @@ const SHA256_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const compareCodeUnits = (left: string, right: string) =>
   left < right ? -1 : left > right ? 1 : 0;
 
+export function digestSkillFileDescriptors(
+  files: ReadonlyArray<
+    readonly [path: string, sha256: LibraryContentDigest, size: number, executable: boolean]
+  >,
+): LibraryContentDigest {
+  return sha256Digest(JSON.stringify(files.toSorted((a, b) => compareCodeUnits(a[0], b[0]))));
+}
+
 const foldPath = (value: string) => value.normalize("NFKC").toLowerCase();
 
 const fail = (
@@ -318,13 +326,14 @@ export function planSkillMaterialization(input: {
     return fail("unsupported-layout", "SKILL.md contains disallowed embedded hooks.");
   }
 
-  const tuples = selected.map(({ relativePath, descriptor }) => [
-    relativePath,
-    descriptor.sha256,
-    descriptor.size,
-    descriptor.executable,
-  ]);
-  const treeDigest = sha256Digest(JSON.stringify(tuples));
+  const treeDigest = digestSkillFileDescriptors(
+    selected.map(({ relativePath, descriptor }) => [
+      relativePath,
+      descriptor.sha256,
+      descriptor.size,
+      descriptor.executable,
+    ]),
+  );
 
   return {
     ok: true,

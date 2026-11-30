@@ -1,0 +1,161 @@
+import type { LibraryContentDigest } from "@t3tools/contracts/library";
+import * as Schema from "effect/Schema";
+
+import { sha256Digest } from "../library/libraryRevision.ts";
+import {
+  digestSkillFileDescriptors,
+  SKILL_MATERIALIZATION_LIMITS,
+} from "../library/librarySkillMaterializationPlan.ts";
+import type { SkillTreeNative, SkillTreeStat } from "./skillTreeNative.ts";
+
+export class SkillTreeObservationError extends Schema.TaggedError<
+  SkillTreeObservationError,
+  { readonly brand: unique symbol }
+>()("SkillTreeObservationError", {
+  reason: Schema.Literals(["changed", "cross-device", "unsupported-entry", "limit"]),
+}) {
+  override get message(): string {
+    return `Could not observe the skill tree (${this.reason}).`;
+  }
+}
+
+export type SkillTreeIdentity = Pick<SkillTreeStat, "dev" | "ino">;
+type TreeEntry =
+  | (SkillTreeStat & { readonly path: string; readonly kind: "directory"; readonly sha256: null })
+  | (SkillTreeStat & {
+      readonly path: string;
+      readonly kind: "file";
+      readonly sha256: LibraryContentDigest;
+    });
+
+export type SkillTreeImage = {
+  readonly kind: "tree";
+  readonly identity: SkillTreeIdentity;
+  readonly digest: LibraryContentDigest;
+  readonly descriptorDigest: LibraryContentDigest;
+  readonly entries: ReadonlyArray<TreeEntry>;
+};
+
+const limits = SKILL_MATERIALIZATION_LIMITS;
+const maxEntries = limits.maxFiles * (limits.maxDepth + 1);
+export const sameIdentity = (left: SkillTreeIdentity, right: SkillTreeIdentity) =>
+  left.dev === right.dev && left.ino === right.ino;
+export const sameStat = (left: SkillTreeStat, right: SkillTreeStat | null): boolean =>
+  right !== null &&
+  sameIdentity(left, right) &&
+  left.kind === right.kind &&
+  left.mode === right.mode &&
+  left.size === right.size &&
+  left.nlink === right.nlink &&
+  left.mtime === right.mtime &&
+  left.ctime === right.ctime;
+
+export function holdDescriptor(native: SkillTreeNative, fd: number, scope: DisposableStack) {
+  scope.defer(() => native.close(fd));
+  return fd;
+}
+
+export function observeSkillTree(
+  native: SkillTreeNative,
+  parent: number,
+  leaf: string,
+  device: bigint,
+  afterRead?: (fd: number) => void,
+): SkillTreeImage {
+  const entries: TreeEntry[] = [];
+  let files = 0;
+  let total = 0;
+
+  function walk(dir: number, name: string, path: string, depth: number) {
+    const observed = native.statAt(dir, name);
+    if (observed === null) throw new SkillTreeObservationError({ reason: "changed" });
+    if (observed.dev !== device) throw new SkillTreeObservationError({ reason: "cross-device" });
+    if (entries.length > maxEntries) throw new SkillTreeObservationError({ reason: "limit" });
+    if (
+      name.toLowerCase() === ".git" ||
+      (observed.kind !== "directory" && observed.kind !== "file")
+    ) {
+      throw new SkillTreeObservationError({ reason: "unsupported-entry" });
+    }
+
+    using scope = new DisposableStack();
+    const fd = holdDescriptor(
+      native,
+      observed.kind === "directory" ? native.openDirectory(dir, name) : native.openFile(dir, name),
+      scope,
+    );
+    if (!sameStat(observed, native.stat(fd))) {
+      throw new SkillTreeObservationError({ reason: "changed" });
+    }
+    if (observed.kind === "directory") {
+      if (depth > limits.maxDepth) throw new SkillTreeObservationError({ reason: "limit" });
+      entries.push({ ...observed, path, kind: "directory", sha256: null });
+      for (const child of native.names(fd)) {
+        walk(fd, child, path === "" ? child : `${path}/${child}`, depth + 1);
+      }
+    } else {
+      if (path === "" || observed.nlink !== 1) {
+        throw new SkillTreeObservationError({ reason: "unsupported-entry" });
+      }
+      const size = Number(observed.size);
+      files++;
+      total += size;
+      if (
+        size < 0 ||
+        size > limits.maxFileBytes ||
+        files > limits.maxFiles ||
+        total > limits.maxTotalBytes
+      ) {
+        throw new SkillTreeObservationError({ reason: "limit" });
+      }
+      const bytes = Buffer.allocUnsafe(size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const read = native.read(fd, bytes.subarray(offset));
+        if (read === 0) break;
+        offset += read;
+      }
+      if (offset !== size) throw new SkillTreeObservationError({ reason: "changed" });
+      entries.push({
+        ...observed,
+        path,
+        kind: "file",
+        sha256: sha256Digest(bytes.subarray(0, size)),
+      });
+    }
+    afterRead?.(fd);
+    if (!sameStat(observed, native.stat(fd)) || !sameStat(observed, native.statAt(dir, name))) {
+      throw new SkillTreeObservationError({ reason: "changed" });
+    }
+  }
+
+  walk(parent, leaf, "", 0);
+  entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const { dev, ino } = entries[0]!;
+  return {
+    kind: "tree",
+    identity: { dev, ino },
+    digest: sha256Digest(
+      JSON.stringify(
+        entries.map((entry) => [
+          entry.path,
+          entry.kind,
+          entry.dev.toString(),
+          entry.ino.toString(),
+          entry.mode,
+          entry.size.toString(),
+          entry.sha256,
+          entry.nlink,
+        ]),
+      ),
+    ),
+    descriptorDigest: digestSkillFileDescriptors(
+      entries.flatMap((entry) =>
+        entry.kind === "file"
+          ? [[entry.path, entry.sha256, Number(entry.size), (entry.mode & 0o111) !== 0] as const]
+          : [],
+      ),
+    ),
+    entries,
+  };
+}
