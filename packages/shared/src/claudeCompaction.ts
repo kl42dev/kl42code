@@ -1,3 +1,14 @@
+import {
+  ProviderDriverKind,
+  resolveContextPoint,
+  type ContextPolicyAttachment,
+  type ContextPolicySnapshot,
+  type OrchestrationV2ProviderThread,
+} from "@t3tools/contracts";
+import * as Equal from "effect/Equal";
+
+import { modelSelectionsEqual } from "./model.ts";
+
 /** Adapter and client match these dialog strings; reword them only here. */
 export const CLAUDE_RESUME_COMPACTION_NEVER_ANSWER = "Don't ask again";
 export const CLAUDE_RESUME_COMPACTION_COMPACT_ANSWER = "Compact and continue";
@@ -44,3 +55,64 @@ export function claudeResumeCompactionAge(questionAnswer: {
  * idleCompaction default of 200K.
  */
 export const COMPACTION_SUGGESTION_MIN_TOKENS = 200_000;
+
+const CLAUDE_DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
+
+function matchesClaudeContextPolicyAttachment(
+  attachment: ContextPolicyAttachment,
+  providerThread: Pick<
+    OrchestrationV2ProviderThread,
+    "id" | "providerSessionId" | "nativeThreadRef" | "status"
+  >,
+): boolean {
+  return (
+    attachment.providerThreadId === providerThread.id &&
+    attachment.providerSessionId === providerThread.providerSessionId &&
+    attachment.nativeThreadId === providerThread.nativeThreadRef?.nativeId &&
+    providerThread.status !== "error" &&
+    providerThread.status !== "closed" &&
+    providerThread.status !== "archived"
+  );
+}
+
+/**
+ * Whether committed context policy suppresses Claude's legacy idle compaction paths.
+ * Committed Off always suppresses for `claudeAgent` (excluding oMLX). A threshold
+ * suppresses only when a caller proves a matching live applied binding (`liveGeneration`).
+ */
+export function suppressesClaudeLegacyIdleCompaction(input: {
+  readonly driver: ProviderDriverKind;
+  readonly desired: Pick<ContextPolicySnapshot, "policy" | "key" | "threadRevision" | "basis">;
+  readonly providerThread?: Pick<
+    OrchestrationV2ProviderThread,
+    | "id"
+    | "driver"
+    | "providerInstanceId"
+    | "providerSessionId"
+    | "nativeThreadRef"
+    | "status"
+    | "contextPolicyBinding"
+  >;
+  readonly liveGeneration?: string;
+}): boolean {
+  if (input.driver !== CLAUDE_DRIVER_KIND) return false;
+  const { policy, key, threadRevision, basis } = input.desired;
+  if (policy?.mode === "off") return true;
+  const thread = input.providerThread;
+  const binding = thread?.contextPolicyBinding;
+  return (
+    policy?.mode === "threshold" &&
+    thread?.driver === CLAUDE_DRIVER_KIND &&
+    thread.providerInstanceId === basis.modelSelection.instanceId &&
+    binding?.result.status === "applied" &&
+    binding.result.target.mode === "threshold" &&
+    binding.attachment.generation === input.liveGeneration &&
+    matchesClaudeContextPolicyAttachment(binding.attachment, thread) &&
+    Equal.equals(binding.key, key) &&
+    binding.threadRevision === threadRevision &&
+    modelSelectionsEqual(binding.basis.modelSelection, basis.modelSelection) &&
+    basis.windowTokens !== undefined &&
+    binding.basis.windowTokens === basis.windowTokens &&
+    binding.result.target.atTokens === resolveContextPoint(policy.at, basis.windowTokens)
+  );
+}
