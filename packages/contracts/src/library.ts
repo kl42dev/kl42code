@@ -517,7 +517,7 @@ const PERCENT_HEX_PATTERN = /^[0-9A-Fa-f]{2}$/;
 const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_CANONICAL_PATTERN =
   /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$/;
-const RAW_PORT_PATTERN = /^[0-9]{1,5}$/;
+const RAW_PORT_PATTERN = /^[0-9]+$/;
 const MAX_UNAMBIGUOUS_JSON_DEPTH = 32;
 
 const compareLibraryCodeUnits = (left: string, right: string) =>

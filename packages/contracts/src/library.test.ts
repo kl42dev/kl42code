@@ -311,6 +311,28 @@ describe("validateBrokerMcpHttpUrl", () => {
     { name: "http scheme", raw: "http://mcp.example.com/", expected: null },
     { name: "empty authority triple slash", raw: "https:///example.test/mcp", expected: null },
     { name: "empty port after colon", raw: "https://example.test:/mcp", expected: null },
+    {
+      name: "zero-padded custom port",
+      raw: "https://mcp.example.test:0008443/mcp",
+      expected: "https://mcp.example.test:8443/mcp",
+    },
+    {
+      name: "zero-padded default port",
+      raw: "https://mcp.example.test:00443/mcp",
+      expected: "https://mcp.example.test/mcp",
+    },
+    {
+      name: "zero-padded IPv6 custom port",
+      raw: "https://[::1]:009443/mcp",
+      expected: "https://[::1]:9443/mcp",
+    },
+    { name: "port above the range", raw: "https://mcp.example.test:65536/mcp", expected: null },
+    {
+      name: "zero-padded port above the range",
+      raw: "https://mcp.example.test:0065536/mcp",
+      expected: null,
+    },
+    { name: "port zero", raw: "https://mcp.example.test:000/mcp", expected: null },
     { name: "empty IPv6 port after colon", raw: "https://[::1]:/mcp", expected: null },
     {
       name: "trailing newline control character",

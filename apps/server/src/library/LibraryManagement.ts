@@ -181,17 +181,22 @@ const make = Effect.gen(function* () {
     if (!hasMcp) {
       return { summary, components: revision.components };
     }
-    const opened = yield* library.openRevision(input);
-    const mcpDefinitions = yield* describeRevisionMcpDefinitions({
-      revision: opened.revision,
-      readDefinitionBytes: (file) =>
-        opened.readFile(file.path).pipe(
-          Effect.catchTags({
-            LibraryRevisionFileNotFoundError: () => Effect.succeed(null),
-            LibraryRevisionCorruptError: () => Effect.succeed(null),
-          }),
-        ),
-    });
+    // The label is optional metadata of a revision that already verified, so its read never fails the view.
+    const mcpDefinitions = yield* library.openRevision(input).pipe(
+      Effect.flatMap((opened) =>
+        describeRevisionMcpDefinitions({
+          revision: opened.revision,
+          readDefinitionBytes: (file) =>
+            opened.readFile(file.path).pipe(
+              Effect.catchTags({
+                LibraryRevisionFileNotFoundError: () => Effect.succeed(null),
+                LibraryRevisionCorruptError: () => Effect.succeed(null),
+              }),
+            ),
+        }),
+      ),
+      Effect.orElseSucceed(() => undefined),
+    );
     return {
       summary,
       components: revision.components,

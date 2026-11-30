@@ -28,6 +28,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
 import * as LibraryManagement from "./LibraryManagement.ts";
 import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
+import { LibraryStorageError } from "./libraryErrors.ts";
 
 const project = ProjectId.make("synthetic-project");
 const other = ProjectId.make("other-project");
@@ -772,6 +773,66 @@ describe("LibraryManagement", () => {
         });
         expect(yield* service.list()).toHaveLength(1);
       }).pipe(Effect.provide(Layer.merge(layer, RpcSerialization.layerJson)), Effect.scoped),
+  );
+
+  it.effect("keeps an import and a revision read when the MCP label cannot be read", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "library-label-read-" }),
+      );
+      yield* fs.writeFileString(
+        path.join(root, "t3-package.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          packageId: "acme.label-read",
+          components: [{ id: "tool", kind: "mcp-server", path: "t3-mcp.json" }],
+        }),
+      );
+      yield* fs.writeFileString(
+        path.join(root, "t3-mcp.json"),
+        JSON.stringify({ command: "fixture-command" }),
+      );
+      const unreadableLabels = Layer.fresh(LibraryManagement.layer).pipe(
+        Layer.provide(
+          Layer.merge(
+            projects,
+            Layer.succeed(PackageLibrary.PackageLibrary, {
+              ...library,
+              openRevision: (input) =>
+                library.openRevision(input).pipe(
+                  Effect.map((opened) => ({
+                    ...opened,
+                    readFile: (file: string) =>
+                      Effect.fail(
+                        new LibraryStorageError({
+                          operation: "read",
+                          path: file,
+                          cause: new Error("synthetic read failure"),
+                        }),
+                      ),
+                  })),
+                ),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* LibraryManagement.LibraryManagement;
+        const inspected = yield* service.inspect({ sourcePath: root });
+        const imported = yield* service.import({
+          sourcePath: root,
+          expectedRevisionId: inspected.summary.revisionId,
+        });
+        expect(imported.summary.revisionId).toBe(inspected.summary.revisionId);
+        expect(imported.mcpDefinitions).toBeUndefined();
+        const read = yield* service.readRevision(imported.summary);
+        expect(read.components.map(({ id }) => id)).toEqual(["tool"]);
+        expect(read.mcpDefinitions).toBeUndefined();
+      }).pipe(Effect.provide(unreadableLabels));
+    }).pipe(Effect.provide(layer), Effect.scoped),
   );
 
   it.effect(
