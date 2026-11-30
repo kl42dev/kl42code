@@ -1055,7 +1055,7 @@ describe("Skills WP4 fix round", () => {
       Effect.gen(function* () {
         let reads = 0;
         const next = Promise.withResolvers<Response>();
-        const later = Promise.withResolvers<Promise<WsConnectListMyTeamsResponse | null>>();
+        const later = Promise.withResolvers<WsConnectListMyTeamsResponse | null>();
         const { registry, workflow } = yield* harness({
           ...readyRoutes,
           "GET /v1/registry": () => json(200, { ...capabilities, teamScopes: true }),
