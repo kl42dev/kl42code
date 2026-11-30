@@ -72,7 +72,6 @@ export function createSkillsActions(
   let panel: ActionPanel | null = null;
   let active: ActionPanel | null = null;
   let standalone: AbortController | undefined;
-  let write: AbortController | undefined;
   let busy = false;
   let tools: ActionPanel | null = null;
   let seedTools = read().context.packageTools === true;
@@ -83,7 +82,6 @@ export function createSkillsActions(
     if (id === undefined) standalone?.abort();
     const p = panel;
     if (id !== undefined && !p?.owners.includes(id)) return;
-    write?.abort();
     if (!p) return;
     panel = null;
     p.controller.abort();
@@ -152,7 +150,8 @@ export function createSkillsActions(
     busy = true;
     active = mode === "relay" ? owner : null;
     const signal = (owner?.controller ?? (standalone = new AbortController())).signal;
-    const receipt = mode === "write" ? (write = new AbortController()).signal : signal;
+    // Dispatched writes settle independently of detail and surface navigation.
+    const receipt = mode === "write" ? new AbortController().signal : signal;
     changed();
     try {
       if (signal.aborted || !allowed()) return stale;
@@ -160,7 +159,6 @@ export function createSkillsActions(
     } catch (error) {
       return receipt.aborted && mode !== "relay" ? stale : { ok: false, error: failure(error) };
     } finally {
-      write = undefined;
       busy = false;
       active = null;
       standalone = undefined;
@@ -773,8 +771,6 @@ export function createSkillsActions(
     },
     suspend() {
       standalone?.abort();
-      // An already dispatched write has its own receipt signal.
-      write = undefined;
       if (!panel) return;
       panel.stop?.();
       delete panel.stop;

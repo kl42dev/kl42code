@@ -3962,3 +3962,159 @@ describe("Skills suspension review", () => {
     }
   });
 });
+
+describe("Skills contracts state review", () => {
+  const instanceId = ProviderInstanceId.make("codex");
+  const projectB = ProjectId.make("project-b");
+  const projectHeld = {
+    ...held,
+    projects: [
+      ...held.projects,
+      { environmentId: host, projectId: projectB, workspaceRoot: "/other-root" },
+    ],
+  };
+  const draft = { instanceId, scope: "project", name: "fresh", body: "# Fresh" } as const;
+  const twoRowPage = decodePage({
+    ...first,
+    rows: [
+      ...first.rows,
+      { ...first.rows[0]!, copyId: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", name: "Second copy" },
+    ],
+  });
+  const preview = {
+    projectId: project,
+    baseGeneration: 7,
+    changes: [],
+    conflicts: [],
+    blockedMcp: [],
+    locked: [],
+  };
+
+  const writes = [
+    [
+      "writeActivePromptSkill",
+      { filePath: "/worktree/SKILL.md", body: "edited", revision: "rev-2" },
+      "saved",
+    ],
+    [
+      "deleteActivePromptSkill",
+      { deleted: true, remaining: "none", filePath: "/worktree/SKILL.md" },
+      "deleted",
+    ],
+    [
+      "createActivePromptSkill",
+      { name: "fresh", discovered: true, filePath: "/worktree/.agents/skills/fresh/SKILL.md" },
+      "created",
+    ],
+    [
+      "setProjectHarnessPins",
+      { projectId: project, driver, configuredOverride: ["after"], effectiveOverride: ["after"] },
+      null,
+    ],
+    ["commitSelection", { ...localSelection, generation: 8 }, null],
+    ["writeCheckoutLock", { ...checkoutPin, status: "valid", lockGeneration: 2 }, null],
+  ] as const;
+
+  it.each(
+    writes.flatMap((write) =>
+      (["close", "replace", "tab", "context", "hide"] as const).map(
+        (exit) => [write[0], exit, write[1], write[2]] as const,
+      ),
+    ),
+  )("F1 settles %s after %s", async (command, exit, reply, receiptKind) => {
+    const entered = Promise.withResolvers<AbortSignal>();
+    const pending = Promise.withResolvers<unknown>();
+    using h = setupSuspend({
+      held: projectHeld,
+      capabilities: { providers: [creatableProvider("codex")] },
+      replies: {
+        listSkillInventory: fake(twoRowPage),
+        readSkillInventoryFile: ({ input }) =>
+          Effect.succeed({ ...inventory.found, copyId: (input as { copyId: string }).copyId }),
+        previewSelection: fake(preview),
+        [command]: () =>
+          Effect.promise((signal) => {
+            entered.resolve(signal);
+            return pending.promise;
+          }),
+      },
+    });
+    const { adapter } = h;
+    h.open();
+    const { rows } = await h.when((snapshot) => snapshot.rows.length === 2);
+    const start = () => {
+      const { target } = adapter.getSnapshot();
+      switch (command) {
+        case "writeActivePromptSkill":
+          return adapter.saveFile("edited", target.id);
+        case "deleteActivePromptSkill":
+          return adapter.deleteFile();
+        case "createActivePromptSkill":
+          return adapter.createSkill(draft, false, target.id);
+        case "setProjectHarnessPins":
+          return adapter.setPins(["after"]);
+        case "commitSelection":
+          return adapter.commitSelection(target.id);
+        case "writeCheckoutLock":
+          return adapter.writeLock();
+      }
+    };
+    if (command === "writeActivePromptSkill" || command === "deleteActivePromptSkill") {
+      adapter.openDetail(rows[0]!.ref);
+      await h.when(({ detail }) => detail?.kind === "inventory");
+    } else if (command === "setProjectHarnessPins") {
+      await adapter.openPins("driver", driver);
+    } else if (command === "commitSelection") {
+      adapter.setTab("library");
+      adapter.openDetail(
+        (await h.when((snapshot) => snapshot.rows[0]?.ref.kind === "local")).rows[0]!.ref,
+      );
+      await h.when(({ detail }) => detail?.kind === "local");
+      await expect(adapter.previewSelectionIntent("whole")).resolves.toMatchObject({ ok: true });
+    } else if (command === "writeCheckoutLock") {
+      adapter.openLocalTools();
+      await adapter.openCheckout(true);
+    }
+    const { target } = adapter.getSnapshot();
+    const result = start();
+    const signal = await entered.promise;
+    switch (exit) {
+      case "close":
+        adapter.closeDetail();
+        break;
+      case "replace":
+        adapter.openDetail(
+          command === "commitSelection" ? adapter.getSnapshot().rows[0]!.ref : rows[1]!.ref,
+        );
+        break;
+      case "tab":
+        adapter.setTab("environment");
+        break;
+      case "context":
+        adapter.setContext({ ...context, environmentId: linked });
+        break;
+      case "hide":
+        h.close();
+        break;
+    }
+    pending.resolve(reply);
+    expect(signal.aborted).toBe(false);
+    await expect(result).resolves.toMatchObject({ ok: true });
+    expect(h.names().filter((name) => name === command)).toHaveLength(1);
+    expect(adapter.getSnapshot().fileReceipt).toEqual(
+      receiptKind === "saved"
+        ? { kind: "saved", target: target.id }
+        : receiptKind === "deleted"
+          ? { kind: "deleted", target: target.id, pin: { kind: "not-pinned" } }
+          : receiptKind === "created"
+            ? {
+                kind: "created",
+                target: target.id,
+                pin: { kind: "not-attempted", reason: "not-requested" },
+                name: "fresh",
+                discovered: true,
+              }
+            : null,
+    );
+  });
+});

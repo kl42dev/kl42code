@@ -584,29 +584,38 @@ describe("Skills manager QA-2 regressions", () => {
     expect(settingsWritesToB).toEqual([]);
   });
 
-  it.each(["close detail", "hide"] as const)("aborts a panel-free creation on %s", async (exit) => {
-    const started = Promise.withResolvers<AbortSignal>();
-    using h = makeHarness({
-      replies: {
-        createActivePromptSkill: () =>
-          Effect.promise((signal) => {
-            started.resolve(signal);
-            return new Promise<never>(() => {});
-          }),
-      },
-    });
-    h.adapter.setVisible(true);
-    const result = h.adapter.createSkill(
-      { instanceId: codexProvider.instanceId, scope: "user", name: "Skill", body: "Body" },
-      true,
-    );
-    const signal = await started.promise;
-    if (exit === "hide") h.adapter.setVisible(false);
-    else h.adapter.closeDetail();
-    expect(signal.aborted).toBe(true);
-    await expect(result).resolves.toEqual({ ok: false, error: "stale" });
-    expect(h.adapter.getSnapshot().busy).toBe(false);
-  });
+  it.each(["close detail", "hide"] as const)(
+    "settles a dispatched panel-free creation after %s without pinning",
+    async (exit) => {
+      const started = Promise.withResolvers<AbortSignal>();
+      const finished = Promise.withResolvers<unknown>();
+      using h = makeHarness({
+        replies: {
+          createActivePromptSkill: () =>
+            Effect.promise((signal) => {
+              started.resolve(signal);
+              return finished.promise;
+            }),
+        },
+      });
+      h.adapter.setVisible(true);
+      const result = h.adapter.createSkill(
+        { instanceId: codexProvider.instanceId, scope: "user", name: "Skill", body: "Body" },
+        true,
+      );
+      const signal = await started.promise;
+      if (exit === "hide") h.adapter.setVisible(false);
+      else h.adapter.closeDetail();
+      finished.resolve({ name: "skill", filePath: "/u/skill/SKILL.md", discovered: true });
+      expect(signal.aborted).toBe(false);
+      await expect(result).resolves.toEqual({
+        ok: true,
+        value: { name: "skill", discovered: true, pinned: false, pinError: "stale" },
+      });
+      expect(h.counts.some(({ name }) => name === "setActivePrompts")).toBe(false);
+      expect(h.adapter.getSnapshot().busy).toBe(false);
+    },
+  );
 
   it("preserves a completed disk creation when the context changes before pinning", async () => {
     using h = makeHarness({
