@@ -1,0 +1,50 @@
+import { sha256 } from "@noble/hashes/sha2";
+import { bytesToHex } from "@noble/hashes/utils";
+import {
+  LIBRARY_PACKAGE_MANIFEST_FILE,
+  LibraryPackageManifest,
+  checkLibraryManifestComponents,
+  type LibraryPackageId,
+  type LibraryRevisionFile,
+} from "@t3tools/contracts/library";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+
+const decodeManifest = Schema.decodeUnknownOption(LibraryPackageManifest, {
+  onExcessProperty: "error",
+});
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+
+export function readVerifiedLibrarySkillManifest(input: {
+  readonly packageId: LibraryPackageId;
+  readonly descriptor: LibraryRevisionFile | undefined;
+  readonly bytes: Uint8Array | undefined;
+  readonly paths: readonly string[];
+}): Result.Result<LibraryPackageManifest, "manifest-missing" | "manifest-invalid"> {
+  const { packageId, descriptor, bytes, paths } = input;
+  if (descriptor === undefined) return Result.fail("manifest-missing");
+  if (descriptor.path !== LIBRARY_PACKAGE_MANIFEST_FILE) return Result.fail("manifest-invalid");
+  if (bytes === undefined) return Result.fail("manifest-missing");
+  if (
+    bytes.byteLength !== descriptor.size ||
+    `sha256:${bytesToHex(sha256(bytes))}` !== descriptor.sha256
+  ) {
+    return Result.fail("manifest-invalid");
+  }
+
+  let json: unknown;
+  try {
+    json = JSON.parse(utf8.decode(bytes));
+  } catch {
+    return Result.fail("manifest-invalid");
+  }
+  const manifest = decodeManifest(json);
+  if (
+    manifest._tag === "None" ||
+    manifest.value.packageId !== packageId ||
+    checkLibraryManifestComponents(manifest.value, paths) !== null
+  ) {
+    return Result.fail("manifest-invalid");
+  }
+  return Result.succeed(manifest.value);
+}
