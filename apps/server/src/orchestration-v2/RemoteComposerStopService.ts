@@ -288,6 +288,7 @@ const make = Effect.gen(function* () {
                 event.threadId === threadId &&
                 (event.type === "thread.deleted" ||
                   event.type === "thread.runtime-mode-updated" ||
+                  event.type === "thread.interaction-mode-updated" ||
                   event.type === "thread.metadata-updated"),
             ),
             Stream.catch(() => Stream.empty),

@@ -5,10 +5,12 @@ import {
   AuthSessionId,
   CommandId,
   EnvironmentId,
+  EventId,
   NodeId,
   RunId,
   ThreadId,
   ThreadTaskKey,
+  type OrchestrationV2DomainEvent,
   type PeerLink,
 } from "@t3tools/contracts";
 import { TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
@@ -79,6 +81,8 @@ const fixture = Effect.gen(function* () {
   const sessions = yield* PubSub.unbounded<SessionStore.SessionCredentialChange>();
   const store = yield* ThreadTaskStopStore;
   const parent = idleThreadProjection(liveThreadShell(threadId)).thread;
+  const liveParent = yield* Ref.make(parent);
+  const domainEvents = yield* PubSub.unbounded<OrchestrationV2DomainEvent>();
   const service = yield* Service.RemoteComposerStopService.pipe(
     Effect.provide(
       Service.layer.pipe(
@@ -89,7 +93,10 @@ const fixture = Effect.gen(function* () {
               environmentId,
               bootId,
               canIssue: () => true,
-              parentModesAllowed: () => true,
+              parentModesAllowed: (modes, frozen) =>
+                frozen === undefined ||
+                (modes.runtimeMode === frozen.runtimeMode &&
+                  modes.interactionMode === frozen.interactionMode),
               authorize: (authority) =>
                 Effect.gen(function* () {
                   if (!(yield* Ref.get(authorized))) return null;
@@ -117,8 +124,10 @@ const fixture = Effect.gen(function* () {
                   };
                 }),
             }),
-            Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
-            Layer.mock(Projections.ProjectionStoreV2)({ findThread: () => Effect.succeed(parent) }),
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.fromPubSub(domainEvents),
+            }),
+            Layer.mock(Projections.ProjectionStoreV2)({ findThread: () => Ref.get(liveParent) }),
             Layer.mock(TeamHostEnrollments.TeamHostEnrollments)({ changes: Stream.never }),
             Layer.mock(PeerLinks.PeerLinks)({
               enabled: Ref.get(linked),
@@ -218,6 +227,8 @@ const fixture = Effect.gen(function* () {
     link,
     grantChanges,
     sessions,
+    liveParent,
+    domainEvents,
     store,
     service,
     register,
@@ -330,6 +341,36 @@ it.effect("bounds display bytes and hides an expired command and a read-only cal
     assert.deepEqual(yield* f.service.subscribe(input, first).pipe(Stream.runCollect), [
       redacted(input),
     ]);
+  }).pipe(Effect.provide(database)),
+);
+
+it.effect.each([
+  ["thread.deleted", { deletedAt: DateTime.makeUnsafe("2026-01-02T00:00:00Z") }],
+  ["thread.runtime-mode-updated", { runtimeMode: "approval-required" }],
+  ["thread.interaction-mode-updated", { interactionMode: "plan" }],
+] as const)("settles and redacts an open subscription on %s", ([type, patch]) =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const input = press(type);
+    yield* f.register(input, first);
+    const feed = yield* f.observe(input, first);
+    const now = yield* DateTime.now;
+    const parent = yield* Ref.updateAndGet(f.liveParent, (value) => ({
+      ...value,
+      ...patch,
+      updatedAt: now,
+    }));
+    yield* PubSub.publish(f.domainEvents, {
+      id: EventId.make(`event:${type}`),
+      threadId,
+      type,
+      occurredAt: now,
+      payload: parent,
+    });
+    const frames = yield* Fiber.join(feed);
+    assert.lengthOf(frames, 2);
+    assert.isFalse(frames[0]?.settled);
+    assert.deepEqual(frames[1], redacted(input));
   }).pipe(Effect.provide(database)),
 );
 
