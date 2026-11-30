@@ -191,6 +191,10 @@
       "types": "./src/threadContextFiles.ts",
       "default": "./src/threadContextFiles.ts"
     },
+    "./skillsManager": {
+      "types": "./src/skillsManager.ts",
+      "default": "./src/skillsManager.ts"
+    },
     "./providerSkills": {
       "types": "./src/providerSkills.ts",
       "default": "./src/providerSkills.ts"
@@ -726,6 +730,14 @@
     "./state/libraryWorkflow": {
       "types": "./src/state/libraryWorkflow.ts",
       "default": "./src/state/libraryWorkflow.ts"
+    },
+    "./state/skillsManager.fixture": {
+      "types": "./src/state/skillsManager.fixture.ts",
+      "default": "./src/state/skillsManager.fixture.ts"
+    },
+    "./state/skillsManager": {
+      "types": "./src/state/skillsManager.ts",
+      "default": "./src/state/skillsManager.ts"
     },
     "./state/connectRegistry": {
       "types": "./src/state/connectRegistry.ts",

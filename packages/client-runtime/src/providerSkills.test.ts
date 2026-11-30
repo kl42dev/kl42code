@@ -1050,6 +1050,8 @@ describe("environment skill catalog", () => {
       ["zeta", "own"],
     ]);
     expect(unpinsAfterActivePromptDelete(false, {})).toBe(true);
+    expect(unpinsAfterActivePromptDelete(false, { remaining: "unknown" })).toBe(false);
+    expect(unpinsAfterActivePromptDelete(false, { remaining: "some" })).toBe(false);
     expect(unpinsAfterActivePromptDelete(true, { remaining: "none" })).toBe(true);
     expect(unpinsAfterActivePromptDelete(true, { remaining: "some" })).toBe(false);
     expect(unpinsAfterActivePromptDelete(true, { remaining: "unknown" })).toBe(false);

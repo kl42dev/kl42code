@@ -907,7 +907,7 @@ export function unpinsAfterActivePromptDelete(
   catalogCapability: boolean,
   result: Pick<ActivePromptDeleteSkillResult, "remaining">,
 ): boolean {
-  return catalogCapability ? result.remaining === "none" : true;
+  return result.remaining === "none" || (!catalogCapability && result.remaining === undefined);
 }
 
 const isActivePromptSkillError = Schema.is(ActivePromptSkillError);
