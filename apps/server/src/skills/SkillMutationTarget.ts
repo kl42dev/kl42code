@@ -92,17 +92,21 @@ type Entry =
       readonly kind: "present";
       readonly type: FileSystem.File.Info["type"];
       readonly identity: Identity;
+      readonly linkTarget?: string;
     };
 type Git =
   | { readonly kind: "owned"; readonly commonDir: Directory; readonly gitDir: Directory }
   | { readonly kind: "none"; readonly reason: "environment" | "no-repository" | "task-folder" };
 type ProjectWideLink = "registered" | "t3-worktree" | "owned-realization-only" | "unavailable";
-type ProvedTarget = {
+type SourceDefinition = { readonly name: string; readonly identity: Identity };
+export type ProvedTarget = {
   readonly rootKind: RootKind;
   readonly boundary: Directory;
+  readonly parents: ReadonlyArray<Directory>;
   readonly parent: Directory;
   readonly leaf: string;
   readonly entry: Entry;
+  readonly sourceDefinition: SourceDefinition | null;
   readonly projectId: ProjectId | null;
   readonly checkoutKey: string | null;
   readonly git: Git;
@@ -110,6 +114,12 @@ type ProvedTarget = {
   readonly operationClasses: ReadonlyArray<SkillOperationClass>;
   readonly targetIdentity: SkillOperationTargetIdentity;
   readonly observedAt: string;
+};
+
+export type ProvedSetupParents = {
+  readonly boundary: Directory;
+  readonly parents: readonly [Directory | null, Directory | null];
+  readonly targetIdentity: SkillOperationTargetIdentity;
 };
 
 /** @public Consumed by S2-C when the operation handlers land. */
@@ -125,7 +135,12 @@ export class SkillMutationTarget extends Context.Service<
       session: Session,
       destination: Destination,
       leaf: string,
+      options?: { readonly observeLink: true },
     ) => Effect.Effect<ProvedTarget, Failure>;
+    readonly proveSetupParents: (
+      session: Session,
+      destination: Destination,
+    ) => Effect.Effect<ProvedSetupParents, Failure>;
     readonly sameTarget: (
       preview: ProvedTarget,
       current: ProvedTarget | Result.Result<ProvedTarget, Failure>,
@@ -373,12 +388,11 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const proveEntry = Effect.fn("SkillMutationTarget.proveEntry")(function* (
-    owner: Effect.Success<ReturnType<typeof locateOwner>>,
+  const proveParents = Effect.fn("SkillMutationTarget.proveParents")(function* (
+    root: Directory,
     kind: RootKind,
-    requestedLeaf: string,
+    allowMissing: boolean,
   ) {
-    if (!portableLeaf(requestedLeaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
     const state = yield* bounded(config.stateDir);
     const statePath =
       state.status === "found"
@@ -387,15 +401,37 @@ const make = Effect.gen(function* () {
           ? state.canonicalLocation
           : null;
     if (statePath === null) return yield* refuse("unreadable");
-    if (isWithinExactRoot(path, owner.root.path, statePath)) return yield* refuse("protected");
-    let requestedParent = owner.root.path;
-    const parents: Directory[] = [];
+    if (isWithinExactRoot(path, root.path, statePath)) return yield* refuse("protected");
+    let requestedParent = root.path;
+    const parents: Array<Directory | null> = [];
     for (const component of kind.split("/")) {
       requestedParent = path.join(requestedParent, component);
       if (isWithinExactRoot(path, requestedParent, statePath)) return yield* refuse("protected");
-      parents.push(yield* directory(requestedParent));
-      yield* rejectNestedRepository(requestedParent);
+      const observed =
+        parents.at(-1) === null
+          ? null
+          : yield* directory(requestedParent).pipe(
+              Effect.catchIf(
+                (error) => allowMissing && error.reason === "parent-missing",
+                () => Effect.succeed(null),
+              ),
+            );
+      if (observed !== null) yield* rejectNestedRepository(requestedParent);
+      parents.push(observed);
     }
+    return { requestedParent, parents, statePath };
+  });
+
+  const proveEntry = Effect.fn("SkillMutationTarget.proveEntry")(function* (
+    owner: Effect.Success<ReturnType<typeof locateOwner>>,
+    kind: RootKind,
+    requestedLeaf: string,
+    observeLink = false,
+  ) {
+    if (!portableLeaf(requestedLeaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
+    const walked = yield* proveParents(owner.root, kind, false);
+    const { requestedParent, statePath } = walked;
+    const parents = walked.parents.filter((parent) => parent !== null);
     const parent = yield* directory(yield* realPath(requestedParent));
     if (
       !isWithinExactRoot(path, parent.path, owner.root.path) ||
@@ -405,7 +441,39 @@ const make = Effect.gen(function* () {
     if (isWithinExactRoot(path, parent.path, statePath)) return yield* refuse("protected");
     const requested = path.join(parent.path, requestedLeaf);
     const stat = yield* lstat(requested);
-    if (stat?.type === "SymbolicLink") return yield* refuse("symlink");
+    if (stat?.type === "SymbolicLink") {
+      if (!observeLink) return yield* refuse("symlink");
+      const id = yield* identity(stat);
+      const names = yield* fs
+        .readDirectory(parent.path)
+        .pipe(Effect.mapError(() => refuse("changed")));
+      let leaf = requestedLeaf;
+      if (!names.includes(requestedLeaf)) {
+        const matches: string[] = [];
+        for (const name of names) {
+          const candidate = yield* lstat(path.join(parent.path, name));
+          if (candidate?.type === "SymbolicLink" && sameIdentity(id, yield* identity(candidate)))
+            matches.push(name);
+        }
+        if (matches.length !== 1) return yield* refuse("changed");
+        leaf = matches[0]!;
+      }
+      if (!portableLeaf(leaf)) return yield* refuse("invalid-leaf");
+      const actual = path.join(parent.path, leaf);
+      const before = yield* lstat(actual);
+      if (before?.type !== "SymbolicLink" || !sameIdentity(id, yield* identity(before)))
+        return yield* refuse("changed");
+      const linkTarget = yield* fs.readLink(actual).pipe(Effect.mapError(() => refuse("changed")));
+      const current = yield* lstat(actual);
+      if (current?.type !== "SymbolicLink" || !sameIdentity(id, yield* identity(current)))
+        return yield* refuse("changed");
+      return {
+        parent,
+        leaf,
+        entry: { kind: "present", type: stat.type, identity: id, linkTarget } satisfies Entry,
+        parents,
+      };
+    }
     const actual = stat === null ? requested : yield* realPath(requested);
     if (path.dirname(actual) !== parent.path) return yield* refuse("changed");
     const leaf = path.basename(actual);
@@ -459,11 +527,11 @@ const make = Effect.gen(function* () {
     owner: Effect.Success<ReturnType<typeof locateOwner>>,
     rootKind: RootKind,
     observed: Effect.Success<ReturnType<typeof proveEntry>>,
-    sourceStat: Identity | null,
+    sourceDefinition: SourceDefinition | null,
   ): ProvedTarget => {
     const { parent, leaf, entry, parents } = observed;
     const operationClasses =
-      sourceStat === null
+      sourceDefinition === null
         ? entry.kind === "absent"
           ? FILESYSTEM
           : []
@@ -474,9 +542,11 @@ const make = Effect.gen(function* () {
     return {
       rootKind,
       boundary: owner.root,
+      parents,
       parent,
       leaf,
       entry,
+      sourceDefinition,
       projectId,
       checkoutKey,
       git,
@@ -496,7 +566,7 @@ const make = Effect.gen(function* () {
         parent,
         leaf,
         entry,
-        sourceStat,
+        sourceDefinition,
         git,
         projectWideLink,
       ]),
@@ -576,20 +646,40 @@ const make = Effect.gen(function* () {
       path.dirname(binding.canonicalPath) !== path.dirname(directFile)
     )
       return yield* refuse("changed");
-    return seal(session, intent, owner, rootKind, observed, id);
+    return seal(session, intent, owner, rootKind, observed, {
+      name: path.basename(resolved.canonicalPath),
+      identity: id,
+    });
   });
 
   const proveDestination: SkillMutationTarget["Service"]["proveDestination"] = Effect.fn(
     "SkillMutationTarget.proveDestination",
-  )(function* (session, destination, leaf) {
+  )(function* (session, destination, leaf, options) {
     yield* requireAuthority(session);
     if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
     const owner = yield* locateOwner(destination);
     yield* rejectPersonalOverlap(owner, NEUTRAL);
-    const observed = yield* proveEntry(owner, NEUTRAL, leaf);
+    const observed = yield* proveEntry(owner, NEUTRAL, leaf, options?.observeLink);
     return seal(session, destination, owner, NEUTRAL, observed, null);
   });
-  return SkillMutationTarget.of({ proveSource, proveDestination, sameTarget });
+
+  const proveSetupParents: SkillMutationTarget["Service"]["proveSetupParents"] = Effect.fn(
+    "SkillMutationTarget.proveSetupParents",
+  )(function* (session, destination) {
+    yield* requireAuthority(session);
+    const owner = yield* locateOwner(destination);
+    yield* rejectPersonalOverlap(owner, NEUTRAL);
+    const { root, scope, projectId, checkoutKey } = owner;
+    const { parents } = yield* proveParents(root, NEUTRAL, true);
+    return {
+      boundary: root,
+      parents: [parents[0] ?? null, parents[1] ?? null],
+      targetIdentity: SkillOperationTargetIdentity.make(
+        `skill:v1:${digest([scope, projectId, checkoutKey, NEUTRAL, null])}`,
+      ),
+    };
+  });
+  return SkillMutationTarget.of({ proveSource, proveDestination, proveSetupParents, sameTarget });
 });
 
 /** @public Consumed by S2-C when the operation handlers land. */
