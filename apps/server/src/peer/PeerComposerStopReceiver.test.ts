@@ -19,6 +19,7 @@ import {
   THREAD_TASKS_MAX_FRAME_BYTES,
   ThreadId,
   ThreadTaskRequestId,
+  ThreadTasksError,
   type AuthMcpClientAccess,
   type AuthSessionId,
   type RuntimeMode,
@@ -26,6 +27,7 @@ import {
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { assert, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -38,6 +40,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -47,7 +50,10 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerHttp from "../http.ts";
 import * as McpInvocation from "../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as OrchestratorMcp from "../mcp/OrchestratorMcpService.ts";
+import * as ProjectHandlers from "../mcp/toolkits/project/handlers.ts";
+import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
@@ -60,10 +66,13 @@ import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderRepl
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { ThreadTaskStopStore } from "../orchestration-v2/ThreadTaskStopStore.ts";
 import * as ApplicationEvents from "../persistence/OrchestrationEventStore.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -83,6 +92,22 @@ const delegatedFrom = {
   threadId: parentThreadId,
   title: "Parent",
 };
+const linkedScope = (sessionId: AuthSessionId) =>
+  ({
+    environmentId: destinationId,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: fixtureEpoch,
+    requestNamespace: "linked-test",
+    thread: undefined,
+    client: {
+      sessionId,
+      label: "Peer",
+      linked: true,
+      access: "full-access",
+      senderThread: delegatedFrom,
+    },
+  }) satisfies McpInvocation.McpInvocationScope;
+const projectId = ProjectId.make("fixture-project");
 const instanceId = ProviderInstanceId.make("codex");
 const adapter = {
   instanceId,
@@ -302,7 +327,7 @@ const setup = Effect.gen(function* () {
         type: "thread.create",
         commandId: CommandId.make(`launch:${name}`),
         threadId: childThreadId,
-        projectId: ProjectId.make("fixture-project"),
+        projectId,
         modelSelection: { instanceId, model: "gpt-5" },
         title: name,
         runtimeMode: "full-access",
@@ -350,6 +375,7 @@ const setup = Effect.gen(function* () {
     childThreadId: ThreadId,
     name: string,
     stamped = true,
+    ownerThreadId = parentThreadId,
   ) {
     const messageId = MessageId.make(`message:${name}`);
     const accepted = yield* orchestrator
@@ -370,7 +396,7 @@ const setup = Effect.gen(function* () {
           stamped
             ? {
                 parentEnvironmentId,
-                parentThreadId,
+                parentThreadId: ownerThreadId,
                 sessionId: peer.sessionId,
                 kind: "follow_up",
                 threadId: childThreadId,
@@ -412,6 +438,19 @@ const setup = Effect.gen(function* () {
     projection
       .getThreadRecords(childThreadId, ["runs"], { runIds: [runId] })
       .pipe(Effect.map(({ runs }) => runs.find((run) => run.id === runId)));
+  const storedAdmission = Effect.fn("PeerComposerStopTest.storedAdmission")(function* (
+    threadId: ThreadId,
+    runId: RunId,
+  ) {
+    const rows = yield* sql<{ readonly admission: string | null }>`
+      SELECT json_extract(metadata_json, '$.peerAdmission') AS admission
+      FROM orchestration_events
+      WHERE stream_id = ${threadId} AND event_type = 'run.created'
+        AND json_extract(payload_json, '$.id') = ${runId}
+    `;
+    assert.lengthOf(rows, 1);
+    return rows[0]!.admission;
+  });
   return {
     auth,
     orchestrator,
@@ -427,6 +466,7 @@ const setup = Effect.gen(function* () {
     makePost,
     countReceipts,
     currentRun,
+    storedAdmission,
     sql,
     outbox,
     sink,
@@ -792,6 +832,7 @@ it.effect(
       }
       for (const window of [
         { issuedAt: undefined },
+        { expiresAt: undefined },
         { expiresAt: input.issuedAt - 1 },
         { expiresAt: input.expiresAt + 1 },
         { issuedAt: input.issuedAt + 5_001 },
@@ -880,6 +921,10 @@ it.effect(
         runId,
         ThreadTaskRequestId.make("2e91fb5e-dd1b-4e48-b93f-83214db45392"),
       );
+      assert.deepEqual(
+        yield* t.call(postRoute, tombstone, { token: t.otherPeer.token }),
+        refused(403, "forbidden"),
+      );
       assert.deepEqual(yield* t.call(postRoute, tombstone), {
         status: 200,
         json: {
@@ -898,6 +943,30 @@ it.effect(
       }
       assert.equal(yield* t.countReceipts, 2);
     }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect("returns receiver_unavailable when the receipt store fails and rolls back the stop", () =>
+  Effect.gen(function* () {
+    const t = yield* setup;
+    const store = yield* ThreadTaskStopStore;
+    const { childThreadId, birth } = yield* t.birth("store-write");
+    const runId = runIdOf(birth);
+    const input = yield* t.makePost(childThreadId, runId);
+    const http = yield* makeHttp.pipe(
+      Effect.provideService(ThreadTaskStopStore, {
+        ...store,
+        insertOperationInTransaction: () =>
+          Effect.fail(new ThreadTasksError({ reason: "unavailable" })),
+      }),
+    );
+    assert.deepEqual(
+      yield* t.call(postRoute, input, { http }),
+      refused(503, "receiver_unavailable"),
+    );
+    assert.equal((yield* t.currentRun(childThreadId, runId))?.status, "starting");
+    assert.equal(yield* t.countReceipts, 0);
+    assert.deepEqual(yield* t.call(postRoute, input), confirmed("cancelled"));
+  }).pipe(Effect.provide(fixtureLayer())),
 );
 
 it.effect("removes only the stamped follow-up through a long tail of unrelated run events", () =>
@@ -932,45 +1001,206 @@ it.effect("removes only the stamped follow-up through a long tail of unrelated r
 it.effect("admits an MCP queue send only under its original linked parent", () =>
   Effect.gen(function* () {
     const t = yield* setup;
-    const mcp = yield* OrchestratorMcp.OrchestratorMcpService.pipe(Effect.provide(layerMcpSend));
+    const admissionAtDispatch = new Map<MessageId, typeof PeerAdmissionContext.Service>();
+    const mcp = yield* OrchestratorMcp.OrchestratorMcpService.pipe(
+      Effect.provide(layerMcpSend),
+      Effect.provideService(Orchestrator.OrchestratorV2, {
+        ...t.orchestrator,
+        dispatch: (command) =>
+          Effect.flatMap(PeerAdmissionContext, (admission) => {
+            if (command.type === "message.dispatch")
+              admissionAtDispatch.set(command.messageId, admission);
+            return t.orchestrator.dispatch(command);
+          }),
+      }),
+    );
     const { childThreadId } = yield* t.birth("mcp-send");
-    const client = {
-      sessionId: t.peer.sessionId,
-      label: "Peer",
-      linked: true,
-      access: "full-access",
-      senderThread: delegatedFrom,
-    } as const;
-    const scope: McpInvocation.McpInvocationScope = {
-      environmentId: destinationId,
-      capabilities: new Set(["orchestration"]),
-      issuedAt: fixtureEpoch,
-      requestNamespace: "linked-test",
-      thread: undefined,
-      client,
-    };
+    const scope = linkedScope(t.peer.sessionId);
+    const otherParent = ThreadId.make("other-parent");
     const send = { threadId: childThreadId, message: "MCP follow-up", mode: "queue" } as const;
     const mismatched = yield* mcp.sendToThread(
       {
         ...scope,
         client: {
-          ...client,
-          senderThread: { ...delegatedFrom, threadId: ThreadId.make("other-parent") },
+          ...scope.client,
+          senderThread: { ...delegatedFrom, threadId: otherParent },
         },
       },
       { ...send, clientRequestId: "mismatched-send" },
     );
     const matched = yield* mcp.sendToThread(scope, { ...send, clientRequestId: "matched-send" });
     assert.equal(matched.delivery, "queued");
+    assert.isNull(yield* t.storedAdmission(childThreadId, mismatched.runId));
+    assert.isTrue(admissionAtDispatch.has(mismatched.messageId));
+    assert.isUndefined(admissionAtDispatch.get(mismatched.messageId));
+    assert.equal(admissionAtDispatch.get(matched.messageId)?.parentThreadId, parentThreadId);
+    assert.isString(yield* t.storedAdmission(childThreadId, matched.runId));
     assert.deepEqual(
       yield* t.call(postRoute, yield* t.makePost(childThreadId, mismatched.runId)),
       noProof,
+    );
+    const foreign = yield* t.makePost(
+      childThreadId,
+      mismatched.runId,
+      ThreadTaskRequestId.make("adbbafce-304a-433a-9db4-b3cb19f91377"),
+    );
+    assert.deepEqual(
+      yield* t.call(postRoute, { ...foreign, parentThreadId: otherParent }),
+      refused(403, "forbidden"),
     );
     const matchedId = ThreadTaskRequestId.make("adbbafce-304a-433a-9db4-b3cb19f91378");
     assert.deepEqual(
       yield* t.call(postRoute, yield* t.makePost(childThreadId, matched.runId, matchedId)),
       { ...confirmed("removed"), json: { ...confirmed("removed").json, requestId: matchedId } },
     );
+
+    for (const mode of ["steer", "restart"] as const) {
+      const sent = yield* mcp.sendToThread(scope, {
+        ...send,
+        mode,
+        freshContext: true,
+        clientRequestId: mode,
+      });
+      assert.equal(sent.delivery, "queued");
+      assert.isTrue(admissionAtDispatch.has(sent.messageId));
+      assert.isUndefined(admissionAtDispatch.get(sent.messageId));
+      assert.isNull(yield* t.storedAdmission(childThreadId, sent.runId));
+    }
+
+    const locked = yield* t.followUp(childThreadId, "mismatch-at-lock", true, otherParent);
+    assert.isNull(yield* t.storedAdmission(childThreadId, runIdOf(locked)));
+  }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect.each(["steer_active", "restart_active"] as const)(
+  "omits peer admission when %s falls back to a new run",
+  (type) =>
+    Effect.gen(function* () {
+      const t = yield* setup;
+      const { childThreadId, birth } = yield* t.birth(type);
+      const messageId = MessageId.make(type);
+      const accepted = yield* t.orchestrator
+        .dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(type),
+          threadId: childThreadId,
+          messageId,
+          text: "A fresh prompt",
+          attachments: [],
+          dispatchMode: { type, targetRunId: runIdOf(birth) },
+          freshContext: true,
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(
+          Effect.provideService(PeerAdmissionContext, {
+            parentEnvironmentId,
+            parentThreadId,
+            sessionId: t.peer.sessionId,
+            kind: "follow_up",
+            threadId: childThreadId,
+            messageId,
+          }),
+        );
+      const created = accepted.storedEvents.find(({ event }) => event.type === "run.created");
+      assert.isNull(yield* t.storedAdmission(childThreadId, runIdOf(created)));
+    }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect("admits a t3_thread_launch only from its declared linked parent", () =>
+  Effect.gen(function* () {
+    const t = yield* setup;
+    const atLaunch = new Map<ThreadId, typeof PeerAdmissionContext.Service>();
+    const scope = linkedScope(t.peer.sessionId);
+    const date = DateTime.formatIso(yield* DateTime.now);
+    const dependencies = Layer.mergeAll(
+      Layer.mock(ThreadLaunch.ThreadLaunchService)({
+        launch: (input) =>
+          Effect.gen(function* () {
+            const { threadId, initialMessage } = input;
+            if (threadId === undefined || initialMessage?.messageId === undefined)
+              return yield* Effect.die("The fixture requires a launch with a message");
+            atLaunch.set(threadId, yield* PeerAdmissionContext);
+            yield* t.orchestrator.dispatch({
+              type: "thread.create",
+              threadId,
+              commandId: input.commandId,
+              projectId: input.projectId,
+              modelSelection: input.modelSelection,
+              runtimeMode: input.runtimeMode,
+              interactionMode: input.interactionMode,
+              title: input.title,
+              createdBy: input.createdBy,
+              creationSource: input.creationSource,
+              linkOrigin: input.linkOrigin,
+              delegatedFrom: input.delegatedFrom,
+              worktreePath: null,
+              branch: null,
+              initialMessage: {
+                messageId: initialMessage.messageId,
+                text: initialMessage.text,
+                attachments: [],
+              },
+            });
+            return {
+              threadId,
+              projection: yield* t.orchestrator.getThreadProjection(threadId),
+              resumed: false,
+            };
+          }).pipe(Effect.orDie),
+      }),
+      Layer.succeed(McpInvocation.McpInvocationContext, scope),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: () => Effect.succeed(null),
+      }),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+      Layer.mock(ProjectService.ProjectService)({
+        getById: () =>
+          Effect.succeedSome({
+            id: projectId,
+            title: "Fixture project",
+            workspaceRoot: "/fixture",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: date,
+            updatedAt: date,
+            deletedAt: null,
+          }),
+      }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/fixture" }),
+      Layer.mock(DocumentText.DocumentText)({}),
+      Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-linked-launch-" }),
+    );
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+    );
+    for (const parent of [parentThreadId, ThreadId.make("other-parent")]) {
+      const responses = yield* toolkit
+        .handle("t3_thread_launch", {
+          projectId,
+          title: "Launch",
+          clientRequestId: parent,
+          message: "Prompt",
+          modelSelection: { instanceId, model: "gpt-5" },
+          runtimeMode: "full-access",
+          workspaceStrategy: { type: "root" },
+          delegatedFrom: { ...delegatedFrom, threadId: parent },
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      const launched = responses[0]?.result;
+      if (launched === undefined || !("runId" in launched) || launched.runId === null)
+        return assert.fail("Expected a launched run");
+      assert.isTrue(atLaunch.has(launched.threadId));
+      const admission = yield* t.storedAdmission(launched.threadId, launched.runId);
+      if (parent === parentThreadId) {
+        assert.equal(atLaunch.get(launched.threadId)?.parentThreadId, parentThreadId);
+        assert.isString(admission);
+      } else {
+        assert.isNull(admission);
+        assert.isUndefined(atLaunch.get(launched.threadId));
+      }
+    }
   }).pipe(Effect.provide(fixtureLayer())),
 );
 
@@ -1182,6 +1412,29 @@ it.effect("applies the destination's managed runtime policy before disclosing th
       }),
     ),
   ),
+);
+
+it.effect("refuses both routes when the destination policy excludes remote clients", () =>
+  Effect.gen(function* () {
+    const t = yield* setup;
+    const { childThreadId, birth } = yield* t.birth("remote-policy");
+    const input = yield* t.makePost(childThreadId, runIdOf(birth));
+    const http = yield* makeHttp.pipe(
+      Effect.provide(
+        ManagedPolicy.layerTest({
+          schemaVersion: 1,
+          organization: "Receiver policy",
+          limits: { clients: ["desktop", "local-browser"] },
+        }),
+      ),
+    );
+    assert.deepEqual(yield* t.call(postRoute, input, { http }), refused(403, "forbidden"));
+    assert.deepEqual(yield* t.call(postRoute, input), confirmed("cancelled"));
+    for (const route of [readRoute, postRoute]) {
+      assert.deepEqual(yield* t.call(route, input, { http }), refused(403, "forbidden"));
+    }
+    assert.equal(yield* t.countReceipts, 1);
+  }).pipe(Effect.provide(fixtureLayer())),
 );
 
 it.effect("keeps the link deadline unchanged on both routes", () =>

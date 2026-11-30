@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthSessionId,
   CheckpointId,
   CheckpointRef,
   CommandId,
@@ -50,6 +51,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import { OrchestrationEffectWorkerV2 } from "./EffectWorker.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { PeerAdmissionContext } from "./PeerAdmissionContext.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -1306,6 +1308,58 @@ it.effect("starts the linked follow-up on the original conversation after a fres
     assert.deepEqual(delivery?.binding, original.binding);
     assert.isUndefined(delivery?.creation);
   }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect("omits peer admission from a local steer queued after the protected start ends", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sql = yield* SqlClient.SqlClient;
+    const sessionId = AuthSessionId.make("linked-session");
+    const parentEnvironmentId = EnvironmentId.make("linked-environment");
+    const parentThreadId = ThreadId.make("linked-parent");
+    yield* orchestrator.dispatch({
+      ...create(stoppedThread),
+      linkOrigin: { sessionId, label: "Peer", access: "full-access" },
+      delegatedFrom: {
+        environmentId: parentEnvironmentId,
+        threadId: parentThreadId,
+        title: "Parent",
+      },
+    });
+    const initial = message(stoppedThread, "protected-start");
+    yield* orchestrator.dispatch(initial);
+    const source = yield* runFor(initial);
+    const { finish } = yield* useFixtureReceipt(source, yield* claimStart(source.id), null, true);
+    assert.equal(yield* finish, "committed");
+    assert.equal((yield* runFor(initial)).status, "completed");
+
+    const steer = message(stoppedThread, "local-steer");
+    yield* orchestrator
+      .dispatch({
+        ...steer,
+        deliveryIntent: "steer",
+        createdBy: "agent",
+        creationSource: "mcp",
+      })
+      .pipe(
+        Effect.provideService(PeerAdmissionContext, {
+          parentEnvironmentId,
+          parentThreadId,
+          sessionId,
+          kind: "follow_up",
+          threadId: stoppedThread,
+          messageId: steer.messageId,
+        }),
+      );
+    const run = yield* runFor(steer);
+    assert.include(run, { providerThreadId: source.providerThreadId, status: "queued" });
+    const metadata = yield* sql<{ readonly admission: string | null }>`
+      SELECT json_extract(metadata_json, '$.peerAdmission') AS admission
+      FROM orchestration_events
+      WHERE command_id = ${steer.commandId} AND event_type = 'run.created'
+    `;
+    assert.deepEqual(metadata, [{ admission: null }]);
+  }).pipe(Effect.provide(Layer.merge(layerQueue, SqlitePersistence.layerMemory))),
 );
 
 it.effect.each(["resume", "newer Stop", "cancel", "Tasks hold", "Tasks cancel"] as const)(
