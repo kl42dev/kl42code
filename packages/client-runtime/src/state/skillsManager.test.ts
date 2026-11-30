@@ -6,6 +6,7 @@ import {
   AuthSettingsWriteScope,
   ActivePromptSkillError,
   DEFAULT_SERVER_SETTINGS,
+  MAX_ACTIVE_PROMPT_SKILLS,
   EnvironmentId,
   ProjectId,
   ProviderDriverKind,
@@ -28,7 +29,7 @@ import type {
   LibraryRevisionId,
   LibrarySelectionEntry,
 } from "@t3tools/contracts/library";
-import type { LibraryCheckoutPin } from "@t3tools/contracts/libraryRpc";
+import { LibraryOperationError, type LibraryCheckoutPin } from "@t3tools/contracts/libraryRpc";
 import { TeamHostEnrollmentId, type TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -47,8 +48,13 @@ import type {
   ConnectSkillsSpace,
   ConnectSkillsStore,
 } from "./connectRegistry.ts";
-import { createSkillsShellAdapter, type SkillsManagerSnapshot } from "./skillsManager.ts";
-import { skillsManagerFixture } from "./skillsManager.fixture.ts";
+import {
+  createSkillsShellAdapter,
+  type SkillsManagerSnapshot,
+  type SkillsResult,
+} from "./skillsManager.ts";
+import { skillsManagerFixture, skillsManagerFixtureResults } from "./skillsManager.fixture.ts";
+import { skillsUnavailableReasons, skillsOperationFailures } from "./skillsManagerTypes.ts";
 
 type Inputs = Parameters<typeof createSkillsShellAdapter>[0];
 type Environment = ReturnType<Inputs["environment"]> extends Atom.Atom<infer A> ? A : never;
@@ -56,7 +62,7 @@ type CommandName = keyof Inputs["commands"];
 type Request = { readonly environmentId: EnvironmentId; readonly input: unknown };
 type Reply = (
   request: Request,
-) => Effect.Effect<unknown, SkillInventoryError | ActivePromptSkillError>;
+) => Effect.Effect<unknown, SkillInventoryError | ActivePromptSkillError | LibraryOperationError>;
 const host = EnvironmentId.make("host");
 const linked = EnvironmentId.make("linked");
 const project = ProjectId.make("project");
@@ -774,7 +780,6 @@ describe("Skills guarded actions", () => {
   it.each(["none", "unknown"] as const)(
     "uses exact S0 tokens and only clears a proved last copy (%s)",
     async (remaining) => {
-      const driver = ProviderDriverKind.make("codex");
       const other = ProviderDriverKind.make("claudeAgent");
       const requests: Request[] = [];
       using h = setup({
@@ -818,7 +823,7 @@ describe("Skills guarded actions", () => {
       });
       h.open();
       const view = await h.when(({ rows }) => rows[0] !== undefined);
-      await expect(h.adapter.openPins("driver", driver)).resolves.toMatchObject({ ok: true });
+      await expect(h.adapter.openPins("project")).resolves.toMatchObject({ ok: true });
       h.adapter.openDetail(view.rows[0]!.ref);
       await h.when(({ detail, busy }) => detail?.kind === "inventory" && !busy);
       expect(h.adapter.getSnapshot().detail).toMatchObject({
@@ -1388,8 +1393,11 @@ describe("Skills shell contracts", () => {
       policyLocked: false,
       edits: {
         add: { enabled: false, reason: "paused-add" },
-        remove: { enabled: true, reason: null },
       },
+    });
+    expect(h.adapter.getSnapshot().configuredPins[0]?.remove).toEqual({
+      enabled: true,
+      reason: null,
     });
     await expect(h.adapter.removePin("review")).resolves.toMatchObject({ ok: true });
     expect(h.counts.find(({ name }) => name === "setActivePrompts")?.request.input).toEqual({
@@ -2219,7 +2227,7 @@ describe("Skills suspension", () => {
       s0EditContext: { ...inventory.found.s0EditContext, fileId: "replacement-file" },
     });
     const stale = await h.when(({ detailStatus }) => detailStatus === "stale");
-    expect(stale.detail).toBe(detail);
+    expect(stale.detail).toEqual({ ...detail, reread: { enabled: true, reason: null } });
     expect(stale.permissions.saveFile).toBe(false);
     expect(stale.permissions.deleteFile).toBe(false);
     await expect(adapter.saveFile("draft", adapter.getSnapshot().target.id)).resolves.toEqual({
@@ -2585,8 +2593,71 @@ describe("Skills suspension", () => {
   );
 });
 
+function expectShellFixtureCoverage(
+  snapshots: Readonly<Record<string, SkillsManagerSnapshot>>,
+  results: object = {},
+) {
+  const reasons = new Set<string>();
+  const states = new Map<string, Set<boolean>>();
+  function scan(value: unknown, path = "") {
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      for (const entry of value) scan(entry, path + "[]");
+      return;
+    }
+    if ("enabled" in value && typeof value.enabled === "boolean" && "reason" in value) {
+      const available = states.get(path) ?? new Set<boolean>();
+      available.add(value.enabled);
+      states.set(path, available);
+    }
+    for (const [key, child] of Object.entries(value) as [string, unknown][]) {
+      if (
+        typeof child === "string" &&
+        [
+          "reason",
+          "error",
+          "saveError",
+          "pinError",
+          "emptyReason",
+          "pinUnavailableReason",
+          "pathPrecision",
+          "status",
+        ].includes(key)
+      )
+        reasons.add(child);
+      scan(child, path ? path + "." + key : key);
+    }
+  }
+  for (const snapshot of Object.values(snapshots)) scan(snapshot);
+  scan(results);
+  const required = [
+    ...skillsUnavailableReasons,
+    ...skillsOperationFailures,
+    "not-requested",
+    "not-discovered",
+    "indexing",
+    "index-too-large",
+    "partial-no-fs-read",
+    "partial-pending",
+    "partial-truncated",
+    "home-relative",
+    "exact",
+    "windows-home",
+    "server-relative",
+    "host-override",
+  ];
+  expect({
+    missingReasons: required.filter((reason) => !reasons.has(reason)),
+    oneCapabilityState: [...states]
+      .filter(([, values]) => values.size < 2)
+      .map(([key]) => key)
+      .sort(),
+  }).toEqual({ missingReasons: [], oneCapabilityState: [] });
+}
+
 it("matches every frozen shell fixture entry to a real adapter snapshot", async () => {
   const fixture: Record<string, SkillsManagerSnapshot> = {};
+  const results: Record<string, SkillsResult> = {};
   const save = (key: string, adapter: ReturnType<typeof setup>["adapter"]) => {
     fixture[key] = adapter.getSnapshot();
   };
@@ -2605,6 +2676,7 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   };
   using h = setup({ replies, connect: remote([personal, teamSpace]) });
   const { adapter } = h;
+  save("hidden", adapter);
   h.open();
   await h.when(({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready");
   save("savedWorktree", adapter);
@@ -2632,6 +2704,7 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   await missing.when(({ permissions }) => permissions.saveFile);
   missing.adapter.setSuspended(true);
   missing.adapter.setSuspended(false);
+  save("checkingDetail", missing.adapter);
   fixture.staleDetail = await missing.when(({ detailStatus }) => detailStatus === "stale");
   await adapter.openInstructions();
   save("instructions", adapter);
@@ -2643,6 +2716,10 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   const row = adapter.getSnapshot().rows[0]!;
   adapter.openDetail(row.ref, teamSpace.ref);
   save("connect", adapter);
+  adapter.setSuspended(true);
+  save("suspendedConnectDetail", adapter);
+  adapter.setSuspended(false);
+  await h.when(({ detailStatus }) => !detailStatus);
   h.publishConnect(
     remote([
       personal,
@@ -2658,6 +2735,16 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   );
   save("scopedEviction", adapter);
   const action = adapter.getSnapshot().rows[0]!.chips[0]!.ref;
+  for (const error of [
+    "incompatible",
+    "revision-gone",
+    "cancelled",
+    "destination-denied",
+  ] as const) {
+    h.previewPull.mockResolvedValue({ ok: false, error });
+    await adapter.previewPull(action, linked);
+    save("pullError-" + error, adapter);
+  }
   h.previewPull.mockResolvedValue({
     ok: true,
     value: {
@@ -2683,6 +2770,14 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   await h.when(({ detail, busy }) => detail?.kind === "package" && !busy);
   save("package", adapter);
   adapter.closePackageTools();
+  h.openPackage.mockResolvedValue({
+    ok: true,
+    value: { revisions: [], nextCursor: "history-more" },
+  });
+  adapter.openPackageTools(adapter.getSnapshot().rows[0]!.ref);
+  await h.when(({ controls: { loadPackageHistory } }) => loadPackageHistory.enabled);
+  save("packageHistoryMore", adapter);
+  adapter.closePackageTools();
   adapter.openDetail(adapter.getSnapshot().rows[0]!.ref);
   h.publishConnect({ account: null, spaces: [], teamsStatus: "idle", evictionGeneration: 2 });
   save("globalEviction", adapter);
@@ -2695,11 +2790,35 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   noConfig.adapter.setTab("connect");
   noConfig.open();
   save("noRegistryConfig", noConfig.adapter);
-  using nestedTools = setup();
+  let lock: LibraryCheckoutPin = checkoutPin;
+  using nestedTools = setup({
+    replies: {
+      inspectCheckout: () => Effect.succeed(lock),
+      writeCheckoutLock: () => Effect.fail(new LibraryOperationError({ reason: "lock-changed" })),
+    },
+  });
   nestedTools.open();
   nestedTools.adapter.openPackageTools();
   await nestedTools.adapter.openCheckout(true);
   save("registeredCheckoutTools", nestedTools.adapter);
+  results.lockChanged = await nestedTools.adapter.writeLock();
+  for (const [key, pin] of [
+    ["lockCurrent", { ...checkoutPin, status: "valid" }],
+    ["lockNeedsInspection", { ...checkoutPin, selectionDigest: null }],
+    ["lockUnwritable", { ...checkoutPin, checkoutState: "worktree-missing" }],
+  ] as const) {
+    lock = pin;
+    await nestedTools.adapter.openCheckout(true);
+    save(key, nestedTools.adapter);
+  }
+  using oldCheckout = setup({ old: true });
+  oldCheckout.open();
+  await oldCheckout.adapter.openCheckout();
+  save("oldCheckoutPath", oldCheckout.adapter);
+  using narrowCheckout = setup({ grants: [AuthSettingsWriteScope] });
+  narrowCheckout.open();
+  await narrowCheckout.adapter.openCheckout();
+  save("deniedCheckoutPin", narrowCheckout.adapter);
 
   const draft = { ...context, savedThreadId: null, draftProjectId: project };
   using d = setup({ context: draft });
@@ -2729,6 +2848,14 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   });
   g.open();
   save("groupPicker", g.adapter);
+  const groupTarget = g.adapter.getSnapshot().target.id;
+  g.adapter.setSuspended(true);
+  save("suspendedGroupPicker", g.adapter);
+  g.adapter.setSuspended(false);
+  g.adapter.selectProject(project);
+  await g.when(({ rows }) => rows.length > 0);
+  save("groupProjectSelected", g.adapter);
+  results.targetChanged = await g.adapter.saveFile("Old draft", groupTarget);
   const heldSkill = {
     name: "review-helper",
     path: "/user/review-helper/SKILL.md",
@@ -2805,10 +2932,12 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
       sources.some((s) => s.id === id && s.status === (id === "private" ? "truncated" : "ready")),
     ),
   );
+  t.adapter.openDetail(t.adapter.getSnapshot().rows[0]!.ref);
+  save("truncatedHeadDetail", t.adapter);
   t.adapter.setTab("environment");
   await t.when(({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready");
   save("inactiveContinuation", t.adapter);
-  const large = space("private") as ConnectSkillsSpace;
+  const large = space("private");
   const skills = Array.from({ length: 1001 }, (_, index) => ({
     componentId: `fixture-${index}` as LibraryComponentId,
     name: `Skill ${index}`,
@@ -2824,7 +2953,7 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
               packageId,
               latestPublishedAt: head().publishedAt,
               revisionCount: 1,
-              head: { ...head(), skills },
+              head: { ...head("fixture-window-cursor"), skills },
             },
           ],
           nextCursor: null,
@@ -2834,24 +2963,34 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   });
   w.adapter.setTab("connect");
   w.open();
+  await w.when(({ sources }) =>
+    ["inventory", "local"].every((id) =>
+      sources.some((source) => source.id === id && source.status === "ready"),
+    ),
+  );
+  w.adapter.setQuery("Skill 999");
+  save("windowFullHead", w.adapter);
+  w.adapter.setQuery("");
   w.adapter.loadMore("private");
-  await w.when(({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready");
   save("nextResultWindow", w.adapter);
+  w.adapter.openDetail(w.adapter.getSnapshot().rows[0]!.ref);
+  save("headContinuationReady", w.adapter);
+  w.adapter.closeDetail();
   w.adapter.setSuspended(true);
   save("suspendedWindow", w.adapter);
 
-  const lock = { path: "activePromptsEnabled", organization: "Fixture" } as const;
+  const policyLock = { path: "activePromptsEnabled", organization: "Fixture" } as const;
   using p = setup({
     capabilities: {
       settings: { ...DEFAULT_SERVER_SETTINGS, activePromptsEnabled: false },
-      managedPolicy: { organization: "Fixture", lockedSettings: [lock.path] },
+      managedPolicy: { organization: "Fixture", lockedSettings: [policyLock.path] },
     },
     replies: {
       getProjectHarnessPins: fake({
         projectId: project,
         entries: [{ driver, skillNames: ["review"] }],
         nextDriver: null,
-        lockedByPolicy: lock,
+        lockedByPolicy: policyLock,
       }),
     },
   });
@@ -2860,7 +2999,11 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("policyClear", p.adapter);
   using unlocked = setup({
     capabilities: {
-      settings: { ...DEFAULT_SERVER_SETTINGS, defaultActivePromptSkills: ["review"] },
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        activePromptsEnabled: true,
+        defaultActivePromptSkills: ["review"],
+      },
     },
     replies: {
       getProjectHarnessPins: fake({
@@ -2874,6 +3017,7 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   unlocked.open();
   await unlocked.adapter.openPins("driver", driver);
   save("unlockedDriverPins", unlocked.adapter);
+  expect(fixture.unlockedDriverPins?.pinEdits.add.enabled).toBe(true);
   expect(fixture.unlockedDriverPins).toMatchObject({
     detail: {
       kind: "pins",
@@ -2906,12 +3050,16 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
     },
   });
   coverage.open();
-  const ready = await coverage.when(({ rows }) => rows.length > 0);
+  await coverage.when(({ rows }) => rows.length > 0);
   save("creationOptions", coverage.adapter);
+  coverage.adapter.setSuspended(true);
+  save("suspendedCreationOptions", coverage.adapter);
+  coverage.adapter.setSuspended(false);
+  await coverage.when(({ rows }) => rows.length > 0);
   coverage.adapter.setQuery("unmatched");
   save("configuredPinsNoMatch", coverage.adapter);
   coverage.adapter.setQuery("");
-  coverage.adapter.openDetail(ready.rows[0]!.ref);
+  coverage.adapter.openDetail(coverage.adapter.getSnapshot().rows[0]!.ref);
   await coverage.when(({ detail }) => detail?.kind === "inventory");
   await coverage.adapter.saveFile("Revised", coverage.adapter.getSnapshot().target.id);
   save("savedFileReceipt", coverage.adapter);
@@ -2925,6 +3073,14 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
     coverage.adapter.getSnapshot().target.id,
   );
   save("undiscoveredCreateReceipt", coverage.adapter);
+  await coverage.adapter.createSkill(
+    { instanceId: ProviderInstanceId.make("codex"), scope: "user", name: "Draft", body: "Draft" },
+    false,
+    coverage.adapter.getSnapshot().target.id,
+  );
+  save("unrequestedCreatePin", coverage.adapter);
+  coverage.adapter.setTab("library");
+  save("creationWithoutPinScope", coverage.adapter);
 
   for (const [key, deleted, remaining] of [
     ["deletedKeptCopy", true, "some"],
@@ -2980,6 +3136,8 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
     importedAt: null,
   };
   let entries: readonly LibrarySelectionEntry[] = [];
+  let selectionBlocked = true;
+  let selectionStale = false;
   using l = setup({
     connect: remote([personal]),
     replies: {
@@ -2994,14 +3152,19 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
           generation: 0,
           updatedAt: null,
         }),
-      previewSelection: fake({
-        projectId: project,
-        changes: [],
-        conflicts: [],
-        locked: [],
-        baseGeneration: 0,
-        blockedMcp: [{ packageId, revisionId, componentId, reason: "broker-required" }],
-      }),
+      previewSelection: () =>
+        selectionStale
+          ? Effect.fail(new LibraryOperationError({ reason: "selection-stale" }))
+          : Effect.succeed({
+              projectId: project,
+              changes: [],
+              conflicts: [],
+              locked: [],
+              baseGeneration: 0,
+              blockedMcp: selectionBlocked
+                ? [{ packageId, revisionId, componentId, reason: "broker-required" }]
+                : [],
+            }),
     },
   });
   l.adapter.setTab("library");
@@ -3016,6 +3179,12 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   await l.adapter.previewSelectionIntent("whole");
   save("localWholeReview", l.adapter);
   l.adapter.discardSelectionReview();
+  selectionBlocked = false;
+  await l.adapter.previewSelectionIntent("whole");
+  save("localReviewReady", l.adapter);
+  l.adapter.discardSelectionReview();
+  selectionStale = true;
+  results.selectionStale = await l.adapter.previewSelectionIntent("whole");
   l.previewPublish.mockResolvedValue({
     ok: true,
     value: {
@@ -3031,6 +3200,21 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   });
   await l.adapter.previewPublish(localRow.ref, personal.ref);
   save("publish", l.adapter);
+  l.previewPublish.mockResolvedValue({
+    ok: true,
+    value: {
+      destination: personal.ref,
+      environmentId: host,
+      packageId,
+      revisionId,
+      reviewId: "fixture-large-publish",
+      files: [],
+      totalBytes: 0,
+      tooLarge: true,
+    },
+  });
+  await l.adapter.previewPublish(localRow.ref, personal.ref);
+  save("publishTooLarge", l.adapter);
   l.previewPublish.mockResolvedValue({ ok: false, error: "offline" });
   await l.adapter.previewPublish(localRow.ref, personal.ref);
   save("error", l.adapter);
@@ -3042,6 +3226,191 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
     l.adapter.openDetail(localRow.ref);
     fixture[key] = await l.when(({ detail }) => detail?.kind === "local");
   }
+  l.adapter.setSuspended(true);
+  save("suspendedLocalSelection", l.adapter);
+  const firstCopy = first.rows[0]!;
+  const alias = {
+    ...firstCopy.observations[0]!,
+    nativeName: "alternate-review",
+    pinKey: "alternate-review",
+  };
+  for (const [key, activePromptsEnabled, defaultActivePromptSkills] of [
+    ["environmentPins", true, ["review"]],
+    ["emptyEnvironmentPins", true, []],
+    ["pausedEnvironmentPins", false, ["review"]],
+    [
+      "pinLimit",
+      true,
+      Array.from({ length: MAX_ACTIVE_PROMPT_SKILLS }, (_, index) => "skill-" + index),
+    ],
+    ["invalidPins", true, ["review", ""]],
+  ] as const) {
+    using editor = setup({
+      capabilities: {
+        settings: { ...DEFAULT_SERVER_SETTINGS, activePromptsEnabled, defaultActivePromptSkills },
+      },
+      replies: {
+        listSkillInventory: fake({
+          ...first,
+          rows:
+            key === "environmentPins"
+              ? [{ ...firstCopy, observations: [...firstCopy.observations, alias] }]
+              : first.rows,
+        }),
+      },
+    });
+    editor.open();
+    await editor.when(({ rows }) => rows.length > 0);
+    await editor.adapter.openPins("environment");
+    save(key, editor.adapter);
+    if (key === "invalidPins") results.reducePins = await editor.adapter.setPins(["replace"]);
+    if (key === "environmentPins") {
+      expect(fixture.environmentPins?.rows[0]?.pinChoices).toHaveLength(2);
+      editor.adapter.setSuspended(true);
+      save("suspendedMultiPinKeys", editor.adapter);
+    }
+  }
+
+  const recoveryReply =
+    Promise.withResolvers<Effect.Effect<SkillInventoryPage, SkillInventoryError>>();
+  using recovering = setup({
+    replies: {
+      listSkillInventory: vi
+        .fn<Reply>()
+        .mockImplementationOnce(fake(first))
+        .mockImplementation(() => Effect.promise(() => recoveryReply.promise).pipe(Effect.flatten)),
+      readSkillInventoryFile: fake(inventory.found),
+      writeActivePromptSkill: () =>
+        Effect.fail(new ActivePromptSkillError({ code: "conflict", detail: "Changed on disk" })),
+    },
+  });
+  recovering.open();
+  recovering.adapter.openDetail(
+    (await recovering.when(({ rows }) => rows.length > 0)).rows[0]!.ref,
+  );
+  await recovering.when(({ permissions }) => permissions.saveFile);
+  await recovering.adapter.saveFile("Old draft", recovering.adapter.getSnapshot().target.id);
+  save("catalogPending", recovering.adapter);
+  recoveryReply.resolve(Effect.fail(new SkillInventoryError({ reason: "io-error" })));
+  fixture.catalogFailed = await recovering.when(
+    ({ controls: { rereadFile } }) => rereadFile.reason === "catalog-failed",
+  );
+
+  for (const [coverageReason, localStatus] of [
+    ["partial-no-fs-read", "indexing"],
+    ["partial-pending", "index-too-large"],
+    ["partial-truncated", "ready"],
+  ] as const) {
+    using progress = setup({
+      replies: {
+        listSkillInventory: fake({ ...first, coverage: coverageReason }),
+        listLibrarySkillSummaries: fake({ status: localStatus, items: [], nextCursor: null }),
+      },
+    });
+    progress.open();
+    fixture["inventory-" + coverageReason] = await progress.when(
+      ({ sourceProgress }) =>
+        sourceProgress.inventory?.reason === coverageReason &&
+        sourceProgress.local?.reason === localStatus,
+    );
+  }
+  for (const reason of [
+    "target-unavailable",
+    "cursor-invalid",
+    "cursor-expired",
+    "snapshot-changed",
+  ] as const) {
+    using failure = setup({
+      replies: {
+        listSkillInventory: () => Effect.fail(new SkillInventoryError({ reason })),
+      },
+    });
+    failure.open();
+    fixture["inventoryError-" + reason] = await failure.when(
+      ({ sourceProgress }) => sourceProgress.inventory?.reason === reason,
+    );
+  }
+  for (const [command, reason] of [
+    ["readRevision", "revision-unavailable"],
+    ["getSelection", "project-unavailable"],
+    ["inspectCheckout", "checkout-unavailable"],
+    ["readRevision", "source-changed"],
+  ] as const) {
+    using failure = setup({
+      replies: {
+        listLibrarySkillSummaries: fake({ status: "ready", items: [local], nextCursor: null }),
+        readRevision: fake({ summary, components: [] }),
+        [command]: () => Effect.fail(new LibraryOperationError({ reason })),
+      },
+    });
+    failure.adapter.setTab("library");
+    failure.open();
+    if (command === "inspectCheckout") await failure.adapter.openCheckout();
+    else
+      failure.adapter.openDetail(
+        (await failure.when(({ rows }) => rows[0]?.ref.kind === "local")).rows[0]!.ref,
+      );
+    fixture["localError-" + reason] = await failure.when(({ detail }) => detail?.kind === "error");
+  }
+  let createError: ActivePromptSkillError["code"] = "already_exists";
+  using creationError = setup({
+    capabilities: { providers: [creatableProvider("codex")] },
+    replies: {
+      createActivePromptSkill: () =>
+        Effect.fail(new ActivePromptSkillError({ code: createError, detail: "Fixture" })),
+    },
+  });
+  creationError.open();
+  await creationError.when(({ rows }) => rows.length > 0);
+  for (const code of ["already_exists", "invalid_name", "io_error"] as const) {
+    createError = code;
+    await creationError.adapter.createSkill(
+      {
+        instanceId: ProviderInstanceId.make("codex"),
+        scope: "user",
+        name: "Fixture",
+        body: "Body",
+      },
+      false,
+      creationError.adapter.getSnapshot().target.id,
+    );
+    save("creationError-" + code, creationError.adapter);
+  }
+
+  for (const [key, os, homePath] of [
+    ["claudeHostOverride", "linux", ""],
+    ["claudeRelativeHome", "linux", "user-config"],
+    ["windowsCreation", "windows", ""],
+  ] as const) {
+    using provider = setup({
+      replies: {
+        getProjectHarnessPins: fake({
+          projectId: project,
+          entries: [],
+          nextDriver: null,
+          lockedByPolicy: null,
+        }),
+      },
+      capabilities: {
+        providers: [creatableProvider("claudeAgent")],
+        environment: { ...config(host).environment, platform: { os, arch: "x64" } },
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          providerInstances: {
+            [ProviderInstanceId.make("claudeAgent")]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              config: { homePath },
+            },
+          },
+        },
+      },
+    });
+    provider.open();
+    await provider.adapter.openPins("driver", driver);
+    save(key, provider.adapter);
+  }
+
   const variants = Object.values(fixture).flatMap(({ detail }) => (detail ? [detail.kind] : []));
   expect([...new Set(variants)].sort()).toEqual([
     "checkout",
@@ -3056,7 +3425,9 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
     "publish",
     "pull",
   ]);
+  expectShellFixtureCoverage(fixture, results);
   expect(fixture).toEqual(skillsManagerFixture);
+  expect(results).toEqual(skillsManagerFixtureResults);
 });
 
 it.each(["visible", "suspended"] as const)(

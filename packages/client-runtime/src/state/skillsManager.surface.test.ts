@@ -1,0 +1,1829 @@
+import {
+  ActivePromptSkillError,
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  SkillInventoryError,
+  SkillInventoryPage,
+  ThreadId,
+  WS_METHODS,
+  clientRpcRequiredScopes,
+  sessionGrantsScope,
+  type AuthEnvironmentScope,
+  type AuthSessionState,
+  type ServerConfig,
+} from "@t3tools/contracts";
+import type {
+  LibraryComponentId,
+  LibraryPackageId,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import { describe, expect, it, vi } from "vite-plus/test";
+import capabilities from "../../../contracts/src/__fixtures__/skillsS1Capabilities.json" with { type: "json" };
+import inventory from "../../../contracts/src/__fixtures__/skillsS1Inventory.json" with { type: "json" };
+import type { SkillsHeldState, SkillsLaunchContext } from "../skillsManager.ts";
+import type {
+  ConnectSkillsChunk,
+  ConnectSkillsDemand,
+  ConnectSkillsSnapshot,
+  ConnectSkillsSpace,
+  ConnectSkillsStore,
+} from "./connectRegistry.ts";
+import { createSkillsShellAdapter, type SkillsManagerSnapshot } from "./skillsManager.ts";
+import { wsConnectOriginAtom } from "../relay/wsConnectSession.ts";
+
+type Inputs = Parameters<typeof createSkillsShellAdapter>[0];
+type Environment = ReturnType<Inputs["environment"]> extends Atom.Atom<infer A> ? A : never;
+type CommandName = keyof Inputs["commands"];
+type Request = { readonly environmentId: EnvironmentId; readonly input: unknown };
+class UnknownTransportError extends Schema.TaggedError<UnknownTransportError>()(
+  "UnknownTransportError",
+  {
+    reason: Schema.Literal("unknown-transport-error"),
+  },
+) {}
+type Reply = (
+  request: Request,
+) => Effect.Effect<unknown, SkillInventoryError | ActivePromptSkillError | UnknownTransportError>;
+type ConfigOverrides = { [K in keyof ServerConfig]?: ServerConfig[K] | undefined };
+
+const host = EnvironmentId.make("host");
+const project = ProjectId.make("project");
+const project2 = ProjectId.make("project-2");
+const thread = ThreadId.make("thread");
+const codexDriver = ProviderDriverKind.make("codex");
+const claudeDriver = ProviderDriverKind.make("claudeAgent");
+const packageId = "review-kit" as LibraryPackageId;
+const revisionId = `sha256:${"a".repeat(64)}` as LibraryRevisionId;
+const olderRevisionId = `sha256:${"b".repeat(64)}` as LibraryRevisionId;
+const componentId = "skill" as LibraryComponentId;
+const team1 = "team:00000000-0000-4000-8000-000000000001" as const;
+const team2 = "team:00000000-0000-4000-8000-000000000002" as const;
+const team3 = "team:00000000-0000-4000-8000-000000000003" as const;
+const team4 = "team:00000000-0000-4000-8000-000000000004" as const;
+
+const fullScopes: readonly AuthEnvironmentScope[] = [
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
+];
+
+const account = { origin: "https://connect.example", accountId: "acct-1", epoch: 1 } as const;
+
+const baseContext: SkillsLaunchContext = {
+  environmentId: host,
+  savedThreadId: thread,
+  draftProjectId: null,
+  isScratch: false,
+};
+
+const baseHeld: SkillsHeldState = {
+  projects: [{ environmentId: host, projectId: project, workspaceRoot: "/registered" }],
+  thread: {
+    environmentId: host,
+    threadId: thread,
+    projectId: project,
+    worktreePath: "/worktree",
+    providerInstanceId: ProviderInstanceId.make("codex"),
+  },
+};
+
+const decodePage = Schema.decodeUnknownSync(SkillInventoryPage);
+const basePage: SkillInventoryPage = { ...decodePage(inventory.page), nextCursor: null };
+
+const fake =
+  <T>(value: T): Reply =>
+  () =>
+    Effect.succeed(value);
+
+const creatableProvider = (
+  driver: ProviderDriverKind,
+  instanceId = driver as unknown as ProviderInstanceId,
+): ServerConfig["providers"][number] => ({
+  instanceId,
+  driver,
+  enabled: true,
+  installed: true,
+  version: "1.0.0",
+  status: "ready",
+  auth: { status: "authenticated" },
+  checkedAt: "2026-01-01T00:00:00.000Z",
+  models: [],
+  slashCommands: [],
+  skills: [],
+});
+
+const makeConfig = (
+  environmentId: EnvironmentId,
+  old = false,
+  overrides?: ConfigOverrides,
+): ServerConfig =>
+  ({
+    ...(old ? capabilities.serverBefore : capabilities.serverAfter),
+    environment: {
+      environmentId,
+      capabilities: {
+        ...(old ? capabilities.environmentBefore : capabilities.environmentAfter),
+        teamHostAccess: 1,
+      },
+    },
+    providers: [],
+    settings: { ...DEFAULT_SERVER_SETTINGS, activePromptsEnabled: true },
+    ...overrides,
+  }) as ServerConfig;
+
+const makeAuth = (permissions: readonly AuthEnvironmentScope[]): AuthSessionState =>
+  ({
+    authenticated: true,
+    auth: {
+      policy: "remote-reachable",
+      bootstrapMethods: [],
+      sessionMethods: [],
+      sessionCookieName: "skills-qa",
+    },
+    permissions,
+  }) as AuthSessionState;
+
+function makeSpace(
+  scope: ConnectSkillsSpace["ref"]["scope"],
+  overrides?: Partial<ConnectSkillsSpace>,
+): ConnectSkillsSpace {
+  const ref = { ...account, scope, generation: 1 } as ConnectSkillsSpace["ref"];
+  const firstChunk: ConnectSkillsChunk = {
+    kind: "packages",
+    nextCursor: null,
+    packages: [
+      {
+        packageId,
+        revisionCount: 1,
+        latestPublishedAt: "2026-01-01T00:00:00.000Z",
+        head: {
+          revisionId,
+          name: "Review Kit",
+          version: null,
+          publishedAt: "2026-01-01T00:00:00.000Z",
+          publisher: null,
+          summaryStatus: "ok",
+          skills: [{ componentId, name: "Review", description: "Review skill" }],
+          skillsComplete: true,
+          skillsNextCursor: null,
+        },
+      },
+    ],
+  };
+  return {
+    ref,
+    displayName: scope === "private" ? "Personal" : `Team ${scope.slice(-1)}`,
+    role: "owner",
+    mode: "skills",
+    status: "ready",
+    stale: false,
+    lastVerifiedAt: 1,
+    error: null,
+    first: firstChunk,
+    ...overrides,
+  };
+}
+
+function setup(
+  options: {
+    readonly context?: SkillsLaunchContext;
+    readonly old?: boolean;
+    readonly capabilities?: ConfigOverrides;
+    readonly grants?: readonly AuthEnvironmentScope[];
+    readonly held?: SkillsHeldState;
+    readonly replies?: Partial<Record<CommandName, Reply>>;
+    readonly connect?: ConnectSkillsSnapshot;
+    readonly hasCloudPublicConfig?: boolean;
+  } = {},
+) {
+  const registry = AtomRegistry.make();
+  const envs = Atom.family((id: EnvironmentId) => {
+    const value = makeConfig(id, options.old, options.capabilities);
+    return Atom.make<Environment>({
+      config: value,
+      authorization: {
+        socket: {},
+        route: {},
+        config: value,
+        session: makeAuth(options.grants ?? fullScopes),
+      },
+    });
+  });
+  const projection = Atom.make(options.held ?? baseHeld);
+  let shared: ConnectSkillsSnapshot = options.connect ?? {
+    account: null,
+    teamsStatus: "idle",
+    evictionGeneration: 0,
+    spaces: [],
+  };
+  const notifications = new Set<() => void>();
+  const counts: { name: CommandName; request: Request }[] = [];
+  let permAtomReads = 0;
+
+  const inject: Partial<Record<CommandName, Reply>> = {
+    listSkillInventory: fake(basePage),
+    listLibrarySkillSummaries: fake({ status: "ready", items: [], nextCursor: null }),
+    list: fake([]),
+    inspectCheckout: fake({
+      applies: "repository",
+      status: "missing",
+      selection: [],
+      selectionDigest: revisionId,
+      lockGeneration: 0,
+      lockDigest: null,
+      locked: [],
+      environmentGeneration: 1,
+    }),
+    ...options.replies,
+  };
+
+  const methods: Partial<Record<CommandName, string>> = {
+    listSkillInventory: WS_METHODS.skillsListInventory,
+    readSkillInventoryFile: WS_METHODS.skillsReadFile,
+    readActivePromptSkill: WS_METHODS.activePromptsReadSkill,
+    writeActivePromptSkill: WS_METHODS.activePromptsWriteSkill,
+    deleteActivePromptSkill: WS_METHODS.activePromptsDeleteSkill,
+    createActivePromptSkill: WS_METHODS.activePromptsCreateSkill,
+    listLibrarySkillSummaries: WS_METHODS.libraryListSkillSummaries,
+    getProjectHarnessPins: WS_METHODS.activePromptsGetProjectHarnessPins,
+    setProjectHarnessPins: WS_METHODS.activePromptsSetProjectHarnessPins,
+    readThreadInstructions: WS_METHODS.threadInstructionsRead,
+    list: WS_METHODS.libraryList,
+    readRevision: WS_METHODS.libraryReadRevision,
+    getSelection: WS_METHODS.libraryGetSelection,
+    previewSelection: WS_METHODS.libraryPreviewSelection,
+    commitSelection: WS_METHODS.libraryCommitSelection,
+    inspect: WS_METHODS.libraryInspect,
+    import: WS_METHODS.libraryImport,
+    previewExport: WS_METHODS.libraryPreviewExport,
+    exportRevision: WS_METHODS.libraryExportRevision,
+    importRevision: WS_METHODS.libraryImportRevision,
+    previewTransfer: WS_METHODS.libraryPreviewTransfer,
+    transfer: WS_METHODS.libraryTransfer,
+    inspectSource: WS_METHODS.libraryInspectSource,
+    importSource: WS_METHODS.libraryImportSource,
+    inspectCheckout: WS_METHODS.libraryInspectCheckout,
+    writeCheckoutLock: WS_METHODS.libraryWriteCheckoutLock,
+  };
+
+  const commands = new Proxy(
+    {},
+    {
+      get: (_, name: CommandName) => ({
+        label: name,
+        permissionAtom: (id: EnvironmentId, payload: unknown) =>
+          Atom.make((get) => {
+            permAtomReads += 1;
+            const result = get(envs(id)).authorization;
+            return (
+              result !== null &&
+              clientRpcRequiredScopes(methods[name] ?? "", payload).every((scope) =>
+                sessionGrantsScope(result.session, scope),
+              )
+            );
+          }),
+        run: (_registry: unknown, request: Request) =>
+          Effect.suspend(() => {
+            counts.push({ name, request });
+            return inject[name]?.(request) ?? Effect.void;
+          }),
+      }),
+    },
+  ) as Inputs["commands"];
+
+  const demand = vi.fn((_d: ConnectSkillsDemand) => {});
+  const loadMore = vi.fn<ConnectSkillsStore["loadMore"]>(async () => ({
+    ok: false,
+    error: "operation-failed",
+  }));
+  const previewPull = vi.fn<ConnectSkillsStore["previewPull"]>(async () => ({
+    ok: false,
+    error: "offline",
+  }));
+  const confirmPull = vi.fn<ConnectSkillsStore["confirmPull"]>(async () => ({
+    ok: true,
+    value: undefined,
+  }));
+  const removeRevision = vi.fn<ConnectSkillsStore["removeRevision"]>(async () => ({
+    ok: true,
+    value: undefined,
+  }));
+  const retrySpace = vi.fn<ConnectSkillsStore["retrySpace"]>(async () => ({
+    ok: true,
+    value: undefined,
+  }));
+  const openPackage = vi.fn<ConnectSkillsStore["openPackage"]>(async () => ({
+    ok: true,
+    value: { revisions: [], nextCursor: null },
+  }));
+  const previewPublish = vi.fn<ConnectSkillsStore["previewPublish"]>(async () => ({
+    ok: false,
+    error: "offline",
+  }));
+  const store = {
+    openPackage,
+    previewPublish,
+    subscribe: (listener: () => void) => {
+      notifications.add(listener);
+      return () => notifications.delete(listener);
+    },
+    getSnapshot: () => shared,
+    observeSkillSummaries: (value: ConnectSkillsDemand) => {
+      demand(value);
+      return { setDemand: demand, dispose: vi.fn() };
+    },
+    loadMore,
+    cancelReview: vi.fn(),
+    previewPull,
+    confirmPull,
+    removeRevision,
+    retrySpace,
+    refresh: vi.fn(async () => ({ ok: true, value: undefined })),
+  } as unknown as ConnectSkillsStore;
+
+  const adapter = createSkillsShellAdapter({
+    registry,
+    context: options.context ?? baseContext,
+    held: () => projection,
+    environment: envs,
+    connect: () => store,
+    commands,
+    hasCloudPublicConfig: options.hasCloudPublicConfig ?? true,
+  });
+
+  const when = (predicate: (state: SkillsManagerSnapshot) => boolean) => {
+    if (predicate(adapter.getSnapshot())) return Promise.resolve(adapter.getSnapshot());
+    return new Promise<SkillsManagerSnapshot>((resolve) => {
+      const unsub = adapter.subscribe(() => {
+        const current = adapter.getSnapshot();
+        if (predicate(current)) {
+          unsub();
+          resolve(current);
+        }
+      });
+    });
+  };
+
+  const publishConnect = (next: ConnectSkillsSnapshot) => {
+    shared = next;
+    for (const fn of notifications) fn();
+  };
+
+  return {
+    registry,
+    envs,
+    projection,
+    adapter,
+    counts,
+    store,
+    retrySpace,
+    openPackage,
+    previewPull,
+    loadMore,
+    when,
+    publishConnect,
+    resetPermReads: () => {
+      permAtomReads = 0;
+    },
+    getPermReads: () => permAtomReads,
+    [Symbol.dispose]: () => adapter.dispose(),
+  };
+}
+
+describe("Skills published surface", () => {
+  it("R1 restores the tab's pin scope after closing Harness or Environment pins", async () => {
+    using h = setup({
+      context: { ...baseContext, savedThreadId: null, draftProjectId: project },
+      capabilities: {
+        providers: [creatableProvider(codexDriver), creatableProvider(claudeDriver)],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          defaultActivePromptSkills: ["env-only"],
+          projectSettingsOverrides: {
+            [project]: { defaultActivePromptSkills: ["project-only", "review"] },
+          },
+        },
+      },
+      replies: {
+        readSkillInventoryFile: (req) =>
+          Effect.succeed({
+            ...inventory.found,
+            copyId: (req.input as { copyId: string }).copyId,
+          }),
+        getProjectHarnessPins: fake({
+          projectId: project,
+          entries: [{ driver: codexDriver, skillNames: ["codex-only", "review"] }],
+          nextDriver: null,
+          lockedByPolicy: null,
+        }),
+        setProjectHarnessPins: fake({
+          projectId: project,
+          driver: codexDriver,
+          configuredOverride: ["codex-only"],
+          effectiveOverride: ["codex-only"],
+        }),
+        deleteActivePromptSkill: fake({
+          deleted: true,
+          remaining: "none",
+          filePath: "/worktree/review/SKILL.md",
+        }),
+        createActivePromptSkill: fake({
+          name: "claude-skill",
+          filePath: "/example/claude-skill/SKILL.md",
+          scope: "user",
+          discovered: true,
+        }),
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.when(({ rows }) => rows.length > 0);
+    expect(h.adapter.getSnapshot().pinTarget).toEqual({ scope: "project" });
+
+    // Open Harness pins -> codex, then close it.
+    await h.adapter.openPins("driver", codexDriver);
+    expect(h.adapter.getSnapshot().detail?.kind).toBe("pins");
+    h.adapter.closeDetail();
+    const afterClose = h.adapter.getSnapshot();
+
+    expect(afterClose.detail).toBeNull();
+    expect(afterClose.pinTarget).toEqual({ scope: "project" });
+    expect(afterClose.configuredPins.map((p) => p.key)).toEqual(["project-only", "review"]);
+
+    const claudeEntry = afterClose.creatableInstances.find((i) => i.driver === claudeDriver);
+    expect(claudeEntry?.pinAfterCreate).toEqual({ enabled: true, reason: null });
+    const created = await h.adapter.createSkill(
+      { instanceId: claudeEntry!.instanceId, scope: "user", name: "Claude Skill", body: "Body" },
+      true,
+      afterClose.target.id,
+    );
+    expect(created).toEqual({
+      ok: true,
+      value: { name: "claude-skill", discovered: true, pinned: true },
+    });
+    expect(h.adapter.getSnapshot().fileReceipt).toMatchObject({
+      kind: "created",
+      pin: { kind: "pinned" },
+    });
+
+    await h.when(
+      ({ sources, rows }) =>
+        sources.find((s) => s.id === "inventory")?.status === "ready" && rows.length > 0,
+    );
+
+    const row = h.adapter.getSnapshot().rows[0]!;
+    await h.adapter.togglePin(row.ref);
+    expect(h.counts.some((c) => c.name === "setProjectHarnessPins")).toBe(false);
+    expect(h.counts.filter((c) => c.name === "updateSettings").at(-1)?.request.input).toMatchObject(
+      {
+        patch: {
+          projectSettingsOverrides: { [project]: { defaultActivePromptSkills: ["project-only"] } },
+        },
+      },
+    );
+
+    h.counts.length = 0;
+    await h.adapter.openPins("driver", codexDriver);
+    h.adapter.closeDetail();
+    h.adapter.openDetail(row.ref);
+    await h.when(({ detail }) => detail?.kind === "inventory");
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      cleanupTarget: { scope: "project" },
+    });
+    await h.adapter.deleteFile();
+    expect(h.counts.some((c) => c.name === "setProjectHarnessPins")).toBe(false);
+    expect(h.counts.filter((c) => c.name === "updateSettings").at(-1)?.request.input).toMatchObject(
+      {
+        patch: {
+          projectSettingsOverrides: { [project]: { defaultActivePromptSkills: ["project-only"] } },
+        },
+      },
+    );
+
+    await h.when(
+      ({ sources, rows }) =>
+        sources.find((s) => s.id === "inventory")?.status === "ready" && rows.length > 0,
+    );
+    h.counts.length = 0;
+    await h.adapter.openPins("environment");
+    h.adapter.closeDetail();
+    expect(h.adapter.getSnapshot().pinTarget).toEqual({ scope: "project" });
+    const nextRow = h.adapter.getSnapshot().rows[0]!;
+    await h.adapter.togglePin(nextRow.ref);
+    expect(h.counts.find((c) => c.name === "updateSettings")?.request.input).toEqual({
+      patch: {
+        projectSettingsOverrides: { [project]: { defaultActivePromptSkills: ["project-only"] } },
+      },
+    });
+  });
+
+  it("R2 suspends every capability while retaining the visible data and pin keys", async () => {
+    using h = setup({
+      capabilities: { providers: [creatableProvider(codexDriver)] },
+      replies: { readSkillInventoryFile: fake(inventory.found) },
+      connect: {
+        account,
+        teamsStatus: "ready",
+        evictionGeneration: 0,
+        spaces: [makeSpace("private")],
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.when(({ rows }) => rows.length > 0);
+    h.adapter.openDetail(h.adapter.getSnapshot().rows[0]!.ref);
+    await h.when(({ detail }) => detail?.kind === "inventory");
+    expect(h.adapter.getSnapshot().filePins).toHaveLength(1);
+
+    const visible = h.adapter.getSnapshot();
+    h.adapter.setSuspended(true);
+    const snap = h.adapter.getSnapshot();
+    expect(snap.suspended).toBe(true);
+    expect(snap.rows[0]?.ref).toBe(visible.rows[0]?.ref);
+    expect(snap.filePins.map(({ key, pinned }) => ({ key, pinned }))).toEqual(
+      visible.filePins.map(({ key, pinned }) => ({ key, pinned })),
+    );
+    expect(snap.creatableInstances).toHaveLength(1);
+    const collect = (value: unknown): unknown[] => {
+      if (!value || typeof value !== "object") return [];
+      if ("enabled" in value && "reason" in value) return [value];
+      return Object.values(value).flatMap(collect);
+    };
+    expect(collect(snap)).not.toHaveLength(0);
+    expect(collect(snap)).toEqual(
+      collect(snap).map(() => ({ enabled: false, reason: "suspended" })),
+    );
+    h.counts.length = 0;
+    await expect(h.adapter.togglePin(snap.rows[0]!.ref)).resolves.toEqual({
+      ok: false,
+      error: "denied",
+    });
+    await expect(
+      h.adapter.createSkill(
+        {
+          instanceId: snap.creatableInstances[0]!.instanceId,
+          scope: "user",
+          name: "Test",
+          body: "Body",
+        },
+        false,
+        snap.target.id,
+      ),
+    ).resolves.toEqual({ ok: false, error: "denied" });
+    h.adapter.retry("inventory");
+    expect(h.counts).toEqual([]);
+  });
+
+  it("R3 respects the Local read grant and explains path-only checkout", async () => {
+    using h = setup({
+      context: { ...baseContext, requestedTab: "library" },
+      grants: [AuthFilesystemReadScope],
+      replies: {
+        listLibrarySkillSummaries: fake({
+          status: "ready",
+          nextCursor: null,
+          items: [
+            {
+              packageId,
+              revisionId,
+              componentId,
+              name: "Review",
+              description: "Local skill",
+              componentCount: 1,
+            },
+          ],
+        }),
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.when(({ rows }) => rows.length > 0);
+    const snap = h.adapter.getSnapshot();
+    expect(snap.permissions.readRevision).toBe(false);
+    expect(snap.rows[0]?.open).toEqual({ enabled: false, reason: "denied" });
+    h.adapter.openDetail(snap.rows[0]!.ref);
+    expect(h.adapter.getSnapshot().detail).toBeNull();
+    expect(h.counts.some(({ name }) => name === "readRevision")).toBe(false);
+
+    expect(snap.controls.openCheckout).toEqual({ enabled: true, reason: null });
+    await h.adapter.openCheckout(false);
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "checkout",
+      pin: null,
+      pinUnavailableReason: "denied",
+    });
+    using portable = setup({ grants: [AuthSettingsWriteScope] });
+    portable.adapter.setVisible(true);
+    portable.adapter.openLocalTools();
+    expect(portable.adapter.getSnapshot()).toMatchObject({
+      detail: { kind: "package" },
+      controls: { openRegisteredCheckout: { enabled: false, reason: "denied" } },
+    });
+    await expect(portable.adapter.openCheckout(true)).resolves.toEqual({
+      ok: false,
+      error: "denied",
+    });
+    expect(portable.counts.some(({ name }) => name === "inspectCheckout")).toBe(false);
+
+    using older = setup({ old: true });
+    older.adapter.setVisible(true);
+    await older.adapter.openCheckout();
+    expect(older.adapter.getSnapshot().detail).toMatchObject({
+      kind: "checkout",
+      pin: null,
+      pinUnavailableReason: "unsupported",
+    });
+  });
+
+  it("R3 disables Retry after the Local read grant is withdrawn", async () => {
+    using h = setup({
+      context: { ...baseContext, requestedTab: "library" },
+      replies: {
+        listLibrarySkillSummaries: fake({
+          status: "ready",
+          nextCursor: null,
+          items: [{ packageId, revisionId, kind: "skill", componentId, skillName: "Review" }],
+        }),
+        readRevision: () => Effect.fail(new SkillInventoryError({ reason: "io-error" })),
+      },
+    });
+    h.adapter.setVisible(true);
+    h.adapter.openDetail((await h.when(({ rows }) => rows[0]?.ref.kind === "local")).rows[0]!.ref);
+    expect(
+      (await h.when(({ detail }) => detail?.kind === "error")).controls.retryDetail.enabled,
+    ).toBe(true);
+    const env = h.registry.get(h.envs(host));
+    h.registry.set(h.envs(host), {
+      ...env,
+      authorization: { ...env.authorization!, session: makeAuth([AuthFilesystemReadScope]) },
+    });
+    const retried = await h.when(({ detailStatus }) => !detailStatus);
+    expect(retried.controls.retryDetail).toEqual({ enabled: false, reason: "denied" });
+    await expect(h.adapter.retryDetail()).resolves.toEqual({ ok: false, error: "denied" });
+    expect(h.counts.filter(({ name }) => name === "readRevision")).toHaveLength(1);
+  });
+
+  it("R4 retries evicted teams and gates retry in the group picker", async () => {
+    const deniedTeam = makeSpace(team1, {
+      status: "denied",
+      role: null,
+      error: "denied",
+      first: null,
+    });
+    using h = setup({
+      context: { ...baseContext, requestedTab: "connect" },
+      connect: {
+        account,
+        teamsStatus: "ready",
+        evictionGeneration: 1,
+        spaces: [makeSpace("private"), deniedTeam],
+      },
+    });
+    h.adapter.setVisible(true);
+    h.adapter.setTeamScopes([team1]);
+    const teamSource = h.adapter.getSnapshot().sources.find((s) => s.id === team1);
+    expect(teamSource?.status).toBe("denied");
+    expect(teamSource?.retry).toEqual({ enabled: true, reason: null });
+    // Calling retry(team1) actually dispatches store.retrySpace!
+    h.adapter.retry(team1);
+    expect(h.retrySpace).toHaveBeenCalledWith(deniedTeam.ref);
+
+    // Group picker: inventory/local unavailable yet retry enabled:true.
+    using g = setup({
+      context: {
+        environmentId: host,
+        savedThreadId: null,
+        draftProjectId: null,
+        isScratch: false,
+        requestedTab: "project",
+      },
+      held: {
+        groupProjectIds: [project, project2],
+        projects: [
+          { environmentId: host, projectId: project, workspaceRoot: "/p1" },
+          { environmentId: host, projectId: project2, workspaceRoot: "/p2" },
+        ],
+      },
+    });
+    g.adapter.setVisible(true);
+    const inv = g.adapter.getSnapshot().sources.find((s) => s.id === "inventory");
+    const loc = g.adapter.getSnapshot().sources.find((s) => s.id === "local");
+    expect(inv?.status).toBe("unavailable");
+    expect(inv?.retry).toEqual({ enabled: false, reason: "needs-project" });
+    expect(loc?.status).toBe("unavailable");
+    expect(loc?.retry).toEqual({ enabled: false, reason: "needs-project" });
+    g.counts.length = 0;
+    g.adapter.retry("inventory");
+    g.adapter.retry("local");
+    expect(g.counts).toEqual([]);
+  });
+
+  it("R5 publishes Local and Connect tools with the owning row availability", async () => {
+    let calls = 0;
+    using h = setup({
+      context: { ...baseContext, requestedTab: "library" },
+      replies: {
+        listLibrarySkillSummaries: () => {
+          calls += 1;
+          if (calls === 1)
+            return Effect.succeed({
+              status: "ready",
+              nextCursor: null,
+              items: [
+                {
+                  packageId,
+                  revisionId,
+                  componentId,
+                  name: "Review",
+                  description: "Local skill",
+                  componentCount: 1,
+                },
+              ],
+            });
+          return Effect.fail(new SkillInventoryError({ reason: "io-error" }));
+        },
+        readRevision: fake({
+          summary: {
+            packageId,
+            revisionId,
+            importedAt: "2026-01-01T00:00:00.000Z",
+            componentCount: 1,
+          },
+          components: [{ componentId, kind: "skill", name: "Review", description: "Local skill" }],
+          dependencies: [],
+        }),
+        getSelection: fake({ projectId: project, generation: 1, entries: [], lock: null }),
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.when(({ rows }) => rows.length > 0);
+    // Open local detail first to check shape.
+    h.adapter.openDetail(h.adapter.getSnapshot().rows[0]!.ref);
+    const localDetail = (await h.when(({ detail }) => detail?.kind === "local")).detail;
+    expect(localDetail).toMatchObject({ tools: { enabled: true, reason: null } });
+    h.adapter.closeDetail();
+
+    // Retry fails while keeping stale row.
+    h.adapter.retry("local");
+    await h.when(({ sources }) => sources.find((s) => s.id === "local")?.stale === true);
+    const staleRow = h.adapter.getSnapshot().rows[0]!;
+    expect(staleRow.tools).toEqual({ enabled: false, reason: "stale" });
+    h.adapter.openPackageTools(staleRow.ref);
+    expect(h.adapter.getSnapshot().packageTools).toBe(false);
+    expect(h.adapter.getSnapshot().toolsTarget).toBeNull();
+
+    // No-head Connect package detail has empty remoteActions and no detail.tools capability.
+    const noHeadSpace = makeSpace("private", {
+      first: {
+        kind: "packages",
+        nextCursor: null,
+        packages: [
+          {
+            packageId,
+            revisionCount: 0,
+            latestPublishedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      },
+    });
+    using c = setup({
+      context: { ...baseContext, requestedTab: "connect" },
+      connect: {
+        account,
+        teamsStatus: "ready",
+        evictionGeneration: 0,
+        spaces: [noHeadSpace],
+      },
+    });
+    c.adapter.setVisible(true);
+    const noHeadRow = c.adapter.getSnapshot().rows[0]!;
+    expect(noHeadRow.chips).toEqual([]);
+    c.adapter.openDetail(noHeadRow.ref);
+    const detail = c.adapter.getSnapshot().detail;
+    expect(detail?.kind).toBe("connect");
+    if (detail?.kind === "connect") {
+      expect(detail.remoteActions).toEqual([]);
+      expect(detail).toMatchObject({ tools: { enabled: true, reason: null } });
+    }
+  });
+
+  it("R6 retries Pull from retained non-head history", async () => {
+    const personal = makeSpace("private");
+    using h = setup({
+      context: { ...baseContext, requestedTab: "connect" },
+      connect: { account, teamsStatus: "ready", evictionGeneration: 0, spaces: [personal] },
+    });
+    h.openPackage.mockResolvedValue({
+      ok: true,
+      value: {
+        revisions: [
+          {
+            packageId,
+            revisionId: olderRevisionId,
+            publishedAt: "2026-01-01T00:00:00.000Z",
+            name: "Older revision",
+            version: null,
+            fileCount: 0,
+            totalBytes: 0,
+            sourceEnvironmentId: null,
+            publisher: { userId: "fixture-publisher", username: "fixture" },
+          },
+        ],
+        nextCursor: null,
+      },
+    });
+    h.previewPull.mockResolvedValue({ ok: false, error: "offline" });
+    h.adapter.setVisible(true);
+    const row = h.adapter.getSnapshot().rows[0]!;
+    h.adapter.openPackageTools(row.ref, personal.ref);
+    const pkgSnap = await h.when(
+      ({ detail }) => detail?.kind === "package" && detail.actions.length > 0,
+    );
+    expect(pkgSnap.detail?.kind).toBe("package");
+    const olderRef = pkgSnap.detail?.kind === "package" ? pkgSnap.detail.actions[0]! : undefined;
+    expect(olderRef?.revisionId).toBe(olderRevisionId);
+
+    await h.adapter.previewPull(olderRef!, host);
+    const errSnap = h.adapter.getSnapshot();
+    expect(errSnap.detail).toMatchObject({
+      kind: "error",
+      reason: "offline",
+      operation: { kind: "pull", ref: olderRef, destination: host },
+    });
+    expect(errSnap.controls.retryDetail).toEqual({ enabled: true, reason: null });
+    await expect(h.adapter.retryDetail()).resolves.toMatchObject({ ok: false, error: "offline" });
+    expect(h.previewPull).toHaveBeenCalledTimes(2);
+  });
+
+  it("R7 publishes pin policy and removal for each configured key", async () => {
+    using h = setup({
+      context: { ...baseContext, savedThreadId: null, draftProjectId: project },
+      capabilities: {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          defaultActivePromptSkills: ["review"],
+          projectSettingsOverrides: {
+            [project]: { defaultActivePromptSkills: ["review", "other"] },
+          },
+        },
+        managedPolicy: { lockedSettings: ["defaultActivePromptSkills"], organization: "QA Org" },
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.adapter.openPins("project");
+    const snap = h.adapter.getSnapshot();
+    expect(snap.detail).toMatchObject({ kind: "pins", scope: "project", policyLocked: true });
+    expect(snap.pinEdits.turnOff).toEqual({ enabled: false, reason: "policy-locked" });
+    expect(snap.configuredPins[0]).toMatchObject({
+      remove: { enabled: false, reason: "policy-locked" },
+    });
+    expect(snap.pinEdits.reset).toEqual({ enabled: true, reason: null });
+    await h.adapter.turnOffPins();
+    expect(h.counts.some((c) => c.name === "updateSettings")).toBe(false);
+
+    using bad = setup({
+      context: { ...baseContext, savedThreadId: null, draftProjectId: project },
+      capabilities: {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          projectSettingsOverrides: {
+            [project]: { defaultActivePromptSkills: ["review", ""] },
+          },
+        },
+      },
+    });
+    bad.adapter.setVisible(true);
+    await bad.when(({ rows }) => rows.length > 0);
+    await bad.adapter.openPins("project");
+    const badSnap = bad.adapter.getSnapshot();
+    expect(badSnap.configuredPins[0]).toMatchObject({
+      remove: { enabled: false, reason: "invalid-pins" },
+    });
+    expect(badSnap.rows[0]?.pin?.toggle).toEqual({ enabled: false, reason: "invalid-pins" });
+    await expect(bad.adapter.removePin("review")).resolves.toEqual({
+      ok: false,
+      error: "invalid-pins",
+    });
+
+    using twoBad = setup({
+      context: { ...baseContext, savedThreadId: null, draftProjectId: project },
+      capabilities: {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          projectSettingsOverrides: {
+            [project]: { defaultActivePromptSkills: ["", ""] },
+          },
+        },
+      },
+    });
+    twoBad.adapter.setVisible(true);
+    await twoBad.adapter.openPins("project");
+    expect(twoBad.adapter.getSnapshot().pinEdits.add).toEqual({
+      enabled: false,
+      reason: "invalid-pins",
+    });
+    expect(badSnap.configuredPins.find(({ key }) => key === "")?.remove.enabled).toBe(true);
+
+    using paused = setup({
+      context: { ...baseContext, savedThreadId: null, draftProjectId: project },
+      capabilities: {
+        managedPolicy: { lockedSettings: ["activePromptsEnabled"], organization: "QA Org" },
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: false,
+          defaultActivePromptSkills: ["review"],
+        },
+      },
+    });
+    paused.adapter.setVisible(true);
+    await paused.adapter.openPins("project");
+    expect(paused.adapter.getSnapshot()).toMatchObject({
+      detail: { policyLocked: false },
+      pinEdits: { add: { enabled: false, reason: "paused-add" } },
+      configuredPins: [{ key: "review", remove: { enabled: true, reason: null } }],
+    });
+  });
+
+  it("R8 leaves unrelated controls available beside a stale file", async () => {
+    let listCalls = 0;
+    using h = setup({
+      capabilities: { providers: [creatableProvider(codexDriver)] },
+      replies: {
+        readSkillInventoryFile: (req) =>
+          Effect.succeed({
+            ...inventory.found,
+            copyId: (req.input as { copyId: string }).copyId,
+          }),
+        listSkillInventory: () => {
+          listCalls += 1;
+          return Effect.succeed(
+            listCalls === 1
+              ? basePage
+              : { ...basePage, snapshotId: "cccccccccccccccccccccccccccccccc", rows: [] },
+          );
+        },
+      },
+      connect: {
+        account,
+        teamsStatus: "ready",
+        evictionGeneration: 0,
+        spaces: [makeSpace("private")],
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.when(({ rows }) => rows.length > 0);
+    h.adapter.openDetail(h.adapter.getSnapshot().rows[0]!.ref);
+    await h.when(({ detail }) => detail?.kind === "inventory");
+    h.adapter.setSuspended(true);
+    h.adapter.setSuspended(false);
+    const staleSnap = await h.when(({ detailStatus }) => detailStatus === "stale");
+
+    expect(staleSnap.controls.saveFile).toEqual({ enabled: false, reason: "stale" });
+    expect(staleSnap.controls.rereadFile).toEqual({ enabled: false, reason: "missing-copy" });
+    expect(staleSnap.controls.openLocalTools).toEqual({ enabled: true, reason: null });
+    expect(staleSnap.controls.openConnectTools).toEqual({ enabled: true, reason: null });
+    expect(staleSnap.creatableInstances[0]?.create).toEqual({ enabled: true, reason: null });
+    expect(staleSnap.pinEditors[0]?.open).toEqual({ enabled: true, reason: null });
+    expect(staleSnap.controls.openInstructions).toEqual({ enabled: true, reason: null });
+    h.adapter.setQuery("review");
+    const chip = h.adapter.getSnapshot().rows.find(({ ref }) => ref.kind === "connect")
+      ?.connectActions[0];
+    expect(chip?.pull[0]?.capability.enabled).toBe(true);
+    expect(chip?.remove.enabled).toBe(true);
+    await expect(h.adapter.previewPull(chip!.ref, host)).resolves.toEqual({
+      ok: false,
+      error: "offline",
+    });
+  });
+
+  it("R8 reloads the same copy after an external edit and isolates an in-flight save", async () => {
+    const entered = Promise.withResolvers<void>();
+    const saved = Promise.withResolvers<unknown>();
+    let file = inventory.found;
+    using h = setup({
+      capabilities: { providers: [creatableProvider(codexDriver)] },
+      replies: {
+        readSkillInventoryFile: () => Effect.sync(() => file),
+        writeActivePromptSkill: () =>
+          Effect.promise(() => {
+            entered.resolve();
+            return saved.promise;
+          }),
+      },
+    });
+    h.adapter.setVisible(true);
+    h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+    await h.when(({ permissions }) => permissions.saveFile);
+    h.adapter.setSuspended(true);
+    file = {
+      ...file,
+      content: "External edit",
+      s0EditContext: { ...file.s0EditContext, revision: "external" },
+    };
+    h.adapter.setSuspended(false);
+    await h.when(({ detailStatus }) => detailStatus === "stale");
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      detail: { content: inventory.found.content },
+      controls: { rereadFile: { enabled: true, reason: null } },
+    });
+    await expect(h.adapter.rereadFile()).resolves.toMatchObject({ ok: true });
+    const ready = h.adapter.getSnapshot();
+    expect(ready.detail).toMatchObject({
+      content: "External edit",
+      binding: { revision: "external" },
+    });
+    const writing = h.adapter.saveFile("Mine", ready.target.id);
+    await entered.promise;
+    const busy = h.adapter.getSnapshot();
+    expect(busy.controls.openInstructions).toEqual({ enabled: false, reason: "busy" });
+    expect(busy.rows[0]?.open).toEqual({ enabled: false, reason: "busy" });
+    expect(busy.controls.openLocalTools.enabled).toBe(true);
+    expect(busy.creatableInstances[0]?.create.enabled).toBe(true);
+    expect(busy.rows[0]?.pin?.toggle.enabled).toBe(true);
+    await expect(h.adapter.togglePin(busy.rows[0]!.ref)).resolves.toMatchObject({ ok: true });
+    saved.resolve({ filePath: "/worktree/SKILL.md", body: "Mine", revision: "mine" });
+    await expect(writing).resolves.toMatchObject({ ok: true });
+  });
+
+  it("R9 publishes cross-tab pin absence and keeps labeled receipts across context changes", async () => {
+    using h = setup({
+      context: {
+        ...baseContext,
+        savedThreadId: null,
+        draftProjectId: project,
+        requestedDriver: codexDriver,
+        requestedTab: "project",
+      },
+      capabilities: {
+        providers: [creatableProvider(codexDriver)],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          projectSettingsOverrides: {
+            [project]: {
+              defaultActivePromptSkills: ["project-only"],
+              activePromptSkillsByDriver: { [codexDriver]: ["driver-only"] },
+            },
+          },
+        },
+      },
+      replies: {
+        readSkillInventoryFile: (req) =>
+          Effect.succeed({
+            ...inventory.found,
+            copyId: (req.input as { copyId: string }).copyId,
+          }),
+        writeActivePromptSkill: fake({
+          filePath: "/worktree/review/SKILL.md",
+          fileId: "file-1",
+          revision: "rev-2",
+        }),
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.when(({ rows }) => rows.length > 0);
+
+    const projSnap = h.adapter.getSnapshot();
+    expect(projSnap.pins.configured).toEqual(["driver-only"]);
+    expect(projSnap.pinTarget).toEqual({ scope: "project" });
+    expect(projSnap.configuredPins.map((p) => p.key)).toEqual(["project-only"]);
+
+    h.adapter.openDetail(projSnap.rows[0]!.ref);
+    await h.when(({ permissions }) => permissions.saveFile);
+    await h.adapter.saveFile("# updated", h.adapter.getSnapshot().target.id);
+    const savedReceipt = h.adapter.getSnapshot().fileReceipt;
+    expect(savedReceipt?.kind).toBe("saved");
+    expect(savedReceipt).toMatchObject({
+      name: "review",
+      targetLabel: expect.stringContaining("/registered"),
+    });
+    h.adapter.setContext({
+      environmentId: host,
+      savedThreadId: null,
+      draftProjectId: project2,
+      isScratch: false,
+    });
+    expect(h.adapter.getSnapshot().fileReceipt).toBe(savedReceipt);
+    expect(h.adapter.getSnapshot().fileReceipt?.target).not.toBe(h.adapter.getSnapshot().target.id);
+
+    h.adapter.setContext({
+      environmentId: host,
+      savedThreadId: null,
+      draftProjectId: project,
+      isScratch: false,
+      requestedTab: "library",
+    });
+    await h.when(({ sources }) => sources.find((s) => s.id === "inventory")?.status === "ready");
+    h.adapter.setQuery("review");
+    const searchSnap = h.adapter.getSnapshot();
+    const invRow = searchSnap.rows.find((r) => r.ref.kind === "inventory");
+    expect(invRow).toBeDefined();
+    expect(invRow?.pin).toBeUndefined();
+    expect(invRow?.pinChoices).toBeUndefined();
+    expect(searchSnap.creatableInstances[0]?.pinAfterCreate).toEqual({
+      enabled: false,
+      reason: "needs-pin-scope",
+    });
+    h.adapter.openDetail(invRow!.ref);
+    await h.when(({ detail }) => detail?.kind === "inventory");
+    expect(h.adapter.getSnapshot().filePins).toEqual([]);
+    expect(h.adapter.getSnapshot().controls).toMatchObject({
+      createSkill: { enabled: true, reason: null },
+    });
+
+    using deniedTools = setup({
+      context: { ...baseContext, packageTools: true },
+      grants: [],
+    });
+    deniedTools.adapter.setVisible(true);
+    const dt = deniedTools.adapter.getSnapshot();
+    expect(dt.packageTools).toBe(false);
+    expect(dt.toolsTarget).toBeNull();
+    expect(dt.detail).toBeNull();
+    expect(dt.controls.closePackageTools).toEqual({ enabled: false, reason: "needs-detail" });
+    expect(dt.controls).toMatchObject({ createSkill: { enabled: false } });
+  });
+
+  it("R9 publishes creation capability for each location when no project is selected", async () => {
+    const group = {
+      ...baseHeld,
+      thread: null,
+      groupProjectIds: [project, project2],
+      projects: [
+        ...baseHeld.projects,
+        { environmentId: host, projectId: project2, workspaceRoot: "/second" },
+      ],
+    };
+    using h = setup({
+      context: { ...baseContext, savedThreadId: null, requestedTab: "project" },
+      held: group,
+      capabilities: { providers: [creatableProvider(codexDriver)] },
+      replies: { createActivePromptSkill: fake({ name: "review", discovered: true }) },
+    });
+    h.adapter.setVisible(true);
+    const selected = h.adapter.getSnapshot();
+    expect(selected).toMatchObject({
+      launch: { kind: "group" },
+      pinTarget: null,
+      controls: { createSkill: { enabled: true, reason: null } },
+      creatableInstances: [
+        {
+          locations: {
+            project: { root: null, create: { enabled: false, reason: "needs-project" } },
+            user: { create: { enabled: true, reason: null } },
+          },
+        },
+      ],
+    });
+    const draft = { instanceId: ProviderInstanceId.make("codex"), name: "review", body: "Body" };
+    await expect(
+      h.adapter.createSkill({ ...draft, scope: "project" }, false, selected.target.id),
+    ).resolves.toEqual({ ok: false, error: "needs-project" });
+    await expect(
+      h.adapter.createSkill({ ...draft, scope: "user" }, false, selected.target.id),
+    ).resolves.toMatchObject({ ok: true });
+    expect(h.counts.filter(({ name }) => name === "createActivePromptSkill")).toEqual([
+      {
+        name: "createActivePromptSkill",
+        request: { environmentId: host, input: { ...draft, scope: "user", cwd: null } },
+      },
+    ]);
+    using none = setup();
+    none.adapter.setVisible(true);
+    expect(none.adapter.getSnapshot().controls).toMatchObject({
+      createSkill: { enabled: false, reason: "no-providers" },
+    });
+  });
+
+  it("publishes copy identity and bounds an unknown transport failure", async () => {
+    using h = setup({
+      replies: {
+        readSkillInventoryFile: vi
+          .fn<Reply>()
+          .mockImplementationOnce(fake(inventory.found))
+          .mockImplementation(() =>
+            Effect.fail(new UnknownTransportError({ reason: "unknown-transport-error" })),
+          ),
+      },
+    });
+    h.adapter.setVisible(true);
+    const row = (await h.when(({ rows }) => rows.length > 0)).rows[0]!;
+    const identity = {
+      name: row.name,
+      provenance: basePage.rows[0]!.provenance,
+      copyId: basePage.rows[0]!.copyId,
+    };
+    expect(row).toMatchObject({ copyIdentity: identity });
+    expect(row).not.toHaveProperty("copyLabel");
+    h.adapter.openDetail(row.ref);
+    expect((await h.when(({ detail }) => detail?.kind === "inventory")).detail).toMatchObject({
+      copyIdentity: identity,
+    });
+    h.adapter.openDetail(row.ref);
+    expect((await h.when(({ detail }) => detail?.kind === "error")).detail).toMatchObject({
+      reason: "operation-failed",
+    });
+  });
+
+  it("distinguishes an already current lock and unavailable selection authority", async () => {
+    using h = setup({
+      context: { ...baseContext, requestedTab: "library" },
+      capabilities: { libraryManagement: undefined },
+      replies: {
+        listLibrarySkillSummaries: fake({
+          status: "ready",
+          nextCursor: null,
+          items: [{ packageId, revisionId, kind: "skill", componentId, skillName: "Review" }],
+        }),
+        readRevision: fake({
+          summary: { packageId, revisionId },
+          components: [],
+          dependencies: [],
+        }),
+        inspectCheckout: fake({
+          applies: "repository",
+          status: "valid",
+          lockGeneration: 1,
+          selectionDigest: revisionId,
+        }),
+      },
+    });
+    h.adapter.setVisible(true);
+    h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+    const local = await h.when(({ detail }) => detail?.kind === "local");
+    expect(local.localSelectionEdits.whole).toEqual({ enabled: false, reason: "denied" });
+    h.adapter.openLocalTools();
+    await h.adapter.openCheckout(true);
+    expect(h.adapter.getSnapshot().controls.writeLock).toEqual({
+      enabled: false,
+      reason: "lock-current",
+    });
+  });
+
+  it("R10 honors the visible Claude config directory", () => {
+    using h = setup({
+      capabilities: {
+        providers: [creatableProvider(claudeDriver)],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          providerInstances: {
+            [ProviderInstanceId.make("claudeAgent")]: {
+              driver: claudeDriver,
+              config: { homePath: "" },
+              environment: [
+                {
+                  name: "CLAUDE_CONFIG_DIR",
+                  value: "/opt/claude-work",
+                  sensitive: false,
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+    h.adapter.setVisible(true);
+    expect(
+      h.adapter.createFilePath(ProviderInstanceId.make("claudeAgent"), "user", "My Skill"),
+    ).toBe("/opt/claude-work/skills/my-skill/SKILL.md");
+    expect(h.adapter.getSnapshot().creatableInstances[0]?.locations.user).toMatchObject({
+      pathPrecision: "exact",
+    });
+  });
+
+  it.each([
+    ["linux", false, "", "~/.claude/skills", "host-override"],
+    ["linux", true, "skills-profile", "skills-profile/skills", "server-relative"],
+    ["linux", true, "/chosen", "/chosen/skills", "exact"],
+    ["windows", false, "", "~\\.claude\\skills", "windows-home"],
+  ] as const)(
+    "R10 publishes %s creation precision with explicit config %s (%s)",
+    (os, useConfig, homePath, root, pathPrecision) => {
+      const id = ProviderInstanceId.make("claudeAgent");
+      using h = setup({
+        capabilities: {
+          environment: { ...makeConfig(host).environment, platform: { os, arch: "x64" } },
+          providers: [creatableProvider(claudeDriver)],
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: useConfig
+              ? {
+                  [id]: {
+                    driver: claudeDriver,
+                    config: { homePath },
+                    ...(pathPrecision === "exact" && {
+                      environment: [
+                        { name: "CLAUDE_CONFIG_DIR", value: "/ignored", sensitive: false },
+                      ],
+                    }),
+                  },
+                }
+              : {},
+          },
+        },
+      });
+      h.adapter.setVisible(true);
+      expect(h.adapter.getSnapshot().creatableInstances[0]?.locations.user).toMatchObject({
+        root,
+        pathPrecision,
+      });
+      if (os === "windows")
+        expect(h.adapter.createFilePath(id, "user", "Example")).toBe(
+          "~\\.claude\\skills\\example\\SKILL.md",
+        );
+    },
+  );
+
+  it("P3-4 derives registry availability from the origin and labels review environments", async () => {
+    const personal = makeSpace("private");
+    using h = setup({
+      context: { ...baseContext, requestedTab: "connect", requestedDriver: codexDriver },
+      hasCloudPublicConfig: false,
+      capabilities: { environment: { ...makeConfig(host).environment, label: "Workbench" } },
+      connect: { account, teamsStatus: "ready", evictionGeneration: 0, spaces: [personal] },
+      replies: {
+        listLibrarySkillSummaries: fake({
+          status: "ready",
+          nextCursor: null,
+          items: [{ packageId, revisionId, kind: "skill", componentId, skillName: "Review" }],
+        }),
+        readRevision: fake({
+          summary: { packageId, revisionId },
+          components: [],
+          dependencies: [],
+        }),
+      },
+    });
+    h.adapter.setVisible(true);
+    expect(h.adapter.getSnapshot().controls.openConnectTools).toEqual({
+      enabled: false,
+      reason: "no-public-config",
+    });
+    expect(h.adapter.getSnapshot().pinEditors).toContainEqual({
+      scope: "driver",
+      driver: codexDriver,
+      open: { enabled: true, reason: null },
+    });
+    h.registry.set(wsConnectOriginAtom, account.origin);
+    expect(h.adapter.getSnapshot().controls.openConnectTools.enabled).toBe(true);
+    const action = h.adapter.getSnapshot().rows[0]!.chips[0]!.ref;
+    h.previewPull.mockResolvedValue({
+      ok: true,
+      value: {
+        ref: action,
+        reviewId: "pull",
+        files: [],
+        totalBytes: 0,
+        summary: {
+          packageId,
+          revisionId,
+          publishedAt: "2026-01-01T00:00:00.000Z",
+          name: "Review Kit",
+          version: null,
+          fileCount: 0,
+          totalBytes: 0,
+          sourceEnvironmentId: null,
+        },
+      },
+    });
+    await expect(h.adapter.previewPull(action, host)).resolves.toMatchObject({ ok: true });
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "pull",
+      destinationLabel: "Workbench",
+    });
+    h.adapter.setTab("library");
+    const local = (await h.when(({ rows }) => rows[0]?.ref.kind === "local")).rows[0]!.ref;
+    if (local.kind !== "local") throw new Error("Expected a Local revision");
+    vi.mocked(h.store.previewPublish).mockResolvedValue({
+      ok: true,
+      value: {
+        destination: personal.ref,
+        environmentId: host,
+        packageId,
+        revisionId,
+        reviewId: "publish",
+        files: [],
+        totalBytes: 0,
+        tooLarge: false,
+      },
+    });
+    await expect(h.adapter.previewPublish(local, personal.ref)).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "publish",
+      sourceEnvironmentLabel: "Workbench",
+    });
+  });
+
+  it("P3-4 refuses to filter an inaccessible Local lane", () => {
+    using h = setup({ grants: [AuthSettingsWriteScope] });
+    h.adapter.setVisible(true);
+    expect(h.adapter.getSnapshot().controls.setLocalPackageFilter).toEqual({
+      enabled: false,
+      reason: "denied",
+    });
+    h.adapter.setLocalPackageFilter(packageId);
+    expect(h.adapter.getSnapshot().localPackageFilter).toBeNull();
+  });
+});
+
+describe("WP5 Point 5: Cost and snapshot identity at 1,000 rows + 4 Connect spaces (counts & Object.is only)", () => {
+  function makeInventoryPage(count: number, prefix = "skill", nextCursor: string | null = null) {
+    const sample = basePage.rows[0]!;
+    return {
+      ...basePage,
+      nextCursor,
+      rows: Array.from({ length: count }, (_, i) => {
+        const id = `${prefix}-${String(i).padStart(4, "0")}`;
+        return {
+          ...sample,
+          copyId: `copy-${id}`,
+          name: id,
+          description: `Description for ${id}`,
+          observations: [
+            {
+              ...sample.observations[0]!,
+              nativeName: id,
+              pinKey: id,
+            },
+          ],
+        };
+      }),
+    } as SkillInventoryPage;
+  }
+
+  function makeRemoteSpace(
+    scope: ConnectSkillsSpace["ref"]["scope"],
+    prefix: string,
+    count: number,
+    nextCursor: string | null = null,
+  ): ConnectSkillsSpace {
+    const ref = { ...account, scope, generation: 1 } as ConnectSkillsSpace["ref"];
+    return {
+      ref,
+      displayName: scope === "private" ? "Personal" : `Team ${scope.slice(-1)}`,
+      role: "owner",
+      mode: "skills",
+      status: "ready",
+      stale: false,
+      lastVerifiedAt: 1,
+      error: null,
+      first: {
+        kind: "packages",
+        nextCursor,
+        packages: Array.from({ length: count }, (_, i) => ({
+          packageId: `${prefix}-pkg-${String(i).padStart(4, "0")}` as LibraryPackageId,
+          revisionCount: 1,
+          latestPublishedAt: "2026-01-01T00:00:00.000Z",
+          head: {
+            revisionId,
+            name: `${prefix}-pkg-${String(i).padStart(4, "0")}`,
+            version: null,
+            publishedAt: "2026-01-01T00:00:00.000Z",
+            publisher: null,
+            summaryStatus: "ok",
+            skills: [
+              {
+                componentId: `${prefix}-comp-${i}` as LibraryComponentId,
+                name: `${prefix}-skill-${String(i).padStart(4, "0")}`,
+                description: `Connect ${prefix} ${i}`,
+              },
+            ],
+            skillsComplete: true,
+            skillsNextCursor: null,
+          },
+        })),
+      },
+    };
+  }
+
+  it("measures no-op update (clean vs conflict detail), search keystrokes, 1-row pin toggle (busy churn vs external push), and source page arrival at 1,000 rows + 4 Connect spaces", async () => {
+    let resolvePinWrite: (() => void) | undefined;
+
+    const inv1000 = makeInventoryPage(1000, "skill");
+    const spacePrivate = makeRemoteSpace("private", "priv", 250);
+    const spaceT1 = makeRemoteSpace(team1, "t1", 250);
+    const spaceT2 = makeRemoteSpace(team2, "t2", 250);
+    const spaceT3 = makeRemoteSpace(team3, "t3", 240, "team3-cursor-2");
+    const spaceT4 = makeRemoteSpace(team4, "t4", 250);
+
+    using h = setup({
+      capabilities: {
+        providers: [creatableProvider(codexDriver)],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          defaultActivePromptSkills: ["skill-0001", "skill-0002"],
+        },
+      },
+      connect: {
+        account,
+        teamsStatus: "ready",
+        evictionGeneration: 0,
+        spaces: [spacePrivate, spaceT1, spaceT2, spaceT3, spaceT4],
+      },
+      replies: {
+        listSkillInventory: fake(inv1000),
+        listLibrarySkillSummaries: fake({
+          status: "ready",
+          nextCursor: null,
+          items: Array.from({ length: 10 }, (_, i) => ({
+            kind: "skill",
+            packageId: "local-pkg-" + i,
+            revisionId,
+            componentId: "local-c-" + i,
+            skillName: "local-skill-" + i,
+            packageName: "Local",
+          })),
+        }),
+        setActivePrompts: () =>
+          Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                resolvePinWrite = resolve;
+              }),
+          ),
+        readSkillInventoryFile: (req) =>
+          Effect.succeed({
+            ...inventory.found,
+            copyId: (req.input as { copyId: string }).copyId,
+          }),
+        writeActivePromptSkill: () =>
+          Effect.fail(
+            new ActivePromptSkillError({ code: "conflict", detail: "changed externally" }),
+          ),
+      },
+    });
+
+    h.adapter.setVisible(true);
+    h.adapter.setTeamScopes([team1, team2, team3]);
+    await h.when(
+      ({ rows, sources }) =>
+        rows.length === 1000 &&
+        sources.find((s) => s.id === "local")?.status === "ready" &&
+        sources.filter((s) => s.id === "private" || s.id.startsWith("team:")).length === 4,
+    );
+
+    let listenerCalls = 0;
+    const unsub = h.adapter.subscribe(() => {
+      listenerCalls += 1;
+    });
+
+    const snapBeforeNoop = h.adapter.getSnapshot();
+    expect(snapBeforeNoop.rows).toHaveLength(1000);
+    expect(
+      snapBeforeNoop.sources.filter((s) => s.id === "private" || s.id.startsWith("team:")),
+    ).toHaveLength(4);
+    listenerCalls = 0;
+    h.resetPermReads();
+    h.registry.set(h.projection, { ...baseHeld });
+    const snapAfterNoop = h.adapter.getSnapshot();
+    expect(listenerCalls).toBe(0);
+    expect(Object.is(snapBeforeNoop, snapAfterNoop)).toBe(true);
+    const fullNoopReads = h.getPermReads();
+    expect(fullNoopReads).toBeLessThan(80);
+
+    const keystrokeSteps: Array<Record<string, unknown>> = [];
+    for (const q of ["s", "sk", "skill-00", "skill-000", ""]) {
+      const prev = h.adapter.getSnapshot();
+      const prevById = new Map(prev.rows.map((r) => [r.id, r]));
+      listenerCalls = 0;
+      h.resetPermReads();
+      h.adapter.setQuery(q);
+      const next = h.adapter.getSnapshot();
+      const overlapping = next.rows.filter((r) => prevById.has(r.id));
+      const sameRowIdentity = overlapping.filter((r) => Object.is(prevById.get(r.id), r)).length;
+      keystrokeSteps.push({
+        query: q,
+        listenerCalls,
+        permAtomReads: h.getPermReads(),
+        prevRows: prev.rows.length,
+        nextRows: next.rows.length,
+        overlapping: overlapping.length,
+        sameRowIdentity,
+        keptControls: Object.is(prev.controls, next.controls),
+        keptTabs: Object.is(prev.tabs, next.tabs),
+        keptTeams: Object.is(prev.teams, next.teams),
+        keptSources: Object.is(prev.sources, next.sources),
+        keptPermissions: Object.is(prev.permissions, next.permissions),
+        keptConfiguredPins: Object.is(prev.configuredPins, next.configuredPins),
+        keptPins: Object.is(prev.pins, next.pins),
+        keptCreatable: Object.is(prev.creatableInstances, next.creatableInstances),
+      });
+      if (q === "skill-000") {
+        expect(next.rows).toHaveLength(50);
+        h.resetPermReads();
+        h.registry.set(h.projection, { ...h.registry.get(h.projection) });
+        expect(h.adapter.getSnapshot()).toBe(next);
+        expect(h.getPermReads()).toBeLessThanOrEqual(fullNoopReads + 1);
+      }
+    }
+    for (const step of keystrokeSteps) {
+      expect(step).toMatchObject({ listenerCalls: 1 });
+      expect(step.permAtomReads).toBeLessThan(80);
+      expect(step.sameRowIdentity).toBe(step.overlapping);
+    }
+    // Keystroke "skill-00" -> "skill-000" (neither overflows WINDOW): surviving rows & unrelated top-level fields keep identity.
+    expect(keystrokeSteps[3]).toMatchObject({
+      query: "skill-000",
+      listenerCalls: 1,
+      keptControls: true,
+      keptTabs: true,
+      keptTeams: true,
+      keptSources: true,
+      keptPermissions: true,
+      keptConfiguredPins: true,
+    });
+
+    // 3a. Toggling 1 pin via adapter.togglePin (busy: false -> true -> false)
+    const preToggle = h.adapter.getSnapshot();
+    const row0 = preToggle.rows[0]!;
+    listenerCalls = 0;
+    h.resetPermReads();
+    const togglePromise = h.adapter.togglePin(row0.ref);
+    const duringBusy = h.adapter.getSnapshot();
+    const keptDuringBusy = preToggle.rows
+      .slice(1)
+      .filter((r, i) => Object.is(r, duringBusy.rows[i + 1])).length;
+    // Simulate server settings/thread pin update before resolving write
+    h.registry.set(h.projection, {
+      ...baseHeld,
+      thread: {
+        ...baseHeld.thread!,
+        activePromptSkills: ["skill-0001", "skill-0002", "skill-0000"],
+      },
+    });
+    resolvePinWrite?.();
+    await togglePromise;
+    const postToggle = h.adapter.getSnapshot();
+    const keptPostToggle = preToggle.rows
+      .slice(1)
+      .filter((r, i) => Object.is(r, postToggle.rows[i + 1])).length;
+    expect(keptDuringBusy).toBe(999);
+    expect(duringBusy.teams).toBe(preToggle.teams);
+    expect(keptPostToggle).toBe(999);
+    expect(postToggle.teams).toBe(preToggle.teams);
+
+    // 3b. External pin update (no busy cycle): 999 of 999 untouched rows keep identity!
+    const preExternal = h.adapter.getSnapshot();
+    listenerCalls = 0;
+    h.resetPermReads();
+    h.registry.set(h.projection, {
+      ...baseHeld,
+      thread: {
+        ...baseHeld.thread!,
+        activePromptSkills: ["skill-0001", "skill-0002"],
+      },
+    });
+    const postExternal = h.adapter.getSnapshot();
+    const keptExternal = preExternal.rows
+      .slice(1)
+      .filter((r, i) => Object.is(r, postExternal.rows[i + 1])).length;
+    expect(keptExternal).toBe(999);
+
+    // 4a. Source page on active Connect tab (4 Connect spaces, 990 -> 1,000 rows via loadMore on Team 3)
+    h.adapter.setTab("connect");
+    const preConnectPage = h.adapter.getSnapshot();
+    expect(preConnectPage.rows).toHaveLength(990);
+    const preConnectById = new Map(preConnectPage.rows.map((r) => [r.id, r]));
+    h.loadMore.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        kind: "packages",
+        nextCursor: null,
+        packages: Array.from({ length: 10 }, (_, i) => ({
+          packageId: `t3-extra-pkg-${i}` as LibraryPackageId,
+          revisionCount: 1,
+          latestPublishedAt: "2026-01-01T00:00:00.000Z",
+          head: {
+            revisionId,
+            name: `t3-extra-pkg-${i}`,
+            version: null,
+            publishedAt: "2026-01-01T00:00:00.000Z",
+            publisher: null,
+            summaryStatus: "ok",
+            skills: [
+              {
+                componentId: `t3-extra-c-${i}` as LibraryComponentId,
+                name: `t3-extra-skill-${i}`,
+                description: "Extra",
+              },
+            ],
+            skillsComplete: true,
+            skillsNextCursor: null,
+          },
+        })),
+      },
+    });
+    listenerCalls = 0;
+    h.resetPermReads();
+    h.adapter.loadMore(team3);
+    await h.when(({ sources }) => sources.find((s) => s.id === team3)?.hasMore === false);
+    const postConnectPage = h.adapter.getSnapshot();
+    const overlapConnect = postConnectPage.rows.filter((r) => preConnectById.has(r.id));
+    const keptConnectRows = overlapConnect.filter((r) =>
+      Object.is(preConnectById.get(r.id), r),
+    ).length;
+    expect(keptConnectRows).toBe(990);
+    expect(postConnectPage.teams).toBe(preConnectPage.teams);
+
+    // 4b. Source page on inactive Connect space while on Thread tab (1,000 inventory rows)
+    h.adapter.setTab("thread");
+    const preInactivePush = h.adapter.getSnapshot();
+    expect(preInactivePush.rows).toHaveLength(1000);
+    listenerCalls = 0;
+    h.resetPermReads();
+    h.publishConnect({
+      account,
+      teamsStatus: "ready",
+      evictionGeneration: 0,
+      spaces: [
+        spacePrivate,
+        spaceT1,
+        spaceT2,
+        {
+          ...spaceT3,
+          first: {
+            kind: "packages",
+            nextCursor: null,
+            packages: [
+              ...(spaceT3.first!.kind === "packages" ? spaceT3.first!.packages : []),
+              {
+                packageId: "t3-bg-new" as LibraryPackageId,
+                revisionCount: 1,
+                latestPublishedAt: "2026-01-01T00:00:00.000Z",
+                head: {
+                  revisionId,
+                  name: "t3-bg-new",
+                  version: null,
+                  publishedAt: "2026-01-01T00:00:00.000Z",
+                  publisher: null,
+                  summaryStatus: "ok",
+                  skills: [
+                    {
+                      componentId: "t3-bg-c" as LibraryComponentId,
+                      name: "t3-bg-skill",
+                      description: "Background update",
+                    },
+                  ],
+                  skillsComplete: true,
+                  skillsNextCursor: null,
+                },
+              },
+            ],
+          },
+        },
+        spaceT4,
+      ],
+    });
+    const postInactivePush = h.adapter.getSnapshot();
+    expect(Object.is(preInactivePush.rows, postInactivePush.rows)).toBe(true);
+
+    // 5. No-op update while stale/conflict detail is open -> unstable detail identity (P2-9)!
+    h.adapter.openDetail(h.adapter.getSnapshot().rows[0]!.ref);
+    await h.when(({ permissions }) => permissions.saveFile);
+    h.adapter.refresh();
+    const checking = h.adapter.getSnapshot();
+    expect(checking.detailStatus).toBe("checking");
+    listenerCalls = 0;
+    h.registry.set(h.projection, { ...h.registry.get(h.projection) });
+    expect(h.adapter.getSnapshot()).toBe(checking);
+    expect(listenerCalls).toBe(0);
+    await h.when(({ permissions }) => permissions.saveFile);
+    await h.adapter.saveFile("# conflicting edit", h.adapter.getSnapshot().target.id);
+    await h.when(({ detailStatus }) => detailStatus === "stale");
+    const preConflictNoop = h.adapter.getSnapshot();
+    listenerCalls = 0;
+    h.resetPermReads();
+    h.registry.set(h.projection, { ...h.registry.get(h.projection) });
+    const postConflictNoop = h.adapter.getSnapshot();
+    expect(
+      Object.keys(postConflictNoop).filter(
+        (key) =>
+          postConflictNoop[key as keyof SkillsManagerSnapshot] !==
+          preConflictNoop[key as keyof SkillsManagerSnapshot],
+      ),
+    ).toEqual([]);
+    expect(listenerCalls).toBe(0);
+    expect(preConflictNoop).toBe(postConflictNoop);
+    expect(preConflictNoop.detail).toBe(postConflictNoop.detail);
+
+    unsub();
+  });
+});
