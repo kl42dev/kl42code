@@ -1929,7 +1929,7 @@ const WsLibraryImportSourceRpc = Rpc.make(WS_METHODS.libraryImportSource, {
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
 const WsLibraryAuthorMcpPackageRpc = Rpc.make(WS_METHODS.libraryAuthorMcpPackage, {
-  payload: LibraryRpc.LibraryAuthorMcpPackageInput,
+  payload: LibraryRpc.LibraryAuthorMcpPackageWireInput,
   success: LibraryRpc.LibraryImportView,
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });

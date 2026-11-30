@@ -1,18 +1,28 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { ProjectId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
+  ProjectId,
+  WS_METHODS,
+  WsRpcGroup,
+} from "@t3tools/contracts";
 import {
   LIBRARY_REPOSITORY_LOCK_FILE,
   type LibraryComponentId,
   type LibraryPackageId,
 } from "@t3tools/contracts/library";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import { RpcMessage, RpcSerialization, RpcServer } from "effect/rpc";
+import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
@@ -505,5 +515,262 @@ describe("LibraryManagement", () => {
           expect(JSON.stringify(error)).not.toContain(secretSentinel);
         }
       }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "validates the full serialized RPC payload on the authorized handler path without stripping keys or echoing input",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* LibraryManagement.LibraryManagement;
+        const group = WsRpcGroup.omit(
+          ...[...WsRpcGroup.requests.keys()].filter(
+            (
+              tag,
+            ): tag is Exclude<
+              keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+              typeof WS_METHODS.libraryAuthorMcpPackage
+            > => tag !== WS_METHODS.libraryAuthorMcpPackage,
+          ),
+        );
+        const startSerializedServer = (
+          scopes: ReadonlyArray<typeof AuthSettingsWriteScope | typeof AuthOrchestrationReadScope>,
+        ) =>
+          Effect.gen(function* () {
+            const responses = yield* Queue.unbounded<RpcMessage.FromServerEncoded>();
+            const receive =
+              yield* Deferred.make<Parameters<RpcServer.Protocol["Service"]["run"]>[0]>();
+            const protocol = yield* RpcServer.Protocol.make((write) =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(receive, write);
+                const serialization = yield* RpcSerialization.RpcSerialization;
+                return {
+                  disconnects: yield* Queue.unbounded<number>(),
+                  send: (_clientId, response) => Queue.offer(responses, response),
+                  end: () => Effect.void,
+                  clientIds: Effect.succeed(new Set([0])),
+                  initialMessage: Effect.succeedNone,
+                  supportsAck: true,
+                  supportsTransferables: false,
+                  supportsSpanPropagation: false,
+                  supportsNotifications: true,
+                  codecFor: serialization.codecFor,
+                };
+              }),
+            );
+            yield* RpcServer.make(group).pipe(
+              Effect.provide(
+                Layer.merge(
+                  group.toLayerHandler(WS_METHODS.libraryAuthorMcpPackage, (input) =>
+                    service.authorMcpPackage(input),
+                  ),
+                  RpcAuthorization.layer(scopes),
+                ),
+              ),
+              Effect.provideService(RpcServer.Protocol, protocol),
+              Effect.forkScoped,
+            );
+            const write = yield* Deferred.await(receive);
+            let nextId = 1;
+            const callRaw = (rawJson: string) =>
+              Effect.gen(function* () {
+                const id = String(nextId++);
+                yield* write(0, {
+                  _tag: "Request",
+                  id,
+                  tag: WS_METHODS.libraryAuthorMcpPackage,
+                  payload: JSON.parse(rawJson),
+                  headers: [],
+                });
+                const reply = yield* Queue.take(responses);
+                expect(reply._tag).toBe("Exit");
+                return reply;
+              });
+            return { callRaw };
+          });
+
+        const authorized = yield* startSerializedServer([AuthSettingsWriteScope]);
+        const base = {
+          packageId: "acme.wire-mcp",
+          componentId: "wire",
+          name: "Wire MCP",
+        };
+        const validHttp = { type: "http", auth: "none", url: "https://example.test/mcp" };
+
+        const malformedCases: ReadonlyArray<{
+          readonly label: string;
+          readonly rawJson: string;
+          readonly sentinels: ReadonlyArray<string>;
+        }> = [
+          {
+            label: "extra top-level field",
+            rawJson: JSON.stringify({ ...base, definition: validHttp, unexpected: "sentinel-top" }),
+            sentinels: ["sentinel-top", "unexpected"],
+          },
+          {
+            label: "extra definition field on HTTP none",
+            rawJson: JSON.stringify({
+              ...base,
+              definition: { ...validHttp, unexpected: "sentinel-def" },
+            }),
+            sentinels: ["sentinel-def"],
+          },
+          {
+            label: "headers on HTTP auth none",
+            rawJson: JSON.stringify({
+              ...base,
+              definition: {
+                ...validHttp,
+                headers: { "x-sentinel-none": { secret: "FIXTURE_SLOT" } },
+              },
+            }),
+            sentinels: ["x-sentinel-none", "FIXTURE_SLOT"],
+          },
+          {
+            label: "forbidden header alongside valid header",
+            rawJson: JSON.stringify({
+              ...base,
+              definition: {
+                ...validHttp,
+                auth: "secret",
+                headers: {
+                  "x-valid-hdr": { secret: "FIXTURE_SLOT" },
+                  host: { secret: "FIXTURE_SLOT" },
+                },
+              },
+            }),
+            sentinels: ["x-valid-hdr", "FIXTURE_SLOT"],
+          },
+          {
+            label: "differently cased duplicate header",
+            rawJson: JSON.stringify({
+              ...base,
+              definition: {
+                ...validHttp,
+                auth: "secret",
+                headers: {
+                  "x-dup-hdr": { secret: "SLOT_A" },
+                  "X-Dup-Hdr": { secret: "SLOT_B" },
+                },
+              },
+            }),
+            sentinels: ["x-dup-hdr", "X-Dup-Hdr", "SLOT_A", "SLOT_B"],
+          },
+          {
+            label: "unknown field on broker stdio",
+            rawJson: JSON.stringify({
+              ...base,
+              definition: {
+                type: "stdio",
+                activation: "broker",
+                command: "linear-mcp",
+                unexpected: "sentinel-stdio",
+              },
+            }),
+            sentinels: ["sentinel-stdio"],
+          },
+          {
+            label: "invalid URL value",
+            rawJson: JSON.stringify({
+              ...base,
+              definition: { ...validHttp, url: "https://example.test/mcp?fixture=sentinel-url" },
+            }),
+            sentinels: ["sentinel-url"],
+          },
+          {
+            label: "invalid secret slot name",
+            rawJson: JSON.stringify({
+              ...base,
+              definition: {
+                ...validHttp,
+                auth: "secret",
+                headers: { "x-fixture-marker": { secret: "invalid-slot" } },
+              },
+            }),
+            sentinels: ["x-fixture-marker", "invalid-slot"],
+          },
+          {
+            label: "extra key inside secret slot binding",
+            rawJson: JSON.stringify({
+              ...base,
+              definition: {
+                ...validHttp,
+                auth: "secret",
+                headers: { "x-valid": { secret: "FIXTURE_SLOT", extra: "sentinel-slot-extra" } },
+              },
+            }),
+            sentinels: ["sentinel-slot-extra"],
+          },
+          {
+            label: "non-object null payload",
+            rawJson: "null",
+            sentinels: [],
+          },
+        ];
+
+        for (const testCase of malformedCases) {
+          const reply = yield* authorized.callRaw(testCase.rawJson);
+          const wireText = JSON.stringify(reply);
+          expect(reply, testCase.label).toMatchObject({
+            _tag: "Exit",
+            exit: {
+              _tag: "Failure",
+              cause: [
+                {
+                  _tag: "Fail",
+                  error: {
+                    _tag: "LibraryOperationError",
+                    reason: "source-invalid",
+                  },
+                },
+              ],
+            },
+          });
+          for (const sentinel of testCase.sentinels) {
+            expect(wireText, `${testCase.label} must not echo ${sentinel}`).not.toContain(sentinel);
+          }
+        }
+        expect(yield* service.list()).toEqual([]);
+
+        // Unauthorized caller receives EnvironmentAuthorizationError even with an invalid payload.
+        const unauthorized = yield* startSerializedServer([AuthOrchestrationReadScope]);
+        const denied = yield* unauthorized.callRaw(
+          JSON.stringify({
+            ...base,
+            definition: { ...validHttp, url: "https://example.test/mcp?fixture=unauth-sentinel" },
+          }),
+        );
+        expect(denied).toMatchObject({
+          _tag: "Exit",
+          exit: {
+            _tag: "Failure",
+            cause: [
+              {
+                _tag: "Fail",
+                error: {
+                  _tag: "EnvironmentAuthorizationError",
+                  requiredPermission: AuthSettingsWriteScope,
+                },
+              },
+            ],
+          },
+        });
+        expect(JSON.stringify(denied)).not.toContain("unauth-sentinel");
+        expect(yield* service.list()).toEqual([]);
+
+        // Valid serialized payload (including own `__proto__` header) succeeds cleanly.
+        const validReply = yield* authorized.callRaw(
+          '{"packageId":"acme.wire-mcp","componentId":"wire","name":"Wire MCP","definition":{"type":"http","auth":"secret","url":"https://example.test/mcp","headers":{"__proto__":{"secret":"PROTO_SLOT"},"x-ok":{"secret":"OK_SLOT"}}}}',
+        );
+        expect(validReply).toMatchObject({
+          _tag: "Exit",
+          exit: {
+            _tag: "Success",
+            value: {
+              summary: { packageId: "acme.wire-mcp" },
+            },
+          },
+        });
+        expect(yield* service.list()).toHaveLength(1);
+      }).pipe(Effect.provide(Layer.merge(layer, RpcSerialization.layerJson)), Effect.scoped),
   );
 });

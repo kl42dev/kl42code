@@ -177,3 +177,13 @@ export const LibraryAuthorMcpPackageInput = Schema.Struct({
   definition: BrokerMcpDefinition,
 });
 export type LibraryAuthorMcpPackageInput = typeof LibraryAuthorMcpPackageInput.Type;
+
+/**
+ * Passthrough wire codec for `library.authorMcpPackage`. Keeps the typed client API while delivering
+ * the complete received JSON value to the authorized handler so strict validation runs before any
+ * excess keys are dropped and every rejection returns sanitized `LibraryOperationError`.
+ */
+export const LibraryAuthorMcpPackageWireInput = Schema.declare<LibraryAuthorMcpPackageInput>(
+  (_input): _input is LibraryAuthorMcpPackageInput => true,
+  { typeConstructor: { _tag: "LibraryAuthorMcpPackageWireInput" } },
+);
