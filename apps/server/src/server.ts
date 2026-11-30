@@ -150,6 +150,7 @@ import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolve
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
+import { makeResolveSkillCheckout } from "./workspace/SkillCheckoutTarget.ts";
 import * as TaskFolderStore from "./workspace/TaskFolderStore.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
@@ -235,6 +236,7 @@ import * as ResourceMonitorBinary from "./resourceTelemetry/ResourceMonitorBinar
 import * as ProcessGroupMetrics from "./resourceTelemetry/ProcessGroupMetrics.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as AntigravityUsage from "./provider/Drivers/AntigravityUsage.ts";
+import * as SkillInventory from "./provider/SkillInventory.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
@@ -677,10 +679,13 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
 );
 
 const layerLibraryManagement = Layer.mergeAll(
-  LibraryManagement.layerWithThreadCheckout(undefined).pipe(
+  Layer.unwrap(
+    makeResolveSkillCheckout.pipe(Effect.map(LibraryManagement.layerWithThreadCheckout)),
+  ).pipe(
     Layer.provide(LibraryCheckoutSelection.layer),
     Layer.provide(RuntimeLayer.layerProjectService),
     Layer.provide(ProjectionStoreV2.layer),
+    Layer.provide(TaskFolderStore.layer),
   ),
   LibrarySources.layer.pipe(Layer.provide(LibrarySources.layerTransport)),
 ).pipe(Layer.provide(PackageLibrary.layer));
@@ -956,8 +961,14 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer.pipe(
       Layer.provide(
-        ThreadToolsService.layer.pipe(
-          Layer.provide(Layer.merge(ProjectionStoreV2.layer, McpCatalogEvidence.layer)),
+        Layer.merge(
+          ThreadToolsService.layer.pipe(
+            Layer.provide(Layer.merge(ProjectionStoreV2.layer, McpCatalogEvidence.layer)),
+          ),
+          // Share one server-wide queue and 16-entry inventory snapshot cache across WS connections.
+          SkillInventory.layer.pipe(
+            Layer.provide(Layer.merge(ProjectionStoreV2.layer, TaskFolderStore.layer)),
+          ),
         ),
       ),
     ),

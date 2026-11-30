@@ -14,6 +14,7 @@ import {
   type ActivePromptReadSkillInput,
   type ActivePromptReadSkillResult,
   ActivePromptSkillError,
+  ActivePromptSkillName,
   type ActivePromptWriteSkillInput,
   type ActivePromptWriteSkillResult,
   DEFAULT_SERVER_SETTINGS,
@@ -35,6 +36,7 @@ import {
   type ProjectId,
   type ProviderDriverKind,
   type ProviderInstanceId,
+  type SkillS0EditContext,
   mergeActivePromptCatalog,
   resolveEffectiveActivePromptSkills,
   type ServerProvider,
@@ -59,6 +61,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -182,6 +185,21 @@ function decodeSkillBytes(bytes: Uint8Array) {
   }
 }
 
+const MAX_MANAGED_EDIT_CHECK_ENTRIES = 256;
+
+interface EvaluateSkillEditContextInput {
+  readonly instanceId: ProviderInstanceId;
+  readonly driver: ProviderDriverKind;
+  readonly skillName: string;
+  readonly cwd: string | null;
+  readonly file: {
+    readonly file: string;
+    readonly real: string;
+    readonly info: FileSystem.File.Info;
+  };
+  readonly bytes: Uint8Array;
+}
+
 export class ActivePrompts extends Context.Service<
   ActivePrompts,
   {
@@ -209,6 +227,13 @@ export class ActivePrompts extends Context.Service<
     readonly readSkill: (
       input: ActivePromptReadSkillInput,
     ) => Effect.Effect<ActivePromptReadSkillResult, ActivePromptSkillError>;
+    /**
+     * Computes S0 edit eligibility and tokens from a held winning listing and already-read bytes
+     * without invoking provider discovery. Returns undefined when editing must be withheld.
+     */
+    readonly evaluateSkillEditContext: (
+      input: EvaluateSkillEditContextInput,
+    ) => Effect.Effect<SkillS0EditContext | undefined>;
     readonly writeSkill: (
       input: ActivePromptWriteSkillInput,
     ) => Effect.Effect<ActivePromptWriteSkillResult, ActivePromptSkillError>;
@@ -583,15 +608,22 @@ export const layer = Layer.effect(
 
     const managedSkillRoots = Effect.fn("ActivePrompts.managedSkillRoots")(function* (
       cwd: string | null,
+      maxEntries = Infinity,
     ) {
-      return yield* Effect.forEach(
-        yield* declaredManagedSkillRoots(cwd),
+      const declared = yield* declaredManagedSkillRoots(cwd);
+      const candidates =
+        maxEntries === Infinity
+          ? declared
+          : [...new Map(declared.map((root) => [root.directory, root])).values()];
+      const roots = yield* Effect.forEach(
+        candidates.slice(0, maxEntries),
         (root) =>
           realPathThroughExisting(path, root.directory).pipe(
             Effect.map((real) => ({ ...root, real })),
           ),
         { concurrency: 8 },
       );
+      return { roots, truncated: candidates.length > maxEntries };
     });
 
     // The file operation already traces these checks.
@@ -761,13 +793,16 @@ export const layer = Layer.effect(
       skill: ServerProviderSkill,
       file: { readonly file: string; readonly real: string },
       cwd: string | null,
+      maxEntries = Infinity,
     ) {
       const marked = activePromptManagedSkillKind(skill);
       if (marked !== undefined) return marked;
-      const roots = yield* managedSkillRoots(cwd);
+      const { roots, truncated: rootsTruncated } = yield* managedSkillRoots(cwd, maxEntries);
       const real = { path: file.real, missing: 0 };
       const atRoot = yield* managedKindAtPath(roots, file.file, real);
-      if (atRoot !== undefined || Option.isNone(providerRegistry)) return atRoot;
+      if (atRoot !== undefined) return atRoot;
+      if (rootsTruncated) return "builtIn" as const;
+      if (Option.isNone(providerRegistry)) return undefined;
 
       const registry = providerRegistry.value;
       const held = (yield* registry.getProviders).flatMap((provider) => [
@@ -788,15 +823,17 @@ export const layer = Layer.effect(
       }
 
       const managedLocators = new Map<string, ActivePromptManagedSkillKind>();
+      let locatorsTruncated = false;
       for (const list of held) {
         for (const candidate of list) {
           const kind = activePromptManagedSkillKind(candidate);
-          if (
-            kind !== undefined &&
-            path.isAbsolute(candidate.path) &&
-            (kind === "plugin" || !managedLocators.has(candidate.path))
-          ) {
+          if (kind === undefined || !path.isAbsolute(candidate.path)) continue;
+          if (managedLocators.has(candidate.path)) {
+            if (kind === "plugin") managedLocators.set(candidate.path, kind);
+          } else if (managedLocators.size < maxEntries) {
             managedLocators.set(candidate.path, kind);
+          } else {
+            locatorsTruncated = true;
           }
         }
       }
@@ -812,7 +849,7 @@ export const layer = Layer.effect(
         if (kind === "plugin") return kind;
         managed = kind;
       }
-      return managed;
+      return managed ?? (locatorsTruncated ? ("builtIn" as const) : undefined);
     });
 
     const readBytesBounded = (file: string) =>
@@ -1241,27 +1278,44 @@ export const layer = Layer.effect(
       }
     });
 
+    // Resolves trusted edit roots using a known driver without triggering provider discovery.
+    const trustedRootsForDriver = Effect.fn("ActivePrompts.trustedRootsForDriver")(
+      function* (input: {
+        readonly instanceId: ProviderInstanceId;
+        readonly driver: ProviderDriverKind | undefined;
+        readonly workspace: { readonly lexical: string; readonly real: string } | null;
+      }) {
+        const roots: Array<{ readonly lexical: string; readonly real: string }> = [];
+        if (input.workspace !== null) roots.push(input.workspace);
+        if (Option.isSome(homeDirectory)) {
+          const home = homeDirectory.value;
+          const claudeConfig =
+            activePromptSkillCreationRoots(input.driver)?.claudeConfig === true
+              ? [yield* claudeConfigDirectory(input.instanceId, input.workspace?.lexical ?? null)]
+              : [];
+          for (const candidate of [home, ...claudeConfig]) {
+            const real = yield* realPathOrNull(candidate);
+            if (real !== null) roots.push({ lexical: path.resolve(candidate), real });
+          }
+        }
+        return roots;
+      },
+    );
+
     // Folders whose skill files T3 may change: the selected registered project and personal ones.
     const trustedRoots = Effect.fn("ActivePrompts.trustedRoots")(function* (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string | null;
       readonly workspace: { readonly lexical: string; readonly real: string } | null;
     }) {
-      const roots: Array<{ readonly lexical: string; readonly real: string }> = [];
-      if (input.workspace !== null) roots.push(input.workspace);
-      if (Option.isSome(homeDirectory)) {
-        const home = homeDirectory.value;
-        const provider = yield* providerFor(input.instanceId, input.cwd);
-        const claudeConfig =
-          activePromptSkillCreationRoots(provider?.driver)?.claudeConfig === true
-            ? [yield* claudeConfigDirectory(input.instanceId, input.workspace?.lexical ?? null)]
-            : [];
-        for (const candidate of [home, ...claudeConfig]) {
-          const real = yield* realPathOrNull(candidate);
-          if (real !== null) roots.push({ lexical: path.resolve(candidate), real });
-        }
-      }
-      return roots;
+      const provider = Option.isSome(homeDirectory)
+        ? yield* providerFor(input.instanceId, input.cwd)
+        : undefined;
+      return yield* trustedRootsForDriver({
+        instanceId: input.instanceId,
+        driver: provider?.driver,
+        workspace: input.workspace,
+      });
     });
 
     const stateDirectory = Option.isSome(serverConfig)
@@ -1496,6 +1550,16 @@ export const layer = Layer.effect(
       ),
     );
 
+    const usesMachineSkillDiscovery = (instanceId: ProviderInstanceId) =>
+      Option.isSome(instanceRegistry)
+        ? Effect.map(instanceRegistry.value.listInstances, (instances) =>
+            instances.some(
+              (instance) =>
+                instance.instanceId === instanceId && instance.machineSkillDiscovery !== undefined,
+            ),
+          )
+        : Effect.succeed(false);
+
     const resolveExistingSkill = Effect.fn("ActivePrompts.resolveExistingSkill")(function* (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string | null;
@@ -1503,15 +1567,7 @@ export const layer = Layer.effect(
     }) {
       const machineRegistry =
         input.cwd === null && Option.isSome(providerRegistry) ? providerRegistry.value : undefined;
-      const usesFolderDiscovery =
-        machineRegistry !== undefined &&
-        Option.isSome(instanceRegistry) &&
-        (yield* instanceRegistry.value.listInstances).some(
-          (instance) =>
-            instance.instanceId === input.instanceId &&
-            instance.machineSkillDiscovery !== undefined,
-        );
-      if (machineRegistry !== undefined && usesFolderDiscovery) {
+      if (machineRegistry !== undefined && (yield* usesMachineSkillDiscovery(input.instanceId))) {
         yield* machineRegistry.refreshMachineSkills(input.instanceId, false, false);
         const inventory = yield* machineRegistry.workspaceSkillInventory({
           instanceId: input.instanceId,
@@ -1673,6 +1729,104 @@ export const layer = Layer.effect(
           path.relative(root.lexical, lexical) === path.relative(root.real, file.real),
       );
     };
+
+    const decodeSkillNameOption = Schema.decodeUnknownOption(ActivePromptSkillName);
+
+    const heldEditSkill = Effect.fn("ActivePrompts.heldEditSkill")(function* (
+      input: EvaluateSkillEditContextInput,
+    ) {
+      if (Option.isNone(providerRegistry)) return undefined;
+      const registry = providerRegistry.value;
+      const { instanceId, cwd } = input;
+      const provider = (yield* registry.getProviders).find((p) => p.instanceId === instanceId);
+      if (provider?.enabled !== true || provider.driver !== input.driver) return undefined;
+
+      let skills: ReadonlyArray<ServerProviderSkill>;
+      if (cwd === null) {
+        const discovers = yield* usesMachineSkillDiscovery(instanceId);
+        const inventory = yield* registry.workspaceSkillInventory({ instanceId, cwd });
+        if (discovers) {
+          if (inventory.outcome !== "current" || inventory.machineSkills === undefined)
+            return undefined;
+          skills = inventory.machineSkills;
+        } else {
+          if (inventory.outcome !== "current" && inventory.outcome !== "unsupported")
+            return undefined;
+          skills = withoutProjectSkills(provider.skills);
+        }
+      } else {
+        const scanCwd = yield* scanDirectory(cwd);
+        if (scanCwd !== cwd) return undefined;
+        const inventory = yield* registry.workspaceSkillInventory({ instanceId, cwd, scanCwd });
+        if (inventory.outcome !== "current") return undefined;
+        const snapshot = inventory.snapshot ?? heldSnapshot(provider, cwd, scanCwd);
+        if (
+          snapshot === undefined ||
+          snapshot.cwd !== cwd ||
+          workspaceSnapshotScanDirectory(snapshot) !== scanCwd ||
+          isProviderSkillListPending(snapshot)
+        )
+          return undefined;
+        skills = skillsWithMachineFallback(provider, snapshot, yield* Clock.currentTimeMillis);
+      }
+      return activePromptSkillsByName(skills).get(activePromptSkillKey(input.skillName));
+    });
+
+    const evaluateSkillEditContext = Effect.fn("ActivePrompts.evaluateSkillEditContext")(function* (
+      input: EvaluateSkillEditContextInput,
+    ) {
+      const skill = yield* heldEditSkill(input);
+      if (skill?.enabled !== true || !path.isAbsolute(skill.path)) return undefined;
+      const decodedName = decodeSkillNameOption(skill.name);
+      if (Option.isNone(decodedName)) return undefined;
+      const locator = path.resolve(skill.path);
+      if (locator !== input.file.file && path.join(locator, "SKILL.md") !== input.file.file)
+        return undefined;
+      const located = yield* locateSkillFile(skill.path).pipe(Effect.option);
+      if (
+        Option.isNone(located) ||
+        located.value.real !== input.file.real ||
+        path.resolve(located.value.file) !== input.file.file ||
+        !sameSkillFile(input.file.info, located.value.info)
+      )
+        return undefined;
+
+      const decoded = decodeSkillBytes(input.bytes);
+      if (decoded.truncated || !decoded.validUtf8 || decoded.revision === undefined) {
+        return undefined;
+      }
+      // C-7: TaskFolderStore checkouts outside KnownWorkspaces remain read-only preview in S1.
+      const workspace = input.cwd === null ? null : yield* registeredWorkspace(input.cwd);
+      if (input.cwd !== null && workspace === null) {
+        return undefined;
+      }
+      const roots = yield* trustedRootsForDriver({
+        instanceId: input.instanceId,
+        driver: input.driver,
+        workspace,
+      });
+      const managed = yield* managementOfSkillFile(
+        skill,
+        located.value,
+        input.cwd,
+        MAX_MANAGED_EDIT_CHECK_ENTRIES,
+      );
+      const refusal = yield* changeRefusal({
+        real: input.file.real,
+        managed,
+        roots,
+      });
+      if (refusal !== undefined) return undefined;
+      return {
+        instanceId: input.instanceId,
+        skillName: decodedName.value,
+        cwd: workspace === null ? null : workspace.lexical,
+        fileId: skillFileId(input.file.real, input.file.info),
+        revision: decoded.revision,
+        canEdit: true,
+        canDelete: linkFreeWithinRoot(located.value, roots),
+      } satisfies SkillS0EditContext;
+    });
 
     // Recheck the named file after disk I/O, before mutating its open handle.
     const requireSameFile = Effect.fn("ActivePrompts.requireSameFile")(function* (
@@ -1862,7 +2016,7 @@ export const layer = Layer.effect(
         });
       }
       // A linked folder on the way could place the skill elsewhere; check before and after creating it.
-      const managedRoots = yield* managedSkillRoots(input.cwd);
+      const { roots: managedRoots } = yield* managedSkillRoots(input.cwd);
       const outsideRoot = Effect.fnUntraced(function* (directory: string) {
         const real = yield* realPathThroughExisting(path, directory);
         return (
@@ -2008,6 +2162,7 @@ export const layer = Layer.effect(
       forThread,
       listSkills,
       readSkill,
+      evaluateSkillEditContext,
       writeSkill,
       createSkill,
       deleteSkill,
@@ -2039,6 +2194,9 @@ export const layerEmpty = Layer.succeed(
         truncated: false,
         unavailableReason: "missing",
       });
+    }),
+    evaluateSkillEditContext: Effect.fn("ActivePrompts.evaluateSkillEditContext")(function () {
+      return Effect.undefined;
     }),
     writeSkill: Effect.fn("ActivePrompts.writeSkill")(function () {
       return Effect.fail(

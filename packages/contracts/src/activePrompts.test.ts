@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import pins from "./__fixtures__/skillsS1Pins.json" with { type: "json" };
 import {
+  activePromptManagedSkillKind,
   GetProjectHarnessPinsInput,
   ProjectHarnessPinsError,
   ProjectHarnessPinsView,
@@ -121,4 +122,14 @@ describe("resolveEffectiveActivePromptSkills", () => {
       expect(resolveEffectiveActivePromptSkills(input)).toEqual({ source, configured, effective });
     },
   );
+});
+
+describe("activePromptManagedSkillKind", () => {
+  it("maps admin, managed, account-synced and trash scopes to legacy builtIn", () => {
+    for (const scope of ["system", "bundled", "admin", "managed", "account-synced", "trash"]) {
+      expect(activePromptManagedSkillKind({ scope })).toBe("builtIn");
+    }
+    expect(activePromptManagedSkillKind({ scope: "plugin" })).toBe("plugin");
+    expect(activePromptManagedSkillKind({ scope: "user" })).toBeUndefined();
+  });
 });
