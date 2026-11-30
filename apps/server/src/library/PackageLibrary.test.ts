@@ -249,16 +249,32 @@ describe("PackageLibrary skill summaries", () => {
 
         const first = yield* library.listSkillSummaries(query, sessionId);
         expect(first.nextCursor).not.toBeNull();
-        for (let index = 0; index < 8; index++) {
+        const cursors = [first.nextCursor!];
+        for (let index = 1; index < 8; index++) {
           const page = yield* library.listSkillSummaries(
             query,
             AuthSessionId.make(`session-${index}`),
           );
           expect(page.nextCursor).not.toBeNull();
+          cursors.push(page.nextCursor!);
         }
         expect(
+          yield* library.listSkillSummaries(
+            { packageId: "missing" as LibraryPackageId },
+            AuthSessionId.make("other"),
+          ),
+        ).toEqual({
+          status: "ready",
+          items: [],
+          nextCursor: null,
+        });
+        expect(
+          yield* library.listSkillSummaries({ ...query, cursor: cursors[0]! }, sessionId),
+        ).toMatchObject({ items: [{ componentId: "verify" }], nextCursor: null });
+        yield* library.listSkillSummaries(query, AuthSessionId.make("other"));
+        expect(
           yield* library
-            .listSkillSummaries({ ...query, cursor: first.nextCursor! }, sessionId)
+            .listSkillSummaries({ ...query, cursor: cursors[1]! }, AuthSessionId.make("session-1"))
             .pipe(Effect.flip),
         ).toMatchObject(skillsFixture.cursorError);
       }).pipe(Effect.provide(libraryLayer)),
