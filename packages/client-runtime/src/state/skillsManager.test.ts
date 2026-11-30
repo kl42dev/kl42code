@@ -1114,6 +1114,51 @@ it.each(["saved", "conflict"] as const)(
   },
 );
 
+it("forwards both file CAS tokens and advances only the revision after a save", async () => {
+  using h = setup({
+    replies: {
+      readSkillInventoryFile: fake(inventory.found),
+      writeActivePromptSkill: fake({
+        filePath: "/worktree/SKILL.md",
+        body: "Draft",
+        revision: "next-revision",
+      }),
+    },
+  });
+  h.open();
+  h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+  await h.when(({ permissions }) => permissions.saveFile);
+  await expect(h.adapter.saveFile("First draft")).resolves.toMatchObject({ ok: true });
+  await expect(h.adapter.saveFile("Second draft")).resolves.toMatchObject({ ok: true });
+  const { fileId, revision, cwd, instanceId, skillName } = inventory.found.s0EditContext;
+  expect(
+    h.counts.filter(({ name }) => name === "writeActivePromptSkill").map(({ request }) => request),
+  ).toEqual([
+    {
+      environmentId: host,
+      input: {
+        cwd,
+        instanceId,
+        skillName,
+        expectedFileId: fileId,
+        expectedRevision: revision,
+        content: "First draft",
+      },
+    },
+    {
+      environmentId: host,
+      input: {
+        cwd,
+        instanceId,
+        skillName,
+        expectedFileId: fileId,
+        expectedRevision: "next-revision",
+        content: "Second draft",
+      },
+    },
+  ]);
+});
+
 it("explains why stale and unselected Connect spaces cannot run actions", () => {
   const personal = { ...space("private"), stale: true };
   const named = space(team);
@@ -2230,6 +2275,32 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   p.open();
   await p.adapter.openPins("driver", driver);
   save("policyClear", p.adapter);
+  using unlocked = setup({
+    capabilities: {
+      settings: { ...DEFAULT_SERVER_SETTINGS, defaultActivePromptSkills: ["review"] },
+    },
+    replies: {
+      getProjectHarnessPins: fake({
+        projectId: project,
+        entries: [],
+        nextDriver: null,
+        lockedByPolicy: null,
+      }),
+    },
+  });
+  unlocked.open();
+  await unlocked.adapter.openPins("driver", driver);
+  save("unlockedDriverPins", unlocked.adapter);
+  expect(fixture.unlockedDriverPins).toMatchObject({
+    detail: {
+      kind: "pins",
+      scope: "driver",
+      stored: null,
+      inherited: ["review"],
+      lockedByPolicy: null,
+    },
+    permissions: { setProjectHarnessPins: true },
+  });
 
   const local = {
     kind: "skill",
