@@ -3,7 +3,7 @@ import {
   isolateBidiText,
   wsConnectTeamLabels,
 } from "../relay/wsConnectTeamLabels.ts";
-import { describe, expect, it, vi } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentAuthorizationError, EnvironmentId, ProjectId } from "@t3tools/contracts";
 import {
   CONNECT_REGISTRY_SPACE_HEADER,
@@ -29,6 +29,7 @@ import * as Effect from "effect/Effect";
 import type * as Exit from "effect/Exit";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -5023,8 +5024,7 @@ describe("createConnectSkillsWorkflow", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          let currentTime = 1_000_000;
-          using _now = vi.spyOn(Date, "now").mockImplementation(() => currentTime);
+          yield* TestClock.setTime(1_000_000);
 
           let teamsList: WsConnectMyTeam[] = [teamA, teamB];
           let denyTeamA = false;
@@ -5223,13 +5223,13 @@ describe("createConnectSkillsWorkflow", () => {
           // 6. 5-minute focus recheck (D-4): hide/refocus at +4m starts zero requests; at +5m forces revalidation.
           const countBeforeFocus = requests.length;
           obs.setDemand({ visible: false, scopes: ["private", teamAScope, teamBScope] });
-          currentTime += 4 * 60 * 1_000;
+          yield* TestClock.adjust("4 minutes");
           obs.setDemand({ visible: true, scopes: ["private", teamAScope, teamBScope] });
           yield* Effect.promise(() => waitForActiveRuns());
           expect(requests).toHaveLength(countBeforeFocus);
 
           obs.setDemand({ visible: false, scopes: ["private", teamAScope, teamBScope] });
-          currentTime += 60 * 1_000; // total +5 minutes
+          yield* TestClock.adjust("1 minute"); // total +5 minutes
           obs.setDemand({ visible: true, scopes: ["private", teamAScope, teamBScope] });
           yield* Effect.promise(() => waitForActiveRuns());
           expect(requests.length).toBeGreaterThan(countBeforeFocus);
@@ -5269,8 +5269,7 @@ describe("createConnectSkillsWorkflow", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          let currentTime = 2_000_000;
-          using _now = vi.spyOn(Date, "now").mockImplementation(() => currentTime);
+          yield* TestClock.setTime(2_000_000);
 
           let pullReply: () => Reply = () =>
             json(200, { summary: reviewKitSummary, revision: reviewKitEnvelope });
@@ -5346,7 +5345,7 @@ describe("createConnectSkillsWorkflow", () => {
           );
 
           // 3. 10-minute idle TTL expires remaining reviews.
-          currentTime += 10 * 60 * 1_000;
+          yield* TestClock.adjust("10 minutes");
           expect(yield* Effect.promise(() => skills.confirmPull(reviews[8]!, destination))).toEqual(
             {
               ok: false,

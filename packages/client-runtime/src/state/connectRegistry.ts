@@ -745,7 +745,7 @@ const SPACE_FORBIDDEN_HANDLED = Symbol("connect-registry-space-forbidden-handled
  */
 class ConnectRegistrySharedStore {
   private readonly registry: AtomRegistry.AtomRegistry;
-  private readonly clock: Clock.Clock = Clock.Clock.defaultValue();
+  private clock: Clock.Clock = Clock.Clock.defaultValue();
   private account: RegistryAccount | null = null;
   private accountEpoch = 0;
   private establishedOrigin: string | null = null;
@@ -820,6 +820,10 @@ class ConnectRegistrySharedStore {
     });
   }
 
+  captureClock(clock: Clock.Clock): void {
+    this.clock = clock;
+  }
+
   nowMs(): number {
     return this.clock.currentTimeMillisUnsafe();
   }
@@ -885,6 +889,7 @@ class ConnectRegistrySharedStore {
 
   private createSkillsBridge(): ConnectSkillsSharedBridge {
     return {
+      captureClock: (clock) => this.captureClock(clock),
       nowMs: () => this.nowMs(),
       readSelection: () => this.registry.get(registrySelectionAtom),
       subscribeSelection: (listener) => this.registry.subscribe(registrySelectionAtom, listener),
@@ -1259,11 +1264,13 @@ class ConnectRegistrySharedStore {
     const packagesGen = slot.packagesGeneration;
     const expectedOrigin = this.establishedOrigin ?? account.origin;
     const registry = this.registry;
+    const captureClock = (clock: Clock.Clock) => this.captureClock(clock);
     const isCurrent = () =>
       this.isSlotCurrent(slot, generation) && slot.packagesGeneration === packagesGen;
 
     void run(
       Effect.gen(function* () {
+        captureClock(yield* Clock.Clock);
         if (!isCurrent()) return yield* Effect.fail(STALE);
         const relay = yield* ManagedRelay.ManagedRelayClient;
         if (expectedOrigin !== null && relay.relayUrl !== expectedOrigin) {
@@ -1795,6 +1802,7 @@ class ConnectRegistrySharedStore {
       this.emit();
     }
 
+    const captureClock = (clock: Clock.Clock) => this.captureClock(clock);
     const execute = async (): Promise<{
       readonly ok: boolean;
       readonly teams: ReadonlyArray<WsConnectMyTeam> | null;
@@ -1802,6 +1810,7 @@ class ConnectRegistrySharedStore {
       try {
         const exit = await input.run(
           Effect.gen(function* () {
+            captureClock(yield* Clock.Clock);
             const relay = yield* ManagedRelay.ManagedRelayClient;
             if (expectedOrigin !== null && relay.relayUrl !== expectedOrigin) {
               return yield* Effect.fail(ORIGIN_CHANGED);
@@ -1945,7 +1954,9 @@ class ConnectRegistrySharedStore {
     const guard = () => {
       if (!this.isSlotCurrent(slot, generation)) throw STALE;
     };
+    const captureClock = (clock: Clock.Clock) => this.captureClock(clock);
     const currentRelay = Effect.gen(function* () {
+      captureClock(yield* Clock.Clock);
       const relay = yield* ManagedRelay.ManagedRelayClient;
       if (expectedOrigin !== null && relay.relayUrl !== expectedOrigin) {
         return yield* Effect.fail(ORIGIN_CHANGED);

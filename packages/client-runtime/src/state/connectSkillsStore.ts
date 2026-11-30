@@ -31,6 +31,7 @@ import type {
   WsConnectTeamRole,
 } from "@t3tools/contracts/wsConnectAuth";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -92,6 +93,7 @@ export interface ConnectSkillsSharedTeamsToken {
 }
 
 export interface ConnectSkillsSharedBridge {
+  captureClock(clock: Clock.Clock): void;
   nowMs(): number;
   readSelection(): ConnectSkillsSharedSelection;
   subscribeSelection(listener: () => void): () => void;
@@ -1811,11 +1813,13 @@ export class ConnectSkillsCoordinator {
     } = {},
   ): Promise<{ readonly origin: string; readonly value: A }> {
     const registry = this.registry;
+    const sharedStore = this.sharedStore;
     const isEpochCurrent = () =>
       this.epoch === expectedEpoch &&
       !this.terminalSignedOut &&
       sameAccountIdentity(this.account, expectedAccount);
     const effect = Effect.gen(function* () {
+      sharedStore.captureClock(yield* Clock.Clock);
       if (!isEpochCurrent()) return yield* Effect.fail(STALE);
       if (config.isCancelled?.()) return yield* Effect.fail(CANCELLED);
       const relay = yield* ManagedRelay.ManagedRelayClient;
