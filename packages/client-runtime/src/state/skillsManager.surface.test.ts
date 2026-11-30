@@ -532,7 +532,9 @@ describe("Skills published surface", () => {
 
   it("R2 suspends every capability while retaining the visible data and pin keys", async () => {
     using h = setup({
-      capabilities: { providers: [creatableProvider(codexDriver)] },
+      capabilities: {
+        providers: [creatableProvider(codexDriver), creatableProvider(claudeDriver)],
+      },
       replies: { readSkillInventoryFile: fake(inventory.found) },
       connect: {
         account,
@@ -555,7 +557,17 @@ describe("Skills published surface", () => {
     expect(snap.filePins.map(({ key, pinned }) => ({ key, pinned }))).toEqual(
       visible.filePins.map(({ key, pinned }) => ({ key, pinned })),
     );
-    expect(snap.creatableInstances).toHaveLength(1);
+    expect(snap.creatableInstances).toHaveLength(2);
+    expect(visible.pinEditors.filter(({ scope }) => scope === "driver")).toMatchObject([
+      { driver: claudeDriver },
+      { driver: codexDriver },
+    ]);
+    expect(snap.pinEditors).toEqual(
+      visible.pinEditors.map((editor) => ({
+        ...editor,
+        open: { enabled: false, reason: "suspended" },
+      })),
+    );
     const collect = (value: unknown): unknown[] => {
       if (!value || typeof value !== "object") return [];
       if ("enabled" in value && "reason" in value) return [value];

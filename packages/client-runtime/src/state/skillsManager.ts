@@ -469,7 +469,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         returnToGroup: skillCapability(groupReason()),
         dismissFileReceipt: skillCapability(fileReceipt ? null : "no-receipt"),
       }),
-      pinEditors: reuseUnchanged(previous?.pinEditors, pinEditors),
+      pinEditors: frozen?.pinEditors ?? reuseUnchanged(previous?.pinEditors, pinEditors),
       pinEdits: reuseUnchanged(previous?.pinEdits, pinEdits),
       filePins: frozen?.filePins ?? reuseUnchanged(previous?.filePins, filePins),
       localSelectionEdits: reuseUnchanged(previous?.localSelectionEdits, localSelectionEdits),
