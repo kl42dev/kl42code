@@ -761,6 +761,53 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
       );
     }),
   );
+
+  it.effect("proves the exact existing prefix of the neutral Setup parents", () =>
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      const agents = fx.path.join(fx.repo, ".agents");
+      yield* fx.fs.remove(agents, { recursive: true });
+      yield* fx.use(
+        Effect.gen(function* () {
+          const proofs = yield* Target.SkillMutationTarget;
+          const prove = proofs.proveSetupParents(SESSION, REGISTERED);
+          const missing = yield* prove;
+          assert.deepStrictEqual(missing.parents, [null, null]);
+          assert.strictEqual(missing.boundary.path, fx.repo);
+          yield* fx.fs.makeDirectory(agents);
+          const partial = yield* prove;
+          assert.strictEqual(partial.parents[0]?.path, agents);
+          assert.strictEqual(partial.parents[1], null);
+          assert.strictEqual(partial.targetIdentity, missing.targetIdentity);
+          yield* fx.fs.symlink("missing", fx.path.join(agents, ".git"));
+          assert.strictEqual((yield* Effect.flip(prove)).reason, "unowned-repository");
+        }),
+      );
+    }),
+  );
+
+  it.effect("can observe the literal link without granting rights over it", () =>
+    Effect.gen(function* () {
+      const fx = yield* fixture();
+      const parent = fx.neutral(fx.repo);
+      yield* fx.fs.makeDirectory(parent, { recursive: true });
+      yield* fx.fs.symlink("missing", fx.path.join(parent, "owned-link"));
+      yield* fx.use(
+        Effect.gen(function* () {
+          const proofs = yield* Target.SkillMutationTarget;
+          const proof = yield* proofs.proveDestination(SESSION, REGISTERED, "owned-link", {
+            observeLink: true,
+          });
+          if (proof.entry.kind !== "present") assert.fail("Expected the link entry");
+          assert.strictEqual(proof.entry.type, "SymbolicLink");
+          assert.strictEqual(proof.entry.linkTarget, "missing");
+          assert.deepStrictEqual(proof.operationClasses, []);
+          assert.strictEqual(proof.parents.length, 2);
+        }),
+      );
+    }),
+  );
+
   it.effect.each([".agents", ".agents/skills", ".agents/skills/example"] as const)(
     "refuses a repository boundary at %s",
     (component) =>

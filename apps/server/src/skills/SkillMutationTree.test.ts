@@ -1,0 +1,884 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous fixture changes at the native call boundary.
+import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import { AuthSessionId } from "@t3tools/contracts";
+import {
+  SkillOperationId,
+  SkillOperationRequestId,
+  SkillOperationTargetIdentity,
+} from "@t3tools/contracts/skillOperations";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Layer from "effect/Layer";
+
+import * as ServerConfig from "../config.ts";
+import * as Tree from "./SkillMutationTree.ts";
+import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
+import { sha256Digest } from "../library/libraryRevision.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
+import * as Journal from "./SkillOperationJournal.ts";
+import { openSkillTreeNative } from "./skillTreeNative.ts";
+
+const absent = { kind: "absent" } as const;
+const opId = SkillOperationId.make("a".repeat(32));
+
+const fixture = Effect.fn("SkillMutationTree.testFixture")(function* (
+  parents: "missing" | "partial" | "present" = "present",
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const temp = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-b3-" }));
+  const root = path.join(temp, "checkout");
+  const agents = path.join(root, ".agents");
+  const parent = path.join(agents, "skills");
+  const heldAgents = path.join(root, ".held");
+  const heldParent = path.join(heldAgents, "skills");
+  const decoy = path.join(temp, "decoy");
+  const decoyParent = path.join(decoy, "skills");
+  const materialized = path.join(temp, "materialized");
+  const successor = path.join(temp, "successor");
+  const leaf = "review";
+  const location = path.join(parent, leaf);
+  yield* fs.makeDirectory(decoyParent, { recursive: true });
+  yield* fs.makeDirectory(materialized);
+  yield* fs.makeDirectory(successor);
+  yield* fs.makeDirectory(parents === "present" ? parent : parents === "partial" ? agents : root, {
+    recursive: true,
+  });
+  const directory = (pathname: string) => {
+    const stat = NodeFS.lstatSync(pathname, { bigint: true });
+    return { path: pathname, identity: { dev: stat.dev, ino: stat.ino } };
+  };
+  const setupProof = (): ProvedSetupParents => ({
+    boundary: directory(root),
+    parents: [
+      NodeFS.existsSync(agents) ? directory(agents) : null,
+      NodeFS.existsSync(parent) ? directory(parent) : null,
+    ],
+    targetIdentity: SkillOperationTargetIdentity.make("setup-target"),
+  });
+  const proof = (name = leaf): ProvedTarget => {
+    const location = path.join(parent, name);
+    const stat = NodeFS.lstatSync(location, { bigint: true, throwIfNoEntry: false });
+    return {
+      rootKind: ".agents/skills",
+      boundary: directory(root),
+      parents: [directory(agents), directory(parent)],
+      parent: directory(parent),
+      leaf: name,
+      entry:
+        stat === undefined
+          ? absent
+          : {
+              kind: "present",
+              type: stat.isSymbolicLink()
+                ? "SymbolicLink"
+                : stat.isDirectory()
+                  ? "Directory"
+                  : "File",
+              identity: { dev: stat.dev, ino: stat.ino },
+              ...(stat.isSymbolicLink() && { linkTarget: NodeFS.readlinkSync(location) }),
+            },
+      sourceDefinition: null,
+      projectId: null,
+      checkoutKey: null,
+      git: { kind: "none", reason: "environment" },
+      projectWideLink: "unavailable",
+      operationClasses: ["filesystem"],
+      targetIdentity: SkillOperationTargetIdentity.make("target"),
+      observedAt: "test",
+    };
+  };
+  const swap = () => {
+    NodeFS.renameSync(agents, heldAgents);
+    NodeFS.symlinkSync(decoy, agents);
+  };
+  return {
+    fs,
+    path,
+    temp,
+    root,
+    agents,
+    parent,
+    heldAgents,
+    heldParent,
+    decoy,
+    decoyParent,
+    materialized,
+    successor,
+    leaf,
+    location,
+    proof,
+    setupProof,
+    swap,
+  };
+});
+
+const copy = {
+  files: [
+    { path: "SKILL.md", bytes: Buffer.from("skill"), executable: false },
+    { path: "bin/run", bytes: Buffer.from("tool"), executable: true },
+  ],
+  descriptorDigest: sha256Digest(
+    JSON.stringify([
+      ["SKILL.md", sha256Digest("skill"), 5, false],
+      ["bin/run", sha256Digest("tool"), 4, true],
+    ]),
+  ),
+};
+const stage = `.t3-skill-stage-${opId}`;
+const quarantine = `.t3-skill-quarantine-${opId}`;
+const swap = `.t3-skill-swap-${opId}`;
+type Fixture = Effect.Success<ReturnType<typeof fixture>>;
+type TreeService = Tree.SkillMutationTree["Service"];
+type Failure = Effect.Error<ReturnType<TreeService["placeLink"]>>;
+const onTree = <A>(f: (tree: TreeService) => Effect.Effect<A, Failure>) =>
+  Effect.flatMap(Tree.SkillMutationTree, f);
+const makeTree = (fx: Fixture, location = fx.location) => {
+  NodeFS.mkdirSync(location);
+  NodeFS.writeFileSync(fx.path.join(location, "SKILL.md"), "skill");
+};
+const assertTree = (fx: Fixture, location: string) => {
+  expect(NodeFS.readFileSync(fx.path.join(location, "SKILL.md"), "utf8")).toBe("skill");
+};
+
+const linkImage = Effect.fn("SkillMutationTree.testLinkImage")(function* (proof: ProvedTarget) {
+  const image = yield* onTree((tree) => tree.observe(proof));
+  if (image.kind !== "link") throw new Error("Expected a link in the fixture");
+  return image;
+});
+
+const treeImage = Effect.fn("SkillMutationTree.testTreeImage")(function* (proof: ProvedTarget) {
+  const image = yield* onTree((tree) => tree.observe(proof));
+  if (image.kind !== "tree") throw new Error("Expected a tree in the fixture");
+  return image;
+});
+
+const actions = [
+  "setup",
+  "place",
+  "replace",
+  "remove",
+  "observe",
+  "publish",
+  "quarantine",
+  "restore",
+  "discard",
+  "leftovers",
+] as const;
+type Action = (typeof actions)[number];
+const scenario = Effect.fn("SkillMutationTree.testScenario")(function* (action: Action) {
+  const fx = yield* fixture(action === "setup" ? "partial" : "present");
+  const invoke = (f: (tree: TreeService) => Effect.Effect<unknown, Failure>) => ({
+    fx,
+    run: onTree(f),
+  });
+  switch (action) {
+    case "setup": {
+      const proof = fx.setupProof();
+      return invoke((tree) => tree.createSetupParent(proof, [proof.parents[0]!.identity, null]));
+    }
+    case "place": {
+      const proof = fx.proof();
+      return invoke((tree) => tree.placeLink(proof, absent, fx.materialized));
+    }
+    case "replace":
+    case "remove": {
+      NodeFS.symlinkSync(fx.materialized, fx.location);
+      const proof = fx.proof();
+      const link = yield* linkImage(proof);
+      return action === "replace"
+        ? invoke((tree) => tree.replaceLink(proof, link, fx.successor, opId))
+        : invoke((tree) => tree.removeLink(proof, link));
+    }
+    case "observe":
+    case "quarantine": {
+      makeTree(fx);
+      const proof = fx.proof();
+      const image = yield* treeImage(proof);
+      return action === "observe"
+        ? invoke((tree) => tree.observe(proof))
+        : invoke((tree) => tree.quarantine(proof, image, opId));
+    }
+    case "publish": {
+      const proof = fx.proof();
+      return invoke((tree) => tree.publishCopy(proof, absent, opId, copy));
+    }
+    case "restore":
+    case "discard": {
+      makeTree(fx);
+      const before = fx.proof();
+      const image = yield* treeImage(before);
+      yield* onTree((tree) => tree.quarantine(before, image, opId));
+      const proof = fx.proof();
+      return action === "restore"
+        ? invoke((tree) => tree.restore(proof, absent, opId, image))
+        : invoke((tree) => tree.discard(proof, image, opId));
+    }
+    case "leftovers": {
+      NodeFS.mkdirSync(fx.path.join(fx.root, stage));
+      NodeFS.mkdirSync(fx.path.join(fx.root, quarantine));
+      NodeFS.mkdirSync(fx.path.join(fx.root, ".t3-skill-stage-invalid"));
+      NodeFS.symlinkSync(fx.materialized, fx.path.join(fx.parent, swap));
+      const proof = fx.proof();
+      return invoke((tree) => tree.listLeftovers(proof));
+    }
+  }
+});
+
+function diskImage(pathname: string): unknown {
+  const stat = NodeFS.lstatSync(pathname, { throwIfNoEntry: false });
+  if (stat === undefined) return null;
+  if (stat.isSymbolicLink()) return ["link", NodeFS.readlinkSync(pathname)];
+  if (stat.isFile()) return ["file", stat.mode, NodeFS.readFileSync(pathname, "utf8")];
+  return [
+    "directory",
+    stat.mode,
+    NodeFS.readdirSync(pathname)
+      .sort()
+      .map((name) => [name, diskImage(`${pathname}/${name}`)]),
+  ];
+}
+
+function checkHeldAction(action: Action, fx: Fixture, result: unknown) {
+  const leaf = fx.path.join(fx.heldParent, fx.leaf);
+  const slot = fx.path.join(fx.root, quarantine);
+  switch (action) {
+    case "setup":
+      expect(NodeFS.lstatSync(fx.heldParent).isDirectory()).toBe(true);
+      break;
+    case "place":
+    case "replace":
+      expect(NodeFS.readlinkSync(leaf)).toBe(action === "place" ? fx.materialized : fx.successor);
+      expect(NodeFS.readdirSync(fx.heldParent)).toEqual([fx.leaf]);
+      break;
+    case "remove":
+      expect(diskImage(leaf)).toBeNull();
+      break;
+    case "observe":
+      expect(result).toMatchObject({
+        kind: "tree",
+        entries: [
+          { path: "", kind: "directory" },
+          { path: "SKILL.md", kind: "file" },
+        ],
+      });
+      assertTree(fx, leaf);
+      break;
+    case "publish":
+      expect(NodeFS.lstatSync(fx.path.join(leaf, "bin/run")).mode & 0o777).toBe(0o700);
+      expect(diskImage(fx.path.join(fx.root, stage))).toBeNull();
+      assertTree(fx, leaf);
+      break;
+    case "quarantine":
+      expect(diskImage(leaf)).toBeNull();
+      assertTree(fx, slot);
+      break;
+    case "restore":
+      assertTree(fx, leaf);
+      expect(diskImage(slot)).toBeNull();
+      break;
+    case "discard":
+      expect(diskImage(leaf)).toBeNull();
+      expect(diskImage(slot)).toBeNull();
+      break;
+    case "leftovers":
+      expect(result).toEqual([
+        { kind: "quarantine", operationId: opId },
+        { kind: "stage", operationId: opId },
+        { kind: "swap", operationId: opId },
+      ]);
+      break;
+  }
+}
+
+const requireFfi = NodeModule.createRequire(import.meta.url);
+type Addon = typeof import("ffi-rs");
+type Call = Parameters<Addon["load"]>[0];
+type CallResult = { value: number; errnoCode: number; errnoMessage: string };
+const nativeProbe =
+  (intercept: (call: Call, run: () => CallResult) => CallResult): typeof openSkillTreeNative =>
+  (platform, architecture) =>
+    openSkillTreeNative(platform, architecture, () => {
+      const addon = requireFfi("ffi-rs") as Addon;
+      return {
+        ...addon,
+        load: new Proxy(addon.load, {
+          apply: (target, receiver, args: [Call]) =>
+            intercept(args[0], () => Reflect.apply(target, receiver, args) as CallResult),
+        }),
+      };
+    });
+
+const isPosix = Effect.map(
+  HostProcess.Platform,
+  (platform) => platform === "darwin" || platform === "linux",
+);
+
+function countDescriptors(call: Call, result: CallResult, descriptors: Set<number>) {
+  if (result.value < 0) return;
+  if (call.funcName === "openat" || call.funcName === "__openat") {
+    expect(descriptors.has(result.value)).toBe(false);
+    descriptors.add(result.value);
+  } else if (call.funcName === "close") {
+    expect(descriptors.delete(Number(call.paramsValue[0]))).toBe(true);
+  }
+}
+
+const diskFingerprint = (fx: Fixture) =>
+  JSON.stringify(diskImage(fx.root)).replaceAll(fx.temp, "<fixture>");
+const injectedIo = { value: -1, errnoCode: 5, errnoMessage: "I/O error" };
+
+it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
+  it.effect("creates one Setup parent per durable step", () =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      if (platform !== "darwin" && platform !== "linux") return;
+      const fx = yield* fixture("missing");
+      const tree = yield* Tree.SkillMutationTree;
+      const first = fx.setupProof();
+      const image = yield* tree.createSetupParent(first, [null, null]);
+      expect(image).toEqual([fx.setupProof().parents[0]?.identity, null]);
+      expect(yield* fx.fs.exists(fx.parent)).toBe(false);
+      const second = fx.setupProof();
+      const ready = yield* tree.createSetupParent(second, image);
+      expect(ready).toEqual(
+        second.parents.map((dir, index) =>
+          index === 0 ? dir?.identity : fx.setupProof().parents[1]?.identity,
+        ),
+      );
+      expect(yield* fx.fs.exists(fx.parent)).toBe(true);
+    }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect.each(actions)(
+    "%s stays with the held directories and ignores a replacement path",
+    (action) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, run } = yield* scenario(action).pipe(Effect.provide(Tree.layer));
+        const decoy = diskImage(fx.decoy);
+        const result = yield* run.pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.BeforeSkillTreeAction, Effect.sync(fx.swap)),
+        );
+        checkHeldAction(action, fx, result);
+        expect(diskImage(fx.decoy)).toEqual(decoy);
+      }),
+  );
+
+  it.effect.each(actions)("%s refuses a replacement path before acquiring the parent", (action) =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const { fx, run } = yield* scenario(action).pipe(Effect.provide(Tree.layer));
+      fx.swap();
+      const before = diskImage(fx.root);
+      const decoy = diskImage(fx.decoy);
+      const error = yield* Effect.flip(run.pipe(Effect.provide(Tree.layer), Effect.asVoid));
+      expect(error.reason).toBe("conflict");
+      expect(diskImage(fx.root)).toEqual(before);
+      expect(diskImage(fx.decoy)).toEqual(decoy);
+    }),
+  );
+
+  it.effect(
+    "rejects a replaced intermediate directory even when the final parent is unchanged",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        const proof = fx.proof();
+        NodeFS.renameSync(fx.agents, fx.heldAgents);
+        NodeFS.mkdirSync(fx.agents);
+        NodeFS.renameSync(fx.heldParent, fx.parent);
+        const result = yield* Effect.flip(
+          onTree((tree) => tree.placeLink(proof, absent, fx.materialized)),
+        );
+        expect(result.reason).toBe("conflict");
+        expect(diskImage(fx.location)).toBeNull();
+      }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect(
+    "rechecks the repository boundary at the held parent before Setup creates a directory",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture("partial");
+        const proof = fx.setupProof();
+        const result = yield* Effect.flip(
+          onTree((tree) => tree.createSetupParent(proof, [proof.parents[0]!.identity, null])).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(
+              Tree.BeforeSkillTreeAction,
+              Effect.sync(() => {
+                NodeFS.writeFileSync(
+                  fx.path.join(fx.agents, ".git"),
+                  "owned by another repository",
+                );
+              }),
+            ),
+          ),
+        );
+        expect(result.reason).toBe("conflict");
+        expect(diskImage(fx.parent)).toBeNull();
+      }),
+  );
+
+  it.effect("checks a link's reviewed literal even when the identity is unchanged", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      NodeFS.symlinkSync(fx.materialized, fx.location);
+      const proof = fx.proof();
+      const expected = { ...(yield* linkImage(proof)), target: fx.successor };
+      const tree = yield* Tree.SkillMutationTree;
+      expect((yield* Effect.flip(tree.removeLink(proof, expected))).reason).toBe("conflict");
+      expect(
+        (yield* Effect.flip(tree.replaceLink(proof, expected, fx.successor, opId))).reason,
+      ).toBe("conflict");
+      expect(NodeFS.readlinkSync(fx.location)).toBe(fx.materialized);
+    }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect.each(["directory", "file", "other-link", "same-literal", "missing"] as const)(
+    "link mutations leave a changed %s entry untouched",
+    (replacement) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        NodeFS.symlinkSync(fx.materialized, fx.location);
+        const proof = fx.proof();
+        const link = yield* linkImage(proof);
+        NodeFS.renameSync(fx.location, fx.path.join(fx.temp, "original"));
+        switch (replacement) {
+          case "directory":
+            NodeFS.mkdirSync(fx.location);
+            break;
+          case "file":
+            NodeFS.writeFileSync(fx.location, "person");
+            break;
+          case "other-link":
+            NodeFS.symlinkSync(fx.successor, fx.location);
+            break;
+          case "same-literal":
+            NodeFS.symlinkSync(fx.materialized, fx.location);
+            break;
+          case "missing":
+            break;
+        }
+        const expected = diskImage(fx.root);
+        const tree = yield* Tree.SkillMutationTree;
+        expect((yield* Effect.flip(tree.replaceLink(proof, link, fx.successor, opId))).reason).toBe(
+          "conflict",
+        );
+        expect((yield* Effect.flip(tree.removeLink(proof, link))).reason).toBe("conflict");
+        expect(diskImage(fx.root)).toEqual(expected);
+      }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect.each(["directory", "file", "link"] as const)(
+    "an absent preimage does not overwrite a newly created %s",
+    (replacement) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        const proof = fx.proof();
+        if (replacement === "directory") NodeFS.mkdirSync(fx.location);
+        else if (replacement === "file") NodeFS.writeFileSync(fx.location, "person");
+        else NodeFS.symlinkSync(fx.materialized, fx.location);
+        const expected = diskImage(fx.root);
+        const tree = yield* Tree.SkillMutationTree;
+        expect((yield* Effect.flip(tree.placeLink(proof, absent, fx.successor))).reason).toBe(
+          "conflict",
+        );
+        expect((yield* Effect.flip(tree.publishCopy(proof, absent, opId, copy))).reason).toBe(
+          "conflict",
+        );
+        expect(diskImage(fx.root)).toEqual(expected);
+      }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect("repairs neither a foreign quarantined tree nor a mismatched definition proof", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      const tree = yield* Tree.SkillMutationTree;
+      makeTree(fx);
+      const proof = fx.proof();
+      const image = yield* treeImage(proof);
+      const original = image.entries.find((item) => item.path === "SKILL.md")!;
+      const definition = fx.path.join(fx.location, "SKILL.md");
+      NodeFS.renameSync(definition, fx.path.join(fx.temp, "original"));
+      NodeFS.writeFileSync(definition, "skill");
+      const source = { ...proof, sourceDefinition: { name: "SKILL.md", identity: original } };
+      expect((yield* Effect.flip(tree.observe(source))).reason).toBe("conflict");
+      expect((yield* Effect.flip(tree.quarantine(proof, image, opId))).reason).toBe("conflict");
+      const current = yield* treeImage(proof);
+      yield* tree.quarantine(proof, current, opId);
+      const slot = fx.path.join(fx.root, quarantine);
+      NodeFS.writeFileSync(fx.path.join(slot, "new.txt"), "person");
+      const absentProof = fx.proof();
+      const before = diskImage(fx.root);
+      expect((yield* Effect.flip(tree.restore(absentProof, absent, opId, current))).reason).toBe(
+        "conflict",
+      );
+      expect((yield* Effect.flip(tree.discard(absentProof, current, opId))).reason).toBe(
+        "repair-required",
+      );
+      expect(diskImage(fx.root)).toEqual(before);
+    }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect("reverses an exchange that displaced a person's different entry", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      NodeFS.symlinkSync(fx.materialized, fx.location);
+      const proof = fx.proof();
+      const link = yield* linkImage(proof).pipe(Effect.provide(Tree.layer));
+      let exchanged = false;
+      const load = nativeProbe((call, run) => {
+        if (!exchanged && call.funcName.startsWith("renameat") && call.paramsValue[4] === 2) {
+          exchanged = true;
+          NodeFS.renameSync(fx.location, fx.path.join(fx.temp, "original"));
+          NodeFS.writeFileSync(fx.location, "person");
+        }
+        return run();
+      });
+      const failure = yield* Effect.flip(
+        onTree((tree) => tree.replaceLink(proof, link, fx.successor, opId)).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, load),
+        ),
+      );
+      expect(failure.reason).toBe("conflict");
+      expect(NodeFS.readFileSync(fx.location, "utf8")).toBe("person");
+      expect(NodeFS.readdirSync(fx.parent)).toEqual([fx.leaf]);
+    }),
+  );
+
+  it.effect("preserves an unexpected postimage after a link publication", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      const proof = fx.proof();
+      let replaced = false;
+      const load = nativeProbe((call, invoke) => {
+        const result = invoke();
+        if (!replaced && call.funcName === "fsync") {
+          replaced = true;
+          NodeFS.renameSync(fx.location, fx.path.join(fx.temp, "original"));
+          NodeFS.symlinkSync(fx.materialized, fx.location);
+        }
+        return result;
+      });
+      const failure = yield* Effect.flip(
+        onTree((tree) => tree.placeLink(proof, absent, fx.materialized)).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, load),
+        ),
+      );
+      expect(failure.reason).toBe("repair-required");
+      expect(NodeFS.readlinkSync(fx.location)).toBe(fx.materialized);
+      expect(NodeFS.readlinkSync(fx.path.join(fx.temp, "original"))).toBe(fx.materialized);
+    }),
+  );
+
+  it.effect("respects the volume's handling of case variants without clobbering", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      const tree = yield* Tree.SkillMutationTree;
+      const proof = fx.proof();
+      const upper = fx.path.join(fx.parent, fx.leaf.toUpperCase());
+      NodeFS.writeFileSync(upper, "person");
+      const folded = NodeFS.existsSync(fx.location);
+      const result = yield* Effect.result(tree.publishCopy(proof, absent, opId, copy));
+      expect(result._tag).toBe(folded ? "Failure" : "Success");
+      if (result._tag === "Failure") expect(result.failure.reason).toBe("conflict");
+      expect(NodeFS.readFileSync(upper, "utf8")).toBe("person");
+    }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect("refuses a staging descriptor reporting another device before writing files", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      const proof = fx.proof();
+      const load: typeof openSkillTreeNative = (...args) => {
+        const opened = openSkillTreeNative(...args);
+        const native = opened.native;
+        let stageFd: number | undefined;
+        return {
+          ...opened,
+          native: {
+            ...native,
+            openDirectory: (fd, name) => {
+              const child = native.openDirectory(fd, name);
+              if (name === stage) stageFd = child;
+              return child;
+            },
+            stat: (fd) => {
+              const result = native.stat(fd);
+              return fd === stageFd ? { ...result, dev: result.dev + 1n } : result;
+            },
+          },
+        };
+      };
+      const result = yield* Effect.flip(
+        onTree((tree) => tree.publishCopy(proof, absent, opId, copy)).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, load),
+        ),
+      );
+      expect(result).toMatchObject({
+        reason: "repair-required",
+        cause: { reason: "cross-device" },
+      });
+      expect(NodeFS.readdirSync(fx.path.join(fx.root, stage))).toEqual([]);
+      expect(diskImage(fx.location)).toBeNull();
+    }),
+  );
+
+  it.effect("closes every descriptor when interrupted after holding the parents", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      const proof = fx.proof();
+      const held = yield* Deferred.make<void>();
+      const opened = new Set<number>();
+      const load = nativeProbe((call, run) => {
+        const result = run();
+        if (call.funcName === "openat" && result.value >= 0) opened.add(result.value);
+        if (call.funcName === "close") opened.delete(Number(call.paramsValue[0]));
+        return result;
+      });
+      const op = onTree((tree) => tree.placeLink(proof, absent, fx.materialized)).pipe(
+        Effect.provide(Tree.layer),
+        Effect.provideService(Tree.LoadSkillTreeNative, load),
+        Effect.provideService(
+          Tree.BeforeSkillTreeAction,
+          Deferred.succeed(held, undefined).pipe(Effect.andThen(Effect.never)),
+        ),
+      );
+      const fiber = yield* Effect.forkChild(op);
+      yield* Deferred.await(held);
+      expect(opened.size).toBe(3);
+      yield* Fiber.interrupt(fiber);
+      expect(opened.size).toBe(0);
+      expect(diskImage(fx.location)).toBeNull();
+    }),
+  );
+
+  it.effect.each(actions)("%s returns unsupported when the native addon cannot load", (action) =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const { fx, run } = yield* scenario(action).pipe(Effect.provide(Tree.layer));
+      const before = diskImage(fx.root);
+      const load: typeof openSkillTreeNative = (platform, arch) =>
+        openSkillTreeNative(platform, arch, () => {
+          throw new Error("missing addon");
+        });
+      const outcome = yield* Effect.flip(
+        run.pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, load),
+          Effect.asVoid,
+        ),
+      );
+      expect(outcome).toMatchObject({ reason: "unsupported", cause: { call: "load" } });
+      expect(diskImage(fx.root)).toEqual(before);
+    }),
+  );
+
+  it.effect.each(actions)(
+    "%s preserves the exact disk prefix after every failed native call",
+    (action) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const { fx, run } = yield* scenario(action).pipe(Effect.provide(Tree.layer));
+        const initial = diskFingerprint(fx);
+        const trace: Array<{ call: string; before: string; repair: boolean }> = [];
+        const descriptors = new Set<number>();
+        let inspectingQuarantine = false;
+        const monitor = nativeProbe((call, invoke) => {
+          const before = diskFingerprint(fx);
+          if (action === "discard" && call.paramsValue[1] === quarantine) {
+            inspectingQuarantine = true;
+          }
+          trace.push({
+            call: call.funcName,
+            before,
+            repair: inspectingQuarantine || before !== initial,
+          });
+          const outcome = invoke();
+          countDescriptors(call, outcome, descriptors);
+          return outcome;
+        });
+        yield* run.pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, monitor),
+        );
+        expect(descriptors.size).toBe(0);
+        expect(trace.length).toBeGreaterThan(0);
+        for (const [index, cut] of trace.entries()) {
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const next = yield* scenario(action).pipe(Effect.provide(Tree.layer));
+              let position = 0;
+              let reached = false;
+              const fault = nativeProbe((call, invoke) => {
+                const failNow = position++ === index;
+                if (failNow) {
+                  reached = true;
+                  expect(call.funcName).toBe(cut.call);
+                  if (call.funcName !== "close") return injectedIo;
+                }
+                const result = invoke();
+                countDescriptors(call, result, descriptors);
+                return failNow ? injectedIo : result;
+              });
+              const outcome = yield* Effect.flip(
+                next.run.pipe(
+                  Effect.provide(Tree.layer),
+                  Effect.provideService(Tree.LoadSkillTreeNative, fault),
+                  Effect.asVoid,
+                ),
+              );
+              expect(reached, `call ${index}: ${cut.call}`).toBe(true);
+              expect(diskFingerprint(next.fx), `disk after ${index}: ${cut.call}`).toBe(cut.before);
+              expect(outcome.reason, `reason after ${index}: ${cut.call}`).toBe(
+                cut.repair ? "repair-required" : "io",
+              );
+              expect(descriptors.size, `descriptors after ${index}: ${cut.call}`).toBe(0);
+            }),
+          );
+        }
+      }),
+  );
+
+  it.effect.each([
+    ["reservation", 1, "closed", 0],
+    ["first-image", 2, "continuable", 1],
+    ["first-marker", 3, "continuable", 1],
+    ["second-image", 4, "continuable", 2],
+    ["second-marker", 5, "continuable", 2],
+    ["third-image", 6, "continuable", 3],
+    ["third-marker", 7, "continuable", 3],
+    ["ambiguous-link", 6, "repair-required", 0],
+    ["finish", 8, "applied", 3],
+  ] as const)(
+    "classifies a three-step install restarted after %s",
+    ([point, cut, status, visible]) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture("missing");
+        const tree = yield* Tree.SkillMutationTree;
+        const config = ServerConfig.layerTest(fx.root, fx.path.join(fx.temp, "journal"));
+        const { dbPath, stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+        yield* fx.fs.makeDirectory(stateDir, { recursive: true });
+        const db = NodeSqliteClient.layer({ filename: dbPath });
+        yield* runMigrations().pipe(Effect.provide(db));
+        const journal = Journal.layer.pipe(Layer.provide(Layer.merge(db, config)));
+        const use = <A, E, R>(program: Effect.Effect<A, E, R>) =>
+          program.pipe(Effect.provide(Layer.fresh(journal)));
+        const plan = {
+          issuerSessionId: AuthSessionId.make("fixture-session"),
+          requestId: SkillOperationRequestId.make("install"),
+          targetIdentity: fx.setupProof().targetIdentity,
+          kind: "install-link" as const,
+          preconditionDigest: "a".repeat(64),
+          plan: { fixture: "setup-and-link" },
+          steps: ["agents", "skills", "link"].map((postimage) => ({
+            preimage: "absent",
+            postimage,
+            undo: new Uint8Array([0]),
+          })),
+        };
+        let writes = 0;
+        const write = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          Effect.suspend(() => (writes++ === cut ? Effect.die("injected restart") : effect));
+        const stopped = yield* use(
+          Effect.gen(function* () {
+            const journal = yield* Journal.SkillOperationJournal;
+            const reservation = yield* write(journal.reserve(plan));
+            if (reservation.kind !== "reserved") throw new Error("Expected a fresh reservation");
+            const { opId } = reservation.operation;
+            const first = yield* write(tree.createSetupParent(fx.setupProof(), [null, null]));
+            yield* write(journal.markStepDone(opId, 0));
+            yield* write(tree.createSetupParent(fx.setupProof(), first));
+            yield* write(journal.markStepDone(opId, 1));
+            yield* write(Effect.suspend(() => tree.placeLink(fx.proof(), absent, fx.materialized)));
+            yield* write(journal.markStepDone(opId, 2));
+            yield* write(journal.finish(opId, "applied"));
+            yield* write(Effect.void);
+          }),
+        ).pipe(Effect.exit);
+        expect(Exit.isFailure(stopped)).toBe(true);
+        expect(String(stopped)).toContain("injected restart");
+        if (point === "ambiguous-link") {
+          NodeFS.renameSync(fx.location, fx.path.join(fx.temp, "original"));
+          NodeFS.writeFileSync(fx.location, "person");
+        }
+        yield* use(
+          Effect.gen(function* () {
+            const journal = yield* Journal.SkillOperationJournal;
+            const results = yield* journal.classifyOnStart(() =>
+              Effect.gen(function* () {
+                const proof = fx.setupProof();
+                const [agents, skills] = proof.parents;
+                const leftover = yield* tree.listLeftovers(proof).pipe(Effect.result);
+                if (leftover._tag === "Failure" || leftover.success.length !== 0) return null;
+                let link = "absent";
+                if (skills !== null) {
+                  const image = yield* Effect.result(tree.observe(fx.proof()));
+                  if (image._tag === "Failure") return null;
+                  if (image.success.kind !== "absent") {
+                    link =
+                      image.success.kind === "link" && image.success.target === fx.materialized
+                        ? "link"
+                        : "other";
+                  }
+                }
+                return [
+                  agents === null ? "absent" : "agents",
+                  skills === null ? "absent" : "skills",
+                  link,
+                ];
+              }),
+            );
+            const operation = yield* journal.findByRequest(plan.issuerSessionId, plan.requestId);
+            if (status === "applied") {
+              expect(results).toEqual([]);
+              expect(operation?.status).toBe("applied");
+            } else {
+              expect(results).toHaveLength(1);
+              expect(results[0]).toMatchObject({ kind: status });
+              expect(operation?.status).toBe(
+                status === "closed"
+                  ? "conflict"
+                  : status === "continuable"
+                    ? "pending"
+                    : "repair-required",
+              );
+              if (status === "continuable") {
+                expect(results[0]).toMatchObject({ visibleSteps: visible });
+                expect(operation?.steps.filter((step) => step.state === "done")).toHaveLength(
+                  Math.floor((cut - 1) / 2),
+                );
+              }
+            }
+          }),
+        );
+      }).pipe(Effect.provide(Tree.layer)),
+  );
+});
