@@ -127,6 +127,7 @@ const fake =
 
 function setup(
   options: {
+    readonly context?: SkillsLaunchContext;
     readonly old?: boolean;
     readonly capabilities?: Partial<ServerConfig>;
     readonly grants?: readonly AuthEnvironmentScope[];
@@ -247,7 +248,17 @@ function setup(
     ok: true,
     value: undefined,
   }));
+  const openPackage = vi.fn<ConnectSkillsStore["openPackage"]>(async () => ({
+    ok: true,
+    value: { revisions: [], nextCursor: null },
+  }));
+  const previewPublish = vi.fn<ConnectSkillsStore["previewPublish"]>(async () => ({
+    ok: false,
+    error: "offline",
+  }));
   const store = {
+    openPackage,
+    previewPublish,
     subscribe: (listener: () => void) => {
       notifications.add(listener);
       return () => notifications.delete(listener);
@@ -268,7 +279,7 @@ function setup(
   const readHeld = vi.fn(() => projection);
   const adapter = createSkillsShellAdapter({
     registry,
-    context,
+    context: options.context ?? context,
     held: readHeld,
     environment: envs,
     connect: connectFactory,
@@ -295,6 +306,8 @@ function setup(
   const names = () => counts.map(({ name }) => name);
   return {
     registry,
+    openPackage,
+    previewPublish,
     envs,
     projection,
     counts,
@@ -451,10 +464,11 @@ describe("Skills demand and permission matrix", () => {
       ],
     },
     {
-      label: "filesystem read only",
+      label: "filesystem read only on a worktree",
       grants: [AuthFilesystemReadScope],
-      on: ["listLibrarySkillSummaries", "inspectCheckout", "previewExport", "exportRevision"],
+      on: ["listLibrarySkillSummaries", "previewExport", "exportRevision"],
       off: [
+        "inspectCheckout",
         "listSkillInventory",
         "readSkillInventoryFile",
         "readRevision",
@@ -763,7 +777,7 @@ describe("Skills guarded actions", () => {
       await expect(h.adapter.openPins("driver", driver)).resolves.toMatchObject({ ok: true });
       h.adapter.openDetail(view.rows[0]!.ref);
       await h.when(({ detail, busy }) => detail?.kind === "inventory" && !busy);
-      await expect(h.adapter.deleteFile()).resolves.toMatchObject({
+      await expect(h.adapter.deleteFile(driver)).resolves.toMatchObject({
         ok: true,
         value: { remaining },
       });
@@ -1201,4 +1215,325 @@ it("drops a late exact WS preview when the view is hidden", async () => {
   await reply.promise;
   expect(h.adapter.getSnapshot()).toMatchObject({ visible: false, detail: null, rows: [] });
   expect(h.names().filter((name) => name === "readSkillInventoryFile")).toHaveLength(1);
+});
+
+it("matches every frozen shell fixture entry to a real adapter snapshot", async () => {
+  const fixture: Record<string, SkillsManagerSnapshot> = {};
+  const save = (key: string, adapter: ReturnType<typeof setup>["adapter"]) => {
+    fixture[key] = adapter.getSnapshot();
+  };
+  const driver = ProviderDriverKind.make("codex");
+  const remote = (spaces: readonly ConnectSkillsSpace[]): ConnectSkillsSnapshot => ({
+    account,
+    spaces,
+    teamsStatus: "ready",
+    evictionGeneration: 0,
+  });
+  const personal = space("private");
+  const teamSpace = space(team);
+  const replies = {
+    readSkillInventoryFile: fake(inventory.found),
+    readThreadInstructions: fake({ driver, source: "fixture", sections: [] }),
+  };
+  using h = setup({ replies, connect: remote([personal, teamSpace]) });
+  const { adapter } = h;
+  h.open();
+  await h.when(({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready");
+  save("savedWorktree", adapter);
+  adapter.openDetail(adapter.getSnapshot().rows[0]!.ref);
+  save("loading", adapter);
+  await h.when(({ detail }) => detail?.kind === "inventory");
+  save("inventory", adapter);
+  await adapter.openInstructions();
+  save("instructions", adapter);
+  await adapter.openCheckout();
+  save("checkout", adapter);
+  adapter.setTab("connect");
+  adapter.setTeamScopes([team]);
+  save("coalesced", adapter);
+  const row = adapter.getSnapshot().rows[0]!;
+  adapter.openDetail(row.ref, teamSpace.ref);
+  save("connect", adapter);
+  h.publishConnect(
+    remote([
+      personal,
+      {
+        ...teamSpace,
+        ref: { ...teamSpace.ref, generation: 2 },
+        status: "denied",
+        first: null,
+        role: null,
+        error: "denied",
+      },
+    ]),
+  );
+  save("scopedEviction", adapter);
+  const action = adapter.getSnapshot().rows[0]!.chips[0]!.ref;
+  h.previewPull.mockResolvedValue({
+    ok: true,
+    value: {
+      ref: action,
+      reviewId: "fixture-pull",
+      files: [],
+      totalBytes: 0,
+      summary: {
+        packageId,
+        revisionId,
+        name: "Review Kit",
+        version: null,
+        publishedAt: head().publishedAt,
+        sourceEnvironmentId: null,
+        fileCount: 0,
+        totalBytes: 0,
+      },
+    },
+  });
+  await adapter.previewPull(action, linked);
+  save("pull", adapter);
+  adapter.openPackageTools(adapter.getSnapshot().rows[0]!.ref);
+  await h.when(({ detail, busy }) => detail?.kind === "package" && !busy);
+  save("package", adapter);
+  h.publishConnect({ account: null, spaces: [], teamsStatus: "idle", evictionGeneration: 2 });
+  save("globalEviction", adapter);
+
+  const draft = { ...context, savedThreadId: null, draftProjectId: project };
+  using d = setup({ context: draft });
+  d.open();
+  await d.when(({ rows }) => rows.length > 0);
+  save("draft", d.adapter);
+  const scratchProject = { ...held.projects[0]!, isScratch: true } as const;
+  using s = setup({
+    context: { ...context, isScratch: true },
+    held: { ...held, projects: [scratchProject] },
+    replies: { listSkillInventory: fake({ ...first, checkout: "environment", rows: [] }) },
+  });
+  s.open();
+  await s.when(({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready");
+  save("scratch", s.adapter);
+  const otherProject = ProjectId.make("second-checkout");
+  using g = setup({
+    context: { ...draft, draftProjectId: null, requestedTab: "project" },
+    held: {
+      ...held,
+      groupProjectIds: [project, otherProject],
+      projects: [
+        ...held.projects,
+        { ...held.projects[0]!, projectId: otherProject, workspaceRoot: "/second" },
+      ],
+    },
+  });
+  g.open();
+  save("groupPicker", g.adapter);
+  using offline = setup({
+    old: true,
+    connect: {
+      ...remote([{ ...personal, status: "error", stale: true, error: "offline" }]),
+      teamsStatus: "error",
+    },
+  });
+  offline.open();
+  await offline.when(({ sources }) => sources.find(({ id }) => id === "local")?.status === "ready");
+  offline.adapter.setQuery("review");
+  save("heldOfflineQuery", offline.adapter);
+
+  const truncated = space("private", "opaque-head-cursor");
+  using t = setup({ connect: remote([truncated]) });
+  t.adapter.setTab("connect");
+  t.open();
+  save("truncatedHead", t.adapter);
+  const large = space("private") as ConnectSkillsSpace;
+  const skills = Array.from({ length: 1001 }, (_, index) => ({
+    componentId: `fixture-${index}` as LibraryComponentId,
+    name: `Skill ${index}`,
+  }));
+  using w = setup({
+    connect: remote([
+      {
+        ...large,
+        first: {
+          kind: "packages",
+          packages: [
+            {
+              packageId,
+              latestPublishedAt: head().publishedAt,
+              revisionCount: 1,
+              head: { ...head(), skills },
+            },
+          ],
+          nextCursor: null,
+        },
+      },
+    ]),
+  });
+  w.adapter.setTab("connect");
+  w.open();
+  w.adapter.loadMore("private");
+  await w.when(({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready");
+  save("nextResultWindow", w.adapter);
+
+  const lock = { path: "activePromptsEnabled", organization: "Fixture" } as const;
+  using p = setup({
+    capabilities: {
+      settings: { ...DEFAULT_SERVER_SETTINGS, activePromptsEnabled: false },
+      managedPolicy: { organization: "Fixture", lockedSettings: [lock.path] },
+    },
+    replies: {
+      getProjectHarnessPins: fake({
+        projectId: project,
+        entries: [{ driver, skillNames: ["review"] }],
+        nextDriver: null,
+        lockedByPolicy: lock,
+      }),
+    },
+  });
+  p.open();
+  await p.adapter.openPins("driver", driver);
+  save("policyClear", p.adapter);
+
+  const local = {
+    kind: "skill",
+    packageId,
+    revisionId,
+    componentId,
+    packageName: "Review Kit",
+    version: null,
+    importedAt: null,
+    skillName: "Review",
+    description: "A fixture",
+  };
+  const summary = {
+    packageId,
+    revisionId,
+    componentCount: 1,
+    name: "Review Kit",
+    version: null,
+    fileCount: 0,
+    totalBytes: 0,
+    importedAt: null,
+  };
+  using l = setup({
+    connect: remote([personal]),
+    replies: {
+      listLibrarySkillSummaries: fake({ status: "ready", items: [local], nextCursor: null }),
+      readRevision: fake({ summary, components: [] }),
+      getSelection: fake({
+        projectId: project,
+        schemaVersion: 1,
+        entries: [],
+        locked: [],
+        generation: 0,
+        updatedAt: null,
+      }),
+    },
+  });
+  l.adapter.setTab("library");
+  l.open();
+  const localRow = (await l.when(({ rows }) => rows.length > 0)).rows[0]!;
+  if (localRow.ref.kind !== "local") throw new Error("Fixture needs a Local revision");
+  l.adapter.openDetail(localRow.ref);
+  await l.when(({ detail }) => detail?.kind === "local");
+  save("local", l.adapter);
+  l.previewPublish.mockResolvedValue({
+    ok: true,
+    value: {
+      destination: personal.ref,
+      environmentId: host,
+      packageId,
+      revisionId,
+      reviewId: "fixture-publish",
+      files: [],
+      totalBytes: 0,
+      tooLarge: false,
+    },
+  });
+  await l.adapter.previewPublish(localRow.ref, personal.ref);
+  save("publish", l.adapter);
+  l.previewPublish.mockResolvedValue({ ok: false, error: "offline" });
+  await l.adapter.previewPublish(localRow.ref, personal.ref);
+  save("error", l.adapter);
+  const variants = Object.values(fixture).flatMap(({ detail }) => (detail ? [detail.kind] : []));
+  expect([...new Set(variants)].sort()).toEqual([
+    "checkout",
+    "connect",
+    "error",
+    "instructions",
+    "inventory",
+    "loading",
+    "local",
+    "package",
+    "pins",
+    "publish",
+    "pull",
+  ]);
+  expect(fixture).toEqual(skillsManagerFixture);
+});
+
+it("awaits the linked destination before requesting a Pull review", async () => {
+  const personal = space("private");
+  using h = setup({
+    connect: { account, teamsStatus: "ready", spaces: [personal], evictionGeneration: 0 },
+  });
+  const target = h.envs(linked);
+  const authorized = h.registry.get(target);
+  h.registry.set(target, { ...authorized, authorization: null, waiting: true });
+  h.adapter.setTab("connect");
+  h.open();
+  const ref = h.adapter.getSnapshot().rows[0]!.chips[0]!.ref;
+  const operation = h.adapter.previewPull(ref, linked);
+  expect(h.previewPull).not.toHaveBeenCalled();
+  expect(h.adapter.getSnapshot().detail?.kind).toBe("loading");
+  h.registry.set(target, authorized);
+  await expect(operation).resolves.toMatchObject({ ok: false, error: "operation-failed" });
+  expect(h.previewPull).toHaveBeenCalledExactlyOnceWith(ref);
+});
+
+it("keeps source requests stable between tabs with the same inventory target", async () => {
+  using h = setup();
+  h.open();
+  await h.when(({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready");
+  h.adapter.setTab("project");
+  h.adapter.setTab("library");
+  h.adapter.setTab("connect");
+  expect(h.names()).toEqual(["listSkillInventory", "listLibrarySkillSummaries"]);
+});
+
+it("can reveal a selected scope's held rows beyond a combined Connect window", () => {
+  const make = (scope: ConnectSkillsSpace["ref"]["scope"], label: string) => ({
+    ...space(scope),
+    first: {
+      kind: "packages" as const,
+      nextCursor: null,
+      packages: [
+        {
+          packageId,
+          revisionCount: 1,
+          latestPublishedAt: head().publishedAt,
+          head: {
+            ...head(),
+            skills: Array.from({ length: 700 }, (_, i) => ({
+              componentId: `${label}-${i}` as LibraryComponentId,
+              name: `${label} ${i}`,
+            })),
+          },
+        },
+      ],
+    },
+  });
+  using h = setup({
+    connect: {
+      account,
+      teamsStatus: "ready",
+      evictionGeneration: 0,
+      spaces: [make("private", "Personal"), make(team, "Team")],
+    },
+  });
+  h.adapter.setTab("connect");
+  h.adapter.setTeamScopes([team]);
+  h.open();
+  expect(h.adapter.getSnapshot().rows).toHaveLength(1000);
+  expect(h.adapter.getSnapshot().rows.some(({ name }) => name === "Team 699")).toBe(false);
+  h.adapter.loadMore(team);
+  expect(h.adapter.getSnapshot().rows).toHaveLength(1000);
+  expect(h.adapter.getSnapshot().rows.some(({ name }) => name === "Team 699")).toBe(true);
+  expect(h.loadMore).not.toHaveBeenCalled();
 });
