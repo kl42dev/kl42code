@@ -1,8 +1,4 @@
-import {
-  activePromptSkillCreationRoots,
-  resolveProjectProviderInstanceEnabled,
-  SERVER_OWNED_PROJECT_OVERRIDE_KEYS,
-} from "@t3tools/contracts";
+import { SERVER_OWNED_PROJECT_OVERRIDE_KEYS } from "@t3tools/contracts";
 import * as Struct from "effect/Struct";
 import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
 import {
@@ -614,23 +610,9 @@ export function createSkillsActions(
     async createSkill(input, pinOnCreate = false) {
       const { launch, tab, context } = read();
       if (!canAct()) return denied;
-      const provider = auth
-        .value()
-        .config?.providers.find((p) => p.instanceId === input.instanceId);
-      const settings = auth.settings();
       const cwd = tab === "environment" ? null : launch.cwd;
-      if (
-        !settings ||
-        !provider?.enabled ||
-        !activePromptSkillCreationRoots(provider.driver) ||
-        !resolveProjectProviderInstanceEnabled(
-          settings,
-          launch.project?.projectId ?? null,
-          input.instanceId,
-        ) ||
-        (input.scope === "project" && !cwd)
-      )
-        return denied;
+      const provider = auth.creatableInstances(cwd).find((p) => p.instanceId === input.instanceId);
+      if (!provider?.roots[input.scope]) return denied;
       const p = edited();
       const target = pinTarget(launch);
       const result = await run("write", async (s, receipt) => {

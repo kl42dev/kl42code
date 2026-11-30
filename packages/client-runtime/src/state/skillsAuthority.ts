@@ -2,10 +2,15 @@ import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
+  activePromptSkillCreationRoots,
   isManagedSettingPath,
+  resolveProjectProviderInstanceEnabled,
   sessionGrantsScope,
   type AuthSessionState,
   type EnvironmentId,
+  type ActivePromptSkillCreationRoots,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
   type ServerConfig,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -54,6 +59,14 @@ export interface SkillsEnvironment {
   readonly waiting?: boolean;
 }
 export type DestinationCatalog = ReturnType<typeof destinationCatalog>;
+export interface CreatableSkillInstance {
+  readonly instanceId: ProviderInstanceId;
+  readonly label: string;
+  readonly driver: ProviderDriverKind;
+  readonly roots: Omit<ActivePromptSkillCreationRoots, "project"> & {
+    readonly project: string | null;
+  };
+}
 
 export type CommandName = keyof Commands;
 export type CommandInput<K extends CommandName> = Parameters<Commands[K]["run"]>[1]["input"];
@@ -234,6 +247,14 @@ export function createSkillsAuthority(
   const { registry, environment, commands, destinations } = options;
   const mounts = new Map<EnvironmentId, () => void>();
   let stopCatalog: (() => void) | undefined;
+  let creation:
+    | {
+        config: ServerConfig;
+        project: SkillsResolvedLaunch["project"];
+        withProjectRoot: boolean;
+        instances: readonly CreatableSkillInstance[];
+      }
+    | undefined;
   const value = (id?: EnvironmentId) =>
     registry.get(environment(id ?? read().id, id === undefined));
   const disabled = (id: EnvironmentId) => {
@@ -273,6 +294,41 @@ export function createSkillsAuthority(
   };
   return {
     value,
+    creatableInstances(cwd: string | null): readonly CreatableSkillInstance[] {
+      const { project } = read().launch;
+      const config = value().config;
+      if (!config) return [];
+      const withProjectRoot = cwd !== null;
+      if (
+        creation?.config === config &&
+        creation.project === project &&
+        creation.withProjectRoot === withProjectRoot
+      )
+        return creation.instances;
+      const instances = config.providers.flatMap(({ enabled, driver, instanceId, displayName }) => {
+        const roots = activePromptSkillCreationRoots(driver);
+        if (
+          !enabled ||
+          !roots ||
+          !resolveProjectProviderInstanceEnabled(
+            config.settings,
+            project?.projectId ?? null,
+            instanceId,
+          )
+        )
+          return [];
+        return [
+          {
+            instanceId,
+            driver,
+            label: displayName ?? instanceId,
+            roots: { ...roots, project: withProjectRoot ? roots.project : null },
+          },
+        ];
+      });
+      creation = { config, project, withProjectRoot, instances };
+      return instances;
+    },
     watchDestinations() {
       if (!destinations) return;
       stopCatalog = registry.subscribe(
@@ -296,6 +352,7 @@ export function createSkillsAuthority(
     observe: (id: EnvironmentId, listener: (value: SkillsEnvironment) => void) =>
       registry.subscribe(environment(id), listener),
     clear() {
+      creation = undefined;
       stopCatalog?.();
       stopCatalog = undefined;
       for (const stop of mounts.values()) stop();

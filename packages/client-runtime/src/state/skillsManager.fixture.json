@@ -174,7 +174,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "loading": {
     "context": {
@@ -353,7 +354,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "inventory": {
     "context": {
@@ -576,7 +578,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "instructions": {
     "context": {
@@ -760,7 +763,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "checkout": {
     "context": {
@@ -951,7 +955,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "coalesced": {
     "context": {
@@ -1198,7 +1203,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "connect": {
     "context": {
@@ -1534,7 +1540,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "scopedEviction": {
     "context": {
@@ -1750,7 +1757,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "pull": {
     "context": {
@@ -1995,7 +2003,8 @@
       "writeLock": false,
       "confirmPull": true,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "package": {
     "context": {
@@ -2228,7 +2237,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "globalEviction": {
     "context": {
@@ -2362,7 +2372,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "draft": {
     "context": {
@@ -2507,7 +2518,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "scratch": {
     "context": {
@@ -2637,7 +2649,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "groupPicker": {
     "context": {
@@ -2757,7 +2770,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "heldOfflineQuery": {
     "context": {
@@ -2955,7 +2969,19 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": [
+      {
+        "instanceId": "codex",
+        "driver": "codex",
+        "label": "codex",
+        "roots": {
+          "project": ".agents/skills",
+          "user": ".agents/skills",
+          "claudeConfig": false
+        }
+      }
+    ]
   },
   "truncatedHead": {
     "context": {
@@ -3148,7 +3174,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "nextResultWindow": {
     "context": {
@@ -3341,7 +3368,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "policyClear": {
     "context": {
@@ -3504,7 +3532,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "local": {
     "context": {
@@ -3706,7 +3735,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "publish": {
     "context": {
@@ -3886,7 +3916,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": true
-    }
+    },
+    "creatableInstances": []
   },
   "error": {
     "context": {
@@ -4051,7 +4082,8 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   },
   "staleDetail": {
     "context": {
@@ -4232,6 +4264,7 @@
       "writeLock": false,
       "confirmPull": false,
       "confirmPublish": false
-    }
+    },
+    "creatableInstances": []
   }
 }

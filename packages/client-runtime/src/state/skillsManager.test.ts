@@ -1015,6 +1015,68 @@ describe("Skills source replacement", () => {
   });
 });
 
+it("offers only eligible held providers for creation on an older server", () => {
+  const provider = (name: string, enabled = true) => ({
+    driver: ProviderDriverKind.make(name),
+    instanceId: ProviderInstanceId.make(name),
+    displayName: `${name} label`,
+    enabled,
+    installed: true,
+    version: null,
+    status: "ready" as const,
+    auth: { status: "authenticated" as const },
+    checkedAt: "2026-01-01T00:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+  });
+  using h = setup({
+    old: true,
+    context: { ...context, savedThreadId: null },
+    capabilities: {
+      providers: [
+        provider("codex"),
+        provider("claudeAgent", false),
+        provider("cursor"),
+        provider("pi"),
+      ],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [ProviderInstanceId.make("cursor")]: {
+            driver: ProviderDriverKind.make("cursor"),
+            enabled: true,
+          },
+          [ProviderInstanceId.make("pi")]: { driver: ProviderDriverKind.make("pi"), enabled: true },
+        },
+        projectSettingsOverrides: {
+          [project]: {
+            providerInstances: { [ProviderInstanceId.make("cursor")]: { enabled: false } },
+          },
+        },
+      },
+    },
+  });
+  h.open();
+  const environment = h.adapter.getSnapshot();
+  expect(environment.launch.instanceId).toBeUndefined();
+  expect(environment.creatableInstances.map(({ instanceId }) => instanceId)).toEqual([
+    "codex",
+    "cursor",
+  ]);
+  expect(environment.creatableInstances[0]).toMatchObject({
+    label: "codex label",
+    driver: "codex",
+    roots: { project: null, user: ".agents/skills" },
+  });
+  h.adapter.setContext(context);
+  const projectScope = h.adapter.getSnapshot().creatableInstances;
+  expect(projectScope.map(({ instanceId }) => instanceId)).toEqual(["codex"]);
+  expect(projectScope[0]?.roots.project).toBe(".agents/skills");
+  h.adapter.setSuspended(true);
+  expect(h.adapter.getSnapshot().creatableInstances).toBe(projectScope);
+});
+
 it("shows the configured fallback at each pins scope, even under a driver override", async () => {
   const driver = ProviderDriverKind.make("codex");
   using h = setup({

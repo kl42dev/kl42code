@@ -55,6 +55,7 @@ import {
   type CommandCheck,
   type CommandName,
   type Commands,
+  type CreatableSkillInstance,
   type DestinationCatalog,
   type Library,
   type Server,
@@ -241,6 +242,7 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
   readonly teamsStatus: ReturnType<ConnectSkillsStore["getSnapshot"]>["teamsStatus"];
   readonly sourceProgress: Readonly<Partial<Record<SkillsSourceId, SkillsSourceProgress>>>;
   readonly pins: ReturnType<typeof resolveSkillsPins>;
+  readonly creatableInstances: readonly CreatableSkillInstance[];
   readonly permissions: Readonly<
     Record<
       CommandName | "saveFile" | "deleteFile" | "writeLock" | "confirmPull" | "confirmPublish",
@@ -473,6 +475,14 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       paused: frozen?.paused ?? (view.visible && authority.paused()),
       locked: frozen?.locked ?? (view.visible && authority.locked()),
       pins: frozen?.pins ?? reuseUnchanged(previous?.pins, pins),
+      creatableInstances:
+        frozen?.creatableInstances ??
+        reuseUnchanged(
+          previous?.creatableInstances,
+          view.visible
+            ? authority.creatableInstances(tab === "environment" ? null : launch.cwd)
+            : [],
+        ),
       permissions: reuseUnchanged(previous?.permissions, {
         ...authority.permissions(canAct()),
         ...actionPermissions,
