@@ -2,6 +2,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import {
+  CommandId,
   EnvironmentId,
   hasUnknownUnionTag,
   MessageId,
@@ -24,6 +25,41 @@ export const THREAD_TASKS_MAX_FRAME_BYTES = 12 * 1024;
 export const THREAD_TASKS_MAX_ROW_BYTES = 768;
 /** @public Budget for the Tasks planner. */
 export const THREAD_TASKS_MAX_LOCATOR_BYTES = 192;
+
+type RemoteComposerStopState = "pending" | "confirmed" | "unverified";
+type RemoteComposerStopReason =
+  | "removed"
+  | "cancelled"
+  | "already_ended"
+  | "phase_unsupported"
+  | "unproven_binding"
+  | "stale_generation"
+  | "mode_limit"
+  | "thread_deleted"
+  | "peer_offline"
+  | "peer_unsupported"
+  | "cohort_exceeded"
+  | "unverified";
+
+/** @public The command-scoped feedback contract for an ordinary or trusted Team Host operator. */
+export type RemoteComposerStopFeedbackV1 = {
+  readonly version: 1;
+  readonly threadId: ThreadId;
+  readonly commandId: CommandId;
+  readonly settled: boolean;
+  readonly presentationState: RemoteComposerStopState;
+} & (
+  | {
+      readonly audience: "ordinary";
+      readonly entries: ReadonlyArray<{
+        readonly presentationState: RemoteComposerStopState;
+        readonly reason?: RemoteComposerStopReason;
+        readonly destinationLabel?: string;
+        readonly child?: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
+      }>;
+    }
+  | { readonly audience: "trusted-operator" }
+);
 
 export const threadTasksJsonBytes = (value: unknown): number =>
   new TextEncoder().encode(JSON.stringify(value)).byteLength;

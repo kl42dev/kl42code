@@ -312,6 +312,9 @@ describe("Tasks V1 codecs", () => {
     };
     const decode = Schema.decodeUnknownSync(PeerDelegatedStopRequestV1);
     expect(decode(composer)).toEqual(composer);
+    const timedComposer = { ...composer, issuedAt: 1_000, expiresAt: 21_000 };
+    expect(decode(timedComposer)).toEqual(timedComposer);
+    expect(() => decode({ ...timedComposer, issuedAt: -1 })).toThrow();
     expect(decode(exact)).toEqual(exact);
     expect(() => decode({ ...composer, kind: "exact" })).toThrow();
     expect(() => decode({ ...exact, kind: "composer" })).toThrow();

@@ -44,6 +44,11 @@ import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.test
 import { threadShellFromProjection } from "./ProjectionStore.ts";
 import { MAX_TOOL_OUTPUT_IMAGES, toolOutputImages } from "@t3tools/shared/toolOutput";
 
+import {
+  peerAdmissionSentinel,
+  runBirthWithPeerAdmission,
+} from "./testkit/PeerAdmissionFixtures.ts";
+
 const decodeTurnItem = Schema.decodeUnknownSync(OrchestrationV2TurnItem);
 const encodeTurnItemJson = Schema.encodeSync(OrchestrationV2TurnItemJson);
 const decodeTurnItemJson = Schema.decodeUnknownSync(OrchestrationV2TurnItemJson);
@@ -69,6 +74,19 @@ const base = {
 };
 
 describe("orchestration V2 wire projection", () => {
+  it("strips private peer admission from a run birth without changing the stored event", () => {
+    const thread = idleThreadProjection(liveThreadShell(base.threadId)).thread;
+    const stored = {
+      sequence: 1,
+      commandId: CommandId.make("launch"),
+      event: runBirthWithPeerAdmission(thread),
+    };
+    const projected = projectStoredEventForWire(stored);
+    expect(JSON.stringify(threadStreamEventItem(projected))).not.toContain(peerAdmissionSentinel);
+    expect(projected.event.payload).toBe(stored.event.payload);
+    expect(stored.event.peerAdmission.sessionId).toBe(peerAdmissionSentinel);
+  });
+
   it("projects every AppThread event tag without changing the shared event or its nested DTOs", () => {
     const summary = {
       version: 1,

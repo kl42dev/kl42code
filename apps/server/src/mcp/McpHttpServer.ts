@@ -22,9 +22,7 @@ import {
   DeviceToolError,
   OrchestratorMcpFailure,
   PreviewAutomationError,
-  ProviderInteractionMode,
   type RunId,
-  RuntimeMode,
   OrchestrationV2LinkedSender,
   ThreadId,
 } from "@t3tools/contracts";
@@ -214,14 +212,6 @@ const isUndefinedNotification = Effect.fnUntraced(function* (
 // Session tokens are `<payload>.<signature>`; registry tokens are a bare base64url secret.
 const looksLikeProviderToken = (token: string) => token.length > 0 && !token.includes(".");
 
-const decodeModeLimit = Schema.decodeUnknownOption(
-  Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
-);
-const parseModeLimit = (value: string) => {
-  const [runtimeMode, interactionMode, ...rest] = value.trim().split("/");
-  return rest.length === 0 ? decodeModeLimit({ runtimeMode, interactionMode }) : Option.none();
-};
-
 const invalidModeLimit = HttpServerResponse.jsonUnsafe(
   {
     error: "invalid_mode_limit",
@@ -237,7 +227,7 @@ const withModeLimit = (
 ): McpInvocationContext.McpInvocationScope | undefined => {
   const header = request.headers[McpInvocationContext.MODE_LIMIT_HEADER];
   if (header === undefined || invocation.client === undefined) return invocation;
-  const limit = parseModeLimit(header);
+  const limit = McpInvocationContext.parseModeLimit(header);
   return Option.isNone(limit)
     ? undefined
     : { ...invocation, client: { ...invocation.client, narrowedTo: limit.value } };

@@ -233,6 +233,10 @@ import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./orchestration-v2/testkit/ProviderReplayHarness.ts";
+import {
+  peerAdmissionSentinel,
+  runBirthWithPeerAdmission,
+} from "./orchestration-v2/testkit/PeerAdmissionFixtures.ts";
 import * as ThreadTaskStopService from "./orchestration-v2/ThreadTaskStopService.ts";
 import { ThreadTaskStopStore } from "./orchestration-v2/ThreadTaskStopStore.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
@@ -363,6 +367,58 @@ it.effect("runs editor, remote open target and direct endpoint discovery side by
 const ReplayTestLayer = OrchestrationEventStore.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
   Layer.provideMerge(ServerSettings.layerTest()),
+);
+
+it.effect("omits private peer admission from the direct resume replay", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+    const threadId = ThreadId.make("thread:peer-admission-replay");
+    const projection = idleThreadProjection(liveThreadShell(threadId));
+    const birth = runBirthWithPeerAdmission(projection.thread);
+    const [anchor, admitted] = yield* store.appendAgentEvents({
+      commandId: CommandId.make("peer-admission-replay"),
+      events: [
+        {
+          id: EventId.make("peer-admission-anchor"),
+          type: "thread.created",
+          threadId,
+          occurredAt: projection.thread.createdAt,
+          payload: projection.thread,
+        },
+        birth,
+      ],
+    });
+    assert.isDefined(anchor);
+    assert.isDefined(admitted);
+    const stored = Option.getOrThrow(
+      yield* store
+        .readAgentEvents({
+          threadId,
+          afterSequence: anchor.sequence,
+        })
+        .pipe(Stream.runHead),
+    );
+    assert.deepInclude(stored.event, { peerAdmission: birth.peerAdmission });
+    const replay = Option.getOrThrow(
+      yield* subscribeOrchestrationV2Thread({
+        threadId,
+        afterSequence: anchor.sequence,
+        requestCompletionMarker: true,
+      }).pipe(
+        Effect.flatMap(Stream.runHead),
+        Effect.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            ensureLegacyTranscript: () => Effect.void,
+            getThreadRecords: () => Effect.succeed(projection),
+            getThreadSnapshot: () => Effect.die("a replay must not load a snapshot"),
+            streamStoredEventsFrom: () => Stream.empty,
+          }),
+        ),
+      ),
+    );
+    assert.deepInclude(replay, { kind: "event", sequence: admitted.sequence });
+    assert.notInclude(JSON.stringify(replay), peerAdmissionSentinel);
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
 it.effect("refreshes the policy on an empty direct replay after a project edit", () =>

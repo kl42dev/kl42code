@@ -259,6 +259,7 @@ import {
   runtimeModeCeilingRefusal,
   threadsStartingWork,
 } from "./DispatchModeLimit.ts";
+import { PeerAdmissionContext, peerAdmissionFields } from "./PeerAdmissionContext.ts";
 import {
   applyToProjection,
   emptyProjection,
@@ -520,6 +521,7 @@ interface ThreadTaskStopPlannedTargetOutcome {
 
 export type ThreadTaskStopBeforePlanDecision<Receipt> =
   | { readonly kind: "short_circuit"; readonly receipt: Receipt }
+  | { readonly kind: "receipt_only" }
   | {
       readonly kind: "resolve_missing_row";
       readonly selection: ThreadTaskRowSelectionV1;
@@ -561,7 +563,7 @@ type ExecuteLocalDelegateStopResult =
   | { readonly kind: "outcome"; readonly outcome: ThreadTaskOutcomeV1 }
   | { readonly kind: "issue_provider" };
 
-interface CommitThreadTaskStopPlanInput<Receipt, E> {
+type CommitThreadTaskStopPlanInput<Receipt, E> = {
   readonly threadId: ThreadId;
   readonly requestId: ThreadTaskRequestId;
   readonly getRunQueueGeneration: (input: {
@@ -576,11 +578,31 @@ interface CommitThreadTaskStopPlanInput<Receipt, E> {
   readonly writeReceipt: (input: {
     readonly outcomes: ReadonlyArray<ThreadTaskStopPlannedTargetOutcome>;
   }) => Effect.Effect<Receipt, E>;
-  readonly writeStaleRefusal: (input: {
-    readonly reason: "stale_generation" | "stale_action_set";
-  }) => Effect.Effect<Receipt, E>;
   readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
-}
+} & (
+  | {
+      readonly receiver?: undefined;
+      readonly writeStaleRefusal: (input: {
+        readonly reason: "stale_generation" | "stale_action_set";
+      }) => Effect.Effect<Receipt, E>;
+    }
+  | {
+      readonly receiver: {
+        readonly commandId: CommandId;
+        readonly withWriterGuard: <A, WriteError>(
+          commit: (guard: {
+            readonly verifyAuthorized: Effect.Effect<boolean, E>;
+            readonly beforeMutation: Effect.Effect<{ readonly receipt: Receipt } | undefined, E>;
+          }) => Effect.Effect<A, WriteError>,
+        ) => Effect.Effect<A, E | WriteError>;
+        readonly denied: Effect.Effect<never, E>;
+        readonly writeCasMiss: (
+          status: "start_cas_missed" | "queue_cas_missed",
+        ) => Effect.Effect<Receipt, E>;
+      };
+      readonly writeStaleRefusal?: never;
+    }
+);
 
 interface ExecuteLocalDelegateStopInput<E> {
   readonly parentThreadId: ThreadId;
@@ -8888,6 +8910,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       continuation === undefined
         ? incoming
         : { ...incoming, modelSelection: continuation.modelSelection };
+    const admissionContext =
+      command.createdBy === "agent" &&
+      command.creationSource === "mcp" &&
+      command.dispatchMode.type !== "steer_active" &&
+      command.dispatchMode.type !== "restart_active" &&
+      command.restartContinuationOfRunId === undefined &&
+      command.steerFollowUpOfRunId === undefined &&
+      command.manualContinuationOfRunId === undefined &&
+      command.usageLimitContinuationOfRunId === undefined &&
+      continuation === undefined
+        ? yield* PeerAdmissionContext
+        : undefined;
     const continuationFields =
       continuation === undefined ? {} : { providerContinuation: continuation.binding };
     const recordedMessage = projection.messages.find(({ id }) => id === command.messageId);
@@ -10298,6 +10332,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: modelSelection.instanceId,
         occurredAt: now,
         payload: run,
+        ...peerAdmissionFields(
+          localSteer === undefined ? admissionContext : undefined,
+          projection.thread,
+          run,
+        ),
       });
       if (steerFollowUpQueuePosition !== undefined) {
         for (const queued of projection.runs) {
@@ -10871,6 +10910,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: modelSelection.instanceId,
         occurredAt: now,
         payload: run,
+        ...peerAdmissionFields(admissionContext, projection.thread, run),
       });
       yield* completeSourcePlan(now);
       const supersededForkTransfer = supersedesForkTransfer
@@ -11901,6 +11941,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: modelSelection.instanceId,
       occurredAt: now,
       payload: run,
+      ...peerAdmissionFields(admissionContext, projection.thread, run),
     });
     yield* completeSourcePlan(now);
     yield* emitEvent({
@@ -20556,17 +20597,61 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadDispatch.withLock(
       input.threadId,
       Effect.gen(function* () {
-        const liveThread = yield* findThreadTaskStopState(input.threadId);
+        type CommitError = E | OrchestratorDispatchError;
+        type CommitInput = Parameters<
+          typeof eventSink.commitThreadTaskStop<Receipt, CommitError>
+        >[0];
+        const receiver = input.receiver;
+        const commandId =
+          receiver?.commandId ?? CommandId.make(`command:tasks-stop:${input.requestId}`);
+        const commit = (options: CommitInput) =>
+          (receiver === undefined
+            ? eventSink.commitThreadTaskStop(options)
+            : receiver
+                .withWriterGuard((guard) =>
+                  eventSink.commitThreadTaskStop({ ...options, ...guard }),
+                )
+                .pipe(
+                  Effect.filterOrElse(
+                    (result) => result.status !== "policy_denied",
+                    () => receiver.denied,
+                  ),
+                )
+          ).pipe(Effect.mapError(mapTaskStopSinkError<CommitError>(commandId, "thread.stop")));
+        const findLiveThread = findThreadTaskStopState(input.threadId);
+        const ordinaryThread = receiver === undefined ? yield* findLiveThread : undefined;
+        if (receiver === undefined && (ordinaryThread === undefined || ordinaryThread.deleted)) {
+          return { status: "thread_deleted" } as const;
+        }
+        const decision = yield* input.beforePlan;
+        if (decision.kind === "receipt_only") {
+          if (receiver === undefined) return { status: "thread_deleted" } as const;
+          const committed = yield* commit({
+            threadId: input.threadId,
+            commandId,
+            events: [],
+            cancelPendingStarts: [],
+            writeReceipt: Effect.fail(
+              new OrchestratorDispatchError({
+                commandId,
+                commandType: "thread.stop",
+                cause: "The guarded writer did not return a receipt for a receipt-only Stop.",
+              }),
+            ),
+          });
+          return committed.status === "committed"
+            ? ({ status: "committed", receipt: committed.receipt } as const)
+            : ({ status: "thread_deleted" } as const);
+        }
+        const liveThread = ordinaryThread ?? (yield* findLiveThread);
         if (liveThread === undefined || liveThread.deleted) {
           return { status: "thread_deleted" } as const;
         }
 
-        const decision = yield* input.beforePlan;
         if (decision.kind === "short_circuit") {
           return { status: "short_circuited", receipt: decision.receipt } as const;
         }
 
-        const commandId = CommandId.make(`command:tasks-stop:${input.requestId}`);
         const syntheticCommand: Extract<
           OrchestrationV2ServerCommand,
           { readonly type: "thread.stop" }
@@ -20736,29 +20821,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               break;
           }
 
-          const committed = yield* eventSink
-            .commitThreadTaskStop({
-              threadId: input.threadId,
-              commandId,
-              events: [],
-              cancelPendingStarts: [],
-              writeReceipt: input.writeReceipt({
-                outcomes: [
-                  {
-                    ordinal: 0,
-                    rowKey,
-                    action: selection.action,
-                    expectedGeneration: selection.expectedGeneration,
-                    targetKind: "sync",
-                    outcome: resolvedOutcome,
-                    coalesceKey: null,
-                    payloadJson: null,
-                  },
-                ],
-              }),
-              ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
-            })
-            .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
+          const committed = yield* commit({
+            threadId: input.threadId,
+            commandId,
+            events: [],
+            cancelPendingStarts: [],
+            writeReceipt: input.writeReceipt({
+              outcomes: [
+                {
+                  ordinal: 0,
+                  rowKey,
+                  action: selection.action,
+                  expectedGeneration: selection.expectedGeneration,
+                  targetKind: "sync",
+                  outcome: resolvedOutcome,
+                  coalesceKey: null,
+                  payloadJson: null,
+                },
+              ],
+            }),
+            ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
+          });
           if (committed.status === "thread_deleted") {
             return { status: "thread_deleted" } as const;
           }
@@ -20802,19 +20885,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         );
 
-        const commitStaleRefusal = Effect.fnUntraced(function* () {
+        const commitStaleRefusal = Effect.fnUntraced(function* (
+          status: "start_cas_missed" | "queue_cas_missed",
+        ) {
           const staleReason =
             decision.selectionKind === "all" ? "stale_action_set" : "stale_generation";
-          const staleCommitted = yield* eventSink
-            .commitThreadTaskStop({
-              threadId: input.threadId,
-              commandId: CommandId.make(`command:tasks-stop:${input.requestId}:stale`),
-              events: [],
-              cancelPendingStarts: [],
-              writeReceipt: input.writeStaleRefusal({ reason: staleReason }),
-              ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
-            })
-            .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
+          const staleCommitted = yield* commit({
+            threadId: input.threadId,
+            commandId: CommandId.make(`${commandId}:stale`),
+            events: [],
+            cancelPendingStarts: [],
+            writeReceipt:
+              input.receiver === undefined
+                ? input.writeStaleRefusal({ reason: staleReason })
+                : input.receiver.writeCasMiss(status),
+            ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
+          });
           if (staleCommitted.status === "committed") {
             return { status: "stale_refused", receipt: staleCommitted.receipt } as const;
           }
@@ -21356,7 +21442,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // An observed initial start lost before the commit is the same aggregate miss as one lost
         // in EventSink's CAS: discard staged mutations and write a single receipt-only refusal.
         if (preCommitAggregateStartMissed) {
-          return yield* commitStaleRefusal();
+          return yield* commitStaleRefusal("start_cas_missed");
         }
 
         const emittedEvents = yield* Ref.get(eventsRef);
@@ -21366,22 +21452,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           decision.contextRescueStop != null &&
           (decision.targets.length === 0 ||
             outcomes.some(({ outcome }) => outcome.state !== "refused"));
-        const committed = yield* eventSink
-          .commitThreadTaskStop({
-            threadId: input.threadId,
-            commandId,
-            events: emittedEvents,
-            cancelPendingStarts,
-            queueMutations: [...queueMutations.values()],
-            ...(decision.contextRescueStop === undefined
-              ? {}
-              : { contextRescueStop: decision.contextRescueStop }),
-            ...(applyContextRescueStop ? { applyContextRescueStop: true as const } : {}),
-            guardQueueSlots: decision.selectionKind === "row",
-            writeReceipt: input.writeReceipt({ outcomes }),
-            ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
-          })
-          .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
+        const committed = yield* commit({
+          threadId: input.threadId,
+          commandId,
+          events: emittedEvents,
+          cancelPendingStarts,
+          queueMutations: [...queueMutations.values()],
+          ...(decision.contextRescueStop === undefined
+            ? {}
+            : { contextRescueStop: decision.contextRescueStop }),
+          ...(applyContextRescueStop ? { applyContextRescueStop: true as const } : {}),
+          guardQueueSlots: decision.selectionKind === "row",
+          writeReceipt: input.writeReceipt({ outcomes }),
+          ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
+        });
 
         if (committed.status === "committed") {
           return { status: "committed", receipt: committed.receipt } as const;
@@ -21391,7 +21475,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
 
         // The plan rolled back, so the original request ID can record the refusal under the same lock.
-        return yield* commitStaleRefusal();
+        return yield* commitStaleRefusal(
+          committed.status === "start_cas_missed" ? "start_cas_missed" : "queue_cas_missed",
+        );
       }),
     );
 

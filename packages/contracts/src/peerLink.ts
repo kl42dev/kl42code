@@ -191,6 +191,14 @@ export const PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE = `${PEER_LINK_THREAD_ROUTE_
 export const PEER_LINK_DELEGATED_STOP_V1_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/delegated-stop/v1`;
 /** @public Peer Tasks transport contract. */
 export const PEER_LINK_DELEGATED_STOP_RECEIPT_V1_ROUTE = `${PEER_LINK_DELEGATED_STOP_V1_ROUTE}/receipt`;
+/** @public Opt-in for the private, versioned composer receiver on environment metadata. */
+export const PEER_LINK_ACCEPT_DELEGATED_STOP_HEADER = "t3-accept-delegated-stop";
+/** @public UUIDv5 namespaces for UTF-8 JSON tuples in the composer Stop exchange. */
+export const PEER_COMPOSER_STOP_NAMESPACES = {
+  senderOperation: "fb50db9a-4ef2-5cb9-8ba0-7c3db32ba2d0",
+  outboundRequest: "7493d52f-9000-5016-bd20-03edc70928f0",
+  receiverOperation: "c3cc4cf0-87ad-5c2c-b1a8-8e7d2f53f418",
+} as const;
 
 export const PeerThreadTaskStopSelectionV1 = Schema.Struct({
   kind: Schema.Literals(["queued", "initialStart", "nativeTurn"]),
@@ -248,6 +256,8 @@ export const PeerDelegatedStopRequestV1 = Schema.Union([
     kind: Schema.Literal("composer"),
     selection: PeerDelegatedComposerStopSelectionV1,
     modeLimit: peerStopModeLimit,
+    issuedAt: Schema.optionalKey(NonNegativeInt),
+    expiresAt: Schema.optionalKey(NonNegativeInt),
   }),
 ]).check(peerFrameBudget);
 export type PeerDelegatedStopRequestV1 = typeof PeerDelegatedStopRequestV1.Type;

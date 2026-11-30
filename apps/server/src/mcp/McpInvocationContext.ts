@@ -6,15 +6,17 @@ import {
   PreviewAutomationUnavailableError,
   type ProviderDriverKind,
   type ProviderInstanceId,
-  type ProviderInteractionMode,
+  ProviderInteractionMode,
   type OrchestrationV2LinkedSender,
-  type RuntimeMode,
+  RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
 
 const ALL_MCP_CAPABILITIES = [
@@ -67,6 +69,15 @@ export interface McpClientCaller {
  * `clientModeCeiling`), so a client gains nothing by sending a broad one.
  */
 export const MODE_LIMIT_HEADER = "t3-mode-limit";
+
+const decodeModeLimit = Schema.decodeUnknownOption(
+  Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
+);
+
+export const parseModeLimit = (header: string) => {
+  const [runtimeMode, interactionMode, ...rest] = header.trim().split("/");
+  return rest.length === 0 ? decodeModeLimit({ runtimeMode, interactionMode }) : Option.none();
+};
 
 /**
  * `T3-Link-Expires-At: <ISO time>` answers a peer link's request with when its

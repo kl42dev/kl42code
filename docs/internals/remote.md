@@ -103,11 +103,10 @@ Unlinking on the linking side only forgets the token.
   [`linkRequestTarget`](../../packages/client-runtime/src/linkRequest.ts) names
   a machine for it only when the client already reaches exactly one machine
   there. An address alone never moves an unexpired link to another address.
-- **The receiving side owns a link's expiry.** It renews the session when the
-  link is used and answers each call with `T3-Link-Expires-At`; the linking
-  side stores that and never extends a link on its own. A receiving side that
-  predates renewal sends no header, so the link keeps its original 30 days on
-  both sides.
+- **The receiving side owns a link's expiry.** Ordinary peer calls renew the
+  session and report its deadline in `T3-Link-Expires-At`. The linking side
+  saves that value. The composer Stop receiver and its receipt lookup use the
+  current deadline without extending it.
 - **All callers on one side share the link's single session on the other**,
   so idempotency keys are hashed with the caller's namespace before they
   leave. Without that, two agents reusing a key would collide on the far side.
@@ -155,6 +154,15 @@ that thread and completes the task with `delegated_task.remote.complete`. That
 internal command reuses the parent half of a local finalize, so the parent
 wakes the same way. Open remote tasks are followed again at startup, which is
 also what keeps restart recovery from treating them as abandoned provider work.
+
+The private [composer Stop receiver](../../apps/server/src/peer/PeerComposerStopReceiver.ts)
+can remove the exact captured queue entry or cancel its first unclaimed
+provider start. The production gate is closed. The route verifies the live peer
+grant and matches the original linked parent and child. Local admission evidence
+stays in the event log and the writer checks it before cancellation. A confirmed
+outcome and its same-session receipt commit together. The receipt can be replayed
+for seven days under live read authority. Its durable key stays reserved after
+that window.
 
 The link is routing, not isolation: an agent the link starts runs as the
 receiving environment's user. **A full-access link is therefore not fenced**:

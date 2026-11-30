@@ -205,6 +205,7 @@ import * as TeamHostAccess from "./cloud/TeamHostAccess.ts";
 import * as TeamHostHttp from "./cloud/teamHostHttp.ts";
 import * as GuestHttp from "./guest/http.ts";
 import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
+import * as PeerComposerStopReceiver from "./peer/PeerComposerStopReceiver.ts";
 import * as CloudLink from "./cloud/CloudLink.ts";
 import * as ConnectReachability from "./cloud/ConnectReachability.ts";
 import { layerShutdownIntent, pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
@@ -955,6 +956,7 @@ const layerMakeRoutes = Layer.mergeAll(
     GuestHttp.layer,
     LibraryHttp.layer.pipe(Layer.provide(LibraryPeerReceiver.layer)),
     LinkThreadHttp.layer,
+    LinkThreadHttp.layerDelegatedStop.pipe(Layer.provide(PeerComposerStopReceiver.layer)),
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,

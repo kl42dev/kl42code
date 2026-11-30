@@ -719,6 +719,7 @@ export interface EventSinkV2Shape {
     readonly applyContextRescueStop?: true;
     readonly guardQueueSlots?: boolean;
     readonly verifyAuthorized?: Effect.Effect<boolean, E>;
+    readonly beforeMutation?: Effect.Effect<{ readonly receipt: Receipt } | undefined, E>;
     readonly writeReceipt: Effect.Effect<Receipt, E>;
     readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
   }) => Effect.Effect<CommitThreadTaskStopResult<Receipt>, EventSinkV2Error | E>;
@@ -2665,12 +2666,39 @@ const layerBase: Layer.Layer<
       readonly applyContextRescueStop?: true;
       readonly guardQueueSlots?: boolean;
       readonly verifyAuthorized?: Effect.Effect<boolean, E>;
+      readonly beforeMutation?: Effect.Effect<{ readonly receipt: Receipt } | undefined, E>;
       readonly writeReceipt: Effect.Effect<Receipt, E>;
       readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
     }): Effect.Effect<CommitThreadTaskStopResult<Receipt>, EventSinkV2Error | E> =>
       commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
+          const verifyAuthorized = Effect.gen(function* () {
+            if (input.verifyAuthorized === undefined) return;
+            const authorized = yield* input.verifyAuthorized.pipe(
+              Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
+            );
+            if (!authorized) {
+              return yield* new TaskStopRollback({ result: { status: "policy_denied" } });
+            }
+          });
+          if (input.beforeMutation !== undefined) {
+            yield* verifyAuthorized;
+            const replay = yield* input.beforeMutation.pipe(
+              Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
+            );
+            if (replay !== undefined) {
+              return {
+                status: "committed" as const,
+                receipt: replay.receipt,
+                storedEvents: [],
+                outcomes: [],
+                ownershipThreadIds: [],
+                cancelledEffectIds: [],
+                recheck: undefined,
+              };
+            }
+          }
           const queueMutations = input.queueMutations ?? [];
           const queueRunIds = queueMutations.map(({ runId }) => runId);
           const occupiedSlot =
@@ -2691,14 +2719,7 @@ const layerBase: Layer.Layer<
 
           // Re-verify caller authority inside the SQLite write transaction so a concurrent
           // session revocation or link detach that commits before this writer wins atomically.
-          if (input.verifyAuthorized !== undefined) {
-            const authorized = yield* input.verifyAuthorized.pipe(
-              Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
-            );
-            if (!authorized) {
-              return yield* new TaskStopRollback({ result: { status: "policy_denied" } });
-            }
-          }
+          if (input.beforeMutation === undefined) yield* verifyAuthorized;
 
           if (thread.occupied_slot === 1) {
             return yield* new TaskStopRollback({ result: { status: "queue_cas_missed" } });

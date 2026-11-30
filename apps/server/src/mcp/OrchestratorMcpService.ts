@@ -1,4 +1,5 @@
 import {
+  AuthSessionId,
   CommandId,
   type RunId,
   isOrchestrationV2SubagentCancelledForRun,
@@ -113,6 +114,10 @@ import {
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  matchesPeerAdmissionOwner,
+  PeerAdmissionContext,
+} from "../orchestration-v2/PeerAdmissionContext.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -3655,6 +3660,19 @@ const make = Effect.gen(function* () {
         requestKey: key,
         operation: "thread-send",
       });
+      const client = scope.client;
+      const sender = client?.senderThread;
+      const peerAdmission =
+        client?.linked === true && sender !== undefined && mode !== "steer" && mode !== "restart"
+          ? {
+              sessionId: AuthSessionId.make(client.sessionId),
+              parentEnvironmentId: sender.environmentId,
+              parentThreadId: sender.threadId,
+              threadId: input.threadId,
+              messageId,
+              kind: "follow_up" as const,
+            }
+          : undefined;
       const result = yield* threadManagement
         .sendToThread({
           projectId: target.thread.projectId,
@@ -3679,6 +3697,12 @@ const make = Effect.gen(function* () {
           creationSource: "mcp",
         })
         .pipe(
+          Effect.provideService(
+            PeerAdmissionContext,
+            peerAdmission !== undefined && matchesPeerAdmissionOwner(target.thread, peerAdmission)
+              ? peerAdmission
+              : undefined,
+          ),
           Effect.mapError((error) =>
             isThreadManagementError(error)
               ? threadManagementFailure(error)
