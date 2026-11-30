@@ -367,13 +367,15 @@ class TaskStopReceiptCallbackError extends Schema.TaggedError<TaskStopReceiptCal
 const isTaskStopRollback = Schema.is(TaskStopRollback);
 const isTaskStopReceiptCallbackError = Schema.is(TaskStopReceiptCallbackError);
 
+const REMEMBERED_THREAD_POLICY_OWNERS = 4096;
+
 type ThreadPolicyOwner = Pick<
   OrchestrationV2AppThread,
   "projectId" | "contextPolicy" | "contextPolicyRevision"
 >;
 
 export interface EventSinkV2Shape {
-  /** Undefined means the owner is unchanged since startup. Null means it was deleted. */
+  /** Undefined uses the turn projection. Null means the owner is unavailable. */
   readonly readThreadContextPolicy: (
     threadId: ThreadId,
   ) => Effect.Effect<ThreadPolicyOwner | null | undefined>;
@@ -973,12 +975,32 @@ const layerBase: Layer.Layer<
     // The turn's projection supplies the initial value. Only owner changes need an overlay.
     const committedThreadPolicyOwners = new Map<ThreadId, ThreadPolicyOwner | null>();
     let committingThreadPolicyOwners: ReadonlySet<ThreadId> | undefined;
+    let evictedThreadPolicyOwner = false;
+
+    const rememberThreadPolicyOwner = (threadId: ThreadId, owner: ThreadPolicyOwner | null) => {
+      committedThreadPolicyOwners.set(threadId, owner);
+      if (committedThreadPolicyOwners.size > REMEMBERED_THREAD_POLICY_OWNERS) {
+        const oldest = committedThreadPolicyOwners.keys().next().value;
+        if (oldest !== undefined) committedThreadPolicyOwners.delete(oldest);
+        evictedThreadPolicyOwner = true;
+      }
+    };
 
     const readThreadContextPolicy = (threadId: ThreadId) =>
       Effect.suspend(() =>
         committingThreadPolicyOwners?.has(threadId) === true
           ? publishLane.withPermit(Effect.sync(() => committedThreadPolicyOwners.get(threadId)))
           : Effect.succeed(committedThreadPolicyOwners.get(threadId)),
+      ).pipe(
+        // Read SQLite after the publication permit is released.
+        Effect.filterOrElse(
+          (owner) => owner !== undefined || !evictedThreadPolicyOwner,
+          () =>
+            projectionStore.getThread(threadId).pipe(
+              Effect.map((thread) => (thread.deletedAt === null ? thread : null)),
+              Effect.orElseSucceed(() => null),
+            ),
+        ),
       );
 
     const currentTransaction = Effect.serviceOption(sql.transactionService).pipe(
@@ -2095,11 +2117,11 @@ const layerBase: Layer.Layer<
               for (const { event } of result.storedEvents) {
                 if (!threadPolicyOwners.has(event.threadId)) continue;
                 if (event.type === "thread.deleted") {
-                  committedThreadPolicyOwners.set(event.threadId, null);
+                  rememberThreadPolicyOwner(event.threadId, null);
                 } else if (event.type === "thread.metadata-updated") {
                   const { projectId, contextPolicy, contextPolicyRevision, deletedAt } =
                     event.payload;
-                  committedThreadPolicyOwners.set(
+                  rememberThreadPolicyOwner(
                     event.threadId,
                     deletedAt === null
                       ? {
