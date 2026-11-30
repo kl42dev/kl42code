@@ -528,7 +528,7 @@ export function createSkillsSources(
         index: Math.max(viewport()?.index ?? 0, l.shifted) + 1,
         first: id,
       });
-    if (unread(l)) {
+    if (overflowed.has(id)) {
       advance();
       changed();
       return;
@@ -575,10 +575,10 @@ export function createSkillsSources(
   }
 
   let cached: ReadonlyMap<string, Row> = new Map();
+  const overflowed = new Set<SkillsSourceId>();
   const query = () => read().query.trim().toLowerCase();
-  const unread = (l: Lane, text = query()) =>
-    l.rows.some((row) => row.search.includes(text) && !cached.has(row.view.id));
   function rows() {
+    overflowed.clear();
     const result = new Map<string, Row>();
     const q = query();
     const first = viewport()?.first;
@@ -588,7 +588,10 @@ export function createSkillsSources(
         for (const row of l.rows) {
           if (q && !row.search.includes(q)) continue;
           const previous = result.get(row.view.id);
-          if (!previous && result.size === WINDOW) continue;
+          if (!previous && result.size === WINDOW) {
+            overflowed.add(id);
+            continue;
+          }
           if (previous && row.view.ref.kind === "connect") {
             const chips = [
               ...new Map(
@@ -706,8 +709,7 @@ export function createSkillsSources(
       const progress: Partial<Record<SkillsSourceId, SkillsSourceProgress>> = {};
       let window = viewport()?.index ?? 0;
       const sources = [...lanes].map(([id, l]) => {
-        const shown = active(id);
-        if (shown) window = Math.max(window, l.shifted);
+        if (active(id)) window = Math.max(window, l.shifted);
         const s = space(id);
         progress[id] = s?.error ? { ...l.progress, reason: s.error } : l.progress;
         const status =
@@ -732,7 +734,7 @@ export function createSkillsSources(
           id,
           status,
           label: s?.displayName ?? id,
-          hasMore: hasMore(l) || Boolean(shown && unread(l)),
+          hasMore: hasMore(l) || overflowed.has(id),
           stale: s?.stale ?? false,
         } as const;
       });

@@ -605,6 +605,9 @@ describe("Skills WP5 QA reproductions (expected to FAIL on 9861af7aac)", () => {
         const registry = AtomRegistry.make();
         const hostConfig = makeConfig(host);
         const linkedConfig = makeConfig(linked);
+        const disabled = EnvironmentId.make("disabled");
+        const disconnected = EnvironmentId.make("disconnected");
+        const missingRoute = EnvironmentId.make("missing-route");
         const linkedBootstrap = yield* Deferred.make<ServerConfig>();
         const makeSupervisor = (id: EnvironmentId, cfg: ServerConfig) =>
           Effect.gen(function* () {
@@ -649,7 +652,12 @@ describe("Skills WP5 QA reproductions (expected to FAIL on 9861af7aac)", () => {
         const supervisors = yield* Effect.all({
           [host]: makeSupervisor(host, hostConfig),
           [linked]: makeSupervisor(linked, linkedConfig),
+          [disabled]: makeSupervisor(disabled, makeConfig(disabled)),
+          [disconnected]: makeSupervisor(disconnected, makeConfig(disconnected)),
+          [missingRoute]: makeSupervisor(missingRoute, makeConfig(missingRoute)),
         });
+        yield* SubscriptionRef.set(supervisors[disconnected]!.session, Option.none());
+        yield* SubscriptionRef.set(supervisors[missingRoute]!.prepared, Option.none());
         const httpClient = HttpClient.make((req) =>
           Effect.succeed(
             HttpClientResponse.fromWeb(
@@ -665,10 +673,11 @@ describe("Skills WP5 QA reproductions (expected to FAIL on 9861af7aac)", () => {
           new Map(
             Object.values(supervisors).map(({ target }) => [
               target.environmentId,
-              { target, enabled: true, profile: Option.none() },
+              { target, enabled: target.environmentId !== disabled, profile: Option.none() },
             ]),
           ),
         );
+        const watched = new Set<EnvironmentId>();
         const runtime = Atom.runtime(
           Layer.mergeAll(
             Layer.succeed(HttpClient.HttpClient, httpClient),
@@ -684,13 +693,24 @@ describe("Skills WP5 QA reproductions (expected to FAIL on 9861af7aac)", () => {
               followStream: (
                 id: EnvironmentId,
                 stream: Stream.Stream<unknown, never, EnvironmentSupervisor>,
-              ) => Stream.provideService(stream, EnvironmentSupervisor, supervisors[id]!),
+              ) => {
+                watched.add(id);
+                return Stream.provideService(stream, EnvironmentSupervisor, supervisors[id]!);
+              },
             } as unknown as EnvironmentRegistry["Service"]),
           ),
         );
-        const server = createServerEnvironmentAtoms(runtime, {
+        const serverAtoms = createServerEnvironmentAtoms(runtime, {
           initialConfigValueAtom: (id) => Atom.make(id === host ? hostConfig : linkedConfig),
         });
+        const configReads = new Set<EnvironmentId | null>();
+        const server = {
+          ...serverAtoms,
+          configValueAtom: (id: EnvironmentId | null) => {
+            configReads.add(id);
+            return serverAtoms.configValueAtom(id);
+          },
+        };
         const library = createLibraryCommands(runtime);
         const projection = Atom.make(baseHeld);
         const manager = createSkillsManager({
@@ -780,6 +800,17 @@ describe("Skills WP5 QA reproductions (expected to FAIL on 9861af7aac)", () => {
           );
           expect(manager.canUsePackageTools("importRevision", undefined, host)).toBe(true);
           expect(manager.canUsePackageTools("importRevision", undefined, linked)).toBe(true);
+          expect(manager.canUsePackageTools("importRevision", undefined, disabled)).toBe(false);
+          expect(configReads).toEqual(new Set([host]));
+          expect(watched.has(disabled)).toBe(false);
+          const signal = yield* Effect.abortSignal;
+          for (const id of [disconnected, missingRoute, disabled]) {
+            const canImport = yield* Effect.promise(() =>
+              authority.awaitDestination("importRevision", id, signal),
+            );
+            expect(canImport).toBe(false);
+            expect(registry.get(environment(id)).waiting).not.toBe(true);
+          }
         } finally {
           stopCatalog();
           authority.clear();

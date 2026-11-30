@@ -2265,7 +2265,7 @@
     "query": "",
     "detail": null,
     "busy": false,
-    "packageTools": true,
+    "packageTools": false,
     "window": 0,
     "localPackageFilter": null,
     "teamScopes": [],
@@ -2679,14 +2679,14 @@
     "sources": [
       {
         "id": "inventory",
-        "status": "denied",
+        "status": "unavailable",
         "label": "inventory",
         "hasMore": false,
         "stale": false
       },
       {
         "id": "local",
-        "status": "denied",
+        "status": "unavailable",
         "label": "local",
         "hasMore": false,
         "stale": false
@@ -2852,6 +2852,23 @@
     },
     "rows": [
       {
+        "id": "[\"inventory\",\"review-helper\",\"file:/user/review-helper/SKILL.md\"]",
+        "ref": {
+          "kind": "inventory",
+          "environmentId": "host",
+          "target": {
+            "kind": "thread",
+            "threadId": "thread"
+          },
+          "snapshotId": "held",
+          "copyId": "file:/user/review-helper/SKILL.md"
+        },
+        "name": "review-helper",
+        "description": null,
+        "badges": ["held"],
+        "chips": []
+      },
+      {
         "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\"]",
         "ref": {
           "kind": "connect",
@@ -2982,14 +2999,14 @@
     "sources": [
       {
         "id": "inventory",
-        "status": "loading",
+        "status": "ready",
         "label": "inventory",
         "hasMore": false,
         "stale": false
       },
       {
         "id": "local",
-        "status": "loading",
+        "status": "ready",
         "label": "local",
         "hasMore": false,
         "stale": false
@@ -3005,11 +3022,23 @@
     "sourceProgress": {
       "inventory": {
         "mode": "skills",
-        "reason": null
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
       },
       "local": {
         "mode": "skills",
-        "reason": null
+        "reason": "ready"
       },
       "private": {
         "mode": "skills",

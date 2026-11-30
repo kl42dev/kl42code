@@ -877,11 +877,21 @@ describe("the shared shell fixture", () => {
     const fixture = skillsManagerFixture;
     expect(fixture.savedWorktree.launch.checkout).toBe("worktree");
     expect(fixture.groupPicker.launch.choices).toHaveLength(2);
+    expect(fixture.heldOfflineQuery.rows.map(({ name }) => name)).toEqual([
+      "review-helper",
+      "Remote Review",
+    ]);
     expect(fixture.truncatedHead.rows[0]?.chips[0]?.skillsNextCursor).toBe("opaque-head-cursor");
+    expect(fixture.truncatedHead.sources.map(({ status }) => status)).toEqual([
+      "ready",
+      "ready",
+      "truncated",
+    ]);
     expect(fixture.scopedEviction.rows[0]?.chips.map(({ ref }) => ref.source.scope)).toEqual([
       "private",
     ]);
     expect(fixture.globalEviction.rows).toEqual([]);
+    expect(fixture.globalEviction.packageTools).toBe(false);
     expect(Object.isFrozen(fixture.coalesced.rows[0]?.chips[0]?.ref)).toBe(true);
   });
 });
@@ -1293,6 +1303,8 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   adapter.openPackageTools(adapter.getSnapshot().rows[0]!.ref);
   await h.when(({ detail, busy }) => detail?.kind === "package" && !busy);
   save("package", adapter);
+  adapter.closePackageTools();
+  adapter.openDetail(adapter.getSnapshot().rows[0]!.ref);
   h.publishConnect({ account: null, spaces: [], teamsStatus: "idle", evictionGeneration: 2 });
   save("globalEviction", adapter);
 
@@ -1324,8 +1336,39 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   });
   g.open();
   save("groupPicker", g.adapter);
+  const heldSkill = {
+    name: "review-helper",
+    path: "/user/review-helper/SKILL.md",
+    enabled: true,
+    scope: "user",
+  } as const;
   using offline = setup({
     old: true,
+    capabilities: {
+      providers: [
+        {
+          instanceId: ProviderInstanceId.make("codex"),
+          driver,
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-01-01T00:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [heldSkill],
+          workspaceSnapshots: [
+            {
+              cwd: "/worktree",
+              checkedAt: "2026-01-01T00:00:00.000Z",
+              slashCommands: [],
+              skills: [heldSkill],
+            },
+          ],
+        },
+      ],
+    },
     connect: {
       ...remote([{ ...personal, status: "error", stale: true, error: "offline" }]),
       teamsStatus: "error",
@@ -1340,7 +1383,11 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   using t = setup({ connect: remote([truncated]) });
   t.adapter.setTab("connect");
   t.open();
-  save("truncatedHead", t.adapter);
+  fixture.truncatedHead = await t.when(({ sources }) =>
+    ["inventory", "local", "private"].every((id) =>
+      sources.some((s) => s.id === id && s.status === (id === "private" ? "truncated" : "ready")),
+    ),
+  );
   const large = space("private") as ConnectSkillsSpace;
   const skills = Array.from({ length: 1001 }, (_, index) => ({
     componentId: `fixture-${index}` as LibraryComponentId,

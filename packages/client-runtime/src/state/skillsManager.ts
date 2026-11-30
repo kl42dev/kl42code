@@ -27,7 +27,7 @@ import type {
 } from "@t3tools/contracts/library";
 import type { LibraryCheckoutPin, LibraryRevisionView } from "@t3tools/contracts/libraryRpc";
 import type { WsConnectTeamRole } from "@t3tools/contracts/wsConnectAuth";
-import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
+import { Atom, type AtomRegistry } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import {
   resolveSkillsLaunch,
@@ -55,6 +55,7 @@ import {
   type CommandCheck,
   type CommandName,
   type Commands,
+  type DestinationCatalog,
   type Library,
   type Server,
   type SkillsEnvironment,
@@ -290,11 +291,12 @@ interface ShellInputs {
   readonly registry: AtomRegistry.AtomRegistry;
   readonly context: SkillsLaunchContext;
   readonly held: (context: SkillsLaunchContext) => Atom.Atom<SkillsHeldState>;
-  readonly environment: (environmentId: EnvironmentId) => Atom.Atom<SkillsEnvironment>;
+  readonly environment: (
+    environmentId: EnvironmentId,
+    withConfig?: boolean,
+  ) => Atom.Atom<SkillsEnvironment>;
   readonly commands: Commands;
-  readonly destinations?: Atom.Atom<
-    AsyncResult.AsyncResult<ReadonlyMap<EnvironmentId, unknown>, unknown>
-  >;
+  readonly destinations?: DestinationCatalog;
   readonly connect: (
     portableAvailable: (environmentId: EnvironmentId) => boolean,
   ) => ConnectSkillsStore;
@@ -315,13 +317,14 @@ export function createSkillsManager<R, E>(options: {
   >;
 }): SkillsManagerAdapter {
   const { runtime, registry, context, held, server, library, threads } = options;
+  const destinations = destinationCatalog(runtime);
   return createSkillsShellAdapter({
     registry,
     context,
     held,
     commands: { ...server, ...library, ...threads },
-    environment: environmentAtoms(runtime, server),
-    destinations: destinationCatalog(runtime),
+    environment: environmentAtoms(runtime, server, destinations),
+    destinations,
     connect: (portableAvailable) =>
       createConnectSkillsWorkflow({
         ...options.connect,
@@ -374,7 +377,6 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
   };
   let disposed = false;
   let unwatch: (() => void) | undefined;
-  let unwatchDestinations: (() => void) | undefined;
   let snapshot: SkillsManagerSnapshot;
   const listeners = new Set<() => void>();
   const read = () => view;
@@ -433,7 +435,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
   function bind() {
     unwatch?.();
     const context = view.context;
-    const environment = input.environment(context.environmentId);
+    const environment = input.environment(context.environmentId, true);
     const held = input.held(context);
     const values = Atom.make((get) => ({ environment: get(environment), held: get(held) }));
     let previous: ReturnType<(typeof values)["read"]> | undefined;
@@ -468,21 +470,11 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     if (disposed || visible === view.visible) return;
     view = { ...view, visible };
     if (visible) {
-      const destinations = input.destinations;
-      if (destinations)
-        unwatchDestinations = registry.subscribe(
-          destinations,
-          (result) => {
-            if (result._tag === "Success")
-              for (const id of result.value.keys()) authority.mount(id);
-          },
-          { immediate: true },
-        );
+      authority.watchDestinations();
       bind();
       sources.open(input.connect(actions.portable));
     } else {
       unwatch?.();
-      unwatchDestinations?.();
       authority.clear();
       actions.close();
       sources.close();

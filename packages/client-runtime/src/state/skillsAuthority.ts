@@ -12,14 +12,16 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import type { SkillsResolvedLaunch } from "../skillsManager.ts";
 import type { createLibraryCommands } from "./library.ts";
 import type { createServerEnvironmentAtoms } from "./server.ts";
 import type { createThreadEnvironmentAtoms } from "./threadCommands.ts";
 import { createEnvironmentSessionAtoms } from "./session.ts";
+import { followStreamInEnvironment } from "./environmentStreams.ts";
 import { runAtomCommand, squashAtomCommandFailure, type AtomCommand } from "./runtime.ts";
 export type Server = ReturnType<typeof createServerEnvironmentAtoms>;
 export type Library = ReturnType<typeof createLibraryCommands>;
@@ -51,6 +53,7 @@ export interface SkillsEnvironment {
   readonly authorization: Authorization | null;
   readonly waiting?: boolean;
 }
+export type DestinationCatalog = ReturnType<typeof destinationCatalog>;
 
 export type CommandName = keyof Commands;
 export type CommandInput<K extends CommandName> = Parameters<Commands[K]["run"]>[1]["input"];
@@ -131,22 +134,33 @@ function allowsCommand(
 export function environmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
   server: Pick<Server, "configValueAtom">,
+  catalog = destinationCatalog(runtime),
 ) {
   const sessions = createEnvironmentSessionAtoms(runtime);
   const bootstraps = Atom.family((socket: RpcSession) => runtime.atom(socket.initialConfig));
-  return Atom.family((id: EnvironmentId) =>
+  const links = Stream.unwrap(
+    Effect.map(EnvironmentSupervisor, ({ session, prepared }) =>
+      Stream.zipLatest(SubscriptionRef.changes(session), SubscriptionRef.changes(prepared)),
+    ),
+  );
+  const connections = Atom.family((id: EnvironmentId) =>
+    runtime.atom(followStreamInEnvironment(id, links)),
+  );
+  const none = { config: null, authorization: null };
+  const grants = Atom.family((id: EnvironmentId) =>
     Atom.make((get): SkillsEnvironment => {
-      const config = get(server.configValueAtom(id));
-      const transport = get(sessions.transportSessionAtom(id));
-      const prepared = get(sessions.preparedConnectionAtom(id));
-      const socket = Option.getOrNull(AsyncResult.getOrElse(transport, Option.none));
-      const route = Option.getOrNull(AsyncResult.getOrElse(prepared, Option.none));
-      if (!socket || !route)
-        return { config, authorization: null, waiting: transport.waiting || prepared.waiting };
+      const entries = get(catalog);
+      if (entries._tag !== "Success") return { ...none, waiting: entries._tag === "Initial" };
+      if (!entries.value.get(id)?.enabled) return none;
+      const connection = get(connections(id));
+      if (connection._tag !== "Success") return { ...none, waiting: connection._tag === "Initial" };
+      const socket = Option.getOrNull(connection.value[0]);
+      const route = Option.getOrNull(connection.value[1]);
+      if (!socket || !route || route.target._tag === "TeamHostConnectionTarget") return none;
       const bootstrap = get(bootstraps(socket));
       const checked = get(sessions.socketSessionStateAtom(id));
       return {
-        config,
+        config: null,
         waiting: bootstrap.waiting || checked.waiting,
         authorization:
           bootstrap._tag === "Success" &&
@@ -159,6 +173,10 @@ export function environmentAtoms<R, E>(
       };
     }),
   );
+  const configured = Atom.family((id: EnvironmentId) =>
+    Atom.make((get) => ({ ...get(grants(id)), config: get(server.configValueAtom(id)) })),
+  );
+  return (id: EnvironmentId, withConfig = false) => (withConfig ? configured : grants)(id);
 }
 
 export function destinationCatalog<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>) {
@@ -207,21 +225,28 @@ export function createSkillsAuthority(
   options: {
     registry: AtomRegistry.AtomRegistry;
     commands: Commands;
-    environment: (id: EnvironmentId) => Atom.Atom<SkillsEnvironment>;
+    environment: (id: EnvironmentId, withConfig?: boolean) => Atom.Atom<SkillsEnvironment>;
+    destinations?: DestinationCatalog;
   },
   read: () => { id: EnvironmentId; launch: SkillsResolvedLaunch; visible: boolean },
   changed: () => void,
 ) {
-  const { registry, environment, commands } = options;
+  const { registry, environment, commands, destinations } = options;
   const mounts = new Map<EnvironmentId, () => void>();
-  const value = (id = read().id) => registry.get(environment(id));
+  let stopCatalog: (() => void) | undefined;
+  const value = (id?: EnvironmentId) =>
+    registry.get(environment(id ?? read().id, id === undefined));
+  const disabled = (id: EnvironmentId) => {
+    const catalog = destinations && registry.get(destinations);
+    return catalog?._tag === "Success" && !catalog.value.get(id)?.enabled;
+  };
   const mount = (id: EnvironmentId) => {
     if (!mounts.has(id)) mounts.set(id, registry.subscribe(environment(id), changed));
   };
   const allows = (name: CommandName, payload?: unknown, destination?: EnvironmentId) => {
     const { id, launch, visible } = read();
     const target = destination ?? id;
-    if (!visible || (!destination && !launch.inventoryTarget)) return false;
+    if (!visible || (!destination && !launch.inventoryTarget) || disabled(target)) return false;
     if (projectCommands.has(name) && (!launch.project || target !== id)) return false;
     if (
       (name === "readThreadInstructions" || name === "setActivePrompts") &&
@@ -248,7 +273,22 @@ export function createSkillsAuthority(
   };
   return {
     value,
-    mount,
+    watchDestinations() {
+      if (!destinations) return;
+      stopCatalog = registry.subscribe(
+        destinations,
+        (result) => {
+          if (result._tag !== "Success") return;
+          for (const [id, stop] of mounts)
+            if (!result.value.get(id)?.enabled) {
+              stop();
+              mounts.delete(id);
+            }
+          for (const [id, entry] of result.value) if (entry.enabled) mount(id);
+        },
+        { immediate: true },
+      );
+    },
     allows,
     settings,
     paused,
@@ -256,6 +296,8 @@ export function createSkillsAuthority(
     observe: (id: EnvironmentId, listener: (value: SkillsEnvironment) => void) =>
       registry.subscribe(environment(id), listener),
     clear() {
+      stopCatalog?.();
+      stopCatalog = undefined;
       for (const stop of mounts.values()) stop();
       mounts.clear();
     },
@@ -270,6 +312,7 @@ export function createSkillsAuthority(
         ]),
       ) as Record<CommandName, boolean>,
     async awaitDestination(name: CommandName, id: EnvironmentId, signal: AbortSignal) {
+      if (!read().visible || signal.aborted || disabled(id)) return false;
       mount(id);
       await Effect.runPromise(
         AtomRegistry.toStream(registry, environment(id)).pipe(
