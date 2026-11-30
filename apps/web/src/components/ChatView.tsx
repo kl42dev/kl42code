@@ -406,7 +406,7 @@ import { useComposerHandleContext } from "../composerHandleContext";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { assetEnvironment } from "../state/assets";
-import { useComposerStop } from "../state/composerStop";
+import { useComposerStop, type ModelStopControl } from "../state/composerStop";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -2025,12 +2025,43 @@ export default function ChatView(props: ChatViewProps) {
     useComposerFocus(composerRef);
   const canInterruptRunningThread =
     canOperateThread && deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime);
+  const clearStopFeedback = () => {
+    const { controller } = composerStop;
+    if (controller?.getSnapshot().feedback) controller.dismiss();
+  };
+  const clearStopFeedbackStable = useStableCallback(clearStopFeedback);
+  const pressModelStop = async (source: "composer" | "background") => {
+    const { controller } = composerStop;
+    if (controller === null) return;
+    const snapshot = controller.getSnapshot();
+    if (!snapshot.handlesPress || snapshot.phase === "pending") return;
+    const outcome = await controller.press();
+    if (
+      outcome.kind === "legacy" &&
+      outcome.result._tag === "Failure" &&
+      !isAtomCommandInterrupted(outcome.result)
+    ) {
+      const error = squashAtomCommandFailure(outcome.result);
+      setThreadError(
+        routeThreadRef.threadId,
+        thrownErrorMessage(error, m) ??
+          (source === "background"
+            ? gt("Failed to stop background work.")
+            : gt("Failed to interrupt the current turn.")),
+      );
+    }
+  };
+  const pressModelStopStable = useStableCallback(pressModelStop);
+  const modelStop: ModelStopControl | null = composerStop.snapshot?.handlesPress
+    ? { pending: composerStop.snapshot.phase === "pending", press: pressModelStopStable }
+    : null;
   const onInterrupt = async () => {
     if (
       !activeThread ||
       !readEnvironmentScope(activeThread.environmentId, AuthOrchestrationOperateScope)
     )
       return false;
+    clearStopFeedback();
     const result = await interruptThreadTurn({
       environmentId,
       input: { threadId: activeThread.id },
@@ -2644,6 +2675,8 @@ export default function ChatView(props: ChatViewProps) {
     isWorking,
     // A waiting run is checkpoint drain; Stop there reaches its background work.
     runIsLive: (isWorking && activeRuntime?.status !== "waiting") || phase === "connecting",
+    modelStop,
+    clearStopFeedback: clearStopFeedbackStable,
     pendingBackgroundTasks,
     turnItems: serverProjection?.turnItems ?? EMPTY_TURN_ITEMS,
     activePendingApproval,
@@ -3032,9 +3065,10 @@ export default function ChatView(props: ChatViewProps) {
         composerRef.current?.isCaretAtStart() === true &&
         queuedRunsControlRef.current?.editLatest(event.repeat) === true,
       "thread.stop": ({ event }) => {
-        if (!canInterruptRunningThread) return false;
+        if (!canInterruptRunningThread && modelStop === null) return false;
         if (event.repeat) return;
-        if (composerRef.current) composerRef.current.requestStop();
+        if (modelStop !== null) void modelStop.press("composer");
+        else if (composerRef.current) composerRef.current.requestStop();
         else void onInterruptStable();
       },
     },
@@ -4116,6 +4150,7 @@ export default function ChatView(props: ChatViewProps) {
                                 canSteer={!compactionBlocksSteer}
                                 deliveryRun={composerDeliveryRun}
                                 canInterrupt={canInterruptRunningThread}
+                                modelStop={modelStop}
                                 isSendBusy={
                                   (isSendBusy && !sendQueuesBehindSetup) ||
                                   (setupQueueSendThreadKey !== null &&

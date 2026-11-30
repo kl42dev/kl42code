@@ -18,6 +18,11 @@ export const bindComposerStop = createRemoteComposerStop(connectionAtomRuntime, 
 const subscribeEmpty = () => () => {};
 const getEmptySnapshot = () => null;
 
+export interface ModelStopControl {
+  readonly pending: boolean;
+  readonly press: (source: "composer" | "background") => Promise<void>;
+}
+
 export function useComposerStop(thread: ScopedThreadRef | null, access: RouteOptions["access"]) {
   const controller =
     thread === null ? null : bindComposerStop(appAtomRegistry, thread, { client: "web", access });

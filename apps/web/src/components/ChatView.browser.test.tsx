@@ -17,10 +17,12 @@ import {
   ProviderSessionId,
   RunId,
   ThreadId,
+  TurnItemId,
   WS_METHODS,
   type DispatchGuardedRemoteComposerStopInput,
   type IssueDetail,
   type IssueRef,
+  type OrchestrationV2TurnItem,
   type RemoteComposerStopFeedbackV1,
   type SubscribeRemoteComposerStopInput,
   type ThreadIssueLink,
@@ -932,125 +934,240 @@ it.each(["button", "shortcut"] as const)(
   },
 );
 
-it("keeps remote Stop feedback across widths and clears it on a thread change", async () => {
-  const thread = threadWithHistory("remote-stop", 1);
-  const other = threadWithHistory("remote-stop-other", 1);
-  const run = thread.runs[0]!;
-  const chunk = assistantItem(thread.id, run.id, "remote-stop-chunks", 3, "Chunk 0", true);
-  using _environment = installFakeEnvironment(
-    [
-      {
-        ...thread,
-        items: [...thread.items, chunk],
-        subagents: [
-          {
-            id: NodeId.make("remote-stop-child"),
-            threadId: thread.id,
-            runId: null,
-            parentNodeId: NodeId.make("remote-stop-root"),
-            origin: "app_owned",
-            createdBy: "agent",
-            driver: ProviderDriverKind.make("codex"),
-            providerInstanceId: run.providerInstanceId,
-            providerThreadId: null,
-            childThreadId: null,
-            remoteChild: {
-              environmentId: EnvironmentId.make("peer"),
-              threadId: ThreadId.make("child"),
-              label: "Remote environment",
+it.each(["composer", "shortcut without composer", "background", "local_work"] as const)(
+  "routes remote Stop through the shared controller from %s",
+  async (source) => {
+    const name = `remote-stop-${source.replaceAll(" ", "-")}`;
+    const thread = threadWithHistory(name, 1);
+    const other = threadWithHistory(`${name}-other`, 1);
+    const run = thread.runs[0]!;
+    const chunk = assistantItem(thread.id, run.id, "remote-stop-chunks", 3, "Chunk 0", true);
+    const taskId = NodeId.make("remote-stop-child");
+    const driver = ProviderDriverKind.make("codex");
+    const peer = {
+      environmentId: EnvironmentId.make("peer"),
+      threadId: ThreadId.make("child"),
+      label: "Remote environment",
+    };
+    const backgroundItem = {
+      type: "subagent",
+      id: TurnItemId.make("remote-stop-background"),
+      threadId: thread.id,
+      runId: run.id,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 4,
+      status: "running",
+      title: "Remote background work",
+      startedAt: null,
+      completedAt: null,
+      updatedAt: run.requestedAt,
+      subagentId: taskId,
+      origin: "app_owned",
+      driver,
+      providerInstanceId: run.providerInstanceId,
+      childThreadId: null,
+      remoteChild: peer,
+      prompt: "Run remotely",
+      result: null,
+    } satisfies OrchestrationV2TurnItem;
+    using _environment = installFakeEnvironment(
+      [
+        {
+          ...thread,
+          ...(source === "shortcut without composer" ? { providerSubagentOf: other.id } : {}),
+          items: [...thread.items, chunk, ...(source === "background" ? [backgroundItem] : [])],
+          subagents: [
+            {
+              id: taskId,
+              threadId: thread.id,
+              runId: null,
+              parentNodeId: NodeId.make("remote-stop-root"),
+              origin: "app_owned",
+              createdBy: "agent",
+              driver,
+              providerInstanceId: run.providerInstanceId,
+              providerThreadId: null,
+              childThreadId: null,
+              remoteChild: peer,
+              nativeTaskRef: null,
+              prompt: "",
+              title: null,
+              model: null,
+              status: "running",
+              result: null,
+              startedAt: run.startedAt,
+              completedAt: null,
+              updatedAt: run.requestedAt,
             },
-            nativeTaskRef: null,
-            prompt: "",
-            title: null,
-            model: null,
-            status: "running",
-            result: null,
-            startedAt: run.startedAt,
-            completedAt: null,
-            updatedAt: run.requestedAt,
-          },
-        ],
+          ],
+        },
+        other,
+      ],
+      {
+        acceptCommands: true,
+        capabilities: {
+          remoteComposerStopReadV1: true,
+          threadStop: source === "background" || source === "local_work",
+        },
+        ...(source === "shortcut without composer"
+          ? {
+              keybindings: mergeWithDefaultKeybindings(
+                compileResolvedKeybindingsConfig([{ key: "f8", command: "thread.stop" }]),
+              ),
+            }
+          : {}),
       },
-      other,
-    ],
-    { capabilities: { remoteComposerStopReadV1: true } },
-  );
-  const dispatch = vi.fn((_input: DispatchGuardedRemoteComposerStopInput) =>
-    Effect.succeed({ sequence: 1 }),
-  );
-  const feedback = vi.fn((input: SubscribeRemoteComposerStopInput) =>
-    Stream.make({
-      ...input,
-      version: 1,
-      audience: "ordinary",
-      settled: true,
-      presentationState: "confirmed",
-      entries: [{ presentationState: "confirmed", reason: "removed" }],
-    } satisfies RemoteComposerStopFeedbackV1),
-  );
-  using _dispatch = answerRpc(
-    ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop,
-    dispatch,
-  );
-  using _feedback = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop, feedback);
-  __setClientSettingsForTests({
-    ...DEFAULT_CLIENT_SETTINGS,
-    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
-  });
-  const threadRef = scopeThreadRef(ENVIRONMENT_ID, thread.id);
-  const router = getRouter(
-    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
-  );
-  await page.viewport(1200, 800);
-  await router.load();
-  // AppRoot brings its own router.
-  await using screen = await render(<AppRoot router={router} />, { router: false });
-  await expect.element(screen.getByText("Chunk 0")).toBeVisible();
-  const controller = bindComposerStop(appAtomRegistry, threadRef, {
-    client: "web",
-    access: "direct",
-  });
-  await act(() =>
-    appAtomRegistry.refresh(
-      serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
-    ),
-  );
-  await vi.waitFor(() => expect(controller.getSnapshot().action.kind).toBe("guarded_remote"));
-  const before = controller.getSnapshot();
-  startCounting();
-  for (let index = 1; index <= 16; index++) {
+    );
+    const reply = Promise.withResolvers<void>();
+    const dispatch = vi.fn((_input: DispatchGuardedRemoteComposerStopInput) =>
+      Effect.as(
+        Effect.promise(() => reply.promise),
+        { sequence: 1 },
+      ),
+    );
+    const feedback = vi.fn((input: SubscribeRemoteComposerStopInput) => {
+      const outcome =
+        source === "local_work"
+          ? ({ presentationState: "unverified", reason: "local_work" } as const)
+          : ({ presentationState: "confirmed", reason: "removed" } as const);
+      return Stream.make({
+        ...input,
+        version: 1,
+        audience: "ordinary",
+        settled: true,
+        presentationState: outcome.presentationState,
+        entries: [outcome],
+      } satisfies RemoteComposerStopFeedbackV1);
+    });
+    using _dispatch = answerRpc(
+      ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop,
+      dispatch,
+    );
+    using _feedback = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop, feedback);
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const threadRef = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await page.viewport(1200, 800);
+    await router.load();
+    // AppRoot brings its own router.
+    await using screen = await render(<AppRoot router={router} />, { router: false });
+    await expect.element(screen.getByText("Chunk 0")).toBeVisible();
+    const controller = bindComposerStop(appAtomRegistry, threadRef, {
+      client: "web",
+      access: "direct",
+    });
     await act(() =>
-      emitThreadEvent(thread.id, {
-        type: "turn-item.updated",
-        payload: { ...chunk, text: `Chunk ${index}` },
+      appAtomRegistry.refresh(
+        serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+      ),
+    );
+    await vi.waitFor(() => expect(controller.getSnapshot().handlesPress).toBe(true));
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(feedback).not.toHaveBeenCalled();
+    const legacyStops = () =>
+      dispatchedCommands().filter(
+        (command) => command.type === "thread.stop" || command.type === "run.interrupt",
+      );
+
+    const stop = screen.getByRole("button", {
+      name: source === "background" ? "Stop thread" : "Stop generation",
+      exact: true,
+    });
+    if (source === "shortcut without composer") {
+      expect(screen.getByTestId("composer-editor").query()).toBeNull();
+      await vi.waitFor(() =>
+        expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
+          expect.objectContaining({ command: "thread.stop" }),
+        ),
+      );
+      await userEvent.keyboard("{F8}");
+    } else {
+      await expect.element(stop).toBeEnabled();
+      if (source === "composer") {
+        await act(() =>
+          emitThreadEvent(thread.id, {
+            type: "turn-item.updated",
+            payload: { ...chunk, text: "Chunk 1" },
+          }),
+        );
+        await expect.element(screen.getByText("Chunk 1")).toBeVisible();
+        const before = controller.getSnapshot();
+        startCounting();
+        for (let index = 2; index <= 17; index++) {
+          await act(() =>
+            emitThreadEvent(thread.id, {
+              type: "turn-item.updated",
+              payload: { ...chunk, text: `Chunk ${index}` },
+            }),
+          );
+        }
+        await expect.element(screen.getByText("Chunk 17")).toBeVisible();
+        const renders = stopCounting();
+        expect(controller.getSnapshot()).toBe(before);
+        expect(renders.components.ComposerPrimaryActions ?? 0).toBe(0);
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(feedback).not.toHaveBeenCalled();
+      }
+      await userEvent.click(stop);
+    }
+    await expect.element(screen.getByText("Stopping remote work…")).toBeVisible();
+    if (source !== "shortcut without composer") {
+      await expect
+        .element(
+          screen.getByRole("button", {
+            name: source === "background" ? "Stopping..." : "Stopping",
+            exact: true,
+          }),
+        )
+        .toBeDisabled();
+    }
+    expect(legacyStops()).toEqual([]);
+    await act(() => reply.resolve());
+    if (source === "local_work") {
+      const notice = screen.getByText(
+        "This thread also has local work. Press Stop again to stop it here.",
+      );
+      await expect.element(notice).toBeVisible();
+      expect(legacyStops()).toEqual([]);
+      await userEvent.click(stop);
+      await vi.waitFor(() =>
+        expect(legacyStops()).toEqual([
+          expect.objectContaining({ type: "thread.stop", threadId: thread.id }),
+        ]),
+      );
+      await expect.element(notice).not.toBeInTheDocument();
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(feedback).toHaveBeenCalledOnce();
+      return;
+    }
+    const confirmed = screen.getByText("Remote Stop confirmed");
+    await expect.element(confirmed).toBeVisible();
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(feedback).toHaveBeenCalledWith(
+      expect.objectContaining({ commandId: dispatch.mock.calls[0]![0].commandId }),
+    );
+    await page.viewport(420, 800);
+    await expect.element(confirmed).toBeVisible();
+    await act(() =>
+      router.navigate({
+        to: "/$environmentId/$threadId",
+        params: { environmentId: ENVIRONMENT_ID, threadId: other.id },
       }),
     );
-  }
-  await expect.element(screen.getByText("Chunk 16")).toBeVisible();
-  expect(stopCounting().components.ComposerPrimaryActions ?? 0).toBe(0);
-  expect(controller.getSnapshot()).toBe(before);
-  expect(dispatch).not.toHaveBeenCalled();
-  expect(feedback).not.toHaveBeenCalled();
-
-  await act(() => controller.press());
-  const confirmed = screen.getByText("Remote Stop confirmed");
-  await expect.element(confirmed).toBeVisible();
-  expect(dispatch).toHaveBeenCalledOnce();
-  expect(feedback).toHaveBeenCalledWith(
-    expect.objectContaining({ commandId: dispatch.mock.calls[0]![0].commandId }),
-  );
-  await page.viewport(420, 800);
-  await expect.element(confirmed).toBeVisible();
-  await act(() =>
-    router.navigate({
-      to: "/$environmentId/$threadId",
-      params: { environmentId: ENVIRONMENT_ID, threadId: other.id },
-    }),
-  );
-  await expect.element(screen.getByText(`Answer 0 for ${other.id}.`)).toBeVisible();
-  expect(confirmed.query()).toBeNull();
-  expect(controller.getSnapshot().feedback).toBeNull();
-});
+    await expect.element(screen.getByText(`Answer 0 for ${other.id}.`)).toBeVisible();
+    expect(confirmed.query()).toBeNull();
+    expect(controller.getSnapshot().feedback).toBeNull();
+  },
+);
 
 it("opening a thread or returning to the window on a touch tablet does not focus the composer", async () => {
   const realMatchMedia = window.matchMedia.bind(window);

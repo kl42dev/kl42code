@@ -283,12 +283,13 @@ cancellation. The transcript stays in your draft until you send the message to t
 
 ## Stop work on another environment
 
-To stop work in a child thread, open that thread and press **Stop** there. From a
-read-only linked view, choose **Connect to interact** first.
+When a parent thread only has work delegated to another environment, **Stop** can
+cancel remote work that has not started yet. Check the result in the composer. If
+the composer says there is also local work, press **Stop** again to stop it here.
 
-When the composer shows a remote Stop result, check whether the stop was confirmed.
-An unverified result means T3 Code could not confirm that the work stopped. If the
-result offers **Open the child thread to stop it there**, follow that link to the child.
+An unverified result means T3 Code could not confirm that the work stopped. If
+the result offers **Open the child thread to stop it there**, follow that link to
+the child. From a read-only linked view, choose **Connect to interact** first.
 
 ## Queued messages
 

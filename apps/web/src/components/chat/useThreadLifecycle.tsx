@@ -94,6 +94,7 @@ import { Atom } from "effect/reactivity";
 import { environmentThreadDetails } from "../../state/threads";
 import { type SideThreadOpenIntent, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { openSideThread, resolveThreadOpenRoute } from "../../lib/sideChatPane";
+import type { ModelStopControl } from "../../state/composerStop";
 import type { useLocalDispatchState } from "./useLocalDispatchState";
 const RELATED_THREAD_SHELL_WAIT_MS = 1_000;
 
@@ -129,6 +130,8 @@ interface ThreadLifecycleInput {
   readonly isWorking: boolean;
   /** Also true while the server prepares, starts, or queues a run this client did not send. */
   readonly runIsLive: boolean;
+  readonly modelStop?: ModelStopControl | null;
+  readonly clearStopFeedback?: () => void;
   readonly pendingBackgroundTasks: Parameters<typeof backgroundWorkNowItem>[0]["tasks"];
   readonly turnItems: Parameters<typeof backgroundWorkNowItem>[0]["turnItems"];
   readonly activePendingApproval: PendingThreadRequests["activePendingApproval"];
@@ -187,6 +190,8 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     runtimeMode,
     isWorking,
     runIsLive,
+    modelStop = null,
+    clearStopFeedback,
     pendingBackgroundTasks,
     turnItems,
     activePendingApproval,
@@ -456,12 +461,17 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     useDeadlinePassed(backgroundWorkStop?.retryAt ?? null),
   );
   const handleStopBackgroundWork = async () => {
+    if (modelStop !== null) {
+      await modelStop.press("background");
+      return;
+    }
     if (
       isStoppingBackgroundWork ||
       !activeThread ||
       !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
     )
       return;
+    clearStopFeedback?.();
     const request: BackgroundWorkStopRequest = {
       threadKey: `${environmentId}:${activeThread.id}`,
       taskIds: pendingBackgroundTasks.map((task) => task.taskId),
@@ -739,8 +749,9 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           tasks: activeBackgroundTasks,
           turnItems,
           // Interrupt stops the active run first, not this work; the composer owns that Stop.
-          stopDisabled: runIsLive || !canOperateThread || isStoppingBackgroundWork,
-          stopping: isStoppingBackgroundWork,
+          stopDisabled:
+            modelStop?.pending ?? (runIsLive || !canOperateThread || isStoppingBackgroundWork),
+          stopping: modelStop?.pending ?? isStoppingBackgroundWork,
           onStop: handleStopBackgroundWorkStable,
           onOpenThread: onOpenRelatedThreadStable,
           onOpenTasks: supportsThreadTasks ? onOpenTasks : undefined,
