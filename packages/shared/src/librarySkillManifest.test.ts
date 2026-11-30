@@ -34,7 +34,11 @@ describe("readVerifiedLibrarySkillManifest", () => {
     expect(readVerifiedLibrarySkillManifest(input)).toEqual(Result.succeed(manifest));
   });
 
-  it.each([
+  const cases: ReadonlyArray<{
+    readonly name: string;
+    readonly change: Partial<Parameters<typeof readVerifiedLibrarySkillManifest>[0]>;
+    readonly status?: "manifest-missing";
+  }> = [
     { name: "missing descriptor", change: { descriptor: undefined }, status: "manifest-missing" },
     { name: "missing bytes", change: { bytes: undefined }, status: "manifest-missing" },
     { name: "wrong descriptor", change: { descriptor: { ...descriptor, path: paths[1]! } } },
@@ -45,22 +49,25 @@ describe("readVerifiedLibrarySkillManifest", () => {
     },
     { name: "wrong identity", change: { packageId: LibraryPackageId.make("different") } },
     { name: "missing skill file", change: { paths: [descriptor.path, "skills/review/README.md"] } },
-    ...[
-      ["invalid UTF-8", Uint8Array.of(0xff)],
-      ["invalid JSON", new TextEncoder().encode("{")],
-      ["unexpected fields", encode({ ...manifest, extra: true })],
+    ...(
       [
-        "duplicate IDs",
-        encode({ ...manifest, components: [...manifest.components, ...manifest.components] }),
-      ],
-    ].map(([name, invalidBytes]) => ({
+        ["invalid UTF-8", Uint8Array.of(0xff)],
+        ["invalid JSON", new TextEncoder().encode("{")],
+        ["unexpected fields", encode({ ...manifest, extra: true })],
+        [
+          "duplicate IDs",
+          encode({ ...manifest, components: [...manifest.components, ...manifest.components] }),
+        ],
+      ] as const
+    ).map(([name, invalidBytes]) => ({
       name,
       change: {
-        bytes: invalidBytes as Uint8Array,
-        descriptor: descriptorFor(invalidBytes as Uint8Array),
+        bytes: invalidBytes,
+        descriptor: descriptorFor(invalidBytes),
       },
     })),
-  ])("reports $name explicitly", ({ change, status }) => {
+  ];
+  it.each(cases)("reports $name explicitly", ({ change, status }) => {
     expect(readVerifiedLibrarySkillManifest({ ...input, ...change })).toEqual(
       Result.fail(status ?? "manifest-invalid"),
     );
