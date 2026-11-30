@@ -171,6 +171,72 @@ describe("buildMcpAuthorRequest", () => {
     });
   });
 
+  it("preserves __proto__ header rows as own properties standalone and beside ordinary headers", () => {
+    const standalone = buildMcpAuthorRequest({
+      transport: "http",
+      packageId: "acme.proto",
+      name: "Proto MCP",
+      componentId: "proto",
+      url: "https://example.test/mcp",
+      auth: "secret",
+      headers: [{ headerName: "__proto__", secretName: "PROTO_SLOT" }],
+    });
+    expect(standalone.ok).toBe(true);
+    if (
+      standalone.ok &&
+      standalone.input.definition.type === "http" &&
+      standalone.input.definition.auth === "secret"
+    ) {
+      expect(Object.keys(standalone.input.definition.headers)).toEqual(["__proto__"]);
+      expect(
+        Object.getOwnPropertyDescriptor(standalone.input.definition.headers, "__proto__")?.value,
+      ).toEqual({
+        secret: "PROTO_SLOT",
+      });
+    }
+
+    const alongside = buildMcpAuthorRequest({
+      transport: "http",
+      packageId: "acme.proto",
+      name: "Proto MCP",
+      componentId: "proto",
+      url: "https://example.test/mcp",
+      auth: "secret",
+      headers: [
+        { headerName: "__proto__", secretName: "PROTO_SLOT" },
+        { headerName: "x-test", secretName: "TEST_SLOT" },
+      ],
+    });
+    expect(alongside.ok).toBe(true);
+    if (
+      alongside.ok &&
+      alongside.input.definition.type === "http" &&
+      alongside.input.definition.auth === "secret"
+    ) {
+      expect(Object.keys(alongside.input.definition.headers)).toEqual(["__proto__", "x-test"]);
+      expect(
+        Object.getOwnPropertyDescriptor(alongside.input.definition.headers, "__proto__")?.value,
+      ).toEqual({
+        secret: "PROTO_SLOT",
+      });
+      expect(alongside.input.definition.headers["x-test"]).toEqual({ secret: "TEST_SLOT" });
+    }
+
+    const duplicate = buildMcpAuthorRequest({
+      transport: "http",
+      packageId: "acme.proto",
+      name: "Proto MCP",
+      componentId: "proto",
+      url: "https://example.test/mcp",
+      auth: "secret",
+      headers: [
+        { headerName: "__proto__", secretName: "PROTO_SLOT" },
+        { headerName: "__PROTO__", secretName: "OTHER_SLOT" },
+      ],
+    });
+    expect(duplicate).toEqual({ ok: false, code: "duplicate-header-name" });
+  });
+
   const baseHttp: Extract<LibraryMcpAuthorDraft, { transport: "http" }> = {
     transport: "http",
     packageId: "acme.linear",

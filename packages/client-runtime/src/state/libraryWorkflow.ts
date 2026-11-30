@@ -510,27 +510,29 @@ export function buildMcpAuthorRequest(draft: LibraryMcpAuthorDraft): BuildMcpAut
       if (draft.headers.length > LIBRARY_BROKER_MCP_MAX_HEADERS) {
         return { ok: false, code: "headers-too-many" };
       }
-      const headers: Record<string, { readonly secret: string }> = {};
+      const seenHeaders = new Set<string>();
+      const headerEntries: Array<[string, { readonly secret: string }]> = [];
       for (const row of draft.headers) {
         const lowerHeader = row.headerName.trim().toLowerCase();
         const validHeader = decodeHeaderName(lowerHeader);
         if (validHeader._tag === "None") {
           return { ok: false, code: "invalid-header-name" };
         }
-        if (Object.prototype.hasOwnProperty.call(headers, validHeader.value)) {
+        if (seenHeaders.has(validHeader.value)) {
           return { ok: false, code: "duplicate-header-name" };
         }
         const validSecret = decodeSecretName(row.secretName.trim());
         if (validSecret._tag === "None") {
           return { ok: false, code: "invalid-secret-name" };
         }
-        headers[validHeader.value] = { secret: validSecret.value };
+        seenHeaders.add(validHeader.value);
+        headerEntries.push([validHeader.value, { secret: validSecret.value }]);
       }
       definition = {
         type: "http",
         url: normalizedUrl,
         auth: "secret",
-        headers,
+        headers: Object.fromEntries(headerEntries),
       };
     }
   } else {
