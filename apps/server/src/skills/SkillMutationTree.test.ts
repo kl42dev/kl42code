@@ -576,21 +576,22 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       if (!(yield* isPosix)) return;
       const fx = yield* fixture();
       makeTree(fx);
-      const load: typeof openSkillTreeNative = (...args) => {
-        const library = openSkillTreeNative(...args);
-        return {
-          ...library,
-          native: {
-            ...library.native,
-            *names(fd) {
-              for (const name of library.native.names(fd)) {
-                yield name;
-                yield name;
-              }
-            },
-          },
-        };
-      };
+      const platform = yield* HostProcess.Platform;
+      let firstBuffer: Buffer | undefined;
+      let repeated = false;
+      const load = nativeProbe((call, invoke) => {
+        const result = invoke();
+        if (call.funcName !== "__getdirentries64" && call.funcName !== "syscall") return result;
+        const buffer = call.paramsValue[platform === "darwin" ? 1 : 2];
+        if (!Buffer.isBuffer(buffer)) return result;
+        if (result.value > 0) firstBuffer = Buffer.from(buffer.subarray(0, result.value));
+        if (result.value === 0 && firstBuffer && !repeated) {
+          repeated = true;
+          firstBuffer.copy(buffer);
+          return { ...result, value: firstBuffer.length };
+        }
+        return result;
+      });
       const result = yield* Effect.result(
         onTree((tree) => tree.observe(fx.proof())).pipe(
           Effect.provide(Tree.layer),
@@ -719,6 +720,42 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
         }
         expect(NodeFS.readdirSync(fx.parent)).toEqual([fx.leaf]);
       }),
+  );
+
+  it.effect("reverses an exchange when the displaced target cannot be decoded", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      NodeFS.symlinkSync(fx.materialized, fx.location);
+      const proof = fx.proof();
+      const link = yield* linkImage(proof).pipe(Effect.provide(Tree.layer));
+      let exchanged = false;
+      let unreadable = false;
+      const load = nativeProbe((call, invoke) => {
+        const result = invoke();
+        if (call.funcName.startsWith("renameat") && result.value === 0) exchanged = true;
+        if (
+          exchanged &&
+          !unreadable &&
+          call.funcName === "readlinkat" &&
+          call.paramsValue[1] === swap
+        ) {
+          unreadable = true;
+          return { ...result, value: 4096 };
+        }
+        return result;
+      });
+      const result = yield* Effect.result(
+        onTree((tree) => tree.replaceLink(proof, link, fx.successor, opId)).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, load),
+        ),
+      );
+      expect(unreadable).toBe(true);
+      expect(result).toMatchObject({ _tag: "Failure", failure: { reason: "conflict" } });
+      expect(NodeFS.readdirSync(fx.parent)).toEqual([fx.leaf]);
+      expect(NodeFS.readlinkSync(fx.location)).toBe(fx.materialized);
+    }),
   );
 
   it.effect.each(["ENOENT", "ENOSYS", "EOPNOTSUPP", "ESTALE"] as const)(
@@ -1114,17 +1151,20 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
   );
 
   it.effect.each([
-    ["reservation", 1, "closed", 0],
+    ["setup-reservation", 1, "closed", 0],
     ["first-image", 2, "continuable", 1],
     ["first-marker", 3, "continuable", 1],
     ["second-image", 4, "continuable", 2],
     ["second-marker", 5, "continuable", 2],
-    ["third-image", 6, "continuable", 3],
-    ["third-marker", 7, "continuable", 3],
-    ["ambiguous-link", 6, "repair-required", 0],
-    ["finish", 8, "applied", 3],
+    ["setup-finish", 6, "applied", 2],
+    ["install-reservation", 7, "closed", 0],
+    ["install-leftover", 7, "repair-required", 0],
+    ["link-image", 8, "continuable", 1],
+    ["link-marker", 9, "continuable", 1],
+    ["ambiguous-link", 8, "repair-required", 0],
+    ["install-finish", 10, "applied", 1],
   ] as const)(
-    "classifies a three-step install restarted after %s",
+    "classifies separate Setup and install operations restarted after %s",
     ([point, cut, status, visible]) =>
       Effect.gen(function* () {
         if (!(yield* isPosix)) return;
@@ -1138,35 +1178,63 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
         const journal = Journal.layer.pipe(Layer.provide(Layer.merge(db, config)));
         const use = <A, E, R>(program: Effect.Effect<A, E, R>) =>
           program.pipe(Effect.provide(Layer.fresh(journal)));
+        const issuerSessionId = AuthSessionId.make("fixture-session");
+        const setupRequest = SkillOperationRequestId.make("setup");
+        const installRequest = SkillOperationRequestId.make("install");
         const plan = {
-          issuerSessionId: AuthSessionId.make("fixture-session"),
-          requestId: SkillOperationRequestId.make("install"),
-          targetIdentity: fx.setupProof().targetIdentity,
-          kind: "install-link" as const,
+          issuerSessionId,
           preconditionDigest: "a".repeat(64),
           plan: { fixture: "setup-and-link" },
-          steps: ["agents", "skills", "link"].map((postimage) => ({
+        };
+        const steps = (images: string[]) =>
+          images.map((postimage) => ({
             preimage: "absent",
             postimage,
             undo: new Uint8Array([0]),
-          })),
-        };
+          }));
         let writes = 0;
         const write = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
           Effect.suspend(() => (writes++ === cut ? Effect.die("injected restart") : effect));
         const stopped = yield* use(
           Effect.gen(function* () {
             const journal = yield* Journal.SkillOperationJournal;
-            const reservation = yield* write(journal.reserve(plan));
-            if (reservation.kind !== "reserved") throw new Error("Expected a fresh reservation");
-            const { opId } = reservation.operation;
-            const first = yield* write(tree.createSetupParent(fx.setupProof(), [null, null]));
-            yield* write(journal.markStepDone(opId, 0));
+            const setup = fx.setupProof();
+            const reservation = yield* write(
+              journal.reserve({
+                ...plan,
+                requestId: setupRequest,
+                targetIdentity: setup.targetIdentity,
+                kind: "setup",
+                steps: steps(["agents", "skills"]),
+              }),
+            );
+            if (reservation.kind !== "reserved")
+              throw new Error("Expected a fresh Setup reservation");
+            const setupId = reservation.operation.opId;
+            const first = yield* write(tree.createSetupParent(setup, [null, null]));
+            yield* write(journal.markStepDone(setupId, 0));
             yield* write(tree.createSetupParent(fx.setupProof(), first));
-            yield* write(journal.markStepDone(opId, 1));
-            yield* write(Effect.suspend(() => tree.placeLink(fx.proof(), absent, fx.materialized)));
-            yield* write(journal.markStepDone(opId, 2));
-            yield* write(journal.finish(opId, "applied"));
+            yield* write(journal.markStepDone(setupId, 1));
+            yield* write(journal.finish(setupId, "applied"));
+            const leaf = fx.proof();
+            const install = yield* write(
+              journal.reserve({
+                ...plan,
+                requestId: installRequest,
+                targetIdentity: leaf.targetIdentity,
+                kind: "install-link",
+                steps: steps(["link"]),
+              }),
+            );
+            if (install.kind !== "reserved")
+              throw new Error("Expected a fresh install reservation");
+            const installId = install.operation.opId;
+            if (point === "install-leftover") {
+              yield* fx.fs.makeDirectory(fx.path.join(fx.root, `.t3-skill-stage-${installId}`));
+            }
+            yield* write(tree.placeLink(leaf, absent, fx.materialized));
+            yield* write(journal.markStepDone(installId, 0));
+            yield* write(journal.finish(installId, "applied"));
             yield* write(Effect.void);
           }),
         ).pipe(Effect.exit);
@@ -1179,31 +1247,46 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
         yield* use(
           Effect.gen(function* () {
             const journal = yield* Journal.SkillOperationJournal;
-            const results = yield* journal.classifyOnStart(() =>
+            const results = yield* journal.classifyOnStart((operation) =>
               Effect.gen(function* () {
                 const proof = fx.setupProof();
-                const [agents, skills] = proof.parents;
                 const leftover = yield* tree.listLeftovers(proof).pipe(Effect.result);
-                if (leftover._tag === "Failure" || leftover.success.length !== 0) return null;
-                let link = "absent";
-                if (skills !== null) {
-                  const image = yield* Effect.result(tree.observe(fx.proof()));
-                  if (image._tag === "Failure") return null;
-                  if (image.success.kind !== "absent") {
-                    link =
-                      image.success.kind === "link" && image.success.target === fx.materialized
-                        ? "link"
-                        : "other";
-                  }
+                if (
+                  leftover._tag === "Failure" ||
+                  leftover.success.some((slot) => slot.operationId === operation.opId)
+                )
+                  return null;
+                if (operation.kind === "setup") {
+                  const [agents, skills] = proof.parents;
+                  return [
+                    agents === null ? "absent" : "agents",
+                    skills === null ? "absent" : "skills",
+                  ];
                 }
-                return [
-                  agents === null ? "absent" : "agents",
-                  skills === null ? "absent" : "skills",
-                  link,
-                ];
+                const image = yield* Effect.result(tree.observe(fx.proof()));
+                if (image._tag === "Failure") return null;
+                if (image.success.kind === "absent") return ["absent"];
+                return image.success.kind === "link" && image.success.target === fx.materialized
+                  ? ["link"]
+                  : null;
               }),
             );
-            const operation = yield* journal.findByRequest(plan.issuerSessionId, plan.requestId);
+            const setup = yield* journal.findByRequest(issuerSessionId, setupRequest);
+            const install = yield* journal.findByRequest(issuerSessionId, installRequest);
+            expect(setup).toMatchObject({
+              kind: "setup",
+              targetIdentity: fx.setupProof().targetIdentity,
+            });
+            if (cut >= 6) expect(setup?.status).toBe("applied");
+            if (cut < 7) expect(install).toBeUndefined();
+            else {
+              expect(install).toMatchObject({
+                kind: "install-link",
+                targetIdentity: fx.proof().targetIdentity,
+              });
+              expect(install?.targetIdentity).not.toBe(setup?.targetIdentity);
+            }
+            const operation = cut < 7 ? setup : install;
             if (status === "applied") {
               expect(results).toEqual([]);
               expect(operation?.status).toBe("applied");
@@ -1220,7 +1303,7 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
               if (status === "continuable") {
                 expect(results[0]).toMatchObject({ visibleSteps: visible });
                 expect(operation?.steps.filter((step) => step.state === "done")).toHaveLength(
-                  Math.floor((cut - 1) / 2),
+                  cut < 7 ? Math.floor((cut - 1) / 2) : cut - 8,
                 );
               }
             }
