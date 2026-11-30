@@ -1046,6 +1046,47 @@ describe("Skills published surface", () => {
     });
   });
 
+  it("marks the open pins editor busy while a row pin write waits for its reply", async () => {
+    const entered = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    using h = setup({
+      held: {
+        ...baseHeld,
+        thread: { ...baseHeld.thread!, activePromptSkills: ["existing"] },
+      },
+      replies: {
+        setActivePrompts: () =>
+          Effect.promise(() => {
+            entered.resolve();
+            return reply.promise;
+          }),
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.when(({ rows }) => rows.length > 0);
+    await h.adapter.openPins("thread");
+    const before = h.adapter.getSnapshot();
+    expect(before.pinEdits.add.enabled).toBe(true);
+
+    const write = h.adapter.togglePin(before.rows[0]!.ref);
+    await entered.promise;
+    try {
+      const during = h.adapter.getSnapshot();
+      const busy = { enabled: false, reason: "busy" };
+      const edits = { add: busy, turnOff: busy, reset: busy, clear: busy };
+      expect(during.rows[0]?.pin?.toggle).toEqual(busy);
+      expect(during.pinEdits).toEqual(edits);
+      expect(during.detail).toMatchObject({ kind: "pins", edits });
+      expect(during.configuredPins[0]?.remove).toEqual(busy);
+      expect(during.controls.setPins).toEqual(busy);
+      await expect(h.adapter.addPin("another")).resolves.toEqual({ ok: false, error: "busy" });
+    } finally {
+      reply.resolve();
+    }
+    await expect(write).resolves.toEqual({ ok: true, value: undefined });
+    expect(h.adapter.getSnapshot().pinEdits).toEqual(before.pinEdits);
+  });
+
   it("R8 leaves unrelated controls available beside a stale file", async () => {
     let listCalls = 0;
     using h = setup({
