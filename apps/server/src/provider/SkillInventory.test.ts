@@ -2436,6 +2436,40 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           );
           assert.isDefined(tf2.rows.find((r) => r.name === "t2"));
           assert.isUndefined(tf2.rows.find((r) => r.name === "t1"));
+
+          // Keep the old directory alive so the replacement cannot reuse its inode.
+          const beforeReplacement = yield* service.listInventory(
+            { target: { kind: "project", projectId }, limit: 1 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          const originalStat = yield* fs.stat(repoV1);
+          yield* fs.rename(repoV1, path.join(root, "repo-retired"));
+          yield* fs.makeDirectory(repoV1);
+          assert.notDeepEqual((yield* fs.stat(repoV1)).ino, originalStat.ino);
+
+          const target = { kind: "project", projectId } as const;
+          const session = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+          const continued = yield* service
+            .listInventory({ target, cursor: beforeReplacement.nextCursor! }, session)
+            .pipe(Effect.result);
+          const previewed = yield* service
+            .readFile(
+              {
+                target,
+                snapshotId: beforeReplacement.snapshotId,
+                copyId: beforeReplacement.rows[0]!.copyId,
+              },
+              session,
+            )
+            .pipe(Effect.result);
+          assert.deepEqual(
+            [continued, previewed].map((result) =>
+              result._tag === "Failure" && result.failure._tag === "SkillInventoryError"
+                ? result.failure.reason
+                : result._tag,
+            ),
+            ["snapshot-changed", "snapshot-changed"],
+          );
         }).pipe(Effect.provide(layer));
       }),
   );

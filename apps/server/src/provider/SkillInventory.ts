@@ -233,6 +233,11 @@ type EnrichedCandidate = {
   readonly editCwd: string | null | undefined;
   readonly truncated: boolean;
 };
+type VerifiedCheckout = {
+  readonly resolved: ResolvedSkillCheckout;
+  readonly cwd: string;
+  readonly identity: FileStatId;
+};
 type SnapshotPayload = {
   readonly checkout: SkillInventoryPage["checkout"];
   readonly coverage: SkillInventoryPage["coverage"];
@@ -242,7 +247,7 @@ type SnapshotPayload = {
   readonly rowJsonBytes: ReadonlyArray<number>;
   readonly envelopeBaseBytes: number;
   readonly descriptors: ReadonlyMap<SkillRowId, PrivateDescriptor> | null;
-  readonly verifiedCheckout: ResolvedSkillCheckout | null;
+  readonly verifiedCheckout: VerifiedCheckout | null;
 };
 type GenerationEntry = {
   readonly generationId: string;
@@ -314,8 +319,9 @@ const deliveryChannelsForDriver = (d: ProviderDriverKind): ReadonlyArray<SkillDe
       : ["native", "push"];
 const fsFailureStatus = (tag: string): "missing" | "forbidden" | "unreadable" =>
   tag === "NotFound" ? "missing" : tag === "PermissionDenied" ? "forbidden" : "unreadable";
+const sameIdentity = (a: FileStatId, b: FileStatId) => a.dev === b.dev && a.ino === b.ino;
 const sameFileIdentity = (a: FileStatId, b: FileSystem.File.Info) =>
-  b.type === "File" && a.dev === b.dev && a.ino === Option.getOrUndefined(b.ino);
+  b.type === "File" && sameIdentity(a, { dev: b.dev, ino: Option.getOrUndefined(b.ino) });
 const toResolvedRoot = (r: BoundedPathResolution) =>
   r.status === "found"
     ? { path: r.canonicalPath, missing: 0 }
@@ -854,24 +860,33 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const resolveVerifiedCheckout = Effect.fn("SkillInventory.resolveVerifiedCheckout")(function* (
+    target: Extract<ResolvedTarget, { kind: "checkout" }>,
+  ) {
+    const unavailable = () => new SkillInventoryError({ reason: "target-unavailable" });
+    const resolved = yield* resolveCheckout({
+      projectId: target.projectId,
+      workspaceRoot: target.workspaceRoot,
+      worktreePath: target.worktreePath,
+    }).pipe(Effect.mapError(unavailable));
+    const cwd = resolved.kind === "worktree-missing" ? resolved.registeredCwd : resolved.cwd;
+    const info = yield* fileSystem.lstat(cwd).pipe(Effect.mapError(unavailable));
+    if (info.type !== "Directory" || Option.isNone(info.ino)) return yield* unavailable();
+    return { resolved, cwd, identity: { dev: info.dev, ino: info.ino.value } };
+  });
+
   const verifyLiveCheckoutForSnapshot = Effect.fn("SkillInventory.verifyLiveCheckoutForSnapshot")(
-    function* (resolvedTarget: ResolvedTarget, expected: ResolvedSkillCheckout | null) {
-      if (resolvedTarget.kind === "environment") return null;
-      const current = yield* resolveCheckout({
-        projectId: resolvedTarget.projectId,
-        workspaceRoot: resolvedTarget.workspaceRoot,
-        worktreePath: resolvedTarget.worktreePath,
-      }).pipe(Effect.mapError(() => new SkillInventoryError({ reason: "target-unavailable" })));
-      const cwdOf = (c: ResolvedSkillCheckout | null) =>
-        c === null ? null : c.kind === "worktree-missing" ? c.registeredCwd : c.cwd;
+    function* (resolvedTarget: ResolvedTarget, expected: VerifiedCheckout | null) {
+      if (resolvedTarget.kind === "environment") return;
+      const current = yield* resolveVerifiedCheckout(resolvedTarget);
       if (
         expected === null ||
-        expected.kind !== current.kind ||
-        cwdOf(expected) !== cwdOf(current)
+        expected.resolved.kind !== current.resolved.kind ||
+        expected.cwd !== current.cwd ||
+        !sameIdentity(expected.identity, current.identity)
       ) {
         return yield* new SkillInventoryError({ reason: "snapshot-changed" });
       }
-      return current;
     },
   );
 
@@ -1059,7 +1074,7 @@ const make = Effect.gen(function* () {
       readonly checkout: SkillInventoryPage["checkout"];
       readonly grantTier: SkillGrantTier;
       readonly pending: boolean;
-      readonly verifiedCheckout: ResolvedSkillCheckout | null;
+      readonly verifiedCheckout: VerifiedCheckout | null;
       readonly displayCwd: string | null;
       readonly held: {
         readonly instances: ReadonlyArray<SkillInventoryInstanceStatus>;
@@ -1520,19 +1535,15 @@ const make = Effect.gen(function* () {
     target: ResolvedTarget,
   ): Effect.fn.Return<SnapshotPayload, SkillInventoryError> {
     const now = yield* Clock.currentTimeMillis;
-    let verifiedCheckout: ResolvedSkillCheckout | null = null;
+    let verifiedCheckout: VerifiedCheckout | null = null;
     let checkoutKind: SkillInventoryPage["checkout"] = "environment";
     let displayCwd: string | null = null;
     let heldLexicalCwd: string | null = null;
     if (target.kind === "checkout") {
-      const resolved = yield* resolveCheckout({
-        projectId: target.projectId,
-        workspaceRoot: target.workspaceRoot,
-        worktreePath: target.worktreePath,
-      }).pipe(Effect.mapError(() => new SkillInventoryError({ reason: "target-unavailable" })));
-      verifiedCheckout = resolved;
+      verifiedCheckout = yield* resolveVerifiedCheckout(target);
+      const { resolved, cwd } = verifiedCheckout;
       checkoutKind = resolved.kind;
-      displayCwd = resolved.kind === "worktree-missing" ? resolved.registeredCwd : resolved.cwd;
+      displayCwd = cwd;
       heldLexicalCwd =
         resolved.kind === "worktree-missing"
           ? target.workspaceRoot
@@ -1587,7 +1598,7 @@ const make = Effect.gen(function* () {
         const tracked = yield* resolveTrackedFolders({
           projectId: target.projectId,
           workspaceRoot: target.workspaceRoot,
-          resolvedCheckout: verifiedCheckout,
+          resolvedCheckout: verifiedCheckout.resolved,
           worktreePath: target.worktreePath,
           trackedFolders: target.trackedFolders,
           maxRoots: Math.max(0, MAX_ROOTS - supplementalSpecs.length),
