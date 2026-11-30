@@ -16,6 +16,7 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import type { TeamHostProfile } from "./teamHostAccess.ts";
+import { OrchestrationV2QueueHoldReasons } from "./orchestrationV2.ts";
 import { ThreadPullRequestKey } from "./threadPullRequest.ts";
 
 export const THREAD_TASKS_MAX_FRAME_BYTES = 12 * 1024;
@@ -444,6 +445,7 @@ export const ThreadTasksRowV1 = Schema.Union([
     ...rowFields,
     kind: Schema.Literal("queue"),
     status: Schema.Literals(["waiting", "held"]),
+    holdReasons: Schema.optionalKey(OrchestrationV2QueueHoldReasons),
     origin: ThreadTaskQueueOrigin,
     ordinal: PositiveInt,
     queuePosition: Schema.optionalKey(Schema.NullOr(PositiveInt)),

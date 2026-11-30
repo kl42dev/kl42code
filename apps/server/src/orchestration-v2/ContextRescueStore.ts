@@ -54,6 +54,13 @@ const EMPTY_THREAD_STATE = {
   receiptRevision: null as number | null,
 };
 
+export interface ContextRescueStopCut {
+  readonly stopGeneration: number;
+  readonly receiptId: string;
+  readonly receiptRevision: number;
+  readonly queueHeld: boolean;
+}
+
 interface RescueStoreState {
   readonly trackedThreads: Set<ThreadId>;
   readonly stampedThreads: Set<ThreadId>;
@@ -135,6 +142,19 @@ const make = Effect.gen(function* () {
   // Fence-only rows are needed by rescue preflight and exact Stop, never by ordinary turns.
   const readTrackedThread = (threadId: ThreadId) =>
     hints.trackedThreads.has(threadId) ? readThread(threadId) : Effect.succeed(EMPTY_THREAD_STATE);
+
+  const readStopCut = Effect.fn("ContextRescueStore.readStopCut")(function* (threadId: ThreadId) {
+    const { stopGeneration, receiptId, receiptRevision, queueHeld, phase } =
+      yield* readTrackedThread(threadId);
+    if (
+      receiptId === null ||
+      receiptRevision === null ||
+      (!queueHeld && phase !== "prepared" && phase !== "claimed" && phase !== "delivering")
+    ) {
+      return null;
+    }
+    return { stopGeneration, receiptId, receiptRevision, queueHeld } satisfies ContextRescueStopCut;
+  });
 
   const spend = Effect.fn("ContextRescueStore.spend")(function* (
     threadId: ThreadId,
@@ -386,6 +406,7 @@ const make = Effect.gen(function* () {
   return {
     readThread,
     readTrackedThread,
+    readStopCut,
     spend,
     isNewMessage,
     stampPrompt,

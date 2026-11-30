@@ -30,6 +30,7 @@ import {
   ThreadId,
   type OrchestrationV2ServerCommand,
 } from "@t3tools/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "vite-plus/test";
 import { it as effectIt } from "@effect/vitest";
@@ -55,6 +56,7 @@ import {
 
 import { teamHostThreadProjection } from "../cloud/TeamHostView.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { buildBoundedThreadStreamSnapshot } from "./ThreadStream.ts";
@@ -81,6 +83,8 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
+import * as ThreadTasksService from "./ThreadTasksService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import {
   ingestRealOmpTurns,
@@ -947,6 +951,7 @@ for (const [origin, stopDuringDelivery] of [
         yield* sink.commitCommand({
           commandId: CommandId.make("explicit-resume"),
           commandType: "queue.resume",
+          resumeContextRescue: true,
           threadId,
           acceptedAt: now,
           effects: [],
@@ -1227,6 +1232,7 @@ for (const [variant, shouldRearm] of [
       yield* sink.commitCommand({
         commandId: CommandId.make("resume-queued-message"),
         commandType: "queue.resume",
+        resumeContextRescue: true,
         threadId,
         acceptedAt: now,
         events: [],
@@ -1631,6 +1637,7 @@ const deliverPreparedSeed = Effect.fn("test.deliverPreparedSeed")(function* (inp
   yield* sink.commitCommand({
     commandId: CommandId.make(`resume-${input.suffix}`),
     commandType: "queue.resume",
+    resumeContextRescue: true,
     threadId: input.threadId,
     acceptedAt: now,
     effects: [],
@@ -2244,8 +2251,207 @@ const layerOrchestratorFixture = (
   const rescue = ContextRescue.layer.pipe(
     Layer.provide(Layer.mergeAll(rescueDeps, methods.pipe(Layer.provide(rescueDeps)), registry)),
   );
-  return ThreadManagementService.layer.pipe(Layer.provideMerge(Layer.mergeAll(baseStores, rescue)));
+  return ThreadManagementService.layer.pipe(Layer.provideMerge(Layer.mergeAll(rescueDeps, rescue)));
 };
+
+effectIt.effect.each([
+  { case: "Tasks first, ordinary Resume first", tasksFirst: true },
+  { case: "rescue first, Rescue Resume first", tasksFirst: false },
+])("keeps the queue hold causes independent ($case)", ({ tasksFirst }) =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const service = yield* ContextRescue.ContextRescueService;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const { threadId, events, now, providerThread } = yield* makeThread("tasks-rescue-queue");
+    yield* sink.write({ events });
+    const owner = { environmentId: EnvironmentId.make("rescue-fixture"), threadId };
+    const authority = {
+      audience: "ordinary",
+      principal: "owner",
+      sessionId: AuthSessionId.make("rescue-tasks-session"),
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    } as const;
+    const tasksLayer = ThreadTasksService.layer.pipe(
+      Layer.provide(
+        Layer.merge(
+          NodeCrypto.layer,
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+            listForThread: () => Effect.succeed([]),
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const tasks = yield* ThreadTasksService.ThreadTasksService;
+      const stopTasks = yield* ThreadTaskStopService.ThreadTaskStopService;
+      const runId = RunId.make("rescue-queued");
+      const messageId = MessageId.make("rescue-queued-message");
+      const message: OrchestrationV2ConversationMessage = {
+        id: messageId,
+        threadId,
+        runId,
+        nodeId: null,
+        role: "user",
+        text: "Queued follow-up",
+        attachments: [],
+        streaming: false,
+        createdBy: "user",
+        creationSource: "web",
+        createdAt: now,
+        updatedAt: now,
+      };
+      const run: OrchestrationV2Run = {
+        id: runId,
+        threadId,
+        ordinal: 1,
+        providerInstanceId: instanceId,
+        modelSelection: selection,
+        providerThreadId: providerThread.id,
+        userMessageId: messageId,
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "queued",
+        requestedAt: now,
+        startedAt: null,
+        completedAt: null,
+        checkpointId: null,
+        contextHandoffId: null,
+      };
+      yield* sink.write({
+        events: [
+          {
+            type: "message.updated",
+            id: EventId.make("rescue-queued-message"),
+            threadId,
+            occurredAt: now,
+            payload: message,
+          },
+          {
+            type: "run.created",
+            id: EventId.make("rescue-queued-run"),
+            threadId,
+            occurredAt: now,
+            payload: run,
+          },
+        ],
+      });
+
+      const readRun = () => projections.getRun(threadId, runId);
+      const readQueued = () =>
+        projections.getThreadRecords(threadId, ["runs"], { runStatuses: ["queued"] });
+
+      const plan = Effect.fn("test.planRescueTasksStop")(function* () {
+        const work = yield* tasks.readLocal({ owner, authority });
+        const plan = ThreadTaskStopService.planThreadTasksStopAll({
+          owner,
+          audience: "ordinary",
+          work,
+        });
+        expect(plan.kind).toBe("ready");
+        if (plan.kind !== "ready") throw new Error("Expected Stop all to hold the queued prompt.");
+        return plan.stopAll.actionSetStamp;
+      });
+      const stopAll = (actionSetStamp: string, requestId: string) =>
+        stopTasks.apply({
+          owner,
+          authority,
+          request: {
+            threadId,
+            requestId,
+            selection: { kind: "all", actionSetStamp },
+          },
+        });
+
+      if (tasksFirst) {
+        yield* stopAll(yield* plan(), "b839d489-22dd-4a47-9696-4b46eb8d8793");
+        expect(yield* readRun()).toMatchObject({ queueHeld: true, queueHoldReason: "tasks_stop" });
+      }
+      const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+      yield* service.start(
+        { threadId, cut, requestId: CommandId.make("start-tasks-rescue") },
+        human,
+      );
+      if (!tasksFirst) {
+        const reservedStamp = yield* plan();
+        expect(yield* service.runOne()).toBe(true);
+        const stale = yield* stopAll(reservedStamp, "8cb2bfc2-59c2-461c-bb51-27d39718c431");
+        expect(stale.receipt.totals.confirmed).toBe(0);
+        expect(yield* service.status({ threadId }, human)).toMatchObject({ phase: "prepared" });
+        yield* stopAll(yield* plan(), "d98b0b77-0355-468d-97a2-24758b606230");
+        expect(yield* service.status({ threadId }, human)).toMatchObject({ phase: "discarded" });
+      } else {
+        expect(yield* service.runOne()).toBe(true);
+      }
+      expect(yield* readRun()).toMatchObject({
+        queueHeld: true,
+        queueHoldReasons: expect.arrayContaining(["tasks_stop", "context_rescue"]),
+      });
+      const work = yield* tasks.readLocal({ owner, authority });
+      expect(work.rows.find(({ kind }) => kind === "queue")).toMatchObject({
+        status: "held",
+        holdReasons: expect.arrayContaining(["tasks_stop", "context_rescue"]),
+        control: { kind: "readOnly" },
+      });
+
+      if (tasksFirst) {
+        const messageId = MessageId.make("send-during-rescue");
+        yield* orchestrator.dispatch({
+          ...prompt,
+          threadId,
+          messageId,
+          commandId: CommandId.make("send-during-rescue"),
+        });
+        expect(
+          (yield* readQueued()).runs.find((entry) => entry.userMessageId === messageId),
+        ).toMatchObject({
+          queueHeld: true,
+          queueHoldReasons: expect.arrayContaining(["context_rescue"]),
+        });
+        expect(yield* readRun()).toMatchObject({
+          queueHeld: true,
+          queueHoldReasons: expect.arrayContaining(["tasks_stop", "context_rescue"]),
+        });
+        yield* orchestrator
+          .dispatch({
+            type: "queued-run.start",
+            commandId: CommandId.make("try-selected-rescue-held-start"),
+            threadId,
+            runId,
+          })
+          .pipe(Effect.flip);
+        yield* orchestrator.dispatch({
+          type: "queued-run.cancel",
+          commandId: CommandId.make("cancel-extra-rescue-entry"),
+          threadId,
+          runId: (yield* readQueued()).runs.find((entry) => entry.userMessageId === messageId)!.id,
+        });
+      }
+
+      const resume = (rescue: boolean) =>
+        orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make(rescue ? "resume-rescue" : "resume-ordinary"),
+          threadId,
+          ...(rescue ? { holdReason: "context_rescue" as const } : {}),
+        });
+      yield* resume(!tasksFirst);
+      expect(yield* readRun()).toMatchObject({
+        status: "queued",
+        queueHeld: true,
+        ...(tasksFirst
+          ? { queueHoldReasons: ["context_rescue"] }
+          : { queueHoldReason: "tasks_stop" }),
+      });
+      expect((yield* service.status({ threadId }, human))?.queueHeld).toBe(tasksFirst);
+      yield* resume(tasksFirst);
+      expect((yield* readRun())?.queueHeld).toBe(false);
+      expect((yield* service.status({ threadId }, human))?.queueHeld).toBe(false);
+    }).pipe(
+      Effect.provide(Layer.fresh(ThreadTaskStopService.layer).pipe(Layer.provideMerge(tasksLayer))),
+    );
+  }).pipe(Effect.provide(layerOrchestratorFixture())),
+);
 
 effectIt.effect(
   "queued-message.promote-to-steer honors rescue seed claim fence and invalidates composer prompt stamps",
@@ -2267,6 +2473,7 @@ effectIt.effect(
 
       yield* orchestrator.dispatch({
         type: "queue.resume",
+        holdReason: "context_rescue",
         commandId: CommandId.make("resume-promote-1"),
         threadId,
       });
@@ -2387,6 +2594,7 @@ effectIt.effect(
           expect(yield* service.runOne()).toBe(true);
           yield* orchestrator.dispatch({
             type: "queue.resume",
+            holdReason: "context_rescue",
             commandId: CommandId.make(`resume-${name}`),
             threadId,
           });
@@ -3148,6 +3356,7 @@ effectIt.effect(
             commandId: CommandId.make(`resume-${name}`),
             threadId,
             commandType: "queue.resume",
+            resumeContextRescue: true,
             acceptedAt: yield* DateTime.now,
             events: [],
             effects: [],
@@ -3779,6 +3988,7 @@ effectIt.effect(
       // Resume queue: Q1 must rebind off retired PT_1 onto PT_2 and claim Rescue 2's seed.
       yield* orchestrator.dispatch({
         type: "queue.resume",
+        holdReason: "context_rescue",
         commandId: CommandId.make("resume-succ-2"),
         threadId,
       });
@@ -3883,6 +4093,7 @@ effectIt.effect(
       expect(yield* service.runOne()).toBe(true);
       yield* orchestrator.dispatch({
         type: "queue.resume",
+        holdReason: "context_rescue",
         commandId: CommandId.make("resume-e2e-deliv"),
         threadId: delivThreadId,
       });
@@ -4272,6 +4483,7 @@ effectIt.effect(
       });
       yield* orchestrator.dispatch({
         type: "queue.resume",
+        holdReason: "context_rescue",
         commandId: CommandId.make("resume-incompat"),
         threadId: incompatThreadId,
       });
@@ -4291,6 +4503,7 @@ effectIt.effect(
       });
       yield* orchestrator.dispatch({
         type: "queue.resume",
+        holdReason: "context_rescue",
         commandId: CommandId.make("resume-incompat-2"),
         threadId: incompatThreadId,
       });
@@ -4662,6 +4875,75 @@ effectIt.effect("an ordinary turn after Stop skips rescue SQL across a database 
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+effectIt.effect("resolves a reopened bare queue hold against its rescue receipt", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-legacy-rescue-hold-" });
+    const fixture = () =>
+      layerOrchestratorFixture({
+        databaseLayer: Sqlite.layerFromPath(path.join(directory, "state.sqlite")).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+      });
+    const thread = yield* makeThread("legacy-rescue-hold");
+    const { threadId, now } = thread;
+    const runId = yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const service = yield* ContextRescue.ContextRescueService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* sink.write({ events: thread.events });
+      const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+      const reserved = yield* service.start(
+        { threadId, cut, requestId: CommandId.make("legacy-hold-reservation") },
+        human,
+      );
+      expect(yield* service.runOne()).toBe(true);
+      yield* orchestrator.dispatch({ ...prompt, threadId });
+      yield* service.discard(
+        { threadId, receiptId: reserved.id, commandId: CommandId.make("legacy-hold-discard") },
+        human,
+      );
+      const queued = (yield* projections.getThreadRecords(threadId, ["runs"])).runs[0]!;
+      const { queueHoldReason: _reason, queueHoldReasons: _reasons, ...legacy } = queued;
+      yield* sink.write({
+        events: [
+          {
+            type: "run.updated",
+            id: EventId.make("legacy-bare-discarded-hold"),
+            threadId,
+            runId: queued.id,
+            occurredAt: now,
+            payload: { ...legacy, queueHeld: true },
+          },
+        ],
+      });
+      return queued.id;
+    }).pipe(Effect.provide(fixture()), Effect.scoped);
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const service = yield* ContextRescue.ContextRescueService;
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("legacy-ordinary-resume"),
+        threadId,
+      });
+      expect((yield* projections.getRun(threadId, runId))?.queueHeld).toBe(true);
+      expect((yield* service.status({ threadId }, human))?.queueHeld).toBe(true);
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        holdReason: "context_rescue",
+        commandId: CommandId.make("legacy-rescue-resume"),
+        threadId,
+      });
+      expect((yield* projections.getRun(threadId, runId))?.queueHeld).toBe(false);
+      expect((yield* service.status({ threadId }, human))?.queueHeld).toBe(false);
+    }).pipe(Effect.provide(fixture()), Effect.scoped);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 effectIt.effect(
   "failAttempt marks issuing candidates failed and ModelSelection equality ignores key order",
   () =>
@@ -4881,9 +5163,25 @@ effectIt.effect(
         (run) => run.userMessageId === MessageId.make("p3-2-queue-msg"),
       )!;
       expect(queuedBeforeRetry.status).toBe("queued");
-      expect(queuedBeforeRetry.queueHeld).toBe(true);
+      expect(queuedBeforeRetry.queueHoldReasons).toEqual(["context_rescue"]);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("worktree-failure-and-rescue-hold"),
+            type: "run.updated",
+            threadId,
+            runId: queuedBeforeRetry.id,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...queuedBeforeRetry,
+              queueHoldReason: "automatic",
+              queueHoldReasons: ["automatic", "context_rescue"],
+            },
+          },
+        ],
+      });
 
-      // Retry the failed workspace preparation: queued run must remain queueHeld: true!
+      // Preparation retry may release its own cause while rescue still holds the prompt.
       yield* orchestrator.dispatch({
         type: "prepared-run.retry",
         commandId: CommandId.make("p3-2-defer-retry"),
@@ -4893,6 +5191,7 @@ effectIt.effect(
       const queuedAfterRetry = (yield* projections.getThreadRecords(threadId, ["runs"])).runs.find(
         (run) => run.id === queuedBeforeRetry.id,
       )!;
+      expect(queuedAfterRetry.queueHoldReasons).toEqual(["context_rescue"]);
       const receiptId = (yield* service.status({ threadId }, human))!.id;
       expect(yield* service.details({ threadId, receiptId, method: "promotion" }, human)).toEqual({
         receiptId,
@@ -4955,6 +5254,7 @@ effectIt.effect.each([
       expect(yield* service.runOne()).toBe(true);
       yield* orchestrator.dispatch({
         type: "queue.resume",
+        holdReason: "context_rescue",
         commandId: CommandId.make(`resume-rehold-${scenario}`),
         threadId,
       });
@@ -5203,6 +5503,7 @@ effectIt.effect(
         // Resume queue, admit first send claiming the real Shake seed, and queue a follow-up meanwhile.
         yield* orchestrator.dispatch({
           type: "queue.resume",
+          holdReason: "context_rescue",
           commandId: CommandId.make("resume-real-seeds-pending-1"),
           threadId,
         });
@@ -5320,6 +5621,7 @@ effectIt.effect(
         });
         yield* orchestrator.dispatch({
           type: "queue.resume",
+          holdReason: "context_rescue",
           commandId: CommandId.make("resume-real-seeds-pending-2"),
           threadId,
         });
@@ -5410,6 +5712,7 @@ effectIt.effect(
         expect(yield* service.runOne()).toBe(true);
         yield* orchestrator.dispatch({
           type: "queue.resume",
+          holdReason: "context_rescue",
           commandId: CommandId.make("resume-real-seeds-stop-hold"),
           threadId: stopThread.threadId,
         });

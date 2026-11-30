@@ -336,7 +336,14 @@ const readPromotedFollowUp = Effect.fn("PiDurableDeliveryStore.readPromotedFollo
     readonly explicit_hold: number;
     readonly message_json: string | null;
   }>`
-    SELECT COALESCE(json_extract(follow.payload_json, '$.queueHoldReason'), 'automatic') <> 'automatic' AS explicit_hold,
+    SELECT (
+      COALESCE(json_array_length(follow.payload_json, '$.queueHoldReasons'), 1) > 1 OR
+      COALESCE(
+        json_extract(follow.payload_json, '$.queueHoldReasons[0]'),
+        json_extract(follow.payload_json, '$.queueHoldReason'),
+        'automatic'
+      ) <> 'automatic'
+    ) AS explicit_hold,
       (SELECT message.payload_json FROM orchestration_v2_projection_messages AS message
         WHERE message.message_id = ${input.messageId} AND message.thread_id = follow.thread_id
           AND message.run_id = follow.run_id AND message.role = 'user') AS message_json
@@ -1338,7 +1345,12 @@ export const findCausalQueueHolds = Effect.fn("PiDurableDeliveryStore.findCausal
     WHERE hold.thread_id = ${threadId} AND hold.predecessor_run_id = ${source.predecessorRunId}
       AND hold.predecessor_attempt_id = ${source.predecessorAttemptId} AND hold.stop_sequence = ${source.stopSequence}
       AND run.status = 'queued' AND json_extract(run.payload_json, '$.queueHeld') = 1
-      AND COALESCE(json_extract(run.payload_json, '$.queueHoldReason'), 'automatic') = 'automatic'
+      AND COALESCE(json_array_length(run.payload_json, '$.queueHoldReasons'), 1) = 1
+      AND COALESCE(
+        json_extract(run.payload_json, '$.queueHoldReasons[0]'),
+        json_extract(run.payload_json, '$.queueHoldReason'),
+        'automatic'
+      ) = 'automatic'
   `.pipe(NodeSqliteClient.readOnly);
     return rows.map((row) => RunId.make(row.run_id));
   },
@@ -1374,7 +1386,12 @@ export const findAutomaticLinkedStarts = Effect.fn(
       WHERE steer.thread_id = ${threadId} AND steer.operation = 'steer' AND steer.phase = 'terminal'
         AND queued.status = 'queued'
         AND json_extract(queued.payload_json, '$.queueHeld') = 1
-        AND COALESCE(json_extract(queued.payload_json, '$.queueHoldReason'), 'automatic') = 'automatic'
+        AND COALESCE(json_array_length(queued.payload_json, '$.queueHoldReasons'), 1) = 1
+        AND COALESCE(
+          json_extract(queued.payload_json, '$.queueHoldReasons[0]'),
+          json_extract(queued.payload_json, '$.queueHoldReason'),
+          'automatic'
+        ) = 'automatic'
         AND link.predecessor_failed = 1 AND link.failure_code = 'turn_limit'
         AND link.readiness_reason IS NULL
         AND binding.status NOT IN ('error', 'closed', 'archived')

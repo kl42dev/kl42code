@@ -475,6 +475,7 @@ export function computeThreadTaskActionSetStamp(input: {
   readonly targets: ReadonlyArray<PlannedTarget>;
   readonly excludedCount: number;
   readonly sources?: ReadonlyArray<ThreadTasksSourceV1>;
+  readonly contextRescueStop?: ThreadTaskActiveWork["contextRescueStop"];
 }): ThreadTaskGeneration {
   const canonicalSources = (input.sources ?? [])
     .map((source) => ({
@@ -513,6 +514,9 @@ export function computeThreadTaskActionSetStamp(input: {
       excludedCount: input.excludedCount,
       sources: canonicalSources,
       targets: canonicalTargets,
+      ...(input.contextRescueStop === undefined
+        ? {}
+        : { contextRescueStop: input.contextRescueStop }),
     }),
   ) as ThreadTaskGeneration;
 }
@@ -582,7 +586,11 @@ export function planThreadTasksStopAll(input: {
       if (isWakeOrNotification) {
         plannedTargets.push({ candidate, disposition: "apply" });
       } else if (queuePolicy === "hold") {
-        if (!candidate.fence.held) {
+        const holdReasons = row?.kind === "queue" ? row.holdReasons : undefined;
+        if (
+          !candidate.fence.held ||
+          (holdReasons?.includes("context_rescue") && !holdReasons.includes("tasks_stop"))
+        ) {
           plannedTargets.push({ candidate, disposition: "hold" });
         }
       } else {
@@ -674,6 +682,7 @@ export function planThreadTasksStopAll(input: {
     targets: plannedTargets,
     excludedCount,
     sources: input.work.sources,
+    contextRescueStop: input.work.contextRescueStop,
   });
 
   return {
@@ -1815,6 +1824,9 @@ export const layer: Layer.Layer<
               kind: "execute",
               selectionKind: request.selection.kind,
               targets: mappedTargets,
+              ...(request.selection.kind === "all"
+                ? { contextRescueStop: work.contextRescueStop ?? null }
+                : {}),
             };
           }),
           writeReceipt: Effect.fnUntraced(function* ({ outcomes }) {

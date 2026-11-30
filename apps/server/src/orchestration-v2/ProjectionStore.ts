@@ -324,7 +324,10 @@ export interface ProjectionActiveWorkRun {
   readonly requestedAt: DateTime.Utc;
   readonly startedAt: DateTime.Utc | null;
   readonly queuePosition: number | null;
+  readonly queueGeneration?: string;
   readonly queueHeld: boolean;
+  readonly queueHoldReason?: OrchestrationV2Run["queueHoldReason"];
+  readonly queueHoldReasons?: OrchestrationV2Run["queueHoldReasons"];
   readonly restartContinuationOfRunId: RunId | undefined;
   readonly delegatedCompletion: OrchestrationV2Run["delegatedCompletion"];
 }
@@ -7800,6 +7803,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                       readonly started_at: string | null;
                       readonly queue_position: number | null;
                       readonly queue_held: number;
+                      readonly queue_generation: string;
+                      readonly queue_hold_reason: OrchestrationV2Run["queueHoldReason"] | null;
+                      readonly queue_hold_reasons_json: string | null;
                       readonly restart_continuation_of_run_id: string | null;
                       readonly delegated_completion_json: string | null;
                     }>,
@@ -7816,6 +7822,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     readonly started_at: string | null;
                     readonly queue_position: number | null;
                     readonly queue_held: number;
+                    readonly queue_generation: string;
+                    readonly queue_hold_reason: OrchestrationV2Run["queueHoldReason"] | null;
+                    readonly queue_hold_reasons_json: string | null;
                     readonly restart_continuation_of_run_id: string | null;
                     readonly delegated_completion_json: string | null;
                   }>`
@@ -7841,6 +7850,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                       CASE WHEN json_valid(run.payload_json)
                         AND json_type(run.payload_json, '$.queueHeld') = 'true'
                         THEN 1 ELSE 0 END AS queue_held,
+                      run.queue_generation,
+                      CASE WHEN json_valid(run.payload_json) AND run.status = 'queued'
+                        THEN json_extract(run.payload_json, '$.queueHoldReason')
+                        ELSE NULL END AS queue_hold_reason,
+                      CASE WHEN json_valid(run.payload_json) AND run.status = 'queued'
+                        THEN json_extract(run.payload_json, '$.queueHoldReasons')
+                        ELSE NULL END AS queue_hold_reasons_json,
                       CASE WHEN json_valid(run.payload_json)
                         THEN json_extract(run.payload_json, '$.restartContinuationOfRunId')
                         ELSE NULL END AS restart_continuation_of_run_id,
@@ -8144,7 +8160,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               requestedAt: parseIsoUtcOrEpoch(row.requested_at),
               startedAt: parseIsoUtc(row.started_at),
               queuePosition: typeof row.queue_position === "number" ? row.queue_position : null,
+              ...(row.queue_generation === "" ? {} : { queueGeneration: row.queue_generation }),
               queueHeld: row.queue_held === 1,
+              ...(row.queue_hold_reason == null ? {} : { queueHoldReason: row.queue_hold_reason }),
+              ...(row.queue_hold_reasons_json === null
+                ? {}
+                : {
+                    queueHoldReasons: parseJsonFragment<OrchestrationV2Run["queueHoldReasons"]>(
+                      row.queue_hold_reasons_json,
+                    ),
+                  }),
               restartContinuationOfRunId:
                 row.restart_continuation_of_run_id === null
                   ? undefined
@@ -9067,7 +9092,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         SELECT payload_json FROM orchestration_v2_projection_runs
         WHERE thread_id = ${threadId} AND status = 'queued'
           AND json_extract(payload_json, '$.queueHeld') IS 1
-          AND COALESCE(json_extract(payload_json, '$.queueHoldReason'), 'automatic') = 'automatic'
+          AND CASE WHEN json_type(payload_json, '$.queueHoldReasons') = 'array'
+            THEN EXISTS (
+              SELECT 1 FROM json_each(payload_json, '$.queueHoldReasons') WHERE value = 'automatic'
+            )
+            ELSE COALESCE(json_extract(payload_json, '$.queueHoldReason'), 'automatic') = 'automatic'
+          END
         ORDER BY +ordinal ASC
       `.pipe(
         Effect.flatMap(decodeRows(decodeRunPayload, threadId)),

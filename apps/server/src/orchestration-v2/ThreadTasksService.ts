@@ -64,8 +64,14 @@ import {
   threadTasksPacingDelayMs,
   threadTasksSha256,
 } from "./ThreadTasksFraming.ts";
-import type { ThreadTaskCandidate, ThreadTaskStopReader } from "./ThreadTaskStopService.ts";
+import {
+  computeThreadTaskGeneration,
+  type ThreadTaskCandidate,
+  type ThreadTaskStopReader,
+} from "./ThreadTaskStopService.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
+import * as ContextRescueStore from "./ContextRescueStore.ts";
+import { queueHoldReasons } from "./QueueHolds.ts";
 
 export interface ThreadTaskOwner {
   readonly environmentId: EnvironmentId;
@@ -85,6 +91,7 @@ export interface ThreadTaskActiveWork {
   readonly sources: ReadonlyArray<ThreadTasksSourceV1>;
   readonly rows: ReadonlyArray<ThreadTasksRowV1>;
   readonly candidates: ReadonlyArray<ThreadTaskCandidate>;
+  readonly contextRescueStop?: ContextRescueStore.ContextRescueStopCut;
   readonly backgroundOwners: ReadonlyArray<{
     readonly rowKey: ThreadTaskKey;
     readonly providerThreadId: ProviderThreadId | null;
@@ -94,7 +101,7 @@ export interface ThreadTaskActiveWork {
 
 export interface ThreadTasksSnapshot extends Omit<
   ThreadTaskActiveWork,
-  "candidates" | "backgroundOwners"
+  "candidates" | "backgroundOwners" | "contextRescueStop"
 > {
   readonly receipts: ReadonlyArray<ThreadTaskStopSummaryV1>;
   readonly stopAll?: ThreadTasksStopAllV1;
@@ -367,6 +374,9 @@ const make = Effect.gen(function* () {
   const remoteChildObserver = yield* ThreadTasksRemoteChildObserver;
   const receiptReader = yield* ThreadTasksReceiptReader;
   const random = yield* SecureRandom.SecureRandom;
+  const rescueStore = Option.getOrUndefined(
+    yield* Effect.serviceOption(ContextRescueStore.ContextRescueStore),
+  );
 
   const peekSessions = Effect.fnUntraced(function* (
     threadId: ThreadId,
@@ -419,6 +429,12 @@ const make = Effect.gen(function* () {
             includeChildren: targets.some((t) => t.kind === "subagent"),
           };
     const needSchedules = targets === undefined || targets.some((t) => t.kind === "schedule");
+    const contextRescueStop = yield* (
+      rescueStore
+        ?.readStopCut(owner.threadId)
+        .pipe(Effect.mapError(() => new ThreadTasksError({ reason: "unavailable" }))) ??
+        Effect.succeed(null)
+    );
 
     const activeWork = yield* projections
       .getThreadActiveWork(owner.threadId, activeWorkOptions)
@@ -503,6 +519,7 @@ const make = Effect.gen(function* () {
 
     return {
       activeWork,
+      contextRescueStop,
       liveRuntimes,
       handles,
       needSchedules,
@@ -524,7 +541,8 @@ const make = Effect.gen(function* () {
     peerStates?: ReadonlyMap<EnvironmentId, RemotePeerState>,
   ): ThreadTaskActiveWork => {
     const { owner, authority } = input;
-    const { activeWork, liveRuntimes, handles, needSchedules, boundSchedules } = local;
+    const { activeWork, liveRuntimes, handles, needSchedules, boundSchedules, contextRescueStop } =
+      local;
     const redact = isTeamHostAudience(authority.audience);
 
     const rows: Array<ThreadTasksRowV1> = [];
@@ -742,22 +760,30 @@ const make = Effect.gen(function* () {
       runIdByRowKey.set(key, run.id);
       const runLocator: ThreadTaskLocator = { kind: "run", runId: run.id };
       const canAddressRun = locatorFits(runLocator);
-      const held = run.queueHeld === true;
+      const rescueHeld = contextRescueStop?.queueHeld === true;
+      const held = run.queueHeld || rescueHeld;
+      const reasons = queueHoldReasons(run, rescueHeld);
+      const effectiveReasons =
+        rescueHeld && !reasons.includes("context_rescue")
+          ? [...reasons, "context_rescue" as const]
+          : reasons;
 
-      if (canAddressRun) {
-        const queueGeneration = threadTasksSha256([
-          "queueGen",
-          run.id,
-          run.userMessageId,
-          run.activeAttemptId,
-        ]);
-        const expectedGeneration = threadTasksSha256([
-          "removeQueued",
-          owner.environmentId,
-          owner.threadId,
-          run.id,
-          queueGeneration,
-        ]);
+      if (canAddressRun && run.queueGeneration !== undefined) {
+        const fence = {
+          kind: "queue" as const,
+          runId: run.id,
+          messageId: run.userMessageId,
+          attemptId: run.activeAttemptId,
+          queueGeneration: run.queueGeneration,
+          origin,
+          held,
+        };
+        const expectedGeneration = computeThreadTaskGeneration({
+          destinationEnvironmentId: owner.environmentId,
+          threadId: owner.threadId,
+          action: "removeQueued",
+          fence,
+        });
         candidates.push({
           kind: "row",
           owner,
@@ -768,15 +794,7 @@ const make = Effect.gen(function* () {
             locator: runLocator,
             expectedGeneration,
           },
-          fence: {
-            kind: "queue",
-            runId: run.id,
-            messageId: run.userMessageId,
-            attemptId: run.activeAttemptId,
-            queueGeneration,
-            origin,
-            held,
-          },
+          fence,
         });
       }
 
@@ -795,6 +813,7 @@ const make = Effect.gen(function* () {
         key,
         kind: "queue",
         status: held ? "held" : "waiting",
+        ...(effectiveReasons.includes("context_rescue") ? { holdReasons: effectiveReasons } : {}),
         origin,
         ordinal: run.ordinal,
         queuePosition: run.queuePosition ?? null,
@@ -1795,6 +1814,7 @@ const make = Effect.gen(function* () {
       rows: filtered.rows,
       candidates,
       backgroundOwners,
+      ...(contextRescueStop === null ? {} : { contextRescueStop }),
     } satisfies ThreadTaskActiveWork;
   };
 

@@ -528,7 +528,6 @@ const make = Effect.gen(function* () {
             ...(cut.input.generator === undefined ? {} : { generator: cut.input.generator }),
             ...(captured === undefined ? {} : { acceptedAuthority: captured }),
           };
-          const occurredAt = yield* DateTime.now;
           if (active !== undefined) checks.delete(active.record.receipt.id);
           if (authority === undefined) checks.set(receipt.id, access.authorize);
           const committed = yield* sink
@@ -538,20 +537,6 @@ const make = Effect.gen(function* () {
                 Effect.map(
                   (v) => v.projectionKey === view.projectionKey && v.blocker === undefined,
                 ),
-              ),
-              events: latest.runs.flatMap((run): ReadonlyArray<OrchestrationV2DomainEvent> =>
-                run.status !== "queued" || run.queueHeld === true
-                  ? []
-                  : [
-                      {
-                        id: EventId.make(contextRescueToken()),
-                        type: "run.updated",
-                        threadId,
-                        runId: run.id,
-                        occurredAt,
-                        payload: { ...run, queueHeld: true },
-                      },
-                    ],
               ),
             })
             .pipe(Effect.onError(() => Effect.sync(() => checks.delete(receipt.id))));

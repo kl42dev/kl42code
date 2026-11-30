@@ -16,6 +16,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2GetTurnItemResult,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2TurnItem,
   ThreadId,
@@ -234,6 +235,12 @@ const visibleToGuest = (item: OrchestrationV2TurnItem) =>
   item.type !== "system_notice" ||
   (item.contextRescue === undefined && !item.id.startsWith("context-rescue:"));
 
+const withoutGuestRescueRunMetadata = (run: OrchestrationV2Run): OrchestrationV2Run => {
+  if (!run.queueHoldReasons?.includes("context_rescue")) return run;
+  const { queueHoldReasons: _reasons, ...guest } = run;
+  return guest;
+};
+
 /** Exhaustive guest domain-event filter: strips rescue fields from every thread/provider-thread event and drops rescue markers. */
 const sanitizeGuestDomainEvent = (
   event: OrchestrationV2DomainEvent,
@@ -269,10 +276,11 @@ const sanitizeGuestDomainEvent = (
       return { ...event, payload: withoutGuestRescueProviderThreadMetadata(event.payload) };
     case "turn-item.updated":
       return visibleToGuest(event.payload) ? event : null;
-    case "thread.pull-request-link-updated":
-    case "thread.visit-recorded":
     case "run.created":
     case "run.updated":
+      return { ...event, payload: withoutGuestRescueRunMetadata(event.payload) };
+    case "thread.pull-request-link-updated":
+    case "thread.visit-recorded":
     case "run.background-work-cancelled":
     case "run.output-submitted":
     case "run-attempt.created":
@@ -722,6 +730,7 @@ const make = Effect.gen(function* () {
       projection: {
         ...snapshot.projection,
         thread: withoutGuestRescueMetadata(projectGuestThreadForWire(snapshot.projection.thread)),
+        runs: snapshot.projection.runs.map(withoutGuestRescueRunMetadata),
         providerThreads: snapshot.projection.providerThreads.map(
           withoutGuestRescueProviderThreadMetadata,
         ),

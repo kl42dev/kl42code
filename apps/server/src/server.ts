@@ -245,6 +245,7 @@ import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as ThreadTasksService from "./orchestration-v2/ThreadTasksService.ts";
+import * as ContextRescueStore from "./orchestration-v2/ContextRescueStore.ts";
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
 import * as IdleCompactionService from "./orchestration-v2/IdleCompactionService.ts";
 import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
@@ -983,9 +984,10 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(
     ThreadTasksService.layer.pipe(
       Layer.provide(
-        Layer.merge(
+        Layer.mergeAll(
           PeerThreadRelay.layerThreadTasksRemoteChildObserver,
           ThreadTasksService.layerReceiptReader,
+          ContextRescueStore.layer,
         ),
       ),
     ),

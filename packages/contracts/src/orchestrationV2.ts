@@ -851,12 +851,20 @@ const ProviderContinuationBinding = Schema.Struct({
   nativeThreadId: TrimmedNonEmptyString,
 });
 
-/**
- * @public Closed set of queue hold reasons; absent means today's automatic hold.
- * Later packages (context policy, tool switches) can add their own reasons here.
- */
-export const OrchestrationV2QueueHoldReason = Schema.Literals(["automatic", "tasks_stop"]);
+const LegacyQueueHoldReason = Schema.Literals(["automatic", "tasks_stop"]);
+
+/** @public Independently removable causes of a queued run's hold. */
+export const OrchestrationV2QueueHoldReason = Schema.Literals([
+  ...LegacyQueueHoldReason.literals,
+  "context_rescue",
+]);
 export type OrchestrationV2QueueHoldReason = typeof OrchestrationV2QueueHoldReason.Type;
+
+export const OrchestrationV2QueueHoldReasons = Schema.Array(OrchestrationV2QueueHoldReason).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(OrchestrationV2QueueHoldReason.literals.length),
+  Schema.isUnique(),
+);
 
 export const OrchestrationV2Run = Schema.Struct({
   id: RunId,
@@ -871,7 +879,9 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
-  queueHoldReason: Schema.optional(OrchestrationV2QueueHoldReason),
+  // Older decoders know only the legacy scalar literals and the held bit.
+  queueHoldReason: Schema.optional(LegacyQueueHoldReason),
+  queueHoldReasons: Schema.optionalKey(OrchestrationV2QueueHoldReasons),
   managedHostRecovery: ForwardCompatibleOptional(ManagedProviderRunRecovery),
   steerWhenReadyRunId: Schema.optional(RunId),
   providerContinuation: Schema.optional(ProviderContinuationBinding),
@@ -3849,6 +3859,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("queue.resume"),
     commandId: CommandId,
     threadId: ThreadId,
+    holdReason: Schema.optionalKey(Schema.Literal("context_rescue")),
   }),
   Schema.Struct({
     type: Schema.Literal("queued-run.start"),

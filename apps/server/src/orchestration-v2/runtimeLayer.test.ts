@@ -992,6 +992,7 @@ it.effect.each(["duplicate", "refused", "process-loss", "competing", "rejected-p
           assert.isNull(replacement?.nativeThreadRef);
           yield* orchestrator.dispatch({
             type: "queue.resume",
+            holdReason: "context_rescue",
             commandId: CommandId.make(`resume-${threadId}`),
             threadId,
           });
@@ -1190,6 +1191,7 @@ it.effect.each(["duplicate", "refused", "process-loss", "competing", "rejected-p
           );
           yield* orchestrator.dispatch({
             type: "queue.resume",
+            holdReason: "context_rescue",
             threadId: a,
             commandId: CommandId.make("resume-ordinary"),
           });
@@ -1393,6 +1395,7 @@ it.effect.each([
         assert.isFalse(rescueStore.isPendingBinding(replId));
         yield* orchestrator.dispatch({
           type: "queue.resume",
+          holdReason: "context_rescue",
           threadId,
           commandId: CommandId.make("resume-after-discard"),
         });
@@ -1424,6 +1427,7 @@ it.effect.each([
 
       yield* orchestrator.dispatch({
         type: "queue.resume",
+        holdReason: "context_rescue",
         threadId,
         commandId: CommandId.make(`resume-${scenario}`),
       });
