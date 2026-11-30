@@ -1,3 +1,5 @@
+import type * as Path from "effect/Path";
+
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 
 /** Keep TRIAGE_PLAYBOOK byte-identical to .github/triage/PLAYBOOK.md after unescaping backticks and backslashes. */
@@ -294,7 +296,7 @@ session. When a fix needs one of those, give the user the exact steps and let
 them do it. The database is in use by that server: read it, never lock it.
 `;
 
-export const buildTriageContext = (input: TriageContextInput) => {
+export const buildTriageContext = (input: TriageContextInput, path: Pick<Path.Path, "join">) => {
   const entry = entryLines(input.entry);
   return `# T3 Code triage context
 
@@ -320,7 +322,7 @@ ${input.entry.kind === "app" ? IN_APP_SECTION : ""}${input.sourceClone === undef
 - Terminal logs: ${input.paths.terminalLogsDir}
 - Provider status cache: ${input.paths.providerStatusCacheDir}
 - Secrets dir (NEVER read this): ${input.paths.secretsDir}
-- Skill undo store (NEVER read this): ${input.paths.stateDir}/library/undo
+- Skill undo store (NEVER read this): ${path.join(input.paths.stateDir, "library", "undo")}
 - Source cache dir (clone the repo here): ${input.paths.sourceCacheDir}
 `;
 };

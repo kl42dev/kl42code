@@ -67,29 +67,35 @@ export const writeTriageSession = Effect.fn("triage.writeTriageSession")(functio
   const contextFilePath = path.join(sessionDir, "context.md");
   yield* fs.writeFileString(
     contextFilePath,
-    buildTriageContext({
-      generatedAt: DateTime.formatIso(now),
-      entry: input.entry,
-      os: `${yield* HostProcess.Platform} ${yield* HostProcess.Architecture} (${NodeOS.release()})`,
-      nodeVersion: process.version,
-      server: input.server,
-      sourceClone: input.sourceClone,
-      paths: {
-        stateDir: paths.stateDir,
-        dbPath: paths.dbPath,
-        settingsPath: paths.settingsPath,
-        logsDir: paths.logsDir,
-        serviceLogPath: path.join(paths.logsDir, BootService.BOOT_SERVICE_LOG_FILE),
-        desktopBackendLogGlob: path.join(paths.logsDir, "server-child*.log*"),
-        relayClientLogPath: path.join(paths.logsDir, ManagedEndpointRuntime.RELAY_CLIENT_LOG_FILE),
-        serverTracePath: paths.serverTracePath,
-        providerEventLogPath: paths.providerEventLogPath,
-        terminalLogsDir: paths.terminalLogsDir,
-        providerStatusCacheDir: paths.providerStatusCacheDir,
-        secretsDir: paths.secretsDir,
-        sourceCacheDir: triageSourceCacheDir(input.baseDir, path),
+    buildTriageContext(
+      {
+        generatedAt: DateTime.formatIso(now),
+        entry: input.entry,
+        os: `${yield* HostProcess.Platform} ${yield* HostProcess.Architecture} (${NodeOS.release()})`,
+        nodeVersion: process.version,
+        server: input.server,
+        sourceClone: input.sourceClone,
+        paths: {
+          stateDir: paths.stateDir,
+          dbPath: paths.dbPath,
+          settingsPath: paths.settingsPath,
+          logsDir: paths.logsDir,
+          serviceLogPath: path.join(paths.logsDir, BootService.BOOT_SERVICE_LOG_FILE),
+          desktopBackendLogGlob: path.join(paths.logsDir, "server-child*.log*"),
+          relayClientLogPath: path.join(
+            paths.logsDir,
+            ManagedEndpointRuntime.RELAY_CLIENT_LOG_FILE,
+          ),
+          serverTracePath: paths.serverTracePath,
+          providerEventLogPath: paths.providerEventLogPath,
+          terminalLogsDir: paths.terminalLogsDir,
+          providerStatusCacheDir: paths.providerStatusCacheDir,
+          secretsDir: paths.secretsDir,
+          sourceCacheDir: triageSourceCacheDir(input.baseDir, path),
+        },
       },
-    }),
+      path,
+    ),
   );
 
   const promptFilePath = path.join(sessionDir, TRIAGE_PROMPT_FILE_NAME);
