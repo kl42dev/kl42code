@@ -59,40 +59,8 @@ const FS_ONLY_SCOPES = [AuthFilesystemReadScope] as const;
 const decodePage = Schema.decodeUnknownSync(SkillInventoryPage);
 const decodeReadResult = Schema.decodeUnknownSync(SkillReadFileResult);
 
-const makeServerConfig = (root: string, path: Path.Path) =>
-  ServerConfig.ServerConfig.of({
-    mode: "web",
-    port: 0,
-    host: undefined,
-    cwd: root,
-    baseDir: path.join(root, ".t3"),
-    staticDir: undefined,
-    devUrl: undefined,
-    noBrowser: true,
-    desktopBootstrapToken: undefined,
-    desktopAppUpdate: false,
-    desktopTelemetryControlFd: undefined,
-    autoBootstrapProjectFromCwd: false,
-    logWebSocketEvents: false,
-    shellEnvironmentPrepared: false,
-    stateDir: path.join(root, ".t3", "userdata"),
-    dbPath: path.join(root, ".t3", "userdata", "statev2.sqlite"),
-    keybindingsConfigPath: path.join(root, ".t3", "userdata", "keybindings.json"),
-    settingsPath: path.join(root, ".t3", "userdata", "settings.json"),
-    worktreesDir: path.join(root, ".t3", "worktrees"),
-    attachmentsDir: path.join(root, ".t3", "userdata", "attachments"),
-    logsDir: path.join(root, ".t3", "userdata", "logs"),
-    serverLogPath: path.join(root, ".t3", "userdata", "logs", "server.log"),
-    providerLogsDir: path.join(root, ".t3", "userdata", "logs", "provider"),
-    providerEventLogPath: path.join(root, ".t3", "userdata", "logs", "provider", "events.log"),
-    terminalLogsDir: path.join(root, ".t3", "userdata", "logs", "terminal"),
-    anonymousIdPath: path.join(root, ".t3", "userdata", "anonymous-id"),
-    secretsDir: path.join(root, ".t3", "userdata", "secrets"),
-    serverRuntimeStatePath: path.join(root, ".t3", "userdata", "runtime-state.json"),
-    environmentIdPath: path.join(root, ".t3", "userdata", "environment-id"),
-    providerStatusCachePath: path.join(root, ".t3", "userdata", "provider-status-cache.json"),
-    devEnablePiDurable: false,
-  });
+const makeServerConfigLayer = (root: string, path: Path.Path) =>
+  ServerConfig.layerTest(root, path.join(root, ".t3")).pipe(Layer.provide(NodeServices.layer));
 
 const makeProjectRow = (input: {
   readonly projectId: ProjectId;
@@ -204,7 +172,6 @@ const makeSkillInventoryHarness = (input: {
   readonly environment?: NodeJS.ProcessEnv;
   readonly activePromptsLayer?: Layer.Layer<ActivePrompts.ActivePrompts>;
 }) => {
-  const config = makeServerConfig(input.root, input.path);
   const projectMap = new Map(
     (input.projects ?? []).map((project) => [project.projectId, project] as const),
   );
@@ -238,7 +205,7 @@ const makeSkillInventoryHarness = (input: {
   });
 
   const baseDeps = Layer.mergeAll(
-    Layer.succeed(ServerConfig.ServerConfig, config),
+    makeServerConfigLayer(input.root, input.path),
     Layer.succeed(HostProcess.HomeDirectory, input.home),
     Layer.succeed(HostProcess.Environment, env),
     Layer.succeed(HostProcess.Platform, "win32"),
@@ -323,7 +290,7 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           ],
         });
 
-        const forbiddenFs = Layer.mock(FileSystem.FileSystem)({
+        const forbiddenFs = FileSystem.layerNoop({
           lstat: () => Effect.die("narrow tier must not call lstat"),
           stat: () => Effect.die("narrow tier must not call stat"),
           realPath: () => Effect.die("narrow tier must not call realPath"),
@@ -361,7 +328,9 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             ),
           );
           assert.strictEqual(fsOnlyList._tag, "EnvironmentAuthorizationError");
-          assert.strictEqual(fsOnlyList.requiredScope, AuthOrchestrationReadScope);
+          if (fsOnlyList._tag === "EnvironmentAuthorizationError") {
+            assert.strictEqual(fsOnlyList.requiredScope, AuthOrchestrationReadScope);
+          }
 
           const fsOnlyRead = yield* Effect.flip(
             service.readFile(
@@ -374,7 +343,9 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             ),
           );
           assert.strictEqual(fsOnlyRead._tag, "EnvironmentAuthorizationError");
-          assert.strictEqual(fsOnlyRead.requiredScope, AuthOrchestrationReadScope);
+          if (fsOnlyRead._tag === "EnvironmentAuthorizationError") {
+            assert.strictEqual(fsOnlyRead.requiredScope, AuthOrchestrationReadScope);
+          }
 
           // Narrow client gets checkout:"environment" on environment & scratch, checkout:"held" on project/thread.
           const envPage = decodePage(
@@ -419,8 +390,10 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             ),
           );
           assert.strictEqual(narrowRead._tag, "EnvironmentAuthorizationError");
-          assert.strictEqual(narrowRead.requiredScope, AuthOrchestrationReadScope);
-          assert.strictEqual(narrowRead.requiredPermission, AuthFilesystemReadScope);
+          if (narrowRead._tag === "EnvironmentAuthorizationError") {
+            assert.strictEqual(narrowRead.requiredScope, AuthOrchestrationReadScope);
+            assert.strictEqual(narrowRead.requiredPermission, AuthFilesystemReadScope);
+          }
 
           // Lexical-only snapshot handed to readFile after grant upgrade returns snapshot-changed.
           const upgradedRead = yield* Effect.flip(
@@ -808,7 +781,7 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
         const dynamicLayer = SkillInventory.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
-              Layer.succeed(ServerConfig.ServerConfig, makeServerConfig(root, path)),
+              makeServerConfigLayer(root, path),
               Layer.succeed(HostProcess.HomeDirectory, home),
               Layer.succeed(HostProcess.Environment, { HOME: home }),
               Layer.succeed(HostProcess.Platform, "win32"),

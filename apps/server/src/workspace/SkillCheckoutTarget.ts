@@ -271,11 +271,18 @@ const readBoundedGitMetadata = Effect.fn("SkillCheckoutTarget.readBoundedGitMeta
   return read.success;
 });
 
+class SkillCheckoutOpendirError extends Schema.TaggedError<SkillCheckoutOpendirError>()(
+  "SkillCheckoutOpendirError",
+  {
+    code: Schema.UndefinedOr(Schema.String),
+  },
+) {}
+
 const verifyReadableDirectory = (directoryPath: string) =>
   Effect.acquireUseRelease(
     Effect.tryPromise({
       try: () => NodeFSP.opendir(directoryPath),
-      catch: (cause) => cause,
+      catch: (cause) => new SkillCheckoutOpendirError({ code: errnoCode(cause) }),
     }),
     () => Effect.void,
     (dir) => Effect.promise(() => dir.close()).pipe(Effect.ignore),
@@ -493,7 +500,7 @@ const verifyMissingGitWorktreeRegistration = Effect.fn(
   const listed = yield* Effect.acquireUseRelease(
     Effect.tryPromise({
       try: () => NodeFSP.opendir(registrationsEntry.canonicalPath),
-      catch: (cause) => cause,
+      catch: (cause) => new SkillCheckoutOpendirError({ code: errnoCode(cause) }),
     }),
     (dir) =>
       Effect.tryPromise({
@@ -509,15 +516,13 @@ const verifyMissingGitWorktreeRegistration = Effect.fn(
           }
           return { exhausted: false as const, names };
         },
-        catch: (cause) => cause,
+        catch: (cause) => new SkillCheckoutOpendirError({ code: errnoCode(cause) }),
       }),
     (dir) => Effect.promise(() => dir.close()).pipe(Effect.ignore),
   ).pipe(Effect.result);
 
   if (listed._tag === "Failure") {
-    return errnoCode(listed.failure) === "ENOENT"
-      ? { status: "not-found" }
-      : { status: "unreadable" };
+    return listed.failure.code === "ENOENT" ? { status: "not-found" } : { status: "unreadable" };
   }
   if (listed.success.exhausted) return { status: "exhausted" };
 

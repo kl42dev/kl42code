@@ -324,10 +324,12 @@ function decodePreviewBytes(
   }
 }
 
-function sameFileIdentity(
-  left: { readonly dev: number; readonly ino: bigint | undefined },
-  right: FileSystem.File.Info,
-): boolean {
+interface FileIdentityStat {
+  readonly dev: FileSystem.File.Info["dev"];
+  readonly ino: bigint | undefined;
+}
+
+function sameFileIdentity(left: FileIdentityStat, right: FileSystem.File.Info): boolean {
   return (
     right.type === "File" && left.dev === right.dev && left.ino === Option.getOrUndefined(right.ino)
   );
@@ -384,7 +386,7 @@ interface PrivateCopyDescriptor {
   readonly origin: SkillOrigin;
   readonly protected: boolean;
   readonly canonicalPath: string | null;
-  readonly stat: { readonly dev: number; readonly ino: bigint | undefined } | null;
+  readonly stat: FileIdentityStat | null;
   readonly aliases: ReadonlyArray<PrivateCopyAlias>;
   readonly eligibleWinners: ReadonlyArray<PrivateWinnerCandidate>;
 }
@@ -593,6 +595,10 @@ function displayNameForHeldSkill(skill: ServerProviderSkill): string {
 
 function descriptionForHeldSkill(skill: ServerProviderSkill): string | undefined {
   return truncateLabel(skill.shortDescription ?? skill.description ?? "");
+}
+
+function estimateInstancesBytes(instances: ReadonlyArray<SkillInventoryInstanceStatus>): number {
+  return Buffer.byteLength(JSON.stringify(instances), "utf8");
 }
 
 function estimateRowAndDescriptorBytes(
@@ -1105,7 +1111,7 @@ const make = Effect.gen(function* () {
       const sortedDrafts = [...drafts.values()].sort((a, b) => compareAscii(a.copyId, b.copyId));
       const rows: Array<SkillInventoryRow> = [];
       const descriptors = new Map<SkillRowId, PrivateCopyDescriptor>();
-      let retainedBytes = Buffer.byteLength(JSON.stringify(held.instances), "utf8");
+      let retainedBytes = estimateInstancesBytes(held.instances);
 
       for (const draft of sortedDrafts) {
         if (rows.length >= SKILL_INVENTORY_MAX_ROWS_PER_SNAPSHOT) {
@@ -1438,7 +1444,7 @@ const make = Effect.gen(function* () {
       name: string;
       description: string | undefined;
       readonly canonicalPath: string | null;
-      readonly stat: { readonly dev: number; readonly ino: bigint | undefined } | null;
+      readonly stat: FileIdentityStat | null;
       readonly aliasesByKey: Map<string, PrivateCopyAlias>;
       aliasesTruncated: boolean;
       readonly observations: Array<SkillInventoryObservation>;
@@ -1486,7 +1492,7 @@ const make = Effect.gen(function* () {
         let copyId: SkillRowId;
         let identityMode: "canonical" | "lexical" = "lexical";
         let canonicalPath: string | null = null;
-        let fileStat: { readonly dev: number; readonly ino: bigint | undefined } | null = null;
+        let fileStat: FileIdentityStat | null = null;
         let lexicalFilePath = skill.path;
         let provenance = provenanceFromHeldSkill(skill, displayCwd, home, path);
         let protectedByServerState = false;
@@ -1733,7 +1739,7 @@ const make = Effect.gen(function* () {
         const readDirResult = yield* Effect.acquireUseRelease(
           Effect.tryPromise({
             try: () => NodeFSP.opendir(currentDir.dirPath),
-            catch: (cause) => cause,
+            catch: () => new SkillInventoryError({ reason: "io-error" }),
           }),
           (dir) =>
             Effect.tryPromise({
@@ -1757,7 +1763,7 @@ const make = Effect.gen(function* () {
                 names.sort(compareAscii);
                 return { completed: true as const, consumed: count, names };
               },
-              catch: (cause) => cause,
+              catch: () => new SkillInventoryError({ reason: "io-error" }),
             }),
           (dir) => Effect.promise(() => dir.close()).pipe(Effect.ignore),
         ).pipe(Effect.result);
@@ -1912,7 +1918,7 @@ const make = Effect.gen(function* () {
     const sortedDrafts = [...drafts.values()].sort((a, b) => compareAscii(a.copyId, b.copyId));
     const rows: Array<SkillInventoryRow> = [];
     const descriptors = new Map<SkillRowId, PrivateCopyDescriptor>();
-    let retainedBytes = Buffer.byteLength(JSON.stringify(held.instances), "utf8");
+    let retainedBytes = estimateInstancesBytes(held.instances);
 
     for (const draft of sortedDrafts) {
       if (rows.length >= SKILL_INVENTORY_MAX_ROWS_PER_SNAPSHOT) {

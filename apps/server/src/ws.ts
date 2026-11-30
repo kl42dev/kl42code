@@ -4194,8 +4194,12 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
-              Layer.provide(Layer.succeed(ActivePrompts.ActivePrompts, activePrompts)),
-              Layer.provide(Layer.succeed(SkillInventory.SkillInventory, skillInventory)),
+              Layer.provide(
+                Layer.merge(
+                  Layer.succeed(ActivePrompts.ActivePrompts, activePrompts),
+                  Layer.succeed(SkillInventory.SkillInventory, skillInventory),
+                ),
+              ),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(
