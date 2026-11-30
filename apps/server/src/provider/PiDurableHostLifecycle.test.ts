@@ -522,6 +522,58 @@ live("requires a shared independent scope to launch a managed Linux host", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("lets a thread take a settings snapshot while host Stop holds queues", () =>
+  Effect.gen(function* () {
+    const settings = yield* ServerSettingsService;
+    const epoch = "00000000-0000-4000-8000-000000000001";
+    const management = PiDurableProviderManagement.layer.pipe(
+      Layer.provide([
+        Layer.mock(PiDurableHostLifecycle.PiDurableHostLifecycle)({
+          status: () =>
+            Effect.succeed({
+              status: {
+                instanceId,
+                epoch,
+                runtime,
+                offer: PiDurableServer.V1_OFFER,
+                phase: "idle",
+                work: { active: 0, background: 0, parked: 0 },
+                controllerAttached: false,
+              },
+              agreement: {
+                management: 1,
+                data: { state: "incompatible", reason: "no-common-major" },
+              },
+            }),
+          stop: () => Effect.succeed({ state: "stopped", holdQueue: false }),
+        }),
+        Layer.mock(OrchestratorV2)({
+          withProviderQueuesHeld: (_id, stop) =>
+            Effect.gen(function* () {
+              const acquired = yield* Deferred.make<void>();
+              yield* settings
+                .withSettingsSnapshot(() => Deferred.succeed(acquired, undefined))
+                .pipe(Effect.interruptible, Effect.forkChild({ startImmediately: true }));
+              expect(yield* Deferred.isDone(acquired)).toBe(true);
+              return yield* stop;
+            }),
+        }),
+      ]),
+    );
+    const result = yield* Effect.gen(function* () {
+      const service = yield* PiDurableProviderManagement.PiDurableProviderManagement;
+      return yield* service.stop({ instanceId, expectedEpoch: epoch });
+    }).pipe(Effect.provide(management));
+    expect(result.host).toEqual(PiDurableServer.emptyManagedHost());
+  }).pipe(
+    Effect.provide(
+      ServerSettingsService.layerTest({
+        providerInstances: { [instanceId]: { driver: PI_DURABLE_DRIVER, enabled: true } },
+      }),
+    ),
+  ),
+);
+
 live("keeps a pending start queued after Stop without launching another host epoch", () =>
   Effect.gen(function* () {
     const paths = yield* makeTestPaths();

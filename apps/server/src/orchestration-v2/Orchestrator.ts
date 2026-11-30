@@ -1150,6 +1150,21 @@ function mayStartSubagentFollowup(
   );
 }
 
+function busyForIdleCompaction(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+): boolean {
+  return projection.runs.some(
+    (run) =>
+      run.status === "queued" ||
+      isActiveRun(run) ||
+      (run.delegatedCompletion?.disposition === "open" &&
+        run.delegatedCompletion.delivery !== null &&
+        !projection.messages.some(
+          (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
+        )),
+  );
+}
+
 /** Waiting runs only drain post-terminal output; their agent turn is over and still needs a wake. */
 function isLiveRun(run: OrchestrationV2Run): boolean {
   return run.status === "preparing" || run.status === "starting" || run.status === "running";
@@ -9072,19 +9087,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     // The service checked idleness before this command; a run or a delegated result that landed
     // since makes the thread busy, and that turn refreshes the cache anyway.
-    if (
-      command.idleCompaction === "beforeCacheExpires" &&
-      projection.runs.some(
-        (run) =>
-          run.status === "queued" ||
-          isActiveRun(run) ||
-          (run.delegatedCompletion?.disposition === "open" &&
-            run.delegatedCompletion.delivery !== null &&
-            !projection.messages.some(
-              (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
-            )),
-      )
-    ) {
+    if (command.idleCompaction === "beforeCacheExpires" && busyForIdleCompaction(projection)) {
       yield* emit(
         events,
         command,
@@ -18863,10 +18866,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         attachments: command.attachments,
       })
     ) {
+      const timer = command.idleCompaction === "beforeCacheExpires";
       const preview = yield* projectionStore
-        .getThreadRecords(command.threadId, ["providerThreads"])
+        .getThreadRecords(
+          command.threadId,
+          timer ? ["providerThreads", "runs", "messages"] : ["providerThreads"],
+          { messageRoles: ["user"] },
+        )
         .pipe(Effect.option);
-      if (
+      if (Option.isSome(preview) && timer && busyForIdleCompaction(preview.value)) {
+        suppressedTaggedDispatch = true;
+      } else if (
         Option.isSome(preview) &&
         preview.value.thread.archivedAt === null &&
         preview.value.thread.deletedAt === null

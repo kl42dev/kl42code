@@ -1201,6 +1201,33 @@ describe("Claude legacy idle compaction suppression", () => {
       }),
   );
 
+  it.effect("acknowledges a busy timer without taking the settings lock", () =>
+    withClaudeHarness("qa-busy-timer", {}, (harness) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("qa-busy-timer-thread");
+        yield* harness.createThread(threadId);
+        yield* dispatchPrompt(threadId, "qa-busy-timer-seed", "Real prompt", {
+          dispatchMode: "start_immediately",
+        });
+        harness.resetCounts();
+        const ack = yield* dispatchTaggedCompact(
+          threadId,
+          "qa-busy-timer-tag",
+          "beforeCacheExpires",
+          {
+            creationSource: "server",
+            dispatchMode: "start_immediately",
+          },
+        );
+        assert.deepEqual(
+          ack.storedEvents.map(({ event }) => event.type),
+          ["thread.metadata-updated"],
+        );
+        assert.equal(harness.counts().withSettingsSnapshot, 0);
+      }),
+    ),
+  );
+
   it.effect(
     "acknowledges a suppressed tagged onReturn as a no-op without advancing existing runnable queued work",
     () =>
