@@ -345,13 +345,13 @@ contain a valid `t3-package.json`. Re-importing the same revision checks and rep
 Imported revisions are stored in that environment's Library, where every project on it can use
 them. The selection belongs to the project; a checkout's `t3.json` pin replaces it in that checkout.
 
-Select an imported package or individual components, preview the dependency lock and conflicts,
-then save the reviewed selection. Imports retain older revisions and never update a project's
-selection automatically. Remove draft entries and select an older revision to revert, or clear
-and save an empty selection to remove it. Codex, Claude and OMP sessions receive the selection
-when they start; other providers receive none. A thread keeps the selection it started with
-until its provider session restarts, so a change reaches threads started afterwards. Native
-capability observations remain separate.
+Select an imported package or individual components. The review shows selection changes, the
+resulting dependency lock, conflicts, and blocked MCP components before you save. Use the removal
+controls to take a component or package out of the draft, then save the reviewed selection. To
+revert, remove the newer revision and select the older one. Imports retain older revisions and
+never update a project's selection automatically. Codex, Claude and OMP sessions receive the
+selection when they start. A thread keeps that selection until its provider session restarts.
+Other providers receive none of this selection. Native capability observations remain separate.
 
 Reading server directories requires `filesystem.read`. Import also requires `settings.write`;
 changing project selections requires `settings.write`. Paths refer to the selected environment,
@@ -436,12 +436,12 @@ also manage projects and placements and remove published revisions. If you lose 
 while viewing or writing to it, T3 Code clears that view and returns to Private Library without
 repeating the action.
 
-To publish, inspect an imported revision under **Local Library**, choose the destination Library
-space, choose **Review publish**, and confirm the destination and file list. A revision must stay
-within 8 MiB and 2,048 files. To pull a skill's package on web or desktop, choose its
-Personal or team source, open **Review pull**, and check the files and destination environment
-before confirming. In Package tools, you can also pull an earlier revision. The import adds
-the revision for future selection in that environment.
+To publish, inspect an imported revision under **Local Library** and open the review for its
+destination space. Select a team in **WS Connect** before using it as a destination. A revision
+must stay within 8 MiB and 2,048 files. To pull a skill's package on web or desktop, choose its
+Personal or team source and open the review for the destination environment. Check the revision
+and file list before confirming. In **Package tools**, you can also pull an earlier revision.
+The import adds the revision for future selection in that environment.
 
 Under **Local Library**, **Connect registry project** lets you pick the Library space and
 register a checkout as a new logical project or link it to an existing one there. Team project

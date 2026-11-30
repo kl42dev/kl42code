@@ -389,9 +389,11 @@ MCP servers keep their own permissions.
 
 Turn on **Active prompts** in **Settings → Labs** to apply a skill's instructions to every turn.
 On web and desktop, open **Skills** in thread details or run **Open Skills** from the command palette.
-Select a result to inspect the copy and its provider observations. Open **Active prompt pins** to
-pin its key or remove an existing pin. Unpinning keeps the skill file. **Reset to inherited pins**
-restores the defaults, while **Turn pins off** saves an empty list for the selected scope.
+Pin or unpin a skill from its result or its file details. If the same copy has several pin keys,
+choose the key you want to use. **Active prompt pins** shows the scope's configured pins, including
+ones absent from the current inventory, and lets you add a key by name. Unpinning keeps the skill
+file. **Reset to inherited pins** restores the defaults. **Turn pins off** saves an empty override
+for the selected scope.
 
 Use the **Project** or **Environment** view to change defaults. **Settings → Threads → Default
 active prompts → Manage** opens Skills at the selected scope. For a project with several
@@ -400,11 +402,15 @@ for an agent type, such as Claude or oMLX. Turning Active prompts off pauses del
 your configured pins visible. While paused, you can still remove pins or reset an override where
 your connection permits it.
 
-Use **Create new prompt skill** to create a skill for a supported provider in the project or
-your personal folders. To pin it immediately, choose **Pin if the provider discovers this skill**.
-Select an editable skill to change or delete its `SKILL.md`. Built-in and protected copies are
-read-only. When the file changes while you have it open, reopen the result before editing again.
-The source status shows when provider information is held or incomplete.
+Use **Create new prompt skill** to choose a provider and a project or personal location. Check the
+path before creating the file. A personal path can be an estimate when the provider resolves it
+on the server. Choose **Pin if the provider discovers this skill** when offered.
+
+Select a copy to preview its instructions, view the raw `SKILL.md`, or edit it if it is writable.
+From a saved thread, **Open file** opens a copy with a known path in the file viewer. If the file
+changes on disk, **Reload skill file** reads the latest copy while keeping your unsaved text so
+you can compare it before saving. Before deleting, check which pin list will be checked for
+cleanup. The file result records the target and outcome even after you close the details.
 
 In the Thread view, **T3 instructions** shows the read-only instructions for the running session
 or a preview for the next one. On mobile, use the pin button in the thread's top bar to open the
