@@ -309,6 +309,7 @@ const make = Effect.gen(function* () {
           LibraryRevisionNotFoundError: () => Effect.undefined,
           LibraryRevisionCorruptError: () => Effect.undefined,
           LibraryComponentNotFoundError: () => Effect.undefined,
+          LibraryStorageError: () => Effect.undefined,
         }),
       );
     });
@@ -316,47 +317,17 @@ const make = Effect.gen(function* () {
       if (saved.entries.length === 0) {
         return { ...empty, applies: "none", status: "absent" };
       }
-      return yield* resolveDeclared(projectId, saved.entries).pipe(
-        Effect.map((locked): LibraryCheckoutPin => ({
+      const blockedMcp = yield* blockedMcpOf(saved.entries);
+      if (blockedMcp !== undefined) {
+        return {
           ...empty,
           applies: "environment",
-          status: "absent",
-          locked,
-        })),
-        Effect.catchTags({
-          LibrarySelectionConflictError: (error) =>
-            Effect.succeed<LibraryCheckoutPin>({
-              ...empty,
-              applies: "environment",
-              status: "conflict",
-              locked: saved.locked,
-              ...(error.blockedMcp !== undefined && error.blockedMcp.length > 0
-                ? { blockedMcp: error.blockedMcp }
-                : {}),
-            }),
-          LibraryRevisionNotFoundError: () =>
-            Effect.succeed<LibraryCheckoutPin>({
-              ...empty,
-              applies: "environment",
-              status: "unavailable",
-              locked: saved.locked,
-            }),
-          LibraryRevisionCorruptError: () =>
-            Effect.succeed<LibraryCheckoutPin>({
-              ...empty,
-              applies: "environment",
-              status: "unavailable",
-              locked: saved.locked,
-            }),
-          LibraryComponentNotFoundError: () =>
-            Effect.succeed<LibraryCheckoutPin>({
-              ...empty,
-              applies: "environment",
-              status: "unavailable",
-              locked: saved.locked,
-            }),
-        }),
-      );
+          status: "conflict",
+          locked: saved.locked,
+          blockedMcp,
+        };
+      }
+      return { ...empty, applies: "environment", status: "absent", locked: saved.locked };
     }
     if (declared.kind !== "declared") {
       return {

@@ -20,6 +20,7 @@ import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
 import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
+import { LibraryRevisionNotFoundError, LibraryStorageError } from "./libraryErrors.ts";
 import { sha256Digest } from "./libraryRevision.ts";
 
 const testLayer = LibraryCheckoutSelection.layer.pipe(
@@ -875,6 +876,106 @@ describe("LibraryCheckoutSelection", () => {
         ).toMatchObject({
           _tag: "LibrarySelectionConflictError",
           blockedMcp: expectedBlocked,
+        });
+      }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "keeps missing, stale, and absent inspection answers intact when best-effort blocker lookup hits storage or missing-revision errors",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const library = yield* PackageLibrary.PackageLibrary;
+        const { r1, r2, root, worktree } = yield* setup();
+
+        const entries: ReadonlyArray<LibrarySelectionEntry> = [
+          { packageId: PACKAGE_ID, revisionId: r1, componentIds: [REVIEW] },
+        ];
+        const expectedDigest = LibraryCheckoutSelection.selectionDigest(entries);
+        const storageFailure = new LibraryStorageError({
+          operation: "read",
+          path: "/synthetic/revision-record",
+          cause: new Error("synthetic read failure"),
+        });
+
+        const failingResolver = yield* isolatedResolver(fs, {
+          ...library,
+          resolveSelectionEntries: () => Effect.fail(storageFailure),
+        });
+
+        // 1. Missing lock + storage read failure preserves `status: "missing"`, digest, and generation 0.
+        yield* declare(root, entries);
+        expect(
+          yield* failingResolver.inspectCheckout({ projectId: projectA, cwd: root }),
+        ).toMatchObject({
+          applies: "repository",
+          status: "missing",
+          selectionDigest: expectedDigest,
+          lockGeneration: 0,
+        });
+
+        // Lock write and session resolution remain strict and propagate storage errors.
+        expect(
+          yield* failingResolver
+            .writeRepositoryLock({
+              projectId: projectA,
+              cwd: root,
+              expectedGeneration: 0,
+              expectedSelectionDigest: expectedDigest,
+            })
+            .pipe(Effect.flip),
+        ).toMatchObject({ _tag: "LibraryStorageError", operation: "read" });
+
+        // 2. Stale lock + storage read failure preserves `status: "stale"`, lockGeneration, and digest.
+        const staleLock = LibraryCheckoutSelection.makeRepositoryLock({
+          generation: 3,
+          entries: [{ packageId: PACKAGE_ID, revisionId: r2, componentIds: [REVIEW] }],
+          locked: [],
+        });
+        yield* fs.writeFileString(
+          path.join(root, LIBRARY_REPOSITORY_LOCK_FILE),
+          LibraryCheckoutSelection.encodeRepositoryLock(staleLock),
+        );
+        expect(
+          yield* failingResolver.inspectCheckout({ projectId: projectA, cwd: root }),
+        ).toMatchObject({
+          applies: "repository",
+          status: "stale",
+          selectionDigest: expectedDigest,
+          lockGeneration: 3,
+        });
+
+        // 3. No declaration + saved environment selection with a missing revision restores base `absent` + saved lock view.
+        const saved = yield* library.applyProjectSelection({
+          projectId: projectB,
+          entries,
+          expectedGeneration: 0,
+        });
+        const missingRevisionResolver = yield* isolatedResolver(fs, {
+          ...library,
+          resolveSelectionEntries: () =>
+            Effect.fail(
+              new LibraryRevisionNotFoundError({ packageId: PACKAGE_ID, revisionId: r1 }),
+            ),
+        });
+        expect(
+          yield* missingRevisionResolver.inspectCheckout({ projectId: projectB, cwd: worktree }),
+        ).toMatchObject({
+          applies: "environment",
+          status: "absent",
+          locked: saved.locked,
+          environmentGeneration: saved.generation,
+        });
+        // Session resolution still fails strictly on the missing revision.
+        expect(
+          yield* missingRevisionResolver
+            .resolveForSession({ projectId: projectB, cwd: worktree })
+            .pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "LibraryRevisionNotFoundError",
+          packageId: PACKAGE_ID,
+          revisionId: r1,
         });
       }).pipe(Effect.provide(testLayer)),
   );
