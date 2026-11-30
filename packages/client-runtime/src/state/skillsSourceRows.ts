@@ -25,6 +25,7 @@ import type {
   ConnectSkillsSpace,
 } from "./connectRegistry.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
+import type { SkillsCopyIdentity } from "./skillsManagerTypes.ts";
 
 export type Row = {
   readonly view: SkillsRowView;
@@ -34,6 +35,17 @@ export type Row = {
   readonly legacy?: { copy: ActivePromptCatalogCopy; input: ActivePromptReadSkillInput };
   readonly package?: { source: ConnectSkillsScopeRef; packageId: LibraryPackageId };
 };
+export function inventoryCopyIdentity(
+  row: Row,
+  ref: Extract<SkillsRowRef, { kind: "inventory" }>,
+): SkillsCopyIdentity {
+  return {
+    name: row.view.name,
+    provenance: row.inventory?.provenance ?? "held",
+    copyId: ref.copyId,
+    ...(row.legacy?.copy.path && { path: row.legacy.copy.path }),
+  };
+}
 export const makeRow = (
   ref: SkillsRowRef,
   keys: readonly (string | null)[],

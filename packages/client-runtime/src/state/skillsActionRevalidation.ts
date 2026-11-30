@@ -91,7 +91,13 @@ export function revalidateSkillsDetail(
       )
         return identityChanged;
       return current(
-        { ...latest, ...(detail.displayPath && { displayPath: detail.displayPath }) },
+        {
+          ...latest,
+          ...(detail.displayPath && {
+            displayPath: detail.displayPath,
+            copyIdentity: { ...latest.copyIdentity, path: detail.displayPath },
+          }),
+        },
         latest.row,
       );
     });

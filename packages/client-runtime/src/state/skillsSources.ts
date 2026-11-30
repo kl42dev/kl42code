@@ -38,13 +38,41 @@ import {
   type Lane,
   type Row,
 } from "./skillsSourceRows.ts";
-import { skillCapability, type SkillsUnavailable } from "./skillsManagerTypes.ts";
+import {
+  skillCapability,
+  skillsOperationFailures,
+  skillsUnavailableReasons,
+  type SkillsFailure,
+  type SkillsUnavailable,
+} from "./skillsManagerTypes.ts";
 
-export const failure = (e: unknown) => {
+const failureNames: ReadonlySet<string> = new Set([
+  ...skillsOperationFailures,
+  ...skillsUnavailableReasons,
+]);
+const failureAliases = new Map<string, SkillsFailure>([
+  ["not_found", "missing-copy"],
+  ["not_editable", "read-only"],
+  ["already_exists", "already-exists"],
+  ["invalid_name", "invalid-name"],
+  ["missing_workspace", "needs-project"],
+  ["too_large", "too-large"],
+  ["io_error", "io-error"],
+  ["unsupported-driver", "unsupported"],
+  ["settings-unavailable", "unavailable"],
+]);
+function isSkillsFailure(value: string): value is SkillsFailure {
+  return failureNames.has(value);
+}
+export const failure = (e: unknown): SkillsFailure => {
   if (typeof e !== "object" || e === null) return "operation-failed";
+  if ("_tag" in e && e._tag === "EnvironmentAuthorizationError") return "denied";
   for (const key of ["reason", "error", "code"] as const) {
     const value = (e as Partial<Record<typeof key, unknown>>)[key];
-    if (typeof value === "string") return value;
+    if (typeof value !== "string") continue;
+    const alias = failureAliases.get(value);
+    if (alias) return alias;
+    if (isSkillsFailure(value)) return value;
   }
   return "operation-failed";
 };
@@ -572,7 +600,7 @@ export function createSkillsSources(
       const scope = scopeReason(ref.source);
       if (scope) return scope;
       if (l.heads.get(ref.packageId)?.revisionId !== ref.revisionId) return "no-more";
-      if (l.tail.length || overflowed(id)) return "no-more";
+      if (l.tail.length || overflowed(id)) return "window-full";
     } else {
       if (overflowed(id) || l.tail.length) return null;
       if (!hasMore(l)) return "no-more";
@@ -853,15 +881,6 @@ export function createSkillsSources(
         teams: (shared?.spaces ?? []).map((s): SkillsManagerSnapshot["teams"][number] => {
           const { ref, displayName, role, status, stale } = s;
           const selected = ref.scope === "private" || teams.includes(ref.scope);
-          const actionUnavailable = !selected
-            ? "unselected"
-            : stale
-              ? "stale"
-              : status === "denied"
-                ? "denied"
-                : !lanes.has(ref.scope) || !ready(s) || role === null
-                  ? "unavailable"
-                  : null;
           return {
             ref,
             displayName,
@@ -869,11 +888,10 @@ export function createSkillsSources(
             status,
             stale,
             selected,
-            actionUnavailable,
             select: skillCapability(
               surfaceReason() ??
                 connectReason() ??
-                (ref.scope === "private" ? "unavailable" : null),
+                (ref.scope === "private" ? "not-applicable" : null),
             ),
             tools: skillCapability(surfaceReason() ?? scopeReason(ref)),
             publish: skillCapability("needs-detail"),

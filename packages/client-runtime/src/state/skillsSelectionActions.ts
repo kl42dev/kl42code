@@ -70,9 +70,9 @@ export function createSkillsSelectionActions({
     blocked() ??
     (!p
       ? "needs-detail"
-      : !p.selection
+      : !read().launch.project
         ? "needs-project"
-        : auth.allows("previewSelection")
+        : p.selection && auth.allows("previewSelection")
           ? null
           : "denied");
   function edits(p: Detail<"local"> | null) {
@@ -84,7 +84,7 @@ export function createSkillsSelectionActions({
       (component != null && draft.kind === "components" && draft.ids.includes(component));
     return {
       component: skillCapability(
-        reason ?? (!component ? "unavailable" : contains ? "already-selected" : null),
+        reason ?? (!component ? "not-applicable" : contains ? "already-selected" : null),
       ),
       whole: skillCapability(reason ?? (draft.kind === "whole" ? "already-selected" : null)),
       "remove-component": skillCapability(
@@ -93,9 +93,9 @@ export function createSkillsSelectionActions({
           contains &&
           (draft.kind !== "whole" || p?.revision.components.some(({ id }) => id === component))
             ? null
-            : "unavailable"),
+            : "not-selected"),
       ),
-      "remove-package": skillCapability(reason ?? (draft.kind === "none" ? "unavailable" : null)),
+      "remove-package": skillCapability(reason ?? (draft.kind === "none" ? "not-selected" : null)),
       commit: skillCapability(
         blocked() ??
           (!p?.review

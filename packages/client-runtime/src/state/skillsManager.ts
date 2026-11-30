@@ -47,7 +47,7 @@ import { createSkillsActions } from "./skillsActions.ts";
 import { sameSkillsTarget } from "./skillsActionPanel.ts";
 import { configuredPins } from "./skillsPinEdits.ts";
 import { createSkillsSources } from "./skillsSources.ts";
-import { reuseProjectedArray } from "./skillsSourceRows.ts";
+import { inventoryCopyIdentity, reuseProjectedArray } from "./skillsSourceRows.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
 
 import {
@@ -332,7 +332,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
   }
   function groupReason() {
     if (!view.visible) return view.suspended ? "suspended" : "hidden";
-    return view.context.draftProjectId && view.launch.choices.length > 1 ? null : "unavailable";
+    return view.context.draftProjectId && view.launch.choices.length > 1 ? null : "not-applicable";
   }
   function onAuthorityChanged() {
     actions.sourceChanged();
@@ -382,7 +382,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     const rendered =
       frozen?.rows ??
       reuseProjectedArray(rawRows, previous?.rows, (entry) => {
-        const { view: row, legacy, inventory, package: parent } = entry;
+        const { view: row, package: parent } = entry;
         const prior = rowViews.get(row);
         const options = row.ref.kind === "inventory" ? rowPin(entry, prior?.pins) : undefined;
         const source =
@@ -410,9 +410,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
           ...(options?.length === 1 && { pin: options[0]! }),
           ...(options && options.length > 1 && { pinChoices: options }),
           ...(row.ref.kind === "inventory" && {
-            copyLabel:
-              legacy?.copy.path ??
-              `${row.name} · ${inventory?.provenance ?? "held"} · ${row.ref.copyId}`,
+            copyIdentity: inventoryCopyIdentity(entry, row.ref),
           }),
         };
         rowViews.set(row, { value: result, pins: options });
@@ -447,10 +445,10 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         ...controls,
         createSkill: create,
         changeContext: skillCapability(),
-        show: skillCapability(view.visible || view.suspended ? "unavailable" : null),
+        show: skillCapability(view.visible || view.suspended ? "already-visible" : null),
         hide: skillCapability(view.visible || view.suspended ? null : "hidden"),
         suspend: surface,
-        resume: skillCapability(view.suspended ? null : "unavailable"),
+        resume: skillCapability(view.suspended ? null : "not-suspended"),
         refresh: surface,
         revalidate: surface,
         search: skillCapability(view.suspended ? "suspended" : null),
@@ -459,9 +457,11 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         setLocalPackageFilter: skillCapability(
           inactive ?? (launch.inventoryTarget ? null : "unavailable"),
         ),
-        backToFirstResults: skillCapability(inactive ?? (sourceState.window ? null : "no-more")),
+        backToFirstResults: skillCapability(
+          inactive ?? (sourceState.window ? null : "no-earlier-results"),
+        ),
         returnToGroup: skillCapability(groupReason()),
-        dismissFileReceipt: skillCapability(fileReceipt ? null : "unavailable"),
+        dismissFileReceipt: skillCapability(fileReceipt ? null : "no-receipt"),
       }),
       pinEditors: reuseUnchanged(previous?.pinEditors, pinEditors),
       pinEdits: reuseUnchanged(previous?.pinEdits, pinEdits),

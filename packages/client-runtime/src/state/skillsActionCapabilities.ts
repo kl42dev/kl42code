@@ -71,7 +71,7 @@ export function skillActionCapabilities({
     (!read().launch.project
       ? "needs-project"
       : registered && toolsTarget()?.kind !== "local"
-        ? "unavailable"
+        ? "not-applicable"
         : registered
           ? auth.checkoutPinReason(checkoutInput(read().launch, true))
           : null);
@@ -89,14 +89,12 @@ export function skillActionCapabilities({
   function lockReason(p: SkillsDetail | null): SkillsUnavailable | null {
     if (blocked()) return blocked();
     if (p?.kind !== "checkout") return "needs-detail";
-    if (
-      toolsTarget()?.kind !== "local" ||
-      !p.registered ||
-      !checkoutLockAction(p.pin) ||
-      p.pin?.lockGeneration == null ||
-      !p.pin.selectionDigest
-    )
-      return "read-only";
+    if (!p.registered) return "read-only";
+    if (toolsTarget()?.kind !== "local") return "not-applicable";
+    if (p.pinUnavailableReason) return p.pinUnavailableReason;
+    if (p.pin?.status === "valid") return "lock-current";
+    if (p.pin?.lockGeneration == null || !p.pin.selectionDigest) return "lock-needs-inspection";
+    if (!checkoutLockAction(p.pin)) return "lock-unwritable";
     return auth.allows("writeCheckoutLock") ? null : "denied";
   }
   const historyReason = (first = false): SkillsUnavailable | null => {

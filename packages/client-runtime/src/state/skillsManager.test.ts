@@ -1229,8 +1229,8 @@ it("explains why stale and unselected Connect spaces cannot run actions", () => 
   h.adapter.setTab("connect");
   h.open();
   expect(h.adapter.getSnapshot().teams).toMatchObject([
-    { selected: true, stale: true, actionUnavailable: "stale" },
-    { selected: false, stale: false, actionUnavailable: "unselected" },
+    { selected: true, stale: true, tools: { enabled: false, reason: "stale" } },
+    { selected: false, stale: false, tools: { enabled: false, reason: "unselected" } },
   ]);
   h.adapter.openPackageTools(undefined, personal.ref);
   h.adapter.openPackageTools(undefined, named.ref);
@@ -1238,7 +1238,7 @@ it("explains why stale and unselected Connect spaces cannot run actions", () => 
   h.adapter.setTeamScopes([team]);
   expect(h.adapter.getSnapshot().teams[1]).toMatchObject({
     selected: true,
-    actionUnavailable: null,
+    tools: { enabled: true, reason: null },
   });
   h.adapter.openPackageTools(undefined, named.ref);
   expect(h.adapter.getSnapshot().detail).toMatchObject({

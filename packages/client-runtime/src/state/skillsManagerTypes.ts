@@ -23,7 +23,11 @@ import type {
   LibrarySelectionEntry,
   LibrarySelectionPreview,
 } from "@t3tools/contracts/library";
-import type { LibraryCheckoutPin, LibraryRevisionView } from "@t3tools/contracts/libraryRpc";
+import type {
+  LibraryCheckoutPin,
+  LibraryRevisionView,
+  LibrarySkillSummaryPage,
+} from "@t3tools/contracts/libraryRpc";
 import type {
   resolveSkillsPins,
   SkillsLaunchContext,
@@ -53,10 +57,15 @@ export type PinScope = "thread" | "project" | "environment" | "driver";
 
 export type SkillsDetail =
   | { readonly kind: "loading" }
-  | { readonly kind: "error"; readonly reason: string; readonly operation: SkillsDetailOperation }
+  | {
+      readonly kind: "error";
+      readonly reason: SkillsFailure;
+      readonly operation: SkillsDetailOperation;
+    }
   | {
       readonly kind: "inventory";
       readonly row: SkillsRowView;
+      readonly copyIdentity: SkillsCopyIdentity;
       readonly content: string | null;
       readonly status: SkillReadFileResult["status"] | "held";
       readonly truncated: boolean;
@@ -113,7 +122,7 @@ export type SkillsDetail =
       readonly target: SkillsPackageTarget;
       readonly revisions: readonly ConnectRegistryRevisionSummary[];
       readonly nextCursor: string | null;
-      readonly error: string | null;
+      readonly error: SkillsFailure | null;
       readonly actions: readonly ConnectSkillsActionRef[];
       readonly remoteActions?: readonly SkillsConnectActions[];
     }
@@ -151,8 +160,12 @@ export type SkillsDetailOperation =
       readonly ref: LocalRef;
       readonly destination: ConnectSkillsScopeRef;
     };
+export type SkillsSourceProgressReason =
+  | SkillsFailure
+  | SkillInventoryPage["coverage"]
+  | LibrarySkillSummaryPage["status"];
 export type SkillsSourceProgress = {
-  readonly reason: string | null;
+  readonly reason: SkillsSourceProgressReason | null;
   readonly mode: "held" | "skills" | "packages";
   readonly inventory?: Pick<
     SkillInventoryPage,
@@ -161,44 +174,81 @@ export type SkillsSourceProgress = {
 };
 export type SkillsResult<A = void> =
   | { readonly ok: true; readonly value: A }
-  | { readonly ok: false; readonly error: string };
+  | { readonly ok: false; readonly error: SkillsFailure };
 
-export type SkillsUnavailable =
-  | "busy"
-  | "hidden"
-  | "suspended"
-  | "checking"
-  | "stale"
-  | "unavailable"
-  | "unsupported"
-  | "denied"
-  | "inactive-lane"
-  | "no-more"
-  | "signed-out"
-  | "no-public-config"
-  | "unselected"
-  | "needs-project"
-  | "needs-pin-scope"
-  | "no-providers"
-  | "driver-mismatch"
-  | "needs-thread"
-  | "needs-detail"
-  | "needs-choice"
-  | "read-only"
-  | "paused-add"
-  | "policy-locked"
-  | "pin-limit"
-  | "invalid-pins"
-  | "reduce-pins"
-  | "no-pins"
-  | "already-inherited"
-  | "catalog-pending"
-  | "catalog-failed"
-  | "missing-copy"
-  | "no-review"
-  | "blocked-selection"
-  | "too-large"
-  | "already-selected";
+export const skillsUnavailableReasons = [
+  "busy",
+  "hidden",
+  "suspended",
+  "checking",
+  "stale",
+  "unavailable",
+  "unsupported",
+  "denied",
+  "inactive-lane",
+  "no-more",
+  "signed-out",
+  "no-public-config",
+  "unselected",
+  "needs-project",
+  "needs-pin-scope",
+  "no-providers",
+  "driver-mismatch",
+  "needs-thread",
+  "needs-detail",
+  "needs-choice",
+  "read-only",
+  "paused-add",
+  "policy-locked",
+  "pin-limit",
+  "invalid-pins",
+  "reduce-pins",
+  "no-pins",
+  "already-inherited",
+  "catalog-pending",
+  "catalog-failed",
+  "missing-copy",
+  "no-review",
+  "blocked-selection",
+  "too-large",
+  "already-selected",
+  "not-applicable",
+  "already-visible",
+  "not-suspended",
+  "no-receipt",
+  "no-earlier-results",
+  "window-full",
+  "lock-current",
+  "lock-needs-inspection",
+  "lock-unwritable",
+  "not-selected",
+] as const;
+export type SkillsUnavailable = (typeof skillsUnavailableReasons)[number];
+
+export const skillsOperationFailures = [
+  "operation-failed",
+  "target-changed",
+  "offline",
+  "incompatible",
+  "cursor-invalid",
+  "cursor-expired",
+  "snapshot-changed",
+  "revision-gone",
+  "cancelled",
+  "destination-denied",
+  "target-unavailable",
+  "project-unavailable",
+  "revision-unavailable",
+  "checkout-unavailable",
+  "source-changed",
+  "selection-stale",
+  "lock-changed",
+  "io-error",
+  "conflict",
+  "already-exists",
+  "invalid-name",
+] as const;
+export type SkillsFailure = SkillsUnavailable | (typeof skillsOperationFailures)[number];
 
 export type SkillsCapability =
   | { readonly enabled: true; readonly reason: null }
@@ -253,8 +303,15 @@ export interface SkillsInventoryPin {
   readonly toggle: SkillsCapability;
 }
 
+export interface SkillsCopyIdentity {
+  readonly name: string;
+  readonly provenance: SkillInventoryRow["provenance"];
+  readonly copyId: string;
+  readonly path?: string;
+}
+
 export interface SkillsManagerRow extends SkillsRowView {
-  readonly copyLabel?: string;
+  readonly copyIdentity?: SkillsCopyIdentity;
   readonly pin?: SkillsInventoryPin;
   readonly pinChoices?: readonly SkillsInventoryPin[];
   readonly open: SkillsCapability;
@@ -321,25 +378,27 @@ export type SkillsControlName =
   | "previewSelection"
   | "setPins";
 
-type DeletedPin =
+export type SkillsDeletedPin =
   | { readonly kind: "removed" | "not-pinned" | "kept-copy" | "kept-unknown" | "kept-not-deleted" }
-  | { readonly kind: "failed"; readonly reason: string };
-type CreatedPin =
+  | { readonly kind: "failed"; readonly reason: SkillsFailure };
+export type SkillsCreationPinSkipReason = SkillsUnavailable | "not-requested" | "not-discovered";
+export type SkillsCreatedPin =
   | { readonly kind: "pinned" }
-  | { readonly kind: "failed" | "not-attempted"; readonly reason: string };
+  | { readonly kind: "failed"; readonly reason: SkillsFailure }
+  | { readonly kind: "not-attempted"; readonly reason: SkillsCreationPinSkipReason };
 export type SkillsFileReceipt = (
   | { readonly kind: "saved" }
   | { readonly kind: "conflict"; readonly operation: "save" | "delete" }
   | {
       readonly kind: "failed";
       readonly operation: "create" | "save" | "delete";
-      readonly reason: string;
+      readonly reason: SkillsFailure;
     }
-  | { readonly kind: "deleted" | "not-deleted"; readonly pin: DeletedPin }
+  | { readonly kind: "deleted" | "not-deleted"; readonly pin: SkillsDeletedPin }
   | {
       readonly kind: "created";
       readonly discovered: boolean;
-      readonly pin: CreatedPin;
+      readonly pin: SkillsCreatedPin;
     }
 ) & { readonly target: SkillsTargetId; readonly name: string; readonly targetLabel: string };
 
@@ -377,7 +436,6 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
     "ref" | "displayName" | "role" | "status" | "stale"
   > & {
     readonly selected: boolean;
-    readonly actionUnavailable: "unselected" | "stale" | "denied" | "unavailable" | null;
     readonly select: SkillsCapability;
     readonly tools: SkillsCapability;
     readonly publish: SkillsCapability;
@@ -458,12 +516,12 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
       readonly name: string;
       readonly discovered: boolean;
       readonly pinned: boolean;
-      readonly pinError?: string;
+      readonly pinError?: SkillsFailure;
     }>
   >;
   saveFile(content: string, target: SkillsTargetId): Promise<SkillsResult>;
   deleteFile(): Promise<
-    SkillsResult<ActivePromptDeleteSkillResult & { readonly pinError?: string }>
+    SkillsResult<ActivePromptDeleteSkillResult & { readonly pinError?: SkillsFailure }>
   >;
   rereadFile(): Promise<SkillsResult>;
   dismissFileReceipt(): void;

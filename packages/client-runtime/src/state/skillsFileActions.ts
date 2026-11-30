@@ -7,6 +7,7 @@ import { transitionSkillsPanel, type ActionPanel, type Detail } from "./skillsAc
 import type { SkillsActionRun } from "./skillsActions.ts";
 import type { SkillsAuthority } from "./skillsAuthority.ts";
 import { failure, invalidCursor, type SkillsSources } from "./skillsSources.ts";
+import { inventoryCopyIdentity } from "./skillsSourceRows.ts";
 import type { SkillsView } from "./skillsManager.ts";
 import { configuredPins, pinTarget, type createSkillsPinEdits } from "./skillsPinEdits.ts";
 import {
@@ -104,6 +105,7 @@ export function createSkillsFileActions({
     const base = {
       kind: "inventory",
       row: row.view,
+      copyIdentity: inventoryCopyIdentity(row, ref),
       content: null,
       truncated: false,
       binding: null,
@@ -133,7 +135,11 @@ export function createSkillsFileActions({
           : null;
       return {
         ...base,
-        ...(found && value.filePath && { displayPath: value.filePath }),
+        ...(found &&
+          value.filePath && {
+            displayPath: value.filePath,
+            copyIdentity: { ...base.copyIdentity, path: value.filePath },
+          }),
         status: found ? "found" : (value.unavailableReason ?? "missing"),
         content: found ? value.rawContent : null,
         truncated: value.truncated,
@@ -175,7 +181,7 @@ export function createSkillsFileActions({
 
   function recovery(value: Detail<"inventory">) {
     if (panel()?.state.kind !== "stale" || value.row.ref.kind !== "inventory")
-      return { reason: "unavailable" } as const;
+      return { reason: "not-applicable" } as const;
     if (read().suspended) return { reason: "suspended" } as const;
     if (!read().visible) return { reason: "hidden" } as const;
     if (blocked() === "busy") return { reason: "busy" } as const;
@@ -230,7 +236,7 @@ export function createSkillsFileActions({
         }
         if (read().context !== context || identity !== targetId() || s.aborted) {
           pin = { kind: "failed", reason: "stale" };
-          return { ...value, pinError: "stale" };
+          return { ...value, pinError: "stale" as const };
         }
         const names = configuredPins(pins.current() ?? scope);
         if (names.some((name) => samePin(name, created.name))) {
@@ -284,6 +290,7 @@ export function createSkillsFileActions({
             ...value,
             content,
             displayPath: saved.filePath,
+            copyIdentity: { ...value.copyIdentity, path: saved.filePath },
             binding: { ...binding, revision: saved.revision },
           };
       });

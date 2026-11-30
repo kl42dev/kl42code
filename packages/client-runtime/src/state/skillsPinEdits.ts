@@ -107,7 +107,7 @@ export function createSkillsPinEdits(
         ),
         turnOff: skillCapability(
           p.scope === "environment"
-            ? "unavailable"
+            ? "not-applicable"
             : locked
               ? "policy-locked"
               : p.stored?.length === 0
@@ -116,14 +116,14 @@ export function createSkillsPinEdits(
         ),
         reset: skillCapability(
           p.scope === "environment"
-            ? "unavailable"
+            ? "not-applicable"
             : p.stored === null
               ? "already-inherited"
               : null,
         ),
         clear: skillCapability(
           p.scope !== "environment"
-            ? "unavailable"
+            ? "not-applicable"
             : locked
               ? "policy-locked"
               : pinned
