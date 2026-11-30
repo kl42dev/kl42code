@@ -2101,7 +2101,13 @@ const layerBase: Layer.Layer<
                     event.payload;
                   committedThreadPolicyOwners.set(
                     event.threadId,
-                    deletedAt === null ? { projectId, contextPolicy, contextPolicyRevision } : null,
+                    deletedAt === null
+                      ? {
+                          projectId,
+                          ...(contextPolicy === undefined ? {} : { contextPolicy }),
+                          ...(contextPolicyRevision === undefined ? {} : { contextPolicyRevision }),
+                        }
+                      : null,
                   );
                 }
               }
