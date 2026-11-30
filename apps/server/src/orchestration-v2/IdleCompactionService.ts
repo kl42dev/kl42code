@@ -2,6 +2,7 @@ import {
   CommandId,
   IDLE_COMPACTION_TEXT,
   MessageId,
+  ProviderDriverKind,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   type RunId,
@@ -11,13 +12,18 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { isClaudeLegacyIdleCompactionSuppressed } from "./EffectiveContextPolicy.ts";
 import { idleCompactionWindow } from "./IdleCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+
+const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
 
 /**
  * Beta: when a run completes on a Claude instance set to compact before the
@@ -29,6 +35,9 @@ export const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const providerSessions = yield* Effect.serviceOption(
+    ProviderSessionManager.ProviderSessionManagerV2,
+  );
 
   const compactWhenDue = Effect.fn("IdleCompactionService.compactWhenDue")(
     function* (threadId: ThreadId, completedRunId: RunId) {
@@ -47,7 +56,13 @@ export const make = Effect.gen(function* () {
             current,
             thread.projectId,
             thread.providerInstanceId,
-          )
+          ) ||
+          (yield* isClaudeLegacyIdleCompactionSuppressed({
+            driver: CLAUDE_DRIVER,
+            thread,
+            modelSelection: thread.modelSelection,
+            settings: current,
+          }))
         )
           return;
         const activeProviderThreadIds =
@@ -78,6 +93,20 @@ export const make = Effect.gen(function* () {
             contextTransferStatuses: ["pending"],
           },
         );
+        const activeProviderThread = records.providerThreads.find(
+          (candidate) => candidate.id === records.thread.activeProviderThreadId,
+        );
+        const latestUsageWindow = records.providerTurns
+          .filter(
+            (turn) =>
+              activeProviderThread !== undefined &&
+              turn.providerThreadId === activeProviderThread.id &&
+              turn.tokenUsage !== undefined,
+          )
+          .toSorted(
+            (left, right) =>
+              Date.parse(right.tokenUsage!.updatedAt) - Date.parse(left.tokenUsage!.updatedAt),
+          )[0]?.tokenUsage?.maxTokens;
         if (
           resolveIdleCompaction(current, records.thread.providerInstanceId) !==
             "beforeCacheExpires" ||
@@ -85,7 +114,16 @@ export const make = Effect.gen(function* () {
             current,
             records.thread.projectId,
             records.thread.providerInstanceId,
-          )
+          ) ||
+          (yield* isClaudeLegacyIdleCompactionSuppressed({
+            driver: activeProviderThread?.driver ?? CLAUDE_DRIVER,
+            thread: records.thread,
+            modelSelection: records.thread.modelSelection,
+            settings: current,
+            providerThread: activeProviderThread,
+            observedWindowTokens: latestUsageWindow,
+            providerSessions: Option.getOrUndefined(providerSessions),
+          }))
         )
           return;
         const latestRun = records.runs
