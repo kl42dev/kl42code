@@ -74,6 +74,7 @@ import * as ThreadInstructions from "./ThreadInstructions.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
 import { layerExactTaskStopIssuer } from "./ThreadTaskProviderStopIssuer.ts";
+import * as RemoteComposerStopWorker from "./RemoteComposerStopWorker.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -504,6 +505,17 @@ const layerCore = Layer.mergeAll(
 );
 
 export const layer = layerThreadTaskStopServiceBase.pipe(Layer.provideMerge(layerCore));
+
+export const layerComposerStopWorker = RemoteComposerStopWorker.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerOrchestratorProvided,
+      ThreadTaskStopStore.layer,
+      AuthSessions.layer,
+      TeamHostEnrollments.layer,
+    ),
+  ),
+);
 
 export const layerProduction = Layer.mergeAll(
   ThreadContextFiles.layer.pipe(

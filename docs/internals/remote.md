@@ -156,13 +156,35 @@ wakes the same way. Open remote tasks are followed again at startup, which is
 also what keeps restart recovery from treating them as abandoned provider work.
 
 The private [composer Stop receiver](../../apps/server/src/peer/PeerComposerStopReceiver.ts)
-can remove the exact captured queue entry or cancel its first unclaimed
-provider start. The production gate is closed. The route verifies the live peer
-grant and matches the original linked parent and child. Local admission evidence
-stays in the event log and the writer checks it before cancellation. A confirmed
-outcome and its same-session receipt commit together. The receipt can be replayed
-for seven days under live read authority. Its durable key stays reserved after
-that window.
+cancels one captured queue entry or unclaimed first provider start under the
+child dispatch lock and the SQLite writer. It verifies the live peer grant and
+matches the original linked parent and child. Local admission evidence proves
+the captured run stayed within its first admission. The receipt and cancellation
+commit together. The receipt key stays bound to the receiving link session
+across replay, including after child deletion. Its presentation expires after
+seven days. The link bearer keeps its original expiration on both routes.
+
+[`RemoteComposerStopService`](../../apps/server/src/orchestration-v2/RemoteComposerStopService.ts)
+handles the direct, authenticated Stop for a parent whose unfinished work consists
+of remote tasks. The window is 20 seconds for all captured targets. The sender
+records issue intent before contacting the resolved peer and may read the
+receipt once under the same grant if the reply is lost. Confirmed cancellation
+disposes the task's parent completion delivery. Other outcomes leave normal
+completion delivery available. The parent lock orders that disposal with the
+follower's terminal report. The worker releases both the lock and the writer
+before sending.
+
+The feedback stream exposes one command to its originating session and
+rechecks the live grant on each wake. Trusted Team Host operators get a coarse
+result for their original monotonic lease. The managed policy is fixed for
+the life of a server process. Applying a new policy via restart closes those
+streams and reconciles pending sender rows before admission resumes.
+
+`T3CODE_REMOTE_COMPOSER_STOP` defaults to off. A ready, enabled server advertises
+remote Stop in opt-in config snapshots and the private peer metadata probe.
+Before rolling back to a server without this sender, close the gates and let
+the current runtime drain and settle its v3 sender rows. Verify that every
+`composer.stop.send.v3` target has phase `settled`.
 
 The link is routing, not isolation: an agent the link starts runs as the
 receiving environment's user. **A full-access link is therefore not fenced**:

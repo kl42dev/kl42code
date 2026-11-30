@@ -1,3 +1,4 @@
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -26,6 +27,10 @@ import packageJson from "../package.json" with { type: "json" };
 declare const __T3CODE_TELEMETRY_CHANNEL__: ReleaseChannel | undefined;
 export const telemetryChannel: ReleaseChannel =
   typeof __T3CODE_TELEMETRY_CHANNEL__ === "undefined" ? "dev" : __T3CODE_TELEMETRY_CHANNEL__;
+
+export const remoteComposerStopEnabled = Config.Boolean("T3CODE_REMOTE_COMPOSER_STOP").pipe(
+  Config.withDefault(false),
+);
 
 export const DEFAULT_PORT = 3773;
 

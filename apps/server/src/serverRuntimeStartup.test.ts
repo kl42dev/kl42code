@@ -15,6 +15,7 @@ import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -138,6 +139,15 @@ it.effect.each([
           }),
       }),
       Layer.mock(Orchestrator.OrchestratorV2)({ recoverDelegatedTasks: Effect.void }),
+      Layer.succeed(ServerEnvironment.PeerComposerStopGate, {
+        enabled: Effect.succeed(true),
+        close: () => {
+          shutdownOrder.push("close composer admission");
+        },
+        drain: Effect.sync(() => {
+          shutdownOrder.push("drain composer exchanges");
+        }),
+      }),
       Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
         ...noExactWork,
         shutdown: Effect.sync(() => {
@@ -283,7 +293,14 @@ it.effect.each([
       Effect.provide(ServerRuntimeStartup.layerWithOptions().pipe(Layer.provide(dependencies))),
       Effect.provideService(ServerActivation, Effect.never),
     );
-    assert.deepEqual(shutdownOrder, ["close", "retire", "drain", "reconcile"]);
+    assert.deepEqual(shutdownOrder, [
+      "close composer admission",
+      "close",
+      "drain composer exchanges",
+      "retire",
+      "drain",
+      "reconcile",
+    ]);
   }),
 );
 
@@ -406,5 +423,30 @@ it.effect("automatic pull only updates enabled, behind, clean default-branch che
       { ...overrides({ "/opted-out": false }), defaultAutoPull: true },
     ).pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, git));
     assert.deepStrictEqual(pulled, ["/inherited"]);
+  }),
+);
+
+it.effect("keeps composer Stop disabled by default and drains admitted work after closing", () =>
+  Effect.gen(function* () {
+    const makeGate = (values: Record<string, boolean>) =>
+      ServerEnvironment.PeerComposerStopGate.pipe(
+        Effect.provide(
+          ServerEnvironment.layerPeerComposerStopGate.pipe(
+            Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(values))),
+          ),
+        ),
+      );
+    assert.isFalse(yield* (yield* makeGate({})).enabled);
+    const gate = yield* makeGate({ T3CODE_REMOTE_COMPOSER_STOP: true });
+    const releaseSender = gate.enter?.();
+    const releaseReceiver = gate.enter?.();
+    assert(releaseSender && releaseReceiver && gate.drain);
+    gate.close?.();
+    assert.isUndefined(gate.enter?.());
+    const drain = yield* Effect.forkScoped(gate.drain, { startImmediately: true });
+    releaseSender();
+    assert.isUndefined(drain.pollUnsafe());
+    releaseReceiver();
+    yield* Fiber.join(drain);
   }),
 );

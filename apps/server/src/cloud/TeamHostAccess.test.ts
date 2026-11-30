@@ -1548,6 +1548,11 @@ it("propagates Team Host profile into config and welcome/ready lifecycle capabil
   assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
   assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
   assert.isTrue(operatorConfig.environment.capabilities.remoteComposerStopReadV1);
+  assert.equal(
+    operatorConfig.environment.capabilities.threadStop,
+    wp1bOperator.environment.capabilities.threadStop,
+  );
+  assert.deepEqual(viewerConfig, wp1bViewer);
   assert.isUndefined(operatorConfig.environment.capabilities.libraryMcpAuthorV1);
 
   for (const event of [

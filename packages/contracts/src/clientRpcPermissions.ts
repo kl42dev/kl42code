@@ -56,6 +56,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.skillsReadFile]: AuthOrchestrationReadScope,
   [WS_METHODS.activePromptsGetProjectHarnessPins]: AuthSettingsWriteScope,
   [WS_METHODS.activePromptsSetProjectHarnessPins]: AuthSettingsWriteScope,
+  [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: AuthOrchestrationOperateScope,
+  [ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.readThreadTools]: AuthOrchestrationReadScope,
   [WS_METHODS.threadInstructionsRead]: AuthOrchestrationReadScope,
   [WS_METHODS.threadContextFilesList]: AuthOrchestrationReadScope,

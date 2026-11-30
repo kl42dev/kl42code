@@ -2125,3 +2125,81 @@ describe("project harness pin RPC authorization and Team Host exclusion", () => 
     expect(operatorConfig.environment.capabilities.projectDriverPromptPins).toBeUndefined();
   });
 });
+
+it.effect.each([
+  { profile: undefined, scopes: [AuthOrchestrationReadScope], active: true, allowed: false },
+  { profile: undefined, scopes: [AuthOrchestrationOperateScope], active: true, allowed: true },
+  { profile: "viewer", scopes: [AuthOrchestrationOperateScope], active: true, allowed: false },
+  {
+    profile: "trusted-operator",
+    scopes: [AuthOrchestrationOperateScope],
+    active: false,
+    allowed: false,
+  },
+  {
+    profile: "trusted-operator",
+    scopes: [AuthOrchestrationOperateScope],
+    active: true,
+    allowed: true,
+  },
+] as const)(
+  "guards composer Stop and its reader for $profile active=$active",
+  ({ profile, scopes, active, allowed }) =>
+    Effect.gen(function* () {
+      const dispatch = ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop;
+      const subscribe = ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (
+            tag,
+          ): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof dispatch | typeof subscribe> =>
+            tag !== dispatch && tag !== subscribe,
+        ),
+      );
+      let calls = 0;
+      const input = {
+        threadId: ThreadId.make("composer-parent"),
+        commandId: CommandId.make("guarded-press"),
+      };
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(dispatch, () =>
+              Effect.sync(() => {
+                calls += 1;
+                return { sequence: 1 };
+              }),
+            ),
+            group.toLayerHandler(subscribe, () =>
+              Stream.fromEffect(
+                Effect.sync(() => {
+                  calls += 1;
+                  return {
+                    ...input,
+                    version: 1,
+                    settled: true,
+                    audience: "trusted-operator",
+                    presentationState: "confirmed",
+                  } as const;
+                }),
+              ),
+            ),
+            RpcAuthorization.layer(
+              scopes,
+              undefined,
+              profile === undefined ? undefined : { profile, isActive: Effect.succeed(active) },
+            ),
+          ),
+        ),
+      );
+      const pressed = yield* client[dispatch]({
+        ...input,
+        type: "thread.stop",
+        remoteStopMode: "guarded",
+      }).pipe(Effect.result);
+      const read = yield* client[subscribe](input).pipe(Stream.runCollect, Effect.result);
+      expect(pressed._tag).toBe(allowed ? "Success" : "Failure");
+      expect(read._tag).toBe(allowed ? "Success" : "Failure");
+      expect(calls).toBe(allowed ? 2 : 0);
+    }),
+);

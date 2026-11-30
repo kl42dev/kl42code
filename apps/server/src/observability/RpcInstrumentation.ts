@@ -42,6 +42,8 @@ const RPC_AGGREGATES = {
   [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: "orchestrationV2",
   [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: "orchestrationV2",
   [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: "orchestrationV2",
+  [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: "orchestrationV2",
+  [ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop]: "orchestrationV2",
   [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: "orchestrationV2",
   [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: "orchestrationV2",
   [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: "orchestrationV2",

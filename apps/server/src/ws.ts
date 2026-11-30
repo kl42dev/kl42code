@@ -298,6 +298,7 @@ import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as ThreadContextFiles from "./orchestration-v2/ThreadContextFiles.ts";
 import * as ThreadToolsService from "./orchestration-v2/ThreadToolsService.ts";
 import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
+import { RemoteComposerStopService } from "./orchestration-v2/RemoteComposerStopService.ts";
 import {
   ThreadTaskStopService,
   ThreadTasksPolicyService,
@@ -382,7 +383,16 @@ const resolveEditorConfig = Effect.fn("ws.resolveEditorConfig")(function* <E, R>
   };
 });
 
+const withRemoteComposerStopCapability = (config: ClientServerConfig): ClientServerConfig => ({
+  ...config,
+  environment: {
+    ...config.environment,
+    capabilities: { ...config.environment.capabilities, remoteComposerStopReadV1: true },
+  },
+});
+
 type LiveConfigUpdate =
+  | { readonly type: "remoteComposerStopReady" }
   | ServerConfigStreamEvent
   | {
       readonly type: "gatewayConfiguredVendorsChanged";
@@ -435,6 +445,10 @@ export const withLateConfigDiscovery = <E, R>(
       (): ClientServerConfig => config,
       (current, event): readonly [ClientServerConfig, ReadonlyArray<ServerConfigStreamEvent>] => {
         switch (event.type) {
+          case "remoteComposerStopReady": {
+            const next = withRemoteComposerStopCapability(current);
+            return [next, [{ version: 1, type: "snapshot", config: next }]];
+          }
           case "editorsResolved": {
             const {
               availableEditors: _editors,
@@ -1602,6 +1616,13 @@ export const layerWsRpc = (
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
       const orchestrationEngine = yield* Orchestrator.OrchestratorV2;
       const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
+      const remoteComposerStop = Option.getOrUndefined(
+        yield* Effect.serviceOption(RemoteComposerStopService),
+      );
+      const composerGate = Option.getOrUndefined(
+        yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate),
+      );
+      const composerStopUnavailable = new ThreadTasksError({ reason: "unsupported" });
       const threadTasksAuthority = (): ThreadTasksAuthority => ({
         audience: teamHost !== undefined ? teamHost.profile : "ordinary",
         sessionId: currentSessionId,
@@ -2633,6 +2654,34 @@ export const layerWsRpc = (
               ),
             ),
           ),
+        [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: (input) =>
+          composerGate === undefined || remoteComposerStop === undefined
+            ? Effect.fail(composerStopUnavailable)
+            : composerGate.enabled.pipe(
+                Effect.flatMap((enabled) =>
+                  enabled
+                    ? startup
+                        .enqueueCommand(remoteComposerStop.dispatch(input, currentSession))
+                        .pipe(
+                          Effect.catchTags({
+                            ServerRuntimeStartupError: () => Effect.fail(composerStopUnavailable),
+                          }),
+                        )
+                    : Effect.fail(composerStopUnavailable),
+                ),
+              ),
+        [ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop]: (input) =>
+          composerGate === undefined || remoteComposerStop === undefined
+            ? Stream.fail(composerStopUnavailable)
+            : Stream.unwrap(
+                startup.isCommandReady.pipe(
+                  Effect.map((ready) =>
+                    ready
+                      ? remoteComposerStop.subscribe(input, currentSession)
+                      : Stream.fail(composerStopUnavailable),
+                  ),
+                ),
+              ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
@@ -3816,6 +3865,20 @@ export const layerWsRpc = (
         [WS_METHODS.subscribeServerConfig]: (input) =>
           Stream.unwrap(
             Effect.gen(function* () {
+              const optedIn =
+                input.acceptRemoteComposerStop === true &&
+                currentSession.scopes.includes(AuthOrchestrationOperateScope) &&
+                (teamHost === undefined || teamHost.profile === "trusted-operator") &&
+                remoteComposerStop !== undefined &&
+                composerGate !== undefined &&
+                (yield* composerGate.enabled);
+              const composerReady = optedIn && (yield* startup.isCommandReady);
+              const lateComposerReady =
+                optedIn && !composerReady
+                  ? Stream.fromEffect(startup.awaitCommandReady).pipe(
+                      Stream.catch(() => Stream.empty),
+                    )
+                  : Stream.empty;
               if (teamHost !== undefined) {
                 const config = yield* loadServerConfig({
                   usageLimitsCommand: false,
@@ -3832,11 +3895,29 @@ export const layerWsRpc = (
                         })),
                       )
                     : Stream.never;
+                const late = lateComposerReady.pipe(
+                  Stream.mapEffect(() =>
+                    loadServerConfig({
+                      usageLimitsCommand: false,
+                      workspaceSnapshotsOnDemand: false,
+                      deferNetworkDiscovery: true,
+                    }),
+                  ),
+                  Stream.map((latest): ServerConfigStreamEvent => ({
+                    version: 1,
+                    type: "snapshot",
+                    config: withRemoteComposerStopCapability(latest),
+                  })),
+                );
                 return Stream.concat(
                   rpcInitialItems<ServerConfigStreamEvent>([
-                    { version: 1, type: "snapshot", config },
+                    {
+                      version: 1,
+                      type: "snapshot",
+                      config: composerReady ? withRemoteComposerStopCapability(config) : config,
+                    },
                   ]),
-                  updates,
+                  optedIn && !composerReady ? Stream.merge(updates, late) : updates,
                 );
               }
               const usageLimitsCommand = input.usageLimitsCommand === true;
@@ -3979,13 +4060,25 @@ export const layerWsRpc = (
               );
 
               const remoteResult = yield* Effect.sync(() => remoteTargets.pollUnsafe());
-              const initialConfig =
+              const discoveredConfig =
                 remoteResult?._tag === "Success"
                   ? { ...config, remoteOpenTargets: remoteResult.value }
                   : config;
+              const initialConfig = composerReady
+                ? withRemoteComposerStopCapability(discoveredConfig)
+                : discoveredConfig;
+              const withComposerReady =
+                optedIn && !composerReady
+                  ? Stream.merge(
+                      liveUpdates,
+                      lateComposerReady.pipe(
+                        Stream.as({ type: "remoteComposerStopReady" as const }),
+                      ),
+                    )
+                  : liveUpdates;
               const updates = withLateConfigDiscovery(
                 initialConfig,
-                liveUpdates,
+                withComposerReady,
                 externalLauncher,
                 {
                   resolveTargets: () => Fiber.join(remoteTargets),
@@ -4151,6 +4244,8 @@ export const layer = Layer.unwrap(
     const activePrompts = yield* ActivePrompts.ActivePrompts;
     const skillInventory = yield* SkillInventory.SkillInventory;
     const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
+    const remoteComposerStopOpt = yield* Effect.serviceOption(RemoteComposerStopService);
+    const composerGateOpt = yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate);
     const tasksPolicyOpt = yield* Effect.serviceOption(ThreadTasksPolicyService);
     const sql = yield* SqlClient.SqlClient;
     const library = yield* LibraryManagement.LibraryManagement;
@@ -4280,6 +4375,14 @@ export const layer = Layer.unwrap(
                   Option.match(threadTaskStopOpt, {
                     onNone: () => Layer.empty,
                     onSome: (service) => Layer.succeed(ThreadTaskStopService, service),
+                  }),
+                  Option.match(remoteComposerStopOpt, {
+                    onNone: () => Layer.empty,
+                    onSome: (service) => Layer.succeed(RemoteComposerStopService, service),
+                  }),
+                  Option.match(composerGateOpt, {
+                    onNone: () => Layer.empty,
+                    onSome: (gate) => Layer.succeed(ServerEnvironment.PeerComposerStopGate, gate),
                   }),
                 ),
               ),

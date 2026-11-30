@@ -249,6 +249,7 @@ import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as ThreadTasksService from "./orchestration-v2/ThreadTasksService.ts";
 import { ThreadTaskProviderStopIssuer } from "./orchestration-v2/ThreadTaskProviderStopIssuer.ts";
+import * as RemoteComposerStopService from "./orchestration-v2/RemoteComposerStopService.ts";
 import * as ThreadTaskStopService from "./orchestration-v2/ThreadTaskStopService.ts";
 import * as ContextRescueStore from "./orchestration-v2/ContextRescueStore.ts";
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
@@ -661,6 +662,8 @@ const layerTaskFolders = TaskFolders.layer.pipe(
 );
 
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
+  Layer.provideMerge(RuntimeLayer.layerComposerStopWorker),
+  Layer.provideMerge(PeerLinks.layer),
   Layer.provide(UsageService.layerProviderTurnPricing),
   // Shared ActivePrompts checks project folders against the same KnownWorkspaces instance as routes.
   Layer.provide(layerKnownWorkspaces),
@@ -992,6 +995,7 @@ const layerMakeRoutes = Layer.mergeAll(
   ),
   // delegate_task to a linked environment, from /mcp and the follower above.
   Layer.provide(RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
+  Layer.provide(RemoteComposerStopService.layer),
   // Links agents ask for: shown in a thread from /mcp, answered over WebSocket.
   Layer.provide(PeerLinkRequests.layer),
   Layer.provide(layerLibraryManagement),
@@ -1016,7 +1020,6 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(
     Layer.mergeAll(PeerForwarding.layer, PeerThreadRelay.layer, PeerClientPairing.layer).pipe(
       Layer.provideMerge(PeerMcpClient.layer),
-      Layer.provideMerge(PeerLinks.layer),
     ),
   ),
   Layer.provide(
@@ -1485,7 +1488,7 @@ const layerMakeServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
-      Layer.provide(LibraryTransfer.layer.pipe(Layer.provide(PeerLinks.layer))),
+      Layer.provide(LibraryTransfer.layer),
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provide(TeamHostAccess.layer),
       Layer.provideMerge(layerRuntimeServices),
@@ -1496,6 +1499,7 @@ const layerMakeServer = Layer.unwrap(
       ),
       Layer.provide(layerActivation),
       Layer.provide(ServerEnvironment.layerThreadTaskActionsEnabled),
+      Layer.provide(ServerEnvironment.layerPeerComposerStopGate),
       Layer.provideMerge(
         RelayTracing.layerServerRelayBroker.pipe(Layer.provide(ManagedPolicy.layer)),
       ),

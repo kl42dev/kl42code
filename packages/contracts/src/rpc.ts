@@ -109,6 +109,9 @@ import {
   ApplyThreadTaskActionInputV1,
   ApplyThreadTaskActionResultV1,
   GetThreadTaskStopInputV1,
+  DispatchGuardedRemoteComposerStopInput,
+  RemoteComposerStopFeedbackV1,
+  SubscribeRemoteComposerStopInput,
   SubscribeThreadTasksInputV1,
   ThreadTasksError,
   ThreadTasksFrameV1,
@@ -2682,6 +2685,25 @@ const WsApplyThreadTaskActionRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.applyThr
   error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
 });
 
+const WsDispatchGuardedRemoteComposerStopRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop,
+  {
+    payload: DispatchGuardedRemoteComposerStopInput,
+    success: OrchestrationV2RpcSchemas.dispatchCommand.output,
+    error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
+  },
+);
+
+const WsSubscribeRemoteComposerStopRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop,
+  {
+    payload: SubscribeRemoteComposerStopInput,
+    success: RemoteComposerStopFeedbackV1,
+    error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
+    stream: true,
+  },
+);
+
 const WsGetThreadTaskStopRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop, {
   payload: GetThreadTaskStopInputV1,
   success: ThreadTaskStopPageV1,
@@ -2733,6 +2755,7 @@ export const WsSubscribeServerConfigRpc = Rpc.make(WS_METHODS.subscribeServerCon
     providerCatalogDigests: Schema.optional(Schema.Boolean),
     /** Send provider changes as `providerStatusDeltas`; older clients reject the event type. */
     providerStatusDeltas: Schema.optional(Schema.Boolean),
+    acceptRemoteComposerStop: Schema.optionalKey(Schema.Boolean),
   }),
   success: ServerConfigStreamEvent,
   error: Schema.Union([KeybindingsConfigError, ServerSettingsError, EnvironmentAuthorizationError]),
@@ -3133,6 +3156,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeThreadTasksRpc,
   WsApplyThreadTaskActionRpc,
   WsGetThreadTaskStopRpc,
+  WsDispatchGuardedRemoteComposerStopRpc,
+  WsSubscribeRemoteComposerStopRpc,
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
 ).middleware(RpcScopeAuthorization);

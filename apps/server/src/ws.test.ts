@@ -87,6 +87,7 @@ import * as Redacted from "effect/Redacted";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
 import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { Headers, HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
@@ -185,6 +186,7 @@ import * as GuestShareService from "./guest/GuestShareService.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
+import { RemoteComposerStopService } from "./orchestration-v2/RemoteComposerStopService.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
 import * as NpmRelease from "./cloud/npmRelease.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
@@ -1374,8 +1376,16 @@ it.effect("publishes gateway key presence through settings changes and all key w
       set: (slot, bytes) => Effect.sync(() => void stored.set(slot, bytes)),
       remove: (slot) => Effect.sync(() => void stored.delete(slot)),
     });
+    const composerEnabled = yield* Ref.make(false);
+    const startup = yield* ServerRuntimeStartup.makeCommandGate;
     const configRpcServices = Layer.mergeAll(
       layerSocketFixture,
+      Layer.succeed(ServerEnvironment.PeerComposerStopGate, { enabled: Ref.get(composerEnabled) }),
+      Layer.mock(RemoteComposerStopService)({}),
+      Layer.succeed(ServerRuntimeStartup.ServerRuntimeStartup, {
+        ...startup,
+        markHttpListening: Effect.void,
+      }),
       Layer.mock(LibraryManagement.LibraryManagement)({
         releaseSkillSummaryIndexes: () => Effect.void,
         supportsThreadCheckout: true,
@@ -1420,7 +1430,12 @@ it.effect("publishes gateway key presence through settings changes and all key w
           }),
       }),
     );
-    const scopes = [AuthOrchestrationReadScope, AuthProvidersManageScope, AuthSettingsWriteScope];
+    const scopes = [
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+      AuthProvidersManageScope,
+      AuthSettingsWriteScope,
+    ];
     const rpcContext = yield* Layer.build(
       layerWsRpc(
         {
@@ -1449,6 +1464,29 @@ it.effect("publishes gateway key presence through settings changes and all key w
       libraryCheckoutThreadInspect: 1,
     });
     assert.equal(secretReads, 0);
+
+    const optedIn = client[WS_METHODS.subscribeServerConfig]({
+      acceptRemoteComposerStop: true,
+    }).pipe(Stream.filter((frame) => frame.type === "snapshot"));
+    const withoutComposer = Option.getOrThrow(yield* Stream.runHead(optedIn));
+    assert.deepEqual(encodeConfigEvent(withoutComposer), encodeConfigEvent(snapshot));
+    yield* Ref.set(composerEnabled, true);
+    const duringStartup = yield* Stream.toQueue(optedIn, { capacity: "unbounded" });
+    const initial = yield* Queue.take(duringStartup);
+    assert.isUndefined(initial.config.environment.capabilities.remoteComposerStopReadV1);
+    yield* startup.signalCommandReady;
+    const readyConfig = yield* Queue.take(duringStartup);
+    assert.isTrue(readyConfig.config.environment.capabilities.remoteComposerStopReadV1);
+    const readyOptIn = Option.getOrThrow(yield* Stream.runHead(optedIn));
+    const readyLegacy = Option.getOrThrow(
+      yield* Stream.runHead(
+        client[WS_METHODS.subscribeServerConfig]({}).pipe(
+          Stream.filter((frame) => frame.type === "snapshot"),
+        ),
+      ),
+    );
+    assert.isTrue(readyOptIn.config.environment.capabilities.remoteComposerStopReadV1);
+    assert.deepEqual(encodeConfigEvent(readyLegacy), encodeConfigEvent(snapshot));
 
     const settings = yield* client[WS_METHODS.serverUpdateSettings]({
       patch: decodeClientSettingsPatch({
