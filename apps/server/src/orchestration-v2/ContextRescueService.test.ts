@@ -2572,6 +2572,27 @@ effectIt.effect.each([
         expect(yield* service.status({ threadId }, human)).toMatchObject({ phase: "prepared" });
         yield* stopAll(yield* plan(), "d98b0b77-0355-468d-97a2-24758b606230");
         expect(yield* service.status({ threadId }, human)).toMatchObject({ phase: "discarded" });
+        // A Stop on a settled, still-holding rescue only advances the generation the Stop all stamp hashes.
+        const settledCut = yield* rescueStore.readStopCut(threadId);
+        const tasksReader = yield* sink.openTasksInvalidationReader({ threadIds: [threadId] });
+        yield* stop(threadId, "stop-after-discard");
+        const stoppedCut = yield* rescueStore.readStopCut(threadId);
+        expect(stoppedCut).toEqual({
+          ...settledCut,
+          stopGeneration: (settledCut?.stopGeneration ?? 0) + 1,
+        });
+        expect(yield* tasksReader.clearDirty).toBe(true);
+        const tasksStop = yield* sink.commitThreadTaskStop({
+          threadId,
+          commandId: CommandId.make("tasks-stop-after-discard"),
+          contextRescueStop: stoppedCut,
+          applyContextRescueStop: true,
+          events: [],
+          cancelPendingStarts: [],
+          writeReceipt: Effect.void,
+        });
+        expect(tasksStop.status).toBe("committed");
+        expect(yield* tasksReader.clearDirty).toBe(true);
       } else {
         expect(yield* service.runOne()).toBe(true);
       }

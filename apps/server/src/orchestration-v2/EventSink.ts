@@ -2311,6 +2311,9 @@ const layerBase: Layer.Layer<
               ...ownershipThreadIds,
               ...projected.ownershipThreadIds,
             ];
+          } else if (stopsRescue && rescueBefore?.queueHeld === true) {
+            // The stop generation alone moved, and a holding receipt's Stop all stamp hashes it.
+            ownershipThreadIds = [input.threadId, ...ownershipThreadIds];
           }
           if (composerMessageId !== undefined) {
             const committedMessage = storedEvents.find(
@@ -2765,6 +2768,11 @@ const layerBase: Layer.Layer<
                 ],
               };
               cancelledEffectIds.push(contextRescueCancellationId(rescue.receipt.id));
+            } else {
+              appended = {
+                ...appended,
+                ownershipThreadIds: [input.threadId, ...appended.ownershipThreadIds],
+              };
             }
           }
 
@@ -2810,7 +2818,10 @@ const layerBase: Layer.Layer<
             Effect.asVoid,
           );
           return result.storedEvents.length === 0
-            ? { orchestration: cancellations.pipe(Effect.andThen(receiptCommitted)) }
+            ? {
+                orchestration: cancellations.pipe(Effect.andThen(receiptCommitted)),
+                threadIds: result.ownershipThreadIds,
+              }
             : storedEventPublication(
                 result.storedEvents,
                 result.outcomes,
