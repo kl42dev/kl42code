@@ -1017,7 +1017,8 @@ class ConnectRegistrySharedStore {
           ((inFlight.needPackages && !packages) || (inFlight.needProjects && !projects))
         ) {
           if (inFlight.needPackages && !packages) {
-            packagesCurrent = this.packageRead(spaceKey);
+            const packageRead = this.packageRead(spaceKey);
+            packagesCurrent = packageRead;
             const revision = this.authority.scope(spaceKey).revision;
             const page = await this.authority.call(
               run,
@@ -1025,7 +1026,11 @@ class ConnectRegistrySharedStore {
               epoch,
               spaceKey,
               (api, headers) => api.listPackages({ headers, query: {} }),
-              { guard: current, ...(initiatorPanelId ? { initiator: initiatorPanelId } : {}) },
+              {
+                guard: current,
+                acceptFailure: () => current() && packageRead(),
+                ...(initiatorPanelId ? { initiator: initiatorPanelId } : {}),
+              },
             );
             if (packagesCurrent()) this.authority.verify(spaceKey, revision);
             packages = { items: page.packages, nextCursor: page.nextCursor };

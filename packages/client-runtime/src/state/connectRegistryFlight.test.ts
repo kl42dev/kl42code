@@ -21,6 +21,38 @@ function controlledRead() {
 }
 
 describe("Connect registry verification flight settlement", () => {
+  it("ignores a same-plan result that resolved just before an invalidation", async () => {
+    const oldReply = Promise.withResolvers<string>();
+    const freshReply = Promise.withResolvers<string>();
+    const oldStarted = Promise.withResolvers<void>();
+    const published: Array<unknown> = [];
+    let reads = 0;
+    const plan = {
+      request: (_signal: AbortSignal, start: () => boolean) => {
+        expect(start()).toBe(true);
+        if (++reads === 1) {
+          oldStarted.resolve();
+          return oldReply.promise;
+        }
+        return freshReply.promise;
+      },
+      complete: (result: unknown) => {
+        published.push(result);
+      },
+    };
+    const lane = new VerificationFlight<string, typeof plan>();
+    const first = lane.read(plan);
+    await oldStarted.promise;
+    oldReply.resolve("obsolete");
+    lane.invalidate();
+    const second = lane.read(plan);
+    freshReply.resolve("fresh");
+
+    expect(await Promise.all([first, second])).toEqual(["fresh", "fresh"]);
+    expect(reads).toBe(2);
+    expect(published).toEqual([{ ok: true, value: "fresh" }]);
+  });
+
   it.each(["invalidate", "reset"] as const)(
     "settles every waiter once on %s without a successor",
     async (method) => {

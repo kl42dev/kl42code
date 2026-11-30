@@ -365,7 +365,10 @@ export class VerificationFlight<A, Plan extends VerificationRead<A>> {
   private async execute(flight: Flight<A, Plan>, attempt: Attempt<Plan>): Promise<void> {
     const { plan, abort } = attempt;
     const owned = () =>
-      this.flight === flight && flight.attempt === attempt && flight.next === plan;
+      this.flight === flight &&
+      flight.attempt === attempt &&
+      flight.next === plan &&
+      attempt.generation === flight.generation;
     // A direct caller already waiting on this flight is not made to wait for a consumer's queue.
     const direct = flight.direct !== null && flight.direct.current?.() !== false;
     let admitted = false;

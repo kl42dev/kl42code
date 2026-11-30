@@ -42,6 +42,7 @@ import {
 import {
   createConnectRegistryWorkflow,
   createConnectSkillsWorkflow,
+  getConnectRegistryStore,
   type ConnectRegistrySessionContext,
 } from "./connectRegistry.ts";
 import { getConnectRegistryAuthority, VerificationFlight } from "./connectRegistryAuthority.ts";
@@ -1096,6 +1097,62 @@ describe("Skills WP4 fourth review probes and reproductions", () => {
 
           expect(signedOut).toBe(true);
           expect(seenAfterSignOut).toEqual([null]);
+        }),
+      ),
+  );
+
+  it.effect(
+    "Q6: an obsolete Settings package read that fails after its replacement published leaves no refresh error",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const oldStarted = Promise.withResolvers<void>();
+          const oldReply = Promise.withResolvers<Response>();
+          const replacementPublished = Promise.withResolvers<void>();
+          let reads = 0;
+          const { registry, workflow, signIn } = yield* harness({
+            ...readyRoutes,
+            "GET /v1/registry/packages": () => {
+              reads += 1;
+              if (reads === 2) {
+                oldStarted.resolve();
+                return oldReply.promise;
+              }
+              return json(200, { packages: [], nextCursor: reads === 3 ? "replacement" : null });
+            },
+          });
+          signIn("account-1");
+          const include = { packages: true, projects: false };
+          const stop = workflow.observeLists(include);
+          const detach = workflow.subscribe(() => {
+            if (workflow.getSnapshot().packages?.nextCursor === "replacement")
+              replacementPublished.resolve();
+          });
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              detach();
+              stop();
+            }),
+          );
+          const version = workflow.getSnapshot().scopeVersion;
+          yield* Effect.promise(() => workflow.ensureLoaded(version, include));
+          const refresh = workflow.refresh(version, include);
+          yield* Effect.promise(() => oldStarted.promise);
+          const account = getConnectRegistryAuthority(registry).snapshot.account;
+          if (!account) throw new Error("Missing fixture account");
+          getConnectRegistryStore(registry).invalidateScopePackages(account, "private");
+          yield* Effect.promise(() => replacementPublished.promise);
+          oldReply.resolve(
+            json(503, { _tag: "RelayInternalError", code: "internal", traceId: "t" }),
+          );
+          yield* Effect.promise(() => refresh);
+
+          expect(workflow.getSnapshot()).toMatchObject({
+            availability: { status: "ready" },
+            packages: { nextCursor: "replacement" },
+            refreshing: false,
+            refreshError: null,
+          });
         }),
       ),
   );
