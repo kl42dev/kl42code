@@ -512,6 +512,9 @@ const make = Effect.gen(function* () {
     return { action: "join", entry };
   };
 
+  const isEntryCancelling = (entry: CoalescedEntry): boolean =>
+    closed || entry.state === "cancelling";
+
   // Internal queue worker launcher; each materialization already runs under materialize's span.
   const launchEntry = Effect.fnUntraced(function* (entry: CoalescedEntry): Effect.fn.Return<void> {
     if (closed || entry.state !== "executing") {
@@ -538,7 +541,7 @@ const make = Effect.gen(function* () {
     );
     const fiber = yield* Effect.forkDetach(worker);
     entry.fiber = fiber;
-    if (closed || entry.state === "cancelling") {
+    if (isEntryCancelling(entry)) {
       yield* Effect.forkDetach(Fiber.interrupt(fiber));
     }
   });

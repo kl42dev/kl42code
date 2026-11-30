@@ -790,7 +790,7 @@ describe("LibraryMaterializer", () => {
                 Deferred.doneUnsafe(call === 1 ? entered0 : entered1, Exit.void);
                 yield* Deferred.await(release);
               }
-              return yield* Effect.fail(new LibraryRevisionNotFoundError(ref));
+              return yield* new LibraryRevisionNotFoundError(ref);
             }),
           );
           const fork = (i: number) =>
@@ -809,8 +809,9 @@ describe("LibraryMaterializer", () => {
           expect((yield* mat.materialize(stubRef(9)).pipe(Effect.flip)).reason).toBe("limit");
 
           Deferred.doneUnsafe(release, Exit.void);
-          const exits = yield* Effect.all(
-            [exec0, exec1, coalescedExec, coalescedQueued, admitted10, ...queued].map(Fiber.await),
+          const exits = yield* Effect.forEach(
+            [exec0, exec1, coalescedExec, coalescedQueued, admitted10, ...queued],
+            Fiber.await,
           );
           yield* Scope.close(scope, Exit.void);
           expect(exits.map(failReason).every((r) => r === "revision-unavailable")).toBe(true);
@@ -856,7 +857,7 @@ describe("LibraryMaterializer", () => {
           const ref0Init = entered.filter((id) => id === refs[0]!.revisionId).length;
           Deferred.doneUnsafe(release, Exit.void);
           dispatcher.flush();
-          const exits = yield* Effect.all(fibers.map(Fiber.await));
+          const exits = yield* Effect.forEach(fibers, Fiber.await);
           yield* closeScopeWith(scope, dispatcher);
 
           expect(init).toEqual([2, 2, 1]);
@@ -870,7 +871,7 @@ describe("LibraryMaterializer", () => {
           expect(maxActive).toBe(2);
         }
 
-        // 2. P1-5 remainder: ref stays reserved during interrupted worker cleanup; retry succeeds cleanly.
+        // 3. P1-5 remainder: ref stays reserved during interrupted worker cleanup; retry succeeds cleanly.
         {
           const scope = yield* Scope.make();
           const allowCleanup = yield* Deferred.make<void>();
