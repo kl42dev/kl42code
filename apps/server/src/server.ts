@@ -248,6 +248,7 @@ import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as ThreadTasksService from "./orchestration-v2/ThreadTasksService.ts";
 import { ThreadTaskProviderStopIssuer } from "./orchestration-v2/ThreadTaskProviderStopIssuer.ts";
 import * as ThreadTaskStopService from "./orchestration-v2/ThreadTaskStopService.ts";
+import * as ContextRescueStore from "./orchestration-v2/ContextRescueStore.ts";
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
 import * as IdleCompactionService from "./orchestration-v2/IdleCompactionService.ts";
 import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
@@ -677,9 +678,10 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
 );
 
 const layerLibraryManagement = Layer.mergeAll(
-  LibraryManagement.layer.pipe(
+  LibraryManagement.layerWithThreadCheckout(undefined).pipe(
     Layer.provide(LibraryCheckoutSelection.layer),
     Layer.provide(RuntimeLayer.layerProjectService),
+    Layer.provide(ProjectionStoreV2.layer),
   ),
   LibrarySources.layer.pipe(Layer.provide(LibrarySources.layerTransport)),
 ).pipe(Layer.provide(PackageLibrary.layer));
@@ -919,7 +921,9 @@ const layerCommandReadiness = HttpRouter.middleware(
 /** Tasks reads and applies through the same issuer exported by the production runtime core. */
 export const layerThreadTasksForRoutes = Layer.fresh(ThreadTaskStopService.layer).pipe(
   Layer.provideMerge(
-    ThreadTasksService.layer.pipe(Layer.provide(ThreadTasksService.layerReceiptReader)),
+    ThreadTasksService.layer.pipe(
+      Layer.provide(Layer.merge(ThreadTasksService.layerReceiptReader, ContextRescueStore.layer)),
+    ),
   ),
   Layer.provide(Layer.effect(ThreadTaskProviderStopIssuer, ThreadTaskProviderStopIssuer)),
 );

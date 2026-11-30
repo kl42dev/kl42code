@@ -139,7 +139,7 @@ export const layer = (
               token,
               userId,
               { collection: "packages" },
-              (namespace) => registry.listPackages({ ...query, userId: namespace }),
+              (namespace) => registry.listBasePackages({ ...query, userId: namespace }),
             );
           }),
         ),
@@ -155,7 +155,7 @@ export const layer = (
               token,
               userId,
               { collection: "revisions", packageId: query.packageId },
-              (namespace) => registry.listRevisions({ ...query, userId: namespace }),
+              (namespace) => registry.listBaseRevisions({ ...query, userId: namespace }),
             );
           }),
         ),

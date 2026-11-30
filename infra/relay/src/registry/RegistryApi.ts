@@ -83,10 +83,21 @@ const isPersistenceError = Schema.is(ConnectRegistry.ConnectRegistryPersistenceE
 const isAuthError = Schema.is(LocalAuth.LocalAuthError);
 const isSystemError = Schema.is(LocalAuthSystemError);
 
+// The shared legacy query codec trims strings. Rich cursors validate the original spelling.
+function withRawSkillCursor<
+  Query extends { readonly includeSkills?: "true"; readonly cursor?: string },
+>(query: Query) {
+  if (query.includeSkills !== "true" || query.cursor === undefined) return Effect.succeed(query);
+  return Effect.map(HttpServerRequest.ParsedSearchParams, ({ cursor }) =>
+    typeof cursor === "string" ? { ...query, cursor } : query,
+  );
+}
+
 const capabilities: ConnectRegistryCapabilities = {
   schemaVersion: CONNECT_REGISTRY_SCHEMA_VERSION,
   portableSchemaVersion: LIBRARY_PORTABLE_SCHEMA_VERSION,
   limits: CONNECT_REGISTRY_LIMITS,
+  skillSummaries: true,
 };
 const selfHostedCapabilities = {
   ...capabilities,
@@ -307,14 +318,16 @@ export const layerRegistryApi = HttpApiBuilder.group(
       .handle(
         "listPackages",
         Effect.fn("relay.api.registry.listPackages")(function* ({ query }) {
-          return yield* forSpace("member", (userId) => registry.listPackages({ ...query, userId }));
+          const input = yield* withRawSkillCursor(query);
+          return yield* forSpace("member", (userId) => registry.listPackages({ ...input, userId }));
         }),
       )
       .handle(
         "listRevisions",
         Effect.fn("relay.api.registry.listRevisions")(function* ({ params, query }) {
+          const input = yield* withRawSkillCursor(query);
           return yield* forSpace("member", (userId) =>
-            registry.listRevisions({ ...query, userId, packageId: params.packageId }),
+            registry.listRevisions({ ...input, userId, packageId: params.packageId }),
           );
         }),
       )

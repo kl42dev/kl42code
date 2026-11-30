@@ -50,6 +50,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as RpcTest from "effect/rpc/RpcTest";
+import librarySkillsFixture from "../../../../packages/contracts/src/__fixtures__/skillsS1Library.json" with { type: "json" };
 
 import {
   RPC_REQUIRED_SCOPES,
@@ -96,6 +97,21 @@ describe("RPC authorization scopes", () => {
     ]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthTerminalOperateScope);
     }
+  });
+
+  it("separates bounded rescue status and private content from operate scope", () => {
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueStatus)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueDetails)).toBe(
+      AuthFilesystemReadScope,
+    );
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueStart)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard)).toBe(
+      AuthOrchestrationOperateScope,
+    );
   });
 
   it("lets thread readers observe and refresh checkout branches", () => {
@@ -348,6 +364,7 @@ it.effect.each(["viewer", "trusted-operator", "owner"] as const)(
           contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
         },
         { type: "thread.context-policy.set", threadId, commandId, contextPolicy: null },
+        { type: "thread.context-rescue-order.set", threadId, commandId, order: null },
         {
           type: "runtime-request.respond",
           threadId,
@@ -427,6 +444,83 @@ it.effect("requires orchestration read scope before opening the Tools observatio
     });
   }),
 );
+
+describe("contextRescueDetails authorization", () => {
+  const detailsMethod = ORCHESTRATION_V2_WS_METHODS.contextRescueDetails;
+  const group = WsRpcGroup.omit(
+    ...[...WsRpcGroup.requests.keys()].filter(
+      (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof detailsMethod> =>
+        tag !== detailsMethod,
+    ),
+  );
+
+  it.effect.each([
+    { scopes: [AuthFilesystemReadScope], missing: AuthOrchestrationReadScope },
+    { scopes: [AuthOrchestrationReadScope], missing: AuthFilesystemReadScope },
+  ])(
+    "rejects contextRescueDetails when only $scopes is granted (missing $missing)",
+    ({ scopes, missing }) =>
+      Effect.gen(function* () {
+        let called = false;
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              group.toLayerHandler(detailsMethod, () =>
+                Effect.sync(() => {
+                  called = true;
+                  return null;
+                }),
+              ),
+              RpcAuthorization.layer(scopes),
+            ),
+          ),
+        );
+        expect(
+          yield* client[detailsMethod]({ threadId: ThreadId.make("t-details") }).pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: missing,
+        });
+        expect(called).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "allows contextRescueDetails when both orchestration:read and filesystem:read are granted, and denies team host profiles",
+    () =>
+      Effect.gen(function* () {
+        const handler = group.toLayerHandler(detailsMethod, () => Effect.succeed(null));
+        const allowed = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              handler,
+              RpcAuthorization.layer([AuthOrchestrationReadScope, AuthFilesystemReadScope]),
+            ),
+          ),
+        );
+        expect(yield* allowed[detailsMethod]({ threadId: ThreadId.make("t-details") })).toBeNull();
+
+        // Even if a team host session had filesystem:read, trusted-operator is not allowlisted for rescue details.
+        const teamOperator = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              handler,
+              RpcAuthorization.layer(
+                [...TEAM_HOST_PERMISSIONS["trusted-operator"], AuthFilesystemReadScope],
+                undefined,
+                { profile: "trusted-operator", isActive: Effect.succeed(true) },
+              ),
+            ),
+          ),
+        );
+        expect(
+          yield* teamOperator[detailsMethod]({ threadId: ThreadId.make("t-details") }).pipe(
+            Effect.flip,
+          ),
+        ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+      }),
+  );
+});
 
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>
   Effect.gen(function* () {
@@ -1093,9 +1187,11 @@ it.effect("separates Library directory reads, imports and project writes before 
       WS_METHODS.libraryImport,
       WS_METHODS.libraryCommitSelection,
       WS_METHODS.libraryInspectCheckout,
+      WS_METHODS.libraryListSkillSummaries,
       WS_METHODS.libraryWriteCheckoutLock,
       WS_METHODS.libraryInspectSource,
       WS_METHODS.libraryImportSource,
+      WS_METHODS.libraryAuthorMcpPackage,
     ] as const;
     const group = WsRpcGroup.omit(
       ...[...WsRpcGroup.requests.keys()].filter(
@@ -1119,7 +1215,20 @@ it.effect("separates Library directory reads, imports and project writes before 
         Effect.sync(() => handled.push("commit")).pipe(Effect.andThen(Effect.never)),
       ),
       group.toLayerHandler(WS_METHODS.libraryInspectCheckout, () =>
-        Effect.sync(() => handled.push("inspect-checkout")).pipe(Effect.andThen(Effect.never)),
+        Effect.sync(() => {
+          handled.push("inspect-checkout");
+          return {
+            ...librarySkillsFixture.oldInspection,
+            applies: "none",
+            status: "absent",
+          } as const;
+        }),
+      ),
+      group.toLayerHandler(WS_METHODS.libraryListSkillSummaries, () =>
+        Effect.sync(() => {
+          handled.push("list-summaries");
+          return { status: "ready", items: [], nextCursor: null } as const;
+        }),
       ),
       group.toLayerHandler(WS_METHODS.libraryWriteCheckoutLock, () =>
         Effect.sync(() => handled.push("write-lock")).pipe(Effect.andThen(Effect.never)),
@@ -1129,6 +1238,9 @@ it.effect("separates Library directory reads, imports and project writes before 
       ),
       group.toLayerHandler(WS_METHODS.libraryImportSource, () =>
         Effect.sync(() => handled.push("import-source")).pipe(Effect.andThen(Effect.never)),
+      ),
+      group.toLayerHandler(WS_METHODS.libraryAuthorMcpPackage, () =>
+        Effect.sync(() => handled.push("author-mcp")).pipe(Effect.andThen(Effect.never)),
       ),
     );
     const reader = yield* RpcTest.makeClient(group).pipe(
@@ -1190,6 +1302,15 @@ it.effect("separates Library directory reads, imports and project writes before 
     expect(
       yield* reader[WS_METHODS.libraryInspectCheckout](checkout).pipe(Effect.flip),
     ).toMatchObject({ requiredPermission: AuthFilesystemReadScope });
+    const threadCheckout = { ...checkout, threadId: ThreadId.make("checkout-thread") };
+    expect(
+      yield* filesystem[WS_METHODS.libraryInspectCheckout](threadCheckout).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthOrchestrationReadScope });
+    expect(
+      yield* reader[WS_METHODS.libraryListSkillSummaries](librarySkillsFixture.first).pipe(
+        Effect.flip,
+      ),
+    ).toMatchObject({ requiredPermission: AuthFilesystemReadScope });
     for (const client of [settings, filesystem]) {
       expect(
         yield* client[WS_METHODS.libraryWriteCheckoutLock]({
@@ -1223,8 +1344,73 @@ it.effect("separates Library directory reads, imports and project writes before 
           confirmed: true,
         }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+      expect(
+        yield* client[WS_METHODS.libraryAuthorMcpPackage]({
+          packageId: "acme.remote" as import("@t3tools/contracts/library").LibraryPackageId,
+          name: "Remote",
+          componentId: "remote" as import("@t3tools/contracts/library").LibraryComponentId,
+          definition: {
+            type: "http",
+            url: "https://mcp.example.com/v1",
+            auth: "none",
+          },
+        }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+    }
+    for (const profile of ["viewer", "trusted-operator"] as const) {
+      const teamClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlers,
+            RpcAuthorization.layer(TEAM_HOST_PERMISSIONS[profile], undefined, {
+              profile,
+              isActive: Effect.succeed(true),
+            }),
+          ),
+        ),
+      );
+      expect(
+        yield* teamClient[WS_METHODS.libraryAuthorMcpPackage]({
+          packageId: "acme.remote" as import("@t3tools/contracts/library").LibraryPackageId,
+          name: "Remote",
+          componentId: "remote" as import("@t3tools/contracts/library").LibraryComponentId,
+          definition: {
+            type: "http",
+            url: "https://mcp.example.com/v1",
+            auth: "none",
+          },
+        }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+    }
+    for (const profile of ["viewer", "trusted-operator"] as const) {
+      const team = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlers,
+            RpcAuthorization.layer(AuthStandardClientScopes, undefined, {
+              profile,
+              isActive: Effect.succeed(true),
+            }),
+          ),
+        ),
+      );
+      expect(yield* team[WS_METHODS.libraryListSkillSummaries]({}).pipe(Effect.flip)).toMatchObject(
+        { _tag: "EnvironmentAuthorizationError" },
+      );
+      expect(
+        yield* team[WS_METHODS.libraryInspectCheckout](threadCheckout).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
     }
     expect(handled).toEqual([]);
+    expect(yield* filesystem[WS_METHODS.libraryListSkillSummaries]({})).toEqual({
+      status: "ready",
+      items: [],
+      nextCursor: null,
+    });
+    expect(yield* filesystem[WS_METHODS.libraryInspectCheckout](checkout)).toEqual(
+      librarySkillsFixture.oldInspection,
+    );
+    expect(handled).toEqual(["list-summaries", "inspect-checkout"]);
   }),
 );
 

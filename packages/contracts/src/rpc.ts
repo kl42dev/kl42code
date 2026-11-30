@@ -1,5 +1,16 @@
 import { ThreadToolsReadError } from "./threadTools.ts";
 import {
+  ContextRescueDetails,
+  ContextRescueDetailsInput,
+  ContextRescueDiscardInput,
+  ContextRescueError,
+  ContextRescuePreflight,
+  ContextRescuePreflightInput,
+  ContextRescueReceipt,
+  ContextRescueStartInput,
+  ContextRescueStatusInput,
+} from "./contextRescue.ts";
+import {
   ThreadContextFilesListError,
   ThreadContextFilesListInput,
   ThreadContextFilesListResult,
@@ -569,6 +580,7 @@ export const WS_METHODS = {
   libraryPreviewTransfer: "library.previewTransfer",
   libraryTransfer: "library.transfer",
   libraryList: "library.list",
+  libraryListSkillSummaries: SKILLS_S1_WS_METHODS.libraryListSkillSummaries,
   libraryReadRevision: "library.readRevision",
   libraryInspect: "library.inspect",
   libraryImport: "library.import",
@@ -579,6 +591,7 @@ export const WS_METHODS = {
   libraryWriteCheckoutLock: "library.writeCheckoutLock",
   libraryInspectSource: "library.inspectSource",
   libraryImportSource: "library.importSource",
+  libraryAuthorMcpPackage: "library.authorMcpPackage",
   projectSetupInspect: "projectSetup.inspect",
   projectSetupPreview: "projectSetup.preview",
   projectSetupApply: "projectSetup.apply",
@@ -1925,6 +1938,11 @@ const WsLibraryListRpc = Rpc.make(WS_METHODS.libraryList, {
   success: Schema.Array(LibraryRpc.LibraryPackageSummary),
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
+const WsLibraryListSkillSummariesRpc = Rpc.make(WS_METHODS.libraryListSkillSummaries, {
+  payload: LibraryRpc.LibraryListSkillSummariesInput,
+  success: LibraryRpc.LibrarySkillSummaryPage,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
 const WsLibraryReadRevisionRpc = Rpc.make(WS_METHODS.libraryReadRevision, {
   payload: LibraryRpc.LibraryRevisionInput,
   success: LibraryRpc.LibraryRevisionView,
@@ -1972,6 +1990,11 @@ const WsLibraryInspectSourceRpc = Rpc.make(WS_METHODS.libraryInspectSource, {
 });
 const WsLibraryImportSourceRpc = Rpc.make(WS_METHODS.libraryImportSource, {
   payload: LibrarySource.LibrarySourceImportInput,
+  success: LibraryRpc.LibraryImportView,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
+const WsLibraryAuthorMcpPackageRpc = Rpc.make(WS_METHODS.libraryAuthorMcpPackage, {
+  payload: LibraryRpc.LibraryAuthorMcpPackageWireInput,
   success: LibraryRpc.LibraryImportView,
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
@@ -2551,6 +2574,36 @@ const WsOrchestrationV2ReadThreadToolsRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS
   error: Schema.Union([ThreadToolsReadError, EnvironmentAuthorizationError]),
 });
 
+const WsContextRescuePreflightRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescuePreflight, {
+  payload: ContextRescuePreflightInput,
+  success: ContextRescuePreflight,
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueStartRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueStart, {
+  payload: ContextRescueStartInput,
+  success: ContextRescueReceipt,
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueStatusRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueStatus, {
+  payload: ContextRescueStatusInput,
+  success: Schema.NullOr(ContextRescueReceipt),
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueDiscardRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard, {
+  payload: ContextRescueDiscardInput,
+  success: ContextRescueReceipt,
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
+const WsContextRescueDetailsRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.contextRescueDetails, {
+  payload: ContextRescueDetailsInput,
+  success: Schema.NullOr(ContextRescueDetails),
+  error: Schema.Union([ContextRescueError, EnvironmentAuthorizationError]),
+});
+
 const WsOrchestrationV2StopWorkflowRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.stopWorkflow, {
   payload: OrchestrationV2RpcSchemas.stopWorkflow.input,
   success: OrchestrationV2RpcSchemas.stopWorkflow.output,
@@ -2945,6 +2998,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsLibraryPreviewTransferRpc,
   WsLibraryTransferRpc,
   WsLibraryListRpc,
+  WsLibraryListSkillSummariesRpc,
   WsLibraryReadRevisionRpc,
   WsLibraryInspectRpc,
   WsLibraryImportRpc,
@@ -2955,6 +3009,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsLibraryWriteCheckoutLockRpc,
   WsLibraryInspectSourceRpc,
   WsLibraryImportSourceRpc,
+  WsLibraryAuthorMcpPackageRpc,
   WsProjectSetupInspectRpc,
   WsProjectSetupPreviewRpc,
   WsProjectSetupApplyRpc,
@@ -3067,6 +3122,11 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetOlderSettledThreadsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,
   WsOrchestrationV2ReadThreadToolsRpc,
+  WsContextRescuePreflightRpc,
+  WsContextRescueStartRpc,
+  WsContextRescueStatusRpc,
+  WsContextRescueDiscardRpc,
+  WsContextRescueDetailsRpc,
   WsOrchestrationV2LaunchThreadRpc,
   WsOrchestrationV2SubscribeShellRpc,
   WsOrchestrationV2SubscribeThreadRpc,

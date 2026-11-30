@@ -36,6 +36,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import { vi } from "vite-plus/test";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -910,6 +911,72 @@ const makeBindingWatermarkFixture = (now: DateTime.Utc) => {
   });
   return { threadId, attachment, threadCreated, snapshot };
 };
+
+it.effect("reads the committed policy owner from the projection after eviction", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const { threadId, threadCreated } = makeBindingWatermarkFixture(now);
+    yield* sink.write({ events: [threadCreated] });
+    const thread = yield* projections.getThread(threadId);
+    using readThread = vi.spyOn(projections, "getThread");
+
+    assert.isUndefined(yield* sink.readThreadContextPolicy(threadId));
+    const commandId = CommandId.make("set-owner-policy");
+    const contextPolicy = { mode: "off" } as const;
+    yield* sink.commitCommand({
+      commandId,
+      commandType: "thread.context-policy.set",
+      threadId,
+      acceptedAt: now,
+      effects: [],
+      events: [
+        {
+          id: EventId.make("owner-policy-set"),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...thread, contextPolicy, contextPolicyRevision: commandId },
+        },
+      ],
+    });
+
+    const deletedThreadId = (index: number) => ThreadId.make(`owner-deleted-${index}`);
+    yield* sink.commitCommand({
+      commandId: CommandId.make("delete-policy-owners"),
+      commandType: "thread.delete",
+      threadId: deletedThreadId(0),
+      acceptedAt: now,
+      effects: [],
+      events: Array.from({ length: 4097 }, (_, index) => {
+        const id = deletedThreadId(index);
+        return {
+          id: EventId.make(`owner-deletion-${index}`),
+          type: "thread.deleted",
+          threadId: id,
+          occurredAt: now,
+          payload: {
+            ...thread,
+            id,
+            lineage: { ...thread.lineage, rootThreadId: id },
+            deletedAt: now,
+          },
+        };
+      }),
+    });
+
+    assert.isNull(yield* sink.readThreadContextPolicy(deletedThreadId(1)));
+    assert.lengthOf(readThread.mock.calls, 0);
+    assert.isNull(yield* sink.readThreadContextPolicy(deletedThreadId(0)));
+    assert.deepInclude(yield* sink.readThreadContextPolicy(threadId), {
+      projectId: thread.projectId,
+      contextPolicy,
+      contextPolicyRevision: commandId,
+    });
+    assert.deepEqual(readThread.mock.calls, [[deletedThreadId(0)], [threadId]]);
+  }).pipe(Effect.provide(layer)),
+);
 
 it.effect(
   "keeps the binding epoch watermark on the stored row across rebinds, unbound writes, unrelated invalidations, and replay",

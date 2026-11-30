@@ -1,6 +1,7 @@
 import type {
   BranchNamingOptions,
   ChatAttachment,
+  ContextRescueReason,
   ModelSelection,
   ProjectId,
   PullRequestReviewGuide,
@@ -11,6 +12,7 @@ import type * as Effect from "effect/Effect";
 
 import type { TextGenerationPolicy } from "./textGenerationPolicy.ts";
 import type { ThreadTitleForkSource } from "./textGenerationPrompts.ts";
+import type { UsageSpeed } from "./usage.ts";
 
 export interface CommitMessageGenerationInput {
   cwd: string;
@@ -120,6 +122,34 @@ export interface ProjectSetupGenerationInput {
   cwd: string;
   prompt: string;
   modelSelection: ModelSelection;
+}
+
+export type RescueSummaryReply =
+  | { readonly type: "accepted"; readonly text?: string }
+  | {
+      readonly type: "refused";
+      readonly reason: ContextRescueReason;
+      readonly transfer: "not-sent" | "rejected";
+    }
+  | { readonly type: "unknown" };
+
+export interface RescueBillingRate {
+  readonly rateKey: string;
+  readonly speed: UsageSpeed;
+  readonly contextTokens?: number;
+}
+
+export interface RescueSummaryGenerator {
+  readonly route: {
+    readonly kind: "standalone" | "coding-agent";
+    readonly selection: ModelSelection;
+    readonly destination: string;
+    readonly key: string;
+    readonly maxInputBytes: number;
+    readonly maxOutputTokens: number;
+    readonly billing?: RescueBillingRate;
+  };
+  readonly generateRescueSummary: (prompt: string) => Effect.Effect<RescueSummaryReply>;
 }
 
 export interface ProviderTextGeneration {

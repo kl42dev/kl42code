@@ -8,6 +8,7 @@ import {
   type PeerLink,
   PeerLinkError,
 } from "@t3tools/contracts";
+import type { LibraryComponentId, LibraryPackageId } from "@t3tools/contracts/library";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -175,5 +176,60 @@ it.effect(
         expect((yield* source.listPackages()).length).toBe(1);
       }
       expect((yield* destination.listPackages())[0]?.revisions).toHaveLength(1);
+
+      // Authored portable broker MCP packages transfer with identical revisionId/bytes and stay unselected/blocked on destination.
+      destinationIdentity = input.destinationEnvironmentId;
+      peerSession = true;
+      reachable = true;
+      writable = true;
+      authenticated = true;
+      supported = true;
+      expired = false;
+      linkedAccess = "full-access";
+      const sourceMgmt = Context.get(a, LibraryManagement.LibraryManagement);
+      const authored = yield* sourceMgmt.authorMcpPackage({
+        packageId: "acme.remote-mcp" as LibraryPackageId,
+        name: "Remote MCP",
+        version: "1.0.0",
+        componentId: "remote" as LibraryComponentId,
+        definition: {
+          type: "http",
+          url: "https://mcp.example.com/v1",
+          auth: "secret",
+          headers: { authorization: { secret: "REMOTE_TOKEN" } },
+        },
+      });
+      const transferInput = {
+        packageId: authored.summary.packageId,
+        revisionId: authored.summary.revisionId,
+        destinationEnvironmentId: input.destinationEnvironmentId,
+      };
+      expect((yield* transfer.preview(transferInput)).destination.alreadyImported).toBe(false);
+      const transferred = yield* transfer.send({ ...transferInput, confirmed: true });
+      expect(transferred.summary.revisionId).toBe(authored.summary.revisionId);
+      const srcBytes = yield* source.readRevisionFile({
+        packageId: authored.summary.packageId,
+        revisionId: authored.summary.revisionId,
+        path: "t3-mcp.json",
+      });
+      const dstBytes = yield* destination.readRevisionFile({
+        packageId: authored.summary.packageId,
+        revisionId: authored.summary.revisionId,
+        path: "t3-mcp.json",
+      });
+      expect(dstBytes).toEqual(srcBytes);
+      const resolvedOnDest = yield* destination.resolveSelectionEntries({
+        entries: [
+          { packageId: authored.summary.packageId, revisionId: authored.summary.revisionId },
+        ],
+      });
+      expect(resolvedOnDest.blockedMcp).toEqual([
+        {
+          packageId: authored.summary.packageId,
+          revisionId: authored.summary.revisionId,
+          componentId: "remote",
+          reason: "broker-required",
+        },
+      ]);
     }).pipe(Effect.scoped),
 );

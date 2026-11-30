@@ -31,6 +31,7 @@ import * as Path from "effect/Path";
 import * as NetAddress from "effect/net/NetAddress";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
@@ -43,6 +44,8 @@ import {
   type AuthAccessStreamEvent,
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  ContextRescueError,
   AuthProvidersManageScope,
   GatewayConfigurationError,
   type AuthEnvironmentScope,
@@ -146,6 +149,8 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import * as ContextRescueService from "./orchestration-v2/ContextRescueService.ts";
+import { AuthenticatedComposerCommand } from "./orchestration-v2/ContextRescueComposer.ts";
 import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
@@ -1711,6 +1716,29 @@ export const layerWsRpc = (
       const openedPullRequestRead = Effect.provideService(SourceControlRateLimit.Interactive, true);
       const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
       const sessions = yield* SessionStore.SessionStore;
+      const rescue = Option.getOrUndefined(
+        yield* Effect.serviceOption(ContextRescueService.ContextRescueService),
+      );
+      const rescueUnavailable = (threadId: ThreadId) =>
+        Effect.fail(new ContextRescueError({ threadId, reason: "unsupported" }));
+      const rescueAccess: ContextRescueService.ContextRescueAccess = {
+        principal: { kind: "human", key: currentSessionId },
+        authorize: Effect.fn("ContextRescueAccess.authorize")(function* (_threadId, operation) {
+          const requiredScopes =
+            operation === "operate"
+              ? [AuthOrchestrationOperateScope]
+              : operation === "content"
+                ? [AuthOrchestrationReadScope, AuthFilesystemReadScope]
+                : [AuthOrchestrationReadScope];
+          if (requiredScopes.some((scope) => !currentSession.scopes.includes(scope))) return false;
+          if (teamHost === undefined) return true;
+          if (operation === "content") return false;
+          if (operation !== "read" && teamHost.profile !== "trusted-operator") return false;
+          return yield* sessions
+            .isTeamSessionActive(currentSessionId, teamHost.deadlineNanos)
+            .pipe(Effect.orElseSucceed(() => false));
+        }),
+      };
       const processDiagnostics = yield* ProcessDiagnostics.ProcessDiagnostics;
       const triage = yield* TriageService.TriageService;
       const hostResources = yield* HostResources.HostResources;
@@ -1998,6 +2026,10 @@ export const layerWsRpc = (
           libraryCheckoutLock: 1 as const,
           libraryPortable: 1 as const,
           librarySources: 1 as const,
+          librarySkillSummaries: 1 as const,
+          ...(library.supportsThreadCheckout === true
+            ? { libraryCheckoutThreadInspect: 1 as const }
+            : {}),
           cwd: config.cwd,
           hostname: yield* HostProcess.Hostname,
           keybindingsConfigPath: config.keybindingsConfigPath,
@@ -2168,7 +2200,13 @@ export const layerWsRpc = (
                             currentSession.scopes.includes(AuthProvidersManageScope),
                         },
                       )
-                  ).pipe(Effect.provide(intakeContext)),
+                  ).pipe(
+                    Effect.provide(intakeContext),
+                    Effect.provideService(
+                      AuthenticatedComposerCommand,
+                      command.type === "message.dispatch" ? command.commandId : undefined,
+                    ),
+                  ),
                 )
                 .pipe(
                   Effect.tap((result) =>
@@ -2329,6 +2367,42 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(threadTools.read(input, currentSession)),
           ),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescuePreflight]: (input) =>
+          rescue?.preflight(input, rescueAccess) ?? rescueUnavailable(input.threadId),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueStart]: (input) =>
+          startup
+            .enqueueCommand(rescue?.start(input, rescueAccess) ?? rescueUnavailable(input.threadId))
+            .pipe(
+              Effect.catchTags({
+                ServerRuntimeStartupError: () =>
+                  Effect.fail(
+                    new ContextRescueError({
+                      threadId: input.threadId,
+                      reason: "source-unavailable",
+                    }),
+                  ),
+              }),
+            ),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueStatus]: (input) =>
+          rescue?.status(input, rescueAccess) ?? rescueUnavailable(input.threadId),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard]: (input) =>
+          startup
+            .enqueueCommand(
+              rescue?.discard(input, rescueAccess) ?? rescueUnavailable(input.threadId),
+            )
+            .pipe(
+              Effect.catchTags({
+                ServerRuntimeStartupError: () =>
+                  Effect.fail(
+                    new ContextRescueError({
+                      threadId: input.threadId,
+                      reason: "source-unavailable",
+                    }),
+                  ),
+              }),
+            ),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueDetails]: (input) =>
+          rescue?.details(input, rescueAccess) ?? rescueUnavailable(input.threadId),
         [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
@@ -2410,6 +2484,12 @@ export const layerWsRpc = (
                         }),
                       ),
                       Effect.provide(intakeContext),
+                      Effect.provideService(
+                        AuthenticatedComposerCommand,
+                        input.reuseExistingThread === true && input.initialMessage !== undefined
+                          ? CommandId.make(`${input.commandId}:initial-message`)
+                          : undefined,
+                      ),
                     ),
                 )
                 .pipe(
@@ -3252,8 +3332,11 @@ export const layerWsRpc = (
         [WS_METHODS.libraryPreviewTransfer]: (input) => libraryTransfer.preview(input),
         [WS_METHODS.libraryTransfer]: (input) => libraryTransfer.send(input),
         [WS_METHODS.libraryList]: () => library.list(),
+        [WS_METHODS.libraryListSkillSummaries]: (input) =>
+          library.listSkillSummaries(input, currentSessionId),
         [WS_METHODS.libraryInspectSource]: (input) => librarySources.inspect(input),
         [WS_METHODS.libraryImportSource]: (input) => librarySources.import(input),
+        [WS_METHODS.libraryAuthorMcpPackage]: (input) => library.authorMcpPackage(input),
         [WS_METHODS.projectSetupInspect]: (input) => projectSetup.inspect(input),
         [WS_METHODS.projectSetupPreview]: (input) => projectSetup.preview(input),
         [WS_METHODS.projectSetupApply]: (input) => projectSetup.apply(input),
@@ -4070,6 +4153,9 @@ export const layer = Layer.unwrap(
     const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
     const tasksPolicyOpt = yield* Effect.serviceOption(ThreadTasksPolicyService);
     const sql = yield* SqlClient.SqlClient;
+    const library = yield* LibraryManagement.LibraryManagement;
+    const rpcSocketsBySession = new Map<AuthSessionId, number>();
+    const socketChange = yield* Semaphore.make(1);
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -4122,6 +4208,29 @@ export const layer = Layer.unwrap(
         const clientAnalyticsProps = readClientAnalyticsProps(request);
         yield* analytics.recordOwners(readClientOwners(request), "client");
         const reportProfiles = yield* serverBrowser.profileReporter;
+        // Register before forking the RPC server so its requests end before index cleanup.
+        yield* Effect.acquireRelease(
+          socketChange.withPermit(
+            Effect.sync(() => {
+              rpcSocketsBySession.set(
+                session.sessionId,
+                (rpcSocketsBySession.get(session.sessionId) ?? 0) + 1,
+              );
+            }),
+          ),
+          () =>
+            socketChange.withPermit(
+              Effect.gen(function* () {
+                const remaining = rpcSocketsBySession.get(session.sessionId)! - 1;
+                if (remaining > 0) {
+                  rpcSocketsBySession.set(session.sessionId, remaining);
+                } else {
+                  rpcSocketsBySession.delete(session.sessionId);
+                  yield* library.releaseSkillSummaryIndexes(session.sessionId);
+                }
+              }),
+            ),
+        );
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
           yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(

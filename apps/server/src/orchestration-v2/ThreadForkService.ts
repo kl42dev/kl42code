@@ -108,6 +108,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         contextPolicyGate: _contextPolicyGate,
         contextRescueOrder,
         contextRescueOrderRevision: _contextRescueOrderRevision,
+        contextRescueBoundaryOrdinal: _contextRescueBoundaryOrdinal,
         ...inherited
       } = input.sourceProjection.thread;
       const forkRevision = CommandId.make(`fork:${input.transferId}`);

@@ -158,6 +158,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadUsageTotals: Schema.optionalKey(Schema.Boolean),
   threadContextPolicy: Schema.optionalKey(Schema.Boolean),
   projectContextPolicy: Schema.optionalKey(Schema.Boolean),
+  threadContextRescue: Schema.optionalKey(Schema.Literal(1)),
   threadPinning: Schema.optionalKey(Schema.Boolean),
   threadPinReorder: Schema.optionalKey(Schema.Boolean),
   threadActiveReorder: Schema.optionalKey(Schema.Boolean),
@@ -258,6 +259,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   offerChatSetting: Schema.optionalKey(Schema.Boolean),
   /** Accepts `sidebar.switchMode` in keybindings config and upsert/remove RPCs. */
   sidebarSwitchModeKeybinding: Schema.optionalKey(Schema.Boolean),
+  /** Serves `library.authorMcpPackage` for portable broker MCP authoring. */
+  libraryMcpAuthorV1: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

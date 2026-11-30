@@ -78,7 +78,6 @@ import {
   ClaudeAgentSdkQueryRunnerError,
   claudeThreadContextPolicyCapabilityFor,
   makeClaudeAdapterV2,
-  suppressesClaudeLegacyIdleCompaction,
 } from "./Adapters/ClaudeAdapterV2.ts";
 import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
@@ -579,6 +578,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly hangSessionScopeClose?: boolean;
     readonly onScopeClose?: Effect.Effect<void>;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly deliverRescueSeed?: ProviderAdapter.ProviderAdapterV2SessionRuntime["deliverRescueSeed"];
     readonly interruptTurn?: Effect.Effect<void>;
     readonly beforeUnload?: Effect.Effect<void>;
     readonly unloads?: Queue.Queue<string>;
@@ -738,6 +738,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             recordLibraryCall(state, "start", turnInput.threadId, turnInput.runtimePolicy).pipe(
               Effect.andThen(options.startTurn ?? Effect.void),
             ),
+          ...(options.deliverRescueSeed === undefined
+            ? {}
+            : { deliverRescueSeed: options.deliverRescueSeed }),
           steerTurn: () => Effect.void,
           interruptTurn: () =>
             Ref.update(state, (current) => ({
@@ -829,6 +832,7 @@ function layerTest(input: {
   readonly hangSessionScopeClose?: boolean;
   readonly onScopeClose?: Effect.Effect<void>;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly deliverRescueSeed?: ProviderAdapter.ProviderAdapterV2SessionRuntime["deliverRescueSeed"];
   readonly interruptTurn?: Effect.Effect<void>;
   readonly beforeUnload?: Effect.Effect<void>;
   readonly unloads?: Queue.Queue<string>;
@@ -899,6 +903,9 @@ function layerTest(input: {
         : { hangSessionScopeClose: input.hangSessionScopeClose }),
       ...(input.onScopeClose === undefined ? {} : { onScopeClose: input.onScopeClose }),
       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+      ...(input.deliverRescueSeed === undefined
+        ? {}
+        : { deliverRescueSeed: input.deliverRescueSeed }),
       ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
       ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
       ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
@@ -2253,6 +2260,98 @@ it.effect("ProviderSessionManagerV2 resumes a thread natively again after its st
       ),
     );
   }),
+);
+
+it.effect.each([
+  { type: "refused", reason: "pre-issue-refused", transfer: "not-sent" },
+  { type: "unknown" },
+] as const)(
+  "a $type rescue delivery releases the idle session without a terminal event",
+  (outcome) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("rescue-session-without-terminal");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* sink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const resume = runtime.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* resume;
+        assert.deepEqual(
+          yield* runtime.deliverRescueSeed!({
+            receiptId: "rescue-session-fixture",
+            binding: {
+              kind: "confirmed",
+              nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+            },
+            seed: { method: "soft", format: "text", payload: "fixture", digest: "fixture-digest" },
+            turn: {
+              appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+              threadId,
+              runId,
+              runOrdinal: 1,
+              providerTurnOrdinal: 1,
+              attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+              rootNodeId: idAllocator.derive.rootNode({ runId }),
+              providerThread,
+              message: {
+                createdBy: "user",
+                creationSource: "web",
+                messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+                text: "continue",
+                attachments: [],
+              },
+              modelSelection,
+              runtimePolicy,
+            },
+          }),
+          outcome,
+        );
+        yield* resume;
+        yield* TestClock.adjust("1 second");
+        assert.deepEqual(
+          {
+            resumes: (yield* Ref.get(state)).resumeCount,
+            live: yield* manager.isLive(providerSessionId),
+          },
+          { resumes: 2, live: false },
+        );
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            deliverRescueSeed: () => Effect.succeed(outcome),
+          }),
+        ),
+      );
+    }),
 );
 
 it.effect("ProviderSessionManagerV2 still idles out a session releaseUnlessBusy kept", () =>
@@ -8867,16 +8966,6 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
           status: "applied",
           target: { mode: "threshold", atTokens: 100_000 },
         });
-        assert.isTrue(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(beforeIdle === undefined ? {} : { providerThread: beforeIdle }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
 
         // Commit idle status as run settlement would, so the test also proves idle invalidation
         // leaves the stored status at "idle" instead of republishing an "active" snapshot.
@@ -8976,16 +9065,6 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
         ])).providerThreads.find((candidate) => candidate.id === providerThread.id);
         assert.isUndefined(afterIdle?.contextPolicyBinding);
         assert.equal(afterIdle?.status, "idle");
-        assert.isFalse(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(afterIdle === undefined ? {} : { providerThread: afterIdle }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -9552,16 +9631,6 @@ it.effect.each([
         assert.equal(finalThread?.status, "idle");
         assert.equal(finalProjection.thread.activeProviderThreadId, initialProviderThread.id);
         assert.equal(finalThread?.nativeThreadRef?.nativeId, nativeSessionId);
-        assert.isFalse(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(finalThread === undefined ? {} : { providerThread: finalThread }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
 
         // Verify a fresh query opened after the invalidation can rebind the same attachment
         // (the epoch fence only rejects pre-invalidation snapshots).

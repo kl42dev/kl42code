@@ -23,7 +23,7 @@ export function LibrarySettings() {
         <SettingsRow
           title={gt("Local Library")}
           description={gt(
-            "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own.",
+            "Imported and authored revisions are stored in each environment's Library. Author portable MCP packages or choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own.",
           )}
           control={
             <Button

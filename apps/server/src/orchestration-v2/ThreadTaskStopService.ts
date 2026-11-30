@@ -1392,6 +1392,9 @@ export const layer: Layer.Layer<
               kind: "execute",
               selectionKind: request.selection.kind,
               targets: mappedTargets,
+              ...(request.selection.kind === "all"
+                ? { contextRescueStop: work.contextRescueStop ?? null }
+                : {}),
             };
           }),
           writeReceipt: Effect.fnUntraced(function* ({ outcomes }) {

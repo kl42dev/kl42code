@@ -327,6 +327,7 @@ export const make = Effect.gen(function* () {
       threadUsageTotals: true,
       threadContextPolicy: true,
       projectContextPolicy: true,
+      threadContextRescue: 1,
       threadPinning: true,
       threadPinReorder: true,
       threadActiveReorder: true,
@@ -381,6 +382,7 @@ export const make = Effect.gen(function* () {
       shellOlderSettled: true,
       offerChatSetting: true,
       sidebarSwitchModeKeybinding: true,
+      libraryMcpAuthorV1: true,
     },
   };
 

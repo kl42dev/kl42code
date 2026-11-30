@@ -9,6 +9,7 @@ import {
   parseRateTable,
   priceUsage,
   priceProviderTurn,
+  quoteCachedRescueRate,
 } from "./usagePricing.ts";
 
 const rate = (input: number, cacheRead?: number) => ({
@@ -524,5 +525,38 @@ describe("usage pricing", () => {
     });
 
     expect(lookupRate(table, "example-model")).toBeNull();
+  });
+});
+
+it("prices rescue only on an exact cached billing route and compatible speed and context tier", () => {
+  const table = parseRateTable({
+    "vendor/fixture": {
+      input_cost_per_token: 0.00001,
+      output_cost_per_token: 0.00002,
+      input_cost_per_token_above_200k_tokens: 0.00003,
+    },
+  });
+  const input = {
+    rateKey: "vendor/fixture",
+    speed: "standard" as const,
+    inputTokens: 100_000,
+    outputTokens: 0,
+    contextTokens: 201_000,
+  };
+  expect(quoteCachedRescueRate(table, new Map(), input)).toEqual({
+    usd: 3,
+    source: "cached-rates",
+  });
+  expect(quoteCachedRescueRate(table, new Map(), { ...input, rateKey: "fixture" })).toBeUndefined();
+  expect(quoteCachedRescueRate(table, new Map(), { ...input, speed: "fast" })).toBeUndefined();
+  expect(
+    quoteCachedRescueRate(table, new Map(), { ...input, contextTokens: undefined }),
+  ).toBeUndefined();
+  const overrides = createOverrideRateTable({
+    "vendor/fixture": { inputCostPerMillionTokens: 20, outputCostPerMillionTokens: 40 },
+  });
+  expect(quoteCachedRescueRate(table, overrides, input)).toEqual({
+    usd: 2,
+    source: "price-override",
   });
 });

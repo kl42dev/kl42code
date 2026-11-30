@@ -3,6 +3,7 @@ import {
   CheckpointRef,
   CheckpointScopeId,
   CommandId,
+  ContextRescueMethod,
   MessageId,
   ContextHandoffId,
   ProviderSessionId,
@@ -644,5 +645,68 @@ describe("live body deduper", () => {
   it("ships a reply whole when its message arrives after it", () => {
     const first = reply(1, "a");
     expect([first, message(2, "a")].map(makeLiveBodyDeduper())[0]).toBe(first);
+  });
+
+  it("keeps context rescue markers bounded without private payloads on wire and detail projections", () => {
+    const item = {
+      id: TurnItemId.make("context-rescue:wire-1"),
+      type: "system_notice" as const,
+      threadId: base.threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 9,
+      status: "completed" as const,
+      title: null,
+      startedAt: null,
+      completedAt: base.completedAt,
+      updatedAt: base.updatedAt,
+      message: "Replacement ready. Seed waiting for the next send.",
+      contextRescue: {
+        version: 1 as const,
+        id: "wire-1",
+        requestId: CommandId.make("req-wire-1"),
+        threadId: base.threadId,
+        actor: "human" as const,
+        route: "fresh" as const,
+        phase: "prepared" as const,
+        order: ContextRescueMethod.literals,
+        candidates: [
+          {
+            method: "soft" as const,
+            disposition: "prepared" as const,
+            transfer: "confirmed" as const,
+          },
+        ],
+        queueHeld: true,
+        replacementCommitted: true,
+        method: "soft" as const,
+        seedTransfer: "not-sent" as const,
+      },
+    } satisfies OrchestrationV2TurnItem;
+    const wire = projectTurnItemForWire(item);
+    const detail = projectTurnItemForDetail(item);
+    const event = projectDomainEventForWire({
+      id: EventId.make("rescue-wire-evt"),
+      type: "turn-item.updated",
+      threadId: base.threadId,
+      occurredAt: base.updatedAt,
+      payload: item,
+    });
+    for (const projected of [wire, detail, event]) {
+      const serialized = JSON.stringify(projected);
+      expect(serialized).not.toContain("inputText");
+      expect(serialized).not.toContain("privateInput");
+      expect(serialized).not.toContain("seedText");
+      expect(serialized).not.toContain("acceptedAuthority");
+      expect(serialized).not.toContain('"seed"');
+    }
+    expect(decodeTurnItem(wire)).toMatchObject({
+      id: item.id,
+      contextRescue: { id: "wire-1", phase: "prepared", method: "soft" },
+    });
   });
 });

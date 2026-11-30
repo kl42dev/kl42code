@@ -367,7 +367,10 @@ compaction policy per project in **Settings → Projects** (on mobile, select a 
 **Settings → Threads**) and override or bypass it for a thread in the Agent panel when the
 thread's provider supports it. Saved policies show whether they are **Applied** or **Saved, not
 applied** along with the reason (for example, when a provider or model version does not yet
-support custom compaction thresholds). A linked preview shows the saved policy with status
+support custom compaction thresholds). On Claude threads, an effective **Off** policy (such as an inherited project default) still skips
+T3 Code's idle compaction and Claude's resume prompt even when native **Off** shows as **Saved,
+not applied** (see [compact long conversations](./providers-claude.md#compact-long-conversations)).
+A linked preview shows the saved policy with status
 unknown; open the thread directly on its owning environment to see whether it applies or to edit it.
 **Stats** shows recorded totals and the last finished
 turn. Costs stay in their reported currencies, and T3 labels its own estimates. A total marked

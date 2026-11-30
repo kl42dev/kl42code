@@ -23,6 +23,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentSessionsScan]: AuthOrchestrationReadScope,
   [WS_METHODS.agentSessionsImport]: AuthOrchestrationOperateScope,
   [WS_METHODS.libraryList]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryListSkillSummaries]: AuthFilesystemReadScope,
   [WS_METHODS.libraryReadRevision]: AuthOrchestrationReadScope,
   [WS_METHODS.libraryPreviewExport]: AuthFilesystemReadScope,
   [WS_METHODS.libraryExportRevision]: AuthFilesystemReadScope,
@@ -39,6 +40,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Inspecting a remote source makes the server download it, so it needs the import's grant.
   [WS_METHODS.libraryInspectSource]: AuthSettingsWriteScope,
   [WS_METHODS.libraryImportSource]: AuthSettingsWriteScope,
+  [WS_METHODS.libraryAuthorMcpPackage]: AuthSettingsWriteScope,
   [WS_METHODS.projectSetupInspect]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupPreview]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupApply]: AuthFilesystemWriteScope,
@@ -133,6 +135,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: AuthOrchestrationOperateScope,
   // Force stop kills agent processes, as Stop on a terminal does.
+  [ORCHESTRATION_V2_WS_METHODS.contextRescueStart]: AuthOrchestrationOperateScope,
+  [ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.steerNativeChild]: AuthOrchestrationOperateScope,
   // A guest link hands thread access to someone outside, like a pairing link.
@@ -167,7 +171,7 @@ export function clientRpcRequiredScopes(
     typeof input === "object" &&
     input !== null &&
     "type" in input &&
-    input.type === "thread.context-policy.set"
+    (input.type === "thread.context-policy.set" || input.type === "thread.context-rescue-order.set")
   )
     return [AuthOrchestrationOperateScope];
   if (method === WS_METHODS.peerLinksExportTransfer) return AuthStandardClientScopes;

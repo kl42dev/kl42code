@@ -9,7 +9,10 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import {
+  BrokerMcpDefinition,
+  LibraryBlockedMcpComponent,
   LibraryComponentId,
+  LibraryMcpComponentMetadata,
   LibraryPackageId,
   LibraryRevisionId,
   LibraryPackageSummary,
@@ -59,6 +62,7 @@ export class LibraryOperationError extends Schema.TaggedError<LibraryOperationEr
     ]),
     actualGeneration: Schema.optionalKey(NonNegativeInt),
     conflicts: Schema.optionalKey(Schema.Array(LibrarySelectionConflict)),
+    blockedMcp: Schema.optionalKey(Schema.Array(LibraryBlockedMcpComponent)),
   },
 ) {
   override get message(): string {
@@ -130,6 +134,7 @@ export const LibraryCommitInput = Schema.Struct({
 export const LibraryRevisionView = Schema.Struct({
   summary: LibraryRevisionSummary,
   components: Schema.Array(LibraryResolvedComponent),
+  mcpDefinitions: Schema.optionalKey(Schema.Array(LibraryMcpComponentMetadata)),
 });
 export const LibraryImportView = Schema.Struct({
   ...LibraryRevisionView.fields,
@@ -213,5 +218,25 @@ export const LibraryCheckoutPin = Schema.Struct({
   locked: Schema.Array(LibraryLockedComponent),
   environmentGeneration: NonNegativeInt,
   checkoutState: Schema.optionalKey(Schema.Literals(["ready", "worktree-missing"])),
+  blockedMcp: Schema.optionalKey(Schema.Array(LibraryBlockedMcpComponent)),
 });
 export type LibraryCheckoutPin = typeof LibraryCheckoutPin.Type;
+
+export const LibraryAuthorMcpPackageInput = Schema.Struct({
+  packageId: LibraryPackageId,
+  componentId: LibraryComponentId,
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  version: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
+  definition: BrokerMcpDefinition,
+});
+export type LibraryAuthorMcpPackageInput = typeof LibraryAuthorMcpPackageInput.Type;
+
+/**
+ * Passthrough wire codec for `library.authorMcpPackage`. Keeps the typed client API while delivering
+ * the complete received JSON value to the authorized handler so strict validation runs before any
+ * excess keys are dropped and every rejection returns sanitized `LibraryOperationError`.
+ */
+export const LibraryAuthorMcpPackageWireInput = Schema.declare<LibraryAuthorMcpPackageInput>(
+  (_input): _input is LibraryAuthorMcpPackageInput => true,
+  { typeConstructor: { _tag: "LibraryAuthorMcpPackageWireInput" } },
+);

@@ -109,6 +109,19 @@ over 200,000 tokens. Each Claude provider's settings can override it:
 - **Never** skips idle compaction and Claude's resume prompt. **Auto-compact after**
   still applies, and you can still compact by hand.
 
+An effective compaction policy of **Off** skips **When you return**, **Before the cache expires**,
+and Claude's resume prompt. Set a project default in **Settings > Projects** (on mobile, select
+the project in **Settings > Threads**). An existing thread override can also supply **Off**.
+The Agent panel can show **Saved, not applied** for Claude Code's built-in auto-compaction while
+T3 Code still skips idle compaction. Manual `/compact` and **Compact now** stay available.
+
+In the [Agent panel](./composer.md#inspect-a-threads-agent), bypass the project default with
+**Provider defaults** or clear a saved **Off** override to restore eligibility when the thread
+updates. Return compaction and Claude's resume prompt still follow **Compact idle threads** and
+their usual eligibility rules. A timer skipped while **Off** was active stays skipped. A later
+completed turn can arm a new timer. An already armed timer can still run if **Off** clears before
+it comes due and the thread is still eligible for **Before the cache expires**.
+
 ## Usage limits
 
 If your Claude subscription runs out of usage mid-turn, the thread shows which

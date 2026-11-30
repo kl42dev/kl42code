@@ -681,6 +681,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     sweepDeletedProjectSettingsOverrides: () =>
       Effect.die("Unexpected deleted project override sweep"),
     peekAgentToolSettings: () => Effect.undefined,
+    peekHasProjectContextPolicy: () => Effect.undefined,
     updateSettings,
     updateProviderInstance: () => Effect.die("Unexpected provider mutation"),
     updateGatewayPreset: () => Effect.die("Unexpected gateway mutation"),

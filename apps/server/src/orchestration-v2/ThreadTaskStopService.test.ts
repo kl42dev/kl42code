@@ -5,6 +5,7 @@ import {
   AuthOrchestrationReadScope,
   AuthSessionId,
   CommandId,
+  ContextRescueMethod,
   EnvironmentId,
   EventId,
   MessageId,
@@ -56,6 +57,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
+import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
@@ -72,6 +74,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as ContextRescueStore from "./ContextRescueStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
@@ -4040,7 +4043,7 @@ describe("ThreadTaskStopService integration", () => {
     assert(run);
     const attempt = projection.attempts.find((attempt) => attempt.id === run.activeAttemptId);
     assert(attempt);
-    yield* mountExactTurn(fake, run, attempt, suffix);
+    const { work } = yield* mountExactTurn(fake, run, attempt, suffix);
 
     const tasks = Context.get(graph, ThreadTasksService);
     const cut = yield* tasks.readSnapshot({ owner, authority, actions: gate });
@@ -4056,8 +4059,160 @@ describe("ThreadTaskStopService integration", () => {
         authority,
         request: { requestId, threadId: tid, selection },
       });
-    return { gate, stop, worker, apply, tid };
+    return { gate, stop, worker, apply, tid, owner, tasks, work };
   });
+
+  const reserveRescueForExactWork = Effect.fn(
+    "ThreadTaskStopService.test.reserveRescueForExactWork",
+  )(function* (work: ReturnType<typeof makeExactTurnCapture>) {
+    const sink = yield* EventSink.EventSinkV2;
+    const receiptId = "rescue-for-exact-work";
+    assert.isTrue(
+      yield* sink.commitContextRescue({
+        record: {
+          receipt: {
+            version: 1,
+            id: receiptId,
+            requestId: CommandId.make(receiptId),
+            threadId: work.threadId,
+            actor: "human",
+            route: "fresh",
+            phase: "reserved",
+            order: ContextRescueMethod.literals,
+            candidates: [],
+            queueHeld: true,
+            replacementCommitted: false,
+            seedTransfer: "not-sent",
+          },
+          principal: { kind: "human", key: defaultAuthority.principal },
+          cutDigest: digest,
+          sourceKey: "exact-work-fixture",
+          source: {
+            providerThreadId: work.providerThreadId,
+            providerSessionId: work.providerSessionId,
+            nativeThreadId: work.native.nativeThreadId,
+            historyHead: "fixture-history",
+            selection: modelSelection,
+          },
+          stopGeneration: 0,
+          markerOrdinal: 1,
+          deadline: 1000,
+          plans: [],
+        },
+      }),
+    );
+    return receiptId;
+  });
+
+  it.effect(
+    "stops rescue at commit even when the only Tasks target is an accepted exact stop",
+    () =>
+      Effect.gen(function* () {
+        const fake = makeExactWorkAdapter(instanceId);
+        yield* Effect.gen(function* () {
+          const store = yield* ThreadTaskStopStore;
+          const { gate, owner, stop, tasks, worker, work } = yield* openExactAction(fake, "rescue");
+          const rescue = Context.get(
+            yield* Layer.build(ContextRescueStore.layer),
+            ContextRescueStore.ContextRescueStore,
+          );
+          const receiptId = yield* reserveRescueForExactWork(work);
+          const cut = yield* tasks.readSnapshot({
+            owner,
+            authority: defaultAuthority,
+            actions: gate,
+          });
+          assert(cut.stopAll);
+          assert.deepEqual(cut.stopAll.targets, [{ kind: "run", count: 1 }]);
+
+          const operationId = uuid(9851);
+          const result = yield* stop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: {
+              threadId: owner.threadId,
+              requestId: operationId,
+              selection: { kind: "all", actionSetStamp: cut.stopAll.actionSetStamp },
+            },
+          });
+          assert.equal(result.receipt.totals.accepted, 1);
+          assert.isFalse(result.receipt.settled);
+          const rescued = yield* rescue.get(receiptId);
+          assert.equal(rescued?.record.receipt.phase, "stopped");
+          assert.equal(rescued?.record.receipt.reason, "interrupted");
+          assert.lengthOf(fake.offered, 0);
+
+          yield* gate.setEnabled(false);
+          const changes = yield* store.subscribeChanges;
+          assert.isTrue(yield* worker.runOnce);
+          const settled = yield* changes.pipe(
+            Stream.filter((change) => change.operationId === operationId),
+            Stream.mapEffect(() =>
+              store.getOperation(operationId).pipe(Effect.map(Option.getOrThrow)),
+            ),
+            Stream.filter(({ operation }) => operation.settled),
+            Stream.runHead,
+          );
+          assert.deepEqual(
+            Option.getOrThrow(settled).targets.map(({ outcome }) => outcome),
+            [{ state: "refused", reason: "policy_denied" }],
+          );
+          assert.deepEqual(yield* rescue.get(receiptId), rescued);
+          assert.lengthOf(fake.offered, 0);
+        }).pipe(Effect.provide(makeIntegrationHarness({ exactAdapter: fake.adapter })));
+      }),
+  );
+
+  it.effect("retakes an exact Tasks cut when a rescue commit advances the reader", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-exact-rescue-recut-" });
+      const databaseLayer = SqlitePersistence.layerFromPath(
+        path.join(directory, "state.sqlite"),
+      ).pipe(Layer.provide(NodeServices.layer));
+      const fake = makeExactWorkAdapter(instanceId);
+      yield* Effect.gen(function* () {
+        const { gate, owner, tasks, work } = yield* openExactAction(fake, "rescue-recut");
+        const input = { owner, authority: defaultAuthority, actions: gate };
+        const before = yield* tasks.readSnapshot(input);
+        assert(before.stopAll);
+        const sink = yield* EventSink.EventSinkV2;
+        const reader = yield* sink.openTasksInvalidationReader({ threadIds: [owner.threadId] });
+        const beforePosition = reader.position();
+        const readingExact = yield* Deferred.make<void>();
+        const writer = yield* Deferred.await(readingExact).pipe(
+          Effect.andThen(reserveRescueForExactWork(work)),
+          Effect.forkScoped,
+        );
+        let exactReads = 0;
+        const ready = yield* tasks.subscribe(input).pipe(
+          Stream.filter((frame) => frame.kind === "ready"),
+          Stream.runHead,
+          Effect.provideService(Statement.CurrentTransformer, (statement) =>
+            statement
+              .compile()[0]
+              .includes("JOIN orchestration_v2_projection_provider_session_bindings AS binding") &&
+            exactReads++ === 0
+              ? Deferred.succeed(readingExact, undefined).pipe(
+                  Effect.andThen(Fiber.join(writer)),
+                  Effect.orDie,
+                  Effect.as(statement),
+                )
+              : Effect.succeed(statement),
+          ),
+        );
+        assert.equal(reader.position(), beforePosition + 1);
+        assert.equal(exactReads, 2);
+        const after = yield* tasks.readSnapshot(input);
+        assert(after.stopAll);
+        assert.notEqual(after.stopAll.actionSetStamp, before.stopAll.actionSetStamp);
+        assert.deepEqual(Option.getOrThrow(ready).stopAll, after.stopAll);
+      }).pipe(
+        Effect.provide(makeIntegrationHarness({ exactAdapter: fake.adapter, databaseLayer })),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 
   it.effect.each([
     "corrupt",
@@ -7240,7 +7395,7 @@ describe("ThreadTaskStopService integration", () => {
           )!;
           assert.strictEqual(autoHeldRun.status, "queued");
           assert.strictEqual(autoHeldRun.queueHeld, true);
-          assert.isUndefined(autoHeldRun.queueHoldReason);
+          assert.strictEqual(autoHeldRun.queueHoldReason, "automatic");
           const mixedCompletingRun = projBeforeMixed.runs.find(
             (r) => r.userMessageId === MessageId.make("msg:p2-7-mixed-complete"),
           )!;

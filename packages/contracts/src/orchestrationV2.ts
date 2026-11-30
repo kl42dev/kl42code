@@ -63,6 +63,7 @@ import {
   ContextRescueOrder,
   ThreadContextPolicy,
 } from "./contextPolicy.ts";
+import { ContextRescueReceipt, ThreadContextRescueOrderSet } from "./contextRescue.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import {
@@ -573,6 +574,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   contextPolicyGate: Schema.optionalKey(ContextPolicyGate),
   contextRescueOrder: Schema.optionalKey(ContextRescueOrder),
   contextRescueOrderRevision: Schema.optionalKey(CommandId),
+  contextRescueBoundaryOrdinal: Schema.optionalKey(PositiveInt),
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -849,12 +851,20 @@ const ProviderContinuationBinding = Schema.Struct({
   nativeThreadId: TrimmedNonEmptyString,
 });
 
-/**
- * @public Closed set of queue hold reasons; absent means today's automatic hold.
- * Later packages (context policy, tool switches) can add their own reasons here.
- */
-export const OrchestrationV2QueueHoldReason = Schema.Literals(["automatic", "tasks_stop"]);
+const LegacyQueueHoldReason = Schema.Literals(["automatic", "tasks_stop"]);
+
+/** @public Independently removable causes of a queued run's hold. */
+export const OrchestrationV2QueueHoldReason = Schema.Literals([
+  ...LegacyQueueHoldReason.literals,
+  "context_rescue",
+]);
 export type OrchestrationV2QueueHoldReason = typeof OrchestrationV2QueueHoldReason.Type;
+
+export const OrchestrationV2QueueHoldReasons = Schema.Array(OrchestrationV2QueueHoldReason).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(OrchestrationV2QueueHoldReason.literals.length),
+  Schema.isUnique(),
+);
 
 export const OrchestrationV2Run = Schema.Struct({
   id: RunId,
@@ -869,7 +879,9 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
-  queueHoldReason: Schema.optional(OrchestrationV2QueueHoldReason),
+  // Older decoders know only the legacy scalar literals and the held bit.
+  queueHoldReason: Schema.optional(LegacyQueueHoldReason),
+  queueHoldReasons: Schema.optionalKey(OrchestrationV2QueueHoldReasons),
   managedHostRecovery: ForwardCompatibleOptional(ManagedProviderRunRecovery),
   steerWhenReadyRunId: Schema.optional(RunId),
   providerContinuation: Schema.optional(ProviderContinuationBinding),
@@ -1350,6 +1362,7 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   contextUsage: Schema.optional(Schema.NullOr(ThreadTokenUsageSnapshot)).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  contextRescueRetired: Schema.optionalKey(Schema.Literal(true)),
   contextPolicyBinding: Schema.optionalKey(ContextPolicyBinding),
   contextPolicyNegotiation: Schema.optionalKey(ContextPolicyNegotiation),
   nativeMetadata: Schema.optional(Schema.NullOr(OrchestrationV2ProviderThreadNativeMetadata)).pipe(
@@ -2143,6 +2156,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("system_notice"),
+    contextRescue: Schema.optionalKey(ContextRescueReceipt),
     message: Schema.String,
     noticeCode: ForwardCompatibleOptional(OrchestrationV2SystemNoticeCode),
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
@@ -3055,6 +3069,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("system_notice"),
+    contextRescue: Schema.optionalKey(ContextRescueReceipt),
     message: Schema.String,
     noticeCode: ForwardCompatibleOptional(OrchestrationV2SystemNoticeCode),
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
@@ -3722,6 +3737,7 @@ export const OrchestrationV2Command = Schema.Union([
     ),
   }),
   ThreadContextPolicySetCommand,
+  ThreadContextRescueOrderSet,
   Schema.Struct({
     type: Schema.Literal("thread.model-selection.set"),
     commandId: CommandId,
@@ -3843,6 +3859,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("queue.resume"),
     commandId: CommandId,
     threadId: ThreadId,
+    holdReason: Schema.optionalKey(Schema.Literal("context_rescue")),
   }),
   Schema.Struct({
     type: Schema.Literal("queued-run.start"),
@@ -4279,6 +4296,11 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getOlderSettledThreads: "orchestration.getOlderSettledThreads",
   getThreadProjection: "orchestration.getThreadProjection",
   readThreadTools: THREAD_TOOLS_READ_METHOD,
+  contextRescuePreflight: "orchestration.contextRescuePreflight",
+  contextRescueStart: "orchestration.contextRescueStart",
+  contextRescueStatus: "orchestration.contextRescueStatus",
+  contextRescueDiscard: "orchestration.contextRescueDiscard",
+  contextRescueDetails: "orchestration.contextRescueDetails",
   getWorkflowScript: "orchestration.getWorkflowScript",
   getNativeChildWork: "orchestration.getNativeChildWork",
   steerNativeChild: "orchestration.steerNativeChild",

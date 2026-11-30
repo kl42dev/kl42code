@@ -397,6 +397,7 @@ const fixture = Effect.fn("fixture")(function* (
         sweepDeletedProjectSettingsOverrides: () =>
           Effect.die("Unexpected deleted project override sweep"),
         peekAgentToolSettings: () => Effect.undefined,
+        peekHasProjectContextPolicy: () => Effect.undefined,
         updateSettings: (patch) =>
           Ref.updateAndGet(settings, (current) => ({
             ...current,
