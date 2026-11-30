@@ -742,6 +742,7 @@ describe("Skills manager QA-2 regressions", () => {
     const confirmPromise = h.adapter.confirmRelayReview();
 
     h.adapter.setQuery("Review");
+    h.adapter.closeDetail();
     const connectRow = h.adapter.getSnapshot().rows.find(({ ref }) => ref.kind === "connect")!;
     const actionRef = connectRow.chips[0]!.ref;
     h.previewPull.mockResolvedValue({
@@ -783,6 +784,7 @@ describe("Skills manager QA-2 regressions", () => {
     h.confirmPull.mockReturnValue(pullInFlight.promise);
     const pullPromise = h.adapter.confirmRelayReview();
     h.adapter.setQuery("Review Kit");
+    h.adapter.closeDetail();
     expect(h.adapter.getSnapshot().detail).toBeNull();
     expect(h.getPortableAvailable()!(linked)).toBe(true);
     expect(h.getPortableAvailable()!(host)).toBe(false);

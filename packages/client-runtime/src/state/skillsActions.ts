@@ -1,4 +1,4 @@
-import { SERVER_OWNED_PROJECT_OVERRIDE_KEYS } from "@t3tools/contracts";
+import { SERVER_OWNED_PROJECT_OVERRIDE_KEYS, type ProviderDriverKind } from "@t3tools/contracts";
 import * as Struct from "effect/Struct";
 import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
 import {
@@ -471,12 +471,6 @@ export function createSkillsActions(
     }
     return "current";
   }
-  function refreshWrittenFile(value: SkillsDetail, result: SkillsResult<unknown>) {
-    if (canAct() && panel?.detail === value && (result.ok || result.error === "conflict")) {
-      close("inventory");
-      sources.retry("inventory");
-    }
-  }
   const methods = {
     openDetail(ref, source) {
       if (!read().visible) return;
@@ -634,24 +628,35 @@ export function createSkillsActions(
       return result;
     },
     async saveFile(content) {
-      const value = detail();
-      if (value?.kind !== "inventory" || !value.binding?.canEdit) return denied;
-      const {
-        instanceId,
-        cwd,
-        skillName,
-        fileId: expectedFileId,
-        revision: expectedRevision,
-      } = value.binding;
-      const result = await run("write", async (_, receipt) => {
-        await auth.call(
-          "writeActivePromptSkill",
-          { instanceId, cwd, skillName, expectedFileId, expectedRevision, content },
-          receipt,
-        );
+      const p = panel;
+      const value = p?.detail;
+      if (!p || value?.kind !== "inventory" || !value.binding?.canEdit) return denied;
+      const binding = value.binding;
+      const { instanceId, cwd, skillName, fileId, revision } = binding;
+      return run("write", async (_, receipt) => {
+        try {
+          const saved = await auth.call(
+            "writeActivePromptSkill",
+            {
+              instanceId,
+              cwd,
+              skillName,
+              expectedFileId: fileId,
+              expectedRevision: revision,
+              content,
+            },
+            receipt,
+          );
+          if (panel === p) {
+            const { saveError: _previousConflict, ...base } = value;
+            p.detail = { ...base, content, binding: { ...binding, revision: saved.revision } };
+          }
+        } catch (error) {
+          if (panel === p && failure(error) === "conflict")
+            p.detail = { ...value, saveError: "conflict" };
+          throw error;
+        }
       });
-      refreshWrittenFile(value, result);
-      return result;
     },
     async deleteFile(driver) {
       const value = detail();
@@ -692,7 +697,10 @@ export function createSkillsActions(
         }
         return removed;
       });
-      refreshWrittenFile(value, result);
+      if (canAct() && panel?.detail === value && result.ok && result.value.deleted) {
+        close("inventory");
+        sources.retry("inventory");
+      }
       return result;
     },
     previewSelection(entries) {
@@ -888,7 +896,7 @@ export function createSkillsActions(
       return panel;
     },
     owns(id?: SkillsSourceId) {
-      return id === undefined || panel?.owners.includes(id);
+      return panel !== null && (id === undefined || panel.owners.includes(id));
     },
     pause(rendered: SkillsDetail | null) {
       standalone?.abort();
@@ -904,7 +912,8 @@ export function createSkillsActions(
     },
     revalidate() {
       if (!panel || busy || !sources.settled(panel.owners)) return;
-      const row = panel.row && sources.rebound(panel.row);
+      const scope = panel.detail.kind === "connect" ? panel.detail.action?.source.scope : undefined;
+      const row = panel.row && sources.rebound(panel.row, scope);
       return panel.row && !row ? ("missing" as const) : revalidatePanel(panel, row);
     },
     reset(tools: boolean) {

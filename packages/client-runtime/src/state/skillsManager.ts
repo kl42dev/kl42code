@@ -158,6 +158,7 @@ export type SkillsDetail =
       readonly status: SkillReadFileResult["status"] | "held";
       readonly truncated: boolean;
       readonly binding: SkillS0EditContext | null;
+      readonly saveError?: "conflict";
       readonly validUtf8?: boolean | null;
       readonly observations?: SkillInventoryRow["observations"];
     }
@@ -420,9 +421,12 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     update,
   );
   const sources = createSkillsSources(read, authority, update, (id, evicted) => {
-    const panel = kept();
-    if (evicted || !panel) actions.close(id);
-    else if (panel.state === "current" && actions.owns(id)) panel.state = "checking";
+    const saved = kept();
+    if (evicted) actions.close(id);
+    else if (view.visible && actions.owns(id) && (!saved || saved.state === "current")) {
+      retainDetail();
+      actions.pause(null);
+    }
   });
   const selectedDriver = () => {
     const { launch, context } = view;
@@ -432,6 +436,10 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     );
   };
   const actions = createSkillsActions(read, authority, sources, update, canAct, selectedDriver);
+  function retainDetail() {
+    const key = actions.panelKey;
+    retained = key ? { key, launch: view.launch, state: "checking" } : null;
+  }
   function update() {
     const previous = snapshot;
     const rendered = sources.rows();
@@ -473,7 +481,12 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     const next: SkillsManagerSnapshot = {
       ...view,
       ...(detailStatus && { detailStatus }),
-      detail: detail?.kind === "pins" ? reuseUnchanged(previous?.detail, detail) : detail,
+      detail:
+        frozen && retained
+          ? frozen.detail
+          : detail?.kind === "pins"
+            ? reuseUnchanged(previous?.detail, detail)
+            : detail,
       busy,
       packageTools,
       ...reuseUnchanged(previous, sources.snapshot()),
@@ -551,8 +564,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       if (view.visible) sources.open(input.connect(actions.portable));
     } else {
       if (suspending) {
-        const key = actions.panelKey;
-        retained = key ? { key, launch: view.launch, state: "checking" } : null;
+        retainDetail();
         actions.pause(snapshot.detail);
       } else {
         retained = null;
@@ -610,7 +622,6 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     setQuery(query) {
       if (!disposed && !view.suspended && query !== view.query) {
         view = { ...view, query };
-        actions.close();
         update();
       }
     },
@@ -621,10 +632,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       if (!disposed && !view.suspended) sources.setFilter(id);
     },
     refresh() {
-      if (view.visible) {
-        actions.close();
-        sources.refresh();
-      }
+      if (view.visible) sources.refresh();
     },
     retry(id) {
       if (view.visible) sources.retry(id);
@@ -633,10 +641,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       if (view.visible) sources.more(id);
     },
     backToFirstResults() {
-      if (view.visible) {
-        actions.close();
-        sources.back();
-      }
+      if (view.visible) sources.back();
     },
     continueHead(ref) {
       if (sources.live(ref)) sources.more(ref.source.scope, ref);

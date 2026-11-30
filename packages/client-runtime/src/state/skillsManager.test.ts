@@ -4,6 +4,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
+  ActivePromptSkillError,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
@@ -16,6 +17,7 @@ import {
   clientRpcRequiredScopes,
   sessionGrantsScope,
   type AuthEnvironmentScope,
+  type ActivePromptWriteSkillResult,
   type AuthSessionState,
   type ServerConfig,
   type SkillInventoryInput,
@@ -49,7 +51,9 @@ type Inputs = Parameters<typeof createSkillsShellAdapter>[0];
 type Environment = ReturnType<Inputs["environment"]> extends Atom.Atom<infer A> ? A : never;
 type CommandName = keyof Inputs["commands"];
 type Request = { readonly environmentId: EnvironmentId; readonly input: unknown };
-type Reply = (request: Request) => Effect.Effect<unknown, SkillInventoryError>;
+type Reply = (
+  request: Request,
+) => Effect.Effect<unknown, SkillInventoryError | ActivePromptSkillError>;
 const host = EnvironmentId.make("host");
 const linked = EnvironmentId.make("linked");
 const project = ProjectId.make("project");
@@ -1015,6 +1019,47 @@ describe("Skills source replacement", () => {
   });
 });
 
+it.each(["saved", "conflict"] as const)(
+  "keeps the file detail through search and a %s write",
+  async (outcome) => {
+    using h = setup({
+      replies: {
+        readSkillInventoryFile: fake(inventory.found),
+        writeActivePromptSkill:
+          outcome === "saved"
+            ? fake({ filePath: "/worktree/SKILL.md", body: "Draft", revision: "saved-revision" })
+            : () =>
+                Effect.fail(
+                  new ActivePromptSkillError({ code: "conflict", detail: "Changed on disk" }),
+                ),
+      },
+    });
+    h.open();
+    h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+    const { detail } = await h.when(({ permissions }) => permissions.saveFile);
+    h.adapter.setQuery("different search");
+    expect(h.adapter.getSnapshot().detail).toBe(detail);
+    expect(h.adapter.getSnapshot().rows).toEqual([]);
+    const result = await h.adapter.saveFile("Draft");
+    if (outcome === "saved") {
+      expect(result).toEqual({ ok: true, value: undefined });
+      expect(h.adapter.getSnapshot().detail).toMatchObject({
+        kind: "inventory",
+        content: "Draft",
+        binding: { revision: "saved-revision" },
+      });
+    } else {
+      expect(result).toEqual({ ok: false, error: "conflict" });
+      expect(h.adapter.getSnapshot().detail).toMatchObject({
+        kind: "inventory",
+        content: inventory.found.content,
+        saveError: "conflict",
+      });
+    }
+    expect(h.names().filter((name) => name === "listSkillInventory")).toHaveLength(1);
+  },
+);
+
 it("explains why stale and unselected Connect spaces cannot run actions", () => {
   const personal = { ...space("private"), stale: true };
   const named = space(team);
@@ -1826,10 +1871,12 @@ describe("Skills suspension", () => {
     "settles a dispatched write with its real %s",
     async (order) => {
       const entered = Promise.withResolvers<AbortSignal>();
-      const reply = Promise.withResolvers<Effect.Effect<void, SkillInventoryError>>();
+      const reply =
+        Promise.withResolvers<Effect.Effect<ActivePromptWriteSkillResult, SkillInventoryError>>();
+      let preview = inventory.found;
       using h = setup({
         replies: {
-          readSkillInventoryFile: fake(inventory.found),
+          readSkillInventoryFile: () => Effect.sync(() => preview),
           writeActivePromptSkill: () =>
             Effect.promise((signal) => {
               entered.resolve(signal);
@@ -1848,8 +1895,20 @@ describe("Skills suspension", () => {
       expect(signal.aborted).toBe(false);
       if (order === "failure after resume") h.adapter.setSuspended(false);
       const failed = order === "failure after resume";
+      if (!failed)
+        preview = {
+          ...preview,
+          content: "draft",
+          s0EditContext: { ...preview.s0EditContext, revision: "saved-revision" },
+        };
       reply.resolve(
-        failed ? Effect.fail(new SkillInventoryError({ reason: "io-error" })) : Effect.void,
+        failed
+          ? Effect.fail(new SkillInventoryError({ reason: "io-error" }))
+          : Effect.succeed({
+              filePath: "/worktree/SKILL.md",
+              body: "draft",
+              revision: "saved-revision",
+            }),
       );
       const result = failed ? { ok: false, error: "io-error" } : { ok: true, value: undefined };
       await expect(write).resolves.toEqual(result);
@@ -1864,7 +1923,14 @@ describe("Skills suspension", () => {
         ]);
         h.adapter.setSuspended(false);
       }
-      await h.when(({ detailStatus, permissions }) => !detailStatus && permissions.saveFile);
+      const resumed = await h.when(
+        ({ detailStatus, permissions }) => !detailStatus && permissions.saveFile,
+      );
+      if (!failed)
+        expect(resumed.detail).toMatchObject({
+          content: "draft",
+          binding: { revision: "saved-revision" },
+        });
     },
   );
 });

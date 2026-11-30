@@ -19,6 +19,7 @@ import type {
   SkillsSourceProgress,
   SkillsSourceStatus,
   SkillsManagerAdapter,
+  SkillsManagerSnapshot,
   SkillsView,
 } from "./skillsManager.ts";
 import type {
@@ -127,9 +128,9 @@ export function createSkillsSources(
     const s = space(ref.scope);
     return lanes.has(ref.scope) && ready(s) && s?.ref === ref && s.role !== null ? s : null;
   };
-  const drop = (id: SkillsSourceId) => {
+  const drop = (id: SkillsSourceId, evicted = false) => {
     lanes.get(id)?.job?.abort();
-    if (lanes.delete(id)) invalidate(id);
+    if (lanes.delete(id)) invalidate(id, evicted);
   };
   function add(l: Lane, rows: Row[]) {
     const offset = Math.max(0, WINDOW - l.rows.length);
@@ -260,7 +261,7 @@ export function createSkillsSources(
     }
     const active = ["private", ...teams];
     for (const id of lanes.keys())
-      if (id !== "inventory" && id !== "local" && !active.includes(id)) drop(id);
+      if (id !== "inventory" && id !== "local" && !active.includes(id)) drop(id, true);
     for (const id of active as ConnectRegistryScope[]) {
       const before = previous?.spaces.find((s) => s.ref.scope === id);
       const s = space(id);
@@ -640,10 +641,17 @@ export function createSkillsSources(
     row: (ref: SkillsRowRef) => [...cached.values()].find((r) => r.view.ref === ref),
     actionRow,
     live: (ref: ConnectSkillsActionRef) => exact(ref.source) && Boolean(actionRow(ref)),
-    rebound(row: SkillsRowView) {
-      return row.ref.kind === "local"
-        ? [...cached.values()].find((r) => reuseUnchanged(row.ref, r.view.ref) === row.ref)
-        : cached.get(row.id);
+    rebound(row: SkillsRowView, scope?: ConnectRegistryScope) {
+      const { ref } = row;
+      if (ref.kind === "inventory")
+        return lanes.get("inventory")?.rows.find((r) => r.view.id === row.id);
+      if (ref.kind === "local")
+        return lanes.get("local")?.rows.find((r) => reuseUnchanged(ref, r.view.ref) === ref);
+      const scopes = scope ? [scope] : row.chips.map((chip) => chip.ref.source.scope);
+      return (
+        cached.get(row.id) ??
+        scopes.flatMap((id) => lanes.get(id)?.rows ?? []).find((r) => r.view.id === row.id)
+      );
     },
     settled(ids: readonly SkillsSourceId[]) {
       return (
@@ -708,7 +716,10 @@ export function createSkillsSources(
       if (filter === id) return;
       filter = id;
       if (!restart) return;
-      if (read().visible) start("local");
+      if (read().visible) {
+        invalidate("local", true);
+        start("local");
+      }
       changed();
     },
     refresh() {
@@ -787,7 +798,7 @@ export function createSkillsSources(
         teamScopes: teams,
         sources,
         sourceProgress: progress,
-        teams: (shared?.spaces ?? []).map((s) => {
+        teams: (shared?.spaces ?? []).map((s): SkillsManagerSnapshot["teams"][number] => {
           const { ref, displayName, role, status, stale } = s;
           const selected = ref.scope === "private" || teams.includes(ref.scope);
           const actionUnavailable = !selected
