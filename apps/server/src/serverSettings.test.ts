@@ -1016,6 +1016,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         const generatorConfig = {
           kind: "openaiCompatible",
           baseUrl: "https://generator.example.invalid/v1",
+          apiKey: "",
           enabled: true,
         } as const;
         yield* service.updateSettings({
