@@ -2230,6 +2230,22 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       caseVariant: true,
     },
     {
+      driver: "claudeAgent",
+      listing: "claudeAgent",
+      directory: ".claude/skills/synced",
+      managed: "builtIn",
+      linked: false,
+      caseVariant: false,
+    },
+    {
+      driver: "claudeAgent",
+      listing: "fx",
+      directory: ".claude/skills/.trash",
+      managed: "builtIn",
+      linked: true,
+      caseVariant: false,
+    },
+    {
       driver: "cursor",
       listing: "cursor",
       directory: ".cursor/skills-cursor",
@@ -4329,5 +4345,167 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         );
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "evaluates S0 edit context without probing providers and requires KnownWorkspaces for project cwd",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-s0-edit-context-" }),
+        );
+        const home = path.join(root, "home");
+        const workspace = path.join(root, "registered-repo");
+        const taskOnlyCheckout = path.join(root, "task-folder-checkout");
+        yield* fs.makeDirectory(home);
+        yield* fs.makeDirectory(workspace);
+        yield* fs.makeDirectory(taskOnlyCheckout);
+
+        const editable = yield* writeSkill(
+          path.join(workspace, ".agents", "skills"),
+          "review",
+          "# Review\n",
+        );
+        const taskSkill = yield* writeSkill(
+          path.join(taskOnlyCheckout, ".agents", "skills"),
+          "task-skill",
+          "# Task\n",
+        );
+        const linkedDir = path.join(workspace, ".agents", "skills", "linked");
+        yield* fs.symlink(path.dirname(editable.file), linkedDir);
+        const linkedFile = path.join(linkedDir, "SKILL.md");
+
+        const synced = yield* writeSkill(
+          path.join(home, ".claude", "skills", "synced"),
+          "acct",
+          "# Synced\n",
+        );
+        const trashed = yield* writeSkill(
+          path.join(home, ".claude", "skills", ".trash"),
+          "old",
+          "# Trash\n",
+        );
+
+        const bytesOf = (text: string) => new TextEncoder().encode(text);
+        const editableInfo = yield* fs.stat(editable.file);
+        const taskInfo = yield* fs.stat(taskSkill.file);
+        const syncedInfo = yield* fs.stat(synced.file);
+        const trashedInfo = yield* fs.stat(trashed.file);
+
+        const claudeId = ProviderInstanceId.make("claudeAgent");
+        const codexId = ProviderInstanceId.make("codex");
+        const environment = { HOME: home, ProgramFiles: path.join(root, "program-files") };
+        const claudeRoots = (cwd: string | null) =>
+          claudeManagedSkillRoots({ homePath: path.join(home, ".claude") }, cwd, environment).pipe(
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(HostProcess.Platform, "win32"),
+          );
+
+        const instances = [
+          {
+            instanceId: claudeId,
+            managedSkillRoots: claudeRoots,
+            snapshotForCwd: () => Effect.die("evaluateSkillEditContext must not probe providers"),
+          },
+          {
+            instanceId: codexId,
+            snapshotForCwd: () => Effect.die("evaluateSkillEditContext must not probe providers"),
+          },
+        ] as unknown as ReadonlyArray<ProviderInstance>;
+
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({ activePromptsEnabled: true }),
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, environment),
+              Layer.mock(KnownWorkspaces)({
+                contains: (real) => Effect.succeed(real === workspace),
+              }),
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.succeed([]),
+                refreshInstance: () => Effect.die("must not refresh instance"),
+                refreshMachineSkills: () => Effect.die("must not refresh machine skills"),
+                refreshWorkspaceSnapshot: () => Effect.die("must not refresh workspace snapshot"),
+                invalidateWorkspaceCatalogs: () => Effect.void,
+                personalSkillReaders: () => Effect.succeed(new Set()),
+                workspaceSkillInventory: () => Effect.succeed({ outcome: "unsupported" as const }),
+              }),
+              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                listInstances: Effect.succeed(instances),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+              Layer.mock(ProjectStore.ProjectStoreV2)({}),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+
+          const ok = yield* service.evaluateSkillEditContext({
+            instanceId: codexId,
+            driver: ProviderDriverKind.make("codex"),
+            skill: { name: "review", path: editable.file, enabled: true, scope: "project" },
+            cwd: workspace,
+            file: { file: editable.file, real: editable.file, info: editableInfo },
+            bytes: bytesOf("# Review\n"),
+          });
+          assert.isDefined(ok);
+          assert.strictEqual(ok!.instanceId, codexId);
+          assert.strictEqual(ok!.skillName, "review");
+          assert.strictEqual(ok!.cwd, workspace);
+          assert.isTrue(ok!.canEdit);
+          assert.isTrue(ok!.canDelete);
+
+          // Symlinked editable skill keeps edit true and delete false.
+          const viaLink = yield* service.evaluateSkillEditContext({
+            instanceId: codexId,
+            driver: ProviderDriverKind.make("codex"),
+            skill: { name: "linked", path: linkedFile, enabled: true, scope: "project" },
+            cwd: workspace,
+            file: { file: linkedFile, real: editable.file, info: editableInfo },
+            bytes: bytesOf("# Review\n"),
+          });
+          assert.isDefined(viaLink);
+          assert.isTrue(viaLink!.canEdit);
+          assert.isFalse(viaLink!.canDelete);
+
+          // C-7: checkout outside KnownWorkspaces receives no s0EditContext.
+          const unowned = yield* service.evaluateSkillEditContext({
+            instanceId: codexId,
+            driver: ProviderDriverKind.make("codex"),
+            skill: { name: "task-skill", path: taskSkill.file, enabled: true, scope: "project" },
+            cwd: taskOnlyCheckout,
+            file: { file: taskSkill.file, real: taskSkill.file, info: taskInfo },
+            bytes: bytesOf("# Task\n"),
+          });
+          assert.isUndefined(unowned);
+
+          // Protected Claude roots and admin/managed scopes receive no s0EditContext.
+          for (const candidate of [
+            { file: synced.file, info: syncedInfo, name: "acct", scope: "user" },
+            { file: trashed.file, info: trashedInfo, name: "old", scope: "user" },
+            { file: editable.file, info: editableInfo, name: "review", scope: "admin" },
+          ]) {
+            const refused = yield* service.evaluateSkillEditContext({
+              instanceId: claudeId,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              skill: {
+                name: candidate.name,
+                path: candidate.file,
+                enabled: true,
+                scope: candidate.scope,
+              },
+              cwd: workspace,
+              file: { file: candidate.file, real: candidate.file, info: candidate.info },
+              bytes: bytesOf("# Body\n"),
+            });
+            assert.isUndefined(refused);
+          }
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });

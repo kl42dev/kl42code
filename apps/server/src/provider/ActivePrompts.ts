@@ -14,6 +14,7 @@ import {
   type ActivePromptReadSkillInput,
   type ActivePromptReadSkillResult,
   ActivePromptSkillError,
+  ActivePromptSkillName,
   type ActivePromptWriteSkillInput,
   type ActivePromptWriteSkillResult,
   DEFAULT_SERVER_SETTINGS,
@@ -33,7 +34,9 @@ import {
   type OrchestrationV2AppThread,
   PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
   type ProjectId,
+  type ProviderDriverKind,
   type ProviderInstanceId,
+  type SkillS0EditContext,
   mergeActivePromptCatalog,
   type ServerProvider,
   type ServerProviderSkill,
@@ -58,6 +61,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -178,6 +182,20 @@ function decodeSkillBytes(bytes: Uint8Array) {
   }
 }
 
+interface EvaluateSkillEditContextInput {
+  readonly instanceId: ProviderInstanceId;
+  readonly driver: ProviderDriverKind;
+  readonly skill: ServerProviderSkill;
+  readonly cwd: string | null;
+  readonly file: {
+    readonly file: string;
+    readonly real: string;
+    readonly info: FileSystem.File.Info;
+  };
+  readonly bytes: Uint8Array;
+  readonly protectedCopy?: boolean;
+}
+
 export class ActivePrompts extends Context.Service<
   ActivePrompts,
   {
@@ -204,6 +222,13 @@ export class ActivePrompts extends Context.Service<
     readonly readSkill: (
       input: ActivePromptReadSkillInput,
     ) => Effect.Effect<ActivePromptReadSkillResult, ActivePromptSkillError>;
+    /**
+     * Computes S0 edit eligibility and tokens from a held winning listing and already-read bytes
+     * without invoking provider discovery. Returns undefined when editing must be withheld.
+     */
+    readonly evaluateSkillEditContext: (
+      input: EvaluateSkillEditContextInput,
+    ) => Effect.Effect<SkillS0EditContext | undefined>;
     readonly writeSkill: (
       input: ActivePromptWriteSkillInput,
     ) => Effect.Effect<ActivePromptWriteSkillResult, ActivePromptSkillError>;
@@ -1218,27 +1243,44 @@ export const layer = Layer.effect(
       }
     });
 
+    // Resolves trusted edit roots using a known driver without triggering provider discovery.
+    const trustedRootsForDriver = Effect.fn("ActivePrompts.trustedRootsForDriver")(
+      function* (input: {
+        readonly instanceId: ProviderInstanceId;
+        readonly driver: ProviderDriverKind | undefined;
+        readonly workspace: { readonly lexical: string; readonly real: string } | null;
+      }) {
+        const roots: Array<{ readonly lexical: string; readonly real: string }> = [];
+        if (input.workspace !== null) roots.push(input.workspace);
+        if (Option.isSome(homeDirectory)) {
+          const home = homeDirectory.value;
+          const claudeConfig =
+            activePromptSkillCreationRoots(input.driver)?.claudeConfig === true
+              ? [yield* claudeConfigDirectory(input.instanceId, input.workspace?.lexical ?? null)]
+              : [];
+          for (const candidate of [home, ...claudeConfig]) {
+            const real = yield* realPathOrNull(candidate);
+            if (real !== null) roots.push({ lexical: path.resolve(candidate), real });
+          }
+        }
+        return roots;
+      },
+    );
+
     // Folders whose skill files T3 may change: the selected registered project and personal ones.
     const trustedRoots = Effect.fn("ActivePrompts.trustedRoots")(function* (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string | null;
       readonly workspace: { readonly lexical: string; readonly real: string } | null;
     }) {
-      const roots: Array<{ readonly lexical: string; readonly real: string }> = [];
-      if (input.workspace !== null) roots.push(input.workspace);
-      if (Option.isSome(homeDirectory)) {
-        const home = homeDirectory.value;
-        const provider = yield* providerFor(input.instanceId, input.cwd);
-        const claudeConfig =
-          activePromptSkillCreationRoots(provider?.driver)?.claudeConfig === true
-            ? [yield* claudeConfigDirectory(input.instanceId, input.workspace?.lexical ?? null)]
-            : [];
-        for (const candidate of [home, ...claudeConfig]) {
-          const real = yield* realPathOrNull(candidate);
-          if (real !== null) roots.push({ lexical: path.resolve(candidate), real });
-        }
-      }
-      return roots;
+      const provider = Option.isSome(homeDirectory)
+        ? yield* providerFor(input.instanceId, input.cwd)
+        : undefined;
+      return yield* trustedRootsForDriver({
+        instanceId: input.instanceId,
+        driver: provider?.driver,
+        workspace: input.workspace,
+      });
     });
 
     const stateDirectory = Option.isSome(serverConfig)
@@ -1641,6 +1683,50 @@ export const layer = Layer.effect(
       );
     };
 
+    const decodeSkillNameOption = Schema.decodeUnknownOption(ActivePromptSkillName);
+
+    const evaluateSkillEditContext = Effect.fn("ActivePrompts.evaluateSkillEditContext")(function* (
+      input: EvaluateSkillEditContextInput,
+    ) {
+      if (input.protectedCopy === true) return undefined;
+      const decodedName = decodeSkillNameOption(input.skill.name);
+      if (Option.isNone(decodedName)) return undefined;
+      const decoded = decodeSkillBytes(input.bytes);
+      if (decoded.truncated || !decoded.validUtf8 || decoded.revision === undefined) {
+        return undefined;
+      }
+      // C-7: TaskFolderStore checkouts outside KnownWorkspaces remain read-only preview in S1.
+      const workspace = input.cwd === null ? null : yield* registeredWorkspace(input.cwd);
+      if (input.cwd !== null && workspace === null) {
+        return undefined;
+      }
+      const roots = yield* trustedRootsForDriver({
+        instanceId: input.instanceId,
+        driver: input.driver,
+        workspace,
+      });
+      const managed = yield* managementOfSkillFile(
+        input.skill,
+        { file: input.file.file, real: input.file.real },
+        input.cwd,
+      );
+      const refusal = yield* changeRefusal({
+        real: input.file.real,
+        managed,
+        roots,
+      });
+      if (refusal !== undefined) return undefined;
+      return {
+        instanceId: input.instanceId,
+        skillName: decodedName.value,
+        cwd: workspace === null ? null : workspace.lexical,
+        fileId: skillFileId(input.file.real, input.file.info),
+        revision: decoded.revision,
+        canEdit: true,
+        canDelete: linkFreeWithinRoot({ file: input.file.file, real: input.file.real }, roots),
+      } satisfies SkillS0EditContext;
+    });
+
     // Recheck the named file after disk I/O, before mutating its open handle.
     const requireSameFile = Effect.fn("ActivePrompts.requireSameFile")(function* (
       target: { readonly skill: ServerProviderSkill },
@@ -1975,6 +2061,7 @@ export const layer = Layer.effect(
       forThread,
       listSkills,
       readSkill,
+      evaluateSkillEditContext,
       writeSkill,
       createSkill,
       deleteSkill,
@@ -2006,6 +2093,9 @@ export const layerEmpty = Layer.succeed(
         truncated: false,
         unavailableReason: "missing",
       });
+    }),
+    evaluateSkillEditContext: Effect.fn("ActivePrompts.evaluateSkillEditContext")(function () {
+      return Effect.undefined;
     }),
     writeSkill: Effect.fn("ActivePrompts.writeSkill")(function () {
       return Effect.fail(
