@@ -1,7 +1,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import {
   ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES,
+  ActivePromptSkillName,
   AuthFilesystemReadScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
@@ -20,6 +22,7 @@ import {
 } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -29,6 +32,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -59,8 +63,8 @@ const FS_ONLY_SCOPES = [AuthFilesystemReadScope] as const;
 const decodePage = Schema.decodeUnknownSync(SkillInventoryPage);
 const decodeReadResult = Schema.decodeUnknownSync(SkillReadFileResult);
 
-const makeServerConfigLayer = (root: string, path: Path.Path) =>
-  ServerConfig.layerTest(root, path.join(root, ".t3")).pipe(Layer.provide(NodeServices.layer));
+const makeServerConfigLayer = (root: string, path: Path.Path, serverCwd = root) =>
+  ServerConfig.layerTest(serverCwd, path.join(root, ".t3")).pipe(Layer.provide(NodeServices.layer));
 
 const makeProjectRow = (input: {
   readonly projectId: ProjectId;
@@ -157,20 +161,25 @@ const makeSkillInventoryHarness = (input: {
   readonly root: string;
   readonly home: string;
   readonly path: Path.Path;
+  readonly serverCwd?: string;
   readonly environmentId?: () => EnvironmentId;
   readonly projects?: ReadonlyArray<ProjectStore.ProjectRow>;
+  readonly getProject?: (projectId: ProjectId) => ProjectStore.ProjectRow | undefined;
   readonly threads?: ReadonlyArray<OrchestrationV2AppThread>;
   readonly providers?: () => ReadonlyArray<ServerProvider>;
   readonly instances?: ReadonlyArray<ProviderInstance>;
   readonly workspaceSkillInventory?: (req: {
     readonly instanceId: ProviderInstanceId;
     readonly cwd: string | null;
+    readonly scanCwd?: string;
   }) => WorkspaceSkillInventory;
+  readonly allowRefreshMachineSkills?: () => boolean;
   readonly taskFolderStore?: Partial<TaskFolderStore["Service"]>;
   readonly knownWorkspacesContains?: (realPath: string) => boolean;
   readonly providerSettings?: ServerSettings.ServerSettingsService["Service"];
   readonly environment?: NodeJS.ProcessEnv;
   readonly activePromptsLayer?: Layer.Layer<ActivePrompts.ActivePrompts>;
+  readonly fileSystemLayer?: Layer.Layer<FileSystem.FileSystem>;
 }) => {
   const projectMap = new Map(
     (input.projects ?? []).map((project) => [project.projectId, project] as const),
@@ -184,12 +193,20 @@ const makeSkillInventoryHarness = (input: {
   const providerRegistryLayer = Layer.mock(ProviderRegistry)({
     getProviders: Effect.sync(() => (input.providers ? input.providers() : [])),
     refresh: () => Effect.die("SkillInventory must never call ProviderRegistry.refresh"),
-    refreshInstance: () => Effect.die("SkillInventory must never call refreshInstance"),
-    refreshMachineSkills: () => Effect.die("SkillInventory must never call refreshMachineSkills"),
+    refreshInstance: () =>
+      input.allowRefreshMachineSkills?.()
+        ? Effect.void
+        : Effect.die("SkillInventory must never call refreshInstance"),
+    refreshMachineSkills: () =>
+      input.allowRefreshMachineSkills?.()
+        ? Effect.void
+        : Effect.die("SkillInventory must never call refreshMachineSkills"),
     refreshWorkspaceSnapshot: () =>
       Effect.die("SkillInventory must never call refreshWorkspaceSnapshot"),
     invalidateWorkspaceCatalogs: () =>
-      Effect.die("SkillInventory must never call invalidateWorkspaceCatalogs"),
+      input.allowRefreshMachineSkills?.()
+        ? Effect.void
+        : Effect.die("SkillInventory must never call invalidateWorkspaceCatalogs"),
     personalSkillReaders: () => Effect.succeed(new Set()),
     workspaceSkillInventory: (req) =>
       Effect.sync(() =>
@@ -205,7 +222,7 @@ const makeSkillInventoryHarness = (input: {
   });
 
   const baseDeps = Layer.mergeAll(
-    makeServerConfigLayer(input.root, input.path),
+    makeServerConfigLayer(input.root, input.path, input.serverCwd ?? input.root),
     Layer.succeed(HostProcess.HomeDirectory, input.home),
     Layer.succeed(HostProcess.Environment, env),
     Layer.succeed(HostProcess.Platform, "win32"),
@@ -217,7 +234,7 @@ const makeSkillInventoryHarness = (input: {
       : ServerSettings.layerTest({ activePromptsEnabled: true }),
     Layer.mock(ProjectStore.ProjectStoreV2)({
       get: (projectId) => {
-        const row = projectMap.get(projectId);
+        const row = input.getProject ? input.getProject(projectId) : projectMap.get(projectId);
         return Effect.succeed(row === undefined ? Option.none() : Option.some(row));
       },
     }),
@@ -239,11 +256,15 @@ const makeSkillInventoryHarness = (input: {
     }),
     providerRegistryLayer,
     instanceRegistryLayer,
+    ...(input.fileSystemLayer ? [input.fileSystemLayer] : []),
   );
 
   const activePromptsLayer =
     input.activePromptsLayer ?? ActivePrompts.layer.pipe(Layer.provide(baseDeps));
-  return SkillInventory.layer.pipe(Layer.provide(Layer.mergeAll(baseDeps, activePromptsLayer)));
+  return Layer.mergeAll(
+    SkillInventory.layer.pipe(Layer.provide(Layer.mergeAll(baseDeps, activePromptsLayer))),
+    activePromptsLayer,
+  );
 };
 
 it.layer(NodeServices.layer)("SkillInventory", (it) => {
@@ -347,7 +368,7 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             assert.strictEqual(fsOnlyRead.requiredScope, AuthOrchestrationReadScope);
           }
 
-          // Narrow client gets checkout:"environment" on environment & scratch, checkout:"held" on project/thread.
+          // Narrow client gets checkout:"environment" only for { kind: "environment" }; scratch thread gets "held" (C-7).
           const envPage = decodePage(
             yield* service.listInventory(
               { target: { kind: "environment" } },
@@ -366,7 +387,7 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
               { sessionId: SESSION_A, scopes: NARROW_SCOPES },
             ),
           );
-          assert.strictEqual(scratchPage.checkout, "environment");
+          assert.strictEqual(scratchPage.checkout, "held");
           assert.strictEqual(scratchPage.coverage, "partial-no-fs-read");
 
           const projectPage = decodePage(
@@ -1318,9 +1339,16 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             assert.isUndefined(taskRead.s0EditContext);
           }
 
-          // Replacing a file with a new inode after snapshot yields snapshot-changed.
-          yield* fs.remove(editable.file);
+          // P3-2: Replacing a file while keeping the original alive guarantees a distinct inode -> snapshot-changed.
+          const oldEditableStat = yield* fs.lstat(editable.file);
+          const keptOldEditable = path.join(root, "kept-old-editable.md");
+          yield* fs.rename(editable.file, keptOldEditable);
           yield* fs.writeFileString(editable.file, "# Replaced Inode\n");
+          const newEditableStat = yield* fs.lstat(editable.file);
+          assert.notStrictEqual(
+            Option.getOrUndefined(newEditableStat.ino),
+            Option.getOrUndefined(oldEditableStat.ino),
+          );
           const replacedErr = yield* Effect.flip(
             service.readFile(
               {
@@ -1609,6 +1637,1528 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           );
           assert.strictEqual(scratchPage.checkout, "environment");
           assert.isUndefined(scratchPage.rows.find((row) => row.name === "scratch-only"));
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "P1-1: refuses supplemental roots escaping verified boundary or pointing into server-internal dirs before open",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p1-1-" }),
+        );
+        const home = path.join(root, "home");
+        const repoInternal = path.join(root, "repo-internal");
+        const repoEscape = path.join(root, "repo-escape");
+        const secretsDir = path.join(root, ".t3", "userdata", "secrets");
+        const outsideDir = path.join(root, "outside-skills");
+        const projInternal = ProjectId.make("proj-internal-supp");
+        const projEscape = ProjectId.make("proj-escape-supp");
+
+        for (const dir of [
+          home,
+          path.join(repoInternal, ".agents"),
+          path.join(repoEscape, ".agents"),
+        ]) {
+          yield* fs.makeDirectory(dir, { recursive: true });
+        }
+        const secretSkill = yield* writeSkillFile(
+          secretsDir,
+          "secret-skill",
+          "---\nname: Secret Frontmatter\ndescription: TOP_SECRET_LEAK\n---\nBody\n",
+        );
+        const outsideSkill = yield* writeSkillFile(
+          outsideDir,
+          "outside-skill",
+          "---\nname: Escaped Frontmatter\ndescription: OUTSIDE_LEAK\n---\nBody\n",
+        );
+        yield* fs.symlink(secretsDir, path.join(repoInternal, ".agents", "skills"));
+        yield* fs.symlink(outsideDir, path.join(repoEscape, ".agents", "skills"));
+
+        const openedPaths: Array<string> = [];
+        const spyFs = Layer.succeed(FileSystem.FileSystem, {
+          ...fs,
+          open: (filePath, options) => {
+            openedPaths.push(filePath);
+            return fs.open(filePath, options);
+          },
+        });
+
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [
+            makeProjectRow({ projectId: projInternal, workspaceRoot: repoInternal }),
+            makeProjectRow({ projectId: projEscape, workspaceRoot: repoEscape }),
+          ],
+          fileSystemLayer: spyFs,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          const internalPage = yield* service.listInventory(
+            { target: { kind: "project", projectId: projInternal } },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.deepStrictEqual(internalPage.rows, []);
+
+          const escapePage = yield* service.listInventory(
+            { target: { kind: "project", projectId: projEscape } },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.deepStrictEqual(escapePage.rows, []);
+        }).pipe(Effect.provide(layer));
+
+        assert.isFalse(openedPaths.includes(secretSkill.file));
+        assert.isFalse(openedPaths.includes(outsideSkill.file));
+      }),
+  );
+
+  it.effect("P1-3: checks resolved file type and identity before calling open on preview", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p1-3-" }),
+      );
+      const home = path.join(root, "home");
+      const repoDir = path.join(root, "repo");
+      const projectId = ProjectId.make("proj-p1-3");
+      yield* fs.makeDirectory(home, { recursive: true });
+      const skill = yield* writeSkillFile(
+        path.join(repoDir, ".agents", "skills"),
+        "review",
+        "# Review\n",
+      );
+
+      let overrideMode: "normal" | "fifo" | "new-ino" = "normal";
+      const spyFs = Layer.succeed(FileSystem.FileSystem, {
+        ...fs,
+        lstat: (target) =>
+          fs.lstat(target).pipe(
+            Effect.map((info) => {
+              if (target !== skill.file || overrideMode === "normal") return info;
+              if (overrideMode === "fifo") return { ...info, type: "FIFO" as const };
+              return {
+                ...info,
+                ino: Option.some(Option.getOrElse(info.ino, () => 1n) + 9999n),
+              };
+            }),
+          ),
+        open: (target, options) => {
+          if (target === skill.file && overrideMode !== "normal") {
+            return Effect.die(`P1-3: open must not be reached in mode ${overrideMode}`);
+          }
+          return fs.open(target, options);
+        },
+      });
+
+      const layer = makeSkillInventoryHarness({
+        root,
+        home,
+        path,
+        projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
+        fileSystemLayer: spyFs,
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* SkillInventory.SkillInventory;
+        const page = yield* service.listInventory(
+          { target: { kind: "project", projectId } },
+          { sessionId: SESSION_A, scopes: FULL_SCOPES },
+        );
+        assert.strictEqual(page.rows.length, 1);
+        const copyId = page.rows[0]!.copyId;
+
+        overrideMode = "fifo";
+        const fifoRes = yield* service.readFile(
+          { target: { kind: "project", projectId }, snapshotId: page.snapshotId, copyId },
+          { sessionId: SESSION_A, scopes: FULL_SCOPES },
+        );
+        assert.deepStrictEqual(fifoRes, { status: "forbidden", copyId });
+
+        overrideMode = "new-ino";
+        const changedErr = yield* Effect.flip(
+          service.readFile(
+            { target: { kind: "project", projectId }, snapshotId: page.snapshotId, copyId },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          ),
+        );
+        assert.strictEqual(changedErr._tag, "SkillInventoryError");
+        if (changedErr._tag === "SkillInventoryError") {
+          assert.strictEqual(changedErr.reason, "snapshot-changed");
+        }
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "P1-4: keeps queue admission, coalescing, and waiter cleanup atomic under forced-yield scheduling",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p1-4-" }),
+        );
+        const home = path.join(root, "home");
+        const repoDir = path.join(root, "repo");
+        const projectId = ProjectId.make("proj-p1-4");
+        yield* fs.makeDirectory(home, { recursive: true });
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+
+        const threads: Array<OrchestrationV2AppThread> = [];
+        const taskFolders = new Map<string, TaskFolder>();
+        const started = new Map<string, Deferred.Deferred<void>>();
+        const releases = new Map<string, Deferred.Deferred<void>>();
+        const callsByTarget = new Map<string, number>();
+        let activeCount = 0;
+        let maxActiveCount = 0;
+
+        for (let i = 0; i < 8; i += 1) {
+          const wtDir = path.join(root, `task-${i}`, "repo");
+          yield* fs.makeDirectory(wtDir, { recursive: true });
+          threads.push(
+            makeThreadRow({ id: ThreadId.make(`p14-thread-${i}`), projectId, worktreePath: wtDir }),
+          );
+          taskFolders.set(wtDir, {
+            root: path.join(root, `task-${i}`),
+            projectId,
+            projectRoot: repoDir,
+            anchor: root,
+            projectPath: wtDir,
+            projectIsWorktree: false,
+            repositories: [],
+          });
+          started.set(wtDir, yield* Deferred.make<void>());
+          releases.set(wtDir, yield* Deferred.make<void>());
+        }
+
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
+          threads,
+          taskFolderStore: {
+            findContaining: (target) =>
+              Effect.gen(function* () {
+                callsByTarget.set(target, (callsByTarget.get(target) ?? 0) + 1);
+                activeCount += 1;
+                maxActiveCount = Math.max(maxActiveCount, activeCount);
+                const s = started.get(target);
+                if (s !== undefined) yield* Deferred.succeed(s, undefined);
+                const r = releases.get(target);
+                if (r !== undefined) yield* Deferred.await(r);
+                activeCount -= 1;
+                return taskFolders.get(target) ?? null;
+              }),
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          const req = (i: number) =>
+            service
+              .listInventory(
+                { target: { kind: "thread", threadId: ThreadId.make(`p14-thread-${i}`) } },
+                { sessionId: SESSION_A, scopes: FULL_SCOPES },
+              )
+              .pipe(Effect.provideService(References.MaxOpsBeforeYield, 1));
+
+          // Occupy 3 of 4 running slots.
+          const firstThree = yield* Effect.forEach([0, 1, 2], (i) =>
+            Effect.forkChild(req(i), { startImmediately: true }),
+          );
+          for (const i of [0, 1, 2]) {
+            yield* Deferred.await(started.get(threads[i]!.worktreePath!)!);
+          }
+
+          // Race two DIFFERENT targets (3 and 4) AND two IDENTICAL targets (3 and 3) on the 4th slot
+          // with MaxOpsBeforeYield=1 so any non-atomic check-yield-set interleaves immediately.
+          const raceA = yield* Effect.forkChild(req(3));
+          const raceB = yield* Effect.forkChild(req(4));
+          const raceDup = yield* Effect.forkChild(req(3));
+
+          // Let the scheduler run all admission steps until one enters slot 4.
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+          yield* Effect.yieldNow;
+
+          // Release everything and join.
+          for (let i = 0; i < 8; i += 1) {
+            yield* Deferred.succeed(releases.get(threads[i]!.worktreePath!)!, undefined);
+          }
+          yield* Effect.forEach([...firstThree, raceA, raceB, raceDup], Fiber.join);
+
+          assert.isAtMost(maxActiveCount, SkillInventory.SKILL_INVENTORY_MAX_RUNNING_JOBS);
+          assert.strictEqual(callsByTarget.get(threads[3]!.worktreePath!), 1);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "P1-5: charges failed partial prefix reads, marks shortened last prefix truncated, and strips full ServerProviderSkill from descriptors",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p1-5-" }),
+        );
+        const home = path.join(root, "home");
+        const repoDir = path.join(root, "repo");
+        const projA = ProjectId.make("proj-p1-5-desc");
+        const projB = ProjectId.make("proj-p1-5-prefix");
+        yield* fs.makeDirectory(path.join(home, ".agents", "skills"), { recursive: true });
+        yield* fs.makeDirectory(path.join(repoDir, ".agents", "skills"), { recursive: true });
+        const goodSkill = yield* writeSkillFile(
+          path.join(repoDir, ".agents", "skills"),
+          "good",
+          "# Good\n",
+        );
+
+        // (a) Failed partial prefix read MUST charge bytes already read against the 8 MiB budget:
+        //     s-0000 reads 4096 bytes then fails; s-0001..s-1023 read 1023 * 8192 = 8,380,416 bytes;
+        //     only 4096 bytes remain for s-1024 (size 8192), so s-1024 MUST read <= 4096 bytes!
+        const prefixRepo = path.join(root, "repo-prefix");
+        const prefixSkillsRoot = path.join(prefixRepo, ".agents", "skills");
+        yield* fs.makeDirectory(prefixSkillsRoot, { recursive: true });
+        const fakeFiles: Array<string> = [];
+        for (let i = 0; i < 1025; i += 1) {
+          const f = yield* writeSkillFile(
+            prefixSkillsRoot,
+            `s-${String(i).padStart(4, "0")}`,
+            "# s\n",
+          );
+          fakeFiles.push(f.file);
+        }
+        const failFile = fakeFiles[0]!;
+        const lastFile = fakeFiles[1024]!;
+        const fakeFileSet = new Set(fakeFiles);
+        let bytesReadFromLastFile = 0;
+
+        const observedEditSkills: Array<Record<string, unknown>> = [];
+        const spyFs = Layer.succeed(FileSystem.FileSystem, {
+          ...fs,
+          open: (target, options) => {
+            if (!fakeFileSet.has(target)) return fs.open(target, options);
+            return fs.open(target, options).pipe(
+              Effect.map((handle) => {
+                let pos = 0;
+                let readCalls = 0;
+                return {
+                  ...handle,
+                  stat: handle.stat.pipe(
+                    Effect.map((info) => ({ ...info, size: 8192n as FileSystem.Size })),
+                  ),
+                  read: (buf) => {
+                    readCalls += 1;
+                    if (target === failFile && readCalls === 1) {
+                      const n = Math.min(buf.length, 4096);
+                      buf.fill(0x61, 0, n);
+                      pos += n;
+                      return Effect.succeed(n as unknown as FileSystem.Size);
+                    }
+                    if (target === failFile) {
+                      return fs
+                        .open(path.join(root, "does-not-exist-io-err"), { flag: "r" })
+                        .pipe(Effect.scoped, Effect.as(0 as unknown as FileSystem.Size));
+                    }
+                    const rem = Math.max(0, 8192 - pos);
+                    const n = Math.min(buf.length, rem);
+                    buf.fill(0x61, 0, n);
+                    pos += n;
+                    if (target === lastFile) bytesReadFromLastFile += n;
+                    return Effect.succeed(n as unknown as FileSystem.Size);
+                  },
+                };
+              }),
+            );
+          },
+        });
+
+        const hugeDesc = "Z".repeat(256 * 1024);
+        const codexProvider = makeProvider({
+          instanceId: "codex-p15",
+          driver: "codex",
+          workspaceSnapshots: [
+            {
+              cwd: repoDir,
+              skills: [
+                {
+                  name: "good",
+                  description: hugeDesc,
+                  path: goodSkill.file,
+                  enabled: true,
+                  scope: "project",
+                },
+              ],
+            },
+          ],
+        });
+
+        const layerB = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [
+            makeProjectRow({ projectId: projB, workspaceRoot: prefixRepo }),
+            makeProjectRow({ projectId: projA, workspaceRoot: repoDir }),
+          ],
+          providers: () => [codexProvider],
+          fileSystemLayer: spyFs,
+          activePromptsLayer: Layer.mock(ActivePrompts.ActivePrompts)({
+            evaluateSkillEditContext: (req) =>
+              Effect.sync(() => {
+                observedEditSkills.push(req.skill as unknown as Record<string, unknown>);
+                return undefined;
+              }),
+          }),
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          const truncPage = yield* service.listInventory(
+            { target: { kind: "project", projectId: projB }, limit: 10 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(truncPage.coverage, "partial-truncated");
+          assert.isAtMost(bytesReadFromLastFile, 4096);
+
+          const descPage = yield* service.listInventory(
+            { target: { kind: "project", projectId: projA } },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          const goodRow = descPage.rows.find((r) => r.name === "good")!;
+          yield* service.readFile(
+            {
+              target: { kind: "project", projectId: projA },
+              snapshotId: descPage.snapshotId,
+              copyId: goodRow.copyId,
+            },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(observedEditSkills.length, 1);
+          assert.isFalse("description" in observedEditSkills[0]!);
+        }).pipe(Effect.provide(layerB));
+      }),
+  );
+
+  it.effect(
+    "P1-6: enforces single 16-payload budget, cross-session handle fairness, completion-anchored active expiry, and auth before LRU touch",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p1-6-" }),
+        );
+        const home = path.join(root, "home");
+        yield* fs.makeDirectory(home, { recursive: true });
+
+        const projectRows: Array<ProjectStore.ProjectRow> = [];
+        const scanCounts = new Map<string, number>();
+        for (let i = 0; i < 18; i += 1) {
+          const dir = path.join(root, `p-${i}`);
+          yield* writeSkillFile(path.join(dir, ".agents", "skills"), `sk-a-${i}`, "# A\n");
+          yield* writeSkillFile(path.join(dir, ".agents", "skills"), `sk-b-${i}`, "# B\n");
+          projectRows.push(
+            makeProjectRow({ projectId: ProjectId.make(`p16-${i}`), workspaceRoot: dir }),
+          );
+        }
+
+        const spyFs = Layer.succeed(FileSystem.FileSystem, {
+          ...fs,
+          lstat: (target) => {
+            for (const row of projectRows) {
+              if (target === path.join(row.workspaceRoot, ".agents", "skills")) {
+                scanCounts.set(row.projectId, (scanCounts.get(row.projectId) ?? 0) + 1);
+              }
+            }
+            return fs.lstat(target);
+          },
+        });
+
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: projectRows,
+          fileSystemLayer: spyFs,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+
+          // (a) Single 16-payload budget: 16 enriched targets + 16 narrow first pages from distinct sessions
+          //     cannot retain 32 payloads; p16-0 canonical payload must be evicted!
+          for (let i = 0; i < 16; i += 1) {
+            yield* service.listInventory(
+              { target: { kind: "project", projectId: ProjectId.make(`p16-${i}`) }, limit: 1 },
+              { sessionId: AuthSessionId.make(`canon-${i}`), scopes: FULL_SCOPES },
+            );
+          }
+          const scansBeforeNarrow = scanCounts.get("p16-0") ?? 0;
+          for (let i = 0; i < 16; i += 1) {
+            yield* service.listInventory(
+              { target: { kind: "project", projectId: ProjectId.make(`p16-${i}`) }, limit: 1 },
+              { sessionId: AuthSessionId.make(`narrow-${i}`), scopes: NARROW_SCOPES },
+            );
+          }
+          yield* service.listInventory(
+            { target: { kind: "project", projectId: ProjectId.make("p16-0") }, limit: 1 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.isAbove(scanCounts.get("p16-0") ?? 0, scansBeforeNarrow);
+
+          // (b) Cross-session fairness: Session A gets an enriched handle on p16-16;
+          //     noisy Session B makes 16 narrow first pages on p16-17 -> Session A's cursor stays valid!
+          const aPage = yield* service.listInventory(
+            { target: { kind: "project", projectId: ProjectId.make("p16-16") }, limit: 1 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          for (let i = 0; i < 16; i += 1) {
+            yield* service.listInventory(
+              { target: { kind: "project", projectId: ProjectId.make("p16-17") }, limit: 1 },
+              { sessionId: SESSION_B, scopes: NARROW_SCOPES },
+            );
+          }
+          const aPage2 = yield* service.listInventory(
+            {
+              target: { kind: "project", projectId: ProjectId.make("p16-16") },
+              cursor: aPage.nextCursor!,
+              limit: 1,
+            },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(aPage2.rows.length, 1);
+
+          // (c) Anchored expiry: reusing cached p16-16 at age 59s expires at 60s from completion, NOT 119s!
+          yield* TestClock.adjust(Duration.millis(59_000));
+          const bReused = yield* service.listInventory(
+            { target: { kind: "project", projectId: ProjectId.make("p16-16") }, limit: 1 },
+            { sessionId: SESSION_B, scopes: FULL_SCOPES },
+          );
+          yield* TestClock.adjust(Duration.millis(2_000));
+          const bExpired = yield* Effect.flip(
+            service.listInventory(
+              {
+                target: { kind: "project", projectId: ProjectId.make("p16-16") },
+                cursor: bReused.nextCursor!,
+              },
+              { sessionId: SESSION_B, scopes: FULL_SCOPES },
+            ),
+          );
+          assert.strictEqual(bExpired._tag, "SkillInventoryError");
+          if (bExpired._tag === "SkillInventoryError") {
+            assert.strictEqual(bExpired.reason, "cursor-expired");
+          }
+
+          // (d) Ownership checked BEFORE LRU recency touch:
+          //     Session A mints 16 handles (h0..h15). Session B tries h0 (cursor-invalid; must NOT bump h0!).
+          //     Session A mints h16 -> h0 must be evicted (cursor-expired)!
+          const h0 = yield* service.listInventory(
+            { target: { kind: "project", projectId: ProjectId.make("p16-16") }, limit: 1 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          for (let i = 1; i < SkillInventory.SKILL_INVENTORY_CACHE_MAX_ENTRIES; i += 1) {
+            yield* service.listInventory(
+              { target: { kind: "project", projectId: ProjectId.make("p16-16") }, limit: 1 },
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+            );
+          }
+          const foreignErr = yield* Effect.flip(
+            service.listInventory(
+              {
+                target: { kind: "project", projectId: ProjectId.make("p16-16") },
+                cursor: h0.nextCursor!,
+              },
+              { sessionId: SESSION_B, scopes: FULL_SCOPES },
+            ),
+          );
+          assert.strictEqual(foreignErr._tag, "SkillInventoryError");
+          if (foreignErr._tag === "SkillInventoryError") {
+            assert.strictEqual(foreignErr.reason, "cursor-invalid");
+          }
+          // Mint 17th handle for Session A -> h0 should be the LRU victim since Session B did not touch it.
+          yield* service.listInventory(
+            { target: { kind: "project", projectId: ProjectId.make("p16-16") }, limit: 1 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          const h0Evicted = yield* Effect.flip(
+            service.listInventory(
+              {
+                target: { kind: "project", projectId: ProjectId.make("p16-16") },
+                cursor: h0.nextCursor!,
+              },
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+            ),
+          );
+          assert.strictEqual(h0Evicted._tag, "SkillInventoryError");
+          if (h0Evicted._tag === "SkillInventoryError") {
+            assert.strictEqual(h0Evicted.reason, "cursor-expired");
+          }
+
+          // (e) Scope-owned active expiry on an idle server:
+          //     Mint at current time, advance TestClock past 60s with ZERO incoming calls,
+          //     then reset TestClock back before TTL -> active timer already purged the entry!
+          const activePage = yield* service.listInventory(
+            { target: { kind: "project", projectId: ProjectId.make("p16-17") }, limit: 1 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          const beforeIdleMs = yield* Clock.currentTimeMillis;
+          yield* TestClock.adjust(
+            Duration.millis(SkillInventory.SKILL_INVENTORY_CACHE_TTL_MS + 10),
+          );
+          yield* TestClock.setTime(beforeIdleMs + 100);
+          const activelyPurged = yield* Effect.flip(
+            service.listInventory(
+              {
+                target: { kind: "project", projectId: ProjectId.make("p16-17") },
+                cursor: activePage.nextCursor!,
+              },
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+            ),
+          );
+          assert.strictEqual(activelyPurged._tag, "SkillInventoryError");
+          if (activelyPurged._tag === "SkillInventoryError") {
+            assert.strictEqual(activelyPurged.reason, "cursor-expired");
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "P1-7: validates live checkout identity on canonical continuation and binds tracked-folder selection",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p1-7-" }),
+        );
+        const home = path.join(root, "home");
+        const repoV1 = path.join(root, "repo-v1");
+        const repoV2 = path.join(root, "repo-v2");
+        const repoLink = path.join(root, "repo-link");
+        const tracked1 = path.join(root, "tracked-1");
+        const tracked2 = path.join(root, "tracked-2");
+        const projectId = ProjectId.make("proj-p1-7");
+        const wtThreadId = ThreadId.make("thread-p1-7-wt");
+        yield* fs.makeDirectory(home, { recursive: true });
+        yield* writeSkillFile(path.join(repoV1, ".agents", "skills"), "a", "# A\n");
+        yield* writeSkillFile(path.join(repoV1, ".agents", "skills"), "b", "# B\n");
+        yield* writeSkillFile(path.join(repoV2, ".agents", "skills"), "c", "# C\n");
+        yield* writeSkillFile(path.join(tracked1, ".agents", "skills"), "t1", "# T1\n");
+        yield* writeSkillFile(path.join(tracked2, ".agents", "skills"), "t2", "# T2\n");
+        yield* fs.symlink(repoV1, repoLink);
+
+        // Verified T3-marked Git worktree under repoV1.
+        const wtDir = path.join(root, "wt-live");
+        const wtGitDir = path.join(repoV1, ".git", "worktrees", "wt-live");
+        yield* fs.makeDirectory(wtGitDir, { recursive: true });
+        yield* fs.writeFileString(path.join(wtGitDir, "commondir"), "../..\n");
+        yield* fs.writeFileString(path.join(wtGitDir, "gitdir"), `${path.join(wtDir, ".git")}\n`);
+        yield* fs.writeFileString(path.join(wtGitDir, T3_WORKTREE_MARKER), "t3\n");
+        yield* fs.makeDirectory(wtDir, { recursive: true });
+        yield* fs.writeFileString(path.join(wtDir, ".git"), `gitdir: ${wtGitDir}\n`);
+        yield* writeSkillFile(path.join(wtDir, ".agents", "skills"), "w1", "# W1\n");
+        yield* writeSkillFile(path.join(wtDir, ".agents", "skills"), "w2", "# W2\n");
+
+        let currentTracked = [{ name: "t1", path: tracked1 }];
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          getProject: (id) =>
+            id === projectId
+              ? makeProjectRow({
+                  projectId,
+                  workspaceRoot: repoLink,
+                  trackedFolders: currentTracked,
+                })
+              : undefined,
+          threads: [makeThreadRow({ id: wtThreadId, projectId, worktreePath: wtDir })],
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+
+          // 1) Retarget registered root symlink while keeping the same projected path string `repoLink`.
+          const p1 = yield* service.listInventory(
+            { target: { kind: "project", projectId }, limit: 1 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.isNotNull(p1.nextCursor);
+          yield* fs.remove(repoLink);
+          yield* fs.symlink(repoV2, repoLink);
+          const retargetErr = yield* Effect.flip(
+            service.listInventory(
+              { target: { kind: "project", projectId }, cursor: p1.nextCursor!, limit: 1 },
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+            ),
+          );
+          assert.strictEqual(retargetErr._tag, "SkillInventoryError");
+          if (retargetErr._tag === "SkillInventoryError") {
+            assert.strictEqual(retargetErr.reason, "snapshot-changed");
+          }
+          // Restore repoLink -> repoV1.
+          yield* fs.remove(repoLink);
+          yield* fs.symlink(repoV1, repoLink);
+
+          // 2) Removing a verified T3-marked worktree between page 1 and page 2 invalidates continuation.
+          const wtP1 = yield* service.listInventory(
+            { target: { kind: "thread", threadId: wtThreadId }, limit: 1 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(wtP1.checkout, "worktree");
+          yield* fs.remove(wtDir, { recursive: true });
+          const removedWtErr = yield* Effect.flip(
+            service.listInventory(
+              {
+                target: { kind: "thread", threadId: wtThreadId },
+                cursor: wtP1.nextCursor!,
+                limit: 1,
+              },
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+            ),
+          );
+          assert.strictEqual(removedWtErr._tag, "SkillInventoryError");
+          if (removedWtErr._tag === "SkillInventoryError") {
+            assert.strictEqual(removedWtErr.reason, "snapshot-changed");
+          }
+
+          // 3) Changing trackedFolders invalidates BOTH canonical cache reuse AND continuation cursors.
+          const tf1 = yield* service.listInventory(
+            { target: { kind: "project", projectId }, limit: 10 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.isDefined(tf1.rows.find((r) => r.name === "t1"));
+          assert.isUndefined(tf1.rows.find((r) => r.name === "t2"));
+
+          currentTracked = [{ name: "t2", path: tracked2 }];
+          const tf2 = yield* service.listInventory(
+            { target: { kind: "project", projectId }, limit: 10 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.isDefined(tf2.rows.find((r) => r.name === "t2"));
+          assert.isUndefined(tf2.rows.find((r) => r.name === "t1"));
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "P1-8: binds cold personal machine skills to cwd:null for S0 round-trip, rejects mismatched scanDirectory, and revalidates winner alias",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p1-8-" }),
+        );
+        const home = path.join(root, "home");
+        const repoDir = path.join(root, "repo");
+        const otherDir = path.join(root, "other-scan-dir");
+        const projectId = ProjectId.make("proj-p1-8");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* fs.makeDirectory(otherDir, { recursive: true });
+
+        const personalSkill = yield* writeSkillFile(
+          path.join(home, ".agents", "skills"),
+          "personal-s0",
+          "---\nname: personal-s0\n---\n\nOriginal\n",
+        );
+        const mismatchedSkill = yield* writeSkillFile(
+          path.join(repoDir, ".agents", "skills"),
+          "stale-scan",
+          "# Stale Scan\n",
+        );
+        const realAliased = yield* writeSkillFile(
+          path.join(repoDir, ".agents", "skills"),
+          "real-target",
+          "# Aliased\n",
+        );
+        const aliasWinnerDir = path.join(repoDir, ".agents", "skills", "alias-winner");
+        yield* fs.makeDirectory(aliasWinnerDir, { recursive: true });
+        const aliasWinnerLink = path.join(aliasWinnerDir, "SKILL.md");
+        yield* fs.symlink(realAliased.file, aliasWinnerLink);
+
+        const launchDir = path.join(root, "launch-cwd");
+        yield* fs.makeDirectory(launchDir, { recursive: true });
+        const launchConflictSkill = yield* writeSkillFile(
+          path.join(launchDir, ".agents", "skills"),
+          "launch-conflict",
+          "# Launch Conflict\n",
+        );
+        const homeConflictSkill = yield* writeSkillFile(
+          path.join(home, ".agents", "skills"),
+          "launch-conflict",
+          "# Home Conflict\n",
+        );
+
+        const grokId = ProviderInstanceId.make("grok-machine");
+        const mismatchId = ProviderInstanceId.make("codex-mismatch");
+        const aliasId = ProviderInstanceId.make("codex-alias");
+        const disagreeId = ProviderInstanceId.make("codex-disagree");
+
+        const machineSkills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "personal-s0", path: personalSkill.file, enabled: true, scope: "user" },
+        ];
+        const mismatchSkills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "stale-scan", path: mismatchedSkill.file, enabled: true, scope: "project" },
+        ];
+        const providers: ReadonlyArray<ServerProvider> = [
+          makeProvider({ instanceId: grokId, driver: "grok", skills: [] }),
+          makeProvider({
+            instanceId: mismatchId,
+            driver: "codex",
+            workspaceSnapshots: [{ cwd: repoDir, skills: mismatchSkills }],
+          }),
+          makeProvider({
+            instanceId: aliasId,
+            driver: "codex",
+            workspaceSnapshots: [
+              {
+                cwd: repoDir,
+                skills: [
+                  { name: "aliased", path: aliasWinnerLink, enabled: true, scope: "project" },
+                ],
+              },
+            ],
+          }),
+          makeProvider({
+            instanceId: disagreeId,
+            driver: "codex",
+            skills: [
+              { name: "launch-conflict", path: launchConflictSkill.file, enabled: true },
+              {
+                name: "launch-conflict",
+                path: homeConflictSkill.file,
+                enabled: true,
+                scope: "user",
+              },
+            ],
+          }),
+        ];
+
+        const grokInstance = {
+          instanceId: grokId,
+          driverKind: ProviderDriverKind.make("grok"),
+          machineSkillDiscovery: { roots: () => Effect.succeed([]) },
+        } as unknown as ProviderInstance;
+
+        let allowS0WriteRefresh = false;
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          serverCwd: launchDir,
+          projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
+          providers: () => providers,
+          instances: [grokInstance],
+          allowRefreshMachineSkills: () => allowS0WriteRefresh,
+          knownWorkspacesContains: (real) => real === repoDir,
+          workspaceSkillInventory: ({ instanceId, cwd, scanCwd }) => {
+            if (instanceId === grokId && cwd === null) {
+              return { outcome: "current", snapshot: undefined, machineSkills };
+            }
+            if (instanceId === mismatchId && scanCwd !== undefined && scanCwd !== otherDir) {
+              return { outcome: "stale", snapshot: providers[1]!.workspaceSnapshots![0] };
+            }
+            return { outcome: "current", snapshot: undefined };
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          const activePrompts = yield* ActivePrompts.ActivePrompts;
+
+          const page = yield* service.listInventory(
+            { target: { kind: "project", projectId } },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+
+          // 1) Cold personal machine skill returns cwd:null and succeeds in ActivePrompts.writeSkill!
+          const personalRow = page.rows.find((r) => r.name === "personal-s0");
+          assert.isDefined(personalRow);
+          const personalRead = yield* service.readFile(
+            {
+              target: { kind: "project", projectId },
+              snapshotId: page.snapshotId,
+              copyId: personalRow!.copyId,
+            },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(personalRead.status, "found");
+          if (personalRead.status === "found") {
+            assert.isDefined(personalRead.s0EditContext);
+            assert.isNull(personalRead.s0EditContext!.cwd);
+            allowS0WriteRefresh = true;
+            const written = yield* activePrompts.writeSkill({
+              instanceId: personalRead.s0EditContext!.instanceId,
+              cwd: personalRead.s0EditContext!.cwd,
+              skillName: ActivePromptSkillName.make(personalRead.s0EditContext!.skillName),
+              content: "---\nname: personal-s0\n---\n\nUpdated\n",
+              expectedFileId: personalRead.s0EditContext!.fileId,
+              expectedRevision: personalRead.s0EditContext!.revision,
+            });
+            allowS0WriteRefresh = false;
+            assert.isTrue(written.revision.length > 0);
+          }
+
+          // 2) Mismatched snapshot scanDirectory marks instance stale and omits s0EditContext.
+          const mismatchStatus = page.instances.find((i) => i.instanceId === mismatchId)?.status;
+          assert.strictEqual(mismatchStatus, "stale");
+          const mismatchRow = page.rows.find((r) => r.name === "stale-scan");
+          assert.isDefined(mismatchRow);
+          const mismatchRead = yield* service.readFile(
+            {
+              target: { kind: "project", projectId },
+              snapshotId: page.snapshotId,
+              copyId: mismatchRow!.copyId,
+            },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(mismatchRead.status, "found");
+          if (mismatchRead.status === "found") {
+            assert.isUndefined(mismatchRead.s0EditContext);
+          }
+
+          // 3) Deleting the winning binding's own alias while another supplemental alias survives
+          //    keeps preview working via surviving alias but omits s0EditContext for the broken winner!
+          const aliasedRow = page.rows.find((r) => r.name === "aliased");
+          assert.isDefined(aliasedRow);
+          yield* fs.remove(aliasWinnerLink);
+          const aliasedRead = yield* service.readFile(
+            {
+              target: { kind: "project", projectId },
+              snapshotId: page.snapshotId,
+              copyId: aliasedRow!.copyId,
+            },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(aliasedRead.status, "found");
+          if (aliasedRead.status === "found") {
+            assert.isUndefined(aliasedRead.s0EditContext);
+          }
+
+          // 4) Cold fallback winner that disagrees with S0's unfiltered cwd:null winner omits s0EditContext.
+          const disagreeRow = page.rows.find((r) => r.name === "launch-conflict");
+          assert.isDefined(disagreeRow);
+          const disagreeRead = yield* service.readFile(
+            {
+              target: { kind: "project", projectId },
+              snapshotId: page.snapshotId,
+              copyId: disagreeRow!.copyId,
+            },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(disagreeRead.status, "found");
+          if (disagreeRead.status === "found") {
+            assert.isUndefined(disagreeRead.s0EditContext);
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "P2-1: labels narrow scratch-thread inventory as held while keeping environment-only data",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p2-1-" }),
+        );
+        const home = path.join(root, "home");
+        const scratchProjectId = ProjectId.make("proj-p2-1-scratch");
+        const scratchThreadId = ThreadId.make("thread-p2-1-scratch");
+        const scratchRoot = scratchFolderRoot(path.join(root, ".t3"), path);
+
+        const provider = makeProvider({
+          instanceId: "codex",
+          driver: "codex",
+          skills: [
+            {
+              name: "env-skill",
+              path: path.join(home, ".agents", "skills", "env", "SKILL.md"),
+              enabled: true,
+              scope: "user",
+            },
+          ],
+          workspaceSnapshots: [
+            {
+              cwd: scratchRoot,
+              skills: [
+                {
+                  name: "scratch-leak",
+                  path: path.join(scratchRoot, ".agents", "skills", "leak", "SKILL.md"),
+                  enabled: true,
+                  scope: "project",
+                },
+              ],
+            },
+          ],
+        });
+
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId: scratchProjectId, workspaceRoot: scratchRoot })],
+          threads: [makeThreadRow({ id: scratchThreadId, projectId: scratchProjectId })],
+          providers: () => [provider],
+          activePromptsLayer: ActivePrompts.layerEmpty,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          const page = yield* service.listInventory(
+            { target: { kind: "thread", threadId: scratchThreadId } },
+            { sessionId: SESSION_A, scopes: NARROW_SCOPES },
+          );
+          assert.strictEqual(page.checkout, "held");
+          assert.strictEqual(page.coverage, "partial-no-fs-read");
+          assert.deepStrictEqual(
+            page.rows.map((r) => r.name),
+            ["env-skill"],
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("P2-3-inv: deduplicates, caps, and flags protection roots when exceeding cap", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p2-3-inv-" }),
+      );
+      const home = path.join(root, "home");
+      const repoDir = path.join(root, "repo");
+      const projectId = ProjectId.make("proj-p2-3-inv");
+      yield* fs.makeDirectory(home, { recursive: true });
+      yield* fs.makeDirectory(repoDir, { recursive: true });
+
+      const manyRoots = Array.from({ length: 270 }, (_, idx) => ({
+        directory: path.join(root, "managed", `r-${idx}`),
+        kind: "builtIn" as const,
+      }));
+      const instance = {
+        instanceId: ProviderInstanceId.make("many-roots-inst"),
+        driverKind: ProviderDriverKind.make("codex"),
+        managedSkillRoots: () => Effect.succeed(manyRoots),
+      } as unknown as ProviderInstance;
+
+      const layer = makeSkillInventoryHarness({
+        root,
+        home,
+        path,
+        projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
+        instances: [instance],
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* SkillInventory.SkillInventory;
+        const page = yield* service.listInventory(
+          { target: { kind: "project", projectId } },
+          { sessionId: SESSION_A, scopes: FULL_SCOPES },
+        );
+        assert.strictEqual(page.coverage, "partial-truncated");
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "P2-4: preserves neutral machine skills when launch cwd encloses home and reports missing/scanning cold lists accurately",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p2-4-" }),
+        );
+        const home = path.join(root, "home");
+        const repoDir = path.join(home, "repo");
+        const projectId = ProjectId.make("proj-p2-4");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        const grokSkill = yield* writeSkillFile(
+          path.join(home, ".grok", "skills"),
+          "grok-neutral",
+          "# Grok Neutral\n",
+        );
+
+        const grokId = ProviderInstanceId.make("grok-cold");
+        const missingId = ProviderInstanceId.make("codex-missing");
+        const scanningEmptyId = ProviderInstanceId.make("codex-scanning-empty");
+        const scanningStaleId = ProviderInstanceId.make("codex-scanning-stale");
+
+        const providers: ReadonlyArray<ServerProvider> = [
+          makeProvider({ instanceId: grokId, driver: "grok", skills: [] }),
+          makeProvider({ instanceId: missingId, driver: "codex", skills: [] }),
+          makeProvider({ instanceId: scanningEmptyId, driver: "codex", skills: [] }),
+          makeProvider({
+            instanceId: scanningStaleId,
+            driver: "codex",
+            skills: [
+              { name: "stale-fallback", path: grokSkill.file, enabled: true, scope: "user" },
+            ],
+          }),
+        ];
+
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          // Launch cwd (`root`) encloses `home` (`root/home`), like launching from `/`.
+          serverCwd: root,
+          projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
+          providers: () => providers,
+          workspaceSkillInventory: ({ instanceId, cwd }) => {
+            if (instanceId === grokId && cwd === null) {
+              return {
+                outcome: "current",
+                snapshot: undefined,
+                machineSkills: [{ name: "grok-neutral", path: grokSkill.file, enabled: true }],
+              };
+            }
+            if (instanceId === missingId) return { outcome: "missing", snapshot: undefined };
+            if (instanceId === scanningEmptyId) return { outcome: "scanning", snapshot: undefined };
+            if (instanceId === scanningStaleId) return { outcome: "scanning", snapshot: undefined };
+            return { outcome: "current", snapshot: undefined };
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          const page = yield* service.listInventory(
+            { target: { kind: "project", projectId } },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.isDefined(page.rows.find((r) => r.name === "grok-neutral"));
+
+          const statusById = new Map(page.instances.map((i) => [i.instanceId, i.status]));
+          assert.strictEqual(statusById.get(grokId), "held");
+          assert.strictEqual(statusById.get(missingId), "unavailable");
+          assert.strictEqual(statusById.get(scanningEmptyId), "unavailable");
+          assert.strictEqual(statusById.get(scanningStaleId), "stale");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "P2-5: computes foreignRank per (pinKey, copyId) and deduplicates repeated aliases per instance without burning observation slots",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p2-5-" }),
+        );
+        const home = path.join(root, "home");
+        const repoDir = path.join(root, "repo");
+        const projectId = ProjectId.make("proj-p2-5");
+        yield* fs.makeDirectory(home, { recursive: true });
+
+        const fileA = yield* writeSkillFile(path.join(home, ".agents", "skills"), "a", "# A\n");
+        const fileB = yield* writeSkillFile(path.join(home, ".agents", "skills"), "b", "# B\n");
+        const aliasesA: Array<string> = [fileA.file];
+        for (let i = 1; i <= 3; i += 1) {
+          const dir = path.join(repoDir, ".agents", "skills", `alias-a-${i}`);
+          yield* fs.makeDirectory(dir, { recursive: true });
+          const link = path.join(dir, "SKILL.md");
+          yield* fs.symlink(fileA.file, link);
+          aliasesA.push(link);
+        }
+
+        // Provider 0 lists fileA as personal `docs`.
+        // Provider 1 lists fileB as personal `review`.
+        // Provider 2 lists fileA as project `review` via 4 enabled aliases!
+        // Providers 3..8 also list fileA as project `review` (so total 8 unique instances observe fileA).
+        const providers: Array<ServerProvider> = [
+          makeProvider({
+            instanceId: "p0",
+            driver: "codex",
+            workspaceSnapshots: [
+              {
+                cwd: repoDir,
+                skills: [{ name: "docs", path: fileA.file, enabled: true, scope: "user" }],
+              },
+            ],
+          }),
+          makeProvider({
+            instanceId: "p1",
+            driver: "claudeAgent",
+            workspaceSnapshots: [
+              {
+                cwd: repoDir,
+                skills: [{ name: "review", path: fileB.file, enabled: true, scope: "user" }],
+              },
+            ],
+          }),
+          makeProvider({
+            instanceId: "p2",
+            driver: "cursor",
+            workspaceSnapshots: [
+              {
+                cwd: repoDir,
+                skills: aliasesA.map((p) => ({
+                  name: "review",
+                  path: p,
+                  enabled: true,
+                  scope: "project",
+                })),
+              },
+            ],
+          }),
+          ...Array.from({ length: 6 }, (_, idx) =>
+            makeProvider({
+              instanceId: `p${idx + 3}`,
+              driver: "codex",
+              workspaceSnapshots: [
+                {
+                  cwd: repoDir,
+                  skills: [{ name: "review", path: fileA.file, enabled: true, scope: "project" }],
+                },
+              ],
+            }),
+          ),
+        ];
+
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
+          providers: () => providers,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          const page = yield* service.listInventory(
+            { target: { kind: "project", projectId } },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          const rowA = page.rows.find((r) => r.observations.some((o) => o.instanceId === "p0"))!;
+          const rowB = page.rows.find((r) => r.observations.some((o) => o.instanceId === "p1"))!;
+
+          // For pinKey "review", fileB (personal, p1) MUST outrank fileA (project, p2), NOT inherit p0's "docs" scope!
+          const reviewB = rowB.observations.find((o) => o.pinKey === "review")!;
+          const reviewA = rowA.observations.find(
+            (o) => o.instanceId === "p2" && o.pinKey === "review",
+          )!;
+          assert.strictEqual(reviewB.foreignRank, 0);
+          assert.strictEqual(reviewA.foreignRank, 1);
+
+          // All 4 aliases of fileA are preserved independently, while p2 emitted ONLY 1 observation
+          // so all 8 instances (p0, p2..p8) fit without truncating observations!
+          assert.isAtLeast(rowA.aliases.length, 4);
+          assert.strictEqual(rowA.observations.filter((o) => o.instanceId === "p2").length, 1);
+          assert.strictEqual(rowA.observations.length, 8);
+          assert.isFalse(rowA.observationsTruncated);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "P2-6: rejects unknown or virtual copies in readFile before running checkout resolution or disk I/O",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p2-6-" }),
+        );
+        const home = path.join(root, "home");
+        const repoDir = path.join(root, "repo");
+        const projectId = ProjectId.make("proj-p2-6");
+        yield* fs.makeDirectory(home, { recursive: true });
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+
+        let lstatCount = 0;
+        const spyFs = Layer.succeed(FileSystem.FileSystem, {
+          ...fs,
+          lstat: (target) => {
+            lstatCount += 1;
+            return fs.lstat(target);
+          },
+        });
+
+        const ompProvider = makeProvider({
+          instanceId: "omp",
+          driver: "omp",
+          workspaceSnapshots: [
+            { cwd: repoDir, skills: [{ name: "virt", path: "omp:skill:virt", enabled: true }] },
+          ],
+        });
+
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
+          providers: () => [ompProvider],
+          fileSystemLayer: spyFs,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          const page = yield* service.listInventory(
+            { target: { kind: "project", projectId } },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          const virtRow = page.rows.find((r) => r.kind === "virtual")!;
+
+          lstatCount = 0;
+          assert.deepStrictEqual(
+            yield* service.readFile(
+              {
+                target: { kind: "project", projectId },
+                snapshotId: page.snapshotId,
+                copyId: "0123456789abcdef0123456789abcdef",
+              },
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+            ),
+            { status: "missing", copyId: "0123456789abcdef0123456789abcdef" },
+          );
+          assert.strictEqual(lstatCount, 0);
+
+          assert.deepStrictEqual(
+            yield* service.readFile(
+              {
+                target: { kind: "project", projectId },
+                snapshotId: page.snapshotId,
+                copyId: virtRow.copyId,
+              },
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+            ),
+            { status: "virtual", copyId: virtRow.copyId },
+          );
+          assert.strictEqual(lstatCount, 0);
+        }).pipe(Effect.provide(layer));
+
+        // Managed-root cap in ActivePrompts.evaluateSkillEditContext fails closed past 256 roots.
+        const capSkill = yield* writeSkillFile(
+          path.join(repoDir, ".agents", "skills"),
+          "cap-edit",
+          "# Cap Edit\n",
+        );
+        const capProvider = makeProvider({
+          instanceId: "codex-cap",
+          driver: "codex",
+          workspaceSnapshots: [
+            {
+              cwd: repoDir,
+              skills: [{ name: "cap-edit", path: capSkill.file, enabled: true, scope: "project" }],
+            },
+          ],
+        });
+        const tooManyManaged = Array.from({ length: 270 }, (_, idx) => ({
+          directory: path.join(root, "managed-cap", `r-${idx}`),
+          kind: "builtIn" as const,
+        }));
+        const capInstance = {
+          instanceId: ProviderInstanceId.make("codex-cap"),
+          driverKind: ProviderDriverKind.make("codex"),
+          managedSkillRoots: () => Effect.succeed(tooManyManaged),
+        } as unknown as ProviderInstance;
+        const capLayer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
+          providers: () => [capProvider],
+          instances: [capInstance],
+          knownWorkspacesContains: (real) => real === repoDir,
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          const capPage = yield* service.listInventory(
+            { target: { kind: "project", projectId } },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          const capRow = capPage.rows.find((r) => r.name === "cap-edit")!;
+          const capRead = yield* service.readFile(
+            {
+              target: { kind: "project", projectId },
+              snapshotId: capPage.snapshotId,
+              copyId: capRow.copyId,
+            },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(capRead.status, "found");
+          if (capRead.status === "found") {
+            assert.isUndefined(capRead.s0EditContext);
+          }
+        }).pipe(Effect.provide(capLayer));
+      }),
+  );
+
+  it.effect(
+    "P3-1: slices multi-page responses under 250 KiB using precomputed row sizes without re-serializing rows",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p3-1-" }),
+        );
+        const home = path.join(root, "home");
+        const repoDir = path.join(root, "repo");
+        const projectId = ProjectId.make("proj-p3-1");
+        yield* fs.makeDirectory(home, { recursive: true });
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+
+        const desc250 = "D".repeat(250);
+        const skills: ReadonlyArray<ServerProviderSkill> = Array.from({ length: 600 }, (_, i) => ({
+          name: `virt-skill-${String(i).padStart(4, "0")}`,
+          description: desc250,
+          path: `omp:skill:virt-${i}`,
+          enabled: true,
+        }));
+        const provider = makeProvider({
+          instanceId: "omp-p31",
+          driver: "omp",
+          workspaceSnapshots: [{ cwd: repoDir, skills }],
+        });
+
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
+          providers: () => [provider],
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          // Populate canonical generation once.
+          yield* service.listInventory(
+            { target: { kind: "project", projectId }, limit: 1 },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+
+          // Now paginate the cached 600-row generation and ensure page slicing never re-stringifies rows or pages.
+          let nonCursorStringifies = 0;
+          const origStringify = JSON.stringify;
+          using _spy = vi.spyOn(JSON, "stringify").mockImplementation((value, replacer, space) => {
+            if (!Array.isArray(value) || value.length !== 3 || value[0] !== 1) {
+              nonCursorStringifies += 1;
+            }
+            return origStringify(value, replacer as never, space);
+          });
+
+          const collected: Array<string> = [];
+          let cursor: string | undefined;
+          let pages = 0;
+          do {
+            const page = yield* service.listInventory(
+              {
+                target: { kind: "project", projectId },
+                ...(cursor === undefined ? {} : { cursor }),
+                limit: 250,
+              },
+              { sessionId: SESSION_B, scopes: FULL_SCOPES },
+            );
+            pages += 1;
+            const byteLen = Buffer.byteLength(origStringify(page), "utf8");
+            assert.isAtMost(byteLen, SkillInventory.SKILL_INVENTORY_MAX_PAGE_REPLY_BYTES);
+            for (const row of page.rows) collected.push(row.copyId);
+            cursor = page.nextCursor ?? undefined;
+          } while (cursor !== undefined);
+
+          assert.strictEqual(collected.length, 600);
+          assert.isAtLeast(pages, 3);
+          assert.strictEqual(nonCursorStringifies, 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "P3-3: exact preview reads at most ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES from the opened handle",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-p3-3-" }),
+        );
+        const home = path.join(root, "home");
+        const repoDir = path.join(root, "repo");
+        const projectId = ProjectId.make("proj-p3-3");
+        yield* fs.makeDirectory(home, { recursive: true });
+        const bigDir = path.join(repoDir, ".agents", "skills", "big");
+        yield* fs.makeDirectory(bigDir, { recursive: true });
+        const bigFile = path.join(bigDir, "SKILL.md");
+        yield* fs.writeFile(
+          bigFile,
+          new Uint8Array(ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 100).fill(0x61),
+        );
+
+        let bytesReadFromBigFile = 0;
+        const spyFs = Layer.succeed(FileSystem.FileSystem, {
+          ...fs,
+          open: (target, options) =>
+            fs.open(target, options).pipe(
+              Effect.map((handle) =>
+                target !== bigFile
+                  ? handle
+                  : new Proxy(handle, {
+                      get(obj, prop, receiver) {
+                        if (prop === "read") {
+                          return (buf: Uint8Array) =>
+                            obj.read(buf).pipe(
+                              Effect.tap((n) =>
+                                Effect.sync(() => {
+                                  bytesReadFromBigFile += Number(n);
+                                }),
+                              ),
+                            );
+                        }
+                        const val = Reflect.get(obj, prop, receiver);
+                        return typeof val === "function" ? val.bind(obj) : val;
+                      },
+                    }),
+              ),
+            ),
+        });
+
+        const layer = makeSkillInventoryHarness({
+          root,
+          home,
+          path,
+          projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
+          fileSystemLayer: spyFs,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* SkillInventory.SkillInventory;
+          const page = yield* service.listInventory(
+            { target: { kind: "project", projectId } },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          bytesReadFromBigFile = 0;
+          const res = yield* service.readFile(
+            {
+              target: { kind: "project", projectId },
+              snapshotId: page.snapshotId,
+              copyId: page.rows[0]!.copyId,
+            },
+            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(res.status, "found");
+          if (res.status === "found") {
+            assert.isTrue(res.truncated);
+            assert.strictEqual(res.byteLength, ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 100);
+          }
+          assert.isAtMost(bytesReadFromBigFile, ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES);
         }).pipe(Effect.provide(layer));
       }),
   );

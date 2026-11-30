@@ -185,10 +185,14 @@ function decodeSkillBytes(bytes: Uint8Array) {
   }
 }
 
+export type SkillEditCandidate = Pick<ServerProviderSkill, "name" | "path" | "scope" | "managed">;
+
+const MAX_MANAGED_EDIT_CHECK_ENTRIES = 256;
+
 interface EvaluateSkillEditContextInput {
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
-  readonly skill: ServerProviderSkill;
+  readonly skill: SkillEditCandidate;
   readonly cwd: string | null;
   readonly file: {
     readonly file: string;
@@ -596,26 +600,39 @@ export const layer = Layer.effect(
     const declaredManagedSkillRoots = Effect.fn("ActivePrompts.declaredManagedSkillRoots")(
       function* (cwd: string | null) {
         if (Option.isNone(instanceRegistry)) return [];
-        return (yield* Effect.forEach(
+        const all = (yield* Effect.forEach(
           yield* instanceRegistry.value.listInstances,
           (instance) => instance.managedSkillRoots?.(cwd) ?? Effect.succeed([]),
-        ))
-          .flat()
-          .map((root) => ({ ...root, directory: path.resolve(root.directory) }));
+        )).flat();
+        const deduped = new Map<
+          string,
+          { readonly directory: string; readonly kind: ActivePromptManagedSkillKind }
+        >();
+        for (const root of all) {
+          const directory = path.resolve(root.directory);
+          const existing = deduped.get(directory);
+          if (existing === undefined || (root.kind === "plugin" && existing.kind !== "plugin")) {
+            deduped.set(directory, { directory, kind: root.kind });
+          }
+        }
+        return [...deduped.values()];
       },
     );
 
     const managedSkillRoots = Effect.fn("ActivePrompts.managedSkillRoots")(function* (
       cwd: string | null,
     ) {
-      return yield* Effect.forEach(
-        yield* declaredManagedSkillRoots(cwd),
+      const declared = yield* declaredManagedSkillRoots(cwd);
+      const bounded = declared.slice(0, MAX_MANAGED_EDIT_CHECK_ENTRIES);
+      const roots = yield* Effect.forEach(
+        bounded,
         (root) =>
           realPathThroughExisting(path, root.directory).pipe(
             Effect.map((real) => ({ ...root, real })),
           ),
         { concurrency: 8 },
       );
+      return { roots, truncated: declared.length > MAX_MANAGED_EDIT_CHECK_ENTRIES };
     });
 
     // The file operation already traces these checks.
@@ -782,16 +799,18 @@ export const layer = Layer.effect(
     });
 
     const managementOfSkillFile = Effect.fn("ActivePrompts.managementOfSkillFile")(function* (
-      skill: ServerProviderSkill,
+      skill: SkillEditCandidate,
       file: { readonly file: string; readonly real: string },
       cwd: string | null,
     ) {
       const marked = activePromptManagedSkillKind(skill);
       if (marked !== undefined) return marked;
-      const roots = yield* managedSkillRoots(cwd);
+      const { roots, truncated: rootsTruncated } = yield* managedSkillRoots(cwd);
       const real = { path: file.real, missing: 0 };
       const atRoot = yield* managedKindAtPath(roots, file.file, real);
-      if (atRoot !== undefined || Option.isNone(providerRegistry)) return atRoot;
+      if (atRoot !== undefined) return atRoot;
+      if (rootsTruncated) return "builtIn" as const;
+      if (Option.isNone(providerRegistry)) return undefined;
 
       const registry = providerRegistry.value;
       const held = (yield* registry.getProviders).flatMap((provider) => [
@@ -812,16 +831,24 @@ export const layer = Layer.effect(
       }
 
       const managedLocators = new Map<string, ActivePromptManagedSkillKind>();
+      let locatorsTruncated = false;
       for (const list of held) {
         for (const candidate of list) {
           const kind = activePromptManagedSkillKind(candidate);
-          if (
-            kind !== undefined &&
-            path.isAbsolute(candidate.path) &&
-            (kind === "plugin" || !managedLocators.has(candidate.path))
-          ) {
-            managedLocators.set(candidate.path, kind);
+          if (kind === undefined || !path.isAbsolute(candidate.path)) continue;
+          const normalized = path.resolve(candidate.path);
+          const existing = managedLocators.get(normalized);
+          if (existing !== undefined) {
+            if (kind === "plugin" && existing !== "plugin") {
+              managedLocators.set(normalized, kind);
+            }
+            continue;
           }
+          if (managedLocators.size >= MAX_MANAGED_EDIT_CHECK_ENTRIES) {
+            locatorsTruncated = true;
+            continue;
+          }
+          managedLocators.set(normalized, kind);
         }
       }
       let managed: ActivePromptManagedSkillKind | undefined;
@@ -836,7 +863,7 @@ export const layer = Layer.effect(
         if (kind === "plugin") return kind;
         managed = kind;
       }
-      return managed;
+      return managed ?? (locatorsTruncated ? ("builtIn" as const) : undefined);
     });
 
     const readBytesBounded = (file: string) =>
@@ -1947,8 +1974,11 @@ export const layer = Layer.effect(
         });
       }
       // A linked folder on the way could place the skill elsewhere; check before and after creating it.
-      const managedRoots = yield* managedSkillRoots(input.cwd);
+      const { roots: managedRoots, truncated: managedRootsTruncated } = yield* managedSkillRoots(
+        input.cwd,
+      );
       const outsideRoot = Effect.fnUntraced(function* (directory: string) {
+        if (managedRootsTruncated) return true;
         const real = yield* realPathThroughExisting(path, directory);
         return (
           real === null ||

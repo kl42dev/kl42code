@@ -16,6 +16,7 @@ import {
   activePromptCatalogCopyScope,
   activePromptLexicalCopyId,
   activePromptSkillKey,
+  activePromptSkillsByName,
   authScopeRequiredResponse,
   isActivePromptProjectScope,
   isProviderSkillListPending,
@@ -28,12 +29,10 @@ import {
   type ProviderDriverKind,
   type ProviderInstanceId,
   type SKILL_INVENTORY_DELIVERY_CHANNELS,
-  type SKILL_INVENTORY_DISABLED_REASONS,
   type SKILL_INVENTORY_PROVENANCES,
   type ServerProvider,
   type ServerProviderSkill,
   type SkillCursor,
-  type SkillInventoryAlias,
   type SkillInventoryInput,
   type SkillInventoryInstanceStatus,
   type SkillInventoryObservation,
@@ -55,11 +54,13 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
@@ -69,12 +70,9 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { isScratchFolderRoot } from "../project/scratchFolderRoot.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
+import { isWithinExactRoot, isWithinResolvedRoot } from "../workspace/resolvedPaths.ts";
 import {
-  isWithinExactRoot,
-  isWithinResolvedRoot,
-  realPathThroughExisting,
-} from "../workspace/resolvedPaths.ts";
-import {
+  SKILL_TRACKED_FOLDERS_MAX,
   makeResolveSkillCheckout,
   makeResolveSkillTrackedFolders,
   resolvePathBounded,
@@ -85,34 +83,41 @@ import { TaskFolderStore } from "../workspace/TaskFolderStore.ts";
 import * as ActivePrompts from "./ActivePrompts.ts";
 import { claudeProtectedSkillRoots, parseSkillFrontmatter } from "./Drivers/ClaudeSkills.ts";
 import { ProviderInstanceRegistry } from "./ProviderInstanceRegistry.ts";
-import { ProviderRegistry } from "./ProviderRegistry.ts";
+import { ProviderRegistry, workspaceSnapshotScanDirectory } from "./ProviderRegistry.ts";
 
 export const SKILL_INVENTORY_MAX_RUNNING_JOBS = 4;
 export const SKILL_INVENTORY_MAX_QUEUED_JOBS = 16;
 export const SKILL_INVENTORY_WAIT_MS = 4_000;
 export const SKILL_INVENTORY_CACHE_MAX_ENTRIES = 16;
 export const SKILL_INVENTORY_CACHE_TTL_MS = 60_000;
-const SKILL_INVENTORY_MAX_ROOTS = 64;
-const SKILL_INVENTORY_MAX_SCAN_DEPTH = 4;
 export const SKILL_INVENTORY_MAX_DIR_ENTRIES = 4_096;
-const SKILL_INVENTORY_MAX_HELD_OBSERVATIONS = 4_096;
-const SKILL_INVENTORY_MAX_PREFIX_BYTES = 8 * 1024;
-const SKILL_INVENTORY_MAX_AGGREGATE_READ_BYTES = 8 * 1024 * 1024;
-const SKILL_INVENTORY_MAX_ROWS_PER_SNAPSHOT = 1_024;
-const SKILL_INVENTORY_MAX_RETAINED_SNAPSHOT_BYTES = 2 * 1024 * 1024;
-const SKILL_INVENTORY_MAX_RETAINED_PATH_BYTES = 4_096;
 export const SKILL_INVENTORY_MAX_INSTANCES = 64;
 export const SKILL_INVENTORY_MAX_ALIASES_PER_ROW = 16;
 export const SKILL_INVENTORY_MAX_OBSERVATIONS_PER_ROW = 8;
-const SKILL_INVENTORY_DEFAULT_PAGE_LIMIT = 100;
-const SKILL_INVENTORY_MAX_PAGE_LIMIT = 250;
 export const SKILL_INVENTORY_MAX_PAGE_REPLY_BYTES = 250 * 1024;
+
+const MAX_ROOTS = 64;
+const MAX_PROTECTED_ROOTS = MAX_ROOTS * 4;
+const MAX_SCAN_DEPTH = 4;
+const MAX_HELD_OBSERVATIONS = 4_096;
+const MAX_PREFIX_BYTES = 8 * 1024;
+const MAX_AGGREGATE_READ_BYTES = 8 * 1024 * 1024;
+const MAX_ROWS_PER_SNAPSHOT = 1_024;
+const MAX_RETAINED_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+const MAX_RETAINED_PATH_BYTES = 4_096;
+const DEFAULT_PAGE_LIMIT = 100;
+const MAX_PAGE_LIMIT = 250;
+const MAX_PRIVATE_GENERATIONS_PER_SESSION = 4;
+const MAX_TOTAL_HANDLES = 64;
 
 type SkillProvenance = (typeof SKILL_INVENTORY_PROVENANCES)[number];
 type SkillOrigin = (typeof SKILL_INVENTORY_ORIGINS)[number];
 type SkillDeliveryChannel = (typeof SKILL_INVENTORY_DELIVERY_CHANNELS)[number];
 type SkillGrantTier = "narrow" | "enriched";
+type AliasFailStatus = "missing" | "forbidden" | "unreadable" | "changed";
+type FileStatId = { readonly dev: FileSystem.File.Info["dev"]; readonly ino: bigint | undefined };
 
+// Ranks < 10 are protected provenances; >= 10 are workspace/user/neutral.
 const PROVENANCE_RANK: Readonly<Record<SkillProvenance, number>> = {
   "built-in": 0,
   admin: 1,
@@ -124,28 +129,40 @@ const PROVENANCE_RANK: Readonly<Record<SkillProvenance, number>> = {
   user: 11,
   neutral: 12,
 };
-
-const PROTECTED_PROVENANCES = new Set<SkillProvenance>([
-  "built-in",
-  "admin",
-  "managed",
-  "plugin",
-  "account-synced",
-  "trash",
-]);
-
-const PULL_ONLY_DRIVERS = new Set<string>(["omp", "pi"]);
-const STORAGE_ONLY_DRIVERS = new Set<string>(["piDurable"]);
-const CLAUDE_FAMILY_DRIVERS = new Set<string>(["claudeAgent", "omlx"]);
-
+const SCOPE_PROVENANCE: Readonly<Record<string, SkillProvenance>> = {
+  system: "built-in",
+  bundled: "built-in",
+  admin: "admin",
+  managed: "managed",
+  plugin: "plugin",
+  "account-synced": "account-synced",
+  trash: "trash",
+  repo: "workspace",
+  repository: "workspace",
+  project: "workspace",
+  workspace: "workspace",
+  local: "workspace",
+  user: "user",
+  personal: "user",
+  global: "user",
+};
 const COPY_SCOPE_RANK: Readonly<Record<ActivePromptCatalogCopyScope, number>> = {
   personal: 0,
   project: 1,
   system: 2,
   other: 3,
 };
-
-const decodeS0SkillName = Schema.decodeUnknownOption(ActivePromptSkillName);
+const ALIAS_STATUS_RANK: Readonly<Record<AliasFailStatus, number>> = {
+  changed: 4,
+  forbidden: 3,
+  missing: 2,
+  unreadable: 1,
+};
+const PULL_ONLY_DRIVERS = new Set<string>(["omp", "pi"]);
+const STORAGE_ONLY_DRIVERS = new Set<string>(["piDurable"]);
+const CLAUDE_FAMILY_DRIVERS = new Set<string>(["claudeAgent", "omlx"]);
+const DECODE_S0_SKILL_NAME = Schema.decodeUnknownOption(ActivePromptSkillName);
+const TEMPLATE_SNAPSHOT_ID = "0".repeat(32) as SkillSnapshotId;
 
 interface SkillInventoryRequestContext {
   readonly sessionId: AuthSessionId;
@@ -166,373 +183,225 @@ export class SkillInventory extends Context.Service<
   }
 >()("t3/provider/SkillInventory") {}
 
-const compareAscii = (left: string, right: string): number =>
-  left < right ? -1 : left > right ? 1 : 0;
-
-const hashId = (...parts: ReadonlyArray<string>): SkillRowId =>
-  NodeCrypto.createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 32) as SkillRowId;
-
-const canonicalCopyId = (canonicalPath: string): SkillRowId =>
-  hashId("t3-skill-copy:canonical:v1", canonicalPath);
-
-const lexicalCopyId = (normalizedLexicalLocator: string): SkillRowId =>
-  hashId("t3-skill-copy:lexical:v1", normalizedLexicalLocator);
-
-const syntheticCopyId = (instanceId: ProviderInstanceId, locator: string): SkillRowId =>
-  hashId("t3-skill-copy:synthetic:v1", instanceId, locator);
-
-const skillRootId = (rootIdentity: string): SkillRowId => hashId("t3-skill-root:v1", rootIdentity);
-
-const skillAliasId = (rootId: SkillRowId, lexicalPath: string): SkillRowId =>
-  hashId("t3-skill-alias:v1", rootId, lexicalPath);
-
-const newSnapshotId = (): SkillSnapshotId =>
-  NodeCrypto.randomBytes(16).toString("hex") as SkillSnapshotId;
-
-function encodeInventoryCursor(snapshotId: SkillSnapshotId, offset: number): SkillCursor {
-  return Buffer.from(JSON.stringify([1, snapshotId, offset]), "utf8").toString(
-    "base64url",
-  ) as SkillCursor;
-}
-
-function decodeInventoryCursor(
-  cursor: string,
-): { readonly snapshotId: SkillSnapshotId; readonly offset: number } | null {
-  if (!/^[A-Za-z0-9_-]{1,512}$/u.test(cursor)) return null;
-  let parsed: unknown;
-  try {
-    const json = Buffer.from(cursor, "base64url").toString("utf8");
-    if (Buffer.from(json, "utf8").toString("base64url") !== cursor) return null;
-    parsed = JSON.parse(json);
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(parsed) || parsed.length !== 3) return null;
-  const [version, snapshotId, offset] = parsed;
-  if (
-    version !== 1 ||
-    typeof snapshotId !== "string" ||
-    !/^[a-f0-9]{32}$/u.test(snapshotId) ||
-    typeof offset !== "number" ||
-    !Number.isSafeInteger(offset) ||
-    offset < 0
-  ) {
-    return null;
-  }
-  return { snapshotId: snapshotId as SkillSnapshotId, offset };
-}
-
-function missingScopeError(scope: AuthEnvironmentScope): EnvironmentAuthorizationError {
-  return new EnvironmentAuthorizationError({
-    message: `The authenticated token is missing required scope: ${scope}.`,
-    ...authScopeRequiredResponse(scope),
-  });
-}
-
-function isAbsoluteLocalSkillPath(value: string): boolean {
-  return /^(?:\/|[A-Za-z]:[\\/]|\\\\)/u.test(value);
-}
-
-function truncateLabel(value: string, maxUnits = 256): string | undefined {
-  const trimmed = value.trim();
-  if (trimmed.length === 0) return undefined;
-  if (trimmed.length <= maxUnits) return trimmed;
-  let end = maxUnits;
-  const last = trimmed.charCodeAt(end - 1);
-  if (last >= 0xd800 && last <= 0xdbff) {
-    end -= 1;
-  }
-  const sliced = trimmed.slice(0, end).trimEnd();
-  return sliced.length === 0 ? undefined : sliced;
-}
-
-function normalizePinKey(nativeName: string): string | null {
-  const valid = decodeS0SkillName(nativeName);
-  if (Option.isNone(valid)) return null;
-  const key = activePromptSkillKey(valid.value);
-  return key.length >= 1 && key.length <= 256 ? key : null;
-}
-
-function deliveryChannelsForDriver(
-  driver: ProviderDriverKind,
-): ReadonlyArray<SkillDeliveryChannel> {
-  if (STORAGE_ONLY_DRIVERS.has(driver)) return [];
-  if (PULL_ONLY_DRIVERS.has(driver)) return ["native", "pull"];
-  return ["native", "push"];
-}
-
-function strongerProvenance(left: SkillProvenance, right: SkillProvenance): SkillProvenance {
-  return PROVENANCE_RANK[left] <= PROVENANCE_RANK[right] ? left : right;
-}
-
-function isProtectedProvenance(provenance: SkillProvenance): boolean {
-  return PROTECTED_PROVENANCES.has(provenance);
-}
-
-function isValidIncompleteUtf8Tail(bytes: Uint8Array, start: number): boolean {
-  const len = bytes.length - start;
-  if (len <= 0 || len > 3) return false;
-  const b0 = bytes[start]!;
-  if (b0 >= 0xc2 && b0 <= 0xdf) return len === 1;
-  if (b0 >= 0xe0 && b0 <= 0xef) {
-    if (len >= 3) return false;
-    if (len === 1) return true;
-    const b1 = bytes[start + 1]!;
-    if (b0 === 0xe0) return b1 >= 0xa0 && b1 <= 0xbf;
-    if (b0 === 0xed) return b1 >= 0x80 && b1 <= 0x9f;
-    return b1 >= 0x80 && b1 <= 0xbf;
-  }
-  if (b0 >= 0xf0 && b0 <= 0xf4) {
-    if (len >= 4) return false;
-    if (len === 1) return true;
-    const b1 = bytes[start + 1]!;
-    if (b0 === 0xf0 && (b1 < 0x90 || b1 > 0xbf)) return false;
-    if (b0 === 0xf4 && (b1 < 0x80 || b1 > 0x8f)) return false;
-    if (b0 > 0xf0 && b0 < 0xf4 && (b1 < 0x80 || b1 > 0xbf)) return false;
-    if (len === 2) return true;
-    const b2 = bytes[start + 2]!;
-    return b2 >= 0x80 && b2 <= 0xbf;
-  }
-  return false;
-}
-
-function trimIncompleteTrailingUtf8(bytes: Uint8Array): Uint8Array {
-  const maxLookback = Math.min(3, bytes.length);
-  for (let back = 1; back <= maxLookback; back += 1) {
-    const start = bytes.length - back;
-    const b = bytes[start]!;
-    if ((b & 0xc0) === 0x80) continue;
-    return isValidIncompleteUtf8Tail(bytes, start) ? bytes.subarray(0, start) : bytes;
-  }
-  return bytes;
-}
-
-function decodePreviewBytes(
-  bytes: Uint8Array,
-  truncated: boolean,
-): {
-  readonly content: string;
-  readonly validUtf8: boolean;
-} {
-  const shown = truncated ? trimIncompleteTrailingUtf8(bytes) : bytes;
-  try {
-    const content = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true }).decode(shown);
-    return { content, validUtf8: true };
-  } catch {
-    const content = new TextDecoder("utf-8", { ignoreBOM: true }).decode(shown);
-    return { content, validUtf8: false };
-  }
-}
-
-interface FileIdentityStat {
-  readonly dev: FileSystem.File.Info["dev"];
-  readonly ino: bigint | undefined;
-}
-
-function sameFileIdentity(left: FileIdentityStat, right: FileSystem.File.Info): boolean {
-  return (
-    right.type === "File" && left.dev === right.dev && left.ino === Option.getOrUndefined(right.ino)
-  );
-}
-
-function pathWithinByteCap(value: string): boolean {
-  return Buffer.byteLength(value, "utf8") <= SKILL_INVENTORY_MAX_RETAINED_PATH_BYTES;
-}
-
-function resolveCoverage(input: {
-  readonly grantTier: SkillGrantTier;
-  readonly truncated: boolean;
-  readonly pending: boolean;
-}): SkillInventoryPage["coverage"] {
-  // C-7 precedence: partial-no-fs-read > partial-truncated > partial-pending > held.
-  if (input.grantTier === "narrow") return "partial-no-fs-read";
-  if (input.truncated) return "partial-truncated";
-  if (input.pending) return "partial-pending";
-  return "held";
-}
-
-interface ResolvedProjectionTarget {
-  readonly target: SkillInventoryTarget;
-  readonly logicalKey: string;
-  readonly checkoutBinding: string;
-  readonly isEnvironmentOnly: boolean;
-  readonly projectId: ProjectId | null;
-  readonly workspaceRoot: string | null;
-  readonly worktreePath: string | null;
-  readonly recordedCwd: string | null;
-  readonly trackedFolders: ReadonlyArray<{ readonly path: string }>;
-}
-
-interface PrivateCopyAlias {
+type ResolvedTarget =
+  | {
+      readonly kind: "environment";
+      readonly target: SkillInventoryTarget;
+      readonly logicalKey: string;
+      readonly checkoutBinding: string;
+    }
+  | {
+      readonly kind: "checkout";
+      readonly target: SkillInventoryTarget;
+      readonly logicalKey: string;
+      readonly checkoutBinding: string;
+      readonly projectId: ProjectId;
+      readonly workspaceRoot: string;
+      readonly worktreePath: string | null;
+      readonly trackedFolders: ReadonlyArray<{ readonly path: string }>;
+    };
+type PrivateAlias = {
   readonly aliasId: SkillRowId;
   readonly rootId: SkillRowId;
   readonly lexicalPath: string;
-  readonly rootKind: "supplemental" | "provider";
   readonly approvedRootPath: string | null;
-}
-
-interface PrivateWinnerCandidate {
+  readonly approvedBoundaryPath: string | null;
+};
+type PrivateWinner = {
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
   readonly pinKey: string;
-  readonly skill: ServerProviderSkill;
+  readonly skill: ActivePrompts.SkillEditCandidate;
   readonly lexicalFilePath: string;
-}
-
-interface PrivateCopyDescriptor {
+  readonly editCwd: string | null;
+};
+type PrivateDescriptor = {
+  readonly canonicalPath: string;
+  readonly stat: FileStatId;
+  readonly aliases: ReadonlyArray<PrivateAlias>;
+  readonly eligibleWinners: ReadonlyArray<PrivateWinner>;
+};
+type EnrichedCandidate = {
   readonly copyId: SkillRowId;
   readonly identityMode: "canonical" | "lexical";
-  readonly kind: "file" | "virtual";
-  readonly origin: SkillOrigin;
-  readonly protected: boolean;
+  readonly provenance: SkillProvenance;
+  readonly protectedByServerState: boolean;
   readonly canonicalPath: string | null;
-  readonly stat: FileIdentityStat | null;
-  readonly aliases: ReadonlyArray<PrivateCopyAlias>;
-  readonly eligibleWinners: ReadonlyArray<PrivateWinnerCandidate>;
-}
-
-interface InventorySnapshotPayload {
+  readonly stat: FileStatId | null;
+  readonly alias: PrivateAlias | null;
+  readonly lexicalFilePath: string;
+  readonly editCwd: string | null | undefined;
+  readonly truncated: boolean;
+};
+type SnapshotPayload = {
   readonly checkout: SkillInventoryPage["checkout"];
   readonly coverage: SkillInventoryPage["coverage"];
   readonly instances: ReadonlyArray<SkillInventoryInstanceStatus>;
   readonly instancesTruncated: boolean;
   readonly rows: ReadonlyArray<SkillInventoryRow>;
-  readonly descriptors: ReadonlyMap<SkillRowId, PrivateCopyDescriptor>;
+  readonly rowJsonBytes: ReadonlyArray<number>;
+  readonly envelopeBaseBytes: number;
+  readonly descriptors: ReadonlyMap<SkillRowId, PrivateDescriptor> | null;
   readonly verifiedCheckout: ResolvedSkillCheckout | null;
-  readonly isPendingHeldOnly: boolean;
-}
-
-interface CanonicalCacheEntry {
-  readonly completedAt: number;
-  readonly payload: InventorySnapshotPayload;
-}
-
-interface SessionSnapshotEntry {
-  readonly snapshotId: SkillSnapshotId;
+};
+type GenerationEntry = {
+  readonly generationId: string;
+  readonly canonicalKey: string | null;
+  readonly ownerSessionId: AuthSessionId | null;
+  readonly expiresAt: number;
+  readonly payload: SnapshotPayload;
+};
+type SessionHandle = {
+  readonly generationId: string;
   readonly environmentId: EnvironmentId;
   readonly sessionId: AuthSessionId;
   readonly logicalTargetKey: string;
   readonly checkoutBinding: string;
   readonly grantTier: SkillGrantTier;
-  readonly createdAt: number;
-  readonly payload: InventorySnapshotPayload;
-}
-
-interface ProtectedRootDescriptor {
-  readonly directory: string;
-  readonly real: { readonly path: string; readonly missing: number } | null;
-  readonly provenance: SkillProvenance;
-}
-
-interface SupplementalRootSpec {
-  readonly directory: string;
-  readonly provenance: "workspace" | "neutral";
-}
-
-interface ActiveJob {
+};
+type RowDraft = {
+  readonly copyId: SkillRowId;
+  readonly identityMode: "canonical" | "lexical";
+  readonly kind: "file" | "virtual";
+  origin: SkillOrigin;
+  provenance: SkillProvenance;
+  protectedByServerState: boolean;
+  name: string;
+  description: string | undefined;
+  readonly canonicalPath: string | null;
+  readonly stat: FileStatId | null;
+  readonly aliasesByKey: Map<string, PrivateAlias>;
+  readonly observations: Array<SkillInventoryObservation>;
+  observationsTruncated: boolean;
+  readonly eligibleWinners: Array<PrivateWinner>;
+};
+type ProviderListing = {
+  readonly provider: ServerProvider;
+  readonly listIndex: number;
+  readonly skills: ReadonlyArray<ServerProviderSkill>;
+  readonly source:
+    | { readonly kind: "machine"; readonly s0WinnerPaths: ReadonlyMap<string, string> }
+    | {
+        readonly kind: "workspace-snapshot";
+        readonly cwd: string;
+        readonly scanDirectory: string;
+        readonly currentScan: boolean;
+      };
+};
+type ActiveJob = {
   readonly key: string;
-  readonly deferred: Deferred.Deferred<InventorySnapshotPayload, SkillInventoryError>;
-  readonly runJob: () => Effect.Effect<InventorySnapshotPayload, SkillInventoryError>;
+  readonly deferred: Deferred.Deferred<GenerationEntry, SkillInventoryError>;
+  readonly runJob: () => Effect.Effect<SnapshotPayload, SkillInventoryError>;
   waiters: number;
   state: "queued" | "running" | "done";
-}
+};
 
-function touchLru<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
-  if (map.has(key)) {
-    map.delete(key);
-  }
-  map.set(key, value);
-  while (map.size > maxEntries) {
-    const oldest = map.keys().next();
-    if (oldest.done) break;
-    map.delete(oldest.value);
-  }
-}
+const compareAscii = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const utf8Len = (v: string | null | undefined) => (v ? Buffer.byteLength(v, "utf8") : 0);
+const hashId = (...parts: ReadonlyArray<string>) =>
+  NodeCrypto.createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 32) as SkillRowId;
+const newOpaqueId = () => NodeCrypto.randomBytes(16).toString("hex") as SkillSnapshotId;
+const pathWithinByteCap = (v: string) => utf8Len(v) <= MAX_RETAINED_PATH_BYTES;
+const isAbsoluteLocalSkillPath = (v: string) => /^(?:\/|[A-Za-z]:[\\/]|\\\\)/u.test(v);
+const strongerProvenance = (a: SkillProvenance, b: SkillProvenance) =>
+  PROVENANCE_RANK[a] <= PROVENANCE_RANK[b] ? a : b;
+const deliveryChannelsForDriver = (d: ProviderDriverKind): ReadonlyArray<SkillDeliveryChannel> =>
+  STORAGE_ONLY_DRIVERS.has(d)
+    ? []
+    : PULL_ONLY_DRIVERS.has(d)
+      ? ["native", "pull"]
+      : ["native", "push"];
+const fsFailureStatus = (tag: string): "missing" | "forbidden" | "unreadable" =>
+  tag === "NotFound" ? "missing" : tag === "PermissionDenied" ? "forbidden" : "unreadable";
+const sameFileIdentity = (a: FileStatId, b: FileSystem.File.Info) =>
+  b.type === "File" && a.dev === b.dev && a.ino === Option.getOrUndefined(b.ino);
+const toResolvedRoot = (r: BoundedPathResolution) =>
+  r.status === "found"
+    ? { path: r.canonicalPath, missing: 0 }
+    : r.status === "not-found"
+      ? { path: r.canonicalLocation, missing: 1 }
+      : null;
+const encodeCursor = (snapshotId: SkillSnapshotId, offset: number) =>
+  Buffer.from(JSON.stringify([1, snapshotId, offset]), "utf8").toString("base64url") as SkillCursor;
+const missingScopeError = (scope: AuthEnvironmentScope) =>
+  new EnvironmentAuthorizationError({
+    message: `The authenticated token is missing required scope: ${scope}.`,
+    ...authScopeRequiredResponse(scope),
+  });
+const lexicalCandidate = (
+  copyId: SkillRowId,
+  provenance: SkillProvenance,
+  lexicalFilePath: string,
+  truncated = false,
+): EnrichedCandidate => ({
+  copyId,
+  identityMode: "lexical",
+  provenance,
+  protectedByServerState: false,
+  canonicalPath: null,
+  stat: null,
+  alias: null,
+  lexicalFilePath,
+  editCwd: undefined,
+  truncated,
+});
 
-function getLru<K, V>(map: Map<K, V>, key: K): V | undefined {
-  const value = map.get(key);
-  if (value === undefined) return undefined;
-  map.delete(key);
-  map.set(key, value);
-  return value;
-}
-
-function sliceInventoryPage(input: {
-  readonly snapshotId: SkillSnapshotId;
-  readonly payload: InventorySnapshotPayload;
-  readonly offset: number;
-  readonly limit: number;
-}): SkillInventoryPage {
-  const { snapshotId, payload, offset, limit } = input;
-  const maxRows = Math.min(limit, SKILL_INVENTORY_MAX_PAGE_LIMIT, payload.rows.length - offset);
-  const selectedRows: Array<SkillInventoryRow> = [];
-
-  if (maxRows <= 0) {
-    return {
-      snapshotId,
-      checkout: payload.checkout,
-      coverage: payload.coverage,
-      instances: payload.instances,
-      instancesTruncated: payload.instancesTruncated,
-      rows: [],
-      nextCursor: null,
-    };
-  }
-
-  for (let i = 0; i < maxRows; i += 1) {
-    const candidateRow = payload.rows[offset + i]!;
-    const tentativeNextOffset = offset + i + 1;
-    const tentativeCursor =
-      tentativeNextOffset < payload.rows.length
-        ? encodeInventoryCursor(snapshotId, tentativeNextOffset)
-        : null;
-    selectedRows.push(candidateRow);
-    const candidatePage: SkillInventoryPage = {
-      snapshotId,
-      checkout: payload.checkout,
-      coverage: payload.coverage,
-      instances: payload.instances,
-      instancesTruncated: payload.instancesTruncated,
-      rows: selectedRows,
-      nextCursor: tentativeCursor,
-    };
-    const byteSize = Buffer.byteLength(JSON.stringify(candidatePage), "utf8");
-    if (byteSize > SKILL_INVENTORY_MAX_PAGE_REPLY_BYTES && selectedRows.length > 1) {
-      selectedRows.pop();
-      break;
+function decodeCursor(cursor: string) {
+  if (!/^[A-Za-z0-9_-]{1,512}$/u.test(cursor)) return null;
+  try {
+    const json = Buffer.from(cursor, "base64url").toString("utf8");
+    if (Buffer.from(json, "utf8").toString("base64url") !== cursor) return null;
+    const p: unknown = JSON.parse(json);
+    if (!Array.isArray(p) || p.length !== 3) return null;
+    const [v, id, offset] = p;
+    if (
+      v !== 1 ||
+      typeof id !== "string" ||
+      !/^[a-f0-9]{32}$/u.test(id) ||
+      typeof offset !== "number" ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0
+    ) {
+      return null;
     }
+    return { snapshotId: id as SkillSnapshotId, offset };
+  } catch {
+    return null;
   }
-
-  const nextOffset = offset + selectedRows.length;
-  const nextCursor =
-    nextOffset < payload.rows.length ? encodeInventoryCursor(snapshotId, nextOffset) : null;
-
-  return {
-    snapshotId,
-    checkout: payload.checkout,
-    coverage: payload.coverage,
-    instances: payload.instances,
-    instancesTruncated: payload.instancesTruncated,
-    rows: selectedRows,
-    nextCursor,
-  };
 }
 
-function classifyManagedRootPath(
-  path: Path.Path,
-  directory: string,
-  kind: "plugin" | "builtIn",
-  driver: ProviderDriverKind,
-): SkillProvenance {
-  const normalized = path.resolve(directory).replaceAll("\\", "/").toLowerCase();
-  if (normalized.endsWith("/plugins/synced") || normalized.endsWith("/skills/synced")) {
-    return "account-synced";
+function truncateLabel(value: string, maxUnits = 256): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length <= maxUnits) return trimmed || undefined;
+  const last = trimmed.charCodeAt(maxUnits - 1);
+  return (
+    trimmed.slice(0, last >= 0xd800 && last <= 0xdbff ? maxUnits - 1 : maxUnits).trimEnd() ||
+    undefined
+  );
+}
+
+function normalizePinKey(nativeName: string): string | null {
+  const valid = DECODE_S0_SKILL_NAME(nativeName);
+  if (Option.isNone(valid)) return null;
+  const key = activePromptSkillKey(valid.value);
+  return key.length >= 1 && key.length <= 256 ? key : null;
+}
+
+// Stream mode drops a valid incomplete trailing UTF-8 sequence when truncated while rejecting real UTF-8 errors.
+function decodePreviewBytes(bytes: Uint8Array, truncated: boolean) {
+  try {
+    return {
+      content: new TextDecoder("utf-8", { ignoreBOM: true, fatal: true }).decode(bytes, {
+        stream: truncated,
+      }),
+      validUtf8: true,
+    };
+  } catch {
+    return {
+      content: new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes, { stream: truncated }),
+      validUtf8: false,
+    };
   }
-  if (normalized.endsWith("/skills/.trash")) {
-    return "trash";
-  }
-  if (kind === "plugin") return "plugin";
-  return CLAUDE_FAMILY_DRIVERS.has(driver) ? "managed" : "built-in";
 }
 
 function provenanceFromHeldSkill(
@@ -541,88 +410,148 @@ function provenanceFromHeldSkill(
   homeDir: string | undefined,
   path: Path.Path,
 ): SkillProvenance {
-  const scope = skill.scope?.trim().toLowerCase();
   if (skill.managed === "builtIn") return "built-in";
   if (skill.managed === "plugin") return "plugin";
-  switch (scope) {
-    case "system":
-    case "bundled":
-      return "built-in";
-    case "admin":
-      return "admin";
-    case "managed":
-      return "managed";
-    case "plugin":
-      return "plugin";
-    case "account-synced":
-      return "account-synced";
-    case "trash":
-      return "trash";
-    case "repo":
-    case "repository":
-    case "project":
-    case "workspace":
-    case "local":
-      return "workspace";
-    case "user":
-    case "personal":
-    case "global":
-      return "user";
-    default:
-      break;
-  }
+  const byScope = SCOPE_PROVENANCE[skill.scope?.trim().toLowerCase() ?? ""];
+  if (byScope !== undefined) return byScope;
   if (isAbsoluteLocalSkillPath(skill.path)) {
-    const resolvedSkill = path.resolve(skill.path);
-    if (cwd !== null && isWithinRoot(path, resolvedSkill, cwd)) return "workspace";
-    if (
-      homeDir !== undefined &&
-      isWithinRoot(path, resolvedSkill, path.join(homeDir, ".agents", "skills"))
-    ) {
-      return "neutral";
-    }
-    if (homeDir !== undefined && isWithinRoot(path, resolvedSkill, homeDir)) return "user";
-  }
-  const catalogScope = activePromptCatalogCopyScope(skill, cwd);
-  if (catalogScope === "project") return "workspace";
-  if (catalogScope === "system") return "built-in";
-  if (catalogScope === "personal") return "user";
-  return "neutral";
-}
-
-function displayNameForHeldSkill(skill: ServerProviderSkill): string {
-  return truncateLabel(skill.displayName ?? "") ?? truncateLabel(skill.name) ?? "skill";
-}
-
-function descriptionForHeldSkill(skill: ServerProviderSkill): string | undefined {
-  return truncateLabel(skill.shortDescription ?? skill.description ?? "");
-}
-
-function estimateInstancesBytes(instances: ReadonlyArray<SkillInventoryInstanceStatus>): number {
-  return Buffer.byteLength(JSON.stringify(instances), "utf8");
-}
-
-function estimateRowAndDescriptorBytes(
-  row: SkillInventoryRow,
-  descriptor: PrivateCopyDescriptor,
-): number {
-  const rowBytes = Buffer.byteLength(JSON.stringify(row), "utf8");
-  let privateBytes =
-    descriptor.canonicalPath === null ? 0 : Buffer.byteLength(descriptor.canonicalPath, "utf8");
-  for (const alias of descriptor.aliases) {
-    privateBytes += 64 + Buffer.byteLength(alias.lexicalPath, "utf8");
-    if (alias.approvedRootPath !== null) {
-      privateBytes += Buffer.byteLength(alias.approvedRootPath, "utf8");
+    const resolved = path.resolve(skill.path);
+    if (cwd !== null && isWithinRoot(path, resolved, cwd)) return "workspace";
+    if (homeDir !== undefined) {
+      if (isWithinRoot(path, resolved, path.join(homeDir, ".agents", "skills"))) return "neutral";
+      if (isWithinRoot(path, resolved, homeDir)) return "user";
     }
   }
-  for (const winner of descriptor.eligibleWinners) {
-    privateBytes +=
+  const s = activePromptCatalogCopyScope(skill, cwd);
+  return s === "project"
+    ? "workspace"
+    : s === "system"
+      ? "built-in"
+      : s === "personal"
+        ? "user"
+        : "neutral";
+}
+
+function classifyManagedRootPath(
+  path: Path.Path,
+  directory: string,
+  kind: "plugin" | "builtIn",
+  driver: ProviderDriverKind,
+): SkillProvenance {
+  const norm = path.resolve(directory).replaceAll("\\", "/").toLowerCase();
+  if (norm.endsWith("/plugins/synced") || norm.endsWith("/skills/synced")) return "account-synced";
+  if (norm.endsWith("/skills/.trash")) return "trash";
+  return kind === "plugin" ? "plugin" : CLAUDE_FAMILY_DRIVERS.has(driver) ? "managed" : "built-in";
+}
+
+function estimateDescriptorBytes(d: PrivateDescriptor | null): number {
+  if (d === null) return 0;
+  let bytes = 96 + utf8Len(d.canonicalPath);
+  for (const a of d.aliases)
+    bytes +=
+      64 + utf8Len(a.lexicalPath) + utf8Len(a.approvedRootPath) + utf8Len(a.approvedBoundaryPath);
+  for (const w of d.eligibleWinners) {
+    bytes +=
       96 +
-      Buffer.byteLength(winner.lexicalFilePath, "utf8") +
-      Buffer.byteLength(winner.skill.path, "utf8") +
-      Buffer.byteLength(winner.skill.name, "utf8");
+      utf8Len(w.instanceId) +
+      utf8Len(w.driver) +
+      utf8Len(w.pinKey) +
+      utf8Len(w.lexicalFilePath) +
+      utf8Len(w.skill.name) +
+      utf8Len(w.skill.path) +
+      utf8Len(w.skill.scope) +
+      utf8Len(w.skill.managed) +
+      utf8Len(w.editCwd);
   }
-  return rowBytes + privateBytes + 128;
+  return bytes;
 }
+
+/** O(page rows) page slicer using precomputed row JSON byte lengths without re-stringifying rows. */
+function sliceInventoryPage(
+  snapshotId: SkillSnapshotId,
+  payload: SnapshotPayload,
+  offset: number,
+  limit: number,
+): SkillInventoryPage {
+  const maxRows = Math.min(limit, MAX_PAGE_LIMIT, payload.rows.length - offset);
+  let count = 0;
+  let rowsBytes = 0;
+  for (let i = 0; i < maxRows; i += 1) {
+    const nextBytes = rowsBytes + payload.rowJsonBytes[offset + i]! + (i === 0 ? 0 : 1);
+    const nextOff = offset + i + 1;
+    const cursorDelta =
+      nextOff < payload.rows.length ? encodeCursor(snapshotId, nextOff).length - 2 : 0;
+    if (
+      payload.envelopeBaseBytes + nextBytes + cursorDelta > SKILL_INVENTORY_MAX_PAGE_REPLY_BYTES &&
+      count > 0
+    )
+      break;
+    rowsBytes = nextBytes;
+    count += 1;
+  }
+  const nextOff = offset + count;
+  return {
+    snapshotId,
+    checkout: payload.checkout,
+    coverage: payload.coverage,
+    instances: payload.instances,
+    instancesTruncated: payload.instancesTruncated,
+    rows: count <= 0 ? [] : payload.rows.slice(offset, nextOff),
+    nextCursor: nextOff < payload.rows.length ? encodeCursor(snapshotId, nextOff) : null,
+  };
+}
+
+/** Streams at most `remainingCap` entries from `dirPath`, always charging entries read even on failure. */
+const readDirNamesBounded = (dirPath: string, remainingCap: number) =>
+  Effect.acquireUseRelease(
+    Effect.tryPromise({
+      try: () => NodeFSP.opendir(dirPath),
+      catch: () => new SkillInventoryError({ reason: "io-error" }),
+    }),
+    (dir) =>
+      Effect.promise(async () => {
+        const names: Array<string> = [];
+        let count = 0;
+        let completed = false;
+        let overflowed = false;
+        try {
+          for (let e = await dir.read(); e !== null; e = await dir.read()) {
+            count += 1;
+            if (count > remainingCap) {
+              overflowed = true;
+              count = remainingCap;
+              names.length = 0;
+              break;
+            }
+            names.push(e.name);
+          }
+          if (!overflowed) {
+            names.sort(compareAscii);
+            completed = true;
+          }
+        } catch {
+          names.length = 0;
+        }
+        return { completed, overflowed, consumed: count, names: names as ReadonlyArray<string> };
+      }),
+    (dir) => Effect.promise(() => dir.close()).pipe(Effect.ignore),
+  ).pipe(Effect.result);
+
+const readHandleBounded = Effect.fnUntraced(function* (
+  handle: FileSystem.File,
+  toRead: number,
+  onChunk?: (n: number) => void,
+) {
+  const buf = new Uint8Array(toRead);
+  let off = 0;
+  while (off < toRead) {
+    const n = yield* handle.read(buf.subarray(off));
+    if (n === 0) break;
+    off += n;
+    onChunk?.(n);
+  }
+  return buf.subarray(0, off);
+});
 
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -642,14 +571,15 @@ const make = Effect.gen(function* () {
   const serviceScope = yield* Effect.scope;
 
   const ignoreMissingPathCase = platform === "darwin" || platform === "win32";
-  const resolveCheckout = yield* makeResolveSkillCheckout.pipe(
-    Effect.provideService(FileSystem.FileSystem, fileSystem),
-    Effect.provideService(Path.Path, path),
+  const provideFsPath = <A, E>(ef: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
+    ef.pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+  const resolveCheckout = yield* provideFsPath(makeResolveSkillCheckout).pipe(
     Effect.provideService(TaskFolderStore, taskFolderStore),
   );
-  const resolveTrackedFolders = yield* makeResolveSkillTrackedFolders.pipe(
-    Effect.provideService(FileSystem.FileSystem, fileSystem),
-    Effect.provideService(Path.Path, path),
+  const resolveTrackedFolders = yield* provideFsPath(makeResolveSkillTrackedFolders).pipe(
     Effect.provideService(TaskFolderStore, taskFolderStore),
   );
   const isInternalPath = Option.isSome(serverConfig)
@@ -657,226 +587,391 @@ const make = Effect.gen(function* () {
         Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
       )
     : (_filePath: string) => Effect.succeed(false);
-
-  const provideFsPath = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
-    effect.pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, path),
-    );
-
-  // Lazy lookup traced by the enclosing enriched scan job; keeps narrow requests filesystem-free.
-  const getStateDirectory = Effect.fnUntraced(function* () {
-    if (Option.isNone(serverConfig)) return null;
-    const resolved = yield* provideFsPath(resolvePathBounded(serverConfig.value.stateDir));
-    return resolved.status === "found" ? resolved.canonicalPath : null;
-  });
-
   const currentEnvironmentId = Option.isSome(serverEnvironment)
     ? serverEnvironment.value.getEnvironmentId
     : Effect.succeed("local-environment" as EnvironmentId);
-
   const currentSettings = Option.isSome(serverSettings)
     ? serverSettings.value.getSettings.pipe(Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS))
     : Effect.succeed(DEFAULT_SERVER_SETTINGS);
 
-  const canonicalCache = new Map<string, CanonicalCacheEntry>();
-  const sessionSnapshots = new Map<SkillSnapshotId, SessionSnapshotEntry>();
+  const previewSemaphore = Semaphore.makeUnsafe(SKILL_INVENTORY_MAX_RUNNING_JOBS);
   const runningJobs = new Map<string, ActiveJob>();
   const queuedJobs = new Map<string, ActiveJob>();
+  const generations = new Map<string, GenerationEntry>();
+  const sessionHandles = new Map<SkillSnapshotId, SessionHandle>();
+  let expiryFiber: Fiber.Fiber<void, never> | null = null;
+  let scheduledExpiryAt: number | null = null;
 
-  const isScratchWorkspaceRoot = (workspaceRoot: string): boolean =>
+  const deleteGeneration = (id: string) => {
+    if (!generations.delete(id)) return;
+    for (const [sid, h] of sessionHandles) if (h.generationId === id) sessionHandles.delete(sid);
+  };
+
+  const syncExpiryTimer = Effect.fnUntraced(function* (now: number) {
+    const earliest =
+      generations.size === 0
+        ? null
+        : Math.min(...[...generations.values()].map((g) => g.expiresAt));
+    if (earliest === scheduledExpiryAt && expiryFiber !== null) return;
+    if (expiryFiber !== null) {
+      const prev = expiryFiber;
+      expiryFiber = null;
+      scheduledExpiryAt = null;
+      yield* Fiber.interrupt(prev);
+    }
+    if (earliest === null) return;
+    scheduledExpiryAt = earliest;
+    expiryFiber = yield* Effect.forkIn(
+      Effect.sleep(Duration.millis(Math.max(0, earliest - now))).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const sweepNow = yield* Clock.currentTimeMillis;
+            expiryFiber = null;
+            scheduledExpiryAt = null;
+            for (const [id, g] of generations) if (sweepNow >= g.expiresAt) deleteGeneration(id);
+            yield* syncExpiryTimer(sweepNow);
+          }),
+        ),
+      ),
+      serviceScope,
+      { startImmediately: true },
+    );
+  });
+
+  const storeGeneration = Effect.fnUntraced(function* (
+    canonicalKey: string | null,
+    ownerSessionId: AuthSessionId | null,
+    completedAt: number,
+    payload: SnapshotPayload,
+  ) {
+    for (const [id, g] of generations) if (completedAt >= g.expiresAt) deleteGeneration(id);
+    if (canonicalKey !== null) {
+      for (const g of generations.values())
+        if (g.canonicalKey === canonicalKey) deleteGeneration(g.generationId);
+    } else if (ownerSessionId !== null) {
+      const owned = [...generations.values()].filter(
+        (g) => g.canonicalKey === null && g.ownerSessionId === ownerSessionId,
+      );
+      while (owned.length >= MAX_PRIVATE_GENERATIONS_PER_SESSION)
+        deleteGeneration(owned.shift()!.generationId);
+    }
+    const gen: GenerationEntry = {
+      generationId: newOpaqueId(),
+      canonicalKey,
+      ownerSessionId,
+      expiresAt: completedAt + SKILL_INVENTORY_CACHE_TTL_MS,
+      payload,
+    };
+    generations.set(gen.generationId, gen);
+    while (generations.size > SKILL_INVENTORY_CACHE_MAX_ENTRIES) {
+      const oldest = generations.keys().next();
+      if (oldest.done) break;
+      deleteGeneration(oldest.value);
+    }
+    yield* syncExpiryTimer(completedAt);
+    return gen;
+  });
+
+  const getCanonicalGeneration = (jobKey: string, now: number) => {
+    for (const [id, g] of generations) {
+      if (g.canonicalKey !== jobKey) continue;
+      if (now >= g.expiresAt) {
+        deleteGeneration(id);
+        return undefined;
+      }
+      generations.delete(id);
+      generations.set(id, g);
+      return g;
+    }
+    return undefined;
+  };
+
+  const mintSessionHandle = Effect.fnUntraced(function* (
+    environmentId: EnvironmentId,
+    sessionId: AuthSessionId,
+    target: ResolvedTarget,
+    grantTier: SkillGrantTier,
+    generation: GenerationEntry,
+    now: number,
+  ) {
+    const evictOldest = (owner: AuthSessionId) => {
+      for (const [id, h] of sessionHandles)
+        if (h.sessionId === owner) return sessionHandles.delete(id);
+      return false;
+    };
+    const counts = new Map<AuthSessionId, number>();
+    for (const h of sessionHandles.values())
+      counts.set(h.sessionId, (counts.get(h.sessionId) ?? 0) + 1);
+    for (
+      let c = counts.get(sessionId) ?? 0;
+      c >= SKILL_INVENTORY_CACHE_MAX_ENTRIES && evictOldest(sessionId);
+      c -= 1
+    ) {
+      counts.set(sessionId, c - 1);
+    }
+    while (sessionHandles.size >= MAX_TOTAL_HANDLES) {
+      const loudest = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
+      if (loudest === undefined || loudest[1] <= 0 || !evictOldest(loudest[0])) break;
+      counts.set(loudest[0], loudest[1] - 1);
+    }
+    const snapshotId = newOpaqueId();
+    sessionHandles.set(snapshotId, {
+      generationId: generation.generationId,
+      environmentId,
+      sessionId,
+      logicalTargetKey: target.logicalKey,
+      checkoutBinding: target.checkoutBinding,
+      grantTier,
+    });
+    yield* syncExpiryTimer(now);
+    return snapshotId;
+  });
+
+  /** Checks expiry and ownership strictly BEFORE refreshing any LRU recency. */
+  const resolveAuthorizedHandle = Effect.fnUntraced(function* (
+    snapshotId: SkillSnapshotId,
+    environmentId: EnvironmentId,
+    sessionId: AuthSessionId,
+    resolvedTarget: ResolvedTarget,
+    now: number,
+    requireGrantTier?: SkillGrantTier,
+  ) {
+    const handle = sessionHandles.get(snapshotId);
+    const generation = handle === undefined ? undefined : generations.get(handle.generationId);
+    if (handle === undefined || generation === undefined || now >= generation.expiresAt) {
+      if (handle !== undefined) sessionHandles.delete(snapshotId);
+      if (generation !== undefined) deleteGeneration(generation.generationId);
+      return yield* new SkillInventoryError({ reason: "cursor-expired" });
+    }
+    if (
+      handle.environmentId !== environmentId ||
+      handle.sessionId !== sessionId ||
+      handle.logicalTargetKey !== resolvedTarget.logicalKey ||
+      (requireGrantTier !== undefined && handle.grantTier !== requireGrantTier)
+    ) {
+      return yield* new SkillInventoryError({ reason: "cursor-invalid" });
+    }
+    sessionHandles.delete(snapshotId);
+    sessionHandles.set(snapshotId, handle);
+    generations.delete(generation.generationId);
+    generations.set(generation.generationId, generation);
+    return { handle, generation };
+  });
+
+  const isScratchWorkspaceRoot = (workspaceRoot: string) =>
     Option.isSome(serverConfig) &&
     isScratchFolderRoot(workspaceRoot, serverConfig.value.baseDir, path, platform);
 
-  /** Resolves thread/project projection identity without touching the filesystem. */
+  const trackedFoldersFingerprint = (folders: ReadonlyArray<{ readonly path: string }>) =>
+    folders.length === 0
+      ? "none"
+      : hashId(
+          "t3-tracked:v1",
+          String(folders.length),
+          ...folders
+            .slice(0, SKILL_TRACKED_FOLDERS_MAX)
+            .map((f) => (path.isAbsolute(f.path) ? path.resolve(f.path) : f.path)),
+        );
+
   const resolveProjectionTarget = Effect.fn("SkillInventory.resolveProjectionTarget")(function* (
     target: SkillInventoryTarget,
-  ): Effect.fn.Return<ResolvedProjectionTarget, SkillInventoryError> {
+  ): Effect.fn.Return<ResolvedTarget, SkillInventoryError> {
     if (target.kind === "environment") {
       return {
+        kind: "environment",
         target,
         logicalKey: "environment",
         checkoutBinding: "environment",
-        isEnvironmentOnly: true,
-        projectId: null,
-        workspaceRoot: null,
-        worktreePath: null,
-        recordedCwd: null,
-        trackedFolders: [],
       };
     }
-
+    const unavailable = () => new SkillInventoryError({ reason: "target-unavailable" });
+    let projectId: ProjectId;
+    let worktreePath: string | null = null;
+    let logicalKey: string;
     if (target.kind === "project") {
-      const project = yield* projects
-        .get(target.projectId)
-        .pipe(Effect.mapError(() => new SkillInventoryError({ reason: "target-unavailable" })));
-      if (Option.isNone(project) || isScratchWorkspaceRoot(project.value.workspaceRoot)) {
-        return yield* new SkillInventoryError({ reason: "target-unavailable" });
-      }
-      const normalizedRoot = path.resolve(project.value.workspaceRoot);
+      projectId = target.projectId;
+      logicalKey = `project:${target.projectId}`;
+    } else {
+      const thread = yield* projections
+        .findThread(target.threadId)
+        .pipe(Effect.mapError(unavailable));
+      if (thread === null || thread.deletedAt !== null) return yield* unavailable();
+      projectId = thread.projectId;
+      worktreePath = thread.worktreePath;
+      logicalKey = `thread:${target.threadId}`;
+    }
+    const project = yield* projects.get(projectId).pipe(Effect.mapError(unavailable));
+    if (Option.isNone(project)) return yield* unavailable();
+    const root = path.resolve(project.value.workspaceRoot);
+    if (isScratchWorkspaceRoot(root)) {
+      if (target.kind === "project") return yield* unavailable();
       return {
+        kind: "environment",
         target,
-        logicalKey: `project:${target.projectId}`,
-        checkoutBinding: `project:${target.projectId}:${normalizedRoot}`,
-        isEnvironmentOnly: false,
-        projectId: project.value.projectId,
-        workspaceRoot: normalizedRoot,
-        worktreePath: null,
-        recordedCwd: normalizedRoot,
-        trackedFolders: project.value.trackedFolders,
+        logicalKey,
+        checkoutBinding: `${logicalKey}:scratch:${projectId}`,
       };
     }
-
-    const thread = yield* projections
-      .findThread(target.threadId)
-      .pipe(Effect.mapError(() => new SkillInventoryError({ reason: "target-unavailable" })));
-    if (thread === null || thread.deletedAt !== null) {
-      return yield* new SkillInventoryError({ reason: "target-unavailable" });
-    }
-    const project = yield* projects
-      .get(thread.projectId)
-      .pipe(Effect.mapError(() => new SkillInventoryError({ reason: "target-unavailable" })));
-    if (Option.isNone(project)) {
-      return yield* new SkillInventoryError({ reason: "target-unavailable" });
-    }
-    const normalizedRoot = path.resolve(project.value.workspaceRoot);
-    if (isScratchWorkspaceRoot(normalizedRoot)) {
-      return {
-        target,
-        logicalKey: `thread:${target.threadId}`,
-        checkoutBinding: `thread:${target.threadId}:scratch:${project.value.projectId}`,
-        isEnvironmentOnly: true,
-        projectId: null,
-        workspaceRoot: null,
-        worktreePath: null,
-        recordedCwd: null,
-        trackedFolders: [],
-      };
-    }
-
-    const worktreePath = thread.worktreePath;
-    const recordedCwd = worktreePath !== null ? worktreePath : normalizedRoot;
+    const fp = trackedFoldersFingerprint(project.value.trackedFolders);
     return {
+      kind: "checkout",
       target,
-      logicalKey: `thread:${target.threadId}`,
-      checkoutBinding: `thread:${target.threadId}:${project.value.projectId}:${normalizedRoot}:${worktreePath ?? ""}`,
-      isEnvironmentOnly: false,
-      projectId: project.value.projectId,
-      workspaceRoot: normalizedRoot,
+      logicalKey,
+      checkoutBinding:
+        target.kind === "project"
+          ? `${logicalKey}:${root}:${fp}`
+          : `${logicalKey}:${projectId}:${root}:${worktreePath ?? ""}:${fp}`,
+      projectId,
+      workspaceRoot: root,
       worktreePath,
-      recordedCwd,
       trackedFolders: project.value.trackedFolders,
     };
   });
 
-  const filterMachineSkillsForColdTarget = (
+  const verifyLiveCheckoutForSnapshot = Effect.fn("SkillInventory.verifyLiveCheckoutForSnapshot")(
+    function* (resolvedTarget: ResolvedTarget, expected: ResolvedSkillCheckout | null) {
+      if (resolvedTarget.kind === "environment") return null;
+      const current = yield* resolveCheckout({
+        projectId: resolvedTarget.projectId,
+        workspaceRoot: resolvedTarget.workspaceRoot,
+        worktreePath: resolvedTarget.worktreePath,
+      }).pipe(Effect.mapError(() => new SkillInventoryError({ reason: "target-unavailable" })));
+      const cwdOf = (c: ResolvedSkillCheckout | null) =>
+        c === null ? null : c.kind === "worktree-missing" ? c.registeredCwd : c.cwd;
+      if (
+        expected === null ||
+        expected.kind !== current.kind ||
+        cwdOf(expected) !== cwdOf(current)
+      ) {
+        return yield* new SkillInventoryError({ reason: "snapshot-changed" });
+      }
+      return current;
+    },
+  );
+
+  const filterLaunchCwdStatusSkills = (
     skills: ReadonlyArray<ServerProviderSkill>,
     cwd: string | null,
-  ): ReadonlyArray<ServerProviderSkill> => {
+  ) => {
     const launchCwd = Option.isSome(serverConfig) ? path.resolve(serverConfig.value.cwd) : null;
     if (cwd === null || launchCwd === null || path.resolve(cwd) === launchCwd) {
-      return skills.filter((skill) => !isActivePromptProjectScope(skill.scope));
+      return skills.filter((s) => !isActivePromptProjectScope(s.scope));
     }
     const home = Option.getOrUndefined(homeDirectory);
-    const resolvedHome = home === undefined ? null : path.resolve(home);
+    const rHome = home === undefined ? null : path.resolve(home);
+    const rTarget = path.resolve(cwd);
+    const homeInLaunch =
+      rHome !== null && rHome !== launchCwd && isWithinRoot(path, rHome, launchCwd);
     const personalRoots =
-      resolvedHome !== null && isWithinRoot(path, resolvedHome, launchCwd)
-        ? [".config/opencode/skills", ".agents/skills", ".claude/skills"].map((folder) =>
-            path.join(resolvedHome, folder),
-          )
+      rHome === launchCwd
+        ? [
+            ".config/opencode/skills",
+            ".agents/skills",
+            ".claude/skills",
+            ".grok/skills",
+            ".codex/skills",
+          ].map((f) => path.join(rHome, f))
         : [];
-    return skills.filter(
-      (skill) =>
-        !isActivePromptProjectScope(skill.scope) &&
-        (skill.scope !== undefined ||
-          !isAbsoluteLocalSkillPath(skill.path) ||
-          !isWithinRoot(path, path.resolve(skill.path), launchCwd) ||
-          personalRoots.some((root) => isWithinRoot(path, path.resolve(skill.path), root))),
-    );
+    return skills.filter((skill) => {
+      if (isActivePromptProjectScope(skill.scope)) return false;
+      if (skill.scope !== undefined || !isAbsoluteLocalSkillPath(skill.path)) return true;
+      const r = path.resolve(skill.path);
+      return (
+        !isWithinRoot(path, r, launchCwd) ||
+        (homeInLaunch && isWithinRoot(path, r, rHome!) && !isWithinRoot(path, r, rTarget)) ||
+        personalRoots.some((root) => isWithinRoot(path, r, root))
+      );
+    });
   };
 
-  /**
-   * Collects held provider observations strictly from in-memory ProviderRegistry state with zero
-   * native discovery hooks, zero refreshes, and zero filesystem I/O.
-   */
-  const collectHeldProviders = Effect.fn("SkillInventory.collectHeldProviders")(function* (input: {
-    readonly lexicalCwd: string | null;
-    readonly canonicalCwd: string | null;
-    readonly now: number;
-  }) {
+  const collectHeldProviders = Effect.fn("SkillInventory.collectHeldProviders")(function* (
+    lexicalCwd: string | null,
+    canonicalCwd: string | null,
+    now: number,
+  ) {
+    const instances: Array<SkillInventoryInstanceStatus> = [];
+    const providerListings: Array<ProviderListing> = [];
     if (Option.isNone(providerRegistry)) {
       return {
-        instances: [] as ReadonlyArray<SkillInventoryInstanceStatus>,
+        instances,
         instancesTruncated: false,
         observationsTruncated: false,
-        providerListings: [] as ReadonlyArray<{
-          readonly provider: ServerProvider;
-          readonly listIndex: number;
-          readonly skills: ReadonlyArray<ServerProviderSkill>;
-        }>,
+        providerListings,
+        allProviders: [] as ReadonlyArray<ServerProvider>,
       };
     }
-
     const registry = providerRegistry.value;
     const providers = yield* registry.getProviders;
-    const instancesTruncated = providers.length > SKILL_INVENTORY_MAX_INSTANCES;
-    const instances: Array<SkillInventoryInstanceStatus> = [];
-    const providerListings: Array<{
-      readonly provider: ServerProvider;
-      readonly listIndex: number;
-      readonly skills: ReadonlyArray<ServerProviderSkill>;
-    }> = [];
-
-    let totalHeldObservations = 0;
+    const folderDiscoveryIds = new Set(
+      Option.isSome(instanceRegistry)
+        ? (yield* instanceRegistry.value.listInstances)
+            .filter((i) => i.machineSkillDiscovery !== undefined)
+            .map((i) => i.instanceId)
+        : [],
+    );
+    let totalObs = 0;
     let observationsTruncated = false;
 
     for (let listIndex = 0; listIndex < providers.length; listIndex += 1) {
       const provider = providers[listIndex]!;
-      let status: SkillInventoryInstanceStatus["status"];
-      let selectedSkills: ReadonlyArray<ServerProviderSkill> = [];
+      let status: SkillInventoryInstanceStatus["status"] = "held";
+      let selected: ReadonlyArray<ServerProviderSkill> = [];
+      let source: ProviderListing["source"] = { kind: "machine", s0WinnerPaths: new Map() };
 
       if (!provider.enabled) {
         status = "disabled";
       } else {
-        const matchedSnapshot =
-          input.lexicalCwd === null && input.canonicalCwd === null
+        const snap =
+          lexicalCwd === null && canonicalCwd === null
             ? undefined
             : provider.workspaceSnapshots?.find(
-                (candidate) =>
-                  (input.lexicalCwd !== null && candidate.cwd === input.lexicalCwd) ||
-                  (input.canonicalCwd !== null && candidate.cwd === input.canonicalCwd),
+                (c) =>
+                  (lexicalCwd !== null && c.cwd === lexicalCwd) ||
+                  (canonicalCwd !== null && c.cwd === canonicalCwd),
               );
-
-        if (matchedSnapshot !== undefined) {
-          selectedSkills = matchedSnapshot.skills;
+        if (snap !== undefined) {
+          selected = snap.skills;
           const inv = yield* registry.workspaceSkillInventory({
             instanceId: provider.instanceId,
-            cwd: matchedSnapshot.cwd,
+            cwd: snap.cwd,
+            ...(canonicalCwd !== null ? { scanCwd: canonicalCwd } : {}),
           });
+          source = {
+            kind: "workspace-snapshot",
+            cwd: snap.cwd,
+            scanDirectory: workspaceSnapshotScanDirectory(snap),
+            currentScan: inv.outcome === "current",
+          };
           if (
             inv.outcome === "stale" ||
             provider.status === "error" ||
-            !isProviderWorkspaceSnapshotCurrent(matchedSnapshot, input.now) ||
-            isProviderSkillListPending(matchedSnapshot)
+            !isProviderWorkspaceSnapshotCurrent(snap, now) ||
+            isProviderSkillListPending(snap)
           ) {
             status = "stale";
-          } else {
-            status = "held";
           }
         } else {
           const machineInv = yield* registry.workspaceSkillInventory({
             instanceId: provider.instanceId,
             cwd: null,
           });
-          const rawMachineSkills =
-            machineInv.outcome !== "unsupported" && machineInv.machineSkills !== undefined
+          const targetCwd = canonicalCwd ?? lexicalCwd;
+          const hasMachine =
+            machineInv.outcome !== "unsupported" && machineInv.machineSkills !== undefined;
+          selected = hasMachine
+            ? machineInv.machineSkills.filter((s) => !isActivePromptProjectScope(s.scope))
+            : filterLaunchCwdStatusSkills(provider.skills, targetCwd);
+          // Match S0 resolveExistingSkill({ cwd: null }) raw catalog so edit tokens never disagree.
+          const s0Raw =
+            folderDiscoveryIds.has(provider.instanceId) && hasMachine
               ? machineInv.machineSkills
-              : provider.skills;
-          selectedSkills = filterMachineSkillsForColdTarget(
-            rawMachineSkills,
-            input.canonicalCwd ?? input.lexicalCwd,
-          );
-          const targetCwd = input.canonicalCwd ?? input.lexicalCwd;
+              : provider.skills.filter((s) => !isActivePromptProjectScope(s.scope));
+          source = {
+            kind: "machine",
+            s0WinnerPaths: new Map(
+              [...activePromptSkillsByName(s0Raw)].map(([k, s]) => [k, s.path] as const),
+            ),
+          };
           const folderInv =
             targetCwd === null
               ? machineInv
@@ -884,295 +979,363 @@ const make = Effect.gen(function* () {
                   instanceId: provider.instanceId,
                   cwd: targetCwd,
                 });
-
-          if (STORAGE_ONLY_DRIVERS.has(provider.driver) && selectedSkills.length === 0) {
-            status = "unsupported";
-          } else if (
+          const hasSkills = selected.length > 0;
+          const down =
             !provider.installed ||
             provider.status === "error" ||
-            provider.availability === "unavailable"
-          ) {
-            status = selectedSkills.length > 0 ? "stale" : "unavailable";
-          } else if (folderInv.outcome === "failed" || machineInv.outcome === "failed") {
-            status = selectedSkills.length > 0 ? "stale" : "unavailable";
-          } else if (folderInv.outcome === "stale" || machineInv.outcome === "stale") {
-            status = "stale";
-          } else if (
-            folderInv.outcome === "unsupported" &&
-            machineInv.outcome === "unsupported" &&
-            selectedSkills.length === 0
-          ) {
-            status = "unsupported";
-          } else {
-            status = "held";
-          }
+            provider.availability === "unavailable" ||
+            folderInv.outcome === "failed" ||
+            machineInv.outcome === "failed";
+          status =
+            !hasSkills &&
+            (STORAGE_ONLY_DRIVERS.has(provider.driver) ||
+              (folderInv.outcome === "unsupported" && machineInv.outcome === "unsupported"))
+              ? "unsupported"
+              : down || machineInv.outcome === "missing" || machineInv.outcome === "scanning"
+                ? hasSkills
+                  ? "stale"
+                  : "unavailable"
+                : folderInv.outcome === "stale" || machineInv.outcome === "stale"
+                  ? "stale"
+                  : targetCwd !== null &&
+                      !hasSkills &&
+                      (folderInv.outcome === "missing" || folderInv.outcome === "scanning")
+                    ? "unavailable"
+                    : "held";
         }
       }
 
-      if (instances.length < SKILL_INVENTORY_MAX_INSTANCES) {
-        instances.push({
-          instanceId: provider.instanceId,
-          driver: provider.driver,
-          status,
-        });
-      }
-
-      if (provider.enabled && selectedSkills.length > 0) {
-        const remaining = SKILL_INVENTORY_MAX_HELD_OBSERVATIONS - totalHeldObservations;
-        if (remaining <= 0) {
-          observationsTruncated = true;
-        } else if (selectedSkills.length > remaining) {
-          providerListings.push({
-            provider,
-            listIndex,
-            skills: selectedSkills.slice(0, remaining),
-          });
-          totalHeldObservations += remaining;
-          observationsTruncated = true;
-        } else {
-          providerListings.push({
-            provider,
-            listIndex,
-            skills: selectedSkills,
-          });
-          totalHeldObservations += selectedSkills.length;
+      if (instances.length < SKILL_INVENTORY_MAX_INSTANCES)
+        instances.push({ instanceId: provider.instanceId, driver: provider.driver, status });
+      if (provider.enabled && selected.length > 0) {
+        const rem = MAX_HELD_OBSERVATIONS - totalObs;
+        if (rem <= 0) observationsTruncated = true;
+        else {
+          if (selected.length > rem) observationsTruncated = true;
+          const slice = selected.slice(0, rem);
+          providerListings.push({ provider, listIndex, skills: slice, source });
+          totalObs += slice.length;
         }
       }
     }
-
     return {
       instances,
-      instancesTruncated,
+      instancesTruncated: providers.length > SKILL_INVENTORY_MAX_INSTANCES,
       observationsTruncated,
       providerListings,
+      allProviders: providers,
     };
   });
 
-  /** Builds a lexical-only held payload with zero filesystem I/O (narrow tier & pending fallback). */
-  const buildHeldLexicalPayload = Effect.fn("SkillInventory.buildHeldLexicalPayload")(
+  const buildInventoryPayload = Effect.fn("SkillInventory.buildInventoryPayload")(
     function* (input: {
-      readonly target: ResolvedProjectionTarget;
+      readonly mode: "lexical" | "canonical";
+      readonly checkout: SkillInventoryPage["checkout"];
       readonly grantTier: SkillGrantTier;
       readonly pending: boolean;
-      readonly now: number;
-    }): Effect.fn.Return<InventorySnapshotPayload> {
-      const held = yield* collectHeldProviders({
-        lexicalCwd: input.target.recordedCwd,
-        canonicalCwd: null,
-        now: input.now,
-      });
+      readonly verifiedCheckout: ResolvedSkillCheckout | null;
+      readonly displayCwd: string | null;
+      readonly held: {
+        readonly instances: ReadonlyArray<SkillInventoryInstanceStatus>;
+        readonly instancesTruncated: boolean;
+        readonly observationsTruncated: boolean;
+        readonly providerListings: ReadonlyArray<ProviderListing>;
+      };
+      readonly initialTruncated: boolean;
+      readonly enrichSkill?: (
+        listing: ProviderListing,
+        skill: ServerProviderSkill,
+        pinKey: string | null,
+      ) => Effect.Effect<EnrichedCandidate>;
+      readonly scanSupplementalInto?: (
+        drafts: Map<SkillRowId, RowDraft>,
+        addAlias: (draft: RowDraft, alias: PrivateAlias) => void,
+      ) => Effect.Effect<boolean>;
+    }): Effect.fn.Return<SnapshotPayload> {
       const home = Option.getOrUndefined(homeDirectory);
-      let truncated = held.instancesTruncated || held.observationsTruncated;
-
-      interface RowDraft {
-        readonly copyId: SkillRowId;
-        readonly kind: "file" | "virtual";
-        provenance: SkillProvenance;
-        name: string;
-        description: string | undefined;
-        readonly observations: Array<SkillInventoryObservation>;
-        observationsTruncated: boolean;
-        readonly firstListIndex: number;
-        readonly copyScope: ActivePromptCatalogCopyScope;
-      }
-
+      let truncated =
+        input.initialTruncated || input.held.instancesTruncated || input.held.observationsTruncated;
       const drafts = new Map<SkillRowId, RowDraft>();
       const winnersByPinKey = new Map<
         string,
-        Array<{
-          readonly copyId: SkillRowId;
-          readonly scopeRank: number;
-          readonly firstListIndex: number;
-        }>
+        Map<SkillRowId, { readonly scopeRank: number; readonly firstListIndex: number }>
       >();
-      const winnerSeenForKey = new Map<string, Set<SkillRowId>>();
 
-      for (const { provider, listIndex, skills } of held.providerListings) {
-        const winnerByKey = new Map<string, SkillRowId>();
+      const addAlias = (draft: RowDraft, alias: PrivateAlias) => {
+        if (
+          !pathWithinByteCap(alias.lexicalPath) ||
+          (alias.approvedRootPath !== null && !pathWithinByteCap(alias.approvedRootPath)) ||
+          (alias.approvedBoundaryPath !== null && !pathWithinByteCap(alias.approvedBoundaryPath))
+        ) {
+          truncated = true;
+          return;
+        }
+        const key = `${alias.rootId}\0${alias.aliasId}`;
+        if (!draft.aliasesByKey.has(key)) draft.aliasesByKey.set(key, alias);
+      };
+
+      for (const listing of input.held.providerListings) {
+        const { provider, listIndex, skills } = listing;
         const channels = deliveryChannelsForDriver(provider.driver);
+        const winnerByPinKey = new Map<string, SkillRowId>();
+        const chosenObs = new Map<string, { readonly index: number; readonly enabled: boolean }>();
+        const items: Array<{
+          readonly cand: EnrichedCandidate;
+          readonly skill: ServerProviderSkill;
+          readonly listingOrder: number;
+          readonly pinKey: string | null;
+          readonly isFile: boolean;
+        }> = [];
 
         for (let listingOrder = 0; listingOrder < skills.length; listingOrder += 1) {
           const skill = skills[listingOrder]!;
           const isFile = isAbsoluteLocalSkillPath(skill.path);
-          const copyId = isFile
-            ? lexicalCopyId(activePromptLexicalCopyId(skill.path))
-            : syntheticCopyId(provider.instanceId, skill.path);
           const pinKey = normalizePinKey(skill.name);
-          const provenance = provenanceFromHeldSkill(skill, input.target.recordedCwd, home, path);
-
-          let resolution: SkillInventoryObservation["resolution"];
-          let shadowedByCopyId: SkillRowId | undefined;
-          let disabledReason: (typeof SKILL_INVENTORY_DISABLED_REASONS)[number] | undefined;
-
-          if (!skill.enabled) {
-            resolution = "disabled";
-            disabledReason = "provider-disabled";
-          } else if (pinKey === null) {
-            resolution = "none";
-          } else {
-            const existingWinner = winnerByKey.get(pinKey);
-            if (existingWinner === undefined) {
-              winnerByKey.set(pinKey, copyId);
-              resolution = "winner";
-            } else if (existingWinner === copyId) {
-              resolution = "winner";
-            } else {
-              resolution = "shadowed";
-              shadowedByCopyId = existingWinner;
-            }
+          const cand =
+            input.enrichSkill !== undefined
+              ? yield* input.enrichSkill(listing, skill, pinKey)
+              : lexicalCandidate(
+                  isFile
+                    ? hashId("t3-skill-copy:lexical:v1", activePromptLexicalCopyId(skill.path))
+                    : hashId("t3-skill-copy:synthetic:v1", provider.instanceId, skill.path),
+                  provenanceFromHeldSkill(skill, input.displayCwd, home, path),
+                  skill.path,
+                );
+          if (cand.truncated) truncated = true;
+          if (skill.enabled && pinKey !== null && !winnerByPinKey.has(pinKey))
+            winnerByPinKey.set(pinKey, cand.copyId);
+          if (pinKey !== null) {
+            const dedupKey = `${pinKey}\0${cand.copyId}`;
+            const prev = chosenObs.get(dedupKey);
+            if (prev === undefined || (!prev.enabled && skill.enabled))
+              chosenObs.set(dedupKey, { index: listingOrder, enabled: skill.enabled });
           }
+          items.push({ cand, skill, listingOrder, pinKey, isFile });
+        }
 
-          const nativeName = truncateLabel(skill.name) ?? "skill";
-          const obs: SkillInventoryObservation = {
-            instanceId: provider.instanceId,
-            driver: provider.driver,
-            nativeName,
-            pinKey,
-            enabled: skill.enabled,
-            observationKind: isFile ? "native" : "synthetic",
-            provenance,
-            ...(disabledReason === undefined ? {} : { disabledReason }),
-            deliveryChannels: channels,
-            ...(skill.userInvocable === undefined ? {} : { userInvocable: skill.userInvocable }),
-            ...(skill.userInvocationOnly === undefined
-              ? {}
-              : { userInvocationOnly: skill.userInvocationOnly }),
-            listingOrder,
-            resolution,
-            ...(shadowedByCopyId === undefined ? {} : { shadowedByCopyId }),
-          };
-
-          let draft = drafts.get(copyId);
+        for (let i = 0; i < items.length; i += 1) {
+          const { cand, skill, listingOrder, pinKey, isFile } = items[i]!;
+          const desc = truncateLabel(skill.shortDescription ?? skill.description ?? "");
+          let draft = drafts.get(cand.copyId);
           if (draft === undefined) {
-            const copyScope = activePromptCatalogCopyScope(skill, input.target.recordedCwd);
             draft = {
-              copyId,
+              copyId: cand.copyId,
+              identityMode: cand.identityMode,
               kind: isFile ? "file" : "virtual",
-              provenance,
-              name: displayNameForHeldSkill(skill),
-              description: descriptionForHeldSkill(skill),
-              observations: [obs],
+              origin: "provider",
+              provenance: cand.provenance,
+              protectedByServerState: cand.protectedByServerState,
+              name: truncateLabel(skill.displayName ?? "") ?? truncateLabel(skill.name) ?? "skill",
+              description: desc,
+              canonicalPath: cand.canonicalPath,
+              stat: cand.stat,
+              aliasesByKey: new Map(),
+              observations: [],
               observationsTruncated: false,
-              firstListIndex: listIndex,
-              copyScope,
+              eligibleWinners: [],
             };
-            drafts.set(copyId, draft);
+            drafts.set(cand.copyId, draft);
           } else {
-            draft.provenance = strongerProvenance(draft.provenance, provenance);
-            if (draft.description === undefined) {
-              draft.description = descriptionForHeldSkill(skill);
-            }
-            if (draft.observations.length < SKILL_INVENTORY_MAX_OBSERVATIONS_PER_ROW) {
-              draft.observations.push(obs);
-            } else {
-              draft.observationsTruncated = true;
-              truncated = true;
-            }
+            draft.origin = "provider";
+            draft.provenance = strongerProvenance(draft.provenance, cand.provenance);
+            draft.protectedByServerState ||= cand.protectedByServerState;
+            draft.description ??= desc;
+          }
+          if (cand.alias !== null) addAlias(draft, cand.alias);
+          if (pinKey !== null && chosenObs.get(`${pinKey}\0${cand.copyId}`)?.index !== i) continue;
+
+          const winnerId = pinKey === null ? undefined : winnerByPinKey.get(pinKey);
+          const resolution: SkillInventoryObservation["resolution"] = !skill.enabled
+            ? "disabled"
+            : pinKey === null
+              ? "none"
+              : winnerId === undefined || winnerId === cand.copyId
+                ? "winner"
+                : "shadowed";
+
+          let retainedObs = false;
+          if (draft.observations.length < SKILL_INVENTORY_MAX_OBSERVATIONS_PER_ROW) {
+            draft.observations.push({
+              instanceId: provider.instanceId,
+              driver: provider.driver,
+              nativeName: truncateLabel(skill.name) ?? "skill",
+              pinKey,
+              enabled: skill.enabled,
+              observationKind: isFile ? "native" : "synthetic",
+              provenance: cand.provenance,
+              ...(resolution === "disabled"
+                ? { disabledReason: "provider-disabled" as const }
+                : {}),
+              deliveryChannels: channels,
+              ...(skill.userInvocable === undefined ? {} : { userInvocable: skill.userInvocable }),
+              ...(skill.userInvocationOnly === undefined
+                ? {}
+                : { userInvocationOnly: skill.userInvocationOnly }),
+              listingOrder,
+              resolution,
+              ...(resolution === "shadowed" && winnerId !== undefined
+                ? { shadowedByCopyId: winnerId }
+                : {}),
+            });
+            retainedObs = true;
+          } else {
+            draft.observationsTruncated = true;
+            truncated = true;
           }
 
           if (isFile && resolution === "winner" && pinKey !== null) {
-            let seen = winnerSeenForKey.get(pinKey);
-            if (seen === undefined) {
-              seen = new Set();
-              winnerSeenForKey.set(pinKey, seen);
-            }
-            if (!seen.has(copyId)) {
-              seen.add(copyId);
-              const list = winnersByPinKey.get(pinKey) ?? [];
-              list.push({
-                copyId,
-                scopeRank: COPY_SCOPE_RANK[draft.copyScope],
-                firstListIndex: draft.firstListIndex,
+            if (
+              input.mode === "canonical" &&
+              retainedObs &&
+              cand.identityMode === "canonical" &&
+              cand.editCwd !== undefined &&
+              !draft.eligibleWinners.some(
+                (w) => w.instanceId === provider.instanceId && w.pinKey === pinKey,
+              )
+            ) {
+              draft.eligibleWinners.push({
+                instanceId: provider.instanceId,
+                driver: provider.driver,
+                pinKey,
+                skill: {
+                  name: skill.name,
+                  path: skill.path,
+                  ...(skill.scope === undefined ? {} : { scope: skill.scope }),
+                  ...(skill.managed === undefined ? {} : { managed: skill.managed }),
+                },
+                lexicalFilePath: cand.lexicalFilePath,
+                editCwd: cand.editCwd,
               });
-              winnersByPinKey.set(pinKey, list);
+            }
+            const perKey = winnersByPinKey.get(pinKey) ?? new Map();
+            winnersByPinKey.set(pinKey, perKey);
+            if (!perKey.has(cand.copyId)) {
+              perKey.set(cand.copyId, {
+                scopeRank: COPY_SCOPE_RANK[activePromptCatalogCopyScope(skill, input.displayCwd)],
+                firstListIndex: listIndex,
+              });
             }
           }
         }
       }
 
+      if (
+        input.scanSupplementalInto !== undefined &&
+        (yield* input.scanSupplementalInto(drafts, addAlias))
+      )
+        truncated = true;
+
       const foreignRanks = new Map<string, number>();
-      for (const [pinKey, candidates] of winnersByPinKey) {
-        candidates.sort(
-          (a, b) =>
-            a.scopeRank - b.scopeRank ||
-            a.firstListIndex - b.firstListIndex ||
-            compareAscii(a.copyId, b.copyId),
-        );
-        candidates.forEach((candidate, index) => {
-          foreignRanks.set(`${pinKey}\0${candidate.copyId}`, index);
-        });
+      for (const [pinKey, perKey] of winnersByPinKey) {
+        [...perKey.entries()]
+          .sort(
+            ([idA, a], [idB, b]) =>
+              a.scopeRank - b.scopeRank ||
+              a.firstListIndex - b.firstListIndex ||
+              compareAscii(idA, idB),
+          )
+          .forEach(([copyId], idx) => foreignRanks.set(`${pinKey}\0${copyId}`, idx));
       }
 
-      const sortedDrafts = [...drafts.values()].sort((a, b) => compareAscii(a.copyId, b.copyId));
       const rows: Array<SkillInventoryRow> = [];
-      const descriptors = new Map<SkillRowId, PrivateCopyDescriptor>();
-      let retainedBytes = estimateInstancesBytes(held.instances);
+      const rowJsonBytes: Array<number> = [];
+      const descriptors =
+        input.mode === "canonical" ? new Map<SkillRowId, PrivateDescriptor>() : null;
+      let retainedBytes = utf8Len(JSON.stringify(input.held.instances));
 
-      for (const draft of sortedDrafts) {
-        if (rows.length >= SKILL_INVENTORY_MAX_ROWS_PER_SNAPSHOT) {
+      for (const draft of [...drafts.values()].sort((a, b) => compareAscii(a.copyId, b.copyId))) {
+        if (rows.length >= MAX_ROWS_PER_SNAPSHOT) {
           truncated = true;
           break;
         }
-        const observations = draft.observations.map((obs): SkillInventoryObservation => {
-          if (draft.kind !== "file" || obs.resolution !== "winner" || obs.pinKey === null) {
-            return obs;
-          }
-          const rank = foreignRanks.get(`${obs.pinKey}\0${draft.copyId}`);
-          return rank === undefined ? obs : { ...obs, foreignRank: rank };
-        });
+        const sortedAliases = [...draft.aliasesByKey.values()].sort(
+          (a, b) => compareAscii(a.rootId, b.rootId) || compareAscii(a.aliasId, b.aliasId),
+        );
+        const aliasesTruncated = sortedAliases.length > SKILL_INVENTORY_MAX_ALIASES_PER_ROW;
+        if (aliasesTruncated) truncated = true;
+        const cappedAliases = sortedAliases.slice(0, SKILL_INVENTORY_MAX_ALIASES_PER_ROW);
+        const isProtected = draft.protectedByServerState || PROVENANCE_RANK[draft.provenance] < 10;
         const row: SkillInventoryRow = {
           copyId: draft.copyId,
-          identityMode: "lexical",
+          identityMode: draft.identityMode,
           kind: draft.kind,
-          origin: SKILL_INVENTORY_ORIGINS[0],
+          origin: draft.origin,
           state: SKILL_INVENTORY_STATES[0],
           provenance: draft.provenance,
           name: draft.name,
           ...(draft.description === undefined ? {} : { description: draft.description }),
-          protected: isProtectedProvenance(draft.provenance),
-          aliases: [],
-          aliasesTruncated: false,
-          observations,
+          protected: isProtected,
+          aliases:
+            input.mode === "canonical"
+              ? cappedAliases.map((a) => ({ aliasId: a.aliasId, rootId: a.rootId }))
+              : [],
+          aliasesTruncated: input.mode === "canonical" ? aliasesTruncated : false,
+          observations: draft.observations.map((obs) => {
+            if (draft.kind !== "file" || obs.resolution !== "winner" || obs.pinKey === null)
+              return obs;
+            const rank = foreignRanks.get(`${obs.pinKey}\0${draft.copyId}`);
+            return rank === undefined ? obs : { ...obs, foreignRank: rank };
+          }),
           observationsTruncated: draft.observationsTruncated,
         };
-        const descriptor: PrivateCopyDescriptor = {
-          copyId: draft.copyId,
-          identityMode: "lexical",
-          kind: draft.kind,
-          origin: SKILL_INVENTORY_ORIGINS[0],
-          protected: row.protected,
-          canonicalPath: null,
-          stat: null,
-          aliases: [],
-          eligibleWinners: [],
-        };
-        const entryBytes = estimateRowAndDescriptorBytes(row, descriptor);
-        if (retainedBytes + entryBytes > SKILL_INVENTORY_MAX_RETAINED_SNAPSHOT_BYTES) {
+        const descriptor: PrivateDescriptor | null =
+          descriptors === null || draft.canonicalPath === null || draft.stat === null
+            ? null
+            : {
+                canonicalPath: draft.canonicalPath,
+                stat: draft.stat,
+                aliases: cappedAliases,
+                eligibleWinners:
+                  isProtected ||
+                  draft.origin !== "provider" ||
+                  input.checkout === "worktree-missing"
+                    ? []
+                    : [...draft.eligibleWinners].sort(
+                        (a, b) =>
+                          compareAscii(a.instanceId, b.instanceId) ||
+                          compareAscii(a.pinKey, b.pinKey),
+                      ),
+              };
+        const rowBytes = utf8Len(JSON.stringify(row));
+        const entryBytes = rowBytes + estimateDescriptorBytes(descriptor) + 64;
+        if (retainedBytes + entryBytes > MAX_RETAINED_SNAPSHOT_BYTES) {
           truncated = true;
           break;
         }
         retainedBytes += entryBytes;
         rows.push(row);
-        descriptors.set(row.copyId, descriptor);
+        rowJsonBytes.push(rowBytes);
+        if (descriptors !== null && descriptor !== null) descriptors.set(row.copyId, descriptor);
       }
 
-      const checkout: SkillInventoryPage["checkout"] = input.target.isEnvironmentOnly
-        ? "environment"
-        : "held";
-
+      const coverage: SkillInventoryPage["coverage"] =
+        input.grantTier === "narrow"
+          ? "partial-no-fs-read"
+          : truncated
+            ? "partial-truncated"
+            : input.pending
+              ? "partial-pending"
+              : "held";
       return {
-        checkout,
-        coverage: resolveCoverage({
-          grantTier: input.grantTier,
-          truncated,
-          pending: input.pending,
-        }),
-        instances: held.instances,
-        instancesTruncated: held.instancesTruncated,
+        checkout: input.checkout,
+        coverage,
+        instances: input.held.instances,
+        instancesTruncated: input.held.instancesTruncated,
         rows,
+        rowJsonBytes,
+        envelopeBaseBytes: utf8Len(
+          JSON.stringify({
+            snapshotId: TEMPLATE_SNAPSHOT_ID,
+            checkout: input.checkout,
+            coverage,
+            instances: input.held.instances,
+            instancesTruncated: input.held.instancesTruncated,
+            rows: [],
+            nextCursor: null,
+          } satisfies SkillInventoryPage),
+        ),
         descriptors,
-        verifiedCheckout: null,
-        isPendingHeldOnly: input.pending,
+        verifiedCheckout: input.verifiedCheckout,
       };
     },
   );
@@ -1180,24 +1343,18 @@ const make = Effect.gen(function* () {
   const collectProtectedRoots = Effect.fn("SkillInventory.collectProtectedRoots")(function* (
     cwd: string | null,
     providers: ReadonlyArray<ServerProvider>,
-  ): Effect.fn.Return<ReadonlyArray<ProtectedRootDescriptor>> {
-    const rawRoots: Array<{ readonly directory: string; readonly provenance: SkillProvenance }> =
-      [];
-    const seen = new Set<string>();
+    resolveCached: (candidate: string) => Effect.Effect<BoundedPathResolution>,
+  ) {
+    const byDirectory = new Map<string, SkillProvenance>();
     const addRoot = (directory: string, provenance: SkillProvenance) => {
-      const normalized = path.resolve(directory);
-      const key = `${normalized}\0${provenance}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      rawRoots.push({ directory: normalized, provenance });
+      const norm = path.resolve(directory);
+      const prev = byDirectory.get(norm);
+      byDirectory.set(norm, prev === undefined ? provenance : strongerProvenance(prev, provenance));
     };
-
     const settings = yield* currentSettings;
     const home = Option.getOrUndefined(homeDirectory);
-    const inHome = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-      home === undefined
-        ? effect
-        : effect.pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+    const inHome = <A, E, R>(ef: Effect.Effect<A, E, R>) =>
+      home === undefined ? ef : ef.pipe(Effect.provideService(HostProcess.HomeDirectory, home));
 
     for (const provider of providers) {
       if (!CLAUDE_FAMILY_DRIVERS.has(provider.driver)) continue;
@@ -1206,49 +1363,53 @@ const make = Effect.gen(function* () {
       const env = yield* inHome(
         mergeProviderInstanceEnvironment(entry?.environment, hostEnvironment),
       );
-      const claudeRoots = yield* inHome(
+      for (const root of yield* inHome(
         claudeProtectedSkillRoots(
           { homePath: typeof homePath === "string" ? homePath : "" },
           cwd,
           env,
         ),
-      ).pipe(Effect.provideService(Path.Path, path));
-      for (const root of claudeRoots) {
+      ).pipe(Effect.provideService(Path.Path, path))) {
         addRoot(root.directory, root.provenance);
       }
     }
-
     if (Option.isSome(instanceRegistry)) {
-      const liveInstances = yield* instanceRegistry.value.listInstances;
-      for (const instance of liveInstances) {
-        if (instance.managedSkillRoots === undefined) continue;
-        const roots = yield* instance.managedSkillRoots(cwd).pipe(Effect.orElseSucceed(() => []));
-        for (const root of roots) {
+      for (const inst of yield* instanceRegistry.value.listInstances) {
+        if (inst.managedSkillRoots === undefined) continue;
+        for (const root of yield* inst
+          .managedSkillRoots(cwd)
+          .pipe(Effect.orElseSucceed(() => []))) {
           addRoot(
             root.directory,
-            classifyManagedRootPath(path, root.directory, root.kind, instance.driverKind),
+            classifyManagedRootPath(path, root.directory, root.kind, inst.driverKind),
           );
         }
       }
     }
-
-    // Sort strongest precedence first so more-specific or higher-rank roots match cleanly.
-    const resolved = yield* Effect.forEach(
-      rawRoots.slice(0, SKILL_INVENTORY_MAX_ROOTS * 4),
-      (root) =>
-        realPathThroughExisting(path, root.directory).pipe(
-          Effect.map((real): ProtectedRootDescriptor => ({ ...root, real })),
-        ),
-      { concurrency: 8 },
-    );
-    return resolved;
+    const deduped = [...byDirectory.entries()];
+    let truncated = deduped.length > MAX_PROTECTED_ROOTS;
+    const roots: Array<{
+      readonly directory: string;
+      readonly real: { readonly path: string; readonly missing: number } | null;
+      readonly provenance: SkillProvenance;
+    }> = [];
+    for (const [directory, provenance] of deduped.slice(0, MAX_PROTECTED_ROOTS)) {
+      const resolved = yield* resolveCached(directory);
+      if (resolved.status === "exhausted") truncated = true;
+      roots.push({ directory, real: toResolvedRoot(resolved), provenance });
+    }
+    return { roots, truncated };
   });
 
-  // Traced by the enclosing canonical scan job.
   const matchProtectedRoot = Effect.fnUntraced(function* (
-    roots: ReadonlyArray<ProtectedRootDescriptor>,
+    roots: ReadonlyArray<{
+      readonly directory: string;
+      readonly real: { readonly path: string; readonly missing: number } | null;
+      readonly provenance: SkillProvenance;
+    }>,
     lexicalFile: string,
     canonicalFile: string,
+    resolveCached: (candidate: string) => Effect.Effect<BoundedPathResolution>,
   ) {
     const lexical = path.resolve(lexicalFile);
     const real = { path: canonicalFile, missing: 0 };
@@ -1260,97 +1421,86 @@ const make = Effect.gen(function* () {
       let hits =
         isWithinExactRoot(path, lexical, root.directory) ||
         (root.real !== null && isWithinResolvedRoot(path, real, root.real, ignoreMissingPathCase));
-
       if (
         !hits &&
         root.real !== null &&
         ignoreMissingPathCase &&
         isWithinRoot(path, lexical, root.directory, true)
       ) {
-        const prefix = lexical.split(path.sep).slice(0, root.directory.split(path.sep).length);
-        const alias = yield* realPathThroughExisting(path, prefix.join(path.sep));
-        if (alias !== null && isWithinResolvedRoot(path, alias, root.real, ignoreMissingPathCase)) {
-          hits = true;
-        }
+        const prefix = lexical
+          .split(path.sep)
+          .slice(0, root.directory.split(path.sep).length)
+          .join(path.sep);
+        const aliasResolved = toResolvedRoot(yield* resolveCached(prefix));
+        hits =
+          aliasResolved !== null &&
+          isWithinResolvedRoot(path, aliasResolved, root.real, ignoreMissingPathCase);
       }
-
       if (!hits) continue;
-
-      const rootNormalized = root.directory.replaceAll("\\", "/").toLowerCase();
-      if (root.provenance === "account-synced" && rootNormalized.endsWith("/plugins/synced")) {
+      if (
+        root.provenance === "account-synced" &&
+        root.directory.replaceAll("\\", "/").toLowerCase().endsWith("/plugins/synced")
+      ) {
         matchedClaudeSyncedPlugin = true;
       }
-
       const depth = root.directory.split(path.sep).length;
-      if (matched === undefined) {
-        matched = root.provenance;
-        matchedDepth = depth;
-      } else if (
-        // A more specific nested root like `plugins/synced` overrides a parent `CLAUDE_CODE_PLUGIN_CACHE_DIR` `plugins` root.
-        root.provenance === "account-synced" &&
-        matched === "plugin" &&
-        depth > matchedDepth
+      const syncedOverridesPlugin =
+        root.provenance === "account-synced" && matched === "plugin" && depth > matchedDepth;
+      const keepSynced =
+        matched === "account-synced" && root.provenance === "plugin" && matchedDepth > depth;
+      if (
+        matched === undefined ||
+        syncedOverridesPlugin ||
+        (!keepSynced && strongerProvenance(matched, root.provenance) !== matched)
       ) {
         matched = root.provenance;
         matchedDepth = depth;
-      } else if (
-        !(matched === "account-synced" && root.provenance === "plugin" && matchedDepth > depth)
-      ) {
-        const next = strongerProvenance(matched, root.provenance);
-        if (next !== matched) {
-          matched = next;
-          matchedDepth = depth;
-        }
       }
     }
-
     return { provenance: matched, matchedClaudeSyncedPlugin };
   });
 
   const readPrefixBounded = Effect.fn("SkillInventory.readPrefixBounded")(function* (
     canonicalPath: string,
+    expectedStat: FileStatId,
     maxBytes: number,
-  ): Effect.fn.Return<{ readonly bytes: Uint8Array; readonly readLength: number } | null> {
-    if (maxBytes <= 0) return null;
+  ) {
+    if (maxBytes <= 0)
+      return { bytes: null as Uint8Array | null, readLength: 0, truncatedByBudget: true };
+    let readLength = 0;
+    let truncatedByBudget = false;
     const result = yield* Effect.gen(function* () {
       const handle = yield* fileSystem.open(canonicalPath, { flag: "r" });
       const stat = yield* handle.stat;
-      if (stat.type !== "File") return null;
+      if (!sameFileIdentity(expectedStat, stat)) return null;
+      if (maxBytes < MAX_PREFIX_BYTES && stat.size > BigInt(maxBytes)) truncatedByBudget = true;
       const toRead = Math.min(
         maxBytes,
-        SKILL_INVENTORY_MAX_PREFIX_BYTES,
-        stat.size > BigInt(SKILL_INVENTORY_MAX_PREFIX_BYTES)
-          ? SKILL_INVENTORY_MAX_PREFIX_BYTES
-          : Number(stat.size),
+        MAX_PREFIX_BYTES,
+        stat.size > BigInt(MAX_PREFIX_BYTES) ? MAX_PREFIX_BYTES : Number(stat.size),
       );
-      if (toRead <= 0) return { bytes: new Uint8Array(0), readLength: 0 };
-      const buffer = new Uint8Array(toRead);
-      let offset = 0;
-      while (offset < toRead) {
-        const n = yield* handle.read(buffer.subarray(offset));
-        if (n === 0) break;
-        offset += n;
-      }
-      return { bytes: buffer.subarray(0, offset), readLength: offset };
+      return toRead <= 0
+        ? new Uint8Array(0)
+        : yield* readHandleBounded(handle, toRead, (n) => {
+            readLength += n;
+          });
     }).pipe(Effect.scoped, Effect.result);
-    return result._tag === "Success" ? result.success : null;
+    return {
+      bytes: result._tag === "Success" ? result.success : null,
+      readLength,
+      truncatedByBudget,
+    };
   });
 
-  /** Runs inside the server-wide worker queue; owns checkout resolution and bounded supplemental I/O. */
   const runEnrichedScanJob = Effect.fn("SkillInventory.runEnrichedScanJob")(function* (
-    target: ResolvedProjectionTarget,
-  ): Effect.fn.Return<InventorySnapshotPayload, SkillInventoryError> {
+    target: ResolvedTarget,
+  ): Effect.fn.Return<SnapshotPayload, SkillInventoryError> {
     const now = yield* Clock.currentTimeMillis;
-
     let verifiedCheckout: ResolvedSkillCheckout | null = null;
     let checkoutKind: SkillInventoryPage["checkout"] = "environment";
     let displayCwd: string | null = null;
-    let heldLexicalCwd: string | null = target.recordedCwd;
-
-    if (!target.isEnvironmentOnly) {
-      if (target.projectId === null || target.workspaceRoot === null) {
-        return yield* new SkillInventoryError({ reason: "target-unavailable" });
-      }
+    let heldLexicalCwd: string | null = null;
+    if (target.kind === "checkout") {
       const resolved = yield* resolveCheckout({
         projectId: target.projectId,
         workspaceRoot: target.workspaceRoot,
@@ -1360,682 +1510,366 @@ const make = Effect.gen(function* () {
       checkoutKind = resolved.kind;
       displayCwd = resolved.kind === "worktree-missing" ? resolved.registeredCwd : resolved.cwd;
       heldLexicalCwd =
-        resolved.kind === "worktree-missing" ? target.workspaceRoot : target.recordedCwd;
+        resolved.kind === "worktree-missing"
+          ? target.workspaceRoot
+          : (target.worktreePath ?? target.workspaceRoot);
     }
 
-    const stateDirectory = yield* getStateDirectory();
-    const held = yield* collectHeldProviders({
-      lexicalCwd: heldLexicalCwd,
-      canonicalCwd: displayCwd,
-      now,
-    });
-
-    let truncated = held.instancesTruncated || held.observationsTruncated;
-
-    // Per-job canonicalization memo; traced by the enclosing enriched scan job.
     const pathCache = new Map<string, BoundedPathResolution>();
     const resolveCached = Effect.fnUntraced(function* (candidate: string) {
-      const normalized = path.resolve(candidate);
-      const cached = pathCache.get(normalized);
+      const norm = path.resolve(candidate);
+      const cached = pathCache.get(norm);
       if (cached !== undefined) return cached;
-      const resolved = yield* provideFsPath(resolvePathBounded(normalized));
-      pathCache.set(normalized, resolved);
+      const resolved = yield* provideFsPath(resolvePathBounded(norm));
+      pathCache.set(norm, resolved);
       return resolved;
     });
 
-    const allProviders = Option.isSome(providerRegistry)
-      ? yield* providerRegistry.value.getProviders
-      : [];
-    const protectedRoots = yield* collectProtectedRoots(displayCwd, allProviders);
+    const stateDirRes = Option.isSome(serverConfig)
+      ? yield* resolveCached(serverConfig.value.stateDir)
+      : null;
+    const stateDirectory = stateDirRes?.status === "found" ? stateDirRes.canonicalPath : null;
+    const isServerInternal = Effect.fnUntraced(function* (p: string) {
+      return (
+        (stateDirectory !== null && isWithinExactRoot(path, p, stateDirectory)) ||
+        (yield* isInternalPath(p))
+      );
+    });
 
-    const supplementalSpecs: Array<SupplementalRootSpec> = [];
+    const held = yield* collectHeldProviders(heldLexicalCwd, displayCwd, now);
+    const protectedRes = yield* collectProtectedRoots(displayCwd, held.allProviders, resolveCached);
+    let initialTruncated = protectedRes.truncated;
+
     const home = Option.getOrUndefined(homeDirectory);
+    const supplementalSpecs: Array<{
+      readonly directory: string;
+      readonly boundary: string;
+      readonly provenance: "workspace" | "neutral";
+    }> = [];
+    const pushSpec = (boundary: string, provenance: "workspace" | "neutral") =>
+      supplementalSpecs.push({
+        directory: path.join(boundary, ".agents", "skills"),
+        boundary,
+        provenance,
+      });
     if (home !== undefined) {
-      supplementalSpecs.push({
-        directory: path.join(home, ".agents", "skills"),
-        provenance: "neutral",
-      });
+      const resolvedHome = yield* resolveCached(home);
+      if (resolvedHome.status === "found" && resolvedHome.info.type === "Directory")
+        pushSpec(resolvedHome.canonicalPath, "neutral");
     }
-    if (
-      !target.isEnvironmentOnly &&
-      displayCwd !== null &&
-      target.projectId !== null &&
-      target.workspaceRoot !== null &&
-      verifiedCheckout !== null
-    ) {
-      supplementalSpecs.push({
-        directory: path.join(displayCwd, ".agents", "skills"),
-        provenance: "workspace",
-      });
-      const trackedBudget = Math.max(0, SKILL_INVENTORY_MAX_ROOTS - supplementalSpecs.length);
-      const tracked = yield* resolveTrackedFolders({
-        projectId: target.projectId,
-        workspaceRoot: target.workspaceRoot,
-        resolvedCheckout: verifiedCheckout,
-        worktreePath: target.worktreePath,
-        trackedFolders: target.trackedFolders,
-        maxRoots: trackedBudget,
-      });
-      if (tracked.truncated) truncated = true;
-      for (const dir of tracked.directories) {
-        supplementalSpecs.push({
-          directory: path.join(dir, ".agents", "skills"),
-          provenance: "workspace",
+    if (target.kind === "checkout" && displayCwd !== null && verifiedCheckout !== null) {
+      pushSpec(displayCwd, "workspace");
+      if (target.trackedFolders.length > 0) {
+        const tracked = yield* resolveTrackedFolders({
+          projectId: target.projectId,
+          workspaceRoot: target.workspaceRoot,
+          resolvedCheckout: verifiedCheckout,
+          worktreePath: target.worktreePath,
+          trackedFolders: target.trackedFolders,
+          maxRoots: Math.max(0, MAX_ROOTS - supplementalSpecs.length),
         });
+        if (tracked.truncated) initialTruncated = true;
+        for (const dir of tracked.directories) pushSpec(dir, "workspace");
       }
     }
+    if (supplementalSpecs.length > MAX_ROOTS) initialTruncated = true;
 
-    if (supplementalSpecs.length > SKILL_INVENTORY_MAX_ROOTS) {
-      truncated = true;
-    }
+    const editCwdCache = new Map<string, string | null | undefined>();
+    const editCwdForListing = Effect.fnUntraced(function* (
+      source: ProviderListing["source"],
+      skill: ServerProviderSkill,
+      pinKey: string | null,
+    ) {
+      if (source.kind === "machine")
+        return pinKey !== null && source.s0WinnerPaths.get(pinKey) === skill.path
+          ? null
+          : undefined;
+      if (displayCwd === null || checkoutKind === "worktree-missing" || !source.currentScan)
+        return undefined;
+      const cacheKey = `${source.cwd}\0${source.scanDirectory}`;
+      if (editCwdCache.has(cacheKey)) return editCwdCache.get(cacheKey);
+      const snapCwd = yield* resolveCached(source.cwd);
+      const scanDir = yield* resolveCached(source.scanDirectory);
+      const matched =
+        snapCwd.status === "found" &&
+        snapCwd.canonicalPath === displayCwd &&
+        scanDir.status === "found" &&
+        scanDir.canonicalPath === displayCwd &&
+        source.scanDirectory === source.cwd &&
+        path.resolve(source.cwd) === source.cwd
+          ? source.cwd
+          : undefined;
+      editCwdCache.set(cacheKey, matched);
+      return matched;
+    });
 
-    interface EnrichedRowDraft {
-      readonly copyId: SkillRowId;
-      readonly identityMode: "canonical" | "lexical";
-      readonly kind: "file" | "virtual";
-      origin: SkillOrigin;
-      provenance: SkillProvenance;
-      protectedByServerState: boolean;
-      name: string;
-      description: string | undefined;
-      readonly canonicalPath: string | null;
-      readonly stat: FileIdentityStat | null;
-      readonly aliasesByKey: Map<string, PrivateCopyAlias>;
-      aliasesTruncated: boolean;
-      readonly observations: Array<SkillInventoryObservation>;
-      observationsTruncated: boolean;
-      readonly eligibleWinners: Array<PrivateWinnerCandidate>;
-      firstListIndex: number;
-      copyScope: ActivePromptCatalogCopyScope;
-    }
-
-    const drafts = new Map<SkillRowId, EnrichedRowDraft>();
-    const winnersByPinKey = new Map<
-      string,
-      Array<{
-        readonly copyId: SkillRowId;
-        readonly scopeRank: number;
-        readonly firstListIndex: number;
-      }>
-    >();
-    const winnerSeenForKey = new Map<string, Set<SkillRowId>>();
-
-    const addAliasToDraft = (draft: EnrichedRowDraft, alias: PrivateCopyAlias) => {
-      if (!pathWithinByteCap(alias.lexicalPath)) {
-        truncated = true;
-        return;
+    const enrichSkill = Effect.fnUntraced(function* (
+      listing: ProviderListing,
+      skill: ServerProviderSkill,
+      pinKey: string | null,
+    ): Effect.fn.Return<EnrichedCandidate> {
+      const provenanceBase = provenanceFromHeldSkill(skill, displayCwd, home, path);
+      if (!isAbsoluteLocalSkillPath(skill.path)) {
+        return lexicalCandidate(
+          hashId("t3-skill-copy:synthetic:v1", listing.provider.instanceId, skill.path),
+          provenanceBase,
+          skill.path,
+        );
       }
-      if (alias.approvedRootPath !== null && !pathWithinByteCap(alias.approvedRootPath)) {
-        truncated = true;
-        return;
+      let lexicalFilePath = path.resolve(skill.path);
+      let resolvedFile = yield* resolveCached(lexicalFilePath);
+      if (resolvedFile.status === "found" && resolvedFile.info.type === "Directory") {
+        lexicalFilePath = path.join(lexicalFilePath, "SKILL.md");
+        resolvedFile = yield* resolveCached(lexicalFilePath);
       }
-      const key = `${alias.rootId}\0${alias.aliasId}`;
-      if (draft.aliasesByKey.has(key)) return;
-      draft.aliasesByKey.set(key, alias);
-    };
-
-    // 1. Ingest held provider observations with bounded canonicalization.
-    for (const { provider, listIndex, skills } of held.providerListings) {
-      const winnerByKey = new Map<string, SkillRowId>();
-      const channels = deliveryChannelsForDriver(provider.driver);
-
-      for (let listingOrder = 0; listingOrder < skills.length; listingOrder += 1) {
-        const skill = skills[listingOrder]!;
-        const isFile = isAbsoluteLocalSkillPath(skill.path);
-        const pinKey = normalizePinKey(skill.name);
-
-        let copyId: SkillRowId;
-        let identityMode: "canonical" | "lexical" = "lexical";
-        let canonicalPath: string | null = null;
-        let fileStat: FileIdentityStat | null = null;
-        let lexicalFilePath = skill.path;
-        let provenance = provenanceFromHeldSkill(skill, displayCwd, home, path);
-        let protectedByServerState = false;
-        let aliasToAdd: PrivateCopyAlias | null = null;
-
-        if (!isFile) {
-          copyId = syntheticCopyId(provider.instanceId, skill.path);
-        } else {
-          const normalizedLocator = path.resolve(skill.path);
-          const resolvedInitial = yield* resolveCached(normalizedLocator);
-          let resolvedFile = resolvedInitial;
-          lexicalFilePath = normalizedLocator;
-
-          if (resolvedInitial.status === "found" && resolvedInitial.info.type === "Directory") {
-            lexicalFilePath = path.join(normalizedLocator, "SKILL.md");
-            resolvedFile = yield* resolveCached(lexicalFilePath);
-          }
-
-          if (
-            resolvedFile.status === "found" &&
-            resolvedFile.info.type === "File" &&
-            pathWithinByteCap(resolvedFile.canonicalPath)
-          ) {
-            identityMode = "canonical";
-            canonicalPath = resolvedFile.canonicalPath;
-            fileStat = {
-              dev: resolvedFile.info.dev,
-              ino: Option.getOrUndefined(resolvedFile.info.ino),
-            };
-            copyId = canonicalCopyId(canonicalPath);
-
-            const rootHit = yield* matchProtectedRoot(
-              protectedRoots,
-              lexicalFilePath,
-              canonicalPath,
-            );
-            if (rootHit.provenance !== undefined) {
-              if (
-                rootHit.matchedClaudeSyncedPlugin &&
-                CLAUDE_FAMILY_DRIVERS.has(provider.driver) &&
-                skill.managed === "plugin"
-              ) {
-                // C-7: Claude plugins/synced carries legacy managed:"plugin" but is S1 "account-synced".
-                provenance = "account-synced";
-              } else {
-                provenance = strongerProvenance(provenance, rootHit.provenance);
-              }
-            }
-
-            if (
-              (stateDirectory !== null && isWithinExactRoot(path, canonicalPath, stateDirectory)) ||
-              (yield* isInternalPath(canonicalPath))
-            ) {
-              protectedByServerState = true;
-              provenance = strongerProvenance(provenance, "managed");
-            }
-
-            const rootOwnerIdentity =
-              displayCwd !== null && isWithinExactRoot(path, canonicalPath, displayCwd)
-                ? `workspace:${displayCwd}`
-                : `provider:${path.dirname(path.dirname(lexicalFilePath))}`;
-            const rootId = skillRootId(rootOwnerIdentity);
-            aliasToAdd = {
-              aliasId: skillAliasId(rootId, lexicalFilePath),
-              rootId,
-              lexicalPath: lexicalFilePath,
-              rootKind: "provider",
-              approvedRootPath: null,
-            };
-          } else {
-            if (resolvedFile.status === "found" && !pathWithinByteCap(resolvedFile.canonicalPath)) {
-              truncated = true;
-            }
-            copyId = lexicalCopyId(activePromptLexicalCopyId(skill.path));
-          }
-        }
-
-        let resolution: SkillInventoryObservation["resolution"];
-        let shadowedByCopyId: SkillRowId | undefined;
-        let disabledReason: (typeof SKILL_INVENTORY_DISABLED_REASONS)[number] | undefined;
-
-        if (!skill.enabled) {
-          resolution = "disabled";
-          disabledReason = "provider-disabled";
-        } else if (pinKey === null) {
-          resolution = "none";
-        } else {
-          const existingWinner = winnerByKey.get(pinKey);
-          if (existingWinner === undefined) {
-            winnerByKey.set(pinKey, copyId);
-            resolution = "winner";
-          } else if (existingWinner === copyId) {
-            resolution = "winner";
-          } else {
-            resolution = "shadowed";
-            shadowedByCopyId = existingWinner;
-          }
-        }
-
-        const nativeName = truncateLabel(skill.name) ?? "skill";
-        const obs: SkillInventoryObservation = {
-          instanceId: provider.instanceId,
-          driver: provider.driver,
-          nativeName,
-          pinKey,
-          enabled: skill.enabled,
-          observationKind: isFile ? "native" : "synthetic",
-          provenance,
-          ...(disabledReason === undefined ? {} : { disabledReason }),
-          deliveryChannels: channels,
-          ...(skill.userInvocable === undefined ? {} : { userInvocable: skill.userInvocable }),
-          ...(skill.userInvocationOnly === undefined
-            ? {}
-            : { userInvocationOnly: skill.userInvocationOnly }),
-          listingOrder,
-          resolution,
-          ...(shadowedByCopyId === undefined ? {} : { shadowedByCopyId }),
-        };
-
-        let observationRetained = false;
-        let draft = drafts.get(copyId);
-        if (draft === undefined) {
-          const copyScope = activePromptCatalogCopyScope(skill, displayCwd);
-          draft = {
-            copyId,
-            identityMode,
-            kind: isFile ? "file" : "virtual",
-            origin: "provider",
-            provenance,
-            protectedByServerState,
-            name: displayNameForHeldSkill(skill),
-            description: descriptionForHeldSkill(skill),
-            canonicalPath,
-            stat: fileStat,
-            aliasesByKey: new Map(),
-            aliasesTruncated: false,
-            observations: [obs],
-            observationsTruncated: false,
-            eligibleWinners: [],
-            firstListIndex: listIndex,
-            copyScope,
-          };
-          drafts.set(copyId, draft);
-          observationRetained = true;
-        } else {
-          draft.origin = "provider";
-          draft.provenance = strongerProvenance(draft.provenance, provenance);
-          draft.protectedByServerState ||= protectedByServerState;
-          if (draft.description === undefined) {
-            draft.description = descriptionForHeldSkill(skill);
-          }
-          if (draft.observations.length < SKILL_INVENTORY_MAX_OBSERVATIONS_PER_ROW) {
-            draft.observations.push(obs);
-            observationRetained = true;
-          } else {
-            draft.observationsTruncated = true;
-            truncated = true;
-          }
-        }
-
-        if (aliasToAdd !== null) {
-          addAliasToDraft(draft, aliasToAdd);
-        }
-
-        if (
-          observationRetained &&
-          isFile &&
-          identityMode === "canonical" &&
-          resolution === "winner" &&
-          pinKey !== null &&
-          !draft.eligibleWinners.some(
-            (existing) => existing.instanceId === provider.instanceId && existing.pinKey === pinKey,
-          )
-        ) {
-          draft.eligibleWinners.push({
-            instanceId: provider.instanceId,
-            driver: provider.driver,
-            pinKey,
-            skill,
-            lexicalFilePath,
-          });
-        }
-
-        if (isFile && resolution === "winner" && pinKey !== null) {
-          let seen = winnerSeenForKey.get(pinKey);
-          if (seen === undefined) {
-            seen = new Set();
-            winnerSeenForKey.set(pinKey, seen);
-          }
-          if (!seen.has(copyId)) {
-            seen.add(copyId);
-            const list = winnersByPinKey.get(pinKey) ?? [];
-            list.push({
-              copyId,
-              scopeRank: COPY_SCOPE_RANK[draft.copyScope],
-              firstListIndex: draft.firstListIndex,
-            });
-            winnersByPinKey.set(pinKey, list);
-          }
-        }
+      if (
+        resolvedFile.status !== "found" ||
+        resolvedFile.info.type !== "File" ||
+        !pathWithinByteCap(resolvedFile.canonicalPath)
+      ) {
+        return lexicalCandidate(
+          hashId("t3-skill-copy:lexical:v1", activePromptLexicalCopyId(skill.path)),
+          provenanceBase,
+          lexicalFilePath,
+          resolvedFile.status === "found" && !pathWithinByteCap(resolvedFile.canonicalPath),
+        );
       }
-    }
-
-    // 2. Bounded streaming traversal of supplemental `.agents/skills` roots only.
-    let enumeratedEntries = 0;
-    let aggregateBytesRead = 0;
-    const seenSupplementalCanonicalRoots = new Set<string>();
-    const boundedSupplementalRoots = supplementalSpecs.slice(0, SKILL_INVENTORY_MAX_ROOTS);
-
-    for (const rootSpec of boundedSupplementalRoots) {
-      if (enumeratedEntries >= SKILL_INVENTORY_MAX_DIR_ENTRIES) {
-        truncated = true;
-        break;
+      const canonicalPath = resolvedFile.canonicalPath;
+      const rootHit = yield* matchProtectedRoot(
+        protectedRes.roots,
+        lexicalFilePath,
+        canonicalPath,
+        resolveCached,
+      );
+      let provenance = provenanceBase;
+      if (rootHit.provenance !== undefined) {
+        provenance =
+          rootHit.matchedClaudeSyncedPlugin &&
+          CLAUDE_FAMILY_DRIVERS.has(listing.provider.driver) &&
+          skill.managed === "plugin"
+            ? "account-synced"
+            : strongerProvenance(provenance, rootHit.provenance);
       }
+      const protectedByServerState = yield* isServerInternal(canonicalPath);
+      if (protectedByServerState) provenance = strongerProvenance(provenance, "managed");
+      const rootId = hashId(
+        "t3-skill-root:v1",
+        displayCwd !== null && isWithinExactRoot(path, canonicalPath, displayCwd)
+          ? `workspace:${displayCwd}`
+          : `provider:${path.dirname(path.dirname(lexicalFilePath))}`,
+      );
+      return {
+        copyId: hashId("t3-skill-copy:canonical:v1", canonicalPath),
+        identityMode: "canonical",
+        provenance,
+        protectedByServerState,
+        canonicalPath,
+        stat: { dev: resolvedFile.info.dev, ino: Option.getOrUndefined(resolvedFile.info.ino) },
+        alias: {
+          aliasId: hashId("t3-skill-alias:v1", rootId, lexicalFilePath),
+          rootId,
+          lexicalPath: lexicalFilePath,
+          approvedRootPath: null,
+          approvedBoundaryPath: null,
+        },
+        lexicalFilePath,
+        editCwd: yield* editCwdForListing(listing.source, skill, pinKey),
+        truncated: false,
+      };
+    });
 
-      const resolvedRoot = yield* resolveCached(rootSpec.directory);
-      if (resolvedRoot.status === "not-found") continue;
-      if (resolvedRoot.status !== "found" || resolvedRoot.info.type !== "Directory") {
-        if (resolvedRoot.status === "exhausted") truncated = true;
-        continue;
-      }
-      const canonicalRoot = resolvedRoot.canonicalPath;
-      if (!pathWithinByteCap(canonicalRoot)) {
-        truncated = true;
-        continue;
-      }
-      if (seenSupplementalCanonicalRoots.has(canonicalRoot)) continue;
-      seenSupplementalCanonicalRoots.add(canonicalRoot);
+    const scanSupplementalInto = Effect.fnUntraced(function* (
+      drafts: Map<SkillRowId, RowDraft>,
+      addAlias: (draft: RowDraft, alias: PrivateAlias) => void,
+    ) {
+      let suppTruncated = false;
+      let enumeratedEntries = 0;
+      let aggregateBytesRead = 0;
+      const seenRoots = new Set<string>();
 
-      const rootId = skillRootId(`supplemental:${canonicalRoot}`);
-      const visitedDirs = new Set<string>([canonicalRoot]);
-      const dirQueue: Array<{ readonly dirPath: string; readonly depth: number }> = [
-        { dirPath: path.resolve(rootSpec.directory), depth: 0 },
-      ];
-
-      while (dirQueue.length > 0) {
-        const currentDir = dirQueue.shift()!;
-        const remainingEntryCap = SKILL_INVENTORY_MAX_DIR_ENTRIES - enumeratedEntries;
-        if (remainingEntryCap <= 0) {
-          truncated = true;
+      for (const spec of supplementalSpecs.slice(0, MAX_ROOTS)) {
+        if (enumeratedEntries >= SKILL_INVENTORY_MAX_DIR_ENTRIES) {
+          suppTruncated = true;
           break;
         }
-
-        const readDirResult = yield* Effect.acquireUseRelease(
-          Effect.tryPromise({
-            try: () => NodeFSP.opendir(currentDir.dirPath),
-            catch: () => new SkillInventoryError({ reason: "io-error" }),
-          }),
-          (dir) =>
-            Effect.tryPromise({
-              try: async () => {
-                const names: Array<string> = [];
-                let count = 0;
-                while (true) {
-                  const entry = await dir.read();
-                  if (entry === null) break;
-                  count += 1;
-                  if (count > remainingEntryCap) {
-                    // Discard this directory's partial entries when it cannot complete within cap.
-                    return {
-                      completed: false as const,
-                      consumed: remainingEntryCap,
-                      names: [] as ReadonlyArray<string>,
-                    };
-                  }
-                  names.push(entry.name);
-                }
-                names.sort(compareAscii);
-                return { completed: true as const, consumed: count, names };
-              },
-              catch: () => new SkillInventoryError({ reason: "io-error" }),
-            }),
-          (dir) => Effect.promise(() => dir.close()).pipe(Effect.ignore),
-        ).pipe(Effect.result);
-
-        if (readDirResult._tag === "Failure") {
+        const resolvedRoot = yield* resolveCached(spec.directory);
+        if (resolvedRoot.status === "exhausted") suppTruncated = true;
+        if (resolvedRoot.status !== "found" || resolvedRoot.info.type !== "Directory") continue;
+        const canonicalRoot = resolvedRoot.canonicalPath;
+        if (!pathWithinByteCap(canonicalRoot)) {
+          suppTruncated = true;
           continue;
         }
-        enumeratedEntries += readDirResult.success.consumed;
-        if (!readDirResult.success.completed) {
-          truncated = true;
-          break;
-        }
+        if (
+          !isWithinExactRoot(path, canonicalRoot, spec.boundary) ||
+          (yield* isServerInternal(canonicalRoot)) ||
+          seenRoots.has(canonicalRoot)
+        )
+          continue;
+        seenRoots.add(canonicalRoot);
 
-        for (const name of readDirResult.success.names) {
-          const entryLexicalPath = path.join(currentDir.dirPath, name);
-          const resolvedEntry = yield* resolveCached(entryLexicalPath);
-          if (resolvedEntry.status === "exhausted") {
-            truncated = true;
-            continue;
+        const rootId = hashId("t3-skill-root:v1", `supplemental:${canonicalRoot}`);
+        const visitedDirs = new Set<string>([canonicalRoot]);
+        const dirQueue = [{ dirPath: path.resolve(spec.directory), depth: 0 }];
+
+        while (dirQueue.length > 0) {
+          const cur = dirQueue.shift()!;
+          const remainingCap = SKILL_INVENTORY_MAX_DIR_ENTRIES - enumeratedEntries;
+          if (remainingCap <= 0) {
+            suppTruncated = true;
+            break;
           }
-          if (resolvedEntry.status !== "found") continue;
-
-          // Reject symlink escapes crossing outside the approved supplemental root.
-          if (!isWithinExactRoot(path, resolvedEntry.canonicalPath, canonicalRoot)) {
-            continue;
-          }
-
-          if (resolvedEntry.info.type === "Directory") {
-            if (currentDir.depth < SKILL_INVENTORY_MAX_SCAN_DEPTH) {
-              if (!visitedDirs.has(resolvedEntry.canonicalPath)) {
-                visitedDirs.add(resolvedEntry.canonicalPath);
-                dirQueue.push({ dirPath: entryLexicalPath, depth: currentDir.depth + 1 });
-              }
-            } else {
-              truncated = true;
+          const readDir = yield* readDirNamesBounded(cur.dirPath, remainingCap);
+          if (readDir._tag === "Failure") continue;
+          enumeratedEntries += readDir.success.consumed;
+          if (!readDir.success.completed) {
+            if (
+              readDir.success.overflowed ||
+              enumeratedEntries >= SKILL_INVENTORY_MAX_DIR_ENTRIES
+            ) {
+              suppTruncated = true;
+              break;
             }
             continue;
           }
 
-          if (resolvedEntry.info.type !== "File" || name.toLowerCase() !== "skill.md") {
-            continue;
-          }
+          for (const name of readDir.success.names) {
+            const entryLexical = path.join(cur.dirPath, name);
+            const entry = yield* resolveCached(entryLexical);
+            if (entry.status === "exhausted") {
+              suppTruncated = true;
+              continue;
+            }
+            if (
+              entry.status !== "found" ||
+              !isWithinExactRoot(path, entry.canonicalPath, canonicalRoot) ||
+              !isWithinExactRoot(path, entry.canonicalPath, spec.boundary) ||
+              (yield* isServerInternal(entry.canonicalPath))
+            ) {
+              continue;
+            }
+            if (entry.info.type === "Directory") {
+              if (cur.depth >= MAX_SCAN_DEPTH) suppTruncated = true;
+              else if (!visitedDirs.has(entry.canonicalPath)) {
+                visitedDirs.add(entry.canonicalPath);
+                dirQueue.push({ dirPath: entryLexical, depth: cur.depth + 1 });
+              }
+              continue;
+            }
+            if (entry.info.type !== "File" || name.toLowerCase() !== "skill.md") continue;
 
-          const canonicalFile = resolvedEntry.canonicalPath;
-          if (!pathWithinByteCap(canonicalFile) || !pathWithinByteCap(entryLexicalPath)) {
-            truncated = true;
-            continue;
-          }
-
-          const copyId = canonicalCopyId(canonicalFile);
-          const alias: PrivateCopyAlias = {
-            aliasId: skillAliasId(rootId, entryLexicalPath),
-            rootId,
-            lexicalPath: entryLexicalPath,
-            rootKind: "supplemental",
-            approvedRootPath: path.resolve(rootSpec.directory),
-          };
-
-          const rootHit = yield* matchProtectedRoot(
-            protectedRoots,
-            entryLexicalPath,
-            canonicalFile,
-          );
-          let fileProvenance: SkillProvenance =
-            rootHit.provenance === undefined
-              ? rootSpec.provenance
-              : strongerProvenance(rootSpec.provenance, rootHit.provenance);
-          const internalProtected =
-            (stateDirectory !== null && isWithinExactRoot(path, canonicalFile, stateDirectory)) ||
-            (yield* isInternalPath(canonicalFile));
-          if (internalProtected) {
-            fileProvenance = strongerProvenance(fileProvenance, "managed");
-          }
-
-          const existing = drafts.get(copyId);
-          if (existing !== undefined) {
-            existing.provenance = strongerProvenance(existing.provenance, fileProvenance);
-            existing.protectedByServerState ||= internalProtected;
-            addAliasToDraft(existing, alias);
-            continue;
-          }
-
-          let fallbackName =
-            truncateLabel(path.basename(path.dirname(entryLexicalPath))) ?? "skill";
-          let description: string | undefined;
-
-          const remainingReadBytes = SKILL_INVENTORY_MAX_AGGREGATE_READ_BYTES - aggregateBytesRead;
-          if (remainingReadBytes <= 0) {
-            truncated = true;
-          } else {
-            const prefix = yield* readPrefixBounded(
+            const canonicalFile = entry.canonicalPath;
+            if (!pathWithinByteCap(canonicalFile) || !pathWithinByteCap(entryLexical)) {
+              suppTruncated = true;
+              continue;
+            }
+            const copyId = hashId("t3-skill-copy:canonical:v1", canonicalFile);
+            const rootHit = yield* matchProtectedRoot(
+              protectedRes.roots,
+              entryLexical,
               canonicalFile,
-              Math.min(SKILL_INVENTORY_MAX_PREFIX_BYTES, remainingReadBytes),
+              resolveCached,
             );
-            if (prefix !== null) {
+            const fileProvenance =
+              rootHit.provenance === undefined
+                ? spec.provenance
+                : strongerProvenance(spec.provenance, rootHit.provenance);
+            const alias: PrivateAlias = {
+              aliasId: hashId("t3-skill-alias:v1", rootId, entryLexical),
+              rootId,
+              lexicalPath: entryLexical,
+              approvedRootPath: path.resolve(spec.directory),
+              approvedBoundaryPath: spec.boundary,
+            };
+            const existing = drafts.get(copyId);
+            if (existing !== undefined) {
+              existing.provenance = strongerProvenance(existing.provenance, fileProvenance);
+              addAlias(existing, alias);
+              continue;
+            }
+
+            const fileStat: FileStatId = {
+              dev: entry.info.dev,
+              ino: Option.getOrUndefined(entry.info.ino),
+            };
+            let fallbackName = truncateLabel(path.basename(path.dirname(entryLexical))) ?? "skill";
+            let description: string | undefined;
+            const remainingBytes = MAX_AGGREGATE_READ_BYTES - aggregateBytesRead;
+            if (remainingBytes <= 0) suppTruncated = true;
+            else {
+              const prefix = yield* readPrefixBounded(
+                canonicalFile,
+                fileStat,
+                Math.min(MAX_PREFIX_BYTES, remainingBytes),
+              );
               aggregateBytesRead += prefix.readLength;
-              const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(prefix.bytes, {
-                stream: true,
-              });
-              const frontmatter = parseSkillFrontmatter(text);
-              if (frontmatter.kind === "parsed") {
-                const parsedName = truncateLabel(frontmatter.name ?? "");
-                if (parsedName !== undefined) fallbackName = parsedName;
-                description = truncateLabel(frontmatter.description ?? "");
+              if (prefix.truncatedByBudget) suppTruncated = true;
+              if (prefix.bytes !== null) {
+                const fm = parseSkillFrontmatter(
+                  new TextDecoder("utf-8", { ignoreBOM: true }).decode(prefix.bytes, {
+                    stream: true,
+                  }),
+                );
+                if (fm.kind === "parsed") {
+                  fallbackName = truncateLabel(fm.name ?? "") ?? fallbackName;
+                  description = truncateLabel(fm.description ?? "");
+                }
               }
             }
+            const draft: RowDraft = {
+              copyId,
+              identityMode: "canonical",
+              kind: "file",
+              origin: "supplemental",
+              provenance: fileProvenance,
+              protectedByServerState: false,
+              name: fallbackName,
+              description,
+              canonicalPath: canonicalFile,
+              stat: fileStat,
+              aliasesByKey: new Map(),
+              observations: [],
+              observationsTruncated: false,
+              eligibleWinners: [],
+            };
+            addAlias(draft, alias);
+            drafts.set(copyId, draft);
           }
-
-          const supplementalDraft: EnrichedRowDraft = {
-            copyId,
-            identityMode: "canonical",
-            kind: "file",
-            origin: "supplemental",
-            provenance: fileProvenance,
-            protectedByServerState: internalProtected,
-            name: fallbackName,
-            description,
-            canonicalPath: canonicalFile,
-            stat: {
-              dev: resolvedEntry.info.dev,
-              ino: Option.getOrUndefined(resolvedEntry.info.ino),
-            },
-            aliasesByKey: new Map(),
-            aliasesTruncated: false,
-            observations: [],
-            observationsTruncated: false,
-            eligibleWinners: [],
-            firstListIndex: Number.MAX_SAFE_INTEGER,
-            copyScope: rootSpec.provenance === "workspace" ? "project" : "personal",
-          };
-          addAliasToDraft(supplementalDraft, alias);
-          drafts.set(copyId, supplementalDraft);
         }
       }
-    }
+      return suppTruncated;
+    });
 
-    // 3. Compute S0 foreign ranks across enabled file-backed winners.
-    const foreignRanks = new Map<string, number>();
-    for (const [pinKey, candidates] of winnersByPinKey) {
-      candidates.sort(
-        (a, b) =>
-          a.scopeRank - b.scopeRank ||
-          a.firstListIndex - b.firstListIndex ||
-          compareAscii(a.copyId, b.copyId),
-      );
-      candidates.forEach((candidate, index) => {
-        foreignRanks.set(`${pinKey}\0${candidate.copyId}`, index);
-      });
-    }
-
-    // 4. Sort rows by copyId ascending, enforce per-row and 2 MiB snapshot caps.
-    const sortedDrafts = [...drafts.values()].sort((a, b) => compareAscii(a.copyId, b.copyId));
-    const rows: Array<SkillInventoryRow> = [];
-    const descriptors = new Map<SkillRowId, PrivateCopyDescriptor>();
-    let retainedBytes = estimateInstancesBytes(held.instances);
-
-    for (const draft of sortedDrafts) {
-      if (rows.length >= SKILL_INVENTORY_MAX_ROWS_PER_SNAPSHOT) {
-        truncated = true;
-        break;
-      }
-
-      const sortedAliases = [...draft.aliasesByKey.values()].sort(
-        (a, b) => compareAscii(a.rootId, b.rootId) || compareAscii(a.aliasId, b.aliasId),
-      );
-      const aliasesTruncated =
-        draft.aliasesTruncated || sortedAliases.length > SKILL_INVENTORY_MAX_ALIASES_PER_ROW;
-      if (aliasesTruncated) truncated = true;
-      const cappedAliases = sortedAliases.slice(0, SKILL_INVENTORY_MAX_ALIASES_PER_ROW);
-      const wireAliases: ReadonlyArray<SkillInventoryAlias> = cappedAliases.map((alias) => ({
-        aliasId: alias.aliasId,
-        rootId: alias.rootId,
-      }));
-
-      const observations = draft.observations.map((obs): SkillInventoryObservation => {
-        if (draft.kind !== "file" || obs.resolution !== "winner" || obs.pinKey === null) {
-          return obs;
-        }
-        const rank = foreignRanks.get(`${obs.pinKey}\0${draft.copyId}`);
-        return rank === undefined ? obs : { ...obs, foreignRank: rank };
-      });
-
-      const isProtected = draft.protectedByServerState || isProtectedProvenance(draft.provenance);
-      const row: SkillInventoryRow = {
-        copyId: draft.copyId,
-        identityMode: draft.identityMode,
-        kind: draft.kind,
-        origin: draft.origin,
-        state: SKILL_INVENTORY_STATES[0],
-        provenance: draft.provenance,
-        name: draft.name,
-        ...(draft.description === undefined ? {} : { description: draft.description }),
-        protected: isProtected,
-        aliases: wireAliases,
-        aliasesTruncated,
-        observations,
-        observationsTruncated: draft.observationsTruncated,
-      };
-
-      const sortedWinners = [...draft.eligibleWinners].sort(
-        (a, b) => compareAscii(a.instanceId, b.instanceId) || compareAscii(a.pinKey, b.pinKey),
-      );
-      const descriptor: PrivateCopyDescriptor = {
-        copyId: draft.copyId,
-        identityMode: draft.identityMode,
-        kind: draft.kind,
-        origin: draft.origin,
-        protected: isProtected,
-        canonicalPath: draft.canonicalPath,
-        stat: draft.stat,
-        aliases: cappedAliases,
-        eligibleWinners: sortedWinners,
-      };
-
-      const entryBytes = estimateRowAndDescriptorBytes(row, descriptor);
-      if (retainedBytes + entryBytes > SKILL_INVENTORY_MAX_RETAINED_SNAPSHOT_BYTES) {
-        truncated = true;
-        break;
-      }
-      retainedBytes += entryBytes;
-      rows.push(row);
-      descriptors.set(row.copyId, descriptor);
-    }
-
-    return {
+    return yield* buildInventoryPayload({
+      mode: "canonical",
       checkout: checkoutKind,
-      coverage: resolveCoverage({
-        grantTier: "enriched",
-        truncated,
-        pending: false,
-      }),
-      instances: held.instances,
-      instancesTruncated: held.instancesTruncated,
-      rows,
-      descriptors,
+      grantTier: "enriched",
+      pending: false,
       verifiedCheckout,
-      isPendingHeldOnly: false,
-    };
-  });
-
-  const pumpQueue = Effect.fn("SkillInventory.pumpQueue")(function* (): Effect.fn.Return<void> {
-    while (runningJobs.size < SKILL_INVENTORY_MAX_RUNNING_JOBS && queuedJobs.size > 0) {
-      const nextEntry = queuedJobs.entries().next();
-      if (nextEntry.done) break;
-      const [nextKey, nextJob] = nextEntry.value;
-      queuedJobs.delete(nextKey);
-      if (nextJob.waiters <= 0) continue;
-      nextJob.state = "running";
-      runningJobs.set(nextKey, nextJob);
-      yield* Effect.forkIn(executeJob(nextJob), serviceScope, { startImmediately: true });
-    }
+      displayCwd,
+      held,
+      initialTruncated,
+      enrichSkill,
+      scanSupplementalInto,
+    });
   });
 
   const executeJob = (job: ActiveJob): Effect.Effect<void> =>
     job.runJob().pipe(
       Effect.exit,
       Effect.flatMap((exit) =>
-        Effect.gen(function* () {
-          if (Exit.isSuccess(exit)) {
-            const completedAt = yield* Clock.currentTimeMillis;
-            touchLru(
-              canonicalCache,
-              job.key,
-              { completedAt, payload: exit.value },
-              SKILL_INVENTORY_CACHE_MAX_ENTRIES,
-            );
-            yield* Deferred.succeed(job.deferred, exit.value);
-          } else {
-            const failure = Cause.findErrorOption(exit.cause);
-            yield* Deferred.fail(
+        Exit.isSuccess(exit)
+          ? Clock.currentTimeMillis.pipe(
+              Effect.flatMap((at) => storeGeneration(job.key, null, at, exit.value)),
+              Effect.flatMap((gen) => Deferred.succeed(job.deferred, gen)),
+            )
+          : Deferred.fail(
               job.deferred,
-              Option.isSome(failure)
-                ? failure.value
-                : new SkillInventoryError({ reason: "io-error" }),
-            );
-          }
-        }),
+              Option.getOrElse(
+                Cause.findErrorOption(exit.cause),
+                () => new SkillInventoryError({ reason: "io-error" }),
+              ),
+            ),
       ),
       Effect.ensuring(
         Effect.suspend(() => {
@@ -2046,154 +1880,147 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const admitOrJoinJob = Effect.fn("SkillInventory.admitOrJoinJob")(function* (
-    key: string,
-    runJob: () => Effect.Effect<InventorySnapshotPayload, SkillInventoryError>,
-  ): Effect.fn.Return<ActiveJob | null> {
-    const existingRunning = runningJobs.get(key);
-    if (existingRunning !== undefined) {
-      existingRunning.waiters += 1;
-      return existingRunning;
-    }
-    const existingQueued = queuedJobs.get(key);
-    if (existingQueued !== undefined) {
-      existingQueued.waiters += 1;
-      return existingQueued;
-    }
-
-    if (runningJobs.size < SKILL_INVENTORY_MAX_RUNNING_JOBS) {
-      const job: ActiveJob = {
-        key,
-        deferred: yield* Deferred.make<InventorySnapshotPayload, SkillInventoryError>(),
-        runJob,
-        waiters: 1,
-        state: "running",
-      };
-      runningJobs.set(key, job);
-      yield* Effect.forkIn(executeJob(job), serviceScope, { startImmediately: true });
-      return job;
-    }
-
-    if (queuedJobs.size < SKILL_INVENTORY_MAX_QUEUED_JOBS) {
-      const job: ActiveJob = {
-        key,
-        deferred: yield* Deferred.make<InventorySnapshotPayload, SkillInventoryError>(),
-        runJob,
-        waiters: 1,
-        state: "queued",
-      };
-      queuedJobs.set(key, job);
-      return job;
-    }
-
-    return null;
+  // Caller must insert `job` into `runningJobs` synchronously before yielding here.
+  const forkReservedJob = Effect.fnUntraced(function* (job: ActiveJob) {
+    const started = yield* Effect.forkIn(executeJob(job), serviceScope, {
+      startImmediately: true,
+    }).pipe(Effect.exit);
+    if (Exit.isSuccess(started)) return true;
+    job.state = "done";
+    runningJobs.delete(job.key);
+    yield* Deferred.fail(job.deferred, new SkillInventoryError({ reason: "io-error" }));
+    return false;
   });
 
-  const mintSessionSnapshot = (input: {
-    readonly environmentId: EnvironmentId;
-    readonly sessionId: AuthSessionId;
-    readonly target: ResolvedProjectionTarget;
-    readonly grantTier: SkillGrantTier;
-    readonly createdAt: number;
-    readonly payload: InventorySnapshotPayload;
-  }): SkillSnapshotId => {
-    const snapshotId = newSnapshotId();
-    touchLru(
-      sessionSnapshots,
-      snapshotId,
-      {
-        snapshotId,
-        environmentId: input.environmentId,
-        sessionId: input.sessionId,
-        logicalTargetKey: input.target.logicalKey,
-        checkoutBinding: input.target.checkoutBinding,
-        grantTier: input.grantTier,
-        createdAt: input.createdAt,
-        payload: input.payload,
-      },
-      SKILL_INVENTORY_CACHE_MAX_ENTRIES,
+  const pumpQueue = Effect.fn("SkillInventory.pumpQueue")(function* (): Effect.fn.Return<void> {
+    yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        while (runningJobs.size < SKILL_INVENTORY_MAX_RUNNING_JOBS && queuedJobs.size > 0) {
+          const next = queuedJobs.entries().next();
+          if (next.done) break;
+          const [key, job] = next.value;
+          queuedJobs.delete(key);
+          if (job.waiters <= 0) continue;
+          job.state = "running";
+          runningJobs.set(key, job);
+          yield* forkReservedJob(job);
+        }
+      }),
     );
-    return snapshotId;
-  };
+  });
 
-  /**
-   * Re-verifies approved aliases before opening a file. Kept separate so future S2 verified
-   * materialized links can extend approved read sources without widening public wire IDs.
-   */
+  const awaitEnrichedJob = Effect.fn("SkillInventory.awaitEnrichedJob")(function* (
+    key: string,
+    runJob: () => Effect.Effect<SnapshotPayload, SkillInventoryError>,
+  ): Effect.fn.Return<Option.Option<GenerationEntry>, SkillInventoryError> {
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        let job = runningJobs.get(key) ?? queuedJobs.get(key);
+        let shouldStart = false;
+        if (job !== undefined) {
+          job.waiters += 1;
+        } else {
+          const canRun = runningJobs.size < SKILL_INVENTORY_MAX_RUNNING_JOBS;
+          if (!canRun && queuedJobs.size >= SKILL_INVENTORY_MAX_QUEUED_JOBS) return Option.none();
+          job = {
+            key,
+            deferred: Deferred.makeUnsafe(),
+            runJob,
+            waiters: 1,
+            state: canRun ? "running" : "queued",
+          };
+          if (canRun) {
+            runningJobs.set(key, job);
+            shouldStart = true;
+          } else {
+            queuedJobs.set(key, job);
+          }
+        }
+        const active = job;
+        if (shouldStart && !(yield* forkReservedJob(active))) {
+          yield* pumpQueue();
+          return Option.none();
+        }
+        return yield* restore(
+          Deferred.await(active.deferred).pipe(
+            Effect.timeoutOption(Duration.millis(SKILL_INVENTORY_WAIT_MS)),
+          ),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              active.waiters = Math.max(0, active.waiters - 1);
+              if (active.waiters === 0 && active.state === "queued") queuedJobs.delete(active.key);
+            }),
+          ),
+        );
+      }),
+    );
+  });
+
   const verifyApprovedReadAliases = Effect.fn("SkillInventory.verifyApprovedReadAliases")(
-    function* (
-      descriptor: PrivateCopyDescriptor,
-    ): Effect.fn.Return<"ok" | "missing" | "forbidden" | "unreadable"> {
-      if (descriptor.canonicalPath === null || descriptor.aliases.length === 0) {
-        return "missing";
-      }
-      let sawNotFound = false;
-      let sawForbidden = false;
-      let sawUnreadable = false;
-
+    function* (descriptor: PrivateDescriptor): Effect.fn.Return<"ok" | AliasFailStatus> {
+      if (descriptor.aliases.length === 0) return "missing";
+      let bestFailure: AliasFailStatus | undefined;
+      const record = (next: AliasFailStatus) => {
+        if (bestFailure === undefined || ALIAS_STATUS_RANK[next] > ALIAS_STATUS_RANK[bestFailure])
+          bestFailure = next;
+      };
       for (const alias of descriptor.aliases) {
         let resolved = yield* provideFsPath(resolvePathBounded(alias.lexicalPath));
-        if (resolved.status === "found" && resolved.info.type === "Directory") {
+        if (
+          resolved.status === "found" &&
+          resolved.info.type === "Directory" &&
+          path.basename(alias.lexicalPath).toLowerCase() !== "skill.md"
+        ) {
           resolved = yield* provideFsPath(
             resolvePathBounded(path.join(alias.lexicalPath, "SKILL.md")),
           );
         }
-
-        if (resolved.status === "not-found") {
-          sawNotFound = true;
-          continue;
-        }
-        if (resolved.status !== "found") {
-          sawUnreadable = true;
-          continue;
-        }
-        if (resolved.canonicalPath !== descriptor.canonicalPath) {
-          sawForbidden = true;
-          continue;
-        }
-        if (alias.rootKind === "supplemental") {
-          if (alias.approvedRootPath === null) {
-            sawForbidden = true;
-            continue;
-          }
-          const currentRoot = yield* provideFsPath(resolvePathBounded(alias.approvedRootPath));
+        if (resolved.status === "not-found") record("missing");
+        else if (resolved.status !== "found") record("unreadable");
+        else if (
+          resolved.info.type !== "File" ||
+          resolved.canonicalPath !== descriptor.canonicalPath
+        )
+          record("forbidden");
+        else if (!sameFileIdentity(descriptor.stat, resolved.info)) record("changed");
+        else if (alias.approvedRootPath !== null) {
+          const curRoot =
+            alias.approvedBoundaryPath === null
+              ? null
+              : yield* provideFsPath(resolvePathBounded(alias.approvedRootPath));
           if (
-            currentRoot.status !== "found" ||
-            !isWithinExactRoot(path, resolved.canonicalPath, currentRoot.canonicalPath)
+            curRoot === null ||
+            curRoot.status !== "found" ||
+            curRoot.info.type !== "Directory" ||
+            !isWithinExactRoot(path, curRoot.canonicalPath, alias.approvedBoundaryPath!) ||
+            !isWithinExactRoot(path, resolved.canonicalPath, curRoot.canonicalPath)
           ) {
-            sawForbidden = true;
-            continue;
-          }
-        }
-        return "ok";
+            record("forbidden");
+          } else return "ok";
+        } else return "ok";
       }
-
-      if (sawForbidden) return "forbidden";
-      if (sawNotFound) return "missing";
-      if (sawUnreadable) return "unreadable";
-      return "missing";
+      return bestFailure ?? "missing";
     },
   );
 
   const listInventory: SkillInventory["Service"]["listInventory"] = Effect.fn(
     "SkillInventory.listInventory",
   )(function* (input, context) {
-    if (!context.scopes.includes(AuthOrchestrationReadScope)) {
+    if (!context.scopes.includes(AuthOrchestrationReadScope))
       return yield* missingScopeError(AuthOrchestrationReadScope);
-    }
     const grantTier: SkillGrantTier = context.scopes.includes(AuthFilesystemReadScope)
       ? "enriched"
       : "narrow";
-    const limit = input.limit ?? SKILL_INVENTORY_DEFAULT_PAGE_LIMIT;
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > SKILL_INVENTORY_MAX_PAGE_LIMIT) {
-      return yield* new SkillInventoryError({ reason: "cursor-invalid" });
-    }
-    if (input.refresh === true && input.cursor !== undefined) {
-      return yield* new SkillInventoryError({ reason: "cursor-invalid" });
-    }
-
-    const decodedCursor = input.cursor === undefined ? null : decodeInventoryCursor(input.cursor);
-    if (input.cursor !== undefined && decodedCursor === null) {
+    const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
+    const decodedCursor = input.cursor === undefined ? null : decodeCursor(input.cursor);
+    if (
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > MAX_PAGE_LIMIT ||
+      (input.refresh === true && input.cursor !== undefined) ||
+      (input.cursor !== undefined && decodedCursor === null)
+    ) {
       return yield* new SkillInventoryError({ reason: "cursor-invalid" });
     }
 
@@ -2202,297 +2029,201 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
 
     if (decodedCursor !== null) {
-      const entry = getLru(sessionSnapshots, decodedCursor.snapshotId);
-      if (entry === undefined) {
-        return yield* new SkillInventoryError({ reason: "cursor-expired" });
-      }
-      if (now - entry.createdAt >= SKILL_INVENTORY_CACHE_TTL_MS) {
-        sessionSnapshots.delete(decodedCursor.snapshotId);
-        return yield* new SkillInventoryError({ reason: "cursor-expired" });
-      }
-      if (
-        entry.environmentId !== environmentId ||
-        entry.sessionId !== context.sessionId ||
-        entry.logicalTargetKey !== resolvedTarget.logicalKey ||
-        entry.grantTier !== grantTier
-      ) {
-        return yield* new SkillInventoryError({ reason: "cursor-invalid" });
-      }
-      if (entry.checkoutBinding !== resolvedTarget.checkoutBinding) {
+      const { handle, generation } = yield* resolveAuthorizedHandle(
+        decodedCursor.snapshotId,
+        environmentId,
+        context.sessionId,
+        resolvedTarget,
+        now,
+        grantTier,
+      );
+      if (handle.checkoutBinding !== resolvedTarget.checkoutBinding)
         return yield* new SkillInventoryError({ reason: "snapshot-changed" });
-      }
-      if (decodedCursor.offset > entry.payload.rows.length) {
+      if (decodedCursor.offset > generation.payload.rows.length)
         return yield* new SkillInventoryError({ reason: "cursor-invalid" });
+      if (
+        grantTier === "enriched" &&
+        generation.payload.descriptors !== null &&
+        resolvedTarget.kind === "checkout"
+      ) {
+        yield* previewSemaphore.withPermits(1)(
+          verifyLiveCheckoutForSnapshot(resolvedTarget, generation.payload.verifiedCheckout),
+        );
       }
-      return sliceInventoryPage({
-        snapshotId: entry.snapshotId,
-        payload: entry.payload,
-        offset: decodedCursor.offset,
+      return sliceInventoryPage(
+        decodedCursor.snapshotId,
+        generation.payload,
+        decodedCursor.offset,
         limit,
-      });
+      );
     }
 
-    if (grantTier === "narrow") {
-      const payload = yield* buildHeldLexicalPayload({
-        target: resolvedTarget,
-        grantTier: "narrow",
-        pending: false,
-        now,
-      });
-      const snapshotId = mintSessionSnapshot({
+    const respond = Effect.fnUntraced(function* (generation: GenerationEntry, at: number) {
+      const snapshotId = yield* mintSessionHandle(
         environmentId,
-        sessionId: context.sessionId,
-        target: resolvedTarget,
-        grantTier: "narrow",
-        createdAt: now,
-        payload,
+        context.sessionId,
+        resolvedTarget,
+        grantTier,
+        generation,
+        at,
+      );
+      return sliceInventoryPage(snapshotId, generation.payload, 0, limit);
+    });
+    const respondLexical = Effect.fnUntraced(function* (pending: boolean, at: number) {
+      const recordedCwd =
+        resolvedTarget.kind === "checkout"
+          ? (resolvedTarget.worktreePath ?? resolvedTarget.workspaceRoot)
+          : null;
+      const payload = yield* buildInventoryPayload({
+        mode: "lexical",
+        // C-7: narrow/held thread and project requests report checkout:"held"; only { kind:"environment" } reports "environment".
+        checkout: resolvedTarget.target.kind === "environment" ? "environment" : "held",
+        grantTier,
+        pending,
+        verifiedCheckout: null,
+        displayCwd: recordedCwd,
+        held: yield* collectHeldProviders(recordedCwd, null, at),
+        initialTruncated: false,
       });
-      return sliceInventoryPage({ snapshotId, payload, offset: 0, limit });
-    }
+      return yield* respond(yield* storeGeneration(null, context.sessionId, at, payload), at);
+    });
+
+    if (grantTier === "narrow") return yield* respondLexical(false, now);
 
     const jobKey = `${environmentId}\0${resolvedTarget.logicalKey}\0${resolvedTarget.checkoutBinding}\0${grantTier}`;
     if (input.refresh !== true) {
-      const cached = getLru(canonicalCache, jobKey);
-      if (cached !== undefined) {
-        if (now - cached.completedAt < SKILL_INVENTORY_CACHE_TTL_MS) {
-          const snapshotId = mintSessionSnapshot({
-            environmentId,
-            sessionId: context.sessionId,
-            target: resolvedTarget,
-            grantTier: "enriched",
-            createdAt: now,
-            payload: cached.payload,
-          });
-          return sliceInventoryPage({ snapshotId, payload: cached.payload, offset: 0, limit });
-        }
-        canonicalCache.delete(jobKey);
-      }
+      const cached = getCanonicalGeneration(jobKey, now);
+      if (cached !== undefined) return yield* respond(cached, now);
     }
-
-    const job = yield* admitOrJoinJob(jobKey, () => runEnrichedScanJob(resolvedTarget));
-    if (job !== null) {
-      const awaited = yield* Deferred.await(job.deferred).pipe(
-        Effect.timeoutOption(Duration.millis(SKILL_INVENTORY_WAIT_MS)),
-        Effect.ensuring(
-          Effect.sync(() => {
-            job.waiters = Math.max(0, job.waiters - 1);
-            if (job.waiters === 0 && job.state === "queued") {
-              queuedJobs.delete(job.key);
-            }
-          }),
-        ),
-      );
-      if (Option.isSome(awaited)) {
-        const createdAt = yield* Clock.currentTimeMillis;
-        const snapshotId = mintSessionSnapshot({
-          environmentId,
-          sessionId: context.sessionId,
-          target: resolvedTarget,
-          grantTier: "enriched",
-          createdAt,
-          payload: awaited.value,
-        });
-        return sliceInventoryPage({ snapshotId, payload: awaited.value, offset: 0, limit });
-      }
-    }
-
-    // Unadmitted or timed-out waiter receives held results marked partial-pending without mutating cache.
-    const fallbackNow = yield* Clock.currentTimeMillis;
-    const pendingPayload = yield* buildHeldLexicalPayload({
-      target: resolvedTarget,
-      grantTier: "enriched",
-      pending: true,
-      now: fallbackNow,
-    });
-    const snapshotId = mintSessionSnapshot({
-      environmentId,
-      sessionId: context.sessionId,
-      target: resolvedTarget,
-      grantTier: "enriched",
-      createdAt: fallbackNow,
-      payload: pendingPayload,
-    });
-    return sliceInventoryPage({ snapshotId, payload: pendingPayload, offset: 0, limit });
+    const awaited = yield* awaitEnrichedJob(jobKey, () => runEnrichedScanJob(resolvedTarget));
+    if (Option.isSome(awaited))
+      return yield* respond(awaited.value, yield* Clock.currentTimeMillis);
+    return yield* respondLexical(true, yield* Clock.currentTimeMillis);
   });
 
   const readFile: SkillInventory["Service"]["readFile"] = Effect.fn("SkillInventory.readFile")(
     function* (input, context) {
-      if (!context.scopes.includes(AuthOrchestrationReadScope)) {
-        return yield* missingScopeError(AuthOrchestrationReadScope);
+      for (const scope of [AuthOrchestrationReadScope, AuthFilesystemReadScope] as const) {
+        if (!context.scopes.includes(scope)) return yield* missingScopeError(scope);
       }
-      if (!context.scopes.includes(AuthFilesystemReadScope)) {
-        return yield* missingScopeError(AuthFilesystemReadScope);
-      }
-
       const environmentId = yield* currentEnvironmentId;
       const resolvedTarget = yield* resolveProjectionTarget(input.target);
-      const now = yield* Clock.currentTimeMillis;
-
-      const entry = getLru(sessionSnapshots, input.snapshotId);
-      if (entry === undefined) {
-        return yield* new SkillInventoryError({ reason: "cursor-expired" });
-      }
-      if (now - entry.createdAt >= SKILL_INVENTORY_CACHE_TTL_MS) {
-        sessionSnapshots.delete(input.snapshotId);
-        return yield* new SkillInventoryError({ reason: "cursor-expired" });
-      }
+      const { handle, generation } = yield* resolveAuthorizedHandle(
+        input.snapshotId,
+        environmentId,
+        context.sessionId,
+        resolvedTarget,
+        yield* Clock.currentTimeMillis,
+      );
       if (
-        entry.environmentId !== environmentId ||
-        entry.sessionId !== context.sessionId ||
-        entry.logicalTargetKey !== resolvedTarget.logicalKey
+        handle.grantTier === "narrow" ||
+        generation.payload.descriptors === null ||
+        handle.checkoutBinding !== resolvedTarget.checkoutBinding
       ) {
-        return yield* new SkillInventoryError({ reason: "cursor-invalid" });
-      }
-      if (entry.grantTier === "narrow" || entry.payload.isPendingHeldOnly) {
         return yield* new SkillInventoryError({ reason: "snapshot-changed" });
       }
-      if (entry.checkoutBinding !== resolvedTarget.checkoutBinding) {
-        return yield* new SkillInventoryError({ reason: "snapshot-changed" });
-      }
-
-      let currentVerifiedCwd: string | null = null;
-      if (!resolvedTarget.isEnvironmentOnly) {
-        if (resolvedTarget.projectId === null || resolvedTarget.workspaceRoot === null) {
-          return yield* new SkillInventoryError({ reason: "target-unavailable" });
-        }
-        const currentCheckout = yield* resolveCheckout({
-          projectId: resolvedTarget.projectId,
-          workspaceRoot: resolvedTarget.workspaceRoot,
-          worktreePath: resolvedTarget.worktreePath,
-        }).pipe(Effect.mapError(() => new SkillInventoryError({ reason: "target-unavailable" })));
-
-        const prev = entry.payload.verifiedCheckout;
-        const prevCwd =
-          prev === null ? null : prev.kind === "worktree-missing" ? prev.registeredCwd : prev.cwd;
-        const nextCwd =
-          currentCheckout.kind === "worktree-missing"
-            ? currentCheckout.registeredCwd
-            : currentCheckout.cwd;
-        if (prev === null || prev.kind !== currentCheckout.kind || prevCwd !== nextCwd) {
-          return yield* new SkillInventoryError({ reason: "snapshot-changed" });
-        }
-        currentVerifiedCwd =
-          currentCheckout.kind === "worktree-missing" ? null : currentCheckout.cwd;
-      }
-
-      const descriptor = entry.payload.descriptors.get(input.copyId);
+      const descriptor = generation.payload.descriptors.get(input.copyId);
       if (descriptor === undefined) {
-        return { status: "missing", copyId: input.copyId };
+        const row = generation.payload.rows.find((r) => r.copyId === input.copyId);
+        return { status: row?.kind === "virtual" ? "virtual" : "missing", copyId: input.copyId };
       }
-      if (descriptor.kind === "virtual") {
-        return { status: "virtual", copyId: input.copyId };
-      }
-      if (descriptor.canonicalPath === null || descriptor.stat === null) {
-        return { status: "missing", copyId: input.copyId };
-      }
+      const { canonicalPath, stat: expectedStat } = descriptor;
 
-      const aliasCheck = yield* verifyApprovedReadAliases(descriptor);
-      if (aliasCheck !== "ok") {
-        return { status: aliasCheck, copyId: input.copyId };
-      }
-
-      if (yield* isInternalPath(descriptor.canonicalPath)) {
-        return { status: "forbidden", copyId: input.copyId };
-      }
-      if (path.basename(descriptor.canonicalPath).toLowerCase() !== "skill.md") {
-        return { status: "forbidden", copyId: input.copyId };
-      }
-
-      const opened = yield* Effect.gen(function* () {
-        const handle = yield* fileSystem.open(descriptor.canonicalPath!, { flag: "r" });
-        const openedStat = yield* handle.stat;
-        if (openedStat.type !== "File") {
-          return { kind: "status" as const, status: "forbidden" as const };
-        }
-        if (!sameFileIdentity(descriptor.stat!, openedStat)) {
-          return { kind: "changed" as const };
-        }
-        const rechecked = yield* fileSystem.lstat(descriptor.canonicalPath!);
-        if (!sameFileIdentity(descriptor.stat!, rechecked)) {
-          return { kind: "changed" as const };
-        }
-        if (openedStat.size < 0n || openedStat.size > BigInt(Number.MAX_SAFE_INTEGER)) {
-          return { kind: "status" as const, status: "unreadable" as const };
-        }
-        const fullByteLength = Number(openedStat.size);
-        const buffer = new Uint8Array(ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 1);
-        let offset = 0;
-        while (offset < buffer.length) {
-          const n = yield* handle.read(buffer.subarray(offset));
-          if (n === 0) break;
-          offset += n;
-        }
-        const bytesRead = buffer.subarray(0, offset);
-        const truncated =
-          fullByteLength > ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES ||
-          bytesRead.length > ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES;
-        const previewBytes = truncated
-          ? bytesRead.subarray(0, ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES)
-          : bytesRead;
-        const byteLength = Math.max(fullByteLength, bytesRead.length);
-        return {
-          kind: "found" as const,
-          openedStat,
-          previewBytes,
-          truncated,
-          byteLength,
-        };
-      }).pipe(Effect.scoped, Effect.result);
-
-      if (opened._tag === "Failure") {
-        const tag = opened.failure.reason._tag;
-        if (tag === "NotFound") return { status: "missing", copyId: input.copyId };
-        if (tag === "PermissionDenied") return { status: "forbidden", copyId: input.copyId };
-        return { status: "unreadable", copyId: input.copyId };
-      }
-      if (opened.success.kind === "changed") {
-        return yield* new SkillInventoryError({ reason: "snapshot-changed" });
-      }
-      if (opened.success.kind === "status") {
-        return { status: opened.success.status, copyId: input.copyId };
-      }
-
-      const { openedStat, previewBytes, truncated, byteLength } = opened.success;
-      const { content, validUtf8 } = decodePreviewBytes(previewBytes, truncated);
-
-      let s0EditContext: SkillS0EditContext | undefined;
-      if (
-        !truncated &&
-        validUtf8 &&
-        !descriptor.protected &&
-        descriptor.origin === "provider" &&
-        entry.payload.checkout !== "worktree-missing"
-      ) {
-        for (const winner of descriptor.eligibleWinners) {
-          const evaluated = yield* activePrompts.evaluateSkillEditContext({
-            instanceId: winner.instanceId,
-            driver: winner.driver,
-            skill: winner.skill,
-            cwd: currentVerifiedCwd,
-            file: {
-              file: winner.lexicalFilePath,
-              real: descriptor.canonicalPath,
-              info: openedStat,
-            },
-            bytes: previewBytes,
-            protectedCopy: descriptor.protected,
-          });
-          if (evaluated !== undefined) {
-            s0EditContext = evaluated;
-            break;
+      return yield* previewSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          yield* verifyLiveCheckoutForSnapshot(resolvedTarget, generation.payload.verifiedCheckout);
+          const aliasCheck = yield* verifyApprovedReadAliases(descriptor);
+          if (aliasCheck === "changed")
+            return yield* new SkillInventoryError({ reason: "snapshot-changed" });
+          if (aliasCheck !== "ok") return { status: aliasCheck, copyId: input.copyId };
+          if (
+            (yield* isInternalPath(canonicalPath)) ||
+            path.basename(canonicalPath).toLowerCase() !== "skill.md"
+          ) {
+            return { status: "forbidden", copyId: input.copyId };
           }
-        }
-      }
+          const preOpen = yield* fileSystem.lstat(canonicalPath).pipe(Effect.result);
+          if (preOpen._tag === "Failure")
+            return { status: fsFailureStatus(preOpen.failure.reason._tag), copyId: input.copyId };
+          if (preOpen.success.type !== "File") return { status: "forbidden", copyId: input.copyId };
+          if (!sameFileIdentity(expectedStat, preOpen.success))
+            return yield* new SkillInventoryError({ reason: "snapshot-changed" });
 
-      return {
-        status: "found",
-        copyId: input.copyId,
-        content,
-        truncated,
-        validUtf8,
-        byteLength,
-        ...(s0EditContext === undefined ? {} : { s0EditContext }),
-      };
+          return yield* Effect.gen(function* () {
+            const handleFd = yield* fileSystem.open(canonicalPath, { flag: "r" });
+            const openedStat = yield* handleFd.stat;
+            if (openedStat.type !== "File")
+              return { status: "forbidden" as const, copyId: input.copyId };
+            if (!sameFileIdentity(expectedStat, openedStat))
+              return yield* new SkillInventoryError({ reason: "snapshot-changed" });
+            if (openedStat.size < 0n || openedStat.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+              return { status: "unreadable" as const, copyId: input.copyId };
+            }
+            let fullByteLength = Number(openedStat.size);
+            const previewBytes = yield* readHandleBounded(
+              handleFd,
+              ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES,
+            );
+            if (
+              previewBytes.length === ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES &&
+              fullByteLength <= ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES
+            ) {
+              const afterStat = yield* handleFd.stat;
+              if (afterStat.size > BigInt(fullByteLength)) {
+                fullByteLength =
+                  afterStat.size > BigInt(Number.MAX_SAFE_INTEGER)
+                    ? ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 1
+                    : Number(afterStat.size);
+              }
+            }
+            const truncated = fullByteLength > ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES;
+            const { content, validUtf8 } = decodePreviewBytes(previewBytes, truncated);
+            let s0EditContext: SkillS0EditContext | undefined;
+            if (!truncated && validUtf8) {
+              for (const winner of descriptor.eligibleWinners) {
+                const resolvedWinner = yield* provideFsPath(
+                  resolvePathBounded(winner.lexicalFilePath),
+                );
+                if (
+                  resolvedWinner.status !== "found" ||
+                  resolvedWinner.canonicalPath !== canonicalPath ||
+                  !sameFileIdentity(expectedStat, resolvedWinner.info)
+                ) {
+                  continue;
+                }
+                const evaluated = yield* activePrompts.evaluateSkillEditContext({
+                  instanceId: winner.instanceId,
+                  driver: winner.driver,
+                  skill: winner.skill,
+                  cwd: winner.editCwd,
+                  file: { file: winner.lexicalFilePath, real: canonicalPath, info: openedStat },
+                  bytes: previewBytes,
+                  protectedCopy: false,
+                });
+                if (evaluated !== undefined) {
+                  s0EditContext = evaluated;
+                  break;
+                }
+              }
+            }
+            return {
+              status: "found" as const,
+              copyId: input.copyId,
+              content,
+              truncated,
+              validUtf8,
+              byteLength: Math.max(fullByteLength, previewBytes.length),
+              ...(s0EditContext === undefined ? {} : { s0EditContext }),
+            };
+          }).pipe(
+            Effect.scoped,
+            Effect.catchTags({
+              PlatformError: (err) =>
+                Effect.succeed({ status: fsFailureStatus(err.reason._tag), copyId: input.copyId }),
+            }),
+          );
+        }),
+      );
     },
   );
 
