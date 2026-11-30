@@ -787,6 +787,15 @@ describe("Skills guarded actions", () => {
           draftProjectId: project,
           requestedDriver: other,
         },
+        capabilities: {
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            activePromptsEnabled: true,
+            projectSettingsOverrides: {
+              [project]: { defaultActivePromptSkills: ["review", "keep"] },
+            },
+          },
+        },
         replies: {
           listSkillInventory: fake({
             ...first,
@@ -803,21 +812,10 @@ describe("Skills guarded actions", () => {
             })),
           }),
           readSkillInventoryFile: fake(inventory.found),
-          getProjectHarnessPins: fake({
-            projectId: project,
-            entries: [{ driver, skillNames: ["review", "keep"] }],
-            nextDriver: null,
-            lockedByPolicy: null,
-          }),
           deleteActivePromptSkill: fake({ deleted: true, remaining, filePath: "/test/SKILL.md" }),
-          setProjectHarnessPins: (request) => {
+          updateSettings: (request) => {
             requests.push(request);
-            return Effect.succeed({
-              projectId: project,
-              driver,
-              configuredOverride: ["keep"],
-              effectiveOverride: ["keep"],
-            });
+            return Effect.void;
           },
         },
       });
@@ -827,7 +825,7 @@ describe("Skills guarded actions", () => {
       h.adapter.openDetail(view.rows[0]!.ref);
       await h.when(({ detail, busy }) => detail?.kind === "inventory" && !busy);
       expect(h.adapter.getSnapshot().detail).toMatchObject({
-        cleanupTarget: { scope: "driver", driver },
+        cleanupTarget: { scope: "project" },
       });
       await expect(h.adapter.deleteFile()).resolves.toMatchObject({
         ok: true,
@@ -846,10 +844,11 @@ describe("Skills guarded actions", () => {
               {
                 environmentId: host,
                 input: {
-                  projectId: project,
-                  driver,
-                  skillNames: ["keep"],
-                  expectedOverride: ["review", "keep"],
+                  patch: {
+                    projectSettingsOverrides: {
+                      [project]: { defaultActivePromptSkills: ["keep"] },
+                    },
+                  },
                 },
               },
             ],
@@ -1315,7 +1314,13 @@ it("offers only eligible held providers for creation on an older server", () => 
     "~/.agents/skills/security-audit/SKILL.md",
   );
   h.adapter.setSuspended(true);
-  expect(h.adapter.getSnapshot().creatableInstances).toBe(projectScope);
+  expect(h.adapter.getSnapshot().creatableInstances).toEqual(
+    projectScope.map((instance) => ({
+      ...instance,
+      create: { enabled: false, reason: "suspended" },
+      pinAfterCreate: { enabled: false, reason: "suspended" },
+    })),
+  );
 });
 
 describe("Skills shell contracts", () => {
@@ -2115,7 +2120,10 @@ describe("Skills suspension", () => {
       h.adapter.setSuspended(true);
       expect(signal.aborted).toBe(order !== "before suspension");
       expect(h.adapter.getSnapshot()).toMatchObject({ suspended: true, visible: false });
-      expect(h.adapter.getSnapshot().detail).toBe(detail);
+      expect(h.adapter.getSnapshot().detail).toEqual({
+        ...detail,
+        reread: { enabled: false, reason: "suspended" },
+      });
       if (order === "while suspended") {
         old.resolve({ status: "ready", items: [], nextCursor: null });
         await old.promise;
@@ -2130,7 +2138,10 @@ describe("Skills suspension", () => {
       await expect(h.adapter.saveFile("draft", h.adapter.getSnapshot().target.id)).resolves.toEqual(
         { ok: false, error: "denied" },
       );
-      expect(h.adapter.getSnapshot().detail).toBe(detail);
+      expect(h.adapter.getSnapshot().detail).toEqual({
+        ...detail,
+        reread: { enabled: false, reason: "suspended" },
+      });
       expect(h.names()).toEqual([
         "listSkillInventory",
         "listLibrarySkillSummaries",
@@ -2413,7 +2424,11 @@ describe("Skills suspension", () => {
     await adapter.openPins("thread");
     const pins = adapter.getSnapshot().detail;
     adapter.setSuspended(true);
-    expect(adapter.getSnapshot().detail).toBe(pins);
+    expect(adapter.getSnapshot().detail).toMatchObject({
+      kind: "pins",
+      scope: "thread",
+      stored: ["review"],
+    });
     await expect(adapter.setPins(["review", "draft"])).resolves.toEqual({
       ok: false,
       error: "denied",
@@ -2542,7 +2557,10 @@ describe("Skills suspension", () => {
       await expect(write).resolves.toEqual(result);
       expect(completed).toHaveBeenCalledExactlyOnceWith(result);
       if (!failed) {
-        expect(h.adapter.getSnapshot().detail).toBe(detail);
+        expect(h.adapter.getSnapshot().detail).toEqual({
+          ...detail,
+          reread: { enabled: false, reason: "suspended" },
+        });
         expect(h.names()).toEqual([
           "listSkillInventory",
           "listLibrarySkillSummaries",
@@ -3745,8 +3763,14 @@ describe("Skills suspension review", () => {
     h.adapter.setSuspended(true);
     const suspended = h.adapter.getSnapshot();
     expect(suspended.suspended).toBe(true);
-    expect(suspended.rows).toBe(ready.rows);
-    expect(suspended.sources).toBe(ready.sources);
+    expect(suspended.rows.map(({ ref }) => ref)).toEqual(ready.rows.map(({ ref }) => ref));
+    expect(suspended.rows.every(({ ref }, i) => ready.rows[i]?.ref === ref)).toBe(true);
+    const sourceData = ({
+      retry: _retry,
+      continuation: _continuation,
+      ...source
+    }: SkillsManagerSnapshot["sources"][number]) => source;
+    expect(suspended.sources.map(sourceData)).toEqual(ready.sources.map(sourceData));
     expect(suspended.sourceProgress).toBe(ready.sourceProgress);
     expect(suspended.window).toBe(ready.window);
   });

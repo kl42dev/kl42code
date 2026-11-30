@@ -296,6 +296,36 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
   );
   const rowViews = new WeakMap<SkillsRowView, SkillsManagerRow>();
   const detailViews = new WeakMap<object, NonNullable<SkillsManagerSnapshot["detail"]>>();
+  const suspensionViews = new WeakMap<object, object>();
+  const suspendedCapability = skillCapability("suspended");
+  function suspendCapabilities(value: unknown): unknown {
+    if (typeof value !== "object" || value === null) return value;
+    const cached = suspensionViews.get(value);
+    if (cached) return cached;
+    const entries = Object.entries(value);
+    if (
+      entries.length === 2 &&
+      "enabled" in value &&
+      typeof value.enabled === "boolean" &&
+      "reason" in value &&
+      (typeof value.reason === "string" || value.reason === null)
+    )
+      return suspendedCapability;
+    let unchanged = true;
+    const next = entries.map(([key, child]: [string, unknown]) => {
+      const projected = suspendCapabilities(child);
+      unchanged &&= child === projected;
+      return [key, projected] as const;
+    });
+    const projected = unchanged
+      ? value
+      : Array.isArray(value)
+        ? next.map(([, child]) => child)
+        : Object.fromEntries(next);
+    suspensionViews.set(value, projected);
+    suspensionViews.set(projected, projected);
+    return projected;
+  }
   function groupReason() {
     if (!view.visible) return view.suspended ? "suspended" : "hidden";
     return view.context.draftProjectId && view.launch.choices.length > 1 ? null : "unavailable";
@@ -370,7 +400,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
           tab === "thread" ? launch.thread?.activePromptSkills : undefined,
         )
       : resolveSkillsPins(undefined, null, undefined);
-    const next: SkillsManagerSnapshot = {
+    const projected: SkillsManagerSnapshot = {
       ...view,
       ...(detailStatus && { detailStatus }),
       detail:
@@ -402,7 +432,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       }),
       pinEditors: reuseUnchanged(previous?.pinEditors, pinEditors),
       pinEdits: reuseUnchanged(previous?.pinEdits, pinEdits),
-      filePins: reuseUnchanged(previous?.filePins, filePins),
+      filePins: frozen?.filePins ?? reuseUnchanged(previous?.filePins, filePins),
       localSelectionEdits: reuseUnchanged(previous?.localSelectionEdits, localSelectionEdits),
       tabs: reuseUnchanged(
         previous?.tabs,
@@ -505,6 +535,9 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         ...actionPermissions,
       }),
     };
+    const next = view.suspended
+      ? (suspendCapabilities(projected) as SkillsManagerSnapshot)
+      : projected;
     if (
       previous &&
       previous.detailStatus === next.detailStatus &&
