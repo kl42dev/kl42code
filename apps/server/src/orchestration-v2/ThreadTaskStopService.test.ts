@@ -4197,6 +4197,83 @@ describe("ThreadTaskStopService integration", () => {
       }),
   );
 
+  it.effect.each(["commit failure", "cleanup defect"] as const)(
+    "keeps an admitted exact stop successful after an authority transaction %s",
+    (fault) =>
+      Effect.gen(function* () {
+        const fake = makeExactWorkAdapter(instanceId);
+        let rolledBackAfterOffer = false;
+        const wrapSql = (sql: SqlClient.SqlClient) =>
+          new Proxy(sql, {
+            get(target, property, receiver) {
+              if (property !== "withTransaction") return Reflect.get(target, property, receiver);
+              const withTransaction: SqlClient.SqlClient["withTransaction"] = (body) =>
+                Effect.gen(function* () {
+                  const begin = yield* SqlClient.BeginTransaction;
+                  if (begin !== "BEGIN IMMEDIATE") return yield* target.withTransaction(body);
+                  const offersBefore = fake.offered.length;
+                  const transaction = target.withTransaction(
+                    body.pipe(
+                      Effect.tap(() =>
+                        fake.offered.length === offersBefore
+                          ? Effect.void
+                          : target`ROLLBACK`.pipe(
+                              Effect.tap(() =>
+                                Effect.sync(() => {
+                                  rolledBackAfterOffer = true;
+                                }),
+                              ),
+                            ),
+                      ),
+                    ),
+                  );
+                  return yield* fault === "cleanup defect"
+                    ? Effect.orDie(transaction)
+                    : transaction;
+                });
+              return withTransaction;
+            },
+          });
+
+        yield* Effect.gen(function* () {
+          const store = yield* ThreadTaskStopStore;
+          const sql = yield* SqlClient.SqlClient;
+          const { worker, apply } = yield* openExactAction(fake, fault);
+          const operationId = uuid(9801);
+          assert.equal((yield* apply(operationId)).receipt.totals.accepted, 1);
+          const changes = yield* store.subscribeChanges;
+          let afterOfferOutsideWriter = false;
+          fake.controls.afterOffer = Effect.gen(function* () {
+            afterOfferOutsideWriter = Option.isNone(
+              yield* Effect.serviceOption(sql.transactionService),
+            );
+          });
+
+          const issued = yield* worker.runOnce.pipe(Effect.exit);
+          assert.isTrue(rolledBackAfterOffer);
+          assert.lengthOf(fake.offered, 1);
+          assert(Exit.isSuccess(issued));
+          assert.isTrue(issued.value);
+          assert.isTrue(afterOfferOutsideWriter);
+          assert.equal(fake.controls.disposals, 0);
+
+          fake.offered[0]!.admission.observe({ kind: "terminal", status: "interrupted" });
+          const settled = yield* changes.pipe(
+            Stream.filter((change) => change.operationId === operationId),
+            Stream.mapEffect(() =>
+              store.getOperation(operationId).pipe(Effect.map(Option.getOrThrow)),
+            ),
+            Stream.filter(({ operation }) => operation.settled),
+            Stream.runHead,
+          );
+          assert.deepEqual(Option.getOrThrow(settled).targets[0]?.outcome, {
+            state: "ended",
+            terminalStatus: "interrupted",
+          });
+        }).pipe(Effect.provide(makeIntegrationHarness({ exactAdapter: fake.adapter, wrapSql })));
+      }),
+  );
+
   it.effect.each([
     ["revocation", "mutation"],
     ["revocation", "offer"],

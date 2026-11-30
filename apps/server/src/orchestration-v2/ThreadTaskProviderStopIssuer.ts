@@ -11,6 +11,7 @@ import {
   teamHostProfileForPermissions,
 } from "@t3tools/contracts/teamHostAccess";
 import type { OfferResult } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -256,6 +257,10 @@ const make = Effect.gen(function* () {
               )
               .pipe(
                 Effect.provideService(SqlClient.BeginTransaction, "BEGIN IMMEDIATE"),
+                Effect.catchCauseIf(
+                  (cause) => attempt.admitted() && !Cause.hasInterruptsOnly(cause),
+                  () => Effect.succeed({ kind: "admitted" } as const),
+                ),
                 Effect.catchTags({ SqlError: () => mapUnavailable() }),
                 Effect.tap(() =>
                   attempt.admitted() ? request.afterOffer.pipe(Effect.ignoreCause) : Effect.void,
