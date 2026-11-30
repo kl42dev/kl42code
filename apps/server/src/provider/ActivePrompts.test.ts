@@ -4388,6 +4388,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           "old",
           "# Trash\n",
         );
+        const admin = yield* writeSkill(workspace, "admin-rule", "# Admin\n");
 
         const bytesOf = (text: string) => new TextEncoder().encode(text);
         const editableInfo = yield* fs.stat(editable.file);
@@ -4397,6 +4398,39 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
 
         const claudeId = ProviderInstanceId.make("claudeAgent");
         const codexId = ProviderInstanceId.make("codex");
+        const protectedSkills = [
+          { file: synced.file, info: syncedInfo, name: "acct", scope: "user" },
+          { file: trashed.file, info: trashedInfo, name: "old", scope: "user" },
+          {
+            file: admin.file,
+            info: yield* fs.stat(admin.file),
+            name: "admin-rule",
+            scope: "admin",
+          },
+        ];
+        const codexWithWorkspace = withSnapshot(providerOf("codex", {}), workspace, [
+          { name: "review", path: editable.file, scope: "project", enabled: true },
+          { name: "linked", path: linkedDir, scope: "project", enabled: true },
+        ]);
+        const taskSnapshot = withSnapshot(providerOf("codex", {}), taskOnlyCheckout, [
+          { name: "task-skill", path: taskSkill.file, scope: "project", enabled: true },
+        ]).workspaceSnapshots![0]!;
+        const providers = [
+          {
+            ...codexWithWorkspace,
+            workspaceSnapshots: [...codexWithWorkspace.workspaceSnapshots!, taskSnapshot],
+          },
+          withSnapshot(
+            providerOf("claudeAgent", {}),
+            workspace,
+            protectedSkills.map(({ name, file, scope }) => ({
+              name,
+              path: file,
+              scope,
+              enabled: true,
+            })),
+          ),
+        ];
         const environment = { HOME: home, ProgramFiles: path.join(root, "program-files") };
         const claudeRoots = (cwd: string | null) =>
           claudeManagedSkillRoots({ homePath: path.join(home, ".claude") }, cwd, environment).pipe(
@@ -4426,13 +4460,19 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
                 contains: (real) => Effect.succeed(real === workspace),
               }),
               Layer.mock(ProviderRegistry)({
-                getProviders: Effect.succeed([]),
+                getProviders: Effect.succeed(providers),
                 refreshInstance: () => Effect.die("must not refresh instance"),
                 refreshMachineSkills: () => Effect.die("must not refresh machine skills"),
                 refreshWorkspaceSnapshot: () => Effect.die("must not refresh workspace snapshot"),
                 invalidateWorkspaceCatalogs: () => Effect.void,
                 personalSkillReaders: () => Effect.succeed(new Set()),
-                workspaceSkillInventory: () => Effect.succeed({ outcome: "unsupported" as const }),
+                workspaceSkillInventory: ({ instanceId, cwd }) =>
+                  Effect.succeed({
+                    outcome: "current",
+                    snapshot: providers
+                      .find((provider) => provider.instanceId === instanceId)
+                      ?.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd),
+                  }),
               }),
               Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
                 listInstances: Effect.succeed(instances),
@@ -4449,7 +4489,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           const ok = yield* service.evaluateSkillEditContext({
             instanceId: codexId,
             driver: ProviderDriverKind.make("codex"),
-            skill: { name: "review", path: editable.file, scope: "project" },
+            skillName: "review",
             cwd: workspace,
             file: { file: editable.file, real: editable.file, info: editableInfo },
             bytes: bytesOf("# Review\n"),
@@ -4465,7 +4505,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           const viaLink = yield* service.evaluateSkillEditContext({
             instanceId: codexId,
             driver: ProviderDriverKind.make("codex"),
-            skill: { name: "linked", path: linkedFile, scope: "project" },
+            skillName: "linked",
             cwd: workspace,
             file: { file: linkedFile, real: editable.file, info: editableInfo },
             bytes: bytesOf("# Review\n"),
@@ -4478,7 +4518,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           const unowned = yield* service.evaluateSkillEditContext({
             instanceId: codexId,
             driver: ProviderDriverKind.make("codex"),
-            skill: { name: "task-skill", path: taskSkill.file, scope: "project" },
+            skillName: "task-skill",
             cwd: taskOnlyCheckout,
             file: { file: taskSkill.file, real: taskSkill.file, info: taskInfo },
             bytes: bytesOf("# Task\n"),
@@ -4486,19 +4526,11 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           assert.isUndefined(unowned);
 
           // Protected Claude roots and admin/managed scopes receive no s0EditContext.
-          for (const candidate of [
-            { file: synced.file, info: syncedInfo, name: "acct", scope: "user" },
-            { file: trashed.file, info: trashedInfo, name: "old", scope: "user" },
-            { file: editable.file, info: editableInfo, name: "review", scope: "admin" },
-          ]) {
+          for (const candidate of protectedSkills) {
             const refused = yield* service.evaluateSkillEditContext({
               instanceId: claudeId,
               driver: ProviderDriverKind.make("claudeAgent"),
-              skill: {
-                name: candidate.name,
-                path: candidate.file,
-                scope: candidate.scope,
-              },
+              skillName: candidate.name,
               cwd: workspace,
               file: { file: candidate.file, real: candidate.file, info: candidate.info },
               bytes: bytesOf("# Body\n"),

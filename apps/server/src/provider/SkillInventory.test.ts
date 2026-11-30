@@ -2020,7 +2020,7 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           activePromptsLayer: Layer.mock(ActivePrompts.ActivePrompts)({
             evaluateSkillEditContext: (req) =>
               Effect.sync(() => {
-                observedEditSkills.push(req.skill as unknown as Record<string, unknown>);
+                observedEditSkills.push({ ...req });
                 return undefined;
               }),
           }),
@@ -2049,6 +2049,8 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             { sessionId: SESSION_A, scopes: FULL_SCOPES },
           );
           assert.strictEqual(observedEditSkills.length, 1);
+          assert.strictEqual(observedEditSkills[0]!.skillName, "good");
+          assert.isFalse("skill" in observedEditSkills[0]!);
           assert.isFalse("description" in observedEditSkills[0]!);
         }).pipe(Effect.provide(layerB));
       }),
@@ -2574,6 +2576,9 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           machineSkillDiscovery: { roots: () => Effect.succeed([]) },
         } as unknown as ProviderInstance;
 
+        let heldProviders = providers;
+        let aliasCatalogScanning = false;
+        let machineCatalogMissing = false;
         let allowS0WriteRefresh = false;
         const layer = makeSkillInventoryHarness({
           root,
@@ -2581,13 +2586,20 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           path,
           serverCwd: launchDir,
           projects: [makeProjectRow({ projectId, workspaceRoot: repoDir })],
-          providers: () => providers,
+          providers: () => heldProviders,
           instances: [grokInstance],
           allowRefreshMachineSkills: () => allowS0WriteRefresh,
           knownWorkspacesContains: (real) => real === repoDir,
           workspaceSkillInventory: ({ instanceId, cwd, scanCwd }) => {
             if (instanceId === grokId && cwd === null) {
-              return { outcome: "current", snapshot: undefined, machineSkills };
+              return {
+                outcome: machineCatalogMissing ? "missing" : "current",
+                snapshot: undefined,
+                machineSkills,
+              };
+            }
+            if (instanceId === aliasId && cwd === repoDir && aliasCatalogScanning) {
+              return { outcome: "scanning", snapshot: heldProviders[2]!.workspaceSnapshots![0] };
             }
             if (instanceId === mismatchId && scanCwd !== undefined && scanCwd !== otherDir) {
               return { outcome: "stale", snapshot: providers[1]!.workspaceSnapshots![0] };
@@ -2651,19 +2663,57 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             assert.isUndefined(mismatchRead.s0EditContext);
           }
 
-          // 3) Deleting the winning binding's own alias while another supplemental alias survives
-          //    keeps preview working via surviving alias but omits s0EditContext for the broken winner!
           const aliasedRow = page.rows.find((r) => r.name === "aliased");
           assert.isDefined(aliasedRow);
-          yield* fs.remove(aliasWinnerLink);
-          const aliasedRead = yield* service.readFile(
-            {
-              target: { kind: "project", projectId },
-              snapshotId: page.snapshotId,
-              copyId: aliasedRow!.copyId,
-            },
-            { sessionId: SESSION_A, scopes: FULL_SCOPES },
+          const target = { kind: "project", projectId } as const;
+          const session = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+          const readAliased = service.readFile(
+            { target, snapshotId: page.snapshotId, copyId: aliasedRow!.copyId },
+            session,
           );
+          const current = yield* readAliased;
+          heldProviders = providers.map((provider) =>
+            provider.instanceId === aliasId
+              ? makeProvider({
+                  instanceId: aliasId,
+                  driver: "codex",
+                  workspaceSnapshots: [
+                    {
+                      cwd: repoDir,
+                      skills: [
+                        {
+                          name: "aliased",
+                          path: mismatchedSkill.file,
+                          enabled: true,
+                          scope: "project",
+                        },
+                        { name: "aliased", path: aliasWinnerLink, enabled: true, scope: "project" },
+                      ],
+                    },
+                  ],
+                })
+              : provider,
+          );
+          const rebound = yield* readAliased;
+          heldProviders = providers;
+          aliasCatalogScanning = true;
+          const scanning = yield* readAliased;
+          aliasCatalogScanning = false;
+          machineCatalogMissing = true;
+          const missing = yield* service.readFile(
+            { target, snapshotId: page.snapshotId, copyId: personalRow!.copyId },
+            session,
+          );
+          assert.deepEqual(
+            [current, rebound, scanning, missing].map((read) =>
+              read.status === "found" ? read.s0EditContext?.canEdit : read.status,
+            ),
+            [true, undefined, undefined, undefined],
+          );
+
+          // Deleting the winning alias keeps the preview through the supplemental alias.
+          yield* fs.remove(aliasWinnerLink);
+          const aliasedRead = yield* readAliased;
           assert.strictEqual(aliasedRead.status, "found");
           if (aliasedRead.status === "found") {
             assert.isUndefined(aliasedRead.s0EditContext);

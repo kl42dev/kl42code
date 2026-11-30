@@ -210,8 +210,7 @@ type PrivateAlias = {
 type PrivateWinner = {
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
-  readonly pinKey: string;
-  readonly skill: ActivePrompts.SkillEditCandidate;
+  readonly skillName: string;
   readonly lexicalFilePath: string;
   readonly editCwd: string | null;
 };
@@ -462,12 +461,8 @@ function estimateDescriptorBytes(d: PrivateDescriptor | null): number {
       96 +
       utf8Len(w.instanceId) +
       utf8Len(w.driver) +
-      utf8Len(w.pinKey) +
       utf8Len(w.lexicalFilePath) +
-      utf8Len(w.skill.name) +
-      utf8Len(w.skill.path) +
-      utf8Len(w.skill.scope) +
-      utf8Len(w.skill.managed) +
+      utf8Len(w.skillName) +
       utf8Len(w.editCwd);
   }
   return bytes;
@@ -1231,19 +1226,15 @@ const make = Effect.gen(function* () {
               cand.identityMode === "canonical" &&
               cand.editCwd !== undefined &&
               !draft.eligibleWinners.some(
-                (w) => w.instanceId === provider.instanceId && w.pinKey === pinKey,
+                (w) =>
+                  w.instanceId === provider.instanceId &&
+                  activePromptSkillKey(w.skillName) === pinKey,
               )
             ) {
               draft.eligibleWinners.push({
                 instanceId: provider.instanceId,
                 driver: provider.driver,
-                pinKey,
-                skill: {
-                  name: skill.name,
-                  path: skill.path,
-                  ...(skill.scope === undefined ? {} : { scope: skill.scope }),
-                  ...(skill.managed === undefined ? {} : { managed: skill.managed }),
-                },
+                skillName: skill.name,
                 lexicalFilePath: cand.lexicalFilePath,
                 editCwd: cand.editCwd,
               });
@@ -1334,7 +1325,10 @@ const make = Effect.gen(function* () {
                     : [...draft.eligibleWinners].sort(
                         (a, b) =>
                           compareAscii(a.instanceId, b.instanceId) ||
-                          compareAscii(a.pinKey, b.pinKey),
+                          compareAscii(
+                            activePromptSkillKey(a.skillName),
+                            activePromptSkillKey(b.skillName),
+                          ),
                       ),
               };
         const rowBytes = jsonByteLength(row);
@@ -2219,24 +2213,13 @@ const make = Effect.gen(function* () {
             let s0EditContext: SkillS0EditContext | undefined;
             if (!truncated && validUtf8) {
               for (const winner of descriptor.eligibleWinners) {
-                const resolvedWinner = yield* provideFsPath(
-                  resolvePathBounded(winner.lexicalFilePath),
-                );
-                if (
-                  resolvedWinner.status !== "found" ||
-                  resolvedWinner.canonicalPath !== canonicalPath ||
-                  !sameFileIdentity(expectedStat, resolvedWinner.info)
-                ) {
-                  continue;
-                }
                 const evaluated = yield* activePrompts.evaluateSkillEditContext({
                   instanceId: winner.instanceId,
                   driver: winner.driver,
-                  skill: winner.skill,
+                  skillName: winner.skillName,
                   cwd: winner.editCwd,
                   file: { file: winner.lexicalFilePath, real: canonicalPath, info: openedStat },
                   bytes: previewBytes,
-                  protectedCopy: false,
                 });
                 if (evaluated !== undefined) {
                   s0EditContext = evaluated;
