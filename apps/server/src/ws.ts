@@ -1997,6 +1997,9 @@ export const layerWsRpc = (
           libraryPortable: 1 as const,
           librarySources: 1 as const,
           librarySkillSummaries: 1 as const,
+          ...(library.supportsThreadCheckout === true
+            ? { libraryCheckoutThreadInspect: 1 as const }
+            : {}),
           cwd: config.cwd,
           hostname: yield* HostProcess.Hostname,
           keybindingsConfigPath: config.keybindingsConfigPath,

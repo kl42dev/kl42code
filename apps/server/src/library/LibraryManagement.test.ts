@@ -1,19 +1,23 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { ProjectId } from "@t3tools/contracts";
+import { ProjectId, ThreadId, type OrchestrationV2AppThread } from "@t3tools/contracts";
 import { LIBRARY_REPOSITORY_LOCK_FILE, type LibraryComponentId } from "@t3tools/contracts/library";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
+import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
 import * as LibraryManagement from "./LibraryManagement.ts";
 import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
+import skillsFixture from "../../../../packages/contracts/src/__fixtures__/skillsS1Library.json" with { type: "json" };
 
 const project = ProjectId.make("synthetic-project");
 const other = ProjectId.make("other-project");
@@ -281,6 +285,11 @@ describe("LibraryManagement", () => {
       yield* fs.writeFileString(path.join(root, "t3.json"), t3Json);
       const input = { projectId: project };
 
+      expect(
+        yield* service
+          .inspectCheckout({ ...input, threadId: ThreadId.make("unverified") })
+          .pipe(Effect.flip),
+      ).toMatchObject(skillsFixture.wrongCheckout);
       const inspected = yield* service.inspectCheckout(input);
       expect(inspected).toMatchObject({
         applies: "repository",
@@ -337,5 +346,166 @@ describe("LibraryManagement", () => {
         });
       }
     }).pipe(Effect.provide(layer), Effect.scoped),
+  );
+
+  it.effect(
+    "inspects the verified saved thread checkout and reports the saved generation when it is missing",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const library = yield* PackageLibrary.PackageLibrary;
+        const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const registered = path.join(root, "registered");
+        const worktree = path.join(root, "worktree");
+        const missing = path.join(root, "missing");
+        const scratch = ProjectId.make("scratch-project");
+        yield* fs.makeDirectory(registered);
+        yield* fs.makeDirectory(worktree);
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make(skillsFixture.inspectThread.threadId);
+        const thread = {
+          id: threadId,
+          projectId: project,
+          worktreePath: worktree,
+          deletedAt: null,
+        };
+        const target = (id: string) => ({ projectId: project, threadId: ThreadId.make(id) });
+        const input = { projectId: project, threadId };
+        const threads = new Map<
+          string,
+          Pick<
+            OrchestrationV2AppThread,
+            "id" | "projectId" | "worktreePath" | "deletedAt" | "archivedAt"
+          >
+        >([
+          [threadId, { ...thread, archivedAt: now }],
+          [
+            "wrong-project",
+            { ...thread, id: ThreadId.make("wrong-project"), projectId: other, archivedAt: null },
+          ],
+          [
+            "deleted",
+            { ...thread, id: ThreadId.make("deleted"), deletedAt: now, archivedAt: null },
+          ],
+          [
+            "scratch",
+            { ...thread, id: ThreadId.make("scratch"), projectId: scratch, archivedAt: null },
+          ],
+          [
+            "registered",
+            { ...thread, id: ThreadId.make("registered"), worktreePath: null, archivedAt: null },
+          ],
+          [
+            "missing",
+            { ...thread, id: ThreadId.make("missing"), worktreePath: missing, archivedAt: null },
+          ],
+          [
+            "unverified",
+            {
+              ...thread,
+              id: ThreadId.make("unverified"),
+              worktreePath: "/unverified",
+              archivedAt: null,
+            },
+          ],
+        ]);
+        const resolutions: (string | null)[] = [];
+        const service = yield* LibraryManagement.LibraryManagement.pipe(
+          Effect.provide(
+            LibraryManagement.layerWithThreadCheckout(({ workspaceRoot, worktreePath }) => {
+              expect(workspaceRoot).toBe(registered);
+              resolutions.push(worktreePath);
+              if (worktreePath === null)
+                return Effect.succeed({ kind: "registered", cwd: registered });
+              if (worktreePath === worktree)
+                return Effect.succeed({ kind: "worktree", cwd: worktree });
+              if (worktreePath === missing)
+                return Effect.succeed({ kind: "worktree-missing", registeredCwd: registered });
+              return Effect.fail({ reason: "unverified" });
+            }).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.mock(ProjectionStoreV2)({
+                    findThread: (id) =>
+                      Effect.succeed(
+                        (threads.get(id) as OrchestrationV2AppThread | undefined) ?? null,
+                      ),
+                  }),
+                  Layer.mock(ProjectService.ProjectService)({
+                    getById: (id) =>
+                      Effect.succeed(
+                        id === other
+                          ? Option.none()
+                          : Option.some({
+                              id,
+                              deletedAt: null,
+                              workspaceRoot:
+                                id === scratch
+                                  ? scratchFolderRoot(config.baseDir, path)
+                                  : registered,
+                            } as import("@t3tools/contracts").Project),
+                      ),
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        const saved = yield* library.applyProjectSelection({
+          projectId: project,
+          entries: [],
+          expectedGeneration: 0,
+        });
+        expect(service.supportsThreadCheckout).toBe(true);
+        expect(yield* service.inspectCheckout({ projectId: project })).toEqual({
+          ...skillsFixture.oldInspection,
+          environmentGeneration: saved.generation,
+        });
+        expect(yield* service.inspectCheckout(target("registered"))).toEqual({
+          ...skillsFixture.readyInspection,
+          environmentGeneration: saved.generation,
+        });
+        expect(yield* service.inspectCheckout(input)).toEqual({
+          ...skillsFixture.readyInspection,
+          environmentGeneration: saved.generation,
+        });
+        yield* fs.writeFileString(
+          path.join(worktree, "t3.json"),
+          JSON.stringify({
+            library: {
+              selection: [
+                {
+                  packageId: skillsFixture.limit.packageId,
+                  revisionId: skillsFixture.page.items[0]!.revisionId,
+                },
+              ],
+            },
+          }),
+        );
+        expect(yield* service.inspectCheckout(input)).toMatchObject({
+          applies: "repository",
+          status: "missing",
+          checkoutState: "ready",
+        });
+        expect(yield* service.inspectCheckout(target("missing"))).toEqual({
+          ...skillsFixture.missingInspection,
+          environmentGeneration: saved.generation,
+        });
+        for (const denied of [
+          target("unsaved"),
+          target("deleted"),
+          target("wrong-project"),
+          { ...target("wrong-project"), projectId: other },
+          { ...target("scratch"), projectId: scratch },
+          target("unverified"),
+        ]) {
+          expect(yield* service.inspectCheckout(denied).pipe(Effect.flip)).toMatchObject(
+            skillsFixture.wrongCheckout,
+          );
+        }
+        expect(resolutions).toEqual([null, worktree, worktree, missing, "/unverified"]);
+      }).pipe(Effect.provide(layer)),
   );
 });

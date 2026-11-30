@@ -5,6 +5,10 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as ServerConfig from "../config.ts";
+import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
 import { checkPortableFiles } from "./libraryPortable.ts";
@@ -65,6 +69,19 @@ export const wireError = (error: {
 };
 
 type Input<S extends { readonly Type: unknown }> = S["Type"];
+type ResolveSkillCheckout = (input: {
+  readonly projectId: ProjectId;
+  readonly workspaceRoot: string;
+  readonly worktreePath: string | null;
+}) => Effect.Effect<
+  | { readonly kind: "registered" | "worktree"; readonly cwd: string }
+  | { readonly kind: "worktree-missing"; readonly registeredCwd: string },
+  { readonly reason: "wrong-project" | "wrong-type" | "unreadable" | "unverified" }
+>;
+
+const checkoutUnavailable = () =>
+  new LibraryRpc.LibraryOperationError({ reason: "checkout-unavailable" });
+
 export class LibraryManagement extends Context.Service<
   LibraryManagement,
   {
@@ -106,9 +123,9 @@ export class LibraryManagement extends Context.Service<
     readonly commitSelection: (
       input: Input<typeof LibraryRpc.LibraryCommitInput>,
     ) => Effect.Effect<LibraryRpc.LibraryProjectSelection, LibraryRpc.LibraryOperationError>;
-    /** The project's registered checkout: which selection its sessions use and its lock state. */
+    readonly supportsThreadCheckout: boolean;
     readonly inspectCheckout: (
-      input: Input<typeof LibraryRpc.LibraryProjectInput>,
+      input: LibraryRpc.LibraryInspectCheckoutInput,
     ) => Effect.Effect<LibraryRpc.LibraryCheckoutPin, LibraryRpc.LibraryOperationError>;
     /** Regenerates only the checkout's lock from its t3.json declaration; never edits t3.json. */
     readonly writeCheckoutLock: (
@@ -138,7 +155,11 @@ const inspectionView = (inspection: LibrarySourceInspection): LibraryRpc.Library
   };
 };
 
-const make = Effect.gen(function* () {
+const make = Effect.fn("LibraryManagement.make")(function* (threadCheckout?: {
+  readonly resolve: ResolveSkillCheckout;
+  readonly projections: ProjectionStoreV2["Service"];
+  readonly scratchRoot: string;
+}) {
   const library = yield* PackageLibrary.PackageLibrary;
   const projects = yield* ProjectService.ProjectService;
   const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
@@ -212,11 +233,57 @@ const make = Effect.gen(function* () {
       yield* requireProject(input.projectId);
       return yield* library.applyProjectSelection(input).pipe(Effect.mapError(wireError));
     }),
-    inspectCheckout: Effect.fn("LibraryManagement.inspectCheckout")(function* (input) {
-      const { workspaceRoot } = yield* requireProject(input.projectId);
-      return yield* checkouts
-        .inspectCheckout({ projectId: input.projectId, cwd: workspaceRoot })
+    supportsThreadCheckout: threadCheckout !== undefined,
+    inspectCheckout: Effect.fn("LibraryManagement.inspectCheckout")(function* ({
+      projectId,
+      threadId,
+    }) {
+      if (threadId === undefined) {
+        const { workspaceRoot } = yield* requireProject(projectId);
+        return yield* checkouts
+          .inspectCheckout({ projectId, cwd: workspaceRoot })
+          .pipe(Effect.mapError(wireError));
+      }
+      if (threadCheckout === undefined) return yield* checkoutUnavailable();
+      const thread = yield* threadCheckout.projections
+        .findThread(threadId)
+        .pipe(Effect.mapError(checkoutUnavailable));
+      if (
+        thread === null ||
+        thread.id !== threadId ||
+        thread.deletedAt !== null ||
+        thread.projectId !== projectId
+      ) {
+        return yield* checkoutUnavailable();
+      }
+      const { workspaceRoot, deletedAt } = yield* requireProject(projectId).pipe(
+        Effect.mapError(checkoutUnavailable),
+      );
+      if (deletedAt !== null || workspaceRoot === threadCheckout.scratchRoot)
+        return yield* checkoutUnavailable();
+      const checkout = yield* threadCheckout
+        .resolve({ projectId, workspaceRoot, worktreePath: thread.worktreePath })
+        .pipe(Effect.mapError(checkoutUnavailable));
+      if (checkout.kind === "worktree-missing") {
+        const saved = yield* library
+          .getProjectSelection({ projectId })
+          .pipe(Effect.mapError(wireError));
+        return {
+          applies: "none",
+          status: "unavailable",
+          selection: [],
+          selectionDigest: null,
+          lockGeneration: null,
+          lockDigest: null,
+          locked: [],
+          environmentGeneration: saved.generation,
+          checkoutState: "worktree-missing",
+        } as const;
+      }
+      const pin = yield* checkouts
+        .inspectCheckout({ projectId, cwd: checkout.cwd })
         .pipe(Effect.mapError(wireError));
+      return { ...pin, checkoutState: "ready" } as const;
     }),
     writeCheckoutLock: Effect.fn("LibraryManagement.writeCheckoutLock")(function* (input) {
       const { workspaceRoot } = yield* requireProject(input.projectId);
@@ -232,4 +299,17 @@ const make = Effect.gen(function* () {
     }),
   });
 });
-export const layer = Layer.effect(LibraryManagement, make);
+
+export const layer = Layer.effect(LibraryManagement, make());
+
+export const layerWithThreadCheckout = (resolve: ResolveSkillCheckout | undefined) =>
+  Layer.effect(
+    LibraryManagement,
+    Effect.gen(function* () {
+      if (resolve === undefined) return yield* make();
+      const projections = yield* ProjectionStoreV2;
+      const { baseDir } = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      return yield* make({ resolve, projections, scratchRoot: scratchFolderRoot(baseDir, path) });
+    }),
+  );
