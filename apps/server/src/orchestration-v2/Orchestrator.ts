@@ -9085,25 +9085,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
 
-    // The service checked idleness before this command; a run or a delegated result that landed
-    // since makes the thread busy, and that turn refreshes the cache anyway.
-    if (command.idleCompaction === "beforeCacheExpires" && busyForIdleCompaction(projection)) {
-      yield* emit(
-        events,
-        command,
-      )({
-        type: "thread.metadata-updated",
-        threadId: command.threadId,
-        occurredAt: yield* DateTime.now,
-        payload: projection.thread,
-      });
-      return;
-    }
-
+    // A run or delegated result may have landed since the timer service checked idleness.
     if (
-      command.idleCompaction !== undefined &&
-      (preflightSuppressedTaggedIdleCompaction === true ||
-        (preflightSuppressedTaggedIdleCompaction === undefined &&
+      (command.idleCompaction === "beforeCacheExpires" && busyForIdleCompaction(projection)) ||
+      (command.idleCompaction !== undefined &&
+        (preflightSuppressedTaggedIdleCompaction ??
           (yield* isSuppressedTaggedIdleCompaction({
             thread: projection.thread,
             modelSelection: command.modelSelection ?? projection.thread.modelSelection,
@@ -18873,36 +18859,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           timer ? ["providerThreads", "runs", "messages"] : ["providerThreads"],
           { messageRoles: ["user"] },
         )
-        .pipe(Effect.option);
-      if (Option.isSome(preview) && timer && busyForIdleCompaction(preview.value)) {
+        .pipe(mapDispatchError(command));
+      if (timer && busyForIdleCompaction(preview)) {
         suppressedTaggedDispatch = true;
-      } else if (
-        Option.isSome(preview) &&
-        preview.value.thread.archivedAt === null &&
-        preview.value.thread.deletedAt === null
-      ) {
+      } else {
         const activeProviderThreadId =
-          command.freshContext === true ? null : preview.value.thread.activeProviderThreadId;
+          command.freshContext === true ? null : preview.thread.activeProviderThreadId;
         const previewTurns =
           activeProviderThreadId === null
             ? []
-            : Option.getOrElse(
-                yield* projectionStore
-                  .getThreadRecords(command.threadId, ["providerTurns"], {
-                    providerTurnThreadIds: [activeProviderThreadId],
-                    latestProviderTurnUsageOnly: true,
-                  })
-                  .pipe(
-                    Effect.map((records) => records.providerTurns),
-                    Effect.option,
-                  ),
-                () => [],
-              );
+            : (yield* projectionStore
+                .getThreadRecords(command.threadId, ["providerTurns"], {
+                  providerTurnThreadIds: [activeProviderThreadId],
+                  latestProviderTurnUsageOnly: true,
+                })
+                .pipe(mapDispatchError(command))).providerTurns;
         suppressedTaggedDispatch = yield* isSuppressedTaggedIdleCompaction({
-          thread: preview.value.thread,
-          modelSelection: command.modelSelection ?? preview.value.thread.modelSelection,
+          thread: preview.thread,
+          modelSelection: command.modelSelection ?? preview.thread.modelSelection,
           freshContext: command.freshContext === true,
-          providerThreads: preview.value.providerThreads,
+          providerThreads: preview.providerThreads,
           providerTurns: previewTurns,
           message: command,
         }).pipe(mapDispatchError(command));
@@ -19096,8 +19072,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { piDurableQueueRecheckSource: plan.piDurableQueueRecheckSource }),
         ...(command.type === "queue.resume" ||
         command.type === "queued-run.start" ||
-        (suppressedTaggedDispatch !== true &&
-          command.type === "message.dispatch" &&
+        (command.type === "message.dispatch" &&
+          (command.idleCompaction === undefined ||
+            plan.events.some(
+              (event) => event.type === "message.updated" && event.payload.id === command.messageId,
+            )) &&
           isClientUserMessage(command) &&
           command.deliveryIntent !== "steer" &&
           command.dispatchMode.type !== "steer_active" &&

@@ -26,6 +26,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
@@ -1228,9 +1229,9 @@ describe("Claude legacy idle compaction suppression", () => {
     ),
   );
 
-  it.effect(
-    "acknowledges a suppressed tagged onReturn as a no-op without advancing existing runnable queued work",
-    () =>
+  it.effect.each(["successful", "failed"] as const)(
+    "acknowledges a suppressed tagged onReturn as a no-op without advancing existing runnable queued work after a %s preview",
+    (preview) =>
       withClaudeHarness("p2-1-early-ack-preflight", {}, (harness) =>
         Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1278,19 +1279,51 @@ describe("Claude legacy idle compaction suppression", () => {
             "queued",
           );
 
-          const ack = yield* dispatchTaggedCompact(threadId, "p2-1-new-tag", "onReturn", {
+          const store = yield* ProjectionStore.ProjectionStoreV2;
+          const getThreadRecords = store.getThreadRecords;
+          let rejectedPreviewReads = 0;
+          using _previewRead = vi
+            .spyOn(store, "getThreadRecords")
+            .mockImplementation((id, fields, filter) => {
+              if (
+                preview === "failed" &&
+                id === threadId &&
+                fields.length === 1 &&
+                fields[0] === "providerThreads" &&
+                rejectedPreviewReads === 0
+              ) {
+                rejectedPreviewReads++;
+                return Effect.fail(
+                  new ProjectionStore.ProjectionStoreReadError({
+                    threadId,
+                    cause: "Injected transient preview read failure",
+                  }),
+                );
+              }
+              return getThreadRecords(id, fields, filter);
+            });
+          const tagged = dispatchTaggedCompact(threadId, "p2-1-new-tag", "onReturn", {
             creationSource: "mobile",
             dispatchMode: "queue_after_active",
           });
+          const result = yield* tagged.pipe(Effect.result);
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.id === real.id,
+            )?.status,
+            "queued",
+          );
+          if (preview === "failed") {
+            assert.equal(rejectedPreviewReads, 1);
+            assert.isTrue(Result.isFailure(result));
+          }
+          const ack = Result.isSuccess(result) ? result.success : yield* tagged;
           assert.deepEqual(
             ack.storedEvents.map(({ event }) => event.type),
             ["thread.metadata-updated"],
           );
           // Replaying the same commandId replays the accepted no-op receipt and still leaves real queued.
-          const replayed = yield* dispatchTaggedCompact(threadId, "p2-1-new-tag", "onReturn", {
-            creationSource: "mobile",
-            dispatchMode: "queue_after_active",
-          });
+          const replayed = yield* tagged;
           assert.isTrue(replayed.replayed);
           assert.equal(replayed.sequence, ack.sequence);
           const after = yield* orchestrator.getThreadProjection(threadId);
