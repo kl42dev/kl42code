@@ -483,7 +483,7 @@ it.each(["dismiss", "unmount"] as const)(
   },
 );
 
-it.each(["work changes", "dismissed"] as const)(
+it.each(["work changes", "dismissed", "an ordinary Stop is pressed"] as const)(
   "offers ordinary Stop after local_work until %s",
   async (reset) => {
     const view = setup();
@@ -496,11 +496,22 @@ it.each(["work changes", "dismissed"] as const)(
     });
     expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
 
-    await view.press();
-    expect(view.mutations[1]).toEqual({ kind: "legacy", runId: undefined });
-    expect(view.getSnapshot().action.kind).toBe("ordinary");
     if (reset === "work changes") view.update({ work: { ...work } });
-    else view.dismiss();
+    else if (reset === "dismissed") view.dismiss();
+    else {
+      await view.press();
+      expect(view.mutations[1]).toEqual({ kind: "legacy", runId: undefined });
+      expect(view.getSnapshot()).toMatchObject({
+        phase: "cleared",
+        feedback: null,
+        notice: null,
+        canDismiss: false,
+        action: { kind: "guarded_remote" },
+      });
+      await view.press();
+      expect(view.mutations[2]).toEqual({ kind: "guarded", id: "press-2" });
+      view.dismiss();
+    }
     expect(view.getSnapshot().action.kind).toBe("guarded_remote");
     expect(view.getSnapshot().notice).toBeNull();
     view.unmount();

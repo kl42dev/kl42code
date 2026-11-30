@@ -95,7 +95,7 @@ export function createComposerStopStore<C extends object, Legacy>(
         : press?.disconnected || (press !== null && facts.connection === null)
           ? "disconnected"
           : null,
-      canDismiss: press !== null || mixed,
+      canDismiss: press !== null,
     };
   };
   let snapshot = buildSnapshot();
@@ -209,10 +209,8 @@ export function createComposerStopStore<C extends object, Legacy>(
       const action = actionFor(facts);
       if (unwatch === null || !action.enabled || facts.connection === null)
         return { kind: "ignored" } as const;
-      stopReading();
       if (action.kind !== "guarded_remote") {
-        press = null;
-        notify();
+        dismiss();
         return {
           kind: "legacy" as const,
           result: await transport.legacy(
@@ -221,6 +219,7 @@ export function createComposerStopStore<C extends object, Legacy>(
         };
       }
 
+      stopReading();
       const ticket: Press<C> = {
         work: facts.work,
         startedAt: transport.now(),
