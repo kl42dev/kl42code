@@ -81,6 +81,18 @@ const statIdentity = (p: string) => {
   }
 };
 
+const nearestRealPath = (targetPath: string): string | null => {
+  for (let cursor = NodePath.resolve(targetPath); ;) {
+    try {
+      return NodeFS.realpathSync(cursor);
+    } catch {
+      const parent = NodePath.dirname(cursor);
+      if (parent === cursor) return null;
+      cursor = parent;
+    }
+  }
+};
+
 function assertPathOutsideDirectory(targetPath: string, forbiddenRoot: string): void {
   const root = NodePath.resolve(forbiddenRoot);
   const rootId = statIdentity(root);
@@ -91,12 +103,15 @@ function assertPathOutsideDirectory(targetPath: string, forbiddenRoot: string): 
     );
   };
   if (rootId !== null) {
-    for (let cursor = resolved; ;) {
-      const id = statIdentity(cursor);
-      if (id !== null && id.dev === rootId.dev && id.ino === rootId.ino) fail();
-      const parent = NodePath.dirname(cursor);
-      if (parent === cursor) break;
-      cursor = parent;
+    const existing = nearestRealPath(resolved);
+    if (existing !== null) {
+      for (let cursor = existing; ;) {
+        const id = statIdentity(cursor);
+        if (id !== null && id.dev === rootId.dev && id.ino === rootId.ino) fail();
+        const parent = NodePath.dirname(cursor);
+        if (parent === cursor) break;
+        cursor = parent;
+      }
     }
   }
   if (resolved === root || resolved.startsWith(`${root}${NodePath.sep}`)) fail();
@@ -394,18 +409,32 @@ describe("LibraryMaterializer", () => {
 
         const probe = yield* makeSafeTempDir("t3-materializer-guard-");
         const root = join(probe, ".example");
-        const link = join(probe, "via-link");
-        mkdir(root);
-        NodeFS.symlinkSync(root, link);
-        expect(() => assertPathOutsideDirectory(join(link, "missing", "child"), root)).toThrow(
-          /DARWIN_USER_TEMP_DIR/,
-        );
+        const child = join(root, "userdata");
+        const rootLink = join(probe, "via-link");
+        const childLink = join(probe, "via-child-link");
+        mkdir(child, { recursive: true });
+        NodeFS.symlinkSync(root, rootLink);
+        NodeFS.symlinkSync(child, childLink);
+        for (const candidate of [
+          join(rootLink, "missing", "child"),
+          childLink,
+          join(childLink, "missing", "child"),
+        ]) {
+          expect(() => assertPathOutsideDirectory(candidate, root), candidate).toThrow(
+            /DARWIN_USER_TEMP_DIR/,
+          );
+        }
         const upper = join(probe, ".EXAMPLE");
         if (exists(upper) && NodeFS.statSync(upper).ino === NodeFS.statSync(root).ino) {
           expect(() => assertPathOutsideDirectory(join(upper, "missing", "child"), root)).toThrow(
             /DARWIN_USER_TEMP_DIR/,
           );
         }
+        const missingRoot = join(probe, ".missing-root");
+        expect(() =>
+          assertPathOutsideDirectory(join(missingRoot, "userdata"), missingRoot),
+        ).toThrow(/DARWIN_USER_TEMP_DIR/);
+        expect(() => assertPathOutsideDirectory(join(probe, "safe", "child"), root)).not.toThrow();
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
