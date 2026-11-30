@@ -1093,7 +1093,6 @@ export const failedLinkedFollowUps = Effect.fn("PiDurableDeliveryStore.failedLin
     WHERE source.effect_id = ${effectId} AND source.operation = 'start' AND source.phase = 'terminal'
       AND json_extract(source.envelope_json, '$.currentRunOnly') = 1
       AND link.predecessor_failed = 1 AND queued.status = 'queued'
-      AND json_extract(queued.payload_json, '$.queueHeld') IS NOT 1
   `.pipe(NodeSqliteClient.readOnly);
   },
 );

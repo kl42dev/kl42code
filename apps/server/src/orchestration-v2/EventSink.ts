@@ -59,7 +59,7 @@ import {
   type ContextRescueRecord,
   type ContextRescueVersionedRecord,
 } from "./ContextRescueRecord.ts";
-import { addQueueHold, removeQueueHolds } from "./QueueHolds.ts";
+import { addQueueHold, hasLegacyQueueHold, removeQueueHolds } from "./QueueHolds.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -3235,11 +3235,18 @@ const layerBase: Layer.Layer<
             const targets = yield* PiDurableDeliveryStore.failedLinkedFollowUps(effectId).pipe(
               Effect.mapError(writerError),
             );
+            let heldFollowUp = false;
             for (const { threadId, runId } of targets) {
               const run = yield* projectionStore
                 .getRun(threadId, runId)
                 .pipe(Effect.mapError(writerError));
               if (run === undefined) continue;
+              const rescueHeld =
+                hasLegacyQueueHold(run) &&
+                (yield* rescueStore.readTrackedThread(threadId).pipe(Effect.mapError(writerError)))
+                  .queueHeld;
+              const held = addQueueHold(run, "automatic", rescueHeld);
+              if (held === run) continue;
               yield* writeEffect({
                 events: [
                   {
@@ -3249,16 +3256,17 @@ const layerBase: Layer.Layer<
                     runId,
                     occurredAt: yield* DateTime.now,
                     providerInstanceId: run.providerInstanceId,
-                    payload: { ...run, queueHeld: true },
+                    payload: held,
                   },
                 ],
                 effects: [],
               }).pipe(Effect.mapError(writerError));
+              heldFollowUp = true;
             }
             const released = yield* PiDurableDeliveryStore.releaseUnsentSteersForTerminalStart(
               effectId,
             ).pipe(Effect.mapError(writerError));
-            if (targets.length > 0 || released)
+            if (heldFollowUp || released)
               yield* publishProtectedSteerProgress(effectId, false, true);
           }
           return "committed" as const;

@@ -2313,10 +2313,81 @@ effectIt.effect("startup recovery requeues an unstarted rescue claim with the re
       queueHoldReasons: ["context_rescue"],
     });
   }).pipe(
-    Effect.provide(ProviderRuntimeRecoveryService.layer),
-    Effect.provide(IdAllocator.layer),
-    Effect.provide(layerOrchestratorFixture()),
+    Effect.provide(
+      ProviderRuntimeRecoveryService.layer.pipe(
+        Layer.provideMerge(Layer.merge(layerOrchestratorFixture(), IdAllocator.layer)),
+      ),
+    ),
   ),
+);
+
+effectIt.effect.each([
+  { action: "Composer Stop", claimFirst: true },
+  { action: "Composer Stop", claimFirst: false },
+  { action: "provider host Stop", claimFirst: false },
+])("composes $action with the rescue hold (claimed: $claimFirst)", ({ action, claimFirst }) =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const service = yield* ContextRescue.ContextRescueService;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const { threadId, events } = yield* makeThread("automatic-rescue-queue");
+    yield* sink.write({ events });
+    const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+    yield* service.start({ threadId, cut, requestId: CommandId.make("start-auto-hold") }, human);
+    expect(yield* service.runOne()).toBe(true);
+    if (claimFirst) {
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        holdReason: "context_rescue",
+        commandId: CommandId.make("resume-auto-hold"),
+        threadId,
+      });
+      yield* orchestrator.dispatch({ ...prompt, threadId });
+      expect(yield* service.status({ threadId }, human)).toMatchObject({ phase: "claimed" });
+    }
+    const messageId = MessageId.make("auto-hold-follow-up");
+    yield* orchestrator.dispatch({
+      ...prompt,
+      threadId,
+      messageId,
+      commandId: CommandId.make("queue-auto-hold"),
+      dispatchMode: { type: "queue_after_active" },
+    });
+    const readQueued = Effect.fn("test.readAutomaticRescueHold")(function* () {
+      const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+      return runs.find((run) => run.userMessageId === messageId);
+    });
+    expect((yield* readQueued())?.queueHoldReasons).toEqual(
+      claimFirst ? undefined : ["context_rescue"],
+    );
+
+    if (action === "Composer Stop") {
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("stop-auto-hold"),
+        threadId,
+      });
+    } else {
+      yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+    }
+
+    const held = yield* readQueued();
+    expect(held?.queueHoldReasons).toHaveLength(2);
+    expect(held?.queueHoldReasons).toEqual(expect.arrayContaining(["automatic", "context_rescue"]));
+    yield* orchestrator.dispatch({
+      type: "queue.resume",
+      holdReason: "context_rescue",
+      commandId: CommandId.make("rescue-resume-after-auto-hold"),
+      threadId,
+    });
+    expect(yield* readQueued()).toMatchObject({
+      status: "queued",
+      queueHeld: true,
+      queueHoldReason: "automatic",
+    });
+    expect((yield* readQueued())?.queueHoldReasons).toBeUndefined();
+  }).pipe(Effect.provide(layerOrchestratorFixture())),
 );
 
 effectIt.effect.each([

@@ -4020,7 +4020,7 @@ it.effect(
         },
       });
 
-      // Add an automatically held sibling (agent send inherits reasonless hold) and an unheld sibling.
+      // Add two siblings that inherit the automatic hold, then release one in the fixture.
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make("send:mix-auto"),
@@ -4047,8 +4047,8 @@ it.effect(
       const mixAuto = mixProjBeforeStart.runs[3]!;
       const mixUnheld = mixProjBeforeStart.runs[4]!;
       assert.strictEqual(mixAuto.queueHeld, true);
-      assert.isUndefined(mixAuto.queueHoldReason);
-      // Clear queueHeld on mixUnheld and end mixFg via runtime-reconcile so all 4 queued runs are present.
+      assert.strictEqual(mixAuto.queueHoldReason, "automatic");
+      // Release mixUnheld and end mixFg via runtime-reconcile so all four queued runs are present.
       const nowMix2 = yield* DateTime.now;
       yield* eventSink.write({
         commandId: CommandId.make("command:runtime-reconcile:mix-setup"),
@@ -4059,7 +4059,7 @@ it.effect(
             threadId: mixedTid,
             runId: mixUnheld.id,
             occurredAt: nowMix2,
-            payload: { ...mixUnheld, queueHeld: undefined },
+            payload: { ...mixUnheld, queueHeld: undefined, queueHoldReason: undefined },
           },
           {
             id: EventId.make("mix-fg-end"),

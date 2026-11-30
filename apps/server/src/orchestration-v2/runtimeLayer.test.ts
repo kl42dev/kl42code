@@ -13676,8 +13676,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.isTrue(held.queueHeld);
       assert.equal(wake.status, "queued");
       assert.notEqual(wake.queueHeld, true);
-      const textContinuation = queued.runs[4]!;
+      const { queueHoldReason, ...textContinuation } = queued.runs[4]!;
       assert.isTrue(textContinuation.queueHeld);
+      assert.equal(queueHoldReason, "automatic");
       const now = yield* DateTime.now;
       yield* events.write({
         events: [

@@ -6135,7 +6135,7 @@ describe("ThreadTaskStopService integration", () => {
           )!;
           assert.strictEqual(autoHeldRun.status, "queued");
           assert.strictEqual(autoHeldRun.queueHeld, true);
-          assert.isUndefined(autoHeldRun.queueHoldReason);
+          assert.strictEqual(autoHeldRun.queueHoldReason, "automatic");
           const mixedCompletingRun = projBeforeMixed.runs.find(
             (r) => r.userMessageId === MessageId.make("msg:p2-7-mixed-complete"),
           )!;

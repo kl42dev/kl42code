@@ -2273,13 +2273,31 @@ it.effect(
           }),
         );
 
+        const linked = yield* runFor(steer);
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:model-error-linked-tasks-hold"),
+              type: "run.updated",
+              threadId: stoppedThread,
+              runId: linked.id,
+              occurredAt: yield* DateTime.now,
+              payload: { ...linked, queueHeld: true, queueHoldReason: "tasks_stop" },
+            },
+          ],
+        });
         assert.equal(yield* finish, "committed");
         yield* orchestrator.resumeQueuedRuns;
 
         const olderRun = yield* runFor(older);
         const linkedRun = yield* runFor(steer);
         assert.include(linkedRun, { status: "queued", queueHeld: true });
-        assert.include(olderRun, { status: "queued", queueHeld: true });
+        assert.sameMembers([...(linkedRun.queueHoldReasons ?? [])], ["automatic", "tasks_stop"]);
+        assert.include(olderRun, {
+          status: "queued",
+          queueHeld: true,
+          queueHoldReason: "automatic",
+        });
         const holds = yield* sql<{
           readonly run_id: string;
           readonly predecessor_run_id: string;
