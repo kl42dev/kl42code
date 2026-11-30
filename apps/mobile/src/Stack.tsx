@@ -146,6 +146,8 @@ import { UsageLimitAccountScreen } from "./features/usage/UsageLimitsPooled";
 import { UsageRouteScreen } from "./features/usage/UsageRouteScreen";
 import { SettingsAboutRouteScreen } from "./features/settings/SettingsAboutRouteScreen";
 import { SettingsLibraryRouteScreen } from "./features/settings/SettingsLibraryRouteScreen";
+import { SettingsSkillsRouteScreen } from "./features/skills/SkillsScreens";
+import { SkillsRouteScreen } from "./features/threads/ThreadActivePromptsSheet";
 import { SettingsWsConnectRouteScreen } from "./features/settings/SettingsWsConnectRouteScreen";
 import { SettingsNotificationsRouteScreen } from "./features/settings/SettingsNotificationsRouteScreen";
 import { SettingsRouteScreen } from "./features/settings/SettingsRouteScreen";
@@ -174,7 +176,9 @@ const ROUTE_TITLES: Readonly<Record<string, string>> = {
   Settings: msg("Settings"),
   SettingsEnvironments: msg("Environments"),
   SettingsWsConnect: msg("WS Connect"),
+  SettingsSkills: msg("Skills"),
   SettingsLibrary: msg("Library"),
+  Skills: msg("Skills"),
   SettingsEnvironmentDetail: msg("Environment"),
   SettingsEnvironmentNewThreads: msg("Threads"),
   SettingsEnvironmentSourceControl: msg("Source control & issues"),
@@ -256,6 +260,11 @@ const SETTINGS_SCREENS = {
   SettingsWsConnect: createNativeStackScreen({
     screen: SettingsWsConnectRouteScreen,
     linking: "settings/ws-connect",
+    options: settingsPage(),
+  }),
+  SettingsSkills: createNativeStackScreen({
+    screen: SettingsSkillsRouteScreen,
+    linking: "settings/skills",
     options: settingsPage(),
   }),
   SettingsLibrary: createNativeStackScreen({
@@ -847,6 +856,11 @@ const RootStackConfig = createWorkspaceStackNavigator({
     ThreadGuestShare: createNativeStackScreen({
       screen: ThreadGuestShareSheet,
       options: sheetRoute({ detent: 0.5 }),
+    }),
+    Skills: createNativeStackScreen({
+      screen: SkillsRouteScreen,
+      linking: "skills",
+      options: sheetRoute({ detent: 0.9, android: "card", itemStyle: "editor" }),
     }),
     GitOverview: createNativeStackScreen({
       screen: GitOverviewSheet,

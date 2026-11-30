@@ -1,6 +1,10 @@
 import type { NavigationState, PartialState } from "@react-navigation/native";
 
 import {
+  resolveLibraryDeepLinkParams,
+  type LibraryDeepLinkParams,
+} from "../skills/useSkillsManager";
+import {
   dispatchRootStackReset,
   resetRootStack,
   rootStackState,
@@ -54,7 +58,15 @@ export function restoreSettingsLinkState(
   if (list < 0) routes.splice(first, 0, { name: "Settings" });
   const top = routes.at(-1);
   if (page && top?.name === "Settings") routes.push({ name: page });
-  if (!wsConnectConfigured && routes.at(-1)?.name === "SettingsWsConnect") {
+  const final = routes.at(-1);
+  if (final?.name === "SettingsLibrary") {
+    routes[routes.length - 1] = {
+      name: "SettingsSkills",
+      params: resolveLibraryDeepLinkParams(final.params as LibraryDeepLinkParams | undefined),
+    };
+    return { ...state, index: routes.length - 1, routes };
+  }
+  if (!wsConnectConfigured && final?.name === "SettingsWsConnect") {
     routes[routes.length - 1] = { name: "SettingsEnvironments" };
   } else if (routes.length === state.routes.length) {
     return state;
@@ -105,10 +117,19 @@ export function settingsLinkAction(
 ) {
   const top = link.routes.at(-1);
   if (!current || !top || top.state || !isSettingsRoute(top.name)) return undefined;
-  const page = top.name === "Settings" ? undefined : (top.name as SettingsPageName);
+  const page =
+    top.name === "Settings"
+      ? undefined
+      : top.name === "SettingsLibrary"
+        ? ("SettingsSkills" as const)
+        : (top.name as SettingsPageName);
+  const params =
+    top.name === "SettingsLibrary"
+      ? resolveLibraryDeepLinkParams(top.params as LibraryDeepLinkParams | undefined)
+      : top.params;
   return {
     type: "RESET" as const,
-    payload: settingsNavigationState(current, page, top.params),
+    payload: settingsNavigationState(current, page, params),
     target: current.key,
   };
 }

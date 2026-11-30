@@ -19,20 +19,21 @@ import {
 import { useThreadHeaderTitle } from "./ThreadHeaderTitle";
 import { useThreadActivePromptsControl } from "./useThreadActivePromptsMenu";
 import { useThreadProjectHeaderItems } from "./useThreadProjectHeaderItems";
+import type { SkillsRouteParams } from "../skills/useSkillsManager";
 
 export function ThreadHeader(props: {
   readonly title: string;
   readonly subtitle: string;
   /** The saved thread, whose title gets its row menu and reveal in the list. */
   readonly thread?: EnvironmentThreadShell;
+  /** Explicit Skills launch context for saved threads, project drafts, and Chat drafts. */
+  readonly skillsLaunch?: SkillsRouteParams;
   readonly gitControls: ThreadGitControlsProps;
   readonly onReturnToThread?: () => void;
   readonly draft?: boolean;
   /** The project the thread or draft belongs to; null for one this client can't place. */
   readonly projectRef: ScopedProjectRef | null;
   readonly hasThreadCwd: boolean;
-  /** A saved thread's folder; drafts have no pins. */
-  readonly threadCwd?: string | null;
   readonly inspectorMode: ThreadInspectorMode | null;
   readonly onOpenFilesInspector: () => void;
   readonly onOpenAgentInspector?: (() => void) | undefined;
@@ -46,7 +47,7 @@ export function ThreadHeader(props: {
   const terminalMenu = threadTerminalMenu(props.gitControls, m);
   const activePrompts = useThreadActivePromptsControl({
     thread: props.thread,
-    cwd: props.threadCwd ?? null,
+    skillsLaunch: props.skillsLaunch,
   });
   const project = useThreadProjectHeaderItems(props.projectRef);
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;

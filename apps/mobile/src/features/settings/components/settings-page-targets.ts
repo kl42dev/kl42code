@@ -2,6 +2,7 @@
 export const SETTINGS_PAGE_TARGETS = [
   "SettingsEnvironments",
   "SettingsWsConnect",
+  "SettingsSkills",
   "SettingsLibrary",
   "SettingsNotifications",
   "SettingsThreads",
