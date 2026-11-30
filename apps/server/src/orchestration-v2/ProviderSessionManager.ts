@@ -1,4 +1,3 @@
-import * as NodeCrypto from "node:crypto";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
@@ -94,6 +93,7 @@ import {
   endRunlessRootTurns,
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import { sha256Hex } from "./ThreadTaskStopPlanning.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { stripProviderSessionImageBytes } from "./toolOutputImageBytes.ts";
 import { makePersistIdleNativeIdentity } from "./wsIdleNativeIdentity.ts";
@@ -3903,9 +3903,6 @@ export const layerWithOptions = (
         return { entry, adapter, attachment, load };
       };
 
-      const exactLoadStamp = (cacheKey: string) =>
-        NodeCrypto.createHash("sha256").update(cacheKey).digest("hex");
-
       const captureExactWork: ProviderSessionManagerV2Shape["captureExactWork"] = (owner) => {
         const route = exactRoute(owner);
         if (route === undefined) return { prospective: false, eligible: [] };
@@ -3920,7 +3917,7 @@ export const layerWithOptions = (
             (capture.action !== "interruptTurn" || capture.nativeThreadId === load.nativeThreadId),
         );
         if (eligible.length === 0) return { prospective: native.prospective, eligible: [] };
-        const loadedCacheKey = exactLoadStamp(load.cacheKey);
+        const loadedCacheKey = sha256Hex(load.cacheKey);
         return {
           prospective: native.prospective,
           eligible: eligible.map((capture) => ({
@@ -3941,10 +3938,7 @@ export const layerWithOptions = (
       )(function* (capture) {
         const initial = exactRoute(capture);
         const stale = { state: "refused", reason: "stale_generation" } as const;
-        if (
-          initial === undefined ||
-          exactLoadStamp(initial.load.cacheKey) !== capture.loadedCacheKey
-        ) {
+        if (initial === undefined || sha256Hex(initial.load.cacheKey) !== capture.loadedCacheKey) {
           return { kind: "zero_send", outcome: stale };
         }
         const stillHosted = (current: ReturnType<typeof exactRoute>) =>
