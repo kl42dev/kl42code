@@ -8,7 +8,7 @@ import {
   type ContextPolicyBinding,
   type ContextPolicySnapshot,
 } from "@t3tools/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 
 import { suppressesClaudeLegacyIdleCompaction } from "./claudeCompaction.ts";
 
@@ -112,6 +112,9 @@ describe("suppressesClaudeLegacyIdleCompaction", () => {
     ).toBe(true);
 
     // Inherited project threshold with matching live binding.
+    const { threadRevision: _ignoredRevision, ...projectBindingBase } = appliedBinding({
+      key: projectKey,
+    });
     expect(
       suppressesClaudeLegacyIdleCompaction({
         driver: claudeDriver,
@@ -120,17 +123,14 @@ describe("suppressesClaudeLegacyIdleCompaction", () => {
           policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
           basis,
         },
-        providerThread: providerThread(
-          appliedBinding({ key: projectKey, threadRevision: undefined }),
-        ),
+        providerThread: providerThread(projectBindingBase),
         liveGeneration: generation,
       }),
     ).toBe(true);
 
     // Missing or mismatched live generation, driver, identity, revision, model, window, target, or status.
-    expect(suppressesClaudeLegacyIdleCompaction({ ...matched, liveGeneration: undefined })).toBe(
-      false,
-    );
+    const { liveGeneration: _omittedGeneration, ...withoutGeneration } = matched;
+    expect(suppressesClaudeLegacyIdleCompaction(withoutGeneration)).toBe(false);
     expect(
       suppressesClaudeLegacyIdleCompaction({ ...matched, liveGeneration: "other-generation" }),
     ).toBe(false);
