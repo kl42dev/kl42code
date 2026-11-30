@@ -70,7 +70,7 @@ function parseFrontmatterBoolean(value: unknown): boolean | undefined {
   }
 }
 
-function parseSkillFrontmatter(contents: string): SkillFrontmatter {
+export function parseSkillFrontmatter(contents: string): SkillFrontmatter {
   const match = FRONTMATTER_PATTERN.exec(contents);
   if (!match) {
     return { kind: "missing" };
@@ -569,6 +569,34 @@ const resolveClaudePluginDirectory = Effect.fn("resolveClaudePluginDirectory")(f
     : path.join(configDirPath, "plugins");
 });
 
+interface ClaudeProtectedSkillRoot {
+  readonly directory: string;
+  readonly provenance: "managed" | "plugin" | "account-synced" | "trash";
+}
+
+export const claudeProtectedSkillRoots = Effect.fn("claudeProtectedSkillRoots")(function* (
+  config: Pick<ClaudeSettings, "homePath">,
+  cwd: string | null,
+  environment: NodeJS.ProcessEnv,
+) {
+  const path = yield* Path.Path;
+  const configDir = yield* resolveClaudeConfigDirPath(config, environment, cwd ?? undefined);
+  const roots: Array<ClaudeProtectedSkillRoot> = [
+    { directory: path.join(configDir, "plugins", "synced"), provenance: "account-synced" },
+    { directory: path.join(configDir, "skills", "synced"), provenance: "account-synced" },
+    { directory: path.join(configDir, "skills", ".trash"), provenance: "trash" },
+    { directory: path.join(configDir, "plugins", "cache"), provenance: "plugin" },
+    { directory: path.join(configDir, "plugins", "marketplaces"), provenance: "plugin" },
+  ];
+  if (environment.CLAUDE_CODE_PLUGIN_CACHE_DIR) {
+    const directory = yield* resolveClaudePluginDirectory(configDir, cwd ?? undefined, environment);
+    roots.push({ directory, provenance: "plugin" });
+  }
+  const directory = claudeManagedSkillsDirectory(path, yield* HostProcess.Platform, environment);
+  if (directory !== undefined) roots.push({ directory, provenance: "managed" });
+  return roots;
+});
+
 export const claudeManagedSkillRoots = Effect.fn("claudeManagedSkillRoots")(function* (
   config: Pick<ClaudeSettings, "homePath">,
   cwd: string | null,
@@ -580,6 +608,8 @@ export const claudeManagedSkillRoots = Effect.fn("claudeManagedSkillRoots")(func
     { directory: path.join(configDir, "plugins", "cache"), kind: "plugin" },
     { directory: path.join(configDir, "plugins", "marketplaces"), kind: "plugin" },
     { directory: path.join(configDir, "plugins", "synced"), kind: "plugin" },
+    { directory: path.join(configDir, "skills", "synced"), kind: "builtIn" },
+    { directory: path.join(configDir, "skills", ".trash"), kind: "builtIn" },
   ];
   if (environment.CLAUDE_CODE_PLUGIN_CACHE_DIR) {
     const directory = yield* resolveClaudePluginDirectory(configDir, cwd ?? undefined, environment);

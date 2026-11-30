@@ -402,6 +402,10 @@ export function activePromptManagedSkillKind(
       return "plugin";
     case "system":
     case "bundled":
+    case "admin":
+    case "managed":
+    case "account-synced":
+    case "trash":
       return "builtIn";
     default:
       return undefined;

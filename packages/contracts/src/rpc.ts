@@ -39,6 +39,13 @@ import {
   SetProjectHarnessPinsResult,
 } from "./activePrompts.ts";
 import {
+  SkillInventoryError,
+  SkillInventoryInput,
+  SkillInventoryPage,
+  SkillReadFileInput,
+  SkillReadFileResult,
+} from "./skillInventory.ts";
+import {
   GatewayConfigurationError,
   GatewayMutation,
   GatewayMutationResult,
@@ -594,6 +601,8 @@ export const WS_METHODS = {
   activePromptsWriteSkill: "activePrompts.writeSkill",
   activePromptsCreateSkill: "activePrompts.createSkill",
   activePromptsDeleteSkill: "activePrompts.deleteSkill",
+  skillsListInventory: SKILLS_S1_WS_METHODS.skillsListInventory,
+  skillsReadFile: SKILLS_S1_WS_METHODS.skillsReadFile,
   activePromptsGetProjectHarnessPins: SKILLS_S1_WS_METHODS.activePromptsGetProjectHarnessPins,
   activePromptsSetProjectHarnessPins: SKILLS_S1_WS_METHODS.activePromptsSetProjectHarnessPins,
   threadInstructionsRead: "thread.instructions.read",
@@ -1875,6 +1884,18 @@ const WsActivePromptsDeleteSkillRpc = Rpc.make(WS_METHODS.activePromptsDeleteSki
   error: Schema.Union([ActivePromptSkillError, EnvironmentAuthorizationError]),
 });
 
+const WsSkillsListInventoryRpc = Rpc.make(WS_METHODS.skillsListInventory, {
+  payload: SkillInventoryInput,
+  success: SkillInventoryPage,
+  error: Schema.Union([SkillInventoryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillsReadFileRpc = Rpc.make(WS_METHODS.skillsReadFile, {
+  payload: SkillReadFileInput,
+  success: SkillReadFileResult,
+  error: Schema.Union([SkillInventoryError, EnvironmentAuthorizationError]),
+});
+
 const WsGetProjectHarnessPinsRpc = Rpc.make(WS_METHODS.activePromptsGetProjectHarnessPins, {
   payload: GetProjectHarnessPinsInput,
   success: ProjectHarnessPinsView,
@@ -2998,6 +3019,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsActivePromptsWriteSkillRpc,
   WsActivePromptsCreateSkillRpc,
   WsActivePromptsDeleteSkillRpc,
+  WsSkillsListInventoryRpc,
+  WsSkillsReadFileRpc,
   WsGetProjectHarnessPinsRpc,
   WsSetProjectHarnessPinsRpc,
   WsThreadInstructionsReadRpc,
