@@ -40,10 +40,6 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import {
-  deletedProjectContextDefaults,
-  deletedProjectOverridePatch,
-} from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsT3CreatedWorktree } from "../worktreeOwnership.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
@@ -745,29 +741,18 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  // Best-effort cleanup releases disabled instances kept alive by overrides; crashes have no replay to revisit deletion.
+  // Best-effort cleanup releases disabled instances and server-owned overrides; startup sweep retries on crash.
   const clearProjectSettingsOverrides = (projectId: ProjectId) =>
-    serverSettings.getSettings.pipe(
-      Effect.flatMap(({ projectSettingsOverrides }) =>
-        serverSettings.updateSettings(
-          {
-            projectSettingsOverrides: {
-              [projectId]: deletedProjectOverridePatch(projectSettingsOverrides[projectId]),
-            },
-            projectContextDefaults: { [projectId]: deletedProjectContextDefaults },
-          },
-          undefined,
-          { clearDeletedProjectContextDefaults: true },
+    serverSettings
+      .sweepDeletedProjectSettingsOverrides([projectId])
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning(
+            `Failed to clear settings overrides for deleted project ${projectId}.`,
+            cause,
+          ),
         ),
-      ),
-      Effect.asVoid,
-      Effect.catchCause((cause) =>
-        Effect.logWarning(
-          `Failed to clear settings overrides for deleted project ${projectId}.`,
-          cause,
-        ),
-      ),
-    );
+      );
 
   const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
     function* (input) {

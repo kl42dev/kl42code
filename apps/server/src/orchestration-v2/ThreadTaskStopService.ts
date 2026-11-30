@@ -1,43 +1,43 @@
 import {
-  AuthOrchestrationOperateScope,
+  AuthEnvironmentScopes,
+  AuthSessionId,
   DEFAULT_THREAD_TASKS_POLICY,
-  resolveThreadTaskPermission,
   threadTaskPermissionClass,
   ThreadTasksError,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
   type ApplyThreadTaskActionInputV1,
   type ApplyThreadTaskActionResultV1,
-  type EnvironmentId,
+  EnvironmentId,
   type GetThreadTaskStopInputV1,
   type MessageId,
   type NodeId,
   type OrchestrationV2DelegatedCompletionTaskDeliveryState,
   type PeerDelegatedStopRequestV1,
   type PeerThreadTaskStopSelectionV1,
-  type RunAttemptId,
-  type RunId,
+  RunAttemptId,
+  RunId,
   type ScheduledTaskId,
   type ServerAuthPolicy,
-  type ThreadId,
+  ThreadId,
   type ThreadPullRequestKey,
   type ThreadTaskAudience,
   type ThreadTaskGeneration,
-  type ThreadTaskKey,
+  ThreadTaskKey,
   type ThreadTaskLocator,
   type ThreadTaskOutcomeV1,
   type ThreadTaskQueueOrigin,
   type ThreadTaskRequestId,
-  type ThreadTaskRowSelectionV1,
+  ThreadTaskRowSelectionV1,
   type ThreadTasksPolicy,
   type ThreadTasksStopAllV1,
   type ThreadTaskStopPageV1,
   type ThreadTaskStopSummaryV1,
 } from "@t3tools/contracts";
-import {
-  teamHostAllowsProfile,
-  teamHostProfileForPermissions,
-} from "@t3tools/contracts/teamHostAccess";
 import type {
-  ProviderAdapterV2ExactWorkHandle,
+  HostedExactWorkCapture,
   ProviderAdapterV2ExactWorkOwner,
 } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
@@ -47,7 +47,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { sessionAllowedByDestinationPolicy } from "../auth/EnvironmentAuth.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as EnvironmentAuthPolicy from "../auth/EnvironmentAuthPolicy.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
@@ -76,11 +76,20 @@ import {
   type ThreadTaskOwner,
   type ThreadTasksAuthority,
 } from "./ThreadTasksService.ts";
-import { ThreadTaskProviderStopIssuer } from "./ThreadTaskProviderStopIssuer.ts";
+import {
+  ExactTaskStopSettlement,
+  makeExactTaskStopSettlement,
+  type ExactStopJob,
+} from "./ExactTaskStopSettlement.ts";
+import {
+  authorizeDelayedTarget,
+  ThreadTaskProviderStopIssuer,
+} from "./ThreadTaskProviderStopIssuer.ts";
 import {
   isTerminalThreadTaskOutcome,
   summarizeThreadTaskOperation,
   ThreadTaskStopStore,
+  type ClaimedThreadTaskStopTarget,
   type InsertThreadTaskStopOperationResult,
   type InsertThreadTaskStopTargetInput,
   type ThreadTaskStopTargetKind,
@@ -111,7 +120,7 @@ export type RunStopFence =
     }
   | {
       readonly kind: "provider";
-      readonly handle: ProviderAdapterV2ExactWorkHandle;
+      readonly capture: HostedExactWorkCapture;
     };
 
 /** @public Row-level exact execution fence for local, provider, schedule, watch, and delegate stops. */
@@ -137,10 +146,10 @@ export type ThreadTaskRowFence =
         | Exclude<RunStopFence, { readonly kind: "provider" }>
         | {
             readonly kind: "provider";
-            readonly handle: Extract<
-              ProviderAdapterV2ExactWorkHandle,
-              { readonly action: "interruptTurn" }
-            >;
+            readonly handle: {
+              readonly attemptId: RunAttemptId;
+              readonly providerTurnId: ProviderTurnId;
+            };
           };
     }
   | {
@@ -388,7 +397,9 @@ type SerializedAsyncTargetPayload =
     };
 
 function encodeAsyncTargetPayload(payload: SerializedAsyncTargetPayload): string {
-  return JSON.stringify(payload);
+  return payload.kind === "tasks" && payload.target.candidate.fence.kind === "provider"
+    ? canonicalJson(payload)
+    : JSON.stringify(payload);
 }
 
 function decodeAsyncTargetPayload(raw: string | null): SerializedAsyncTargetPayload | null {
@@ -416,112 +427,118 @@ function decodeAsyncTargetPayload(raw: string | null): SerializedAsyncTargetPayl
   }
 }
 
-const authorizeDelayedTarget = Effect.fn("ThreadTaskStopService.authorizeDelayedTarget")(
-  function* (input: {
-    readonly authSessions: AuthSessions.AuthSessionRepository["Service"];
-    readonly enrollments: TeamHostEnrollments.TeamHostEnrollments["Service"];
-    readonly managedPolicy: ManagedPolicy.ManagedPolicy["Service"];
-    readonly authPolicy?: ServerAuthPolicy | undefined;
-    readonly policy: ThreadTasksPolicy;
-    readonly selectionKind: "row" | "all";
-    readonly target: ThreadTaskIssueTarget;
-  }): Effect.fn.Return<boolean, ThreadTasksError> {
-    const { authSessions, enrollments, managedPolicy, authPolicy, policy, selectionKind, target } =
-      input;
-    const { authority } = target;
-    if (!authority.scopes.includes(AuthOrchestrationOperateScope)) {
-      return false;
-    }
-    if (target.kind === "tasks") {
-      const actionPermissionClass =
-        target.target.candidate.kind === "completionCohort"
-          ? "all"
-          : target.target.candidate.selection.action;
-      if (resolveThreadTaskPermission(authority.audience, actionPermissionClass, policy) === null) {
-        return false;
-      }
-      if (
-        selectionKind === "all" &&
-        resolveThreadTaskPermission(authority.audience, "all", policy) === null
-      ) {
-        return false;
-      }
-    } else if (authority.audience !== "ordinary" && authority.audience !== "trusted-operator") {
-      return false;
-    }
-
-    const stored = yield* authSessions
-      .getById({ sessionId: authority.sessionId })
-      .pipe(Effect.mapError(mapUnavailable));
-    if (Option.isNone(stored)) {
-      return false;
-    }
-    const session = stored.value;
-    const now = yield* DateTime.now;
-    if (
-      session.revokedAt !== null ||
-      session.expiresAt.epochMilliseconds <= now.epochMilliseconds ||
-      session.subject !== authority.principal ||
-      !session.scopes.includes(AuthOrchestrationOperateScope)
-    ) {
-      return false;
-    }
-    if (
-      !sessionAllowedByDestinationPolicy({
-        managedPolicy,
-        authPolicy,
-        session: {
-          subject: session.subject,
-          client: session.client,
-          isTeamHost: session.teamEnrollmentId !== null,
-        },
-      })
-    ) {
-      return false;
-    }
-
-    if (authority.audience === "ordinary") {
-      return session.teamEnrollmentId === null;
-    }
-
-    if (authority.audience === "trusted-operator" || authority.audience === "viewer") {
-      if (session.teamEnrollmentId === null) {
-        return false;
-      }
-      if (teamHostProfileForPermissions(session.scopes) !== authority.audience) {
-        return false;
-      }
-      const enrollment = yield* enrollments.current.pipe(Effect.mapError(mapUnavailable));
-      if (
-        Option.isNone(enrollment) ||
-        enrollment.value.environmentId !== target.owner.environmentId ||
-        enrollment.value.enrollmentId !== session.teamEnrollmentId ||
-        !teamHostAllowsProfile(enrollment.value.profile, authority.audience)
-      ) {
-        return false;
-      }
-      if ((session.teamId === null) !== (session.teamApprovalId === null)) {
-        return false;
-      }
-      if (session.teamId !== null && session.teamApprovalId !== null) {
-        const linkActive = yield* enrollments
-          .isLinkActive({
-            enrollmentId: session.teamEnrollmentId,
-            teamId: session.teamId,
-            approvalId: session.teamApprovalId,
-            profile: authority.audience,
-          })
-          .pipe(Effect.mapError(mapUnavailable));
-        if (!linkActive) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    return false;
-  },
+const ExactTargetPayload = Schema.fromJsonString(
+  Schema.Struct({
+    version: Schema.Literal(1),
+    kind: Schema.Literal("tasks"),
+    owner: Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId }),
+    authority: Schema.Struct({
+      audience: Schema.Literals(["ordinary", "trusted-operator", "viewer", "linked"]),
+      sessionId: AuthSessionId,
+      principal: Schema.String,
+      scopes: AuthEnvironmentScopes,
+    }),
+    target: Schema.Struct({
+      disposition: Schema.Literal("apply"),
+      candidate: Schema.Struct({
+        kind: Schema.Literal("row"),
+        owner: Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId }),
+        rowKey: ThreadTaskKey,
+        selection: ThreadTaskRowSelectionV1,
+        fence: Schema.Struct({
+          kind: Schema.Literal("provider"),
+          capture: Schema.Struct({
+            threadId: ThreadId,
+            providerThreadId: ProviderThreadId,
+            providerSessionId: ProviderSessionId,
+            continuationGeneration: Schema.String,
+            toolsIncarnation: Schema.Int,
+            loadedCacheKey: Schema.String,
+            loadedProviderThreadId: ProviderThreadId,
+            native: Schema.Struct({
+              action: Schema.Literal("interruptTurn"),
+              providerInstanceId: ProviderInstanceId,
+              runId: RunId,
+              attemptId: RunAttemptId,
+              providerTurnId: ProviderTurnId,
+              routeIncarnation: Schema.String,
+              nativeThreadId: Schema.String,
+              nativeTurnId: Schema.String,
+            }),
+          }),
+        }),
+      }),
+    }),
+  }),
 );
+
+const decodeExactTargetPayload = Schema.decodeUnknownOption(ExactTargetPayload);
+const exactStopClaimTicket = Symbol("exactStopClaimTicket");
+
+interface ExactStopClaim {
+  readonly target: Extract<ThreadTaskIssueTarget, { readonly kind: "tasks" }>;
+  readonly capture: HostedExactWorkCapture;
+  readonly selectionKind: "row" | "all";
+  readonly job: ExactStopJob;
+}
+
+/** The worker mints this one-use ticket only after a successful durable markIssued CAS. */
+export interface ExactStopClaimTicket {
+  readonly [exactStopClaimTicket]: true;
+  readonly consume: () => ExactStopClaim | undefined;
+}
+
+function exactClaimFromPayload(
+  { target, operation }: ClaimedThreadTaskStopTarget,
+  job: ExactStopJob,
+): ExactStopClaim | undefined {
+  const decoded = decodeExactTargetPayload(target.payloadJson);
+  if (Option.isNone(decoded)) return undefined;
+  const { target: planned, owner, authority } = decoded.value;
+  const { candidate } = planned;
+  const { capture } = candidate.fence;
+  const { selection } = candidate;
+  if (
+    operation.operationKind !== "tasks" ||
+    target.action !== "interruptTurn" ||
+    candidate.rowKey !== target.rowKey ||
+    selection.action !== "interruptTurn" ||
+    selection.locator.kind !== "run" ||
+    selection.locator.runId !== capture.native.runId ||
+    target.threadId !== owner.threadId ||
+    operation.threadId !== owner.threadId ||
+    operation.destinationEnvironmentId !== owner.environmentId ||
+    operation.principal !== authority.principal ||
+    operation.audience !== authority.audience ||
+    candidate.owner.threadId !== owner.threadId ||
+    candidate.owner.environmentId !== owner.environmentId ||
+    capture.threadId !== owner.threadId ||
+    capture.loadedProviderThreadId !== capture.providerThreadId ||
+    selection.expectedGeneration !== target.expectedGeneration ||
+    selection.expectedGeneration !==
+      computeThreadTaskGeneration({
+        destinationEnvironmentId: owner.environmentId,
+        threadId: owner.threadId,
+        action: selection.action,
+        fence: candidate.fence,
+      })
+  )
+    return undefined;
+
+  return {
+    target: {
+      kind: "tasks",
+      operationId: target.operationId,
+      ordinal: target.ordinal,
+      owner,
+      authority,
+      target: planned,
+    },
+    capture,
+    selectionKind: operation.selectionKind,
+    job,
+  };
+}
 
 type RoutedIssueResult =
   | { readonly kind: "skipped" }
@@ -547,7 +564,6 @@ const makeTargetIssueRouter = (deps: {
   Effect.fn("ThreadTaskStopService.routeIssue")(function* (input: {
     readonly target: ThreadTaskIssueTarget;
     readonly selectionKind: "row" | "all";
-    readonly hasPersistedReceipt: boolean;
     readonly alreadyIssued?: boolean;
     readonly recordEvidence: (
       evidence: ThreadTaskStopTerminalEvidence,
@@ -574,7 +590,6 @@ const makeTargetIssueRouter = (deps: {
     const {
       target,
       selectionKind,
-      hasPersistedReceipt,
       alreadyIssued = false,
       recordEvidence,
       beforeExternalIssue,
@@ -622,15 +637,17 @@ const makeTargetIssueRouter = (deps: {
     });
 
     const authorize = Effect.fnUntraced(function* () {
-      return yield* authorizeDelayedTarget({
-        authSessions,
-        enrollments,
-        managedPolicy,
-        authPolicy,
-        policy,
-        selectionKind,
-        target,
-      });
+      return (
+        (yield* authorizeDelayedTarget({
+          authSessions,
+          enrollments,
+          managedPolicy,
+          authPolicy,
+          policy,
+          selectionKind,
+          target,
+        })) !== null
+      );
     });
 
     if (!(yield* authorize())) {
@@ -700,15 +717,21 @@ const makeTargetIssueRouter = (deps: {
     const fence = target.target.candidate.fence;
     switch (fence.kind) {
       case "provider":
+        return {
+          kind: "outcome",
+          outcome: { state: "unsupported", reason: "provider_unsupported" },
+          source: "acceptance",
+        };
       case "force": {
-        if (Option.isNone(providerIssuerOpt)) {
+        const issue = Option.getOrUndefined(providerIssuerOpt)?.issue;
+        if (issue === undefined) {
           return {
             kind: "outcome",
             outcome: { state: "unsupported", reason: "provider_unsupported" },
             source: "acceptance",
           };
         }
-        return yield* invokeExternal("provider", providerIssuerOpt.value, recordEvidence);
+        return yield* invokeExternal("provider", { issue }, recordEvidence);
       }
       case "remoteDelegate": {
         if (Option.isNone(remoteIssuerOpt)) {
@@ -758,99 +781,11 @@ const makeTargetIssueRouter = (deps: {
         if (result.kind === "outcome") {
           return { kind: "outcome", outcome: result.outcome, source: "evidence" };
         }
-        if (Option.isNone(providerIssuerOpt)) {
-          return {
-            kind: "outcome",
-            outcome: { state: "unsupported", reason: "provider_unsupported" },
-            source: "acceptance",
-          };
-        }
-        if (!(yield* authorize())) {
-          if (alreadyIssued) {
-            return yield* handleAlreadyIssuedSendDenied("provider", false);
-          }
-          return {
-            kind: "outcome",
-            outcome: { state: "refused", reason: "policy_denied" },
-            source: "reconcile",
-          };
-        }
-        if (fence.execution.kind !== "provider") {
-          return {
-            kind: "outcome",
-            outcome: { state: "unsupported", reason: "phase_unsupported" },
-            source: "acceptance",
-          };
-        }
-        const nativeHandle = fence.execution.handle;
-        const commitNativeOutcome = Effect.fnUntraced(function* (
-          outcome: Extract<ThreadTaskOutcomeV1, { readonly state: "confirmed" }>,
-          source: "acceptance" | "evidence",
-        ) {
-          return yield* orchestrator
-            .commitLocalDelegateNativeOutcome({
-              parentThreadId: target.owner.threadId,
-              childThreadId: fence.child.threadId,
-              requestId: target.operationId,
-              ordinal: target.ordinal,
-              taskId: fence.taskId,
-              runId: fence.runId,
-              attemptId: nativeHandle.attemptId,
-              outcome,
-              commitReceiptInTx: (effectiveOutcome) =>
-                hasPersistedReceipt
-                  ? store.recordOutcomeInTransaction({
-                      operationId: target.operationId,
-                      ordinal: target.ordinal,
-                      outcome: effectiveOutcome,
-                      source,
-                    })
-                  : Effect.succeed({
-                      updated: true,
-                      currentOutcome: effectiveOutcome,
-                      changedOps: [],
-                      notifyAvailable: false,
-                    }),
-              ...(hasPersistedReceipt ? { afterCommit: store.notifyOutcomeRecorded } : {}),
-            })
-            .pipe(
-              Effect.mapError((error) => (isThreadTasksError(error) ? error : mapUnavailable())),
-            );
-        });
-        const wrappedEvidence = (evidence: ThreadTaskStopTerminalEvidence) =>
-          evidence.state === "confirmed"
-            ? commitNativeOutcome(evidence, "evidence").pipe(
-                Effect.flatMap((committed) => {
-                  if (committed.kind === "thread_deleted") {
-                    return recordEvidence(evidence);
-                  }
-                  if (!hasPersistedReceipt) {
-                    const fallbackEvidence: ThreadTaskStopTerminalEvidence =
-                      committed.outcome.state === "confirmed" || committed.outcome.state === "ended"
-                        ? committed.outcome
-                        : evidence;
-                    return recordEvidence(fallbackEvidence);
-                  }
-                  return Effect.void;
-                }),
-              )
-            : recordEvidence(evidence);
-        const routed = yield* invokeExternal("provider", providerIssuerOpt.value, wrappedEvidence);
-        if (routed.kind === "outcome" && routed.outcome.state === "confirmed") {
-          const committed = yield* commitNativeOutcome(routed.outcome, "acceptance");
-          if (committed.kind === "committed") {
-            return hasPersistedReceipt
-              ? { kind: "already_committed", outcome: committed.outcome }
-              : {
-                  kind: "outcome",
-                  outcome: committed.outcome,
-                  source: "acceptance",
-                  lane: "provider",
-                };
-          }
-          return routed;
-        }
-        return routed;
+        return {
+          kind: "outcome",
+          outcome: { state: "unsupported", reason: "phase_unsupported" },
+          source: "acceptance",
+        };
       }
       case "queue":
       case "initialStart":
@@ -1001,6 +936,9 @@ export const layer: Layer.Layer<
     const scheduledTasksOpt = yield* Effect.serviceOption(
       ScheduledTaskService.ScheduledTaskService,
     );
+    const actionsGate = Option.getOrUndefined(
+      yield* Effect.serviceOption(ServerEnvironment.ThreadTaskActionsGate),
+    );
     const providerIssuerOpt = yield* Effect.serviceOption(ThreadTaskProviderStopIssuer);
     const remoteIssuerOpt = yield* Effect.serviceOption(ThreadTaskRemoteStopIssuer);
     const policyOpt = yield* Effect.serviceOption(ThreadTasksPolicyService);
@@ -1057,17 +995,22 @@ export const layer: Layer.Layer<
 
     const issue: ThreadTaskStopIssuer["issue"] = Effect.fn("ThreadTaskStopService.issue")(
       function* ({ target, recordEvidence }) {
+        if (target.kind === "tasks" && target.target.candidate.fence.kind === "provider") {
+          return { state: "unsupported", reason: "provider_unsupported" } as const;
+        }
         const storedOp = yield* store.getOperation(target.operationId);
         const storedTarget = Option.isSome(storedOp)
           ? storedOp.value.targets.find((entry) => entry.ordinal === target.ordinal)
           : undefined;
+        if (storedTarget?.targetKind === "provider") {
+          return { state: "unsupported", reason: "provider_unsupported" } as const;
+        }
         const selectionKind = Option.isSome(storedOp)
           ? storedOp.value.operation.selectionKind
           : "row";
         const routed = yield* routeIssue({
           target,
           selectionKind,
-          hasPersistedReceipt: storedTarget !== undefined,
           alreadyIssued: storedTarget !== undefined && storedTarget.issuedAt !== null,
           recordEvidence,
         });
@@ -1160,6 +1103,10 @@ export const layer: Layer.Layer<
                 return yield* new ThreadTasksError({ reason: "request_conflict" });
               }
               return { kind: "short_circuit", receipt: summary };
+            }
+
+            if (actionsGate !== undefined && !(yield* actionsGate.enabled)) {
+              return yield* new ThreadTasksError({ reason: "unsupported" });
             }
 
             // Recheck authority under lock before reading active work.
@@ -1605,14 +1552,76 @@ export const layerWorkerWithOptions = (
         policy: Option.getOrElse(policyOpt, () => DEFAULT_THREAD_TASKS_POLICY),
       });
 
-      const runOnce = Effect.fnUntraced(function* () {
-        const claimedOpt = yield* store.claimNextTarget({ workerId });
-        if (Option.isNone(claimedOpt)) {
-          return false;
+      const exact = Option.getOrUndefined(providerIssuerOpt)?.exact;
+      const settlementOpt = yield* Effect.serviceOption(ExactTaskStopSettlement);
+      const settlement = Option.isSome(settlementOpt)
+        ? settlementOpt.value
+        : yield* makeExactTaskStopSettlement;
+
+      const issueExact = Effect.fn("ThreadTaskStopWorker.issueExact")(function* (
+        claimed: ClaimedThreadTaskStopTarget,
+        job: ExactStopJob,
+      ) {
+        const { target } = claimed;
+        if (!(yield* store.isThreadLive(target.threadId))) {
+          job.finish({ state: "refused", reason: "thread_deleted" });
+          return;
         }
-        const { target, operation } = claimedOpt.value;
-        const operationId = target.operationId;
-        const ordinal = target.ordinal;
+        const claim = exactClaimFromPayload(claimed, job);
+        if (claim === undefined) {
+          job.finish({ state: "failed", reason: "execution_failed", retryable: false });
+          return;
+        }
+        if (exact === undefined) {
+          job.finish({ state: "unsupported", reason: "provider_unsupported" });
+          return;
+        }
+        if (
+          (yield* store.markIssued({
+            operationId: target.operationId,
+            ordinal: target.ordinal,
+            workerId,
+          })) !== "issued"
+        ) {
+          return;
+        }
+        let used = false;
+        yield* exact.issueCommitted({
+          [exactStopClaimTicket]: true,
+          consume: () => {
+            if (used) return undefined;
+            used = true;
+            return claim;
+          },
+        });
+      });
+
+      // Mask claim through handoff so interruption cannot leave a claimed leader without a slot owner.
+      const runOnce = Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const claimedOpt = yield* store
+            .claimNextTarget({ workerId, exact: settlement })
+            .pipe(Effect.ensuring(settlement.start));
+          if (Option.isNone(claimedOpt)) return false;
+          const { target } = claimedOpt.value;
+          if (target.targetKind === "provider") {
+            const job = settlement.claimedJob(target);
+            if (job === undefined) return yield* new ThreadTasksError({ reason: "unavailable" });
+            yield* restore(issueExact(claimedOpt.value, job)).pipe(
+              Effect.ensuring(Effect.sync(() => job.finish())),
+            );
+          } else {
+            yield* restore(issueLegacy(claimedOpt.value));
+          }
+          return true;
+        }),
+      );
+
+      const issueLegacy = Effect.fnUntraced(function* ({
+        target,
+        operation,
+      }: ClaimedThreadTaskStopTarget) {
+        const { operationId, ordinal } = target;
 
         // Recheck thread deletion before issuing any side effect; never retry on deleted thread.
         const live = yield* store.isThreadLive(target.threadId);
@@ -1669,7 +1678,6 @@ export const layerWorkerWithOptions = (
         const routed = yield* routeIssue({
           target: issueTarget,
           selectionKind: operation.selectionKind,
-          hasPersistedReceipt: true,
           alreadyIssued: target.issuedAt !== null,
           recordEvidence,
           beforeExternalIssue: (verifyAuthorized) =>
@@ -1720,9 +1728,9 @@ export const layerWorkerWithOptions = (
 
       return ThreadTaskStopWorker.of({
         awaitWork: store.awaitAvailable,
-        runOnce: runOnce(),
-        nextClaimableAt: store.nextClaimableAt(),
-        hasWorkForDrain: store.hasWorkForDrain(),
+        runOnce,
+        nextClaimableAt: store.nextClaimableAt(settlement),
+        hasWorkForDrain: store.hasWorkForDrain(settlement),
       });
     }),
   );

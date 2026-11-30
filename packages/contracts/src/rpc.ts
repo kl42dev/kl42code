@@ -21,6 +21,11 @@ import {
   ActivePromptSkillError,
   ActivePromptWriteSkillInput,
   ActivePromptWriteSkillResult,
+  GetProjectHarnessPinsInput,
+  ProjectHarnessPinsError,
+  ProjectHarnessPinsView,
+  SetProjectHarnessPinsInput,
+  SetProjectHarnessPinsResult,
 } from "./activePrompts.ts";
 import {
   SkillInventoryError,
@@ -585,6 +590,8 @@ export const WS_METHODS = {
   activePromptsDeleteSkill: "activePrompts.deleteSkill",
   skillsListInventory: SKILLS_S1_WS_METHODS.skillsListInventory,
   skillsReadFile: SKILLS_S1_WS_METHODS.skillsReadFile,
+  activePromptsGetProjectHarnessPins: SKILLS_S1_WS_METHODS.activePromptsGetProjectHarnessPins,
+  activePromptsSetProjectHarnessPins: SKILLS_S1_WS_METHODS.activePromptsSetProjectHarnessPins,
   threadInstructionsRead: "thread.instructions.read",
   threadContextFilesList: "thread.contextFiles.list",
   projectsListEntries: "projects.listEntries",
@@ -1876,6 +1883,18 @@ const WsSkillsReadFileRpc = Rpc.make(WS_METHODS.skillsReadFile, {
   error: Schema.Union([SkillInventoryError, EnvironmentAuthorizationError]),
 });
 
+const WsGetProjectHarnessPinsRpc = Rpc.make(WS_METHODS.activePromptsGetProjectHarnessPins, {
+  payload: GetProjectHarnessPinsInput,
+  success: ProjectHarnessPinsView,
+  error: Schema.Union([ProjectHarnessPinsError, EnvironmentAuthorizationError]),
+});
+
+const WsSetProjectHarnessPinsRpc = Rpc.make(WS_METHODS.activePromptsSetProjectHarnessPins, {
+  payload: SetProjectHarnessPinsInput,
+  success: SetProjectHarnessPinsResult,
+  error: Schema.Union([ProjectHarnessPinsError, EnvironmentAuthorizationError]),
+});
+
 const WsLibraryPreviewExportRpc = Rpc.make(WS_METHODS.libraryPreviewExport, {
   payload: LibraryRpc.LibraryRevisionInput,
   success: LibraryRpc.LibraryInspectionView,
@@ -2947,6 +2966,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsActivePromptsDeleteSkillRpc,
   WsSkillsListInventoryRpc,
   WsSkillsReadFileRpc,
+  WsGetProjectHarnessPinsRpc,
+  WsSetProjectHarnessPinsRpc,
   WsThreadInstructionsReadRpc,
   WsThreadContextFilesListRpc,
   WsProjectsCreateNewRpc,

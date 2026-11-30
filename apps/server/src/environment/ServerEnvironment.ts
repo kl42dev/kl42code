@@ -13,6 +13,8 @@ import * as Layer from "effect/Layer";
 import { supportsPiDurableHost } from "@t3tools/provider-pi-durable/server";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -66,14 +68,40 @@ export class ThreadTaskActionsGate extends Context.Service<
   ThreadTaskActionsGate,
   {
     readonly enabled: Effect.Effect<boolean>;
+    /** The exact issuer checks this value in the same synchronous callback as the offer. */
+    readonly isEnabledSync: () => boolean;
     readonly changes: Stream.Stream<void>;
   }
 >()("t3/environment/ServerEnvironment/ThreadTaskActionsGate") {}
 
-export const layerThreadTaskActionsEnabled = Layer.succeed(ThreadTaskActionsGate, {
-  enabled: Effect.succeed(true),
-  changes: Stream.empty,
-});
+/** The app supplies one gate to the capability, read and write layers; tests can change its value. */
+export const makeThreadTaskActionsGate = Effect.fn("ServerEnvironment.makeThreadTaskActionsGate")(
+  function* (initial: boolean) {
+    const enabled = yield* Ref.make(initial);
+    const changes = yield* PubSub.sliding<void>(1);
+    return {
+      enabled: Ref.get(enabled),
+      isEnabledSync: () => Ref.getUnsafe(enabled),
+      changes: Stream.fromPubSub(changes),
+      setEnabled: (value: boolean) =>
+        Ref.getAndSet(enabled, value).pipe(
+          Effect.flatMap((previous) =>
+            previous !== value
+              ? PubSub.publish(changes, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+          Effect.uninterruptible,
+        ),
+    } satisfies ThreadTaskActionsGate["Service"] & {
+      readonly setEnabled: (value: boolean) => Effect.Effect<void>;
+    };
+  },
+);
+
+export const layerThreadTaskActionsEnabled = Layer.effect(
+  ThreadTaskActionsGate,
+  makeThreadTaskActionsGate(true),
+);
 
 function platformOs(platform: NodeJS.Platform): ExecutionEnvironmentDescriptor["platform"]["os"] {
   switch (platform) {
@@ -280,6 +308,7 @@ export const make = Effect.gen(function* () {
       activePromptsManage: true,
       activePromptsCatalog: true,
       skillInventory: true,
+      projectDriverPromptPins: true,
       threadInstructionsRead: true,
       threadContextFilesList: true,
       threadAutoSettlementScope: true,

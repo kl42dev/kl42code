@@ -464,6 +464,10 @@ function makeMutableServerSettingsService(
           return next;
         }),
       updateGatewayPreset: () => Effect.die("Unexpected gateway mutation"),
+      getProjectHarnessPins: () => Effect.die("Unexpected project harness pins read"),
+      setProjectHarnessPins: () => Effect.die("Unexpected project harness pins write"),
+      sweepDeletedProjectSettingsOverrides: () =>
+        Effect.die("Unexpected deleted project override sweep"),
       withSettingsSnapshot: (use) => Ref.get(settingsRef).pipe(Effect.flatMap(use)),
       get streamChanges() {
         return Stream.fromPubSub(changes);

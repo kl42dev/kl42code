@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -122,6 +123,7 @@ const layerTest = (
           findThreadToolsContext: overrides.findThread ?? (() => Effect.succeed(context)),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          ...noExactWork,
           peekThreadToolsAttachment: overrides.peekAttachment ?? (() => Effect.undefined),
         }),
         Layer.mock(ProviderRegistry.ProviderRegistry)({

@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointId,
@@ -119,6 +120,7 @@ function layerExecutorFor(input: {
     Layer.succeed(
       ProviderSessionManager.ProviderSessionManagerV2,
       ProviderSessionManager.ProviderSessionManagerV2.of({
+        ...noExactWork,
         peekThreadToolsAttachment: () => Effect.undefined,
         readInstructionSessionContext: () => Effect.die("Unexpected instruction session read"),
         shutdown: Effect.void,

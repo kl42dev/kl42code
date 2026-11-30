@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import { assert, it } from "@effect/vitest";
 import {
   EventId,
@@ -280,6 +281,7 @@ it.effect.each(storageCases)(
 
       const calls: string[] = [];
       const layerSessions = Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+        ...noExactWork,
         get: () =>
           Effect.succeedSome({
             interruptTurn: () =>

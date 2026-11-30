@@ -13,6 +13,7 @@ import {
   globalIdleCompaction,
   type ManagedPolicyDocument,
   ModelSelection,
+  ProjectHarnessPinsError,
   ProjectId,
   ProjectScript,
   type OrchestrationV2ThreadStreamItem,
@@ -24,12 +25,15 @@ import {
   ServerSettings,
   ServerSettingsError,
   ServerSettingsPatch,
+  SetProjectHarnessPinsInput,
+  SetProjectHarnessPinsResult,
   ThreadId,
   UsageLimitSourceId,
   type SimlockDeviceHostConfig,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
+import skillsPins from "../../../packages/contracts/src/__fixtures__/skillsS1Pins.json" with { type: "json" };
 import skillsSettings from "../../../packages/contracts/src/__fixtures__/skillsS1Settings.json" with { type: "json" };
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -55,6 +59,7 @@ import { idleThreadProjection, liveThreadShell } from "./mcp/McpToolAccess.testk
 import { streamThreadWithContextPolicy } from "./orchestration-v2/ThreadContextPolicyStream.ts";
 import { sourceControlHostSecretName } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as ServerConfig from "./config.ts";
+import { scratchFolderRoot } from "./project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -70,12 +75,15 @@ import { nativeHome } from "../../../packages/provider-pi-durable/src/testkit/na
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 const decodeServerSettingsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings));
 const decodeServerSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
+const decodeSetProjectHarnessPinsInput = Schema.decodeUnknownEffect(SetProjectHarnessPinsInput);
+const decodeSetProjectHarnessPinsResult = Schema.decodeUnknownEffect(SetProjectHarnessPinsResult);
 const encodeServerSettingsJson = Schema.encodeEffect(Schema.fromJsonString(ServerSettings));
 const encodeServerSettingsError = Schema.encodeEffect(Schema.fromJsonString(ServerSettingsError));
 
 const recordContextProject = Effect.fn("ServerSettingsTest.recordContextProject")(function* (
   projectId: ProjectId,
   deletedAt: string | null = null,
+  workspaceRoot = `/projects/${projectId}`,
 ) {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`
@@ -83,7 +91,7 @@ const recordContextProject = Effect.fn("ServerSettingsTest.recordContextProject"
       project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at
     )
     VALUES (
-      ${projectId}, 'Project', ${`/projects/${projectId}`}, '[]',
+      ${projectId}, 'Project', ${workspaceRoot}, '[]',
       '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ${deletedAt}
     )
   `;
@@ -963,6 +971,492 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           skillsSettings.expectedAfterReset,
         );
       }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "reads, writes, clears and paginates project harness pins with CAS, default instances, scratch and retired guards",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const projectId = ProjectId.make("project-a");
+        const deletedId = ProjectId.make("project-deleted");
+        const scratchId = ProjectId.make("project-scratch");
+        yield* recordContextProject(projectId);
+        yield* recordContextProject(deletedId, "2026-01-02T00:00:00.000Z");
+        yield* recordContextProject(scratchId, null, `${scratchFolderRoot(config.baseDir, path)}/`);
+
+        // Missing, deleted and scratch projects share project-unavailable on read and write.
+        for (const unavailable of [ProjectId.make("project-missing"), deletedId, scratchId]) {
+          assert.deepEqual(
+            yield* service.getProjectHarnessPins({ projectId: unavailable }).pipe(Effect.flip),
+            new ProjectHarnessPinsError({ reason: "project-unavailable", lockedByPolicy: null }),
+          );
+          assert.deepEqual(
+            yield* service
+              .setProjectHarnessPins(
+                yield* decodeSetProjectHarnessPinsInput({
+                  ...skillsPins.add,
+                  projectId: unavailable,
+                }),
+              )
+              .pipe(Effect.flip),
+            new ProjectHarnessPinsError({ reason: "project-unavailable", lockedByPolicy: null }),
+          );
+        }
+
+        // Fresh default settings: codex and claudeAgent are eligible without persisted rows; omlx and devReplay are not.
+        yield* service.updateSettings({ activePromptsEnabled: true });
+        assert.deepEqual(yield* service.getProjectHarnessPins({ projectId }), {
+          projectId,
+          entries: [],
+          nextDriver: null,
+          lockedByPolicy: null,
+        });
+        assert.deepEqual(
+          yield* service.setProjectHarnessPins(
+            yield* decodeSetProjectHarnessPinsInput(skillsPins.add),
+          ),
+          {
+            projectId,
+            driver: ProviderDriverKind.make("codex"),
+            configuredOverride: ["review"],
+            effectiveOverride: ["review"],
+          },
+        );
+        assert.deepEqual(
+          yield* service.setProjectHarnessPins({
+            projectId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            skillNames: ["Review", "review", "Review"],
+            expectedOverride: null,
+          }),
+          {
+            projectId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            configuredOverride: ["Review", "review", "Review"],
+            effectiveOverride: ["Review", "review", "Review"],
+          },
+        );
+        for (const unsupported of ["omlx", "devReplay", "acpRegistry", "retired-harness"]) {
+          assert.deepEqual(
+            yield* service
+              .setProjectHarnessPins({
+                projectId,
+                driver: ProviderDriverKind.make(unsupported),
+                skillNames: ["review"],
+                expectedOverride: null,
+              })
+              .pipe(Effect.flip),
+            new ProjectHarnessPinsError({ reason: "unsupported-driver", lockedByPolicy: null }),
+          );
+        }
+
+        // Enabling omlx for this project admits omlx independently of claudeAgent.
+        yield* service.updateSettings({
+          projectSettingsOverrides: {
+            [projectId]: {
+              providerInstances: { [ProviderInstanceId.make("omlx")]: { enabled: true } },
+            },
+          },
+        });
+        assert.deepEqual(
+          yield* service.setProjectHarnessPins({
+            projectId,
+            driver: ProviderDriverKind.make("omlx"),
+            skillNames: ["local-only"],
+            expectedOverride: null,
+          }),
+          {
+            projectId,
+            driver: ProviderDriverKind.make("omlx"),
+            configuredOverride: ["local-only"],
+            effectiveOverride: ["local-only"],
+          },
+        );
+
+        // An explicit row at defaultInstanceIdForDriver(codex) configured for claudeAgent wins over implicit codex.
+        yield* service.updateProviderInstance({
+          operation: "upsert",
+          instanceId: ProviderInstanceId.make("codex"),
+          instance: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+        });
+        assert.deepEqual(
+          yield* service
+            .setProjectHarnessPins({
+              projectId,
+              driver: ProviderDriverKind.make("codex"),
+              skillNames: ["review"],
+              expectedOverride: ["review"],
+            })
+            .pipe(Effect.flip),
+          new ProjectHarnessPinsError({ reason: "unsupported-driver", lockedByPolicy: null }),
+        );
+        yield* service.updateProviderInstance({
+          operation: "remove",
+          instanceId: ProviderInstanceId.make("codex"),
+        });
+
+        // Stale CAS rejects wrong value, wrong case, wrong order and missing duplicates.
+        for (const stale of [null, [], ["Review"], ["review", "Review", "Review"]]) {
+          assert.deepEqual(
+            yield* service
+              .setProjectHarnessPins({
+                projectId,
+                driver: ProviderDriverKind.make("claudeAgent"),
+                skillNames: ["review"],
+                expectedOverride: stale,
+              })
+              .pipe(Effect.flip),
+            new ProjectHarnessPinsError({ reason: "conflict", lockedByPolicy: null }),
+          );
+        }
+
+        // Explicit off and Reset using the frozen WP0 fixtures.
+        assert.deepEqual(
+          yield* service.setProjectHarnessPins(
+            yield* decodeSetProjectHarnessPinsInput(skillsPins.explicitOff),
+          ),
+          yield* decodeSetProjectHarnessPinsResult(skillsPins.written),
+        );
+        assert.deepEqual(
+          yield* service.setProjectHarnessPins(
+            yield* decodeSetProjectHarnessPinsInput(skillsPins.reset),
+          ),
+          yield* decodeSetProjectHarnessPinsResult(skillsPins.cleared),
+        );
+
+        // Malformed wire input fails schema decode.
+        assert.isTrue(
+          (yield* decodeSetProjectHarnessPinsInput({
+            ...skillsPins.add,
+            skillNames: [" "],
+          }).pipe(Effect.exit))._tag === "Failure",
+        );
+
+        // 35 drivers paginate at 32 in case-sensitive ASCII order; retired drivers can always be cleared under CAS.
+        const rawDrivers: Record<string, ReadonlyArray<string>> = {
+          B_retired: ["upper-first"],
+          a_retired: [],
+        };
+        for (let index = 0; index < 33; index++) {
+          rawDrivers[`driver_${String(index).padStart(2, "0")}`] = [`skill-${index}`];
+        }
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            activePromptsEnabled: true,
+            projectSettingsFolded: true,
+            projectSettingsOverrides: {
+              [projectId]: { activePromptSkillsByDriver: rawDrivers },
+            },
+          }),
+        );
+        const page1 = yield* service.getProjectHarnessPins({ projectId });
+        assert.lengthOf(page1.entries, 32);
+        assert.equal(page1.entries[0]?.driver, "B_retired");
+        assert.equal(page1.entries[1]?.driver, "a_retired");
+        assert.deepEqual(page1.entries[1]?.skillNames, []);
+        assert.equal(page1.nextDriver, page1.entries[31]?.driver);
+        const page2 = yield* service.getProjectHarnessPins({
+          projectId,
+          afterDriver: page1.nextDriver!,
+        });
+        assert.lengthOf(page2.entries, 3);
+        assert.isNull(page2.nextDriver);
+
+        assert.deepEqual(
+          yield* service.setProjectHarnessPins({
+            projectId,
+            driver: ProviderDriverKind.make("B_retired"),
+            skillNames: null,
+            expectedOverride: ["upper-first"],
+          }),
+          {
+            projectId,
+            driver: ProviderDriverKind.make("B_retired"),
+            configuredOverride: null,
+            effectiveOverride: null,
+          },
+        );
+
+        // Clearing the final driver removes activePromptSkillsByDriver and prunes an empty project entry on disk.
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            activePromptsEnabled: true,
+            projectSettingsFolded: true,
+            projectSettingsOverrides: {
+              [projectId]: { activePromptSkillsByDriver: { a_retired: [] } },
+            },
+          }),
+        );
+        yield* service.setProjectHarnessPins({
+          projectId,
+          driver: ProviderDriverKind.make("a_retired"),
+          skillNames: null,
+          expectedOverride: [],
+        });
+        const onDisk = JSON.parse(yield* fs.readFileString(config.settingsPath)) as Record<
+          string,
+          unknown
+        >;
+        assert.isUndefined(onDisk.projectSettingsOverrides);
+
+        // Corrupt settings.json maps to settings-unavailable without leaking paths.
+        yield* fs.writeFileString(config.settingsPath, "{ broken json");
+        const corruptRead = yield* service.getProjectHarnessPins({ projectId }).pipe(Effect.flip);
+        assert.deepEqual(
+          corruptRead,
+          new ProjectHarnessPinsError({ reason: "settings-unavailable", lockedByPolicy: null }),
+        );
+        assert.notInclude(corruptRead.message, config.settingsPath);
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("enforces paused subsequence rules while allowing explicit off and reset", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const projectId = ProjectId.make("project-paused");
+      const codex = ProviderDriverKind.make("codex");
+      yield* recordContextProject(projectId);
+      yield* service.updateSettings({
+        activePromptsEnabled: false,
+        defaultActivePromptSkills: ["env-a", "env-b", "env-c"],
+      });
+
+      // Adding a new name, reordering, or duplicating beyond inherited baseline returns paused-add.
+      for (const proposed of [
+        ["env-a", "new-skill"],
+        ["env-b", "env-a"],
+        ["env-a", "env-a"],
+      ]) {
+        assert.deepEqual(
+          yield* service
+            .setProjectHarnessPins({
+              projectId,
+              driver: codex,
+              skillNames: proposed,
+              expectedOverride: null,
+            })
+            .pipe(Effect.flip),
+          new ProjectHarnessPinsError({ reason: "paused-add", lockedByPolicy: null }),
+        );
+      }
+
+      // Cloning solely to remove a name succeeds with effectiveOverride: null while paused.
+      assert.deepEqual(
+        yield* service.setProjectHarnessPins({
+          projectId,
+          driver: codex,
+          skillNames: ["env-a", "env-c"],
+          expectedOverride: null,
+        }),
+        {
+          projectId,
+          driver: codex,
+          configuredOverride: ["env-a", "env-c"],
+          effectiveOverride: null,
+        },
+      );
+
+      // Introducing an inherited name that was removed from the saved driver override is now paused-add.
+      assert.deepEqual(
+        yield* service
+          .setProjectHarnessPins({
+            projectId,
+            driver: codex,
+            skillNames: ["env-a", "env-b", "env-c"],
+            expectedOverride: ["env-a", "env-c"],
+          })
+          .pipe(Effect.flip),
+        new ProjectHarnessPinsError({ reason: "paused-add", lockedByPolicy: null }),
+      );
+
+      // Explicit off and Reset both work while paused.
+      assert.deepEqual(
+        yield* service.setProjectHarnessPins({
+          projectId,
+          driver: codex,
+          skillNames: [],
+          expectedOverride: ["env-a", "env-c"],
+        }),
+        { projectId, driver: codex, configuredOverride: [], effectiveOverride: null },
+      );
+      assert.deepEqual(
+        yield* service.setProjectHarnessPins({
+          projectId,
+          driver: codex,
+          skillNames: null,
+          expectedOverride: [],
+        }),
+        { projectId, driver: codex, configuredOverride: null, effectiveOverride: null },
+      );
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "enforces managed policy locks, scoped CAS clears and lock-hidden orphan sweeps on persisted settings",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const liveId = ProjectId.make("project-a");
+        const deletedId = ProjectId.make("project-locked-deleted");
+        const missingId = ProjectId.make("project-locked-missing");
+        const codex = ProviderDriverKind.make("codex");
+        const omlx = ProviderDriverKind.make("omlx");
+        yield* recordContextProject(liveId);
+        yield* recordContextProject(deletedId, "2026-01-02T00:00:00.000Z");
+
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            activePromptsEnabled: true,
+            projectSettingsFolded: true,
+            projectSettingsOverrides: {
+              [liveId]: {
+                defaultActivePromptSkills: ["user-project"],
+                activePromptSkillsByDriver: { [codex]: ["review"], [omlx]: [] },
+              },
+              [deletedId]: {
+                worktreeCleanup: { mode: "off" },
+                activePromptSkillsByDriver: { [codex]: ["deleted-pin"] },
+              },
+              [missingId]: {
+                activePromptSkillsByDriver: { [codex]: ["orphan-pin"] },
+              },
+            },
+          }),
+        );
+
+        // Effective settings hide the driver map, while scoped Get still surfaces raw entries and the lock.
+        const effective = yield* service.getSettings;
+        assert.isUndefined(effective.projectSettingsOverrides[liveId]?.activePromptSkillsByDriver);
+        assert.isUndefined(effective.projectSettingsOverrides[missingId]);
+        assert.deepEqual(yield* service.getProjectHarnessPins({ projectId: liveId }), {
+          projectId: liveId,
+          entries: [
+            { driver: codex, skillNames: ["review"] },
+            { driver: omlx, skillNames: [] },
+          ],
+          nextDriver: null,
+          lockedByPolicy: { path: "defaultActivePromptSkills", organization: "Example" },
+        });
+
+        // Any non-null write under the lock, including a same-value resend, returns policy-locked.
+        assert.deepEqual(
+          yield* service
+            .setProjectHarnessPins({
+              projectId: liveId,
+              driver: codex,
+              skillNames: ["review"],
+              expectedOverride: ["review"],
+            })
+            .pipe(Effect.flip),
+          new ProjectHarnessPinsError({
+            reason: "policy-locked",
+            lockedByPolicy: { path: "defaultActivePromptSkills", organization: "Example" },
+          }),
+        );
+
+        // Exact CAS clear removes only that stored driver key and survives lock restoration.
+        assert.deepEqual(
+          yield* service.setProjectHarnessPins({
+            projectId: liveId,
+            driver: codex,
+            skillNames: null,
+            expectedOverride: ["review"],
+          }),
+          { projectId: liveId, driver: codex, configuredOverride: null, effectiveOverride: null },
+        );
+        const afterClear = yield* service.getProjectHarnessPins({ projectId: liveId });
+        assert.deepEqual(afterClear.entries, [{ driver: omlx, skillNames: [] }]);
+
+        // Stored sweep removes lock-hidden orphaned and deleted driver maps while keeping live pins and deleted worktreeCleanup.
+        yield* service.sweepDeletedProjectSettingsOverrides();
+        // Idempotent retry leaves state unchanged.
+        yield* service.sweepDeletedProjectSettingsOverrides();
+        const persisted = yield* decodeServerSettingsJson(
+          yield* fs.readFileString(config.settingsPath),
+        );
+        assert.deepEqual(persisted.projectSettingsOverrides, {
+          [liveId]: {
+            defaultActivePromptSkills: ["user-project"],
+            activePromptSkillsByDriver: { [omlx]: [] },
+          },
+          [deletedId]: {
+            worktreeCleanup: { mode: "off" },
+            providerInstances: {},
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          layerServerSettings({
+            schemaVersion: 1,
+            organization: "Example",
+            settings: { defaultActivePromptSkills: { value: ["corp"], locked: true } },
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "admits piDurable project harness pins only when the host/dev gate and an instance allow it",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project-pi-durable");
+        const piDurable = ProviderDriverKind.make("piDurable");
+        const instanceId = ProviderInstanceId.make("piDurable_local");
+
+        // Without devEnablePiDurable, piDurable writes are refused.
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          yield* recordContextProject(projectId);
+          assert.deepEqual(
+            yield* service
+              .setProjectHarnessPins({
+                projectId,
+                driver: piDurable,
+                skillNames: ["pref"],
+                expectedOverride: null,
+              })
+              .pipe(Effect.flip),
+            new ProjectHarnessPinsError({ reason: "unsupported-driver", lockedByPolicy: null }),
+          );
+        }).pipe(Effect.provide(layerServerSettings(undefined, false)));
+
+        if (!hostSupported) return;
+
+        // With devEnablePiDurable on a supported host, an enabled instance admits preference storage.
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsModule.ServerSettingsService;
+          yield* recordContextProject(projectId);
+          yield* service.updateSettings({ activePromptsEnabled: true });
+          yield* service.updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver: piDurable, enabled: true },
+          });
+          assert.deepEqual(
+            yield* service.setProjectHarnessPins({
+              projectId,
+              driver: piDurable,
+              skillNames: ["pref"],
+              expectedOverride: null,
+            }),
+            {
+              projectId,
+              driver: piDurable,
+              configuredOverride: ["pref"],
+              effectiveOverride: ["pref"],
+            },
+          );
+        }).pipe(Effect.provide(layerServerSettings(undefined, true)));
+      }),
   );
 
   it.effect.each([

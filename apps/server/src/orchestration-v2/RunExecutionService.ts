@@ -2465,6 +2465,7 @@ export const layer: Layer.Layer<
         const activePromptsText = yield* activePrompts.forTurn({
           appThread: input.appThread,
           instanceId: input.modelSelection.instanceId,
+          driver: input.session.driver,
           cwd: input.runtimePolicy.cwd ?? null,
           // As the Claude adapter decides whether to resume; a fork carries its source's history.
           conversationHasEarlierTurns:

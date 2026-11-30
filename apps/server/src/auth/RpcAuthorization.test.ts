@@ -1786,3 +1786,156 @@ describe("Skills S1 inventory RPC authorization", () => {
       }).pipe(Effect.scoped),
   );
 });
+
+describe("project harness pin RPC authorization and Team Host exclusion", () => {
+  const getMethod = WS_METHODS.activePromptsGetProjectHarnessPins;
+  const setMethod = WS_METHODS.activePromptsSetProjectHarnessPins;
+
+  it.effect(
+    "requires settings:write for both project harness pin RPCs and denies Team Host profiles",
+    () =>
+      Effect.gen(function* () {
+        const group = WsRpcGroup.omit(
+          ...[...WsRpcGroup.requests.keys()].filter(
+            (
+              tag,
+            ): tag is Exclude<
+              keyof typeof RPC_REQUIRED_SCOPES,
+              typeof getMethod | typeof setMethod
+            > => tag !== getMethod && tag !== setMethod,
+          ),
+        );
+        let calls = 0;
+        const projectId = ProjectId.make("project-a");
+        const driver = ProviderDriverKind.make("codex");
+        const handlers = Layer.mergeAll(
+          group.toLayerHandler(getMethod, () =>
+            Effect.sync(() => {
+              calls++;
+              return {
+                projectId,
+                entries: [{ driver, skillNames: ["review"] }],
+                nextDriver: null,
+                lockedByPolicy: null,
+              };
+            }),
+          ),
+          group.toLayerHandler(setMethod, () =>
+            Effect.sync(() => {
+              calls++;
+              return {
+                projectId,
+                driver,
+                configuredOverride: ["review"],
+                effectiveOverride: ["review"],
+              };
+            }),
+          ),
+        );
+        const makeClient = (
+          scopes: ReadonlyArray<
+            | typeof AuthSettingsWriteScope
+            | typeof AuthOrchestrationReadScope
+            | typeof AuthOrchestrationOperateScope
+            | typeof AuthFilesystemReadScope
+            | typeof AuthFilesystemWriteScope
+          >,
+          profile?: "viewer" | "trusted-operator",
+        ) =>
+          RpcTest.makeClient(group).pipe(
+            Effect.provide(
+              Layer.merge(
+                handlers,
+                RpcAuthorization.layer(
+                  scopes,
+                  undefined,
+                  profile === undefined ? undefined : { profile, isActive: Effect.succeed(true) },
+                ),
+              ),
+            ),
+          );
+
+        const getInput = { projectId };
+        const setInput = {
+          projectId,
+          driver,
+          skillNames: ["review"],
+          expectedOverride: null,
+        };
+
+        // Ordinary client lacking settings:write is refused on both get and set.
+        const withoutSettingsWrite = yield* makeClient([
+          AuthOrchestrationReadScope,
+          AuthOrchestrationOperateScope,
+          AuthFilesystemReadScope,
+          AuthFilesystemWriteScope,
+        ]);
+        expect(yield* withoutSettingsWrite[getMethod](getInput).pipe(Effect.flip)).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthSettingsWriteScope,
+        });
+        expect(yield* withoutSettingsWrite[setMethod](setInput).pipe(Effect.flip)).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthSettingsWriteScope,
+        });
+
+        // Team Host viewer and trusted-operator are denied even if given settings:write.
+        for (const profile of ["viewer", "trusted-operator"] as const) {
+          const teamHostClient = yield* makeClient(
+            [...TEAM_HOST_PERMISSIONS[profile], AuthSettingsWriteScope],
+            profile,
+          );
+          expect(yield* teamHostClient[getMethod](getInput).pipe(Effect.flip)).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+            requiredPermission: AuthSettingsWriteScope,
+          });
+          expect(yield* teamHostClient[setMethod](setInput).pipe(Effect.flip)).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+            requiredPermission: AuthSettingsWriteScope,
+          });
+        }
+        expect(calls).toBe(0);
+
+        // Ordinary client with settings:write is admitted for both methods.
+        const settingsWriter = yield* makeClient([AuthSettingsWriteScope]);
+        expect(yield* settingsWriter[getMethod](getInput)).toMatchObject({ projectId });
+        expect(yield* settingsWriter[setMethod](setInput)).toMatchObject({ projectId, driver });
+        expect(calls).toBe(2);
+      }).pipe(Effect.scoped),
+  );
+
+  it("omits projectDriverPromptPins from Team Host viewer and trusted-operator descriptors", () => {
+    const baseEnvironment = {
+      environmentId: EnvironmentId.make("env-team-host-pins"),
+      label: "Host",
+      platform: { os: "darwin" as const, arch: "arm64" as const },
+      serverVersion: "0.0.1",
+      capabilities: {
+        repositoryIdentity: true,
+        activePromptsCatalog: true,
+        projectDriverPromptPins: true,
+      },
+    };
+    const auth = {
+      policy: "remote-reachable" as const,
+      bootstrapMethods: [] as const,
+      sessionMethods: [] as const,
+      sessionCookieName: "t3_session",
+    };
+    const viewerConfig = teamHostServerConfig({
+      environment: baseEnvironment,
+      auth,
+      serverTime: "2026-11-30T00:00:00.000Z",
+      profile: "viewer",
+    });
+    const operatorConfig = teamHostServerConfig({
+      environment: baseEnvironment,
+      auth,
+      serverTime: "2026-11-30T00:00:00.000Z",
+      profile: "trusted-operator",
+      operator: { settings: DEFAULT_SERVER_SETTINGS, providers: [] },
+    });
+    expect(viewerConfig.environment.capabilities.projectDriverPromptPins).toBeUndefined();
+    expect(operatorConfig.environment.capabilities.projectDriverPromptPins).toBeUndefined();
+  });
+});

@@ -1,3 +1,4 @@
+import { noExactWork } from "./orchestration-v2/testkit/ProviderSessionManagerFixtures.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import { DEFAULT_SERVER_SETTINGS, EnvironmentId, ProjectId } from "@t3tools/contracts";
@@ -117,7 +118,10 @@ it.effect("parks automatic pull until activation without delaying command readin
         reconcile: () => Effect.succeed(recovery),
       }),
       Layer.mock(Orchestrator.OrchestratorV2)({ recoverDelegatedTasks: Effect.void }),
-      Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ shutdown: Effect.void }),
+      Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+        ...noExactWork,
+        shutdown: Effect.void,
+      }),
       Layer.mock(PiDurableHostLifecycle.PiDurableHostLifecycle)({ shutdown: () => Effect.void }),
       Layer.mock(ShutdownIntent)({ read: Effect.succeed("detach") }),
       Layer.mock(AgentAwarenessRelay.AgentAwarenessRelay)({ start: () => Effect.void }),

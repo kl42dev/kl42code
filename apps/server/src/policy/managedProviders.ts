@@ -92,6 +92,10 @@ const KNOWN_DRIVERS: ReadonlyMap<ProviderDriverKind, KnownDriver> = new Map([
 export const knownDriverLabels = () =>
   Array.from(KNOWN_DRIVERS, ([driver, { label }]) => ({ driver, label }));
 
+/** Whether a known driver has an implicit default instance without a persisted settings row. */
+export const knownDriverHasDefaultInstance = (driver: ProviderDriverKind): boolean =>
+  KNOWN_DRIVERS.get(driver)?.hasDefaultInstance === true;
+
 const PINNED_CONFIG_FIELDS = ["binaryPath", "launchArgs"] as const;
 type PinnedConfigField = (typeof PINNED_CONFIG_FIELDS)[number];
 

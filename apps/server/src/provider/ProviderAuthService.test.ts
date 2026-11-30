@@ -1,3 +1,4 @@
+import { noExactWork } from "../orchestration-v2/testkit/ProviderSessionManagerFixtures.ts";
 import { assert, describe, it } from "@effect/vitest";
 import {
   ProviderDriverKind,
@@ -275,6 +276,7 @@ const makeHarness = Effect.fn("ProviderAuthService.test.makeHarness")(function* 
             }),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          ...noExactWork,
           release: ({ providerSessionId, reason }) =>
             Effect.gen(function* () {
               assert.isTrue(gateClosed);
@@ -373,7 +375,7 @@ const makeSubscriptionHarness = Effect.fn("ProviderAuthService.test.makeSubscrip
               }),
           }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
-          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)(noExactWork),
         ),
       ),
     );

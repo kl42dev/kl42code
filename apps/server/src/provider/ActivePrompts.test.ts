@@ -58,6 +58,7 @@ import {
   upsertProviderWorkspaceSnapshot,
 } from "./ProviderRegistry.ts";
 import { ProjectService } from "../project/ProjectService.ts";
+import { makeManagedSettings } from "../policy/managedSettings.ts";
 
 vi.mock("node:fs/promises", { spy: true });
 
@@ -4505,6 +4506,473 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
             });
             assert.isUndefined(refused);
           }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+});
+
+it.layer(NodeServices.layer)("ActivePrompts project harness pins and admitted driver", (it) => {
+  const projectId = ProjectId.make("project:harness-pins");
+  const driverPins = (
+    entries: Readonly<Record<string, ReadonlyArray<string>>>,
+  ): Readonly<Record<ProviderDriverKind, ReadonlyArray<string>>> =>
+    Object.fromEntries(
+      Object.entries(entries).map(([driver, skills]) => [ProviderDriverKind.make(driver), skills]),
+    );
+
+  const makeDriverProvider = (input: {
+    readonly instanceId: ProviderInstanceId;
+    readonly driver: ProviderDriverKind;
+    readonly skills: ReadonlyArray<ServerProviderSkill>;
+    readonly cwd: string;
+  }): ServerProvider => ({
+    instanceId: input.instanceId,
+    driver: input.driver,
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-11-17T00:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+    workspaceSnapshots: [
+      {
+        cwd: input.cwd,
+        checkedAt: "2026-11-17T00:00:00.000Z",
+        slashCommands: [],
+        skills: [...input.skills],
+      },
+    ],
+  });
+
+  it.effect(
+    "resolves thread > driver > project > environment precedence, separates Claude and oMLX, and skips driver pins when binding is absent",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-pins-" });
+        const envSkill = yield* writeSkill(root, "env-skill", "Environment rule.");
+        const projectSkill = yield* writeSkill(root, "project-skill", "Project rule.");
+        const claudeSkill = yield* writeSkill(root, "claude-skill", "Claude rule.");
+        const omlxSkill = yield* writeSkill(root, "omlx-skill", "oMLX rule.");
+        const threadSkill = yield* writeSkill(root, "thread-skill", "Thread rule.");
+        const skills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "env-skill", path: envSkill.file, enabled: true },
+          { name: "project-skill", path: projectSkill.file, enabled: true },
+          { name: "claude-skill", path: claudeSkill.file, enabled: true },
+          { name: "omlx-skill", path: omlxSkill.file, enabled: true },
+          { name: "thread-skill", path: threadSkill.file, enabled: true },
+        ];
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const omlxInstanceId = ProviderInstanceId.make("omlx");
+        const providers = [
+          makeDriverProvider({
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            skills,
+            cwd: root,
+          }),
+          makeDriverProvider({
+            instanceId: omlxInstanceId,
+            driver: ProviderDriverKind.make("omlx"),
+            skills,
+            cwd: root,
+          }),
+        ];
+        const settingsLayer = ServerSettings.layerTest({
+          activePromptsEnabled: true,
+          defaultActivePromptSkills: ["env-skill"],
+          projectSettingsOverrides: {
+            [projectId]: {
+              defaultActivePromptSkills: ["project-skill"],
+              activePromptSkillsByDriver: driverPins({
+                claudeAgent: ["claude-skill"],
+                omlx: ["omlx-skill"],
+              }),
+            },
+          },
+        });
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              settingsLayer,
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+                refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: (id) =>
+                  Effect.succeed({
+                    id,
+                    projectId,
+                    worktreePath: null,
+                    activePromptSkills: undefined,
+                    activePromptsReset: false,
+                  } as unknown as OrchestrationV2AppThread),
+              }),
+              Layer.mock(ProjectStore.ProjectStoreV2)({
+                get: () =>
+                  Effect.succeed(
+                    Option.some({
+                      id: projectId,
+                      workspaceRoot: root,
+                    }) as never,
+                  ),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+
+          // Distinct driver overrides for Claude and oMLX on the same project.
+          const claudeBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(claudeBlock!, "Claude rule.");
+          assert.notInclude(claudeBlock!, "oMLX rule.");
+          assert.notInclude(claudeBlock!, "Project rule.");
+
+          const omlxBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: omlxInstanceId,
+            driver: ProviderDriverKind.make("omlx"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(omlxBlock!, "oMLX rule.");
+          assert.notInclude(omlxBlock!, "Claude rule.");
+
+          // Thread override outranks driver override.
+          const threadBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId, activePromptSkills: ["thread-skill"] },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(threadBlock!, "Thread rule.");
+          assert.notInclude(threadBlock!, "Claude rule.");
+
+          // Absent driver skips driver-specific inheritance and falls back to project default.
+          const unboundBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(unboundBlock!, "Project rule.");
+          assert.notInclude(unboundBlock!, "Claude rule.");
+
+          // Driver without an override falls back to project default.
+          const codexBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("codex"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(codexBlock!, "Project rule.");
+
+          // Pull path mirrors the same driver vs absent-driver inheritance.
+          const pullClaude = yield* service.forThread({
+            threadId,
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+          });
+          assert.deepEqual(pullClaude, ["claude-skill"]);
+
+          const pullUnbound = yield* service.forThread({
+            threadId,
+            instanceId: claudeInstanceId,
+          });
+          assert.deepEqual(pullUnbound, ["project-skill"]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "revokes on paused driver override and explicit empty driver override (C-8), and suppresses driver pins under policy lock",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-c8-" });
+        const review = yield* writeSkill(root, "review", "Review rule.");
+        const policySkill = yield* writeSkill(root, "policy-skill", "Policy rule.");
+        const skills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "review", path: review.file, enabled: true },
+          { name: "policy-skill", path: policySkill.file, enabled: true },
+        ];
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const providers = [
+          makeDriverProvider({
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            skills,
+            cwd: root,
+          }),
+        ];
+
+        const runWithSettings = (
+          settingsOverrides: Parameters<typeof ServerSettings.layerTest>[0],
+        ) =>
+          ActivePrompts.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest(settingsOverrides),
+                Layer.mock(ProviderRegistry)({
+                  getProviders: Effect.succeed(providers),
+                  refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+                }),
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThread: (id) =>
+                    Effect.succeed({
+                      id,
+                      projectId,
+                      worktreePath: null,
+                      activePromptSkills: undefined,
+                      activePromptsReset: false,
+                    } as unknown as OrchestrationV2AppThread),
+                }),
+                Layer.mock(ProjectStore.ProjectStoreV2)({
+                  get: () =>
+                    Effect.succeed(
+                      Option.some({
+                        id: projectId,
+                        workspaceRoot: root,
+                      }) as never,
+                    ),
+                }),
+              ),
+            ),
+          );
+
+        // C-8 case 1: Paused (activePromptsEnabled: false) with non-empty driver override
+        // and empty project/env defaults still revokes on both push and pull.
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const push = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.equal(push, renderActivePromptsBlock([]));
+          const pull = yield* service.forThread({
+            threadId,
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+          });
+          assert.deepEqual(pull, []);
+        }).pipe(
+          Effect.provide(
+            runWithSettings({
+              activePromptsEnabled: false,
+              defaultActivePromptSkills: [],
+              projectSettingsOverrides: {
+                [projectId]: {
+                  activePromptSkillsByDriver: driverPins({
+                    claudeAgent: ["review"],
+                  }),
+                },
+              },
+            }),
+          ),
+        );
+
+        // C-8 case 2: Enabled with explicit empty driver override `[]` revokes even when
+        // conversationHasEarlierTurns is false and active prompts never applied before.
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const push = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.equal(push, renderActivePromptsBlock([]));
+          const pull = yield* service.forThread({
+            threadId,
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+          });
+          assert.deepEqual(pull, []);
+        }).pipe(
+          Effect.provide(
+            runWithSettings({
+              activePromptsEnabled: true,
+              defaultActivePromptSkills: ["review"],
+              projectSettingsOverrides: {
+                [projectId]: {
+                  defaultActivePromptSkills: ["review"],
+                  activePromptSkillsByDriver: driverPins({
+                    claudeAgent: [],
+                  }),
+                },
+              },
+            }),
+          ),
+        );
+
+        // Managed Policy lock hides activePromptSkillsByDriver from effective settings so
+        // the locked default applies instead of the stored driver override.
+        const compiled = makeManagedSettings({
+          defaultActivePromptSkills: { value: ["policy-skill"], locked: true },
+        });
+        assert.equal(compiled._tag, "Valid");
+        if (compiled._tag !== "Valid") return;
+        const lockedEffective = compiled.settings.applyLocks({
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          projectSettingsOverrides: {
+            [projectId]: {
+              activePromptSkillsByDriver: driverPins({
+                claudeAgent: ["review"],
+              }),
+            },
+          },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const block = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(block!, "Policy rule.");
+          assert.notInclude(block!, "Review rule.");
+        }).pipe(Effect.provide(runWithSettings(lockedEffective)));
+      }),
+  );
+
+  it.effect(
+    "uses admitted driver for pull-only routing and keeps piDurable storage-only without recording applied state",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-admitted-" });
+        const review = yield* writeSkill(root, "review", "Review rule.");
+        const skills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "review", path: review.file, enabled: true },
+        ];
+        const reconfiguredInstanceId = ProviderInstanceId.make("reconfigured");
+        // Registry claims this instance is currently `omp` (pull-only), while an already-admitted
+        // `claudeAgent` turn should still push and an admitted `omp` turn should still pull.
+        const providers = [
+          makeDriverProvider({
+            instanceId: reconfiguredInstanceId,
+            driver: ProviderDriverKind.make("omp"),
+            skills,
+            cwd: root,
+          }),
+        ];
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                activePromptsEnabled: true,
+                projectSettingsOverrides: {
+                  [projectId]: {
+                    activePromptSkillsByDriver: driverPins({
+                      piDurable: ["review"],
+                      claudeAgent: ["review"],
+                      omp: ["review"],
+                    }),
+                  },
+                },
+              }),
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+                refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+                workspaceSkillInventory: () => Effect.succeed({ outcome: "unsupported" } as const),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: (id) =>
+                  Effect.succeed({
+                    id,
+                    projectId,
+                    worktreePath: null,
+                    activePromptSkills: undefined,
+                    activePromptsReset: false,
+                  } as unknown as OrchestrationV2AppThread),
+              }),
+              Layer.mock(ProjectStore.ProjectStoreV2)({
+                get: () =>
+                  Effect.succeed(
+                    Option.some({
+                      id: projectId,
+                      workspaceRoot: root,
+                    }) as never,
+                  ),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+
+          // piDurable is storage-only: neither push nor pull delivers or revokes, and it does
+          // not flip appliedOnEnvironment.
+          assert.isUndefined(
+            yield* service.forTurn({
+              appThread: { id: threadId, projectId },
+              instanceId: reconfiguredInstanceId,
+              driver: ProviderDriverKind.make("piDurable"),
+              cwd: root,
+              conversationHasEarlierTurns: true,
+            }),
+          );
+          assert.isUndefined(
+            yield* service.forThread({
+              threadId,
+              instanceId: reconfiguredInstanceId,
+              driver: ProviderDriverKind.make("piDurable"),
+            }),
+          );
+
+          // Confirm piDurable did NOT mark appliedOnEnvironment: an unpinned resumed turn for a
+          // driver without pins still receives undefined (no spurious revocation).
+          assert.isUndefined(
+            yield* service.forTurn({
+              appThread: { id: threadId, projectId },
+              instanceId: reconfiguredInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              cwd: root,
+              conversationHasEarlierTurns: true,
+            }),
+          );
+
+          // Admitted pull-only driver (`omp`) skips push delivery in forTurn...
+          assert.isUndefined(
+            yield* service.forTurn({
+              appThread: { id: threadId, projectId },
+              instanceId: reconfiguredInstanceId,
+              driver: ProviderDriverKind.make("omp"),
+              cwd: root,
+              conversationHasEarlierTurns: false,
+            }),
+          );
+          // ...while admitted push driver (`claudeAgent`) pushes even though registry says `omp`.
+          const pushed = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId: reconfiguredInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            cwd: root,
+            conversationHasEarlierTurns: false,
+          });
+          assert.include(pushed!, "Review rule.");
         }).pipe(Effect.provide(layer));
       }),
   );

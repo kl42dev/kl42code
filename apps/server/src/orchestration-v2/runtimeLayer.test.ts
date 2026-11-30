@@ -1,3 +1,10 @@
+import { makeExactWorkAdapter, mountExactTurn } from "./testkit/ThreadTasksFixtures.ts";
+import { makeRowStopCandidate } from "./ThreadTaskStopPlanning.ts";
+import { ThreadTaskStopService, ThreadTaskStopWorker } from "./ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
+import { ThreadTasksService, type ThreadTaskActiveWork } from "./ThreadTasksService.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { PullRequestUnavailableError, SourceControlProviderKind } from "@t3tools/contracts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
@@ -11,6 +18,9 @@ import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import {
   type ApplicationStoredEvent,
+  AuthOrchestrationOperateScope,
+  AuthSessionId,
+  ThreadTaskRequestId,
   CheckpointId,
   CheckpointRef,
   CommandId,
@@ -377,25 +387,173 @@ const layerProjectionReplayTest = ProjectionReplay.layer.pipe(
   ),
 );
 
-const layerTest = Layer.mergeAll(
-  RuntimeLayer.layer,
-  layerProjectionReplayTest,
-  RuntimeLayer.layerEventSink,
-  ProjectStore.layer,
-  ProjectionStore.layer,
-  EffectOutbox.layer,
-  ThreadCommandExecutor.layer,
-).pipe(
-  Layer.provide(McpSessionRegistryTestkit.layer),
-  Layer.provide(McpProviderSessions.layer),
-  Layer.provide(SqlitePersistence.layerMemory),
-  Layer.provide(layerCheckpointStoreTest),
-  Layer.provide(layerServerConfig),
-  Layer.provideMerge(ServerSettings.layerTest()),
-  Layer.provide(layerTestProviderInstanceRegistry),
-  Layer.provide(layerGitWorkflowTest),
-  Layer.provide(layerProjectServiceTest),
-  Layer.provide(layerPlatformTest),
+const makeRuntimeTestLayer = (registry = layerTestProviderInstanceRegistry) =>
+  Layer.mergeAll(
+    RuntimeLayer.layer,
+    layerProjectionReplayTest,
+    RuntimeLayer.layerEventSink,
+    ProjectStore.layer,
+    ProjectionStore.layer,
+    EffectOutbox.layer,
+    ThreadCommandExecutor.layer,
+  ).pipe(
+    Layer.provide(McpSessionRegistryTestkit.layer),
+    Layer.provide(McpProviderSessions.layer),
+    Layer.provide(SqlitePersistence.layerMemory),
+    Layer.provide(layerCheckpointStoreTest),
+    Layer.provide(layerServerConfig),
+    Layer.provideMerge(ServerSettings.layerTest()),
+    Layer.provide(registry),
+    Layer.provide(layerGitWorkflowTest),
+    Layer.provide(layerProjectServiceTest),
+    Layer.provide(layerPlatformTest),
+  );
+
+const layerTest = makeRuntimeTestLayer();
+
+it.effect("uses the alternate runtime's exact issuer to settle an admitted Tasks target", () =>
+  Effect.gen(function* () {
+    const fake = makeExactWorkAdapter(modelSelection.instanceId);
+    const instance = { ...providerInstance, orchestrationAdapter: fake.adapter };
+    const registry = Layer.merge(
+      ModelManifest.layerTest,
+      Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+        getInstance: (id) => Effect.succeed(id === instance.instanceId ? instance : undefined),
+        listInstances: Effect.succeed([instance]),
+        listUnavailable: Effect.succeed([]),
+        streamChanges: Stream.empty,
+        subscribeChanges: Effect.never,
+      }),
+    );
+    let work: ThreadTaskActiveWork | undefined;
+    const tasks = Layer.mock(ThreadTasksService)({
+      readLocal: () =>
+        Effect.sync(() => {
+          assert(work);
+          return work;
+        }),
+    });
+
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const store = yield* ThreadTaskStopStore;
+      const stop = yield* ThreadTaskStopService;
+      const worker = yield* ThreadTaskStopWorker;
+      const auth = yield* AuthSessions.AuthSessionRepository;
+      const owner = {
+        environmentId: EnvironmentId.make("alternate:environment"),
+        threadId: ThreadId.make("alternate:exact"),
+      };
+      const authority = {
+        sessionId: AuthSessionId.make("session:alternate-exact"),
+        principal: "operator",
+        audience: "ordinary",
+        scopes: [AuthOrchestrationOperateScope],
+      } as const;
+      const now = yield* DateTime.now;
+      const projectId = ProjectId.make("alternate:project");
+      yield* seedProject({
+        projectId,
+        title: "Exact fixture",
+        workspaceRoot: process.cwd(),
+        defaultModelSelection: modelSelection,
+        createdAt: DateTime.formatIso(now),
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("alternate:exact:create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId: owner.threadId,
+        projectId,
+        title: "Exact fixture",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("alternate:exact:send"),
+        threadId: owner.threadId,
+        messageId: MessageId.make("alternate:exact:message"),
+        text: "fixture",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const projection = yield* orchestrator.getThreadProjection(owner.threadId);
+      const run = projection.runs[0];
+      assert(run);
+      const attempt = projection.attempts.find((attempt) => attempt.id === run.activeAttemptId);
+      assert(attempt);
+      const mounted = yield* mountExactTurn(fake, run, attempt, "alternate");
+      const capture = manager.captureExactWork(mounted.work).eligible[0];
+      assert(capture);
+      const rowKey = "a".repeat(64);
+      const candidate = makeRowStopCandidate({
+        owner,
+        rowKey,
+        fence: { kind: "provider", capture },
+        selection: { action: "interruptTurn", locator: { kind: "run", runId: run.id } },
+      });
+      assert(candidate.kind === "row");
+      work = {
+        owner,
+        ownerAvailability: "complete",
+        sources: [],
+        rows: [{ kind: "run", key: rowKey, status: "running", control: candidate.selection }],
+        candidates: [candidate],
+        backgroundOwners: [],
+      };
+      yield* auth.create({
+        sessionId: authority.sessionId,
+        subject: authority.principal,
+        scopes: authority.scopes,
+        method: "browser-session-cookie",
+        client: {
+          label: null,
+          ipAddress: null,
+          userAgent: null,
+          deviceType: "unknown",
+          os: null,
+          browser: null,
+        },
+        issuedAt: now,
+        expiresAt: DateTime.addDuration(now, "1 hour"),
+      });
+      const requestId = ThreadTaskRequestId.make("00000000-0000-4000-8000-000000015001");
+      const changes = yield* store.subscribeChanges;
+      const result = yield* stop.apply({
+        owner,
+        authority,
+        request: { threadId: owner.threadId, requestId, selection: candidate.selection },
+      });
+      assert.strictEqual(result.receipt.totals.accepted, 1);
+      assert.isTrue(yield* worker.runOnce);
+      assert.lengthOf(fake.offered, 1);
+      fake.offered[0]!.admission.observe({ kind: "terminal", status: "completed" });
+      const settled = yield* changes.pipe(
+        Stream.filter((event) => event.operationId === requestId),
+        Stream.mapEffect(() => store.getOperation(requestId).pipe(Effect.map(Option.getOrThrow))),
+        Stream.filter(({ operation }) => operation.settled),
+        Stream.runHead,
+      );
+      assert.deepEqual(Option.getOrThrow(settled).targets[0]?.outcome, {
+        state: "ended",
+        terminalStatus: "completed",
+      });
+    }).pipe(
+      Effect.provide(
+        makeRuntimeTestLayer(registry).pipe(
+          Layer.provide(Layer.merge(tasks, ServerEnvironment.layerThreadTaskActionsEnabled)),
+        ),
+      ),
+    );
+  }),
 );
 
 it.effect("commits thread context policy as quiet metadata and replays saves and resets", () =>

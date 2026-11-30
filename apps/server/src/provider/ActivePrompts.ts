@@ -38,6 +38,7 @@ import {
   type ProviderInstanceId,
   type SkillS0EditContext,
   mergeActivePromptCatalog,
+  resolveEffectiveActivePromptSkills,
   type ServerProvider,
   type ServerProviderSkill,
   type ThreadId,
@@ -50,7 +51,6 @@ import {
   stripSkillFrontmatter,
 } from "@t3tools/provider-core/server/activePrompts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -102,6 +102,8 @@ const PULL_FOREIGN_DEADLINE_MS = 1500;
 const FIRST_LIST_WAIT = Duration.millis(300);
 /** Drivers whose extensions pull active prompts themselves and ignore the turn's block. */
 const PULL_ONLY_DRIVERS = new Set(["omp", "pi"]);
+/** Drivers that store project harness pins without active prompt delivery or revocation in S1. */
+const STORAGE_ONLY_DRIVERS = new Set(["piDurable"]);
 
 interface ActivePromptsTurnInput {
   readonly appThread: Pick<
@@ -111,6 +113,7 @@ interface ActivePromptsTurnInput {
     readonly projectId?: ProjectId;
   };
   readonly instanceId: ProviderInstanceId;
+  readonly driver?: ProviderDriverKind | undefined;
   readonly cwd: string | null;
   /** The provider conversation already holds earlier turns, which may carry earlier active prompts. */
   readonly conversationHasEarlierTurns: boolean;
@@ -214,6 +217,7 @@ export class ActivePrompts extends Context.Service<
     readonly forThread: (input: {
       readonly threadId: ThreadId;
       readonly instanceId: ProviderInstanceId;
+      readonly driver?: ProviderDriverKind | undefined;
     }) => Effect.Effect<ReadonlyArray<string | ResolvedActivePrompt> | undefined>;
     /** Every enabled instance's skills for a folder, merged by name. */
     readonly listSkills: (
@@ -317,21 +321,39 @@ export const layer = Layer.effect(
      */
     const resolveEffectivePins = Effect.fn("ActivePrompts.resolveEffectivePins")(function* (input: {
       readonly projectId?: ProjectId | undefined;
+      readonly driver?: ProviderDriverKind | undefined;
       readonly explicit: ReadonlyArray<string> | undefined;
       readonly reset: boolean;
       readonly conversationHasEarlierTurns: boolean;
     }) {
       const resolvedSettings = yield* currentSettings;
-      const defaults = resolveProjectSettings(resolvedSettings, input.projectId ?? null).settings
-        .defaultActivePromptSkills;
-      const effective = resolvedSettings.activePromptsEnabled ? (input.explicit ?? defaults) : [];
+      const projectOverrides =
+        input.projectId === undefined
+          ? undefined
+          : resolvedSettings.projectSettingsOverrides[input.projectId];
+      const driverMap = projectOverrides?.activePromptSkillsByDriver;
+      const driverDefaults =
+        input.driver !== undefined &&
+        driverMap !== undefined &&
+        Object.hasOwn(driverMap, input.driver)
+          ? driverMap[input.driver]
+          : undefined;
+      const environmentDefaults = resolvedSettings.defaultActivePromptSkills;
+      const { source, configured, effective } = resolveEffectiveActivePromptSkills({
+        enabled: resolvedSettings.activePromptsEnabled,
+        thread: input.explicit,
+        driver: driverDefaults,
+        project: projectOverrides?.defaultActivePromptSkills,
+        environment: environmentDefaults.length > 0 ? environmentDefaults : undefined,
+      });
       if (effective.length > 0) {
         yield* recordApplied();
         return { kind: "active" as const, pinned: effective };
       }
       const mayHoldEarlier =
-        input.explicit !== undefined ||
-        (!resolvedSettings.activePromptsEnabled && defaults.length > 0) ||
+        source === "thread" ||
+        source === "driver" ||
+        (!resolvedSettings.activePromptsEnabled && configured.length > 0) ||
         ((appliedOnEnvironment || input.reset) && input.conversationHasEarlierTurns);
       return mayHoldEarlier ? { kind: "revoke" as const } : { kind: "none" as const };
     });
@@ -1330,7 +1352,9 @@ export const layer = Layer.effect(
 
     const pullsItself = Effect.fn("ActivePrompts.pullsItself")(function* (
       instanceId: ProviderInstanceId,
+      driver?: ProviderDriverKind,
     ) {
+      if (driver !== undefined) return PULL_ONLY_DRIVERS.has(driver);
       if (Option.isNone(providerRegistry)) return false;
       const provider = (yield* providerRegistry.value.getProviders).find(
         (candidate) => candidate.instanceId === instanceId,
@@ -1387,15 +1411,17 @@ export const layer = Layer.effect(
     });
 
     const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: ActivePromptsTurnInput) {
+      if (input.driver !== undefined && STORAGE_ONLY_DRIVERS.has(input.driver)) return undefined;
       const state = yield* resolveEffectivePins({
         projectId: input.appThread.projectId,
+        driver: input.driver,
         explicit: input.appThread.activePromptSkills,
         reset: input.appThread.activePromptsReset === true,
         conversationHasEarlierTurns: input.conversationHasEarlierTurns,
       });
       if (state.kind === "none") return undefined;
       // Their extensions pull the full picture at each agent start; a block here would go unread.
-      if (yield* pullsItself(input.instanceId)) {
+      if (yield* pullsItself(input.instanceId, input.driver)) {
         if (state.kind === "active" && input.cwd !== null) {
           yield* warmPullProvider(input.instanceId, input.cwd);
         }
@@ -1444,12 +1470,18 @@ export const layer = Layer.effect(
     });
 
     const forThread = Effect.fn("ActivePrompts.forThread")(
-      function* (input: { readonly threadId: ThreadId; readonly instanceId: ProviderInstanceId }) {
+      function* (input: {
+        readonly threadId: ThreadId;
+        readonly instanceId: ProviderInstanceId;
+        readonly driver?: ProviderDriverKind | undefined;
+      }) {
+        if (input.driver !== undefined && STORAGE_ONLY_DRIVERS.has(input.driver)) return undefined;
         const startedAt = yield* Clock.currentTimeMillis;
         const appThread = yield* projections.getThread(input.threadId);
         // The extensions rebuild the system prompt at each agent start, so nothing stale remains.
         const state = yield* resolveEffectivePins({
           projectId: appThread.projectId,
+          driver: input.driver,
           explicit: appThread.activePromptSkills,
           reset: appThread.activePromptsReset === true,
           conversationHasEarlierTurns: false,

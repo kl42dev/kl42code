@@ -1,3 +1,4 @@
+import { noExactWork } from "../orchestration-v2/testkit/ProviderSessionManagerFixtures.ts";
 import {
   ProviderDriverKind,
   ProviderSessionId,
@@ -109,6 +110,7 @@ function makeLayer(input: {
             } as never),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          ...noExactWork,
           get: () =>
             Effect.succeed(
               input.live === false

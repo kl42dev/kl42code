@@ -676,6 +676,10 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     getSettings: Ref.update(settingsReadCount, (count) => count + 1).pipe(
       Effect.andThen(Ref.get(settings)),
     ),
+    getProjectHarnessPins: () => Effect.die("Unexpected project harness pins read"),
+    setProjectHarnessPins: () => Effect.die("Unexpected project harness pins write"),
+    sweepDeletedProjectSettingsOverrides: () =>
+      Effect.die("Unexpected deleted project override sweep"),
     peekAgentToolSettings: () => Effect.undefined,
     updateSettings,
     updateProviderInstance: () => Effect.die("Unexpected provider mutation"),

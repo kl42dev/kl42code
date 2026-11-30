@@ -26,6 +26,7 @@ import {
   ProviderTurnId,
   RunAttemptId,
   RunId,
+  ScheduledTaskId,
   ServerSettingsError,
   ThreadId,
   TurnItemId,
@@ -1006,6 +1007,177 @@ it.effect("passes the thread's MCP app context to the provider under a safe key"
       ),
     ),
   ),
+);
+
+it.effect(
+  "passes the admitted session driver to ActivePrompts.forTurn for ordinary, resumed, scheduled, and storage-only turns",
+  () =>
+    Effect.gen(function* () {
+      const seenForTurn: Array<Parameters<ActivePrompts.ActivePrompts["Service"]["forTurn"]>[0]> =
+        [];
+      const layer = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            PreviewAgentActivity.layer,
+            McpAppModelContext.layerEmpty,
+            Layer.mock(ActivePrompts.ActivePrompts)({
+              forTurn: (input) =>
+                Effect.sync(() => {
+                  seenForTurn.push(input);
+                  return input.driver === "piDurable"
+                    ? undefined
+                    : `<t3_active_prompts>driver:${input.driver}</t3_active_prompts>`;
+                }),
+            }),
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            layerTurnItemPositionsTest,
+            mockEventSink({}),
+            IdAllocator.layer,
+            ThreadCommandExecutor.layer,
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+              ingestNormalized: () => Effect.succeed([]),
+            }),
+            ServerSettings.layerTest(),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+        const cases = [
+          {
+            label: "ordinary",
+            driver: ProviderDriverKind.make("claudeAgent"),
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            creationSource: "web" as const,
+            resume: false,
+            ordinal: 1,
+          },
+          {
+            label: "resumed",
+            driver: ProviderDriverKind.make("omlx"),
+            instanceId: ProviderInstanceId.make("omlx"),
+            creationSource: "web" as const,
+            resume: true,
+            ordinal: 2,
+          },
+          {
+            label: "scheduled",
+            driver: ProviderDriverKind.make("claudeAgent"),
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            creationSource: "server" as const,
+            scheduledTaskId: ScheduledTaskId.make("scheduled:driver-test"),
+            resume: false,
+            ordinal: 1,
+          },
+          {
+            label: "piDurable",
+            driver: ProviderDriverKind.make("piDurable"),
+            instanceId: ProviderInstanceId.make("piDurable"),
+            creationSource: "web" as const,
+            resume: false,
+            ordinal: 1,
+          },
+        ] as const;
+
+        for (const item of cases) {
+          const started = yield* Deferred.make<{ readonly activePrompts?: string | undefined }>();
+          const threadId = ThreadId.make(`thread:run-execution-driver:${item.label}`);
+          const attemptId = RunAttemptId.make(`attempt:run-execution-driver:${item.label}`);
+          const session = {
+            driver: item.driver,
+            events: Stream.never,
+            startTurn: (input: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+              Deferred.succeed(started, { activePrompts: input.activePrompts }),
+            resumeTurn: (input: ProviderAdapter.ProviderAdapterV2ResumeTurnInput) =>
+              Deferred.succeed(started, { activePrompts: input.activePrompts }),
+          } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+
+          yield* runExecution.startRootRun({
+            commandId: CommandId.make(`command:run-execution-driver:${item.label}`),
+            appThread: rootAppThread(threadId),
+            providerSessionId: ProviderSessionId.make(`session:run-execution-driver:${item.label}`),
+            session,
+            run: {
+              id: RunId.make(`run:run-execution-driver:${item.label}`),
+              threadId,
+              ordinal: item.ordinal,
+              providerInstanceId: item.instanceId,
+            } as OrchestrationV2Run,
+            rootNode: {
+              id: NodeId.make(`node:run-execution-driver:${item.label}`),
+            } as OrchestrationV2ExecutionNode,
+            checkpointScope: {
+              id: CheckpointScopeId.make(`checkpoint-scope:run-execution-driver:${item.label}`),
+            } as OrchestrationV2CheckpointScope,
+            providerThread: {
+              id: ProviderThreadId.make(`provider-thread:run-execution-driver:${item.label}`),
+              driver: item.driver,
+              forkedFrom: null,
+            } as OrchestrationV2ProviderThread,
+            attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
+            attemptId,
+            providerTurnOrdinal: item.ordinal,
+            ...(item.resume ? { resume: true } : {}),
+            message: {
+              messageId: MessageId.make(`message:run-execution-driver:${item.label}`),
+              text: "Run check",
+              attachments: [],
+              createdBy: "user",
+              creationSource: item.creationSource,
+              ...("scheduledTaskId" in item ? { scheduledTaskId: item.scheduledTaskId } : {}),
+            },
+            modelSelection: { instanceId: item.instanceId, model: "model-1" },
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: process.cwd(),
+            },
+          });
+
+          const delivered = yield* Deferred.await(started);
+          assert.equal(
+            delivered.activePrompts,
+            item.driver === "piDurable"
+              ? undefined
+              : `<t3_active_prompts>driver:${item.driver}</t3_active_prompts>`,
+            item.label,
+          );
+        }
+
+        assert.deepEqual(
+          seenForTurn.map((call) => ({
+            driver: call.driver,
+            instanceId: call.instanceId,
+            conversationHasEarlierTurns: call.conversationHasEarlierTurns,
+          })),
+          [
+            {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              conversationHasEarlierTurns: false,
+            },
+            {
+              driver: ProviderDriverKind.make("omlx"),
+              instanceId: ProviderInstanceId.make("omlx"),
+              conversationHasEarlierTurns: true,
+            },
+            {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              conversationHasEarlierTurns: false,
+            },
+            {
+              driver: ProviderDriverKind.make("piDurable"),
+              instanceId: ProviderInstanceId.make("piDurable"),
+              conversationHasEarlierTurns: false,
+            },
+          ],
+        );
+      }).pipe(Effect.provide(layer));
+    }),
 );
 
 it.effect("fails the run when its ownership check cannot be read before calling the provider", () =>

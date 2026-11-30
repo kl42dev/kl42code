@@ -3273,6 +3273,10 @@ export const layerWsRpc = (
             sessionId: currentSessionId,
             scopes: currentSession.scopes,
           }),
+        [WS_METHODS.activePromptsGetProjectHarnessPins]: (input) =>
+          serverSettings.getProjectHarnessPins(input),
+        [WS_METHODS.activePromptsSetProjectHarnessPins]: (input) =>
+          serverSettings.setProjectHarnessPins(input),
         [WS_METHODS.projectsCreateNew]: (input) =>
           managedFolders
             .createNamedProject(input)

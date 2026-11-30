@@ -1,3 +1,4 @@
+import { noExactWork } from "./orchestration-v2/testkit/ProviderSessionManagerFixtures.ts";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
@@ -8,6 +9,7 @@ import {
   CommandId,
   EnvironmentId,
   type ServerLifecycleStreamEvent,
+  ThreadTaskRequestId,
 } from "@t3tools/contracts";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
@@ -32,6 +34,7 @@ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as Keybindings from "./keybindings.ts";
+import { ExactTaskStopSettlement } from "./orchestration-v2/ExactTaskStopSettlement.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
@@ -70,6 +73,16 @@ it.effect.each([
       requeuedEffects: 0,
     };
     const imports = { importedThreadCount: 0, importedMessageCount: 0 };
+    const shutdownOrder: Array<string> = [];
+    const excludeStopTargets =
+      scenario === "disabled-codex"
+        ? [
+            {
+              operationId: ThreadTaskRequestId.make("00000000-0000-4000-8000-000000000001"),
+              ordinal: 0,
+            },
+          ]
+        : [];
     const dependencies = Layer.mergeAll(
       NodeCrypto.layer,
       Path.layer,
@@ -115,10 +128,35 @@ it.effect.each([
       Layer.mock(ProviderRuntimeRecovery.ProviderRuntimeRecoveryService)({
         recover: Effect.succeed(recovery),
         prepareForShutdown: Effect.void,
-        reconcile: () => Effect.succeed(recovery),
+        reconcile: (trigger, options) =>
+          Effect.sync(() => {
+            if (trigger === "shutdown") {
+              shutdownOrder.push("reconcile");
+              assert.deepEqual(options?.excludeStopTargets ?? [], excludeStopTargets);
+            }
+            return recovery;
+          }),
       }),
       Layer.mock(Orchestrator.OrchestratorV2)({ recoverDelegatedTasks: Effect.void }),
-      Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ shutdown: Effect.void }),
+      Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+        ...noExactWork,
+        shutdown: Effect.sync(() => {
+          shutdownOrder.push("retire");
+        }),
+      }),
+      Layer.succeed(ExactTaskStopSettlement, {
+        close: () => {
+          shutdownOrder.push("close");
+        },
+        drain: Effect.sync(() => {
+          shutdownOrder.push("drain");
+        }),
+        activeKeys: () => excludeStopTargets,
+        reserve: () => undefined,
+        claimedJob: () => undefined,
+        providerClaimsBlocked: () => true,
+        start: Effect.void,
+      }),
       Layer.mock(PiDurableHostLifecycle.PiDurableHostLifecycle)({ shutdown: () => Effect.void }),
       Layer.mock(ShutdownIntent)({ read: Effect.succeed("detach") }),
       Layer.mock(AgentAwarenessRelay.AgentAwarenessRelay)({ start: () => Effect.void }),
@@ -245,6 +283,7 @@ it.effect.each([
       Effect.provide(ServerRuntimeStartup.layerWithOptions().pipe(Layer.provide(dependencies))),
       Effect.provideService(ServerActivation, Effect.never),
     );
+    assert.deepEqual(shutdownOrder, ["close", "retire", "drain", "reconcile"]);
   }),
 );
 

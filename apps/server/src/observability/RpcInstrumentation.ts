@@ -221,6 +221,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.activePromptsDeleteSkill]: "workspace",
   [WS_METHODS.skillsListInventory]: "workspace",
   [WS_METHODS.skillsReadFile]: "workspace",
+  [WS_METHODS.activePromptsGetProjectHarnessPins]: "workspace",
+  [WS_METHODS.activePromptsSetProjectHarnessPins]: "workspace",
   [WS_METHODS.threadInstructionsRead]: "orchestration",
   [WS_METHODS.threadContextFilesList]: "orchestration",
   [WS_METHODS.projectsListEntries]: "workspace",
