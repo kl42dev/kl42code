@@ -167,20 +167,11 @@ const THINKING_LEVEL_SET: ReadonlySet<string> = new Set<PiDurableThinkingLevel>(
   "max",
 ]);
 
-const FORBIDDEN_CREDENTIAL_KEYS: ReadonlySet<string> = new Set([
-  "apikey",
-  "api_key",
-  "credential",
-  "credentials",
-  "token",
-  "accesstoken",
-  "access_token",
-  "secret",
-  "password",
-  "authorization",
-  "authheader",
-  "auth_header",
-  "headers",
+const ALLOWED_ROUTE_INPUT_KEYS: ReadonlySet<PropertyKey> = new Set([
+  "routeId",
+  "vendor",
+  "endpoint",
+  "billing",
 ]);
 
 const UTF8_ENCODER = new TextEncoder();
@@ -292,9 +283,9 @@ function hasAsciiControlChar(value: string): boolean {
   return false;
 }
 
-function hasForbiddenCredentialInput(input: object): boolean {
-  for (const [key, value] of Object.entries(input)) {
-    if (value !== undefined && FORBIDDEN_CREDENTIAL_KEYS.has(key.toLowerCase())) {
+function hasDisallowedRouteInputKey(input: object): boolean {
+  for (const key of Reflect.ownKeys(input)) {
+    if (!ALLOWED_ROUTE_INPUT_KEYS.has(key)) {
       return true;
     }
   }
@@ -412,8 +403,8 @@ export function resolvePiDurableRoute(input: PiDurableRouteInput): PiDurableRout
   if (typeof input !== "object" || input === null) {
     return unsupportedRoute("Route input must be an object.");
   }
-  if (hasForbiddenCredentialInput(input)) {
-    return unsupportedRoute("Route configuration must not include credentials or auth headers.");
+  if (hasDisallowedRouteInputKey(input)) {
+    return unsupportedRoute("Route input allows only routeId, vendor, endpoint, and billing.");
   }
 
   let billing: PiDurableBillingMode | undefined;

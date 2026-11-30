@@ -453,19 +453,29 @@ describe("PI_DURABLE_ROUTE_SPECS and resolvePiDurableRoute", () => {
     }
   });
 
-  it.each(["apiKey", "credential", "authorization", "headers", "token"])(
-    "rejects credential or auth header input property '%s' without echoing it",
-    (forbiddenKey) => {
+  it.each(["apiKey", "x-api-key", "authorization", "headers", "reportedCostEligible"])(
+    "rejects extra own route input property '%s' without echoing key or value",
+    (extraKey) => {
       const sentinel = "sk-synthetic-sentinel-do-not-echo";
       const input = {
-        routeId: "openai-responses-v1",
-        [forbiddenKey]: sentinel,
+        vendor: "openai",
+        [extraKey]: sentinel,
       } as PiDurableRouteInput;
       const result = resolvePiDurableRoute(input);
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.reason).toBe("unsupported-route");
+        expect(result.detail).not.toContain(extraKey);
         expect(result.detail).not.toContain(sentinel);
+      }
+
+      const withUndefined = resolvePiDurableRoute({
+        vendor: "openai",
+        [extraKey]: undefined,
+      } as PiDurableRouteInput);
+      expect(withUndefined.ok).toBe(false);
+      if (!withUndefined.ok) {
+        expect(withUndefined.reason).toBe("unsupported-route");
       }
     },
   );
