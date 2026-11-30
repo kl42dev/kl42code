@@ -37,7 +37,10 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { matchesPeerAdmissionOwner } from "../orchestration-v2/PeerAdmissionContext.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import type { RunStopFence } from "../orchestration-v2/ThreadTaskStopService.ts";
-import { ThreadTaskStopStore } from "../orchestration-v2/ThreadTaskStopStore.ts";
+import {
+  ThreadTaskStopStore,
+  type ThreadTaskStopOperationWithTargets,
+} from "../orchestration-v2/ThreadTaskStopStore.ts";
 import * as ApplicationEvents from "../persistence/OrchestrationEventStore.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { allowsRemoteClients } from "../policy/managedLimits.ts";
@@ -215,6 +218,17 @@ const make = Effect.gen(function* () {
       runId: request.selection.runId,
     });
     const findChild = projections.findThread(childThreadId);
+    const findOwnedChild = Effect.gen(function* () {
+      const child = yield* findChild;
+      if (
+        child === null ||
+        !matchesPeerAdmissionOwner(child, owner) ||
+        isRuntimeModeAbove(child.runtimeMode, policyMode)
+      ) {
+        return yield* forbidden;
+      }
+      return child;
+    });
     const findEffects = outbox.firstPeerAdmission(childThreadId, request.selection.runId);
     const findRun = projections
       .getThreadRecords(childThreadId, ["runs"], {
@@ -224,6 +238,11 @@ const make = Effect.gen(function* () {
     const checkDeadline = Effect.gen(function* () {
       if ((yield* Clock.monotonicTimeNanos) >= input.deadlineNanos) {
         return yield* new PeerComposerStopError({ reason: "receiver_timeout" });
+      }
+    });
+    const checkGate = Effect.gen(function* () {
+      if (!(yield* peerComposerStopAvailable)) {
+        return yield* new PeerComposerStopError({ reason: "not_available" });
       }
     });
     const verifyGrant = input.verify.pipe(
@@ -291,60 +310,70 @@ const make = Effect.gen(function* () {
       return receipt(outcome);
     }, Effect.mapError(toReceiverError));
 
+    const replayReceipt = Effect.fn("PeerComposerStopReceiver.replayReceipt")(function* (
+      existing: ThreadTaskStopOperationWithTargets,
+      grant: PeerGrant,
+    ) {
+      const target = existing.targets[0];
+      const saved = Option.getOrUndefined(decodeReceiptPayload(target?.payloadJson));
+      if (
+        existing.operation.requestMethod !== METHOD ||
+        saved?.authenticatedSessionId !== sessionId ||
+        target === undefined
+      ) {
+        return yield* forbidden;
+      }
+      const savedChild = yield* projections.findThread(saved.childThreadId);
+      const ceiling = liveModes(grant);
+      const childModes = savedChild ?? saved.disclosureCeiling;
+      const exceeded =
+        target.outcome.state === "refused" && target.outcome.reason === "mode_limit"
+          ? exceededDispatchModeLimit(ceiling, saved.disclosureCeiling)
+          : exceededDispatchModeLimit(narrowModes(ceiling, saved.disclosureCeiling), childModes);
+      if (
+        (savedChild !== null && savedChild.linkOrigin?.sessionId !== sessionId) ||
+        exceeded !== undefined ||
+        isRuntimeModeAbove(childModes.runtimeMode, policyMode)
+      ) {
+        return yield* forbidden;
+      }
+      const now = yield* Clock.currentTimeMillis;
+      if (now >= saved.receivedAt + RECEIPT_HORIZON_MS) {
+        return yield* new PeerComposerStopError({ reason: "receipt_expired" });
+      }
+      if (
+        saved.bindingDigest !== bindingDigest ||
+        (postDigest !== undefined && saved.postDigest !== postDigest)
+      ) {
+        return yield* new PeerComposerStopError({ reason: "request_conflict" });
+      }
+      return receipt(target.outcome);
+    });
+
+    yield* checkDeadline;
+    yield* checkGate;
+    if (!(yield* linksEnabled)) return yield* forbidden;
+    const grant = yield* verifyGrant;
+    if (Option.isNone(grant)) return yield* forbidden;
+    const committed = yield* store.readImmutableOperation(operationId);
+    if (Option.isSome(committed)) return yield* replayReceipt(committed.value, grant.value);
+    if (post !== undefined && !grant.value.scopes.includes(AuthOrchestrationOperateScope)) {
+      return yield* forbidden;
+    }
+    yield* findOwnedChild;
+    if (post === undefined)
+      return yield* new PeerComposerStopError({ reason: "receipt_not_found" });
+
     const beforeMutation = Effect.fn("PeerComposerStopReceiver.beforeMutation")(function* (
       grant: PeerGrant,
     ) {
       yield* checkDeadline;
-      const existing = Option.getOrUndefined(yield* store.getOperationInTransaction(operationId));
-      const ceiling = liveModes(grant);
-      if (existing !== undefined) {
-        const target = existing.targets[0];
-        const saved = Option.getOrUndefined(decodeReceiptPayload(target?.payloadJson));
-        if (
-          existing.operation.requestMethod !== METHOD ||
-          saved?.authenticatedSessionId !== sessionId ||
-          target === undefined
-        ) {
-          return yield* forbidden;
-        }
-        const savedChild = yield* projections.findThread(saved.childThreadId);
-        const readCeiling = narrowModes(ceiling, saved.disclosureCeiling);
-        if (
-          (savedChild !== null && savedChild.linkOrigin?.sessionId !== sessionId) ||
-          exceededDispatchModeLimit(readCeiling, savedChild ?? saved.disclosureCeiling) !==
-            undefined ||
-          isRuntimeModeAbove((savedChild ?? saved.disclosureCeiling).runtimeMode, policyMode)
-        ) {
-          return yield* forbidden;
-        }
-        const now = yield* Clock.currentTimeMillis;
-        if (now >= saved.receivedAt + RECEIPT_HORIZON_MS) {
-          return yield* new PeerComposerStopError({ reason: "receipt_expired" });
-        }
-        if (
-          saved.bindingDigest !== bindingDigest ||
-          (postDigest !== undefined && saved.postDigest !== postDigest)
-        ) {
-          return yield* new PeerComposerStopError({ reason: "request_conflict" });
-        }
-        return { receipt: receipt(target.outcome) };
+      const existing = yield* store.getOperationInTransaction(operationId);
+      if (Option.isSome(existing)) {
+        return { receipt: yield* replayReceipt(existing.value, grant) };
       }
-
-      if (post !== undefined && !grant.scopes.includes(AuthOrchestrationOperateScope)) {
-        return yield* forbidden;
-      }
-      const child = yield* findChild;
-      if (
-        child === null ||
-        !matchesPeerAdmissionOwner(child, owner) ||
-        isRuntimeModeAbove(child.runtimeMode, policyMode)
-      ) {
-        return yield* forbidden;
-      }
-      if (post === undefined) {
-        if (exceededDispatchModeLimit(ceiling, child) !== undefined) return yield* forbidden;
-        return yield* new PeerComposerStopError({ reason: "receipt_not_found" });
-      }
+      if (!grant.scopes.includes(AuthOrchestrationOperateScope)) return yield* forbidden;
+      const child = yield* findOwnedChild;
 
       const now = yield* Clock.currentTimeMillis;
       const { issuedAt, expiresAt } = post;
@@ -360,7 +389,7 @@ const make = Effect.gen(function* () {
       if (expiresAt < now - CLOCK_SKEW_MS) {
         return yield* new PeerComposerStopError({ reason: "expired_window" });
       }
-      const postCeiling = narrowModes(ceiling, post.modeLimit);
+      const postCeiling = narrowModes(liveModes(grant), post.modeLimit);
       disclosureCeiling = postCeiling;
       const resolve = Effect.fn("PeerComposerStopReceiver.resolveOutcome")(function* () {
         if (exceededDispatchModeLimit(postCeiling, child) !== undefined)
@@ -414,9 +443,6 @@ const make = Effect.gen(function* () {
     const beforePlan = Effect.gen(function* () {
       yield* checkDeadline;
       if (!(yield* linksEnabled) || Option.isNone(yield* verifyGrant)) return yield* forbidden;
-      if (Option.isSome(yield* store.getOperation(operationId)) || receiptOnly) {
-        return { kind: "receipt_only" } as const;
-      }
       const child = yield* findChild;
       if (child === null || child.deletedAt !== null || !matchesPeerAdmissionOwner(child, owner))
         return { kind: "receipt_only" } as const;
@@ -486,9 +512,7 @@ const make = Effect.gen(function* () {
               return commit({
                 verifyAuthorized: Effect.gen(function* () {
                   yield* checkDeadline;
-                  if (!(yield* peerComposerStopAvailable)) {
-                    return yield* new PeerComposerStopError({ reason: "not_available" });
-                  }
+                  yield* checkGate;
                   verified = snapshot.linkedEnvironmentsEnabled
                     ? Option.getOrUndefined(yield* verifyGrant)
                     : undefined;

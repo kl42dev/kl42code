@@ -21,6 +21,7 @@ import {
   ThreadTaskRequestId,
   type AuthMcpClientAccess,
   type AuthSessionId,
+  type RuntimeMode,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { assert, it } from "@effect/vitest";
@@ -100,13 +101,43 @@ type WrapSink = (sink: EventSink.EventSinkV2Shape) => EventSink.EventSinkV2Shape
 
 const fixtureLayer = (options?: {
   readonly wrapEventSink?: WrapSink;
+  readonly onTransaction?: () => void;
+  readonly onSettingsSnapshot?: () => void;
   readonly wrapProjectionStore?: (
     store: ProjectionStore.ProjectionStoreV2Shape,
   ) => ProjectionStore.ProjectionStoreV2Shape;
   readonly policy?: Parameters<typeof ManagedPolicy.layerTest>[0];
 }) => {
-  const db = Sqlite.layerMemory;
-  const settings = ServerSettings.layerTest({ linkedEnvironmentsEnabled: true }).pipe(Layer.orDie);
+  const { onTransaction, onSettingsSnapshot } = options ?? {};
+  const db =
+    onTransaction === undefined
+      ? Sqlite.layerMemory
+      : Layer.effect(
+          SqlClient.SqlClient,
+          Effect.map(SqlClient.SqlClient, (sql) => {
+            const transaction = sql.withTransaction;
+            return Object.assign(sql, {
+              withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                transaction(Effect.sync(onTransaction).pipe(Effect.andThen(effect))),
+            });
+          }),
+        ).pipe(Layer.provide(Sqlite.layerMemory));
+  const baseSettings = ServerSettings.layerTest({ linkedEnvironmentsEnabled: true }).pipe(
+    Layer.orDie,
+  );
+  const settings =
+    onSettingsSnapshot === undefined
+      ? baseSettings
+      : Layer.effect(
+          ServerSettings.ServerSettingsService,
+          Effect.map(ServerSettings.ServerSettingsService, (service) => ({
+            ...service,
+            withSettingsSnapshot: (use) =>
+              service.withSettingsSnapshot((snapshot) =>
+                Effect.sync(onSettingsSnapshot).pipe(Effect.andThen(use(snapshot))),
+              ),
+          })),
+        ).pipe(Layer.provide(baseSettings));
   const policy = ManagedPolicy.layerTest(options?.policy);
   const auth = EnvironmentAuth.layer.pipe(
     Layer.provide(
@@ -156,6 +187,15 @@ const layerMcpSend = OrchestratorMcp.layer.pipe(
   ),
 );
 
+const makeHttp = Effect.gen(function* () {
+  const receiver = yield* Receiver.PeerComposerStopReceiver.pipe(Effect.provide(Receiver.layer));
+  return yield* HttpRouter.toHttpEffect(
+    LinkThreadHttp.layerDelegatedStop.pipe(
+      Layer.provide(Layer.succeed(Receiver.PeerComposerStopReceiver, receiver)),
+    ),
+  );
+});
+
 const setup = Effect.gen(function* () {
   yield* TestClock.setTime(fixtureEpoch);
   const settings = yield* ServerSettings.ServerSettingsService;
@@ -168,12 +208,7 @@ const setup = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const gate = yield* Ref.make(true);
   const ready = yield* Ref.make(true);
-  const receiver = yield* Receiver.PeerComposerStopReceiver.pipe(Effect.provide(Receiver.layer));
-  const http = yield* HttpRouter.toHttpEffect(
-    LinkThreadHttp.layerDelegatedStop.pipe(
-      Layer.provide(Layer.succeed(Receiver.PeerComposerStopReceiver, receiver)),
-    ),
-  );
+  const http = yield* makeHttp;
   const issue = (access: AuthMcpClientAccess = "full-access", peerLink = true) =>
     auth.issueMcpClientSession({ label: "Peer", access, peerLink, client: { deviceType: "bot" } });
   const peer = yield* issue();
@@ -202,6 +237,8 @@ const setup = Effect.gen(function* () {
       readonly headers?: Record<string, string>;
       readonly raw?: string | ReadableStream<Uint8Array>;
       readonly ingress?: Deferred.Deferred<void>;
+      readonly runtimeModeCeiling?: RuntimeMode;
+      readonly http?: Effect.Success<typeof makeHttp>;
     },
   ) =>
     Effect.gen(function* () {
@@ -211,18 +248,27 @@ const setup = Effect.gen(function* () {
         options?.token === undefined ? peer.token : options.token,
         options?.headers ?? {},
       );
-      const response = yield* http.pipe(
+      const response = yield* (options?.http ?? http).pipe(
         Effect.provideService(HttpServerRequest.HttpServerRequest, req),
         Effect.provideService(
           EnvironmentAuth.EnvironmentAuth,
-          options?.ingress === undefined
+          options?.ingress === undefined && options?.runtimeModeCeiling === undefined
             ? auth
             : {
                 ...auth,
                 verifyPeerBearer: (request) =>
-                  auth
-                    .verifyPeerBearer(request)
-                    .pipe(Effect.tap(() => Deferred.succeed(options.ingress!, undefined))),
+                  auth.verifyPeerBearer(request).pipe(
+                    Effect.tap(() =>
+                      options.ingress === undefined
+                        ? Effect.void
+                        : Deferred.succeed(options.ingress, undefined),
+                    ),
+                    Effect.map((grant) =>
+                      options.runtimeModeCeiling === undefined
+                        ? grant
+                        : { ...grant, runtimeModeCeiling: options.runtimeModeCeiling },
+                    ),
+                  ),
               },
         ),
         Effect.provideService(ServerEnvironment.PeerComposerStopGate, { enabled: Ref.get(gate) }),
@@ -242,6 +288,7 @@ const setup = Effect.gen(function* () {
     name: string,
     options?: {
       readonly session?: AuthSessionId;
+      readonly local?: boolean;
       readonly legacy?: boolean;
       readonly preparing?: boolean;
       readonly noMessage?: boolean;
@@ -264,8 +311,9 @@ const setup = Effect.gen(function* () {
         worktreePath: null,
         createdBy: "agent",
         creationSource: "mcp",
-        linkOrigin: { sessionId, label: "Peer", access: "full-access" },
-        delegatedFrom,
+        ...(options?.local === true
+          ? {}
+          : { linkOrigin: { sessionId, label: "Peer", access: "full-access" }, delegatedFrom }),
         ...(options?.noMessage === true
           ? {}
           : {
@@ -552,6 +600,110 @@ it.effect("hides existence from missing, unlinked, expired, revoked, or out-of-s
     assert.deepEqual(yield* t.call(readRoute, request), refused(401, "unauthorized"));
     assert.equal(yield* t.countReceipts, 0);
   }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect.each([
+  "local",
+  "foreign",
+  "missing",
+  "read-only",
+  "receipt",
+  "replay",
+  "receipt miss",
+] as const)(
+  "handles a %s request without taking the child lock, settings permit, or write transaction",
+  (kind) => {
+    let transactions = 0;
+    let snapshots = 0;
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const plan = yield* Deferred.make<void>();
+      let observePlan = false;
+      const t = yield* setup.pipe(
+        Effect.provideService(Orchestrator.OrchestratorV2, {
+          ...orchestrator,
+          commitThreadTaskStopPlan: (input) =>
+            Effect.suspend(() =>
+              (observePlan ? Deferred.succeed(plan, undefined) : Effect.void).pipe(
+                Effect.andThen(orchestrator.commitThreadTaskStopPlan(input)),
+              ),
+            ),
+        }),
+      );
+      const readOnly = yield* t.issue("read-only");
+      const { childThreadId, birth } = yield* t.birth("locked-request", {
+        local: kind === "local",
+        session:
+          kind === "foreign"
+            ? t.otherPeer.sessionId
+            : kind === "read-only"
+              ? readOnly.sessionId
+              : t.peer.sessionId,
+      });
+      const input = yield* t.makePost(
+        kind === "missing" ? ThreadId.make("absent") : childThreadId,
+        runIdOf(birth),
+      );
+      const committed = kind === "receipt" || kind === "replay";
+      if (committed) assert.deepEqual(yield* t.call(postRoute, input), confirmed("cancelled"));
+      const call = t.call(
+        kind === "receipt" || kind === "receipt miss" ? readRoute : postRoute,
+        input,
+        {
+          token: kind === "read-only" ? readOnly.token : t.peer.token,
+        },
+      );
+      const expected = committed
+        ? confirmed("cancelled")
+        : kind === "receipt miss"
+          ? refused(404, "receipt_not_found")
+          : refused(403, "forbidden");
+
+      transactions = snapshots = 0;
+      const idleReply = yield* call;
+      const idleCounts = { transactions, snapshots };
+
+      const held = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const lock = yield* executor
+        .withLock(
+          input.childThreadId,
+          Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        )
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(held);
+      transactions = snapshots = 0;
+      observePlan = true;
+      const pending = yield* call.pipe(Effect.forkScoped);
+      const lockedReply = yield* Effect.raceFirst(
+        Fiber.join(pending),
+        Deferred.await(plan).pipe(
+          Effect.andThen(TestClock.adjust("15 seconds")),
+          Effect.andThen(Fiber.join(pending)),
+        ),
+      );
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(lock);
+      assert.deepEqual(
+        { idleReply, idleCounts, lockedReply, lockedCounts: { transactions, snapshots } },
+        {
+          idleReply: expected,
+          idleCounts: { transactions: 0, snapshots: 0 },
+          lockedReply: expected,
+          lockedCounts: { transactions: 0, snapshots: 0 },
+        },
+      );
+      assert.equal(yield* t.countReceipts, committed ? 1 : 0);
+    }).pipe(
+      Effect.provide(
+        fixtureLayer({
+          onTransaction: () => transactions++,
+          onSettingsSnapshot: () => snapshots++,
+        }),
+      ),
+    );
+  },
 );
 
 it.effect(
@@ -918,7 +1070,7 @@ it.effect("records only mode-limit refusals for owned children and rechecks mode
     const input = yield* t.makePost(childThreadId, runId);
     const narrow = {
       ...input,
-      modeLimit: { runtimeMode: "approval-required", interactionMode: "plan" },
+      modeLimit: { runtimeMode: "auto", interactionMode: "default" },
     };
     const header = { "t3-mode-limit": "full-access/default" };
     assert.deepEqual(
@@ -926,25 +1078,48 @@ it.effect("records only mode-limit refusals for owned children and rechecks mode
       refused(403, "forbidden"),
     );
     assert.equal(yield* t.countReceipts, 0);
-    assert.deepEqual(yield* t.call(postRoute, narrow, { headers: header }), {
+    const modeRefusal = {
       status: 200,
       json: { ...confirmed("cancelled").json, outcome: { state: "refused", reason: "mode_limit" } },
-    });
-    assert.deepEqual(yield* t.call(readRoute, input), refused(403, "forbidden"));
+    };
+    assert.deepEqual(yield* t.call(postRoute, narrow, { headers: header }), modeRefusal);
     assert.equal((yield* t.currentRun(childThreadId, runId))?.status, "starting");
+    const restricted = yield* makeHttp.pipe(
+      Effect.provide(
+        ManagedPolicy.layerTest({
+          schemaVersion: 1,
+          organization: "Receiver policy",
+          limits: { maxRuntimeMode: "auto" },
+        }),
+      ),
+    );
+    for (const route of [readRoute, postRoute]) {
+      assert.deepEqual(yield* t.call(route, narrow, { headers: header }), modeRefusal);
+      for (const options of [
+        { runtimeModeCeiling: "approval-required" },
+        { headers: { "t3-mode-limit": "full-access/plan" } },
+        { http: restricted },
+      ] as const) {
+        assert.deepEqual(yield* t.call(route, narrow, options), refused(403, "forbidden"));
+      }
+    }
+    assert.deepEqual(yield* t.call(postRoute, input), refused(409, "request_conflict"));
     const key = ThreadTaskRequestId.make("9f154b5b-10c9-4cb7-ae35-d28f460673f7");
     const boxed = { ...input, requestId: key };
-    assert.deepEqual(
-      yield* t.call(postRoute, boxed, { headers: { "t3-mode-limit": "full-access/plan" } }),
-      {
-        status: 200,
-        json: {
-          ...confirmed("cancelled").json,
-          requestId: key,
-          outcome: { state: "refused", reason: "mode_limit" },
-        },
+    const planLimit = { headers: { "t3-mode-limit": "full-access/plan" } };
+    assert.deepEqual(yield* t.call(readRoute, boxed, planLimit), refused(404, "receipt_not_found"));
+    assert.deepEqual(yield* t.call(postRoute, boxed, planLimit), {
+      status: 200,
+      json: {
+        ...confirmed("cancelled").json,
+        requestId: key,
+        outcome: { state: "refused", reason: "mode_limit" },
       },
-    );
+    });
+    yield* TestClock.adjust("7 days");
+    for (const route of [readRoute, postRoute]) {
+      assert.deepEqual(yield* t.call(route, narrow), refused(410, "receipt_expired"));
+    }
   }).pipe(Effect.provide(fixtureLayer())),
 );
 
