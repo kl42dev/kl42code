@@ -890,6 +890,28 @@ describe("LibraryMaterializer", () => {
         expect(lstat(join(soloRevDir, "solo"), { bigint: true }).ino).toBe(foreignIno);
         expect(readdir(join(soloRevDir, "solo"))).toEqual([]);
         expect(readdir(soloRevDir).filter((n) => n.startsWith(".staging-"))).toEqual([]);
+
+        // 4. P1-1 (R-2b): Process A sees no tree, pauses before readSmallFile while Process B publishes both -> A rechecks and reuses.
+        {
+          const raceRef = refOf(
+            yield* importFixture(singleSkillTree("obs-race", {}, "acme.obs-race")),
+            "obs-race",
+            "acme.obs-race" as LibraryPackageId,
+          );
+          using gate = pauseStaging("readSmallFile", (msg) => msg.name === ".ready.obs-race");
+          const readerFiber = yield* Effect.forkChild(materializer.materialize(raceRef));
+          yield* Effect.promise(() => gate.entered);
+
+          const other = Context.get(
+            yield* Layer.build(Layer.fresh(makeMaterializerEnv(config.baseDir))),
+            LibraryMaterializer.LibraryMaterializer,
+          );
+          const published = yield* other.materialize(raceRef);
+
+          gate.release();
+          yield* Effect.promise(() => gate.answered);
+          expect(yield* Fiber.join(readerFiber)).toEqual({ ...published, reused: true });
+        }
       }).pipe(Effect.provide(makeMaterializerEnv())),
   );
 

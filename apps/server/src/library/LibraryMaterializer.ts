@@ -361,10 +361,12 @@ const make = Effect.gen(function* () {
       revisionDir: HeldDirectory,
       directory: string,
     ) {
-      const existing = yield* runVerify(() => tree.openExisting(revisionDir, ref.componentId));
+      let existing = yield* runVerify(() => tree.openExisting(revisionDir, ref.componentId));
       const receipt = yield* runVerify(() => tree.readSmallFile(revisionDir, receiptName));
       if (existing === null) {
-        return receipt.status === "missing" ? false : yield* fail(ref, "cache-conflict");
+        if (receipt.status === "missing") return false;
+        existing = yield* runVerify(() => tree.openExisting(revisionDir, ref.componentId));
+        if (existing === null) return yield* fail(ref, "cache-conflict");
       }
       yield* verifyTree(existing, false);
       if (!isExpectedReceipt(receipt)) {
