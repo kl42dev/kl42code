@@ -3261,6 +3261,7 @@ it.layer(
           let machineMode: "ok" | "fail" | "error" | "skills-unread" = "ok";
           let machineSkills: ReadonlyArray<ServerProvider["skills"][number]> = [];
           let codexScans = 0;
+          let codexRefreshes = 0;
           const scanStarted = yield* Deferred.make<void>();
           const release = yield* Deferred.make<void>();
           const codex = makeInstance(
@@ -3279,6 +3280,7 @@ it.layer(
               }),
             (base) =>
               Effect.suspend(() => {
+                codexRefreshes++;
                 if (machineMode === "fail") return Effect.die("machine refresh failed");
                 if (machineMode === "error")
                   return Effect.succeed({ ...base, status: "error", skills: [] });
@@ -3326,6 +3328,26 @@ it.layer(
               inventory.outcome === "unsupported"
                 ? undefined
                 : inventory.snapshot?.skills.map((skill) => skill.name);
+
+            // Held inventory reads never trigger native probes; status refresh adds zero skill scans.
+            yield* registry.getProviders;
+            assert.equal(
+              (yield* registry.workspaceSkillInventory({
+                instanceId: codex.instanceId,
+                cwd: "/cold",
+              })).outcome,
+              "missing",
+            );
+            assert.equal(
+              (yield* registry.workspaceSkillInventory({ instanceId: codex.instanceId, cwd: null }))
+                .outcome,
+              "current",
+            );
+            assert.equal(codexScans, 0);
+            assert.equal(codexRefreshes, 0);
+            yield* registry.refresh();
+            assert.equal(codexRefreshes, 1);
+            assert.equal(codexScans, 0);
 
             // A first scan that fails holds nothing.
             yield* registry.refreshWorkspaceSnapshot(at);
