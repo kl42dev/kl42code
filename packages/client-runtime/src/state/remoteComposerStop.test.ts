@@ -1,21 +1,259 @@
 import {
+  AuthOrchestrationOperateScope,
   CommandId,
   EnvironmentId,
+  NodeId,
+  ORCHESTRATION_V2_WS_METHODS,
+  ProviderDriverKind,
   RemoteComposerStopFeedbackV1,
   RunId,
   ThreadId,
+  type AuthSessionState,
 } from "@t3tools/contracts";
+import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { expect, it } from "vite-plus/test";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import { vi } from "vite-plus/test";
 import wire from "../../../contracts/src/__fixtures__/remoteComposerStop.json" with { type: "json" };
 import presentation from "./remoteComposerStop.fixture.json" with { type: "json" };
+import {
+  AVAILABLE_CONNECTION_STATE,
+  ConnectionBlockedError,
+  PrimaryConnectionTarget,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+  type TeamHostConnectionTarget,
+  type TeamHostHttpAuthorization,
+} from "../connection/model.ts";
+import { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { StopFacts } from "../remoteComposerStop.ts";
-import { createComposerStopStore } from "./remoteComposerStop.ts";
+import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
+import type { RpcSession } from "../rpc/session.ts";
+import { v2Now, v2Projection } from "./orchestrationV2TestFixtures.ts";
+import { createComposerStopStore, createRemoteComposerStop } from "./remoteComposerStop.ts";
 
 const decode = Schema.decodeUnknownSync(RemoteComposerStopFeedbackV1);
 const thread = { environmentId: EnvironmentId.make("here"), threadId: ThreadId.make("parent") };
 const work = { remoteOnly: true, hasWork: true, runId: null };
 const socket = { generation: 1 };
+
+const bindController = Effect.fn("TestComposerStop.bindController")(function* (
+  access: "ordinary" | "trusted-operator" | "expired" | "viewer",
+) {
+  const { environmentId, threadId } = thread;
+  const ordinary = access === "ordinary";
+  const viewer = access === "viewer";
+  const origin = "https://environment.example.test";
+  const team: TeamHostConnectionTarget = {
+    _tag: "TeamHostConnectionTarget",
+    environmentId,
+    label: "Team Host",
+    origin,
+    probe: Effect.succeed("answered"),
+    prepare: Effect.die("unused"),
+    deny: () => Effect.void,
+  };
+  const target = ordinary
+    ? new PrimaryConnectionTarget({
+        environmentId,
+        label: "Ordinary host",
+        httpBaseUrl: origin,
+        wsBaseUrl: "wss://environment.example.test",
+      })
+    : team;
+  const lease: TeamHostHttpAuthorization = {
+    _tag: "TeamHost",
+    permissions: TEAM_HOST_PERMISSIONS[viewer ? "viewer" : "trusted-operator"],
+    expiresAtEpochMs: 1,
+    valid:
+      access === "expired"
+        ? Effect.fail(new ConnectionBlockedError({ reason: "authentication", detail: "Expired" }))
+        : Effect.void,
+    ended: Effect.never,
+    release: Effect.void,
+    deny: () => Effect.void,
+    request: () => Effect.die("unused"),
+  };
+  const prepared: PreparedConnection = {
+    environmentId,
+    label: target.label,
+    httpBaseUrl: origin,
+    socketUrl: "wss://environment.example.test/ws",
+    httpAuthorization: ordinary ? null : lease,
+    target,
+  };
+  const mutations: CommandId[] = [];
+  const reads: CommandId[] = [];
+  const session: RpcSession = {
+    client: {
+      [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: ({ commandId }) =>
+        Effect.sync(() => {
+          mutations.push(commandId);
+          return { sequence: 1 };
+        }),
+      [ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop]: ({ commandId }) =>
+        Stream.suspend(() => {
+          reads.push(commandId);
+          return Stream.make(
+            decode({
+              ...(ordinary ? wire.removed : wire.trusted_operator_confirmed),
+              commandId,
+              threadId,
+            }),
+          );
+        }),
+    } as Pick<
+      WsRpcProtocolClient,
+      | typeof ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop
+      | typeof ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop
+    > as WsRpcProtocolClient,
+    initialConfig: Effect.die("capabilities come from the live config atom"),
+    subscribeServerConfig: () => Stream.empty,
+    ready: Effect.void,
+    probe: Effect.void,
+    inboundFrames: Effect.succeed(0),
+    closed: Effect.never,
+  };
+  const supervisor = EnvironmentSupervisor.of({
+    target,
+    state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+      ...AVAILABLE_CONNECTION_STATE,
+      phase: "connected",
+    }),
+    session: yield* SubscriptionRef.make(Option.some(session)),
+    prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+    connect: Effect.void,
+    disconnect: Effect.void,
+    retryNow: Effect.void,
+  });
+  const authSession: AuthSessionState = {
+    authenticated: true,
+    auth: {
+      policy: "remote-reachable",
+      bootstrapMethods: [],
+      sessionMethods: [],
+      sessionCookieName: "test",
+    },
+    permissions: [AuthOrchestrationOperateScope],
+  };
+  const http = HttpClient.make((request, url) => {
+    expect(ordinary).toBe(true);
+    expect(url.pathname).toBe("/api/auth/session");
+    return Effect.sync(() => HttpClientResponse.fromWeb(request, Response.json(authSession)));
+  });
+  const runtime = Atom.runtime(
+    Layer.mergeAll(
+      Layer.succeed(EnvironmentRegistry, {
+        followStream: (_id, stream) =>
+          Stream.provideService(stream, EnvironmentSupervisor, supervisor),
+        run: (_id, effect) => Effect.provideService(effect, EnvironmentSupervisor, supervisor),
+        runStream: (_id, stream) =>
+          Stream.provideService(stream, EnvironmentSupervisor, supervisor),
+      } as EnvironmentRegistry["Service"]),
+      Layer.succeed(HttpClient.HttpClient, http),
+      Layer.succeed(
+        SecureRandom.SecureRandom,
+        SecureRandom.make((size) => new Uint8Array(size)),
+      ),
+    ),
+  );
+  const quiet = Atom.make({
+    environmentId,
+    projection: {
+      ...v2Projection,
+      subagents: [
+        {
+          id: NodeId.make("remote"),
+          threadId,
+          runId: null,
+          parentNodeId: NodeId.make("root"),
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: v2Projection.thread.providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          remoteChild: { environmentId: EnvironmentId.make("peer"), threadId, label: "Peer" },
+          nativeTaskRef: null,
+          prompt: "",
+          title: null,
+          model: null,
+          status: "running" as const,
+          result: null,
+          startedAt: v2Now,
+          completedAt: null,
+          updatedAt: v2Now,
+        },
+      ],
+    },
+  });
+  const caps = Atom.make({
+    session,
+    capabilities: {
+      repositoryIdentity: false,
+      threadStop: true,
+      remoteComposerStopReadV1: true,
+    } as const,
+  });
+  const bind = createRemoteComposerStop(runtime, {
+    quietThreadAtom: () => quiet,
+    server: { composerStopCapabilitiesAtom: () => caps },
+    interruptTurn: { label: "legacy", run: () => Effect.die("unexpected ordinary Stop") },
+  });
+  return { bind, mutations, reads };
+});
+
+it.effect.each([
+  { access: "ordinary", allowed: true },
+  { access: "trusted-operator", allowed: true },
+  { access: "expired", allowed: false },
+  { access: "viewer", allowed: false },
+] as const)("binds guarded Stop with $access authority", ({ access, allowed }) =>
+  Effect.gen(function* () {
+    const { bind, mutations, reads } = yield* bindController(access);
+    yield* Effect.promise(async () => {
+      vi.useFakeTimers();
+      const registry = AtomRegistry.make();
+      const controller = bind(registry, thread, { client: "web", access: "direct" });
+      const settled = Promise.withResolvers<void>();
+      const unsubscribe = controller.subscribe(() => {
+        if (controller.getSnapshot().phase === "settled") settled.resolve();
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(controller.getSnapshot().action).toEqual(
+          allowed
+            ? { kind: "guarded_remote", enabled: true, label: "stop_thread" }
+            : { kind: "none", enabled: false, reason: "permission_denied" },
+        );
+        expect(await controller.press()).toEqual({ kind: allowed ? "guarded" : "ignored" });
+        if (allowed) {
+          await settled.promise;
+          expect(mutations).toHaveLength(1);
+          expect(reads).toEqual(mutations);
+          expect(controller.getSnapshot().feedback?.headline).toBe("confirmed");
+        } else {
+          expect(mutations).toEqual([]);
+          expect(reads).toEqual([]);
+        }
+      } finally {
+        unsubscribe();
+        registry.dispose();
+        vi.useRealTimers();
+      }
+    });
+  }),
+);
 
 function setup(
   input: {
