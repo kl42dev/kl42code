@@ -66,7 +66,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
-import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
+import { isScratchFolderRoot } from "../project/scratchFolderRoot.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import {
@@ -684,14 +684,9 @@ const make = Effect.gen(function* () {
   const runningJobs = new Map<string, ActiveJob>();
   const queuedJobs = new Map<string, ActiveJob>();
 
-  const isScratchWorkspaceRoot = (workspaceRoot: string): boolean => {
-    if (Option.isNone(serverConfig)) return false;
-    const expected = scratchFolderRoot(serverConfig.value.baseDir, path);
-    const actual = path.resolve(workspaceRoot);
-    return ignoreMissingPathCase
-      ? actual.toLowerCase() === expected.toLowerCase()
-      : actual === expected;
-  };
+  const isScratchWorkspaceRoot = (workspaceRoot: string): boolean =>
+    Option.isSome(serverConfig) &&
+    isScratchFolderRoot(workspaceRoot, serverConfig.value.baseDir, path, platform);
 
   /** Resolves thread/project projection identity without touching the filesystem. */
   const resolveProjectionTarget = Effect.fn("SkillInventory.resolveProjectionTarget")(function* (

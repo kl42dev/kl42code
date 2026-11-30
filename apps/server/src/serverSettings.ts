@@ -71,7 +71,6 @@ import { hasHostRecord, supportsPiDurableHost } from "@t3tools/provider-pi-durab
 import { PI_DURABLE_CONTROL_DIRECTORY } from "@t3tools/contracts/piDurableHost";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
-import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { withoutIncompleteProjectContextDefaults } from "@t3tools/shared/projectSettings";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import {
@@ -85,7 +84,7 @@ import { gatewayPresetDriver } from "./gateway/presetDriver.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { knownDriverHasDefaultInstance, knownDriverLabels } from "./policy/managedProviders.ts";
 import * as ManagedSettings from "./policy/managedSettings.ts";
-import { scratchFolderRoot } from "./project/scratchFolderRoot.ts";
+import { isScratchFolderRoot } from "./project/scratchFolderRoot.ts";
 import * as PiDurableRecovery from "./provider/PiDurableRecovery.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
@@ -930,8 +929,9 @@ const requireActiveNonScratchProject = Effect.fn("serverSettings.requireActiveNo
   function* (input: {
     readonly sql: SqlClient.SqlClient;
     readonly projectId: ProjectId;
-    readonly scratchRootComparison: string | undefined;
+    readonly baseDir: string | undefined;
     readonly pathService: Path.Path | undefined;
+    readonly platform: NodeJS.Platform;
   }) {
     const rows = yield* input.sql<{ readonly workspaceRoot: string }>`
       SELECT workspace_root AS "workspaceRoot"
@@ -960,16 +960,15 @@ const requireActiveNonScratchProject = Effect.fn("serverSettings.requireActiveNo
         lockedByPolicy: null,
       });
     }
-    if (input.scratchRootComparison !== undefined && input.pathService !== undefined) {
-      const projectRootComparison = normalizeProjectPathForComparison(
-        input.pathService.resolve(project.workspaceRoot),
-      );
-      if (projectRootComparison === input.scratchRootComparison) {
-        return yield* new ProjectHarnessPinsError({
-          reason: "project-unavailable",
-          lockedByPolicy: null,
-        });
-      }
+    if (
+      input.baseDir !== undefined &&
+      input.pathService !== undefined &&
+      isScratchFolderRoot(project.workspaceRoot, input.baseDir, input.pathService, input.platform)
+    ) {
+      return yield* new ProjectHarnessPinsError({
+        reason: "project-unavailable",
+        lockedByPolicy: null,
+      });
     }
   },
 );
@@ -1142,12 +1141,8 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const pathOption = yield* Effect.serviceOption(Path.Path);
   const platformOption = yield* Effect.serviceOption(HostProcess.Platform);
   const architectureOption = yield* Effect.serviceOption(HostProcess.Architecture);
-  const scratchRootComparison =
-    Option.isSome(configOption) && Option.isSome(pathOption)
-      ? normalizeProjectPathForComparison(
-          scratchFolderRoot(configOption.value.baseDir, pathOption.value),
-        )
-      : undefined;
+  const testBaseDir = Option.isSome(configOption) ? configOption.value.baseDir : undefined;
+  const testPlatform: NodeJS.Platform = Option.getOrElse(platformOption, () => "linux");
   const piDurableAllowed =
     Option.isSome(configOption) &&
     Option.isSome(platformOption) &&
@@ -1224,8 +1219,9 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       ? requireActiveNonScratchProject({
           sql: sqlOption.value,
           projectId,
-          scratchRootComparison,
+          baseDir: testBaseDir,
           pathService: Option.getOrUndefined(pathOption),
+          platform: testPlatform,
         })
       : Effect.void;
 
@@ -1708,9 +1704,6 @@ const make = Effect.gen(function* () {
     : "unsupported-platform";
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
-  const scratchRootComparison = normalizeProjectPathForComparison(
-    scratchFolderRoot(config.baseDir, pathService),
-  );
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const sql = yield* SqlClient.SqlClient;
   const {
@@ -2539,8 +2532,9 @@ const make = Effect.gen(function* () {
           yield* requireActiveNonScratchProject({
             sql,
             projectId: input.projectId,
-            scratchRootComparison,
+            baseDir: config.baseDir,
             pathService,
+            platform,
           });
           return pageProjectHarnessPins(
             current,
@@ -2560,8 +2554,9 @@ const make = Effect.gen(function* () {
             yield* requireActiveNonScratchProject({
               sql,
               projectId: input.projectId,
-              scratchRootComparison,
+              baseDir: config.baseDir,
               pathService,
+              platform,
             });
             const effectiveCurrent = toEffective(current);
             return yield* validateAndApplyProjectHarnessPins({
