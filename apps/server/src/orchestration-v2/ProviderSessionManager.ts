@@ -4,6 +4,7 @@ import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
+  type ContextPolicyBinding,
   type ContextPolicySnapshot,
   isOrchestrationV2WorkActive,
   ModelSelection,
@@ -356,6 +357,17 @@ export interface ProviderSessionManagerV2Shape {
     continuationGeneration?: string,
     threadId?: ThreadId,
   ) => Effect.Effect<boolean>;
+  readonly readLiveContextPolicyBinding: (input: {
+    readonly providerSessionId: ProviderSessionId;
+    readonly continuationGeneration: string;
+    readonly threadId: ThreadId;
+  }) => Effect.Effect<
+    | {
+        readonly binding: ContextPolicyBinding;
+        readonly windowTokens?: number;
+      }
+    | undefined
+  >;
   readonly close: (
     providerSessionId: ProviderSessionId,
   ) => Effect.Effect<void, ProviderSessionManagerV2Error>;
@@ -4195,6 +4207,20 @@ export const layerWithOptions = (
                 (continuationGeneration === undefined ||
                   entry.continuationGeneration === continuationGeneration)
               );
+            }),
+          ),
+        readLiveContextPolicyBinding: ({ providerSessionId, continuationGeneration, threadId }) =>
+          Ref.get(sessions).pipe(
+            Effect.flatMap((current) => {
+              const entry = current.get(sessionKey(providerSessionId));
+              if (
+                entry === undefined ||
+                !entry.attachedThreadIds.has(threadId) ||
+                entry.continuationGeneration !== continuationGeneration
+              ) {
+                return Effect.succeed(undefined);
+              }
+              return entry.runtime.currentContextPolicyBinding ?? Effect.succeed(undefined);
             }),
           ),
         get: Effect.fn("ProviderSessionManager.get")(

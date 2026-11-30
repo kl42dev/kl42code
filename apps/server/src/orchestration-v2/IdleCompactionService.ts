@@ -17,7 +17,10 @@ import * as Stream from "effect/Stream";
 
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { isClaudeLegacyIdleCompactionSuppressed } from "./EffectiveContextPolicy.ts";
+import {
+  isClaudeLegacyIdleCompactionSuppressed,
+  latestObservedProviderThreadWindowTokens,
+} from "./EffectiveContextPolicy.ts";
 import { idleCompactionWindow } from "./IdleCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -96,17 +99,10 @@ export const make = Effect.gen(function* () {
         const activeProviderThread = records.providerThreads.find(
           (candidate) => candidate.id === records.thread.activeProviderThreadId,
         );
-        const latestUsageWindow = records.providerTurns
-          .filter(
-            (turn) =>
-              activeProviderThread !== undefined &&
-              turn.providerThreadId === activeProviderThread.id &&
-              turn.tokenUsage !== undefined,
-          )
-          .toSorted(
-            (left, right) =>
-              Date.parse(right.tokenUsage!.updatedAt) - Date.parse(left.tokenUsage!.updatedAt),
-          )[0]?.tokenUsage?.maxTokens;
+        const latestUsageWindow = latestObservedProviderThreadWindowTokens(
+          activeProviderThread?.id,
+          records.providerTurns,
+        );
         if (
           resolveIdleCompaction(current, records.thread.providerInstanceId) !==
             "beforeCacheExpires" ||

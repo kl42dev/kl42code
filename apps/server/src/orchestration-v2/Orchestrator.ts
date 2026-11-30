@@ -296,6 +296,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as ServerSettings from "../serverSettings.ts";
 import {
   isClaudeLegacyIdleCompactionSuppressed,
+  latestObservedProviderThreadWindowTokens,
   resolveEffectiveContextPolicy,
 } from "./EffectiveContextPolicy.ts";
 
@@ -2217,6 +2218,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly modelSelection: ModelSelection;
     readonly freshContext: boolean;
     readonly providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>;
+    readonly providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
     readonly message: Pick<
       OrchestrationV2ConversationMessage,
       "text" | "attachments" | "idleCompaction"
@@ -2238,6 +2240,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : input.providerThreads.find(
             (candidate) => candidate.id === input.thread.activeProviderThreadId,
           );
+    const observedWindowTokens = latestObservedProviderThreadWindowTokens(
+      activeProviderThread?.id,
+      input.providerTurns,
+    );
     const adapterDriver = yield* providerAdapters.get(input.modelSelection.instanceId).pipe(
       Effect.map((adapter) => adapter.driver),
       Effect.orElseSucceed(() => undefined),
@@ -2261,6 +2267,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           modelSelection: input.modelSelection,
           settings,
           providerThread: activeProviderThread,
+          observedWindowTokens,
           providerSessions,
         });
       })
@@ -3572,6 +3579,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 : run.modelSelection,
             freshContext: run.freshContext === true,
             providerThreads: projection.providerThreads,
+            providerTurns: projection.providerTurns,
             message: queuedMessage,
           }));
         if (
@@ -9098,6 +9106,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             modelSelection: command.modelSelection ?? projection.thread.modelSelection,
             freshContext: command.freshContext === true,
             providerThreads: projection.providerThreads,
+            providerTurns: projection.providerTurns,
             message: command,
           }).pipe(mapDispatchError(command)))))
     ) {
@@ -18573,12 +18582,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             });
           }
           if (selectedMessage.idleCompaction !== undefined) {
+            const activeProviderThreadIds =
+              projection.thread.activeProviderThreadId === null
+                ? []
+                : [projection.thread.activeProviderThreadId];
             const idleProjection = yield* loadProjectionForCommand(
               command,
-              ["providerThreads", "nodes", "attempts"],
-              projection.thread.activeProviderThreadId === null
-                ? undefined
-                : { providerThreadIds: [projection.thread.activeProviderThreadId] },
+              ["providerThreads", "providerTurns", "nodes", "attempts"],
+              {
+                providerThreadIds: activeProviderThreadIds,
+                providerTurnThreadIds: activeProviderThreadIds,
+                latestProviderTurnUsageOnly: true,
+              },
             ).pipe(mapDispatchError(command));
             if (
               yield* isSuppressedTaggedIdleCompaction({
@@ -18586,6 +18601,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 modelSelection: selectedRun.modelSelection,
                 freshContext: selectedRun.freshContext === true,
                 providerThreads: idleProjection.providerThreads,
+                providerTurns: idleProjection.providerTurns,
                 message: selectedMessage,
               }).pipe(mapDispatchError(command))
             ) {
@@ -18855,11 +18871,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         preview.value.thread.archivedAt === null &&
         preview.value.thread.deletedAt === null
       ) {
+        const activeProviderThreadId =
+          command.freshContext === true ? null : preview.value.thread.activeProviderThreadId;
+        const previewTurns =
+          activeProviderThreadId === null
+            ? []
+            : Option.getOrElse(
+                yield* projectionStore
+                  .getThreadRecords(command.threadId, ["providerTurns"], {
+                    providerTurnThreadIds: [activeProviderThreadId],
+                    latestProviderTurnUsageOnly: true,
+                  })
+                  .pipe(
+                    Effect.map((records) => records.providerTurns),
+                    Effect.option,
+                  ),
+                () => [],
+              );
         suppressedTaggedDispatch = yield* isSuppressedTaggedIdleCompaction({
           thread: preview.value.thread,
           modelSelection: command.modelSelection ?? preview.value.thread.modelSelection,
           freshContext: command.freshContext === true,
           providerThreads: preview.value.providerThreads,
+          providerTurns: previewTurns,
           message: command,
         }).pipe(mapDispatchError(command));
       }

@@ -16171,6 +16171,24 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           driver: CLAUDE_PROVIDER,
           providerSessionId: input.providerSessionId,
           providerSession: session,
+          currentContextPolicyBinding:
+            CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent
+              ? Ref.get(queryContext).pipe(
+                  Effect.map((live) => {
+                    if (live === null || live.stopping || live.contextPolicyBinding === undefined) {
+                      return undefined;
+                    }
+                    const windowTokens =
+                      live.contextPolicyWindow?.model === live.selection.apiModelId
+                        ? live.contextPolicyWindow.tokens
+                        : undefined;
+                    return {
+                      binding: live.contextPolicyBinding,
+                      ...(windowTokens === undefined ? {} : { windowTokens }),
+                    };
+                  }),
+                )
+              : Effect.succeed(undefined),
           getModelContextWindow: (selection) => claudeContextWindow(selection) ?? undefined,
           events: Stream.fromEffectRepeat(Queue.take(events)),
           backgroundTasksEndWithProcess: true,

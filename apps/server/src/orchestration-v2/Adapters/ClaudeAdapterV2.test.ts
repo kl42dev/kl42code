@@ -5577,6 +5577,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.gen(function* () {
           const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
           let secondOpenDialogResult: unknown;
+          let secondOpenLiveBinding: unknown = "unset";
+          let readLiveBindingDuringSecondOpen: Effect.Effect<unknown> = Effect.succeed("unset");
           const harness = yield* makeWakeHarnessWithOptions({
             contextPolicyQualification: Effect.succeed(qualification),
             readContextPolicy: (queryOptions) =>
@@ -5589,15 +5591,23 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             close: () => Effect.void,
             beforeOpen: (index, queryOptions) =>
               index === 1
-                ? Effect.promise(() =>
-                    queryOptions.onUserDialog!(
-                      {
-                        dialogKind: "resume_return",
-                        payload: { sessionAgeMinutes: 90, estimatedTokens: 250_000 },
-                      },
-                      { signal: new AbortController().signal, requestId: "dialog-reopen-q2" },
+                ? readLiveBindingDuringSecondOpen.pipe(
+                    Effect.tap((live) =>
+                      Effect.sync(() => {
+                        secondOpenLiveBinding = live;
+                      }),
                     ),
-                  ).pipe(
+                    Effect.andThen(
+                      Effect.promise(() =>
+                        queryOptions.onUserDialog!(
+                          {
+                            dialogKind: "resume_return",
+                            payload: { sessionAgeMinutes: 90, estimatedTokens: 250_000 },
+                          },
+                          { signal: new AbortController().signal, requestId: "dialog-reopen-q2" },
+                        ),
+                      ),
+                    ),
                     Effect.tap((outcome) =>
                       Effect.sync(() => {
                         secondOpenDialogResult = outcome;
@@ -5607,6 +5617,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   )
                 : Effect.void,
           });
+          readLiveBindingDuringSecondOpen =
+            harness.runtime.currentContextPolicyBinding ?? Effect.succeed("missing-reader");
           const now = yield* DateTime.now;
           const firstPolicy = policy(1, fixed(100_000), basis);
           const firstTurn = turn(harness, now, 1, firstPolicy);
@@ -5619,6 +5631,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             },
           });
           const q1Options = harness.openedQueries[0]!;
+          // Live runtime exposes the confirmed query binding once Q1 is installed, without
+          // inventing an observed runtime window before a result frame reports modelUsage.
+          assert.isDefined(harness.runtime.currentContextPolicyBinding);
+          const q1LiveBinding = yield* harness.runtime.currentContextPolicyBinding!;
+          assert.isUndefined(q1LiveBinding?.windowTokens);
+          assert.equal(q1LiveBinding?.binding.basis.windowTokens, 200_000);
+          assert.deepEqual(q1LiveBinding?.binding.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
           // Current live Q1 has a verified applied threshold binding -> suppressed without prompting.
           const q1Outcome = yield* Effect.race(
             Effect.promise(() =>
@@ -5647,7 +5669,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               contextPolicyRevision: secondPolicy.threadRevision!,
             },
           });
+          assert.isUndefined(secondOpenLiveBinding);
           assert.deepEqual(secondOpenDialogResult, { behavior: "cancelled" });
+          const q2LiveBinding = yield* harness.runtime.currentContextPolicyBinding!;
+          assert.isUndefined(q2LiveBinding?.windowTokens);
+          assert.equal(q2LiveBinding?.binding.basis.windowTokens, 200_000);
+          assert.deepEqual(q2LiveBinding?.binding.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 120_000 },
+          });
 
           // Stale Q1 callback after replacement must NOT suppress -> falls through to ask user.
           const staleQ1Dialog = yield* Effect.promise(() =>

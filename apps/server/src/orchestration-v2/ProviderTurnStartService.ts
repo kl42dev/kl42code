@@ -6,7 +6,10 @@ import {
   filterContextPolicyEvidence,
   matchesContextPolicyAttachment,
 } from "./ContextPolicyAttachment.ts";
-import { isClaudeLegacyIdleCompactionSuppressed } from "./EffectiveContextPolicy.ts";
+import {
+  isClaudeLegacyIdleCompactionSuppressed,
+  latestObservedProviderThreadWindowTokens,
+} from "./EffectiveContextPolicy.ts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
@@ -1063,23 +1066,33 @@ export const layer: Layer.Layer<
             threadContextPolicyRevision: undefined as CommandId | null | undefined,
           };
         }
+        const currentRecords =
+          run.freshContext === true
+            ? undefined
+            : Option.getOrUndefined(
+                yield* projectionStore
+                  .getThreadRecords(projection.thread.id, ["providerThreads", "providerTurns"], {
+                    providerThreadIds: [providerThread.id],
+                    providerTurnThreadIds: [providerThread.id],
+                    latestProviderTurnUsageOnly: true,
+                  })
+                  .pipe(Effect.option),
+              );
         const currentProviderThread =
           run.freshContext === true
             ? undefined
-            : (yield* projectionStore
-                .getThreadRecords(projection.thread.id, ["providerThreads"], {
-                  providerThreadIds: [providerThread.id],
-                })
-                .pipe(Effect.option)).pipe(
-                Option.flatMap(({ providerThreads }) => Option.fromNullishOr(providerThreads[0])),
-                Option.getOrElse(() => providerThread),
-              );
+            : (currentRecords?.providerThreads[0] ?? providerThread);
+        const observedWindowTokens = latestObservedProviderThreadWindowTokens(
+          currentProviderThread?.id,
+          currentRecords?.providerTurns ?? [],
+        );
         const suppressed = yield* isClaudeLegacyIdleCompactionSuppressed({
           driver: providerThread.driver,
           thread: freshThread.value,
           modelSelection: run.modelSelection,
           settings,
           providerThread: currentProviderThread,
+          observedWindowTokens,
           providerSessions,
         });
         return {

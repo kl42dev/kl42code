@@ -1078,6 +1078,17 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly contextPolicyReopen?: ProviderAdapterV2ContextPolicyReopen;
   /** Set by the session manager for the live process generation. */
   readonly contextPolicyGeneration?: string;
+  /**
+   * Returns the current live query's confirmed context policy binding (when not closing or being
+   * replaced), or undefined when no live query currently holds a confirmed binding.
+   */
+  readonly currentContextPolicyBinding?: Effect.Effect<
+    | {
+        readonly binding: ContextPolicyBinding;
+        readonly windowTokens?: number;
+      }
+    | undefined
+  >;
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
   /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */
   readonly subscribeEvents?: Effect.Effect<ProviderAdapterV2EventSubscription>;

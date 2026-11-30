@@ -528,6 +528,36 @@ describe("IdleCompactionService", () => {
       expectedReads: 1,
       expectedDispatches: 1,
     },
+    {
+      name: "applied native threshold with missing observed window keeps legacy timer active",
+      threadPolicy: {
+        mode: "threshold" as const,
+        at: { unit: "tokens" as const, value: 120_000 },
+      },
+      bindingResult: {
+        status: "applied" as const,
+        target: { mode: "threshold" as const, atTokens: 120_000 },
+      },
+      observedWindowTokens: undefined,
+      bindingLive: true,
+      expectedReads: 1,
+      expectedDispatches: 1,
+    },
+    {
+      name: "applied native threshold stops suppressing immediately when the live SDK query is replaced under the same manager generation before invalidation persists",
+      threadPolicy: {
+        mode: "threshold" as const,
+        at: { unit: "tokens" as const, value: 120_000 },
+      },
+      bindingResult: {
+        status: "applied" as const,
+        target: { mode: "threshold" as const, atTokens: 120_000 },
+      },
+      bindingLive: true,
+      queryBindingReplaced: true,
+      expectedReads: 1,
+      expectedDispatches: 1,
+    },
   ])("$name", (scenario) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
@@ -582,7 +612,9 @@ describe("IdleCompactionService", () => {
             ...base.providerTurns[0]!,
             tokenUsage: {
               ...base.providerTurns[0]!.tokenUsage!,
-              maxTokens: observedWindowTokens,
+              ...(observedWindowTokens === undefined
+                ? { maxTokens: undefined }
+                : { maxTokens: observedWindowTokens }),
             },
           },
         ],
@@ -659,6 +691,27 @@ describe("IdleCompactionService", () => {
                 id === sessionId &&
                 gen === generation &&
                 tid === threadId,
+            ),
+          readLiveContextPolicyBinding: ({
+            providerSessionId,
+            continuationGeneration,
+            threadId: tid,
+          }) =>
+            Effect.succeed(
+              "bindingLive" in scenario &&
+                scenario.bindingLive === true &&
+                !("queryBindingReplaced" in scenario && scenario.queryBindingReplaced === true) &&
+                binding !== undefined &&
+                providerSessionId === sessionId &&
+                continuationGeneration === generation &&
+                tid === threadId
+                ? {
+                    binding,
+                    ...(observedWindowTokens === undefined
+                      ? {}
+                      : { windowTokens: binding.basis.windowTokens }),
+                  }
+                : undefined,
             ),
         }),
       );
