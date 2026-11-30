@@ -167,6 +167,7 @@ const makeSkillInventoryHarness = (input: {
   readonly getProject?: (projectId: ProjectId) => ProjectStore.ProjectRow | undefined;
   readonly threads?: ReadonlyArray<OrchestrationV2AppThread>;
   readonly providers?: () => ReadonlyArray<ServerProvider>;
+  readonly beforeReadingProviders?: Effect.Effect<void>;
   readonly instances?: ReadonlyArray<ProviderInstance>;
   readonly workspaceSkillInventory?: (req: {
     readonly instanceId: ProviderInstanceId;
@@ -191,7 +192,9 @@ const makeSkillInventoryHarness = (input: {
   };
 
   const providerRegistryLayer = Layer.mock(ProviderRegistry)({
-    getProviders: Effect.sync(() => (input.providers ? input.providers() : [])),
+    getProviders: (input.beforeReadingProviders ?? Effect.void).pipe(
+      Effect.andThen(Effect.sync(() => input.providers?.() ?? [])),
+    ),
     refresh: () => Effect.die("SkillInventory must never call ProviderRegistry.refresh"),
     refreshInstance: () =>
       input.allowRefreshMachineSkills?.()
@@ -523,15 +526,17 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
 
         yield* Effect.gen(function* () {
           const service = yield* SkillInventory.SkillInventory;
-          const req = (index: number, refresh = false) =>
+          const req = (index: number, refresh = false, sessionId = SESSION_A) =>
             service.listInventory(
               { target: { kind: "thread", threadId: ThreadId.make(`thread-${index}`) }, refresh },
-              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+              { sessionId, scopes: FULL_SCOPES },
             );
 
           // Start 4 running jobs.
           const runningFibers = yield* Effect.forEach([0, 1, 2, 3], (i) =>
-            Effect.forkChild(req(i), { startImmediately: true }),
+            Effect.forkChild(req(i, false, i === 1 ? SESSION_B : SESSION_A), {
+              startImmediately: true,
+            }),
           );
           for (const i of [0, 1, 2, 3]) {
             yield* Deferred.await(started.get(threads[i]!.worktreePath!)!);
@@ -589,6 +594,14 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           assert.strictEqual(cached0.checkout, "worktree");
           assert.strictEqual(callsByTarget.get(threads[0]!.worktreePath!), callsBeforeCacheHit);
 
+          // Disconnect with a job still running. Reconnecting cannot adopt that abandoned job.
+          yield* Fiber.join(runningFibers[1]!);
+          yield* service.releaseSession(SESSION_B);
+          assert.strictEqual((yield* req(1, false, SESSION_B)).coverage, "partial-pending");
+          const afterAbandoned = yield* Effect.forkChild(req(5), { startImmediately: true });
+          yield* Deferred.succeed(releases.get(threads[1]!.worktreePath!)!, undefined);
+          yield* Deferred.await(started.get(threads[5]!.worktreePath!)!);
+
           // Release remaining running fibers before joining/cleaning up all waiters.
           for (let i = 1; i < totalTargets; i += 1) {
             yield* Deferred.succeed(releases.get(threads[i]!.worktreePath!)!, undefined);
@@ -596,6 +609,9 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           const completed4 = yield* Fiber.join(queuedAfterTimeout);
           assert.strictEqual(completed4.coverage, "held");
           assert.strictEqual(completed4.checkout, "worktree");
+          yield* Fiber.join(afterAbandoned);
+          assert.strictEqual((yield* req(1, false, SESSION_B)).coverage, "held");
+          assert.strictEqual(callsByTarget.get(threads[1]!.worktreePath!), 2);
           for (const fiber of [...runningFibers.slice(1), ...queuedFibers.slice(0, -1)]) {
             yield* Fiber.interrupt(fiber);
           }
@@ -2056,6 +2072,120 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
       }),
   );
 
+  it.effect("starts lexical snapshot expiry after held evidence has finished collecting", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const started = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      const target = { kind: "environment" } as const;
+      const session = { sessionId: SESSION_A, scopes: NARROW_SCOPES };
+      const layer = makeSkillInventoryHarness({
+        root,
+        path,
+        home: root,
+        beforeReadingProviders: Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(finish)),
+        ),
+        providers: () => [
+          makeProvider({
+            instanceId: "omp",
+            driver: "omp",
+            skills: ["first", "second"].map((name) => ({
+              name,
+              path: `omp:skill:${name}`,
+              enabled: true,
+            })),
+          }),
+        ],
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* SkillInventory.SkillInventory;
+        const waiting = yield* Effect.forkChild(
+          service.listInventory({ target, limit: 1 }, session),
+          {
+            startImmediately: true,
+          },
+        );
+        yield* Deferred.await(started);
+        yield* TestClock.adjust("2 seconds");
+        yield* Deferred.succeed(finish, undefined);
+        const first = yield* Fiber.join(waiting);
+        const next = service.listInventory({ target, cursor: first.nextCursor! }, session);
+        yield* TestClock.adjust("58 seconds");
+        assert.strictEqual((yield* next).snapshotId, first.snapshotId);
+        yield* TestClock.adjust("2 seconds");
+        const expired = yield* next.pipe(Effect.flip);
+        assert.instanceOf(expired, SkillInventoryError);
+        if (expired._tag === "SkillInventoryError")
+          assert.strictEqual(expired.reason, "cursor-expired");
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("releases departed owners and stops the timer when the last snapshot leaves", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const clock = yield* Clock.Clock;
+      let activeTimers = 0;
+      const trackedClock: Clock.Clock = {
+        ...clock,
+        sleep: (duration) =>
+          Effect.acquireUseRelease(
+            Effect.sync(() => {
+              activeTimers++;
+            }),
+            () => clock.sleep(duration),
+            () =>
+              Effect.sync(() => {
+                activeTimers--;
+              }),
+          ),
+      };
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const home = path.join(root, "home");
+      const skills = path.join(root, ".agents", "skills");
+      const projectId = ProjectId.make("release-inventory");
+      const target = { kind: "project", projectId } as const;
+      const first = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+      const second = { sessionId: SESSION_B, scopes: FULL_SCOPES };
+      yield* fs.makeDirectory(home);
+      yield* writeSkillFile(skills, "first", "# First\n");
+      yield* writeSkillFile(skills, "second", "# Second\n");
+      const layer = makeSkillInventoryHarness({
+        root,
+        home,
+        path,
+        projects: [makeProjectRow({ projectId, workspaceRoot: root })],
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* SkillInventory.SkillInventory;
+        const a = yield* service.listInventory({ target, limit: 1 }, first);
+        const b = yield* service.listInventory({ target, limit: 1 }, second);
+        assert.strictEqual(activeTimers, 1);
+        yield* service.releaseSession(SESSION_A);
+        const gone = yield* service
+          .listInventory({ target, cursor: a.nextCursor! }, first)
+          .pipe(Effect.flip);
+        assert.instanceOf(gone, SkillInventoryError);
+        if (gone._tag === "SkillInventoryError") assert.strictEqual(gone.reason, "cursor-expired");
+        const stillHere = yield* service.listInventory({ target, cursor: b.nextCursor! }, second);
+        assert.strictEqual(stillHere.snapshotId, b.snapshotId);
+        assert.strictEqual(activeTimers, 1);
+        yield* service.releaseSession(SESSION_B);
+        assert.strictEqual(activeTimers, 0);
+
+        yield* writeSkillFile(skills, "third", "# Third\n");
+        const reconnect = yield* service.listInventory({ target }, second);
+        assert.lengthOf(reconnect.rows, 3);
+      }).pipe(Effect.provide(layer), Effect.provideService(Clock.Clock, trackedClock));
+    }),
+  );
+
   it.effect("refresh keeps another session's pages and previews on the old generation", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -2149,12 +2279,26 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
 
           // (a) Single 16-payload budget: 16 enriched targets + 16 narrow first pages from distinct sessions
           //     cannot retain 32 payloads; p16-0 canonical payload must be evicted!
+          let oldestQuiet: SkillInventoryPage | undefined;
           for (let i = 0; i < 16; i += 1) {
-            yield* service.listInventory(
+            const page = yield* service.listInventory(
               { target: { kind: "project", projectId: ProjectId.make(`p16-${i}`) }, limit: 1 },
               { sessionId: AuthSessionId.make(`canon-${i}`), scopes: FULL_SCOPES },
             );
+            oldestQuiet ??= page;
           }
+          yield* service.listInventory(
+            { target: { kind: "project", projectId: ProjectId.make("p16-16") }, refresh: true },
+            { sessionId: AuthSessionId.make("canon-15"), scopes: FULL_SCOPES },
+          );
+          const quietContinued = yield* service.listInventory(
+            {
+              target: { kind: "project", projectId: ProjectId.make("p16-0") },
+              cursor: oldestQuiet!.nextCursor!,
+            },
+            { sessionId: AuthSessionId.make("canon-0"), scopes: FULL_SCOPES },
+          );
+          assert.strictEqual(quietContinued.snapshotId, oldestQuiet!.snapshotId);
           const scansBeforeNarrow = scanCounts.get("p16-0") ?? 0;
           for (let i = 0; i < 16; i += 1) {
             yield* service.listInventory(

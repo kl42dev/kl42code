@@ -4226,6 +4226,7 @@ export const layer = Layer.unwrap(
                   rpcSocketsBySession.set(session.sessionId, remaining);
                 } else {
                   rpcSocketsBySession.delete(session.sessionId);
+                  yield* skillInventory.releaseSession(session.sessionId);
                   yield* library.releaseSkillSummaryIndexes(session.sessionId);
                 }
               }),

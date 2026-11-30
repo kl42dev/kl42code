@@ -180,6 +180,7 @@ export class SkillInventory extends Context.Service<
       input: SkillReadFileInput,
       context: SkillInventoryRequestContext,
     ) => Effect.Effect<SkillReadFileResult, SkillInventoryError | EnvironmentAuthorizationError>;
+    readonly releaseSession: (sessionId: AuthSessionId) => Effect.Effect<void>;
   }
 >()("t3/provider/SkillInventory") {}
 
@@ -252,6 +253,7 @@ type GenerationEntry = {
   readonly generationId: string;
   canonicalKey: string | null;
   readonly ownerSessionId: AuthSessionId | null;
+  readonly sessions: Set<AuthSessionId>;
   readonly expiresAt: number;
   readonly payload: SnapshotPayload;
 };
@@ -296,6 +298,7 @@ type ActiveJob = {
   readonly key: string;
   readonly deferred: Deferred.Deferred<GenerationEntry, SkillInventoryError>;
   readonly runJob: () => Effect.Effect<SnapshotPayload, SkillInventoryError>;
+  readonly sessions: Set<AuthSessionId>;
   waiters: number;
   state: "queued" | "running" | "done";
 };
@@ -601,35 +604,30 @@ const make = Effect.gen(function* () {
   const queuedJobs = new Map<string, ActiveJob>();
   const generations = new Map<string, GenerationEntry>();
   const sessionHandles = new Map<SkillSnapshotId, SessionHandle>();
+  const expiryLock = Semaphore.makeUnsafe(1);
   let expiryFiber: Fiber.Fiber<void, never> | null = null;
-  let scheduledExpiryAt: number | null = null;
+  let scheduledExpiryAt = Infinity;
 
   const deleteGeneration = (id: string) => {
     if (!generations.delete(id)) return;
     for (const [sid, h] of sessionHandles) if (h.generationId === id) sessionHandles.delete(sid);
   };
 
-  const evictPayload = () => {
-    const owners = new Map<string, Set<AuthSessionId>>();
-    const payloadCounts = new Map<AuthSessionId, number>();
-    for (const { generationId, sessionId } of sessionHandles.values()) {
-      if (!owners.has(generationId)) owners.set(generationId, new Set());
-      const sessions = owners.get(generationId)!;
-      if (!sessions.has(sessionId)) {
-        sessions.add(sessionId);
+  const evictPayload = (incoming: ReadonlySet<AuthSessionId>) => {
+    const payloadCounts = new Map<AuthSessionId, number>(
+      Array.from(incoming, (sessionId) => [sessionId, 1]),
+    );
+    for (const g of generations.values()) {
+      for (const sessionId of g.sessions) {
         payloadCounts.set(sessionId, (payloadCounts.get(sessionId) ?? 0) + 1);
       }
     }
     let victim: string | undefined;
     let highestShare = 0;
-    for (const id of generations.keys()) {
-      const sessions = owners.get(id);
-      if (sessions === undefined) {
-        deleteGeneration(id);
-        return;
-      }
+    for (const [id, g] of generations) {
       // A shared payload consumes a slot for each owner; protect the owner with the fewest slots.
-      const share = Math.min(...Array.from(sessions, (sessionId) => payloadCounts.get(sessionId)!));
+      let share = Infinity;
+      for (const sessionId of g.sessions) share = Math.min(share, payloadCounts.get(sessionId)!);
       if (share > highestShare) {
         victim = id;
         highestShare = share;
@@ -638,44 +636,63 @@ const make = Effect.gen(function* () {
     if (victim !== undefined) deleteGeneration(victim);
   };
 
-  const syncExpiryTimer = Effect.fnUntraced(function* (now: number): Effect.fn.Return<void> {
-    const earliest =
-      generations.size === 0
-        ? null
-        : Math.min(...[...generations.values()].map((g) => g.expiresAt));
-    if (earliest === scheduledExpiryAt && expiryFiber !== null) return;
-    if (expiryFiber !== null) {
-      const prev = expiryFiber;
-      expiryFiber = null;
-      scheduledExpiryAt = null;
-      yield* Fiber.interrupt(prev);
-    }
-    if (earliest === null) return;
+  const discardExpired = (now: number) => {
+    for (const [id, g] of generations) if (now >= g.expiresAt) deleteGeneration(id);
+  };
+  const nextExpiryAt = () => Math.min(...Array.from(generations.values(), (g) => g.expiresAt));
+
+  // The expiry lock serializes replacement with the timer's own sweep.
+  const rearmExpiryTimer = Effect.fnUntraced(function* (): Effect.fn.Return<void> {
+    if (nextExpiryAt() === scheduledExpiryAt) return;
+    if (expiryFiber !== null) yield* Fiber.interrupt(expiryFiber);
+    const earliest = nextExpiryAt();
+    expiryFiber = null;
     scheduledExpiryAt = earliest;
+    if (earliest === Infinity) return;
     expiryFiber = yield* Effect.forkIn(
-      Effect.sleep(Duration.millis(Math.max(0, earliest - now))).pipe(
-        Effect.andThen(
-          Effect.gen(function* () {
-            const sweepNow = yield* Clock.currentTimeMillis;
-            expiryFiber = null;
-            scheduledExpiryAt = null;
-            for (const [id, g] of generations) if (sweepNow >= g.expiresAt) deleteGeneration(id);
-            yield* syncExpiryTimer(sweepNow);
-          }),
-        ),
-      ),
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        yield* Effect.sleep(Duration.millis(Math.max(0, earliest - now)));
+        yield* expiryLock.withPermit(
+          Effect.uninterruptible(
+            Effect.gen(function* () {
+              expiryFiber = null;
+              scheduledExpiryAt = Infinity;
+              discardExpired(yield* Clock.currentTimeMillis);
+              yield* rearmExpiryTimer();
+            }),
+          ),
+        );
+      }),
       serviceScope,
-      { startImmediately: true },
+      { startImmediately: true, uninterruptible: false },
     );
+  });
+  const syncExpiryTimer = expiryLock.withPermit(Effect.uninterruptible(rearmExpiryTimer()));
+
+  const releaseSession = Effect.fn("SkillInventory.releaseSession")(function* (
+    sessionId: AuthSessionId,
+  ) {
+    for (const job of runningJobs.values()) job.sessions.delete(sessionId);
+    for (const job of queuedJobs.values()) job.sessions.delete(sessionId);
+    for (const [id, h] of sessionHandles) if (h.sessionId === sessionId) sessionHandles.delete(id);
+    for (const [id, g] of generations) {
+      g.sessions.delete(sessionId);
+      if (g.sessions.size === 0) deleteGeneration(id);
+    }
+    yield* syncExpiryTimer;
   });
 
   const storeGeneration = Effect.fnUntraced(function* (
-    canonicalKey: string | null,
-    ownerSessionId: AuthSessionId | null,
+    owner: ActiveJob | AuthSessionId,
     completedAt: number,
     payload: SnapshotPayload,
   ) {
-    for (const [id, g] of generations) if (completedAt >= g.expiresAt) deleteGeneration(id);
+    const canonicalKey = typeof owner === "string" ? null : owner.key;
+    const ownerSessionId = typeof owner === "string" ? owner : null;
+    const sessions = typeof owner === "string" ? new Set([owner]) : owner.sessions;
+    if (sessions.size === 0) return yield* new SkillInventoryError({ reason: "cursor-expired" });
+    discardExpired(completedAt);
     if (canonicalKey !== null) {
       for (const g of generations.values())
         if (g.canonicalKey === canonicalKey) g.canonicalKey = null;
@@ -690,22 +707,20 @@ const make = Effect.gen(function* () {
       generationId: newOpaqueId(),
       canonicalKey,
       ownerSessionId,
+      sessions,
       expiresAt: completedAt + SKILL_INVENTORY_CACHE_TTL_MS,
       payload,
     };
-    if (generations.size >= SKILL_INVENTORY_CACHE_MAX_ENTRIES) evictPayload();
+    if (generations.size >= SKILL_INVENTORY_CACHE_MAX_ENTRIES) evictPayload(sessions);
     generations.set(gen.generationId, gen);
-    yield* syncExpiryTimer(completedAt);
+    yield* syncExpiryTimer;
     return gen;
   });
 
   const getCanonicalGeneration = (jobKey: string, now: number) => {
     for (const [id, g] of generations) {
       if (g.canonicalKey !== jobKey) continue;
-      if (now >= g.expiresAt) {
-        deleteGeneration(id);
-        return undefined;
-      }
+      if (now >= g.expiresAt) return undefined;
       generations.delete(id);
       generations.set(id, g);
       return g;
@@ -721,6 +736,9 @@ const make = Effect.gen(function* () {
     generation: GenerationEntry,
     now: number,
   ) {
+    if (!generations.has(generation.generationId) || now >= generation.expiresAt) {
+      return yield* new SkillInventoryError({ reason: "cursor-expired" });
+    }
     const evictOldest = (owner: AuthSessionId) => {
       for (const [id, h] of sessionHandles)
         if (h.sessionId === owner) return sessionHandles.delete(id);
@@ -742,6 +760,7 @@ const make = Effect.gen(function* () {
       counts.set(loudest[0], loudest[1] - 1);
     }
     const snapshotId = newOpaqueId();
+    generation.sessions.add(sessionId);
     sessionHandles.set(snapshotId, {
       generationId: generation.generationId,
       environmentId,
@@ -750,7 +769,6 @@ const make = Effect.gen(function* () {
       checkoutBinding: target.checkoutBinding,
       grantTier,
     });
-    yield* syncExpiryTimer(now);
     return snapshotId;
   });
 
@@ -766,8 +784,6 @@ const make = Effect.gen(function* () {
     const handle = sessionHandles.get(snapshotId);
     const generation = handle === undefined ? undefined : generations.get(handle.generationId);
     if (handle === undefined || generation === undefined || now >= generation.expiresAt) {
-      if (handle !== undefined) sessionHandles.delete(snapshotId);
-      if (generation !== undefined) deleteGeneration(generation.generationId);
       return yield* new SkillInventoryError({ reason: "cursor-expired" });
     }
     if (
@@ -1885,13 +1901,13 @@ const make = Effect.gen(function* () {
 
   const executeJob = (job: ActiveJob): Effect.Effect<void> =>
     job.runJob().pipe(
+      Effect.flatMap((payload) =>
+        Clock.currentTimeMillis.pipe(Effect.flatMap((at) => storeGeneration(job, at, payload))),
+      ),
       Effect.exit,
       Effect.flatMap((exit) =>
         Exit.isSuccess(exit)
-          ? Clock.currentTimeMillis.pipe(
-              Effect.flatMap((at) => storeGeneration(job.key, null, at, exit.value)),
-              Effect.flatMap((gen) => Deferred.succeed(job.deferred, gen)),
-            )
+          ? Deferred.succeed(job.deferred, exit.value)
           : Deferred.fail(
               job.deferred,
               Option.getOrElse(
@@ -1940,6 +1956,7 @@ const make = Effect.gen(function* () {
 
   const awaitEnrichedJob = Effect.fn("SkillInventory.awaitEnrichedJob")(function* (
     key: string,
+    sessionId: AuthSessionId,
     runJob: () => Effect.Effect<SnapshotPayload, SkillInventoryError>,
   ): Effect.fn.Return<Option.Option<GenerationEntry>, SkillInventoryError> {
     return yield* Effect.uninterruptibleMask((restore) =>
@@ -1947,6 +1964,9 @@ const make = Effect.gen(function* () {
         let job = runningJobs.get(key) ?? queuedJobs.get(key);
         let shouldStart = false;
         if (job !== undefined) {
+          // An abandoned job still occupies its slot until it finishes.
+          if (job.sessions.size === 0) return Option.none();
+          job.sessions.add(sessionId);
           job.waiters += 1;
         } else {
           const canRun = runningJobs.size < SKILL_INVENTORY_MAX_RUNNING_JOBS;
@@ -1955,6 +1975,7 @@ const make = Effect.gen(function* () {
             key,
             deferred: Deferred.makeUnsafe(),
             runJob,
+            sessions: new Set([sessionId]),
             waiters: 1,
             state: canRun ? "running" : "queued",
           };
@@ -2114,7 +2135,11 @@ const make = Effect.gen(function* () {
         held: yield* collectHeldProviders(recordedCwd, null, at),
         initialTruncated: false,
       });
-      return yield* respond(yield* storeGeneration(null, context.sessionId, at, payload), at);
+      const completedAt = yield* Clock.currentTimeMillis;
+      return yield* respond(
+        yield* storeGeneration(context.sessionId, completedAt, payload),
+        completedAt,
+      );
     });
 
     if (grantTier === "narrow") return yield* respondLexical(false, now);
@@ -2124,7 +2149,9 @@ const make = Effect.gen(function* () {
       const cached = getCanonicalGeneration(jobKey, now);
       if (cached !== undefined) return yield* respond(cached, now);
     }
-    const awaited = yield* awaitEnrichedJob(jobKey, () => runEnrichedScanJob(resolvedTarget));
+    const awaited = yield* awaitEnrichedJob(jobKey, context.sessionId, () =>
+      runEnrichedScanJob(resolvedTarget),
+    );
     if (Option.isSome(awaited))
       return yield* respond(awaited.value, yield* Clock.currentTimeMillis);
     return yield* respondLexical(true, yield* Clock.currentTimeMillis);
@@ -2248,7 +2275,7 @@ const make = Effect.gen(function* () {
     },
   );
 
-  return SkillInventory.of({ listInventory, readFile });
+  return SkillInventory.of({ listInventory, readFile, releaseSession });
 });
 
 export const layer = Layer.effect(SkillInventory, make);
@@ -2261,6 +2288,9 @@ export const layerEmpty = Layer.succeed(
     }),
     readFile: Effect.fn("SkillInventory.readFile")(function () {
       return Effect.fail(new SkillInventoryError({ reason: "target-unavailable" }));
+    }),
+    releaseSession: Effect.fn("SkillInventory.releaseSession")(function () {
+      return Effect.void;
     }),
   }),
 );
