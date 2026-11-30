@@ -183,9 +183,10 @@ export function createSkillsActions(
     if (pin === names.some(sameKey)) return Promise.resolve(done);
     return setPins(p, pin ? [...names, key] : names.filter((name) => !sameKey(name)));
   };
-  const editPins = (edit: keyof ReturnType<typeof pins.edits>, key?: string) => {
+  const editPins = (edit: keyof ReturnType<typeof pins.edits> | "remove", key?: string) => {
     const p = detail()?.kind === "pins" && edited();
-    const cap = pins.edits(p || null, blocked())[edit];
+    const affordance = pins.affordance(p || null, blocked());
+    const cap = edit === "remove" ? affordance.remove(key ?? "") : affordance.edits[edit];
     if (!p || !cap.enabled)
       return Promise.resolve({ ok: false, error: cap.reason ?? "needs-detail" } as const);
     if (key !== undefined) return changePin(p, key, edit === "add");
@@ -220,16 +221,19 @@ export function createSkillsActions(
   const pinAffordance = () => {
     const scope = edited();
     const names = new Set(scope ? configuredPins(scope).map(activePromptSkillKey) : []);
-    const edits = pins.edits(scope, blocked());
+    const { edits, remove } = pins.affordance(scope, blocked());
+    const removals = new Map<string, ReturnType<typeof remove>>();
     const { instanceId } = read().launch;
     return (row: Parameters<typeof pinKeysForRow>[0]) =>
       pinKeysForRow(row, scope?.driver, instanceId).map((key) => {
         const pinned = names.has(activePromptSkillKey(key));
         const reason = sources.rowReason(row.view.ref);
+        const canonical = activePromptSkillKey(key);
+        if (pinned && !removals.has(canonical)) removals.set(canonical, remove(key));
         return {
           key,
           pinned,
-          toggle: reason ? skillCapability(reason) : edits[pinned ? "remove" : "add"],
+          toggle: reason ? skillCapability(reason) : (removals.get(canonical) ?? edits.add),
         };
       });
   };
@@ -789,6 +793,7 @@ export function createSkillsActions(
       const p = canAct() ? detail() : null;
       const current = detail();
       const editing = edited();
+      const pinEdits = pins.affordance(current?.kind === "pins" ? editing : null, blocked());
       const remote = remoteAffordance();
       const fileRow = current?.kind === "inventory" ? actionRow(current.row.ref) : undefined;
       const filePins = fileRow ? pinAffordance()(fileRow) : [];
@@ -870,7 +875,8 @@ export function createSkillsActions(
             open: skillCapability(pinsReason("driver", driver)),
           })),
         ],
-        pinEdits: pins.edits(current?.kind === "pins" ? editing : null, blocked()),
+        pinEdits: pinEdits.edits,
+        removeConfiguredPin: pinEdits.remove,
         filePins,
         localSelectionEdits: selection.edits(current?.kind === "local" ? current : null),
         publishTo: (ref: Parameters<typeof publishReason>[1]) =>

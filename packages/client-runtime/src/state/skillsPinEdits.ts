@@ -1,6 +1,7 @@
 import {
   MAX_ACTIVE_PROMPT_SKILLS,
   SERVER_OWNED_PROJECT_OVERRIDE_KEYS,
+  activePromptSkillKey,
   type ProviderDriverKind,
 } from "@t3tools/contracts";
 import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
@@ -54,7 +55,9 @@ export function createSkillsPinEdits(
     };
   }
   const policyLocked = (p: SkillsPinsView) =>
-    p.scope !== "thread" && (auth.locked() || (p.scope === "driver" && p.lockedByPolicy != null));
+    p.scope === "driver"
+      ? auth.locked() || p.lockedByPolicy != null
+      : p.scope !== "thread" && auth.defaultPinsLocked();
   const command = (p: SkillsPinsView) =>
     p.scope === "thread"
       ? "setActivePrompts"
@@ -63,77 +66,77 @@ export function createSkillsPinEdits(
         : "updateSettings";
   function editError(p: SkillsPinsView, names: readonly string[] | null) {
     if (!auth.allows(command(p))) return "denied";
-    const error = validateSkillsPinEdit(configuredPins(p), names, auth.paused());
-    if (error) return error;
-    if (
-      policyLocked(p) &&
-      (p.scope === "environment" ||
-        (names !== null &&
-          (p.scope === "driver" || validateSkillsPinEdit(p.stored ?? [], names, true))))
-    )
-      return "policy-locked";
-    return null;
+    if (policyLocked(p) && (p.scope === "environment" || names !== null)) return "policy-locked";
+    return validateSkillsPinEdit(configuredPins(p), names, auth.paused());
   }
-  function edits(p: SkillsPinsView | null, blocked?: SkillsUnavailable | null) {
+  function affordance(p: SkillsPinsView | null, blocked?: SkillsUnavailable | null) {
     const reason = blocked ?? (!p ? "needs-detail" : !auth.allows(command(p)) ? "denied" : null);
     if (!p || reason) {
       const cap = skillCapability(reason ?? "needs-detail");
-      return { add: cap, remove: cap, turnOff: cap, reset: cap, clear: cap };
+      return { edits: { add: cap, turnOff: cap, reset: cap, clear: cap }, remove: () => cap };
     }
     const names = configuredPins(p);
     const locked = policyLocked(p);
     const pinned = names.length > 0;
-    const remove =
-      locked && (p.scope !== "project" || !p.stored)
-        ? "policy-locked"
-        : !pinned
-          ? "no-pins"
-          : names.some(
-                (_, i) =>
-                  !editError(
-                    p,
-                    names.filter((_, n) => n !== i),
-                  ),
-              )
-            ? null
-            : "pin-limit";
+    const paused = auth.paused();
     return {
-      add: skillCapability(
-        locked
-          ? "policy-locked"
-          : auth.paused()
-            ? "paused-add"
-            : names.length >= MAX_ACTIVE_PROMPT_SKILLS
-              ? "pin-limit"
-              : null,
-      ),
-      remove: skillCapability(remove),
-      turnOff: skillCapability(
-        p.scope === "environment"
-          ? "unavailable"
-          : locked && p.scope === "driver"
+      remove(key: string) {
+        const remaining = names.filter(
+          (name) => activePromptSkillKey(name) !== activePromptSkillKey(key),
+        );
+        return skillCapability(
+          locked
             ? "policy-locked"
-            : p.stored?.length === 0
+            : remaining.length === names.length
               ? "no-pins"
-              : null,
-      ),
-      reset: skillCapability(
-        p.scope === "environment" ? "unavailable" : p.stored === null ? "already-inherited" : null,
-      ),
-      clear: skillCapability(
-        p.scope !== "environment"
-          ? "unavailable"
-          : locked
+              : validateSkillsPinEdit(names, remaining, paused),
+        );
+      },
+      edits: {
+        add: skillCapability(
+          locked
             ? "policy-locked"
-            : pinned
-              ? null
-              : "no-pins",
-      ),
+            : paused
+              ? "paused-add"
+              : validateSkillsPinEdit([], names, false) === "invalid-pins"
+                ? "invalid-pins"
+                : names.length >= MAX_ACTIVE_PROMPT_SKILLS
+                  ? "pin-limit"
+                  : null,
+        ),
+        turnOff: skillCapability(
+          p.scope === "environment"
+            ? "unavailable"
+            : locked
+              ? "policy-locked"
+              : p.stored?.length === 0
+                ? "no-pins"
+                : null,
+        ),
+        reset: skillCapability(
+          p.scope === "environment"
+            ? "unavailable"
+            : p.stored === null
+              ? "already-inherited"
+              : null,
+        ),
+        clear: skillCapability(
+          p.scope !== "environment"
+            ? "unavailable"
+            : locked
+              ? "policy-locked"
+              : pinned
+                ? null
+                : "no-pins",
+        ),
+      },
     };
   }
   return {
     scopePins,
-    edits,
+    affordance,
+    edits: (p: SkillsPinsView | null, blocked?: SkillsUnavailable | null) =>
+      affordance(p, blocked).edits,
     editError,
     current(): SkillsPinsView | null {
       const { tab, visible } = read();
@@ -153,7 +156,7 @@ export function createSkillsPinEdits(
         configured,
         effective: auth.paused() ? [] : configured,
         policyLocked: policyLocked(p),
-        edits: edits(p, blocked),
+        edits: affordance(p, blocked).edits,
       };
     },
     async readDriver(

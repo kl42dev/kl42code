@@ -308,11 +308,12 @@ export function createSkillsAuthority(
   };
   const settings = () => value().config?.settings;
   const paused = () => settings()?.activePromptsEnabled === false;
+  const defaultPinsLocked = () =>
+    isManagedSettingPath(value().config?.managedPolicy, "defaultActivePromptSkills");
   const locked = () => {
     const policy = value().config?.managedPolicy;
     return (
-      isManagedSettingPath(policy, "defaultActivePromptSkills") ||
-      (paused() && isManagedSettingPath(policy, "activePromptsEnabled"))
+      defaultPinsLocked() || (paused() && isManagedSettingPath(policy, "activePromptsEnabled"))
     );
   };
   const environmentLabel = (id: EnvironmentId) => {
@@ -442,6 +443,7 @@ export function createSkillsAuthority(
     settings,
     paused,
     locked,
+    defaultPinsLocked,
     observe: (id: EnvironmentId, listener: (value: SkillsEnvironment) => void) =>
       registry.subscribe(environment(id), listener),
     clear() {

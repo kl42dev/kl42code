@@ -185,6 +185,8 @@ export type SkillsUnavailable =
   | "paused-add"
   | "policy-locked"
   | "pin-limit"
+  | "invalid-pins"
+  | "reduce-pins"
   | "no-pins"
   | "already-inherited"
   | "catalog-pending"
@@ -222,7 +224,6 @@ export interface SkillsPinTarget {
 
 export interface SkillsPinEdits {
   readonly add: SkillsCapability;
-  readonly remove: SkillsCapability;
   readonly turnOff: SkillsCapability;
   readonly reset: SkillsCapability;
   readonly clear: SkillsCapability;
@@ -373,6 +374,7 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
   readonly configuredPins: readonly {
     readonly key: string;
     readonly status: "present" | "missing" | "unknown";
+    readonly remove: SkillsCapability;
   }[];
   readonly fileReceipt: SkillsFileReceipt | null;
   readonly toolsTarget: SkillsPackageTarget | null;

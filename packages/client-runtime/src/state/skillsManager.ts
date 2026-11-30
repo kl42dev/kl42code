@@ -351,6 +351,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       controls,
       pinEditors,
       pinEdits,
+      removeConfiguredPin,
       filePins,
       localSelectionEdits,
       publishTo,
@@ -501,6 +502,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
             (key) =>
               ({
                 key,
+                remove: removeConfiguredPin(key),
                 status:
                   evidence === null
                     ? "unknown"
