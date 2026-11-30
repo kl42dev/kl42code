@@ -530,22 +530,20 @@ const make = Effect.gen(function* () {
     let workerExit: Exit.Exit<LibraryMaterializedSkill, LibraryMaterializerError> = Exit.failCause(
       Cause.interrupt(),
     );
-    const worker = Effect.uninterruptibleMask((restore) =>
-      Effect.gen(function* () {
-        if (closed || entry.state !== "executing") return;
-        workerExit = yield* Effect.exit(
-          restore(executeMaterialize(entry.ref, entry.platform, entry.launch)),
-        );
-      }).pipe(
-        Effect.ensuring(
-          Effect.suspend(() => {
-            const next = settleEntry(entry, workerExit);
-            return next !== null ? launchEntry(next) : Effect.void;
-          }),
-        ),
+    const worker = Effect.gen(function* () {
+      if (closed || entry.state !== "executing") return;
+      workerExit = yield* Effect.exit(
+        Effect.interruptible(executeMaterialize(entry.ref, entry.platform, entry.launch)),
+      );
+    }).pipe(
+      Effect.ensuring(
+        Effect.suspend(() => {
+          const next = settleEntry(entry, workerExit);
+          return next !== null ? launchEntry(next) : Effect.void;
+        }),
       ),
     );
-    const fiber = yield* Effect.forkDetach(worker);
+    const fiber = yield* Effect.forkDetach(worker, { uninterruptible: true });
     entry.fiber = fiber;
     if (isEntryCancelling(entry)) {
       yield* Effect.forkDetach(Fiber.interrupt(fiber));

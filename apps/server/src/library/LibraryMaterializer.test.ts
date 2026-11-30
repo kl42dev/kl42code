@@ -1012,7 +1012,53 @@ describe("LibraryMaterializer", () => {
           expect(failReason(retryExit)).toBe("revision-unavailable");
         }
 
-        // 3. P2-4: Scope close blocks promotion before active workers exit and settles every waiter.
+        // 4. P1-2: Interrupting caller before detached worker's first dispatched task leaks neither ref nor slot.
+        {
+          const scope = yield* Scope.make();
+          const release = yield* Deferred.make<void>();
+          let [active, maxActive] = [0, 0];
+          const service = yield* buildStubService(scope, baseDir, (ref) =>
+            Effect.gen(function* () {
+              maxActive = Math.max(maxActive, (active += 1));
+              if (ref.revisionId !== stubRef(80).revisionId) yield* Deferred.await(release);
+              active -= 1;
+              return yield* new LibraryRevisionNotFoundError(ref);
+            }),
+          );
+          const { scheduler, dispatcher } = makeManualScheduler(false);
+          const run = <A, E>(eff: Effect.Effect<A, E>) =>
+            eff.pipe(
+              Effect.provideService(Scheduler.Scheduler, scheduler),
+              Effect.forkChild({ startImmediately: true }),
+            );
+          const first = yield* run(service.materialize(stubRef(80)));
+          const interrupting = yield* run(Fiber.interrupt(first));
+          dispatcher.flush();
+          const retry = yield* run(service.materialize(stubRef(80)));
+          dispatcher.flush();
+          const retryExit = retry.pollUnsafe();
+
+          const [slotA, slotB] = [
+            yield* run(service.materialize(stubRef(81))),
+            yield* run(service.materialize(stubRef(82))),
+          ];
+          dispatcher.flush();
+          const bothActive = maxActive;
+          Deferred.doneUnsafe(release, Exit.void);
+          dispatcher.flush();
+          yield* closeScopeWith(scope, dispatcher);
+          const retryAfterClose = retry.pollUnsafe();
+          const cleanup = yield* run(Fiber.interruptAll([interrupting, retry, slotA, slotB]));
+          dispatcher.flush();
+          yield* Fiber.await(cleanup);
+
+          expect(retryExit).toBeDefined();
+          expect(retryExit ? failReason(retryExit) : undefined).toBe("revision-unavailable");
+          expect(bothActive).toBe(2);
+          expect(retryAfterClose).toBeDefined();
+        }
+
+        // 5. P2-4: Scope close blocks promotion before active workers exit and settles every waiter.
         {
           const scope = yield* Scope.make();
           const twoActive = yield* Deferred.make<void>();
