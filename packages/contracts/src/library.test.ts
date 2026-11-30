@@ -27,7 +27,7 @@ import {
   serializeCanonicalLibraryJson,
   validateBrokerMcpHttpUrl,
 } from "./library.ts";
-import { LibraryCheckoutPin, LibraryOperationError } from "./libraryRpc.ts";
+import { LibraryCheckoutPin, LibraryOperationError, LibraryRevisionView } from "./libraryRpc.ts";
 import { NonNegativeInt, ProjectId } from "./baseSchemas.ts";
 
 const isPackageId = Schema.is(LibraryPackageId);
@@ -74,6 +74,10 @@ const decodePreview = Schema.decodeUnknownOption(LibrarySelectionPreview);
 const decodeOldPreview = Schema.decodeUnknownOption(OldPreview);
 const decodeCheckoutPin = Schema.decodeUnknownOption(LibraryCheckoutPin);
 const decodeOldCheckoutPin = Schema.decodeUnknownOption(OldCheckoutPin);
+const decodeRevisionView = Schema.decodeUnknownOption(LibraryRevisionView);
+const decodeOldRevisionView = Schema.decodeUnknownOption(
+  Schema.Struct({ summary: Schema.Unknown, components: Schema.Array(Schema.Unknown) }),
+);
 const decodeLocalState = Schema.decodeUnknownOption(LibraryRevisionLocalState);
 
 describe("library identities and package paths", () => {
@@ -609,5 +613,28 @@ describe("portable MCP server codecs and canonical bytes", () => {
       }),
     );
     expect(decodeLocalState(localStateWire)._tag).toBe("Some");
+
+    const revisionWireBase = {
+      summary: {
+        packageId: pkg,
+        revisionId: rev,
+        name: "Docs MCP",
+        version: "1.0.0",
+        componentCount: 1,
+        fileCount: 2,
+        totalBytes: 256,
+        importedAt: null,
+      },
+      components: [],
+    };
+    expect(decodeRevisionView(revisionWireBase)._tag).toBe("Some");
+    const revisionWireWithMcp: unknown = JSON.parse(
+      JSON.stringify({
+        ...revisionWireBase,
+        mcpDefinitions: [{ componentId: comp, kind: "legacy-stdio" }],
+      }),
+    );
+    expect(decodeRevisionView(revisionWireWithMcp)._tag).toBe("Some");
+    expect(decodeOldRevisionView(revisionWireWithMcp)._tag).toBe("Some");
   });
 });

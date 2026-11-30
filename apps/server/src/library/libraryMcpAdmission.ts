@@ -6,6 +6,8 @@ import {
   type LibraryBlockedMcpComponent,
   type LibraryBlockedMcpReason,
   type LibraryComponentId,
+  type LibraryMcpComponentMetadata,
+  type LibraryMcpDefinitionKind,
   type LibraryPackageId,
   type LibraryPackageRevision,
   type LibraryRevisionFile,
@@ -31,6 +33,73 @@ export type LibraryMcpAdmissionDecision =
   | { readonly admitted: true }
   | { readonly admitted: false; readonly reason: LibraryBlockedMcpReason };
 
+type LibraryMcpDefinitionAnalysis =
+  | { readonly admitted: true; readonly kind: "legacy-stdio" }
+  | {
+      readonly admitted: false;
+      readonly reason: "broker-required";
+      readonly kind: "broker-http" | "broker-stdio";
+    }
+  | {
+      readonly admitted: false;
+      readonly reason: Exclude<LibraryBlockedMcpReason, "broker-required">;
+      readonly kind: "invalid";
+    };
+
+function analyzeMcpDefinitionBytes(input: {
+  readonly bytes: Uint8Array | null;
+  readonly requiredSecrets: ReadonlyArray<string>;
+}): LibraryMcpDefinitionAnalysis {
+  if (input.bytes === null) {
+    return { admitted: false, reason: "definition-missing", kind: "invalid" };
+  }
+  if (input.bytes.byteLength > LIBRARY_MCP_DEFINITION_MAX_BYTES) {
+    return { admitted: false, reason: "definition-too-large", kind: "invalid" };
+  }
+  let text: string;
+  try {
+    text = utf8Decoder.decode(input.bytes);
+  } catch {
+    return { admitted: false, reason: "definition-invalid", kind: "invalid" };
+  }
+  const parsed = parseUnambiguousJson(text);
+  if (!parsed.ok) {
+    return { admitted: false, reason: "definition-invalid", kind: "invalid" };
+  }
+  const value = parsed.value;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return { admitted: false, reason: "definition-invalid", kind: "invalid" };
+  }
+  const record = value as Record<string, unknown>;
+  const hasBrokerIndicator =
+    "url" in record || ("type" in record && record.type !== "stdio") || "activation" in record;
+  if (hasBrokerIndicator) {
+    const broker = decodeBrokerMcpDefinition(record);
+    if (broker._tag === "None") {
+      return { admitted: false, reason: "definition-invalid", kind: "invalid" };
+    }
+    if (broker.value.type === "http" && broker.value.auth === "secret") {
+      const declared = new Set(input.requiredSecrets);
+      const undeclared = Object.values(broker.value.headers).some(
+        (binding) => !declared.has(binding.secret),
+      );
+      if (undeclared) {
+        return { admitted: false, reason: "definition-invalid", kind: "invalid" };
+      }
+    }
+    return {
+      admitted: false,
+      reason: "broker-required",
+      kind: broker.value.type === "http" ? "broker-http" : "broker-stdio",
+    };
+  }
+  const legacy = decodeLegacyMcpDefinition(record);
+  if (legacy._tag === "None") {
+    return { admitted: false, reason: "definition-invalid", kind: "invalid" };
+  }
+  return { admitted: true, kind: "legacy-stdio" };
+}
+
 /**
  * Fail-closed V1 admission: only strictly valid legacy stdio definitions (<= 64 KiB, unambiguous
  * JSON, no excess keys) are admitted. Valid portable broker HTTP/stdio definitions block with
@@ -40,50 +109,15 @@ export function classifyMcpDefinitionBytes(input: {
   readonly bytes: Uint8Array | null;
   readonly requiredSecrets: ReadonlyArray<string>;
 }): LibraryMcpAdmissionDecision {
-  if (input.bytes === null) {
-    return { admitted: false, reason: "definition-missing" };
-  }
-  if (input.bytes.byteLength > LIBRARY_MCP_DEFINITION_MAX_BYTES) {
-    return { admitted: false, reason: "definition-too-large" };
-  }
-  let text: string;
-  try {
-    text = utf8Decoder.decode(input.bytes);
-  } catch {
-    return { admitted: false, reason: "definition-invalid" };
-  }
-  const parsed = parseUnambiguousJson(text);
-  if (!parsed.ok) {
-    return { admitted: false, reason: "definition-invalid" };
-  }
-  const value = parsed.value;
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return { admitted: false, reason: "definition-invalid" };
-  }
-  const record = value as Record<string, unknown>;
-  const hasBrokerIndicator =
-    "url" in record || ("type" in record && record.type !== "stdio") || "activation" in record;
-  if (hasBrokerIndicator) {
-    const broker = decodeBrokerMcpDefinition(record);
-    if (broker._tag === "None") {
-      return { admitted: false, reason: "definition-invalid" };
-    }
-    if (broker.value.type === "http" && broker.value.auth === "secret") {
-      const declared = new Set(input.requiredSecrets);
-      const undeclared = Object.values(broker.value.headers).some(
-        (binding) => !declared.has(binding.secret),
-      );
-      if (undeclared) {
-        return { admitted: false, reason: "definition-invalid" };
-      }
-    }
-    return { admitted: false, reason: "broker-required" };
-  }
-  const legacy = decodeLegacyMcpDefinition(record);
-  if (legacy._tag === "None") {
-    return { admitted: false, reason: "definition-invalid" };
-  }
-  return { admitted: true };
+  const analysis = analyzeMcpDefinitionBytes(input);
+  return analysis.admitted ? { admitted: true } : { admitted: false, reason: analysis.reason };
+}
+
+export function classifyMcpDefinitionKind(input: {
+  readonly bytes: Uint8Array | null;
+  readonly requiredSecrets: ReadonlyArray<string>;
+}): LibraryMcpDefinitionKind {
+  return analyzeMcpDefinitionBytes(input).kind;
 }
 
 export interface LibraryMcpAdmissionCandidate {
@@ -163,5 +197,39 @@ export const collectBlockedMcpComponents = Effect.fnUntraced(function* <E>(input
       compareCodeUnits(left.packageId, right.packageId) ||
       compareCodeUnits(left.componentId, right.componentId) ||
       compareCodeUnits(left.revisionId, right.revisionId),
+  );
+});
+
+// Untraced: called inside LibraryManagement.readRevision spans.
+export const describeRevisionMcpDefinitions = Effect.fnUntraced(function* <E>(input: {
+  readonly revision: LibraryPackageRevision;
+  readonly readDefinitionBytes: (file: LibraryRevisionFile) => Effect.Effect<Uint8Array | null, E>;
+}) {
+  const mcpComponents = input.revision.components.filter(
+    (component) => component.kind === "mcp-server",
+  );
+  if (mcpComponents.length === 0) return undefined;
+  const definitions: Array<LibraryMcpComponentMetadata> = [];
+  for (const component of mcpComponents) {
+    const definitionPath = mcpDefinitionPath(input.revision, component);
+    const file =
+      definitionPath === null
+        ? undefined
+        : input.revision.files.find((item) => item.path === definitionPath);
+    if (file === undefined || file.size > LIBRARY_MCP_DEFINITION_MAX_BYTES) {
+      definitions.push({ componentId: component.id, kind: "invalid" });
+      continue;
+    }
+    const bytes = yield* input.readDefinitionBytes(file);
+    definitions.push({
+      componentId: component.id,
+      kind: classifyMcpDefinitionKind({
+        bytes,
+        requiredSecrets: component.requiredSecrets,
+      }),
+    });
+  }
+  return definitions.toSorted((left, right) =>
+    compareCodeUnits(left.componentId, right.componentId),
   );
 });

@@ -6,9 +6,10 @@ import { ProjectRegistry } from "./ProjectRegistry";
 import { RegistryPublish } from "./RegistryPublish";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
-import type { LibraryBlockedMcpReason } from "@t3tools/contracts/library";
+import type { LibraryBlockedMcpReason, LibraryMcpDefinitionKind } from "@t3tools/contracts/library";
 import {
   createLibraryWorkflow,
+  mcpDefinitionKindForComponent,
   supportsLibraryManagement,
 } from "@t3tools/client-runtime/state/libraryWorkflow";
 import { useGT } from "gt-react-native";
@@ -58,8 +59,22 @@ export function ProjectLibrary(props: {
         return gt("MCP definition file missing");
       case "definition-too-large":
         return gt("MCP definition exceeds 64 KiB");
-      default:
+      case "definition-invalid":
         return gt("MCP definition invalid");
+      default:
+        return gt("MCP component blocked");
+    }
+  };
+  const mcpDefinitionKindLabel = (kind: LibraryMcpDefinitionKind) => {
+    switch (kind) {
+      case "legacy-stdio":
+        return gt("Legacy stdio MCP");
+      case "broker-http":
+        return gt("Broker HTTP MCP (off in this release)");
+      case "broker-stdio":
+        return gt("Broker stdio MCP (off in this release)");
+      case "invalid":
+        return gt("Invalid MCP definition");
     }
   };
   const error = (() => {
@@ -315,37 +330,43 @@ export function ProjectLibrary(props: {
                 }
                 label={gt("Select whole package")}
               />
-              {state.revision.components.map((component) => (
-                <View className="gap-3 border-t border-border-subtle pt-3" key={component.id}>
-                  <Text selectable className="text-xs text-foreground-muted">
-                    {component.kind} · {component.exposedName} · {component.id} · {component.digest}
-                  </Text>
-                  <Text selectable className="text-xs text-foreground-muted">
-                    {gt("Includes dependencies")}: {component.closure.join(", ")}
-                  </Text>
-                  {component.requiredSecrets.length > 0 ? (
+              {state.revision.components.map((component) => {
+                const mcpKind = mcpDefinitionKindForComponent(state.revision, component.id);
+                const mcpLabel = mcpKind ? mcpDefinitionKindLabel(mcpKind) : null;
+                return (
+                  <View className="gap-3 border-t border-border-subtle pt-3" key={component.id}>
                     <Text selectable className="text-xs text-foreground-muted">
-                      {gt("Declared secret slots")}: {component.requiredSecrets.join(", ")}
+                      {component.kind}
+                      {mcpLabel ? ` · ${mcpLabel}` : ""} · {component.exposedName} · {component.id}{" "}
+                      · {component.digest}
                     </Text>
-                  ) : null}
-                  <Button
-                    tone="secondary"
-                    disabled={disabled || !canWrite}
-                    accessibilityLabel={gt("Select component {name} ({componentId})", {
-                      name: component.exposedName,
-                      componentId: component.id,
-                    })}
-                    onPress={() =>
-                      workflow.add({
-                        packageId: state.revision!.summary.packageId,
-                        revisionId: state.revision!.summary.revisionId,
-                        componentIds: [component.id],
-                      })
-                    }
-                    label={gt("Select component")}
-                  />
-                </View>
-              ))}
+                    <Text selectable className="text-xs text-foreground-muted">
+                      {gt("Includes dependencies")}: {component.closure.join(", ")}
+                    </Text>
+                    {component.requiredSecrets.length > 0 ? (
+                      <Text selectable className="text-xs text-foreground-muted">
+                        {gt("Declared secret slots")}: {component.requiredSecrets.join(", ")}
+                      </Text>
+                    ) : null}
+                    <Button
+                      tone="secondary"
+                      disabled={disabled || !canWrite}
+                      accessibilityLabel={gt("Select component {name} ({componentId})", {
+                        name: component.exposedName,
+                        componentId: component.id,
+                      })}
+                      onPress={() =>
+                        workflow.add({
+                          packageId: state.revision!.summary.packageId,
+                          revisionId: state.revision!.summary.revisionId,
+                          componentIds: [component.id],
+                        })
+                      }
+                      label={gt("Select component")}
+                    />
+                  </View>
+                );
+              })}
             </View>
           ) : null}
           <Text className="text-sm font-t3-semibold text-foreground">{gt("Selection draft")}</Text>

@@ -8,7 +8,12 @@ import {
 } from "@t3tools/contracts/library";
 import * as Effect from "effect/Effect";
 
-import { classifyMcpDefinitionBytes, collectBlockedMcpComponents } from "./libraryMcpAdmission.ts";
+import {
+  classifyMcpDefinitionBytes,
+  classifyMcpDefinitionKind,
+  collectBlockedMcpComponents,
+  describeRevisionMcpDefinitions,
+} from "./libraryMcpAdmission.ts";
 import { buildRevision, sha256Digest } from "./libraryRevision.ts";
 
 const utf8 = (text: string) => new TextEncoder().encode(text);
@@ -18,6 +23,7 @@ function buildTestRevision(
   components: Array<{
     readonly id: string;
     readonly path: string;
+    readonly kind?: "mcp-server" | "skill";
     readonly requiredSecrets?: ReadonlyArray<string>;
   }>,
   files: Record<string, Uint8Array>,
@@ -29,7 +35,7 @@ function buildTestRevision(
     name: packageId,
     components: components.map((component) => ({
       id: component.id as LibraryComponentId,
-      kind: "mcp-server" as const,
+      kind: component.kind ?? ("mcp-server" as const),
       name: component.id,
       path: component.path,
       ...(component.requiredSecrets && component.requiredSecrets.length > 0
@@ -438,6 +444,78 @@ describe("libraryMcpAdmission", () => {
           readDefinitionBytes: () => Effect.fail("corrupt-blob" as const),
         }).pipe(Effect.flip);
         expect(failure).toBe("corrupt-blob");
+      }),
+    );
+  });
+
+  describe("describeRevisionMcpDefinitions", () => {
+    it.effect(
+      "distinguishes legacy-stdio, broker-http, broker-stdio, and invalid without reading oversized files",
+      () =>
+        Effect.gen(function* () {
+          const legacyBytes = utf8(JSON.stringify({ command: "tracker-mcp" }));
+          const httpBytes = utf8(
+            JSON.stringify({ type: "http", url: "https://example.test/mcp", auth: "none" }),
+          );
+          const stdioBytes = utf8(
+            JSON.stringify({ type: "stdio", activation: "broker", command: "linear-mcp" }),
+          );
+          const rev = buildTestRevision(
+            "demo.kinds",
+            [
+              { id: "z-legacy", path: "mcp/legacy.json" },
+              { id: "d-stdio", path: "mcp/stdio.json" },
+              { id: "c-http", path: "mcp/http.json" },
+              { id: "b-huge", path: "mcp/huge.json" },
+              { id: "a-damaged", path: "mcp/damaged.json" },
+            ],
+            {
+              "mcp/legacy.json": legacyBytes,
+              "mcp/stdio.json": stdioBytes,
+              "mcp/http.json": httpBytes,
+              "mcp/huge.json": utf8("{}"),
+              "mcp/damaged.json": legacyBytes,
+            },
+            { "mcp/huge.json": LIBRARY_MCP_DEFINITION_MAX_BYTES + 1 },
+          );
+          const readPaths: Array<string> = [];
+          const kinds = yield* describeRevisionMcpDefinitions({
+            revision: rev,
+            readDefinitionBytes: (file) =>
+              Effect.sync(() => {
+                readPaths.push(file.path);
+                if (file.path === "mcp/damaged.json") return null;
+                if (file.path === "mcp/legacy.json") return legacyBytes;
+                if (file.path === "mcp/http.json") return httpBytes;
+                return stdioBytes;
+              }),
+          });
+          expect(readPaths).not.toContain("mcp/huge.json");
+          expect(kinds).toEqual([
+            { componentId: "a-damaged", kind: "invalid" },
+            { componentId: "b-huge", kind: "invalid" },
+            { componentId: "c-http", kind: "broker-http" },
+            { componentId: "d-stdio", kind: "broker-stdio" },
+            { componentId: "z-legacy", kind: "legacy-stdio" },
+          ]);
+          expect(classifyMcpDefinitionKind({ bytes: legacyBytes, requiredSecrets: [] })).toBe(
+            "legacy-stdio",
+          );
+        }),
+    );
+
+    it.effect("returns undefined for revisions with no mcp-server components", () =>
+      Effect.gen(function* () {
+        const rev = buildTestRevision(
+          "demo.skill-only",
+          [{ id: "review", path: "skills/review", kind: "skill" }],
+          { "skills/review/SKILL.md": utf8("# Review\n") },
+        );
+        const kinds = yield* describeRevisionMcpDefinitions({
+          revision: rev,
+          readDefinitionBytes: () => Effect.die("should not read"),
+        });
+        expect(kinds).toBeUndefined();
       }),
     );
   });

@@ -47,8 +47,10 @@ export function LibraryCheckoutPin(props: {
         return gt("MCP definition file missing");
       case "definition-too-large":
         return gt("MCP definition exceeds 64 KiB");
-      default:
+      case "definition-invalid":
         return gt("MCP definition invalid");
+      default:
+        return gt("MCP component blocked");
     }
   };
   const error = (() => {

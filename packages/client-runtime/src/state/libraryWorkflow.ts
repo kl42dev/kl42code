@@ -25,6 +25,7 @@ import {
   normalizeBrokerMcpHttpUrl,
   type BrokerMcpDefinition,
   type LibraryBlockedMcpComponent,
+  type LibraryMcpDefinitionKind,
   type LibraryPackageSummary,
   type LibraryProjectSelection,
   type LibrarySelectionEntry,
@@ -42,6 +43,13 @@ export const supportsLibraryManagement = (
 export const supportsLibraryMcpAuthor = (
   config: Pick<ServerConfig, "environment"> | null | undefined,
 ) => config?.environment.capabilities.libraryMcpAuthorV1 === true;
+
+export function mcpDefinitionKindForComponent(
+  revision: Pick<LibraryRevisionView, "mcpDefinitions"> | null | undefined,
+  componentId: LibraryComponentId,
+): LibraryMcpDefinitionKind | null {
+  return revision?.mcpDefinitions?.find((entry) => entry.componentId === componentId)?.kind ?? null;
+}
 
 type Commands = ReturnType<typeof createLibraryCommands>;
 type Failure = LibraryOperationError["reason"] | "access-denied" | "request-failed";

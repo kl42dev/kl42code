@@ -773,4 +773,86 @@ describe("LibraryManagement", () => {
         expect(yield* service.list()).toHaveLength(1);
       }).pipe(Effect.provide(Layer.merge(layer, RpcSerialization.layerJson)), Effect.scoped),
   );
+
+  it.effect(
+    "classifies verified MCP definitions in readRevision as legacy-stdio, broker-http, broker-stdio, or invalid",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* LibraryManagement.LibraryManagement;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+
+        // Skill-only revision omits mcpDefinitions.
+        const skillRoot = yield* source("acme.skill-only");
+        const skillInspect = yield* service.inspect({ sourcePath: skillRoot });
+        const skillImport = yield* service.import({
+          sourcePath: skillRoot,
+          expectedRevisionId: skillInspect.summary.revisionId,
+        });
+        expect((yield* service.readRevision(skillImport.summary)).mcpDefinitions).toBeUndefined();
+
+        // Mixed package with valid legacy stdio and invalid MCP definition.
+        const legacyRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "library-legacy-mcp-" }),
+        );
+        yield* fs.makeDirectory(path.join(legacyRoot, "mcp"));
+        yield* fs.writeFileString(
+          path.join(legacyRoot, "mcp/tracker.json"),
+          JSON.stringify({
+            command: "tracker-mcp",
+            env: { TRACKER_TOKEN: { secret: "TRACKER_TOKEN" } },
+          }),
+        );
+        yield* fs.writeFileString(
+          path.join(legacyRoot, "mcp/broken.json"),
+          JSON.stringify({ command: "broken-mcp", env: ["BAD_ARRAY"] }),
+        );
+        yield* fs.writeFileString(
+          path.join(legacyRoot, "t3-package.json"),
+          JSON.stringify({
+            schemaVersion: 1,
+            packageId: "acme.legacy-mcp",
+            version: "1.0.0",
+            components: [
+              {
+                id: "tracker",
+                kind: "mcp-server",
+                path: "mcp/tracker.json",
+                requires: { secrets: ["TRACKER_TOKEN"] },
+              },
+              { id: "broken", kind: "mcp-server", path: "mcp/broken.json" },
+            ],
+          }),
+        );
+        const legacyInspect = yield* service.inspect({ sourcePath: legacyRoot });
+        const legacyImport = yield* service.import({
+          sourcePath: legacyRoot,
+          expectedRevisionId: legacyInspect.summary.revisionId,
+        });
+        expect((yield* service.readRevision(legacyImport.summary)).mcpDefinitions).toEqual([
+          { componentId: "broken", kind: "invalid" },
+          { componentId: "tracker", kind: "legacy-stdio" },
+        ]);
+
+        // Authored broker HTTP and broker stdio revisions carry their verified broker kinds.
+        const brokerHttp = yield* service.authorMcpPackage({
+          packageId: "acme.broker-http-meta" as LibraryPackageId,
+          name: "Broker HTTP",
+          componentId: "remote" as LibraryComponentId,
+          definition: { type: "http", url: "https://example.test/mcp", auth: "none" },
+        });
+        expect(brokerHttp.mcpDefinitions).toEqual([{ componentId: "remote", kind: "broker-http" }]);
+        expect((yield* service.readRevision(brokerHttp.summary)).mcpDefinitions).toEqual([
+          { componentId: "remote", kind: "broker-http" },
+        ]);
+
+        const brokerStdio = yield* service.authorMcpPackage({
+          packageId: "acme.broker-stdio-meta" as LibraryPackageId,
+          name: "Broker Stdio",
+          componentId: "cli" as LibraryComponentId,
+          definition: { type: "stdio", activation: "broker", command: "linear-mcp" },
+        });
+        expect(brokerStdio.mcpDefinitions).toEqual([{ componentId: "cli", kind: "broker-stdio" }]);
+      }).pipe(Effect.provide(layer), Effect.scoped),
+  );
 });

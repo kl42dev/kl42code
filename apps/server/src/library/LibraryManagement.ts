@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
+import { describeRevisionMcpDefinitions } from "./libraryMcpAdmission.ts";
 import { checkPortableFiles } from "./libraryPortable.ts";
 import { sha256Digest } from "./libraryRevision.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
@@ -175,11 +176,28 @@ const make = Effect.gen(function* () {
   const readRevision = Effect.fn("LibraryManagement.readRevision")(function* (
     input: Input<typeof LibraryRpc.LibraryRevisionInput>,
   ) {
-    const { summary, revision } = yield* library
-      .getRevision(input)
-      .pipe(Effect.mapError(wireError));
-    return { summary, components: revision.components };
-  });
+    const { summary, revision } = yield* library.getRevision(input);
+    const hasMcp = revision.components.some((component) => component.kind === "mcp-server");
+    if (!hasMcp) {
+      return { summary, components: revision.components };
+    }
+    const opened = yield* library.openRevision(input);
+    const mcpDefinitions = yield* describeRevisionMcpDefinitions({
+      revision: opened.revision,
+      readDefinitionBytes: (file) =>
+        opened.readFile(file.path).pipe(
+          Effect.catchTags({
+            LibraryRevisionFileNotFoundError: () => Effect.succeed(null),
+            LibraryRevisionCorruptError: () => Effect.succeed(null),
+          }),
+        ),
+    });
+    return {
+      summary,
+      components: revision.components,
+      ...(mcpDefinitions === undefined ? {} : { mcpDefinitions }),
+    };
+  }, Effect.mapError(wireError));
   return LibraryManagement.of({
     previewExport: Effect.fn("LibraryManagement.previewExport")(function* (input) {
       yield* library.openRevision({ ...input, portable: true });

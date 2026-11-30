@@ -17,6 +17,7 @@ import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createLibraryCommands } from "./library.ts";
 import {
   createLibraryWorkflow,
+  mcpDefinitionKindForComponent,
   supportsLibraryManagement,
   createLibraryTransferWorkflow,
 } from "./libraryWorkflow.ts";
@@ -387,4 +388,30 @@ it("requires a reviewed destination before sending, discards cancellations and i
   } finally {
     registry.dispose();
   }
+});
+
+it("resolves verified MCP definition kinds from revision metadata and omits them for older servers", () => {
+  const withMetadata = {
+    mcpDefinitions: [
+      { componentId: "tracker" as LibraryComponentId, kind: "legacy-stdio" as const },
+      { componentId: "remote" as LibraryComponentId, kind: "broker-http" as const },
+      { componentId: "cli" as LibraryComponentId, kind: "broker-stdio" as const },
+      { componentId: "broken" as LibraryComponentId, kind: "invalid" as const },
+    ],
+  };
+  expect(mcpDefinitionKindForComponent(withMetadata, "tracker" as LibraryComponentId)).toBe(
+    "legacy-stdio",
+  );
+  expect(mcpDefinitionKindForComponent(withMetadata, "remote" as LibraryComponentId)).toBe(
+    "broker-http",
+  );
+  expect(mcpDefinitionKindForComponent(withMetadata, "cli" as LibraryComponentId)).toBe(
+    "broker-stdio",
+  );
+  expect(mcpDefinitionKindForComponent(withMetadata, "broken" as LibraryComponentId)).toBe(
+    "invalid",
+  );
+  expect(mcpDefinitionKindForComponent(withMetadata, "review" as LibraryComponentId)).toBeNull();
+  expect(mcpDefinitionKindForComponent({}, "tracker" as LibraryComponentId)).toBeNull();
+  expect(mcpDefinitionKindForComponent(null, "tracker" as LibraryComponentId)).toBeNull();
 });

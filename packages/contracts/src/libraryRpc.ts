@@ -6,6 +6,7 @@ import {
   BrokerMcpDefinition,
   LibraryBlockedMcpComponent,
   LibraryComponentId,
+  LibraryMcpComponentMetadata,
   LibraryPackageId,
   LibraryRevisionId,
   LibraryPackageSummary,
@@ -83,6 +84,7 @@ export const LibraryCommitInput = Schema.Struct({
 export const LibraryRevisionView = Schema.Struct({
   summary: LibraryRevisionSummary,
   components: Schema.Array(LibraryResolvedComponent),
+  mcpDefinitions: Schema.optionalKey(Schema.Array(LibraryMcpComponentMetadata)),
 });
 export const LibraryImportView = Schema.Struct({
   ...LibraryRevisionView.fields,

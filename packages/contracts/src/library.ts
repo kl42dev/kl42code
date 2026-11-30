@@ -448,6 +448,20 @@ export const LibraryBlockedMcpComponent = Schema.Struct({
 });
 export type LibraryBlockedMcpComponent = typeof LibraryBlockedMcpComponent.Type;
 
+export const LibraryMcpDefinitionKind = Schema.Literals([
+  "legacy-stdio",
+  "broker-http",
+  "broker-stdio",
+  "invalid",
+]);
+export type LibraryMcpDefinitionKind = typeof LibraryMcpDefinitionKind.Type;
+
+export const LibraryMcpComponentMetadata = Schema.Struct({
+  componentId: LibraryComponentId,
+  kind: LibraryMcpDefinitionKind,
+});
+export type LibraryMcpComponentMetadata = typeof LibraryMcpComponentMetadata.Type;
+
 export const LibrarySelectionPreview = Schema.Struct({
   projectId: ProjectId,
   baseGeneration: NonNegativeInt,
