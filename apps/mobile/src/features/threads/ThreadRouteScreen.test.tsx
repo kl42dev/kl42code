@@ -24,6 +24,7 @@ import {
   RemoteComposerStopFeedbackV1,
   RunId,
   ThreadId,
+  ThreadTasksError,
   type AuthSessionState,
   type ScopedThreadRef,
   type ServerConfig,
@@ -1090,8 +1091,6 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       root.render(
         <ThreadRouteScreen
           route={{
-            key: "thread-route",
-            name: "Thread",
             params: { environmentId: String(ref.environmentId), threadId: String(ref.threadId) },
           }}
         />,
@@ -1172,7 +1171,7 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
   it("handles legacy outcomes from controller.press() after local_work or unsupported on both composer and background Stop", async () => {
     const stub = makeStubController(presentationFixture.local_work as ComposerStopSnapshot);
     expect(stub.controller.getSnapshot().handlesPress).toBe(true);
-    const failureResult = Exit.fail(new Error("denied"));
+    const failureResult = Exit.fail(new ThreadTasksError({ reason: "conflict" }));
     stub.press.mockResolvedValue({ kind: "legacy", result: failureResult });
     mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), stub.controller);
     mocks.pendingBackgroundTasks = [{ taskId: "bg-1", kind: "command", label: "build" }];
