@@ -499,7 +499,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       launch: resolveSkillsLaunch(context, { projects: [] }),
     };
     actions.reset(context.packageTools === true);
-    sources.setFilter(null);
+    sources.setFilter(null, false);
     if (view.visible) bind();
     update();
   }

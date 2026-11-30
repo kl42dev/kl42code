@@ -658,12 +658,12 @@ export function createSkillsSources(
       if (read().visible) sync();
       else changed();
     },
-    setFilter(id: LibraryPackageId | null) {
-      if (filter !== id) {
-        filter = id;
-        if (read().visible) start("local");
-        changed();
-      }
+    setFilter(id: LibraryPackageId | null, restart = true) {
+      if (filter === id) return;
+      filter = id;
+      if (!restart) return;
+      if (read().visible) start("local");
+      changed();
     },
     refresh() {
       pages = 0;
