@@ -26,6 +26,7 @@ export function deriveComposerStopWork(projection: ThreadStructure): ComposerSto
       .map((task) => task.id),
   );
   const remote = subagents.some((task) => remoteIds.has(task.id) && task.result === null);
+  const queued = runs.filter((run) => run.status === "queued");
   const local =
     subagents.some((task) =>
       task.origin === "app_owned"
@@ -33,11 +34,7 @@ export function deriveComposerStopWork(projection: ThreadStructure): ComposerSto
         : isOrchestrationV2WorkActive(task.status),
     ) ||
     runs.some(
-      ({ status }) =>
-        status === "queued" ||
-        status === "preparing" ||
-        status === "starting" ||
-        status === "running",
+      ({ status }) => status === "preparing" || status === "starting" || status === "running",
     ) ||
     thread.limitRecovery?.autoResume === true ||
     turnItems.some((item) => item.type === "link_request" && item.linkStatus === "pending") ||
@@ -59,8 +56,13 @@ export function deriveComposerStopWork(projection: ThreadStructure): ComposerSto
   const runtime = deriveThreadStructureRuntime(projection);
   const runId = threadRuntimeHasInterruptibleRun(runtime) ? (runtime?.activeRunId ?? null) : null;
   return {
-    remoteOnly: remote && !local,
-    hasWork: remote || local || runId !== null || runtime?.status === "waiting",
+    remoteOnly: remote && !local && queued.length === 0,
+    hasWork:
+      remote ||
+      local ||
+      queued.some((run) => run.queueHeld !== true) ||
+      runId !== null ||
+      runtime?.status === "waiting",
     runId,
   };
 }

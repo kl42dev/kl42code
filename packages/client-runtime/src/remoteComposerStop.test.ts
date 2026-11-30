@@ -241,6 +241,32 @@ it.each([
   expect(composerStop.deriveComposerStopWork(projection).remoteOnly).toBe(eligible);
 });
 
+it("offers no Stop once the queue is held, and keeps held mixed work out of guarded Stop", () => {
+  const queued = { ...run, id: RunId.make("queued"), ordinal: 2, status: "queued" } as const;
+  const localQueue = { ...v2Projection, runs: [run, queued] };
+  const heldRuns = [run, { ...queued, queueHeld: true }];
+  const action = (projection: OrchestrationV2ThreadProjection) =>
+    composerStop.presentComposerStopAction(
+      {
+        work: composerStop.deriveComposerStopWork(projection),
+        connection: {},
+        canOperate: true,
+        guarded: true,
+        threadStop: true,
+      },
+      { client: "mobile", access: "direct" },
+      null,
+      false,
+    );
+  expect(action(localQueue).kind).toBe("ordinary");
+  expect(action({ ...localQueue, runs: heldRuns })).toEqual({
+    kind: "none",
+    enabled: false,
+    reason: "no_work",
+  });
+  expect(action({ ...remote, runs: heldRuns }).kind).toBe("ordinary");
+});
+
 it("classifies once across 100 streamed text chunks and again on a work change", () => {
   const assistant = {
     ...item,
