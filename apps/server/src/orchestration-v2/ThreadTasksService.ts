@@ -68,6 +68,7 @@ import {
   threadTasksSha256,
 } from "./ThreadTasksFraming.ts";
 import type { ThreadTaskCandidate, ThreadTaskStopReader } from "./ThreadTaskStopService.ts";
+import { ThreadTaskProviderStopIssuer } from "./ThreadTaskProviderStopIssuer.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import { readThreadTaskStopFences, threadTaskWatchKey } from "./ThreadTaskStopFences.ts";
 import {
@@ -385,6 +386,9 @@ const make = Effect.gen(function* () {
   const remoteChildObserver = yield* ThreadTasksRemoteChildObserver;
   const receiptReader = yield* ThreadTasksReceiptReader;
   const random = yield* SecureRandom.SecureRandom;
+  const canIssueProviderStop = Option.isSome(
+    yield* Effect.serviceOption(ThreadTaskProviderStopIssuer),
+  );
   const sql = yield* SqlClient.SqlClient;
   const policy = Option.getOrElse(
     yield* Effect.serviceOption(ThreadTasksPolicyService),
@@ -689,6 +693,7 @@ const make = Effect.gen(function* () {
 
       // Exact live turn interrupt handle from peeked runtime (for WP2b).
       if (
+        canIssueProviderStop &&
         run.status === "running" &&
         attempt !== undefined &&
         attempt.providerTurnId !== null &&
@@ -985,7 +990,7 @@ const make = Effect.gen(function* () {
           handle.threadId === owner.threadId &&
           handle.taskId === subagent.id,
       );
-      if (exactHandle !== undefined && subagentFits) {
+      if (canIssueProviderStop && exactHandle !== undefined && subagentFits) {
         const expectedGeneration = threadTasksSha256([
           exactHandle.action,
           owner.environmentId,
@@ -1257,7 +1262,7 @@ const make = Effect.gen(function* () {
             handle.providerThreadId === pt.id &&
             handle.nativeTaskId === task.taskId,
         );
-        if (shellHandle !== undefined && sessionAlive) {
+        if (canIssueProviderStop && shellHandle !== undefined && sessionAlive) {
           const expectedGeneration = threadTasksSha256([
             "stopBackgroundCommand",
             owner.environmentId,
@@ -1854,10 +1859,7 @@ const make = Effect.gen(function* () {
       ownerAvailability: "complete" as const,
       sources: filtered.sources,
       rows: filtered.rows,
-      candidates:
-        stopFences === undefined
-          ? candidates
-          : candidates.filter((candidate) => candidate.fence.kind !== "provider"),
+      candidates,
       backgroundOwners,
     } satisfies ThreadTaskActiveWork;
   };

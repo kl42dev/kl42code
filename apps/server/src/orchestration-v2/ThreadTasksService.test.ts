@@ -37,7 +37,10 @@ import {
   type ThreadTaskRequestId,
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
-import type { ProviderAdapterV2SessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
+import type {
+  ProviderAdapterV2ExactWorkHandle,
+  ProviderAdapterV2SessionRuntime,
+} from "@t3tools/provider-core/server/ProviderAdapter";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { EnvironmentRegistry } from "../../../../packages/client-runtime/src/connection/registry.ts";
@@ -92,6 +95,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { ThreadTaskProviderStopIssuer } from "./ThreadTaskProviderStopIssuer.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import { planThreadTaskControls } from "./ThreadTaskStopPlanning.ts";
 import * as ThreadTasksService from "./ThreadTasksService.ts";
@@ -2159,9 +2163,59 @@ describe("ThreadTasksService", () => {
         const ptId = ProviderThreadId.make("pt:roster:1");
         const turn2Id = ProviderTurnId.make("pturn:roster:2");
         const sessionId = ProviderSessionId.make("session:roster:1");
+        const handle: ProviderAdapterV2ExactWorkHandle = {
+          threadId,
+          providerInstanceId: instanceId,
+          providerThreadId: ptId,
+          providerSessionId: sessionId,
+          runtimeIncarnation: "runtime:roster",
+          bindingIncarnation: "binding:roster",
+          registrationKey: "c".repeat(64) as ThreadTaskKey,
+          incarnation: "handle:roster",
+          action: "interruptTurn",
+          runId: run2Id,
+          attemptId: attempt2Id,
+          providerTurnId: turn2Id,
+          nativeThreadId: "native-pt",
+          nativeTurnId: "native-turn",
+        };
+        const providerSession = {
+          id: sessionId,
+          driver,
+          providerInstanceId: instanceId,
+          status: "running" as const,
+          cwd: "/repo",
+          model: "gpt-5.4",
+          capabilities: CodexProviderCapabilitiesV2,
+          extensionStatuses: [],
+          lastError: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const unexpectedProviderCall = () => Effect.die("inventory must not issue a provider call");
+        const runtime: ProviderAdapterV2SessionRuntime = {
+          driver,
+          instanceId,
+          providerSessionId: sessionId,
+          providerSession,
+          events: Stream.empty,
+          ensureThread: unexpectedProviderCall,
+          resumeThread: unexpectedProviderCall,
+          startTurn: unexpectedProviderCall,
+          steerTurn: unexpectedProviderCall,
+          interruptTurn: unexpectedProviderCall,
+          respondToRuntimeRequest: unexpectedProviderCall,
+          readThreadSnapshot: unexpectedProviderCall,
+          rollbackThread: unexpectedProviderCall,
+          forkThread: unexpectedProviderCall,
+          exactWork: {
+            listHandles: () => Effect.succeed([handle]),
+            issueStop: unexpectedProviderCall,
+          },
+        };
         const liveSessions = yield* Ref.make<
           ReadonlyMap<ProviderSessionId, ProviderAdapterV2SessionRuntime>
-        >(new Map([[sessionId, {} as ProviderAdapterV2SessionRuntime]]));
+        >(new Map([[sessionId, runtime]]));
 
         yield* Effect.gen(function* () {
           const eventSink = yield* EventSink.EventSinkV2;
@@ -2182,19 +2236,7 @@ describe("ThreadTasksService", () => {
                 type: "provider-session.attached",
                 threadId,
                 occurredAt: now,
-                payload: {
-                  id: sessionId,
-                  driver,
-                  providerInstanceId: instanceId,
-                  status: "running",
-                  cwd: "/repo",
-                  model: "gpt-5.4",
-                  capabilities: CodexProviderCapabilitiesV2,
-                  extensionStatuses: [],
-                  lastError: null,
-                  createdAt: now,
-                  updatedAt: now,
-                },
+                payload: providerSession,
               },
               {
                 id: EventId.make("e:roster:run1"),
@@ -2493,6 +2535,47 @@ describe("ThreadTasksService", () => {
           });
 
           const local = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
+
+          const actions = { enabled: Effect.succeed(true), changes: Stream.empty };
+          const withoutIssuer = yield* tasks.readSnapshot({
+            owner,
+            authority: ordinaryOperator,
+            actions,
+          });
+          assert.deepEqual(withoutIssuer.rows.find((row) => row.kind === "run")?.control, {
+            kind: "readOnly",
+            reason: "provider_unsupported",
+          });
+          assert.isUndefined(withoutIssuer.stopAll);
+          const readOnly = yield* tasks.readLocal({ owner, authority: ordinaryReader });
+          assert.isFalse(local.candidates.some((candidate) => candidate.fence.kind === "provider"));
+          assert.isFalse(
+            readOnly.candidates.some((candidate) => candidate.fence.kind === "provider"),
+          );
+
+          const withIssuer = yield* ThreadTasksService.ThreadTasksService.pipe(
+            Effect.provide(Layer.fresh(ThreadTasksService.layer)),
+            Effect.provideService(ThreadTaskProviderStopIssuer, {
+              issue: () => Effect.die("inventory must not issue a provider stop"),
+            }),
+            Effect.provide(NodeCrypto.layer),
+          );
+          const resolved = yield* withIssuer.readLocal({ owner, authority: ordinaryOperator });
+          assert.isTrue(
+            resolved.candidates.some(
+              (candidate) =>
+                candidate.fence.kind === "provider" && candidate.fence.handle === handle,
+            ),
+          );
+          const actionable = yield* withIssuer.readSnapshot({
+            owner,
+            authority: ordinaryOperator,
+            actions,
+          });
+          const control = actionable.rows.find((row) => row.kind === "run")?.control;
+          assert(control?.kind === "row");
+          assert.strictEqual(control.action, "interruptTurn");
+          assert.deepEqual(actionable.stopAll?.targets, [{ kind: "run", count: 1 }]);
 
           // 1. Earlier run roster job and current run2 foreground tool must remain separate!
           assert.isTrue(

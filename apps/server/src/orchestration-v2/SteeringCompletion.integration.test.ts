@@ -58,6 +58,7 @@ import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { ThreadTasksService } from "./ThreadTasksService.ts";
 import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
+import { ThreadTaskProviderStopIssuer } from "./ThreadTaskProviderStopIssuer.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -4917,7 +4918,7 @@ it.effect(
         const opB = ThreadTaskRequestId.make("62222222-2222-4222-8222-222222222222");
         const opC = ThreadTaskRequestId.make("63333333-3333-4333-8333-333333333333");
 
-        const providerIssuer: ThreadTaskStopService.ThreadTaskProviderStopIssuer["Service"] = {
+        const providerIssuer: ThreadTaskProviderStopIssuer["Service"] = {
           issue: ({ target, recordEvidence }) => {
             evidenceByOp.set(target.operationId, recordEvidence);
             if (target.operationId === opA) {
@@ -4949,10 +4950,7 @@ it.effect(
           readSnapshot: () => Effect.die("unused"),
           subscribe: () => Stream.empty,
         });
-        const issuerLayer = Layer.succeed(
-          ThreadTaskStopService.ThreadTaskProviderStopIssuer,
-          providerIssuer,
-        );
+        const issuerLayer = Layer.succeed(ThreadTaskProviderStopIssuer, providerIssuer);
         const stopService = yield* ThreadTaskStopService.ThreadTaskStopService.pipe(
           Effect.provide(
             Layer.fresh(ThreadTaskStopService.layer).pipe(
@@ -5392,7 +5390,7 @@ it.effect(
           })),
         });
 
-        const providerIssuer: ThreadTaskStopService.ThreadTaskProviderStopIssuer["Service"] = {
+        const providerIssuer: ThreadTaskProviderStopIssuer["Service"] = {
           issue: () =>
             Effect.succeed({
               state: "confirmed" as const,
@@ -5404,10 +5402,7 @@ it.effect(
           readSnapshot: () => Effect.die("unused"),
           subscribe: () => Stream.empty,
         });
-        const issuerLayer = Layer.succeed(
-          ThreadTaskStopService.ThreadTaskProviderStopIssuer,
-          providerIssuer,
-        );
+        const issuerLayer = Layer.succeed(ThreadTaskProviderStopIssuer, providerIssuer);
         const stopService = yield* ThreadTaskStopService.ThreadTaskStopService.pipe(
           Effect.provide(
             Layer.fresh(ThreadTaskStopService.layer).pipe(

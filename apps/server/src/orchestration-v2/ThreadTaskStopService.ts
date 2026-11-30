@@ -76,6 +76,7 @@ import {
   type ThreadTaskOwner,
   type ThreadTasksAuthority,
 } from "./ThreadTasksService.ts";
+import { ThreadTaskProviderStopIssuer } from "./ThreadTaskProviderStopIssuer.ts";
 import {
   isTerminalThreadTaskOutcome,
   summarizeThreadTaskOperation,
@@ -244,12 +245,6 @@ export interface ThreadTaskStopIssuer {
     ) => Effect.Effect<void, ThreadTasksError>;
   }) => Effect.Effect<ThreadTaskOutcomeV1, ThreadTasksError>;
 }
-
-/** @public Optional provider/force stop issuer implemented in WP2b (no fallback when absent). */
-export class ThreadTaskProviderStopIssuer extends Context.Service<
-  ThreadTaskProviderStopIssuer,
-  ThreadTaskStopIssuer
->()("t3/orchestration-v2/ThreadTaskStopService/ThreadTaskProviderStopIssuer") {}
 
 /** @public Remote/peer stop issuer contract with optional status-only receiver receipt read. */
 export interface ThreadTaskRemoteStopIssuerShape extends ThreadTaskStopIssuer {

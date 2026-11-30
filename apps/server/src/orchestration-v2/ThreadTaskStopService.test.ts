@@ -85,7 +85,6 @@ import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import {
-  ThreadTaskProviderStopIssuer,
   ThreadTaskRemoteStopIssuer,
   ThreadTaskStopService,
   ThreadTaskStopWorker,
@@ -96,6 +95,7 @@ import {
   type ThreadTaskCandidate,
   type ThreadTaskStopTerminalEvidence,
 } from "./ThreadTaskStopService.ts";
+import { ThreadTaskProviderStopIssuer } from "./ThreadTaskProviderStopIssuer.ts";
 import {
   ThreadTasksService,
   layer as layerThreadTasksService,
