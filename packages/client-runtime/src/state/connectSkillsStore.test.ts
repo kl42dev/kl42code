@@ -47,6 +47,7 @@ import {
 } from "./connectRegistry.ts";
 import { createLibraryCommands } from "./library.ts";
 import type { AtomCommand, AtomCommandResult } from "./runtime.ts";
+import { createSkillsShellAdapter } from "./skillsManager.ts";
 
 const source = EnvironmentId.make("source");
 const destination = EnvironmentId.make("destination");
@@ -567,6 +568,62 @@ describe("createConnectSkillsWorkflow", () => {
         expect(workflow.getSnapshot().packages?.items.map((pkg) => pkg.packageId)).toEqual([
           packageId,
         ]);
+      }),
+    ),
+  );
+
+  it.effect("revalidates on Skills focus return only after the WP4 freshness boundary", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_800_000_000_000);
+        const probeStarted = Promise.withResolvers<void>();
+        let probes = 0;
+        const { registry, makeSkillsWorkflow, signIn, requests, waitForActiveRuns } =
+          yield* harness({
+            ...readyRoutes,
+            "GET /v1/registry": () => {
+              if (++probes === 2) probeStarted.resolve();
+              return json(200, capabilities);
+            },
+          });
+        signIn("account-1");
+        const store = makeSkillsWorkflow();
+        const adapter = createSkillsShellAdapter({
+          registry,
+          context: {
+            environmentId: source,
+            savedThreadId: null,
+            draftProjectId: null,
+            isScratch: false,
+            requestedTab: "connect",
+          },
+          held: () => Atom.make({ projects: [] }),
+          environment: () => Atom.make({ authorization: null, config: null }),
+          commands: {} as Parameters<typeof createSkillsShellAdapter>[0]["commands"],
+          connect: () => store,
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => adapter.dispose()));
+        adapter.setVisible(true);
+        yield* Effect.promise(() =>
+          waitForSpace(store, (snapshot) => snapshot.spaces[0]?.status === "ready"),
+        );
+        yield* Effect.promise(waitForActiveRuns);
+        const previous = requests.length;
+        yield* TestClock.adjust(299_999);
+        adapter.revalidate();
+        yield* Effect.promise(waitForActiveRuns);
+        expect(requests).toHaveLength(previous);
+        yield* TestClock.adjust(2);
+        adapter.revalidate();
+        yield* Effect.promise(() => probeStarted.promise);
+        yield* Effect.promise(waitForActiveRuns);
+        expect(requests.slice(previous).map(({ route }) => route)).toContain("GET /v1/registry");
+        adapter.setSuspended(true);
+        yield* TestClock.adjust(300_000);
+        const suspended = requests.length;
+        adapter.revalidate();
+        yield* Effect.promise(waitForActiveRuns);
+        expect(requests).toHaveLength(suspended);
       }),
     ),
   );

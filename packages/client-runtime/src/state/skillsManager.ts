@@ -261,6 +261,7 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
 export interface SkillsManagerAdapter extends SkillsShellAdapter {
   readonly getSnapshot: () => SkillsManagerSnapshot;
   setSuspended(suspended: boolean): void;
+  revalidate(): void;
   setContext(context: SkillsLaunchContext): void;
   selectProject(projectId: ProjectId): void;
   backToFirstResults(): void;
@@ -606,6 +607,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     setSuspended(suspended) {
       if (suspended || view.suspended) setSurface(suspended ? "suspended" : "visible");
     },
+    revalidate: sources.revalidate,
     setContext,
     selectProject(id) {
       if (view.visible && view.launch.choices.some((p) => p.projectId === id))

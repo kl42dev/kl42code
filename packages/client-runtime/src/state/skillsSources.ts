@@ -746,6 +746,17 @@ export function createSkillsSources(
       if (shared?.account) void store?.refresh(shared.account);
       changed();
     },
+    revalidate() {
+      if (!read().visible || !store || !observation) return;
+      const scopes = ["private", ...teams] as const;
+      // WP4 checks age on a new visible demand. Keep the existing observer live across the check.
+      const focus = store.observeSkillSummaries({ visible: false, scopes });
+      try {
+        focus.setDemand({ visible: true, scopes });
+      } finally {
+        focus.dispose();
+      }
+    },
     retryTeams() {
       if (shared?.account) void store?.retryTeams(shared.account);
     },
