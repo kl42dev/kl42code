@@ -1019,6 +1019,60 @@ describe("Skills source replacement", () => {
   });
 });
 
+it.each(["inventory", "local"] as const)(
+  "keeps prior %s rows stale when retry fails",
+  async (source) => {
+    const failed = Promise.withResolvers<void>();
+    const items = [
+      {
+        kind: "skill",
+        packageId,
+        revisionId,
+        componentId,
+        packageName: "Kit",
+        skillName: "Review",
+      },
+    ];
+    const initial = source === "inventory" ? first : { status: "ready", items, nextCursor: null };
+    const next =
+      source === "inventory"
+        ? { ...first, rows: [] }
+        : { status: "ready", items: [], nextCursor: null };
+    using h = setup({
+      replies: {
+        [source === "inventory" ? "listSkillInventory" : "listLibrarySkillSummaries"]: vi
+          .fn<Reply>()
+          .mockImplementationOnce(fake(initial))
+          .mockImplementationOnce(() =>
+            Effect.promise(() => failed.promise).pipe(
+              Effect.andThen(Effect.fail(new SkillInventoryError({ reason: "io-error" }))),
+            ),
+          )
+          .mockImplementation(fake(next)),
+      },
+    });
+    if (source === "local") h.adapter.setTab("library");
+    h.open();
+    const before = await h.when(({ rows }) => rows.length > 0);
+    h.adapter.retry(source);
+    expect(h.adapter.getSnapshot().rows).toBe(before.rows);
+    failed.resolve();
+    const offline = await h.when(
+      ({ sources }) => sources.find(({ id }) => id === source)?.status === "error",
+    );
+    expect(offline.rows).toBe(before.rows);
+    expect(offline.sources.find(({ id }) => id === source)?.stale).toBe(true);
+    h.adapter.openDetail(offline.rows[0]!.ref);
+    expect(h.adapter.getSnapshot().detail).toBeNull();
+    h.adapter.retry(source);
+    const fresh = await h.when(
+      ({ sources }) => sources.find(({ id }) => id === source)?.status === "ready",
+    );
+    expect(fresh.rows).toEqual([]);
+    expect(fresh.sources.find(({ id }) => id === source)?.stale).toBe(false);
+  },
+);
+
 it.each(["saved", "conflict"] as const)(
   "keeps the file detail through search and a %s write",
   async (outcome) => {

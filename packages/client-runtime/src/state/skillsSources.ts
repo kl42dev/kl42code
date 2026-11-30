@@ -63,6 +63,7 @@ type Lane = {
   rows: Row[];
   tail: Row[];
   shifted: number;
+  stale?: true;
   cursor: string | null;
   heads: Map<LibraryPackageId, Head>;
   state: SkillsSourceStatus;
@@ -133,6 +134,11 @@ export function createSkillsSources(
     if (lanes.delete(id)) invalidate(id, evicted);
   };
   function add(l: Lane, rows: Row[]) {
+    if (l.stale) {
+      delete l.stale;
+      l.rows = [];
+      l.shifted = 0;
+    }
     const offset = Math.max(0, WINDOW - l.rows.length);
     l.rows = l.rows.concat(rows.slice(0, offset));
     l.tail = rows.slice(offset);
@@ -295,7 +301,8 @@ export function createSkillsSources(
   function target(): SkillInventoryTarget | null {
     return read().tab === "environment" ? { kind: "environment" } : read().launch.inventoryTarget;
   }
-  function start(id: "local" | "inventory", refresh = false) {
+  function start(id: "local" | "inventory", refresh = false, keepRows = false) {
+    const previous = keepRows ? lanes.get(id) : undefined;
     drop(id);
     const { launch, context } = read();
     const { authorization, config } = auth.value();
@@ -310,7 +317,12 @@ export function createSkillsSources(
     const command =
       id === "inventory" ? "listSkillInventory" : rich ? "listLibrarySkillSummaries" : "list";
     if (launch.inventoryTarget && auth.allows(command)) {
-      l.progress = { mode: rich ? "skills" : "packages", reason: null };
+      if (previous?.rows.length) {
+        l.rows = previous.rows;
+        l.shifted = previous.shifted;
+        l.stale = true;
+      }
+      l.progress = { ...previous?.progress, mode: rich ? "skills" : "packages", reason: null };
       void load(id, l, refresh);
     } else if (
       id === "inventory" &&
@@ -563,7 +575,7 @@ export function createSkillsSources(
   }
   function retry(id: SkillsSourceId) {
     if (!read().visible) return;
-    if (id === "local" || id === "inventory") start(id, id === "inventory");
+    if (id === "local" || id === "inventory") start(id, id === "inventory", true);
     else {
       const s = space(id);
       const l = lanes.get(id);
@@ -638,11 +650,15 @@ export function createSkillsSources(
     retry,
     more,
     reset,
-    row: (ref: SkillsRowRef) => [...cached.values()].find((r) => r.view.ref === ref),
+    row: (ref: SkillsRowRef) =>
+      ref.kind === "connect" || !lanes.get(ref.kind)?.stale
+        ? [...cached.values()].find((r) => r.view.ref === ref)
+        : undefined,
     actionRow,
     live: (ref: ConnectSkillsActionRef) => exact(ref.source) && Boolean(actionRow(ref)),
     rebound(row: SkillsRowView, scope?: ConnectRegistryScope) {
       const { ref } = row;
+      if (ref.kind !== "connect" && lanes.get(ref.kind)?.stale) return undefined;
       if (ref.kind === "inventory")
         return lanes.get("inventory")?.rows.find((r) => r.view.id === row.id);
       if (ref.kind === "local")
@@ -725,8 +741,8 @@ export function createSkillsSources(
     refresh() {
       pages = 0;
       windows.clear();
-      start("inventory", true);
-      start("local");
+      start("inventory", true, true);
+      start("local", false, true);
       if (shared?.account) void store?.refresh(shared.account);
       changed();
     },
@@ -789,7 +805,7 @@ export function createSkillsSources(
           status,
           label: s?.displayName ?? id,
           hasMore: hasMore(l) || overflowed.has(id),
-          stale: s?.stale ?? false,
+          stale: l.stale === true || s?.stale === true,
         } as const;
       });
       return {
