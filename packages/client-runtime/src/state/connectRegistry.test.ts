@@ -4,11 +4,12 @@ import {
   wsConnectTeamLabels,
 } from "../relay/wsConnectTeamLabels.ts";
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { EnvironmentAuthorizationError, EnvironmentId, ProjectId } from "@t3tools/contracts";
 import {
   CONNECT_REGISTRY_SPACE_HEADER,
   type ConnectRegistryProject,
   type ConnectRegistryProjectId,
+  type ConnectRegistryScope,
 } from "@t3tools/contracts/connectRegistry";
 import type {
   LibraryPackageId,
@@ -23,10 +24,12 @@ import {
   WsConnectListMyTeamsResponse,
   type WsConnectMyTeam,
 } from "@t3tools/contracts/wsConnectAuth";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import type * as Exit from "effect/Exit";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -34,6 +37,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
+import relayFixture from "../../../contracts/src/__fixtures__/skillsS1Relay.json" with { type: "json" };
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import { createManagedRelaySession, managedRelaySessionAtom } from "../relay/managedRelayState.ts";
@@ -47,6 +51,7 @@ import {
   connectRegistryStoreKey,
   connectRegistryTeamScope,
   createConnectRegistryWorkflow,
+  createConnectSkillsWorkflow,
   describeConnectRegistrySpace,
   describePlacementObservation,
   formatConnectRegistryTeamChoices,
@@ -54,6 +59,7 @@ import {
   registryEntryPublication,
   registrySpaceLockedAtom,
   type ConnectRegistrySessionContext,
+  type ConnectSkillsPullReview,
 } from "./connectRegistry.ts";
 import { createLibraryCommands } from "./library.ts";
 import type { AtomCommand, AtomCommandResult } from "./runtime.ts";
@@ -123,7 +129,11 @@ const project = (revision: number, overrides?: Partial<ConnectRegistryProject>) 
     ...overrides,
   }) satisfies ConnectRegistryProject;
 
-type Reply = Response | "transport" | Promise<Response>;
+type Reply =
+  | Response
+  | "transport"
+  | Promise<Response>
+  | { readonly abortable: (signal: AbortSignal) => Promise<Response> };
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -144,6 +154,7 @@ const harness = Effect.fnUntraced(function* (
     authorization: string | undefined;
     space: string | undefined;
     cursor: string | null;
+    query: Record<string, string>;
   }> = [];
   const commandCalls: Array<{ method: string; environmentId: EnvironmentId; input: unknown }> = [];
   const http = HttpClient.make((request, url) => {
@@ -157,6 +168,7 @@ const harness = Effect.fnUntraced(function* (
       authorization: request.headers.authorization,
       space,
       cursor: url.searchParams.get("cursor"),
+      query: Object.fromEntries(url.searchParams.entries()),
     });
     const reply = routes[route]?.(body, url, space) ?? new Response(null, { status: 404 });
     if (reply === "transport") {
@@ -165,6 +177,15 @@ const harness = Effect.fnUntraced(function* (
           reason: new HttpClientError.TransportError({ request }),
         }),
       );
+    }
+    if (typeof reply === "object" && reply !== null && "abortable" in reply) {
+      return Effect.tryPromise({
+        try: async (signal) => HttpClientResponse.fromWeb(request, await reply.abortable(signal)),
+        catch: () =>
+          new HttpClientError.HttpClientError({
+            reason: new HttpClientError.TransportError({ request }),
+          }),
+      });
     }
     return Effect.promise(async () => HttpClientResponse.fromWeb(request, await reply));
   });
@@ -201,6 +222,9 @@ const harness = Effect.fnUntraced(function* (
     duringImport: () => {},
     beforeExport: Effect.void,
     readToken: (accountId: string) => Promise.resolve(`token-${accountId}`),
+    importError: null as unknown,
+    previewError: null as unknown,
+    exportError: null as unknown,
   };
   function fake<W extends { environmentId: EnvironmentId; input: unknown }, A, E, Extra>(
     command: AtomCommand<W, A, E> & Extra,
@@ -244,25 +268,35 @@ const harness = Effect.fnUntraced(function* (
     }
     await Promise.resolve();
   };
-  const makeWorkflow = () =>
-    createConnectRegistryWorkflow({
-      registry,
-      run: trackedRun,
-      portableAvailable: (environmentId) => behavior.portable.has(environmentId),
-      newProjectId: () => `00000000-0000-4000-8000-00000000000${(ids += 1)}`,
-      commands: {
-        previewExport: fake(commands.previewExport, () => AsyncResult.success(behavior.preview)),
-        exportRevision: fake(
-          commands.exportRevision,
-          () => AsyncResult.success(behavior.exported),
-          () => behavior.beforeExport,
-        ),
-        importRevision: fake(commands.importRevision, () => {
-          behavior.duringImport();
-          return AsyncResult.success({ ...inspection([manifest]), repairedFileCount: 0 });
-        }),
-      },
-    });
+  const makeWorkflowOptions = () => ({
+    registry,
+    run: trackedRun,
+    portableAvailable: (environmentId: EnvironmentId) => behavior.portable.has(environmentId),
+    newProjectId: () => `00000000-0000-4000-8000-${String((ids += 1)).padStart(12, "0")}`,
+    commands: {
+      previewExport: fake(commands.previewExport, () =>
+        behavior.previewError
+          ? AsyncResult.failure(Cause.fail(behavior.previewError as never))
+          : AsyncResult.success(behavior.preview),
+      ),
+      exportRevision: fake(
+        commands.exportRevision,
+        () =>
+          behavior.exportError
+            ? AsyncResult.failure(Cause.fail(behavior.exportError as never))
+            : AsyncResult.success(behavior.exported),
+        () => behavior.beforeExport,
+      ),
+      importRevision: fake(commands.importRevision, () => {
+        behavior.duringImport();
+        return behavior.importError
+          ? AsyncResult.failure(Cause.fail(behavior.importError as never))
+          : AsyncResult.success({ ...inspection([manifest]), repairedFileCount: 0 });
+      }),
+    },
+  });
+  const makeWorkflow = () => createConnectRegistryWorkflow(makeWorkflowOptions());
+  const makeSkillsWorkflow = () => createConnectSkillsWorkflow(makeWorkflowOptions());
   const workflow = makeWorkflow();
   const signIn = (accountId: string, account: ConnectRegistrySessionContext = {}) => {
     const session = {
@@ -279,6 +313,7 @@ const harness = Effect.fnUntraced(function* (
   return {
     workflow,
     makeWorkflow,
+    makeSkillsWorkflow,
     registry,
     requests,
     commandCalls,
@@ -441,7 +476,15 @@ describe("createConnectRegistryWorkflow", () => {
                 revisionId,
               });
               await workflow.confirmPublish(version, workflow.getSnapshot().publish!);
-              await waitForActiveRuns();
+              if (workflow.getSnapshot().teamsStatus === "loading") {
+                await new Promise<void>((resolve) => {
+                  const stop = workflow.subscribe(() => {
+                    if (workflow.getSnapshot().teamsStatus === "loading") return;
+                    stop();
+                    resolve();
+                  });
+                });
+              }
               expect(workflow.getSnapshot().error).toMatchObject({ kind: "space-forbidden" });
               expect(requests.filter(({ route }) => route === `POST ${publishRoute}`)).toHaveLength(
                 1,
@@ -1204,6 +1247,11 @@ describe("createConnectRegistryWorkflow", () => {
               space: "team",
               authorization: "Bearer token-account-1",
             },
+            {
+              route: `GET ${revisionRoute}`,
+              space: "team",
+              authorization: "Bearer token-account-1",
+            },
           ]);
         }),
       ),
@@ -1555,6 +1603,135 @@ describe("createConnectRegistryWorkflow", () => {
         expect(workflow.getSnapshot()).toMatchObject({ pull: null, error: { kind: "changed" } });
       }),
     ),
+  );
+
+  it.effect(
+    "reauthorizes legacy confirmPull with a fresh pullRevision and imports zero bytes on refusal, outage, or generation mismatch",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "22222222-2222-4222-8222-222222222222",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "member",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          let pullReply: () => Reply = () => json(200, { summary, revision: envelope });
+          const { workflow, signIn, requests, commandCalls, behavior, registry } = yield* harness({
+            ...readyRoutes,
+            "GET /v1/registry": () => json(200, { ...capabilities, teamScopes: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [alphaTeam] }),
+            [`GET ${revisionRoute}`]: () => pullReply(),
+          });
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+
+          // 1. Preview stores descriptors and identity only — no reusable portable bytes.
+          const teamVersion = workflow.getSnapshot().scopeVersion;
+          yield* Effect.promise(() => workflow.previewPull(teamVersion, { packageId, revisionId }));
+          const review = workflow.getSnapshot().pull!;
+          expect(review).not.toBeNull();
+          expect("revision" in review).toBe(false);
+
+          // 2. Offline on Confirm Pull never imports locally.
+          pullReply = () => "transport";
+          yield* Effect.promise(() => workflow.confirmPull(teamVersion, review, destination));
+          expect(workflow.getSnapshot().error).toEqual({ kind: "offline" });
+          expect(commandCalls).toEqual([]);
+
+          // 3. Changed files on fresh Confirm Pull reject and never import locally.
+          const alteredFile: LibraryRevisionFile = {
+            ...manifest,
+            sha256: `sha256:${"f".repeat(64)}`,
+          };
+          pullReply = () =>
+            json(200, {
+              summary,
+              revision: { ...envelope, files: [{ file: alteredFile, contentBase64: "e319" }] },
+            });
+          yield* Effect.promise(() => workflow.confirmPull(teamVersion, review, destination));
+          expect(workflow.getSnapshot()).toMatchObject({ pull: null, error: { kind: "changed" } });
+          expect(commandCalls).toEqual([]);
+
+          // 4. Destination losing portable support while fresh pullRevision is in flight aborts before import.
+          pullReply = () => json(200, { summary, revision: envelope });
+          yield* Effect.promise(() => workflow.previewPull(teamVersion, { packageId, revisionId }));
+          const inflightReview = workflow.getSnapshot().pull!;
+          const freshStarted = Promise.withResolvers<void>();
+          const freshReply = Promise.withResolvers<Response>();
+          pullReply = () => {
+            freshStarted.resolve();
+            return freshReply.promise;
+          };
+          const pendingConfirm = workflow.confirmPull(teamVersion, inflightReview, destination);
+          yield* Effect.promise(() => freshStarted.promise);
+          behavior.portable.delete(destination);
+          freshReply.resolve(json(200, { summary, revision: envelope }));
+          yield* Effect.promise(() => pendingConfirm);
+          expect(workflow.getSnapshot().error).toEqual({ kind: "portable-unsupported" });
+          expect(commandCalls).toEqual([]);
+          behavior.portable.add(destination);
+
+          // 5. Local generation mismatch (account switch while fresh pullRevision is in flight) discards envelope, zero local import.
+          const genStarted = Promise.withResolvers<void>();
+          const genReply = Promise.withResolvers<Response>();
+          pullReply = () => {
+            genStarted.resolve();
+            return genReply.promise;
+          };
+          const pendingGenConfirm = workflow.confirmPull(teamVersion, inflightReview, destination);
+          yield* Effect.promise(() => genStarted.promise);
+          signIn("account-2");
+          genReply.resolve(json(200, { summary, revision: envelope }));
+          yield* Effect.promise(() => pendingGenConfirm);
+          expect(commandCalls).toEqual([]);
+          expect(workflow.getSnapshot().accountId).toBe("account-2");
+
+          // Re-sign in and test revocation (403) between preview and confirm.
+          signIn("account-1");
+          pullReply = () => json(200, { summary, revision: envelope });
+          yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+          const teamVersion2 = workflow.getSnapshot().scopeVersion;
+          yield* Effect.promise(() =>
+            workflow.previewPull(teamVersion2, { packageId, revisionId }),
+          );
+          const revokedReview = workflow.getSnapshot().pull!;
+
+          // 6. Revocation (403) between preview and confirm purges scope data & review, zero local import.
+          pullReply = () =>
+            json(403, {
+              _tag: "ConnectRegistrySpaceForbiddenError",
+              code: "registry_space_forbidden",
+            });
+          yield* Effect.promise(() =>
+            workflow.confirmPull(teamVersion2, revokedReview, destination),
+          );
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            pull: null,
+            error: { kind: "space-forbidden", target: "team" },
+          });
+          expect(getConnectRegistryStore(registry).getSpaceSnapshot(alphaScope)).toMatchObject({
+            availability: { status: "unknown" },
+            packages: null,
+            projects: null,
+          });
+          expect(commandCalls).toEqual([]);
+          expect(
+            requests.filter(
+              ({ route, space }) => route === `GET ${revisionRoute}` && space === alphaScope,
+            ).length,
+          ).toBeGreaterThanOrEqual(5);
+        }),
+      ),
   );
 
   it.effect.each(["private", "team"] as const)(
@@ -3256,23 +3433,42 @@ describe("createConnectRegistryWorkflow", () => {
             1,
           );
 
-          // Single-flight: a scoped 403 while a teams request is already in flight joins it instead of issuing a second one.
+          // Post-refusal authority: a scoped 403 while an earlier teams request is still in flight
+          // supersedes the pre-refusal read and ignores its late reply.
           deferTeams = true;
           teamsDeferred = Promise.withResolvers<Response>();
           teamsStarted = Promise.withResolvers<void>();
-          const teamsBeforeSingleFlight = teamsRequestCount();
+          const teamsBeforeRefusal = teamsRequestCount();
           const retryPromise = workflow.retryTeams(version());
           yield* Effect.promise(() => teamsStarted.promise);
           yield* Effect.promise(() =>
             workflow.previewPublish(version(), { environmentId: source, packageId, revisionId }),
           );
           const publishReview2 = workflow.getSnapshot().publish!;
+          deferTeams = false;
+          currentTeams = [];
           yield* Effect.promise(() => workflow.confirmPublish(version(), publishReview2));
-          expect(teamsRequestCount()).toBe(teamsBeforeSingleFlight + 1);
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                if (workflow.getSnapshot().teams.length === 0) {
+                  resolve();
+                  return;
+                }
+                const stop = workflow.subscribe(() => {
+                  if (workflow.getSnapshot().teams.length === 0) {
+                    stop();
+                    resolve();
+                  }
+                });
+              }),
+          );
+          expect(teamsRequestCount()).toBe(teamsBeforeRefusal + 2);
           teamsDeferred.resolve(json(200, { teams: [betaMember] }));
           yield* Effect.promise(() => retryPromise);
           yield* Effect.promise(() => waitForActiveRuns());
-          expect(teamsRequestCount()).toBe(teamsBeforeSingleFlight + 1);
+          expect(workflow.getSnapshot().teams).toEqual([]);
+          expect(teamsRequestCount()).toBe(teamsBeforeRefusal + 2);
         }),
       ),
   );
@@ -3808,4 +4004,1723 @@ describe("formatConnectRegistryTeamChoices and describeConnectRegistrySpace", ()
       "\u2068צוות 24\u2069 · ID 111111",
     );
   });
+
+  it.effect("joins forced teams refreshes and replaces only a read that predates a refusal", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const origin = "https://relay.test";
+        const alpha: WsConnectMyTeam = {
+          id: "22222222-2222-4222-8222-222222222222",
+          name: "Alpha",
+          archivedAt: null,
+          legacyDefault: false,
+          role: "admin",
+        };
+        const beta: WsConnectMyTeam = {
+          id: "33333333-3333-4333-8333-333333333333",
+          name: "Beta",
+          archivedAt: null,
+          legacyDefault: false,
+          role: "member",
+        };
+        const firstStarted = Promise.withResolvers<AbortSignal | null | undefined>();
+        const firstReply = Promise.withResolvers<Response>();
+        let teamFetchCount = 0;
+
+        const { workflow, registry } = yield* harness({
+          ...readyRoutes,
+          "GET /v1/registry": () => json(200, { ...capabilities, teamScopes: true }),
+        });
+        const controller = createWsConnectSessionController({
+          registry,
+          origin,
+          fetch: async (input, init) => {
+            const path = new URL(String(input)).pathname;
+            if (path.endsWith("/capabilities")) return Response.json({ teamsV1: true });
+            if (path.endsWith("/login")) {
+              return Response.json({
+                account: {
+                  userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
+                  username: "rowan",
+                  role: "member",
+                },
+                accessToken: "T".repeat(43),
+                expiresAt: "2099-01-01T00:00:00.000Z",
+              });
+            }
+            if (path === WS_CONNECT_TEAM_PATHS.teams) {
+              teamFetchCount += 1;
+              if (teamFetchCount === 1) {
+                firstStarted.resolve(init?.signal);
+                return firstReply.promise;
+              }
+              return Response.json({ teams: [beta] });
+            }
+            return new Response(null, { status: 404 });
+          },
+        });
+
+        yield* Effect.promise(() => controller.discoverSettings());
+        yield* Effect.promise(() => controller.signIn({ username: "rowan", password: "fixture" }));
+        const session = registry.get(managedRelaySessionAtom);
+        if (session?.kind !== "ws-connect" || !session.relayData) {
+          throw new Error("Missing WS Connect fixture session");
+        }
+
+        yield* Effect.promise(() =>
+          workflow.ensureLoaded(workflow.getSnapshot().scopeVersion, {
+            packages: false,
+            projects: false,
+          }),
+        );
+        const directSignal = yield* Effect.promise(() => firstStarted.promise);
+        const directForced = session.relayData.listMyTeams(true);
+        const settingsForced = workflow.retryTeams(workflow.getSnapshot().scopeVersion);
+        expect(directSignal?.aborted).toBe(false);
+        expect(teamFetchCount).toBe(1);
+
+        const access1 = session.relayData.refreshTeamAccess();
+        const access2 = session.relayData.refreshTeamAccess();
+        const results = yield* Effect.promise(() => Promise.all([directForced, access1, access2]));
+        yield* Effect.promise(() => settingsForced);
+        expect(directSignal?.aborted).toBe(true);
+        expect(teamFetchCount).toBe(2);
+        expect(results).toEqual([{ teams: [beta] }, { teams: [beta] }, { teams: [beta] }]);
+        firstReply.resolve(Response.json({ teams: [alpha, beta] }));
+        expect(workflow.getSnapshot().teams.map(({ id }) => id)).toEqual([beta.id]);
+      }),
+    ),
+  );
+});
+
+describe("createConnectSkillsWorkflow", () => {
+  const reviewKitId = "review-kit" as LibraryPackageId;
+  const reviewKitRevisionId =
+    "sha256:1111111111111111111111111111111111111111111111111111111111111111" as LibraryRevisionId;
+  const reviewKitRoute = `/v1/registry/packages/${reviewKitId}/revisions`;
+  const reviewKitRevisionRoute = `${reviewKitRoute}/${reviewKitRevisionId}`;
+  const reviewKitEnvelope: LibraryPortableRevision = {
+    schemaVersion: 1,
+    packageId: reviewKitId,
+    revisionId: reviewKitRevisionId,
+    files: [{ file: manifest, contentBase64: "e30=" }],
+  };
+  const reviewKitSummary = {
+    ...relayFixture.firstBaseRevisions.revisions[0]!,
+    packageId: reviewKitId,
+    revisionId: reviewKitRevisionId,
+  };
+  const teamA: WsConnectMyTeam = {
+    id: "22222222-2222-4222-8222-222222222222",
+    name: "Team Alpha",
+    archivedAt: null,
+    legacyDefault: false,
+    role: "admin",
+  };
+  const teamB: WsConnectMyTeam = {
+    id: "33333333-3333-4333-8333-333333333333",
+    name: "Team Beta",
+    archivedAt: null,
+    legacyDefault: false,
+    role: "member",
+  };
+  const teamAScope = relayFixture.scopeHeaders.teamA[
+    CONNECT_REGISTRY_SPACE_HEADER
+  ] as ConnectRegistryScope;
+  const teamBScope = relayFixture.scopeHeaders.teamB[
+    CONNECT_REGISTRY_SPACE_HEADER
+  ] as ConnectRegistryScope;
+
+  const waitForSpace = (
+    skills: ReturnType<typeof createConnectSkillsWorkflow>,
+    predicate: (snapshot: ReturnType<typeof skills.getSnapshot>) => boolean,
+  ): Promise<ReturnType<typeof skills.getSnapshot>> => {
+    const initial = skills.getSnapshot();
+    if (predicate(initial)) return Promise.resolve(initial);
+    return new Promise((resolve) => {
+      const stop = skills.subscribe(() => {
+        const next = skills.getSnapshot();
+        if (predicate(next)) {
+          stop();
+          resolve(next);
+        }
+      });
+    });
+  };
+
+  it.effect(
+    "returns a stable empty snapshot when signed out, syncs account internally, and negotiates base vs rich capabilities with mode-change generation bump",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let capsReply: unknown = relayFixture.capabilitiesBefore;
+          const { makeSkillsWorkflow, signIn, requests, waitForActiveRuns } = yield* harness({
+            "GET /v1/registry": () => json(200, capsReply),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [] }),
+            "GET /v1/registry/packages": (_, url) =>
+              json(
+                200,
+                url.searchParams.get("includeSkills") === "true"
+                  ? relayFixture.richPackagesPersonal
+                  : relayFixture.firstBasePackages,
+              ),
+            [`GET ${reviewKitRoute}`]: (_, url) =>
+              json(
+                200,
+                url.searchParams.get("includeSkills") === "true"
+                  ? relayFixture.finalExactChunk
+                  : relayFixture.firstBaseRevisions,
+              ),
+          });
+          const skills = makeSkillsWorkflow();
+          const signedOut1 = skills.getSnapshot();
+          const signedOut2 = skills.getSnapshot();
+          expect(signedOut1).toBe(signedOut2);
+          expect(signedOut1).toEqual({
+            account: null,
+            teamsStatus: "idle",
+            evictionGeneration: 0,
+            spaces: [],
+          });
+
+          // Hidden view never starts HTTP work even after sign-in.
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          expect(skills.getSnapshot().account).toMatchObject({
+            origin: "https://relay.test",
+            accountId: "account-1",
+          });
+          const obs = skills.observeSkillSummaries({ visible: false, scopes: ["private"] });
+          yield* Effect.addFinalizer(() => Effect.sync(() => obs.dispose()));
+          yield* Effect.promise(() => waitForActiveRuns());
+          expect(requests).toEqual([]);
+
+          // Base mode (absent skillSummaries): sends limit=25 with no includeSkills.
+          obs.setDemand({ visible: true, scopes: ["private"] });
+          const baseSnap = yield* Effect.promise(() =>
+            waitForSpace(skills, (s) => s.spaces[0]?.status === "ready"),
+          );
+          expect(baseSnap).toBe(skills.getSnapshot());
+          const basePrivate = baseSnap.spaces[0]!;
+          expect(basePrivate).toMatchObject({
+            displayName: "Personal",
+            role: "owner",
+            mode: "base",
+            status: "ready",
+            stale: false,
+            first: {
+              kind: "packages",
+              packages: relayFixture.firstBasePackages.packages,
+              nextCursor: null,
+            },
+          });
+          expect(
+            requests.find(({ route }) => route === "GET /v1/registry/packages")?.query,
+          ).toEqual(relayFixture.basePackagesQuery);
+
+          // Exact head-skills continuation is unavailable in base mode and never sends revisionId.
+          const headInBase = yield* Effect.promise(() =>
+            skills.loadMore(basePrivate.ref, {
+              kind: "head-skills",
+              packageId: reviewKitId,
+              revisionId: reviewKitRevisionId,
+              cursor: "headNext",
+            }),
+          );
+          expect(headInBase).toEqual({ ok: false, error: "unavailable" });
+          expect(requests.filter(({ route }) => route === `GET ${reviewKitRoute}`)).toHaveLength(0);
+
+          // Base openPackage uses base query with no includeSkills.
+          const baseDetail = yield* Effect.promise(() =>
+            skills.openPackage(basePrivate.ref, reviewKitId),
+          );
+          expect(baseDetail).toEqual({
+            ok: true,
+            value: {
+              revisions: relayFixture.firstBaseRevisions.revisions,
+              nextCursor: null,
+            },
+          });
+          expect(requests.find(({ route }) => route === `GET ${reviewKitRoute}`)?.query).toEqual(
+            relayFixture.basePackagesQuery,
+          );
+
+          // Explicit skillSummaries: false also stays in base mode.
+          capsReply = relayFixture.capabilitiesOff;
+          expect(
+            yield* Effect.promise(() => skills.refresh(skills.getSnapshot().account!)),
+          ).toEqual({
+            ok: true,
+            value: undefined,
+          });
+          expect(skills.getSnapshot().spaces[0]?.mode).toBe("base");
+
+          // Upgrade to skillSummaries: true: mode change bumps generation and replaces payload with rich heads.
+          capsReply = relayFixture.capabilitiesAfter;
+          expect(
+            yield* Effect.promise(() => skills.refresh(skills.getSnapshot().account!)),
+          ).toEqual({
+            ok: true,
+            value: undefined,
+          });
+          const richSnap = skills.getSnapshot();
+          const richPrivate = richSnap.spaces[0]!;
+          expect(richPrivate.mode).toBe("skills");
+          expect(richPrivate.ref.generation).toBeGreaterThan(basePrivate.ref.generation);
+          expect(richPrivate.first).toEqual({
+            kind: "packages",
+            packages: relayFixture.richPackagesPersonal.packages,
+            nextCursor: null,
+          });
+          const richPkgReq = requests
+            .filter(({ route }) => route === "GET /v1/registry/packages")
+            .at(-1);
+          expect(richPkgReq?.query).toEqual(relayFixture.richPackagesQuery);
+
+          // Old base-generation ref is rejected as stale.
+          expect(
+            yield* Effect.promise(() => skills.openPackage(basePrivate.ref, reviewKitId)),
+          ).toEqual({ ok: false, error: "stale" });
+        }),
+      ),
+  );
+
+  it.effect(
+    "fetches Personal first without awaiting teams and preserves distinct attribution across Personal and two named teams for identical bytes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const teamsDeferred = Promise.withResolvers<Response>();
+          const teamsStarted = Promise.withResolvers<void>();
+          const { makeSkillsWorkflow, signIn, requests } = yield* harness({
+            "GET /v1/registry": () => json(200, relayFixture.capabilitiesAfter),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => {
+              teamsStarted.resolve();
+              return teamsDeferred.promise;
+            },
+            "GET /v1/registry/packages": (_, __, space) => {
+              if (space === teamAScope) return json(200, relayFixture.richPackagesTeamA);
+              if (space === teamBScope) return json(200, relayFixture.richPackagesTeamB);
+              return json(200, relayFixture.richPackagesPersonal);
+            },
+          });
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          const skills = makeSkillsWorkflow();
+          const obs = skills.observeSkillSummaries({
+            visible: true,
+            scopes: ["private", teamAScope, teamBScope],
+          });
+          yield* Effect.addFinalizer(() => Effect.sync(() => obs.dispose()));
+
+          // Personal becomes ready while GET /v1/ws-connect/teams is still deferred.
+          yield* Effect.promise(() => teamsStarted.promise);
+          const personalReady = yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (s) => s.spaces.find((sp) => sp.ref.scope === "private")?.status === "ready",
+            ),
+          );
+          expect(personalReady.teamsStatus).toBe("loading");
+          expect(
+            requests.filter(
+              ({ route, space }) => route === "GET /v1/registry/packages" && space !== undefined,
+            ),
+          ).toEqual([]);
+
+          // Resolve teams -> both named teams load with their exact scope headers and distinct publisher attribution.
+          teamsDeferred.resolve(json(200, { teams: [teamA, teamB] }));
+          const allReady = yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (s) =>
+                s.teamsStatus === "ready" &&
+                s.spaces.length === 3 &&
+                s.spaces.every((sp) => sp.status === "ready"),
+            ),
+          );
+          const personalSpace = allReady.spaces.find((s) => s.ref.scope === "private")!;
+          const teamASpace = allReady.spaces.find((s) => s.ref.scope === teamAScope)!;
+          const teamBSpace = allReady.spaces.find((s) => s.ref.scope === teamBScope)!;
+
+          expect(personalSpace.role).toBe("owner");
+          expect(teamASpace.role).toBe("admin");
+          expect(teamBSpace.role).toBe("member");
+          expect(personalSpace.first?.packages[0]?.head?.publisher?.username).toBe("alice");
+          expect(teamASpace.first?.packages[0]?.head?.publisher?.username).toBe("bobby");
+          expect(teamBSpace.first?.packages[0]?.head?.publisher).toBeNull();
+          expect(personalSpace.first?.packages[0]?.head?.publishedAt).toBe(
+            "2026-11-30T12:00:00.000Z",
+          );
+          expect(teamASpace.first?.packages[0]?.head?.publishedAt).toBe("2026-11-30T12:01:00.000Z");
+          expect(teamBSpace.first?.packages[0]?.head?.publishedAt).toBe("2026-11-30T12:02:00.000Z");
+        }),
+      ),
+  );
+
+  it.effect(
+    "handles exact head continuation, vanished revision refresh, incompatible rich payloads, and discriminates cursor/space/disabled/bare-404 errors",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let packagesReply: () => Reply = () => json(200, relayFixture.richPackagesPersonal);
+          let revisionsReply: () => Reply = () => json(200, relayFixture.finalExactChunk);
+          const { makeSkillsWorkflow, signIn, requests, waitForActiveRuns } = yield* harness({
+            "GET /v1/registry": () => json(200, relayFixture.capabilitiesAfter),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [] }),
+            "GET /v1/registry/packages": () => packagesReply(),
+            [`GET ${reviewKitRoute}`]: () => revisionsReply(),
+          });
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          const skills = makeSkillsWorkflow();
+          const obs = skills.observeSkillSummaries({ visible: true, scopes: ["private"] });
+          yield* Effect.addFinalizer(() => Effect.sync(() => obs.dispose()));
+
+          const snap = yield* Effect.promise(() =>
+            waitForSpace(skills, (s) => s.spaces[0]?.status === "ready"),
+          );
+          const privateRef = snap.spaces[0]!.ref;
+
+          // 1. Exact head continuation uses exactRevisionsQuery and returns finalExactChunk.
+          const exact = yield* Effect.promise(() =>
+            skills.loadMore(privateRef, {
+              kind: "head-skills",
+              packageId: reviewKitId,
+              revisionId: reviewKitRevisionId,
+              cursor: "headNext",
+            }),
+          );
+          expect(exact).toEqual({
+            ok: true,
+            value: {
+              kind: "head-skills",
+              packageId: reviewKitId,
+              revisionId: reviewKitRevisionId,
+              revisions: relayFixture.finalExactChunk.revisions,
+              nextCursor: null,
+            },
+          });
+          expect(requests.find(({ route }) => route === `GET ${reviewKitRoute}`)?.query).toEqual(
+            relayFixture.exactRevisionsQuery,
+          );
+
+          // 2. Typed cursor-invalid error is distinct from invalid-space, unavailable, and signed-out.
+          revisionsReply = () => json(400, relayFixture.cursorError);
+          expect(
+            yield* Effect.promise(() =>
+              skills.loadMore(privateRef, {
+                kind: "head-skills",
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+                cursor: "badCursor",
+              }),
+            ),
+          ).toEqual({ ok: false, error: "cursor-invalid" });
+
+          revisionsReply = () => json(400, relayFixture.filterNeedsFlag);
+          expect(
+            yield* Effect.promise(() =>
+              skills.loadMore(privateRef, {
+                kind: "head-skills",
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+                cursor: "badFlag",
+              }),
+            ),
+          ).toEqual({ ok: false, error: "incompatible" });
+
+          revisionsReply = () =>
+            json(400, { _tag: "ConnectRegistryInvalidSpaceError", code: "registry_invalid_space" });
+          expect(
+            yield* Effect.promise(() =>
+              skills.loadMore(privateRef, {
+                kind: "head-skills",
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+                cursor: "badSpace",
+              }),
+            ),
+          ).toEqual({ ok: false, error: "unavailable" });
+
+          // 3. Bare 404 is "unavailable", never "revision-gone".
+          revisionsReply = () =>
+            new Response(relayFixture.bareRegistryMissing.body, {
+              status: relayFixture.bareRegistryMissing.status,
+            });
+          expect(
+            yield* Effect.promise(() =>
+              skills.loadMore(privateRef, {
+                kind: "head-skills",
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+                cursor: "bare404",
+              }),
+            ),
+          ).toEqual({ ok: false, error: "unavailable" });
+
+          // 4. Typed revision 404 returns "revision-gone" and triggers a fresh package head refresh.
+          const pkgCallsBefore = requests.filter(
+            ({ route }) => route === "GET /v1/registry/packages",
+          ).length;
+          revisionsReply = () => json(404, relayFixture.exactGone);
+          packagesReply = () =>
+            json(200, {
+              packages: [
+                {
+                  packageId: reviewKitId,
+                  revisionCount: 1,
+                  latestPublishedAt: "2026-11-30T12:00:00.000Z",
+                  head: relayFixture.verifiedSkillFreeHead,
+                },
+              ],
+              nextCursor: null,
+            });
+          expect(
+            yield* Effect.promise(() =>
+              skills.loadMore(privateRef, {
+                kind: "head-skills",
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+                cursor: "goneCursor",
+              }),
+            ),
+          ).toEqual({ ok: false, error: "revision-gone" });
+          yield* Effect.promise(() => waitForActiveRuns());
+          expect(
+            requests.filter(({ route }) => route === "GET /v1/registry/packages").length,
+          ).toBeGreaterThan(pkgCallsBefore);
+          expect(skills.getSnapshot().spaces[0]?.first?.packages[0]?.head).toEqual(
+            relayFixture.verifiedSkillFreeHead,
+          );
+
+          // 4b. openPackage enforces the WP3 history invariant: an ok partial must end the page
+          // with a non-null cursor, a final non-ok item may end with nextCursor: null, and an empty
+          // first history for a listed package refreshes the first package page.
+          revisionsReply = () =>
+            json(200, {
+              revisions: [
+                {
+                  ...relayFixture.finalExactChunk.revisions[0]!,
+                  summaryStatus: "ok",
+                  skillsComplete: false,
+                },
+              ],
+              nextCursor: null,
+            });
+          expect(
+            yield* Effect.promise(() =>
+              skills.openPackage(skills.getSnapshot().spaces[0]!.ref, reviewKitId),
+            ),
+          ).toEqual({ ok: false, error: "incompatible" });
+
+          revisionsReply = () =>
+            json(200, {
+              revisions: [
+                {
+                  ...relayFixture.finalExactChunk.revisions[0]!,
+                  summaryStatus: "manifest-invalid",
+                  skills: [],
+                  skillsComplete: false,
+                },
+              ],
+              nextCursor: null,
+            });
+          const openedHistory = yield* Effect.promise(() =>
+            skills.openPackage(skills.getSnapshot().spaces[0]!.ref, reviewKitId),
+          );
+          expect(openedHistory.ok).toBe(true);
+          if (openedHistory.ok) {
+            expect(openedHistory.value.nextCursor).toBeNull();
+            expect(openedHistory.value.revisions[0]?.summaryStatus).toBe("manifest-invalid");
+            expect(openedHistory.value.revisions[0]?.skillsComplete).toBe(false);
+          }
+
+          const pkgCallsBeforeOpenEmpty = requests.filter(
+            ({ route }) => route === "GET /v1/registry/packages",
+          ).length;
+          revisionsReply = () => json(200, { revisions: [], nextCursor: null });
+          expect(
+            yield* Effect.promise(() =>
+              skills.openPackage(skills.getSnapshot().spaces[0]!.ref, reviewKitId),
+            ),
+          ).toEqual({ ok: true, value: { revisions: [], nextCursor: null } });
+          yield* Effect.promise(() => waitForActiveRuns());
+          expect(
+            requests.filter(({ route }) => route === "GET /v1/registry/packages").length,
+          ).toBeGreaterThan(pkgCallsBeforeOpenEmpty);
+
+          // 5. Corrupt and oversized heads remain valid ready entries with explicit status.
+          packagesReply = () =>
+            json(200, {
+              packages: [
+                {
+                  packageId: reviewKitId,
+                  revisionCount: 2,
+                  latestPublishedAt: "2026-11-30T12:00:00.000Z",
+                  head: relayFixture.corruptHead,
+                },
+                {
+                  packageId: "big-kit",
+                  revisionCount: 1,
+                  latestPublishedAt: "2026-11-30T12:00:00.000Z",
+                  head: relayFixture.oversizedHead,
+                },
+              ],
+              nextCursor: null,
+            });
+          expect(
+            yield* Effect.promise(() => skills.refresh(skills.getSnapshot().account!)),
+          ).toEqual({
+            ok: true,
+            value: undefined,
+          });
+          expect(
+            skills.getSnapshot().spaces[0]?.first?.packages.map((p) => p.head?.summaryStatus),
+          ).toEqual(["manifest-invalid", "too-large"]);
+
+          // 6. Capable relay omitting rich head or breaking invariants becomes "incompatible", never falsely complete.
+          packagesReply = () => json(200, relayFixture.incompatibleRichPackages);
+          yield* Effect.promise(() => skills.refresh(skills.getSnapshot().account!));
+          expect(skills.getSnapshot().spaces[0]).toMatchObject({
+            status: "error",
+            error: "incompatible",
+            first: null,
+          });
+
+          packagesReply = () =>
+            json(200, {
+              packages: [
+                {
+                  packageId: reviewKitId,
+                  revisionCount: 1,
+                  latestPublishedAt: "2026-11-30T12:00:00.000Z",
+                  head: {
+                    ...relayFixture.verifiedSkillFreeHead,
+                    skillsComplete: false,
+                    skillsNextCursor: null,
+                  },
+                },
+              ],
+              nextCursor: null,
+            });
+          yield* Effect.promise(() => skills.retrySpace(skills.getSnapshot().spaces[0]!.ref));
+          expect(skills.getSnapshot().spaces[0]).toMatchObject({
+            status: "error",
+            error: "incompatible",
+            first: null,
+          });
+
+          // 7. Rich listRevisions missing summaryStatus/skills/skillsComplete yields "incompatible".
+          packagesReply = () => json(200, relayFixture.richPackagesPersonal);
+          yield* Effect.promise(() => skills.retrySpace(skills.getSnapshot().spaces[0]!.ref));
+          revisionsReply = () => json(200, relayFixture.firstBaseRevisions);
+          expect(
+            yield* Effect.promise(() =>
+              skills.openPackage(skills.getSnapshot().spaces[0]!.ref, reviewKitId),
+            ),
+          ).toEqual({ ok: false, error: "incompatible" });
+        }),
+      ),
+  );
+
+  it.effect(
+    "enforces 4 running / 16 pending scheduler bounds with dedup, aborts interruptible reads on hide, holds permits until actual completion, and lets explicit confirms finish",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let activeRevisions = 0;
+          let maxActiveRevisions = 0;
+          const gates: Array<{
+            readonly cursor: string;
+            readonly signal: AbortSignal;
+            readonly resolve: (response: Response) => void;
+          }> = [];
+          let abortedCount = 0;
+          let fourStarted = Promise.withResolvers<void>();
+          let pullReplyGate = Promise.withResolvers<Response>();
+          let pullStarted = Promise.withResolvers<void>();
+
+          const { makeSkillsWorkflow, signIn, commandCalls, waitForActiveRuns } = yield* harness({
+            "GET /v1/registry": () => json(200, relayFixture.capabilitiesAfter),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [] }),
+            "GET /v1/registry/packages": () => json(200, relayFixture.richPackagesPersonal),
+            [`GET ${reviewKitRoute}`]: (_, url) => {
+              const cursor = url.searchParams.get("cursor") ?? "";
+              return {
+                abortable: (signal) =>
+                  new Promise<Response>((resolve, reject) => {
+                    activeRevisions += 1;
+                    maxActiveRevisions = Math.max(maxActiveRevisions, activeRevisions);
+                    const finish = (cb: () => void) => {
+                      activeRevisions -= 1;
+                      cb();
+                    };
+                    signal.addEventListener("abort", () => {
+                      abortedCount += 1;
+                      finish(() => reject(new DOMException("Aborted", "AbortError")));
+                    });
+                    gates.push({
+                      cursor,
+                      signal,
+                      resolve: (res) => finish(() => resolve(res)),
+                    });
+                    if (gates.length === 4) fourStarted.resolve();
+                  }),
+              };
+            },
+            [`GET ${reviewKitRevisionRoute}`]: () => {
+              pullStarted.resolve();
+              return pullReplyGate.promise;
+            },
+          });
+
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          const skills = makeSkillsWorkflow();
+          const obs = skills.observeSkillSummaries({ visible: true, scopes: ["private"] });
+          yield* Effect.addFinalizer(() => Effect.sync(() => obs.dispose()));
+
+          const snap = yield* Effect.promise(() =>
+            waitForSpace(skills, (s) => s.spaces[0]?.status === "ready"),
+          );
+          const privateRef = snap.spaces[0]!.ref;
+
+          // Schedule 4 running + 16 pending = 20 distinct head-skills continuations, plus 1 duplicate.
+          const pendingPromises: Array<ReturnType<typeof skills.loadMore>> = [];
+          for (let i = 0; i < 20; i += 1) {
+            pendingPromises.push(
+              skills.loadMore(privateRef, {
+                kind: "head-skills",
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+                cursor: `c${i}`,
+              }),
+            );
+          }
+          // Duplicate of an already queued cursor dedups without hitting busy.
+          const dedupPromise = skills.loadMore(privateRef, {
+            kind: "head-skills",
+            packageId: reviewKitId,
+            revisionId: reviewKitRevisionId,
+            cursor: "c10",
+          });
+          // 17th distinct pending task immediately rejects with "busy".
+          const overflow = yield* Effect.promise(() =>
+            skills.loadMore(privateRef, {
+              kind: "head-skills",
+              packageId: reviewKitId,
+              revisionId: reviewKitRevisionId,
+              cursor: "c20",
+            }),
+          );
+          expect(overflow).toEqual({ ok: false, error: "busy" });
+
+          yield* Effect.promise(() => fourStarted.promise);
+          expect(maxActiveRevisions).toBe(4);
+          expect(gates).toHaveLength(4);
+
+          // Hiding disposes all 16 queued tasks and aborts the 4 running interruptible reads.
+          obs.setDemand({ visible: false, scopes: ["private"] });
+          const results = yield* Effect.promise(() =>
+            Promise.all([...pendingPromises, dedupPromise]),
+          );
+          expect(results.every((r) => !r.ok && r.error === "cancelled")).toBe(true);
+          expect(abortedCount).toBe(4);
+          expect(gates).toHaveLength(4);
+
+          // Calling loadMore while hidden starts zero requests.
+          expect(
+            yield* Effect.promise(() =>
+              skills.loadMore(privateRef, {
+                kind: "head-skills",
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+                cursor: "hidden",
+              }),
+            ),
+          ).toEqual({ ok: false, error: "cancelled" });
+          expect(gates).toHaveLength(4);
+
+          // Explicit confirmPull already in flight finishes even when the view hides!
+          obs.setDemand({ visible: true, scopes: ["private"] });
+          pullReplyGate = Promise.withResolvers<Response>();
+          pullStarted = Promise.withResolvers<void>();
+          const previewPromise = skills.previewPull({
+            source: privateRef,
+            packageId: reviewKitId,
+            revisionId: reviewKitRevisionId,
+          });
+          yield* Effect.promise(() => pullStarted.promise);
+          pullReplyGate.resolve(
+            json(200, { summary: reviewKitSummary, revision: reviewKitEnvelope }),
+          );
+          const preview = yield* Effect.promise(() => previewPromise);
+          expect(preview.ok).toBe(true);
+          if (!preview.ok) return;
+
+          pullReplyGate = Promise.withResolvers<Response>();
+          pullStarted = Promise.withResolvers<void>();
+          const confirmPromise = skills.confirmPull(preview.value, destination);
+          yield* Effect.promise(() => pullStarted.promise);
+          obs.setDemand({ visible: false, scopes: ["private"] });
+          pullReplyGate.resolve(
+            json(200, { summary: reviewKitSummary, revision: reviewKitEnvelope }),
+          );
+          expect(yield* Effect.promise(() => confirmPromise)).toEqual({
+            ok: true,
+            value: undefined,
+          });
+          expect(commandCalls).toHaveLength(1);
+          yield* Effect.promise(() => waitForActiveRuns());
+        }),
+      ),
+  );
+
+  it.effect(
+    "enforces the 8 retained first-page cap across active observers, emits admission-refused without dropping active cursors, and evicts inactive LRU entries first",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const nineTeams: WsConnectMyTeam[] = Array.from({ length: 9 }, (_, index) => ({
+            id: `${String(index + 1).repeat(8)}-1111-4111-8111-111111111111`,
+            name: `Team ${index + 1}`,
+            archivedAt: null,
+            legacyDefault: false,
+            role: "member",
+          }));
+          const teamScopes = nineTeams.map((t) => connectRegistryTeamScope(t.id));
+          const { makeSkillsWorkflow, signIn, requests, waitForActiveRuns } = yield* harness({
+            "GET /v1/registry": () => json(200, relayFixture.capabilitiesAfter),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: nineTeams }),
+            "GET /v1/registry/packages": () => json(200, relayFixture.richPackagesPersonal),
+          });
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          const skills = makeSkillsWorkflow();
+
+          // Observer 1 demands Personal + Teams 0..3 (5 active); Observer 2 demands Teams 4..6 (3 active -> 8 total).
+          const obs1 = skills.observeSkillSummaries({
+            visible: true,
+            scopes: ["private", teamScopes[0]!, teamScopes[1]!, teamScopes[2]!, teamScopes[3]!],
+          });
+          const obs2 = skills.observeSkillSummaries({
+            visible: true,
+            scopes: [teamScopes[4]!, teamScopes[5]!, teamScopes[6]!],
+          });
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              obs1.dispose();
+              obs2.dispose();
+            }),
+          );
+
+          const eightReady = yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (s) => s.spaces.filter((sp) => sp.status === "ready").length === 8,
+            ),
+          );
+          const team3Before = eightReady.spaces.find((sp) => sp.ref.scope === teamScopes[3]!)!;
+
+          // Demanding a 9th active scope refuses admission without dropping any active slot or sending HTTP.
+          obs2.setDemand({
+            visible: true,
+            scopes: [teamScopes[4]!, teamScopes[5]!, teamScopes[6]!, teamScopes[7]!],
+          });
+          yield* Effect.promise(() => waitForActiveRuns());
+          const refusedSnap = skills.getSnapshot();
+          expect(refusedSnap.spaces.find((sp) => sp.ref.scope === teamScopes[7]!)).toMatchObject({
+            status: "admission-refused",
+            error: "busy",
+            first: null,
+          });
+          expect(refusedSnap.spaces.filter((sp) => sp.status === "ready")).toHaveLength(8);
+          expect(
+            requests.filter(
+              ({ route, space }) =>
+                route === "GET /v1/registry/packages" && space === teamScopes[7],
+            ),
+          ).toHaveLength(0);
+
+          // Dropping Team 3 from Observer 1 makes it inactive -> LRU eviction admits Team 7 and bumps Team 3's generation.
+          obs1.setDemand({
+            visible: true,
+            scopes: ["private", teamScopes[0]!, teamScopes[1]!, teamScopes[2]!],
+          });
+          const admittedSnap = yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (s) => s.spaces.find((sp) => sp.ref.scope === teamScopes[7]!)?.status === "ready",
+            ),
+          );
+          const team3After = admittedSnap.spaces.find((sp) => sp.ref.scope === teamScopes[3]!)!;
+          expect(team3After.first).toBeNull();
+          expect(team3After.ref.generation).toBeGreaterThan(team3Before.ref.generation);
+          expect(admittedSnap.spaces.filter((sp) => sp.status === "ready")).toHaveLength(8);
+        }),
+      ),
+  );
+
+  it.effect(
+    "keeps legacy base/project lists independent and enforces mode-safe invalidation across legacy and Skills mutations",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let richVersion = 1;
+          const { workflow, makeSkillsWorkflow, signIn, requests, behavior, waitForActiveRuns } =
+            yield* harness({
+              "GET /v1/registry": () => json(200, relayFixture.capabilitiesAfter),
+              [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [teamA] }),
+              "GET /v1/registry/packages": (_, url, space) => {
+                if (url.searchParams.get("includeSkills") === "true") {
+                  if (space === teamAScope) return json(200, relayFixture.richPackagesTeamA);
+                  return json(200, {
+                    ...relayFixture.richPackagesPersonal,
+                    packages: relayFixture.richPackagesPersonal.packages.map((p) => ({
+                      ...p,
+                      revisionCount: richVersion,
+                    })),
+                  });
+                }
+                return json(200, relayFixture.firstBasePackages);
+              },
+              "GET /v1/registry/projects": () =>
+                json(200, { projects: [project(1)], nextCursor: null }),
+              [`POST ${reviewKitRoute}`]: () =>
+                json(200, { revision: reviewKitSummary, created: true }),
+              [`DELETE ${reviewKitRevisionRoute}`]: () => json(200, { removed: true }),
+            });
+          behavior.preview = {
+            ...inspection([manifest]),
+            summary: { ...reviewKitSummary, componentCount: 0, fileCount: 1, importedAt: null },
+          };
+          behavior.exported = reviewKitEnvelope;
+
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          const skills = makeSkillsWorkflow();
+          const obs = skills.observeSkillSummaries({
+            visible: true,
+            scopes: ["private", teamAScope],
+          });
+          yield* Effect.addFinalizer(() => Effect.sync(() => obs.dispose()));
+          yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (s) => s.spaces.length === 2 && s.spaces.every((sp) => sp.status === "ready"),
+            ),
+          );
+          const stopLegacy = workflow.observeLists({ packages: true, projects: true });
+          yield* Effect.addFinalizer(() => Effect.sync(stopLegacy));
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot().projects?.items).toEqual([project(1)]);
+          expect(workflow.getSnapshot().packages?.items[0]?.head).toBeUndefined();
+
+          const privateBefore = skills.getSnapshot().spaces.find((s) => s.ref.scope === "private")!;
+          const teamABefore = skills.getSnapshot().spaces.find((s) => s.ref.scope === teamAScope)!;
+
+          // Legacy publish on Private must NOT overwrite rich Skills data with base packages;
+          // instead it bumps Private's Skills generation and reloads rich data while leaving Team A untouched.
+          richVersion = 2;
+          const legacyScope = workflow.getSnapshot().scopeVersion;
+          yield* Effect.promise(() =>
+            workflow.previewPublish(legacyScope, {
+              environmentId: source,
+              packageId: reviewKitId,
+              revisionId: reviewKitRevisionId,
+            }),
+          );
+          yield* Effect.promise(() =>
+            workflow.confirmPublish(legacyScope, workflow.getSnapshot().publish!),
+          );
+          const afterLegacyPublish = yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (s) =>
+                s.spaces.find((sp) => sp.ref.scope === "private")?.first?.packages[0]
+                  ?.revisionCount === 2,
+            ),
+          );
+          const privateAfterLegacy = afterLegacyPublish.spaces.find(
+            (s) => s.ref.scope === "private",
+          )!;
+          expect(privateAfterLegacy.first?.packages[0]?.head).toBeDefined();
+          expect(privateAfterLegacy.ref.generation).toBeGreaterThan(privateBefore.ref.generation);
+          expect(
+            afterLegacyPublish.spaces.find((s) => s.ref.scope === teamAScope)?.ref.generation,
+          ).toBe(teamABefore.ref.generation);
+
+          // Skills removeRevision on Private reloads mounted legacy packages while preserving legacy projects and Team A.
+          richVersion = 3;
+          expect(
+            yield* Effect.promise(() =>
+              skills.removeRevision({
+                source: privateAfterLegacy.ref,
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+              }),
+            ),
+          ).toEqual({ ok: true, value: undefined });
+          yield* Effect.promise(() => waitForActiveRuns());
+          expect(workflow.getSnapshot().packages?.items.map((pkg) => pkg.packageId)).toEqual([
+            reviewKitId,
+          ]);
+          expect(workflow.getSnapshot().projects?.items).toEqual([project(1)]);
+          expect(
+            skills.getSnapshot().spaces.find((s) => s.ref.scope === teamAScope)?.ref.generation,
+          ).toBe(teamABefore.ref.generation);
+          expect(
+            requests.filter(
+              ({ route, query, space }) =>
+                route === "GET /v1/registry/packages" &&
+                query.includeSkills === "true" &&
+                space === undefined,
+            ).length,
+          ).toBeGreaterThanOrEqual(3);
+        }),
+      ),
+  );
+
+  it.effect(
+    "isolates scoped 403 eviction, blocks stale pre-refusal teams/detail callbacks, handles teams outage, role downgrade, legacy team alias, 401/origin-change, and 5-minute focus recheck",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(1_000_000);
+
+          let teamsList: WsConnectMyTeam[] = [teamA, teamB];
+          let denyTeamA = false;
+          let teamsMode: "ok" | "defer" | "403" | "503" = "ok";
+          let deferredTeams = Promise.withResolvers<Response>();
+          let deferredTeamsStarted = Promise.withResolvers<void>();
+          let deferredDetail = Promise.withResolvers<Response>();
+          let detailDeferred = false;
+          let caps: unknown = relayFixture.capabilitiesAfter;
+          let unauthorized = false;
+
+          const { makeSkillsWorkflow, signIn, requests, waitForActiveRuns } = yield* harness({
+            "GET /v1/registry": () =>
+              unauthorized
+                ? json(401, {
+                    _tag: "RelayAuthInvalidError",
+                    code: "auth_invalid",
+                    reason: "invalid_bearer",
+                    traceId: "t1",
+                  })
+                : json(200, caps),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => {
+              if (unauthorized) {
+                return json(401, {
+                  _tag: "RelayAuthInvalidError",
+                  code: "auth_invalid",
+                  reason: "invalid_bearer",
+                  traceId: "t2",
+                });
+              }
+              if (teamsMode === "403") return json(403, { code: "forbidden" });
+              if (teamsMode === "503") return json(503, {});
+              if (teamsMode === "defer") {
+                deferredTeamsStarted.resolve();
+                return deferredTeams.promise;
+              }
+              return json(200, { teams: teamsList });
+            },
+            "GET /v1/registry/packages": (_, __, space) => {
+              if (unauthorized) {
+                return json(401, {
+                  _tag: "RelayAuthInvalidError",
+                  code: "auth_invalid",
+                  reason: "invalid_bearer",
+                  traceId: "t3",
+                });
+              }
+              if (space === teamAScope) {
+                return denyTeamA
+                  ? json(403, relayFixture.scopedForbidden)
+                  : json(200, relayFixture.richPackagesTeamA);
+              }
+              if (space === teamBScope) return json(200, relayFixture.richPackagesTeamB);
+              return json(200, relayFixture.richPackagesPersonal);
+            },
+            [`GET ${reviewKitRoute}`]: () =>
+              detailDeferred ? deferredDetail.promise : json(200, relayFixture.finalExactChunk),
+            [`DELETE ${reviewKitRevisionRoute}`]: () =>
+              denyTeamA ? json(403, relayFixture.scopedForbidden) : json(200, { removed: true }),
+          });
+
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          const skills = makeSkillsWorkflow();
+          const obs = skills.observeSkillSummaries({
+            visible: true,
+            scopes: ["private", teamAScope, teamBScope],
+          });
+          yield* Effect.addFinalizer(() => Effect.sync(() => obs.dispose()));
+
+          const initial = yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (s) => s.spaces.length === 3 && s.spaces.every((sp) => sp.status === "ready"),
+            ),
+          );
+          const teamARef1 = initial.spaces.find((s) => s.ref.scope === teamAScope)!.ref;
+          const teamBRef1 = initial.spaces.find((s) => s.ref.scope === teamBScope)!.ref;
+          const personalRef1 = initial.spaces.find((s) => s.ref.scope === "private")!.ref;
+
+          // 1. Start a pre-refusal teams load and a pre-refusal openPackage on Team A.
+          teamsMode = "defer";
+          deferredTeams = Promise.withResolvers<Response>();
+          deferredTeamsStarted = Promise.withResolvers<void>();
+          const preRefusalTeams = skills.retryTeams(initial.account!);
+          yield* Effect.promise(() => deferredTeamsStarted.promise);
+
+          detailDeferred = true;
+          deferredDetail = Promise.withResolvers<Response>();
+          const preRefusalDetail = skills.openPackage(teamARef1, reviewKitId);
+
+          // 2. Scoped 403 on Team A evicts ONLY Team A, keeps Personal and Team B ready,
+          //    and starts a fresh post-refusal forced teams refresh.
+          denyTeamA = true;
+          teamsMode = "ok";
+          const evictBefore = skills.getSnapshot().evictionGeneration;
+          expect(
+            yield* Effect.promise(() =>
+              skills.removeRevision({
+                source: teamARef1,
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+              }),
+            ),
+          ).toEqual({ ok: false, error: "denied" });
+          yield* Effect.promise(() => waitForActiveRuns());
+
+          // Resolve stale pre-refusal teams and detail late: neither may recreate Team A or clear denied!
+          deferredTeams.resolve(json(200, { teams: [teamA, teamB] }));
+          deferredDetail.resolve(json(200, relayFixture.finalExactChunk));
+          yield* Effect.promise(() => preRefusalTeams);
+          expect(yield* Effect.promise(() => preRefusalDetail)).toMatchObject({ ok: false });
+
+          const afterRefusal = skills.getSnapshot();
+          expect(afterRefusal.evictionGeneration).toBeGreaterThan(evictBefore);
+          expect(afterRefusal.spaces.find((s) => s.ref.scope === teamAScope)).toMatchObject({
+            status: "denied",
+            error: "denied",
+            first: null,
+          });
+          expect(afterRefusal.spaces.find((s) => s.ref.scope === "private")).toMatchObject({
+            ref: personalRef1,
+            status: "ready",
+          });
+          expect(afterRefusal.spaces.find((s) => s.ref.scope === teamBScope)).toMatchObject({
+            ref: teamBRef1,
+            status: "ready",
+          });
+
+          // 3. Only a newly sequenced successful scoped read after refusal clears Team A's refusal.
+          denyTeamA = false;
+          expect(
+            yield* Effect.promise(() =>
+              skills.retrySpace(afterRefusal.spaces.find((s) => s.ref.scope === teamAScope)!.ref),
+            ),
+          ).toEqual({ ok: true, value: undefined });
+          expect(skills.getSnapshot().spaces.find((s) => s.ref.scope === teamAScope)).toMatchObject(
+            {
+              status: "ready",
+              error: null,
+            },
+          );
+
+          yield* Effect.promise(() =>
+            waitForSpace(skills, (state) => state.teamsStatus === "ready"),
+          );
+
+          // 4. Role downgrade (admin -> member) updates role immediately and denies removeRevision.
+          teamsList = [{ ...teamA, role: "member" }, teamB];
+          expect(
+            yield* Effect.promise(() => skills.retryTeams(skills.getSnapshot().account!)),
+          ).toEqual({
+            ok: true,
+            value: undefined,
+          });
+          const downgradedA = skills.getSnapshot().spaces.find((s) => s.ref.scope === teamAScope)!;
+          expect(downgradedA.role).toBe("member");
+          const deleteCallsBefore = requests.filter(
+            ({ route }) => route === `DELETE ${reviewKitRevisionRoute}`,
+          ).length;
+          expect(
+            yield* Effect.promise(() =>
+              skills.removeRevision({
+                source: downgradedA.ref,
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+              }),
+            ),
+          ).toEqual({ ok: false, error: "denied" });
+          expect(
+            requests.filter(({ route }) => route === `DELETE ${reviewKitRevisionRoute}`),
+          ).toHaveLength(deleteCallsBefore);
+
+          // 5. Failed teams verification (403 then 503) sets teamsStatus: "error", marks Teams stale, keeps Personal independent.
+          for (const errMode of ["403", "503"] as const) {
+            teamsMode = errMode;
+            const retryRes = yield* Effect.promise(() =>
+              skills.retryTeams(skills.getSnapshot().account!),
+            );
+            expect(retryRes).toEqual({
+              ok: false,
+              error: errMode === "403" ? "denied" : "offline",
+            });
+            const errSnap = skills.getSnapshot();
+            expect(errSnap.teamsStatus).toBe("error");
+            expect(errSnap.spaces.find((s) => s.ref.scope === "private")?.stale).toBe(false);
+            expect(errSnap.spaces.find((s) => s.ref.scope === teamAScope)).toMatchObject({
+              status: "ready",
+              stale: true,
+            });
+          }
+          teamsMode = "ok";
+          expect(
+            yield* Effect.promise(() => skills.retryTeams(skills.getSnapshot().account!)),
+          ).toEqual({
+            ok: true,
+            value: undefined,
+          });
+          expect(skills.getSnapshot().teamsStatus).toBe("ready");
+
+          // 6. 5-minute focus recheck (D-4): hide/refocus at +4m starts zero requests; at +5m forces revalidation.
+          const countBeforeFocus = requests.length;
+          obs.setDemand({ visible: false, scopes: ["private", teamAScope, teamBScope] });
+          yield* TestClock.adjust("4 minutes");
+          obs.setDemand({ visible: true, scopes: ["private", teamAScope, teamBScope] });
+          yield* Effect.promise(() => waitForActiveRuns());
+          expect(requests).toHaveLength(countBeforeFocus);
+
+          obs.setDemand({ visible: false, scopes: ["private", teamAScope, teamBScope] });
+          yield* TestClock.adjust("1 minute"); // total +5 minutes
+          const earlierVerification = skills.getSnapshot().spaces[0]?.lastVerifiedAt;
+          obs.setDemand({ visible: true, scopes: ["private", teamAScope, teamBScope] });
+          yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (snapshot) =>
+                snapshot.spaces[0]?.status === "ready" &&
+                snapshot.spaces[0].lastVerifiedAt !== earlierVerification,
+            ),
+          );
+          expect(requests.length).toBeGreaterThan(countBeforeFocus);
+
+          // 7. Legacy teamLibrary without teamScopes exposes legacy "team" alias and drops team:<uuid>.
+          caps = relayFixture.capabilitiesLegacyTeam;
+          obs.setDemand({ visible: true, scopes: ["private", "team"] });
+          expect(
+            yield* Effect.promise(() => skills.refresh(skills.getSnapshot().account!)),
+          ).toEqual({
+            ok: true,
+            value: undefined,
+          });
+          expect(skills.getSnapshot().spaces.map((s) => s.ref.scope)).toEqual(["private", "team"]);
+
+          // 8. 401 clears all spaces, active epoch, and bumps evictionGeneration.
+          const evictBefore401 = skills.getSnapshot().evictionGeneration;
+          unauthorized = true;
+          expect(
+            yield* Effect.promise(() => skills.refresh(skills.getSnapshot().account!)),
+          ).toEqual({
+            ok: false,
+            error: "signed-out",
+          });
+          expect(skills.getSnapshot()).toEqual({
+            account: null,
+            teamsStatus: "idle",
+            evictionGeneration: evictBefore401 + 1,
+            spaces: [],
+          });
+        }),
+      ),
+  );
+
+  it.effect(
+    "enforces fresh Confirm Pull authority, 8-review / 10-minute TTL bounds, cancelReview, and Publish review checks",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(2_000_000);
+
+          let pullReply: () => Reply = () =>
+            json(200, { summary: reviewKitSummary, revision: reviewKitEnvelope });
+          let publishReply: () => Reply = () =>
+            json(200, { revision: reviewKitSummary, created: true });
+          const { makeSkillsWorkflow, signIn, commandCalls, behavior, waitForActiveRuns } =
+            yield* harness({
+              "GET /v1/registry": () => json(200, relayFixture.capabilitiesAfter),
+              [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [teamA] }),
+              "GET /v1/registry/packages": (_, __, space) =>
+                json(
+                  200,
+                  space === teamAScope
+                    ? relayFixture.richPackagesTeamA
+                    : relayFixture.richPackagesPersonal,
+                ),
+              [`GET ${reviewKitRevisionRoute}`]: () => pullReply(),
+              [`POST ${reviewKitRoute}`]: () => publishReply(),
+            });
+          behavior.preview = {
+            ...inspection([manifest]),
+            summary: { ...reviewKitSummary, componentCount: 0, fileCount: 1, importedAt: null },
+          };
+          behavior.exported = reviewKitEnvelope;
+
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          const skills = makeSkillsWorkflow();
+          const obs = skills.observeSkillSummaries({
+            visible: true,
+            scopes: ["private", teamAScope],
+          });
+          yield* Effect.addFinalizer(() => Effect.sync(() => obs.dispose()));
+          const snap = yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (s) => s.spaces.length === 2 && s.spaces.every((sp) => sp.status === "ready"),
+            ),
+          );
+          const teamARef = snap.spaces.find((s) => s.ref.scope === teamAScope)!.ref;
+          const privateRef = snap.spaces.find((s) => s.ref.scope === "private")!.ref;
+
+          // 1. Open 9 pull reviews -> 9th evicts 1st; no portable bytes stored on review.
+          const reviews: ConnectSkillsPullReview[] = [];
+          for (let i = 0; i < 9; i += 1) {
+            const res = yield* Effect.promise(() =>
+              skills.previewPull({
+                source: privateRef,
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+              }),
+            );
+            expect(res.ok).toBe(true);
+            if (res.ok) {
+              expect("revision" in res.value).toBe(false);
+              reviews.push(res.value);
+            }
+          }
+          expect(yield* Effect.promise(() => skills.confirmPull(reviews[0]!, destination))).toEqual(
+            {
+              ok: false,
+              error: "stale",
+            },
+          );
+          expect(commandCalls).toEqual([]);
+
+          // 2. cancelReview invalidates review immediately.
+          skills.cancelReview(reviews[1]!.reviewId);
+          expect(yield* Effect.promise(() => skills.confirmPull(reviews[1]!, destination))).toEqual(
+            {
+              ok: false,
+              error: "stale",
+            },
+          );
+
+          // 3. 10-minute idle TTL expires remaining reviews.
+          yield* TestClock.adjust("10 minutes");
+          expect(yield* Effect.promise(() => skills.confirmPull(reviews[8]!, destination))).toEqual(
+            {
+              ok: false,
+              error: "stale",
+            },
+          );
+          expect(commandCalls).toEqual([]);
+
+          // 4. Fresh Confirm Pull succeeds, imports fresh envelope, and cannot be replayed.
+          const freshPreview = yield* Effect.promise(() =>
+            skills.previewPull({
+              source: teamARef,
+              packageId: reviewKitId,
+              revisionId: reviewKitRevisionId,
+            }),
+          );
+          expect(freshPreview.ok).toBe(true);
+          if (!freshPreview.ok) return;
+
+          // Offline on Confirm Pull records zero local import attempts.
+          pullReply = () => "transport";
+          expect(
+            yield* Effect.promise(() => skills.confirmPull(freshPreview.value, destination)),
+          ).toEqual({ ok: false, error: "offline" });
+          expect(commandCalls).toEqual([]);
+
+          // Destination EnvironmentAuthorizationError maps to "destination-denied".
+          pullReply = () => json(200, { summary: reviewKitSummary, revision: reviewKitEnvelope });
+          behavior.importError = new EnvironmentAuthorizationError({
+            message: "Missing write scope",
+            requiredScope: "settings:write",
+          });
+          expect(
+            yield* Effect.promise(() => skills.confirmPull(freshPreview.value, destination)),
+          ).toEqual({ ok: false, error: "destination-denied" });
+          behavior.importError = null;
+
+          // Re-preview and succeed; second confirm on consumed review returns "stale".
+          const preview2 = yield* Effect.promise(() =>
+            skills.previewPull({
+              source: teamARef,
+              packageId: reviewKitId,
+              revisionId: reviewKitRevisionId,
+            }),
+          );
+          if (!preview2.ok) throw new Error("Expected preview2 ok");
+          expect(
+            yield* Effect.promise(() => skills.confirmPull(preview2.value, destination)),
+          ).toEqual({ ok: true, value: undefined });
+          expect(
+            yield* Effect.promise(() => skills.confirmPull(preview2.value, destination)),
+          ).toEqual({ ok: false, error: "stale" });
+
+          // 5. Revocation (403) between previewPull and confirmPull purges Team A & records zero local imports.
+          const preview3 = yield* Effect.promise(() =>
+            skills.previewPull({
+              source: teamARef,
+              packageId: reviewKitId,
+              revisionId: reviewKitRevisionId,
+            }),
+          );
+          if (!preview3.ok) throw new Error("Expected preview3 ok");
+          const callsBeforeDenied = commandCalls.length;
+          pullReply = () => json(403, relayFixture.scopedForbidden);
+          expect(
+            yield* Effect.promise(() => skills.confirmPull(preview3.value, destination)),
+          ).toEqual({ ok: false, error: "denied" });
+          expect(commandCalls).toHaveLength(callsBeforeDenied);
+          expect(skills.getSnapshot().spaces.find((s) => s.ref.scope === teamAScope)?.status).toBe(
+            "denied",
+          );
+
+          // 6. previewPublish / confirmPublish verify file identity and reject changed exports.
+          const pubReview = yield* Effect.promise(() =>
+            skills.previewPublish(privateRef, source, reviewKitId, reviewKitRevisionId),
+          );
+          expect(pubReview.ok).toBe(true);
+          if (!pubReview.ok) return;
+          behavior.exported = {
+            ...reviewKitEnvelope,
+            files: [{ file: { ...manifest, size: 99 }, contentBase64: "e30=" }],
+          };
+          expect(yield* Effect.promise(() => skills.confirmPublish(pubReview.value))).toEqual({
+            ok: false,
+            error: "stale",
+          });
+
+          behavior.exported = reviewKitEnvelope;
+          const pubReview2 = yield* Effect.promise(() =>
+            skills.previewPublish(privateRef, source, reviewKitId, reviewKitRevisionId),
+          );
+          if (!pubReview2.ok) throw new Error("Expected pubReview2 ok");
+          expect(yield* Effect.promise(() => skills.confirmPublish(pubReview2.value))).toEqual({
+            ok: true,
+            value: undefined,
+          });
+          yield* Effect.promise(() => waitForActiveRuns());
+          expect(
+            skills.getSnapshot().spaces.find((s) => s.ref.scope === "private")?.ref.generation,
+          ).toBeGreaterThan(privateRef.generation);
+          void publishReply;
+        }),
+      ),
+  );
+
+  it.effect(
+    "holds running scheduler permits until uninterruptible tasks settle, clears everything on sign-out/account-switch/origin-change, and distinguishes registry unavailable from signed-out",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          // 1. Uninterruptible in-flight reads still hold their permits until they actually settle.
+          let startedCount = 0;
+          const gates: Array<PromiseWithResolvers<Response>> = [];
+          const fourStarted = Promise.withResolvers<void>();
+          let fifthStarted = false;
+          const { makeSkillsWorkflow, signIn, registry, waitForActiveRuns } = yield* harness({
+            "GET /v1/registry": () => json(200, relayFixture.capabilitiesAfter),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [] }),
+            "GET /v1/registry/packages": () => json(200, relayFixture.richPackagesPersonal),
+            [`GET ${reviewKitRoute}`]: (_, url) => {
+              const cursor = url.searchParams.get("cursor") ?? "";
+              if (cursor === "after-reopen") {
+                fifthStarted = true;
+                return json(200, relayFixture.finalExactChunk);
+              }
+              const gate = Promise.withResolvers<Response>();
+              gates.push(gate);
+              startedCount += 1;
+              if (startedCount === 4) fourStarted.resolve();
+              return gate.promise;
+            },
+          });
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          const skills = makeSkillsWorkflow();
+          const obs = skills.observeSkillSummaries({ visible: true, scopes: ["private"] });
+          yield* Effect.addFinalizer(() => Effect.sync(() => obs.dispose()));
+          const snap = yield* Effect.promise(() =>
+            waitForSpace(skills, (s) => s.spaces[0]?.status === "ready"),
+          );
+          const privateRef = snap.spaces[0]!.ref;
+
+          const fourPending = [0, 1, 2, 3].map((i) =>
+            skills.loadMore(privateRef, {
+              kind: "head-skills",
+              packageId: reviewKitId,
+              revisionId: reviewKitRevisionId,
+              cursor: `u${i}`,
+            }),
+          );
+          yield* Effect.promise(() => fourStarted.promise);
+          // Hide cancels all 4 uninterruptible reads, but their permits stay occupied until they settle.
+          obs.setDemand({ visible: false, scopes: ["private"] });
+          obs.setDemand({ visible: true, scopes: ["private"] });
+          const fifthPromise = skills.loadMore(privateRef, {
+            kind: "head-skills",
+            packageId: reviewKitId,
+            revisionId: reviewKitRevisionId,
+            cursor: "after-reopen",
+          });
+          yield* Effect.promise(() => Promise.resolve());
+          expect(fifthStarted).toBe(false);
+
+          // Settling one uninterruptible read releases a permit and lets the 5th task run.
+          gates[0]!.resolve(json(200, relayFixture.finalExactChunk));
+          expect(yield* Effect.promise(() => fifthPromise)).toEqual({
+            ok: true,
+            value: {
+              kind: "head-skills",
+              packageId: reviewKitId,
+              revisionId: reviewKitRevisionId,
+              revisions: relayFixture.finalExactChunk.revisions,
+              nextCursor: null,
+            },
+          });
+          expect(fifthStarted).toBe(true);
+          for (const gate of gates.slice(1)) {
+            gate.resolve(json(200, relayFixture.finalExactChunk));
+          }
+          expect(
+            (yield* Effect.promise(() => Promise.all(fourPending))).every(
+              (res) => !res.ok && res.error === "cancelled",
+            ),
+          ).toBe(true);
+
+          // 2. Sign-out, account switch, and same-account new session clear spaces and bump epoch/evictionGeneration.
+          const beforeSignOut = skills.getSnapshot();
+          registry.set(managedRelaySessionAtom, null);
+          expect(skills.getSnapshot()).toEqual({
+            account: null,
+            teamsStatus: "idle",
+            evictionGeneration: beforeSignOut.evictionGeneration + 1,
+            spaces: [],
+          });
+          expect(yield* Effect.promise(() => skills.refresh(beforeSignOut.account!))).toEqual({
+            ok: false,
+            error: "signed-out",
+          });
+
+          // Same account signs back in with a new session lifetime -> fresh epoch; old account ref is stale.
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          const resynced = yield* Effect.promise(() =>
+            waitForSpace(skills, (s) => s.spaces[0]?.status === "ready"),
+          );
+          expect(resynced.account!.epoch).toBeGreaterThan(beforeSignOut.account!.epoch);
+          expect(yield* Effect.promise(() => skills.refresh(beforeSignOut.account!))).toEqual({
+            ok: false,
+            error: "stale",
+          });
+
+          // Switching to another origin clears spaces and bumps epoch.
+          signIn("account-1", { registryOrigin: "https://other.test" });
+          expect(skills.getSnapshot().account?.origin).toBe("https://other.test");
+          expect(skills.getSnapshot().spaces[0]?.first).toBeNull();
+          expect(yield* Effect.promise(() => skills.refresh(resynced.account!))).toEqual({
+            ok: false,
+            error: "stale",
+          });
+          yield* Effect.promise(() => waitForActiveRuns());
+
+          // 3. Registry disabled (404 ConnectRegistryDisabledError) and bare 404 report "unavailable" while keeping account signed in.
+          for (const disabledReply of [
+            () => json(404, { _tag: "ConnectRegistryDisabledError", code: "registry_disabled" }),
+            () =>
+              new Response(relayFixture.bareRegistryMissing.body, {
+                status: relayFixture.bareRegistryMissing.status,
+              }),
+          ] as const) {
+            const { makeSkillsWorkflow: makeUnavailableSkills, signIn: signInUnavailable } =
+              yield* harness({
+                "GET /v1/registry": disabledReply,
+              });
+            signInUnavailable("account-1", { registryOrigin: "https://relay.test" });
+            const uSkills = makeUnavailableSkills();
+            const uObs = uSkills.observeSkillSummaries({ visible: true, scopes: ["private"] });
+            yield* Effect.addFinalizer(() => Effect.sync(() => uObs.dispose()));
+            const uSnap = yield* Effect.promise(() =>
+              waitForSpace(uSkills, (state) => state.spaces[0]?.status === "unavailable"),
+            );
+            expect(uSnap.account).not.toBeNull();
+            expect(uSnap.spaces[0]).toMatchObject({
+              status: "unavailable",
+              error: "unavailable",
+              first: null,
+            });
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "prevents stale slot responses from recreating refused slots, guards legacy team alias, and enforces confirmPull with stale teams and generation mismatch",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let caps: unknown = relayFixture.capabilitiesAfter;
+          let teamsFail = false;
+          let deferTeamAPackages = false;
+          let teamAPkgDeferred = Promise.withResolvers<Response>();
+          let teamAPkgStarted = Promise.withResolvers<void>();
+          let denyLegacyTeam = false;
+          let pullDeferred: PromiseWithResolvers<Response> | null = null;
+          let pullStarted: PromiseWithResolvers<void> | null = null;
+          let pullStatus: 200 | 403 = 200;
+
+          const { makeSkillsWorkflow, signIn, requests, commandCalls, waitForActiveRuns } =
+            yield* harness({
+              "GET /v1/registry": () => json(200, caps),
+              [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () =>
+                teamsFail ? json(503, {}) : json(200, { teams: [teamA, teamB] }),
+              "GET /v1/registry/packages": (_, __, space) => {
+                if (space === teamAScope) {
+                  if (deferTeamAPackages) {
+                    teamAPkgStarted.resolve();
+                    return teamAPkgDeferred.promise;
+                  }
+                  return json(200, relayFixture.richPackagesTeamA);
+                }
+                if (space === teamBScope) return json(200, relayFixture.richPackagesTeamB);
+                if (space === "team") {
+                  return denyLegacyTeam
+                    ? json(403, relayFixture.scopedForbidden)
+                    : json(200, relayFixture.firstBasePackages);
+                }
+                return json(200, relayFixture.richPackagesPersonal);
+              },
+              [`GET ${reviewKitRevisionRoute}`]: () => {
+                if (pullDeferred) {
+                  pullStarted?.resolve();
+                  return pullDeferred.promise;
+                }
+                return pullStatus === 403
+                  ? json(403, relayFixture.scopedForbidden)
+                  : json(200, { summary: reviewKitSummary, revision: reviewKitEnvelope });
+              },
+            });
+
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          const skills = makeSkillsWorkflow();
+
+          // 1. Demanding legacy "team" when teamScopes === true never sends x-ws-connect-registry-scope: team.
+          const obs = skills.observeSkillSummaries({
+            visible: true,
+            scopes: ["private", "team", teamAScope, teamBScope],
+          });
+          yield* Effect.addFinalizer(() => Effect.sync(() => obs.dispose()));
+          yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (s) => s.spaces.length === 3 && s.spaces.every((sp) => sp.status === "ready"),
+            ),
+          );
+          expect(requests.filter(({ space }) => space === "team")).toEqual([]);
+
+          // 2. Stale in-flight first-page load on Team A cannot recreate Team A after a 403 refusal.
+          const teamARef = skills.getSnapshot().spaces.find((s) => s.ref.scope === teamAScope)!.ref;
+          deferTeamAPackages = true;
+          teamAPkgDeferred = Promise.withResolvers<Response>();
+          teamAPkgStarted = Promise.withResolvers<void>();
+          const staleSlotLoad = skills.retrySpace(teamARef);
+          yield* Effect.promise(() => teamAPkgStarted.promise);
+
+          // Trigger scoped 403 on Team A via previewPull while the earlier first-page read is in flight.
+          pullStatus = 403;
+          expect(
+            yield* Effect.promise(() =>
+              skills.previewPull({
+                source: teamARef,
+                packageId: reviewKitId,
+                revisionId: reviewKitRevisionId,
+              }),
+            ),
+          ).toEqual({ ok: false, error: "denied" });
+          expect(skills.getSnapshot().spaces.find((s) => s.ref.scope === teamAScope)).toMatchObject(
+            {
+              status: "denied",
+              first: null,
+            },
+          );
+          teamAPkgDeferred.resolve(json(200, relayFixture.richPackagesTeamA));
+          expect(yield* Effect.promise(() => staleSlotLoad)).toMatchObject({ ok: false });
+          expect(skills.getSnapshot().spaces.find((s) => s.ref.scope === teamAScope)).toMatchObject(
+            {
+              status: "denied",
+              first: null,
+            },
+          );
+
+          // 3. confirmPull still works when teamsStatus === "error" (stale teams list), and rejects local generation mismatch mid-flight.
+          pullStatus = 200;
+          deferTeamAPackages = false;
+          yield* Effect.promise(() =>
+            waitForSpace(skills, (state) => state.teamsStatus === "ready"),
+          );
+          const teamBRef = skills.getSnapshot().spaces.find((s) => s.ref.scope === teamBScope)!.ref;
+          teamsFail = true;
+          yield* Effect.promise(() => skills.retryTeams(skills.getSnapshot().account!));
+          expect(skills.getSnapshot().teamsStatus).toBe("error");
+
+          const staleTeamPreview = yield* Effect.promise(() =>
+            skills.previewPull({
+              source: teamBRef,
+              packageId: reviewKitId,
+              revisionId: reviewKitRevisionId,
+            }),
+          );
+          expect(staleTeamPreview.ok).toBe(true);
+          if (!staleTeamPreview.ok) return;
+
+          // Local generation mismatch mid-flight (account switch during fresh pullRevision) discards fresh envelope with zero import.
+          pullDeferred = Promise.withResolvers<Response>();
+          pullStarted = Promise.withResolvers<void>();
+          const pendingConfirm = skills.confirmPull(staleTeamPreview.value, destination);
+          yield* Effect.promise(() => pullStarted!.promise);
+          signIn("account-2", { registryOrigin: "https://relay.test" });
+          pullDeferred.resolve(
+            json(200, { summary: reviewKitSummary, revision: reviewKitEnvelope }),
+          );
+          expect(yield* Effect.promise(() => pendingConfirm)).toMatchObject({ ok: false });
+          expect(commandCalls).toEqual([]);
+          pullDeferred = null;
+          pullStarted = null;
+
+          // 4. Legacy "team" alias gets 403 -> stays denied until a fresh scoped retrySpace succeeds.
+          caps = relayFixture.capabilitiesLegacyTeam;
+          teamsFail = false;
+          denyLegacyTeam = true;
+          signIn("account-1", { registryOrigin: "https://relay.test", registryRole: "admin" });
+          obs.setDemand({ visible: true, scopes: ["private", "team"] });
+          const legacyDenied = yield* Effect.promise(() =>
+            waitForSpace(
+              skills,
+              (s) => s.spaces.find((sp) => sp.ref.scope === "team")?.status === "denied",
+            ),
+          );
+          const legacyTeamRef = legacyDenied.spaces.find((s) => s.ref.scope === "team")!.ref;
+          denyLegacyTeam = false;
+          expect(yield* Effect.promise(() => skills.retrySpace(legacyTeamRef))).toEqual({
+            ok: true,
+            value: undefined,
+          });
+          expect(skills.getSnapshot().spaces.find((s) => s.ref.scope === "team")).toMatchObject({
+            status: "ready",
+            role: "admin",
+          });
+          yield* Effect.promise(() => waitForActiveRuns());
+        }),
+      ),
+  );
 });
