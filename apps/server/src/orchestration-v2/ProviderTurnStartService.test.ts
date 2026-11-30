@@ -3792,6 +3792,7 @@ effectIt.effect(
               getTurnStartHistory: () => Effect.succeed([]),
             }),
             Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+              ...noExactWork,
               open: () => Effect.succeed(session as never),
               get: () => Effect.succeedNone,
               isLive: () => Effect.succeed(false),
@@ -4110,6 +4111,7 @@ for (const mode of ["ensureThread", "attachRescueThread"] as const) {
                 getTurnStartHistory: () => Effect.succeed([]),
               }),
               Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                ...noExactWork,
                 open: () => Effect.succeed(session as never),
                 get: () => Effect.succeedNone,
                 isLive: () => Effect.succeed(false),
