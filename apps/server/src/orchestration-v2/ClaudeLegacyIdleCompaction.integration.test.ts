@@ -488,6 +488,15 @@ describe("Claude legacy idle compaction suppression", () => {
               dispatchMode: "queue_after_active",
             },
           );
+          assert.deepEqual(
+            compactReceipt.storedEvents.map(({ event }) => event.type),
+            ["thread.metadata-updated"],
+          );
+          assert.isUndefined(
+            (yield* orchestrator.getThreadProjection(threadId)).messages.find(
+              (message) => message.id === MessageId.make("msg:mobile-compact"),
+            ),
+          );
           // Replaying the same commandId replays the accepted no-op receipt.
           const replayed = yield* dispatchTaggedCompact(threadId, "mobile-compact", "onReturn", {
             creationSource: "mobile",
@@ -1170,5 +1179,79 @@ describe("Claude legacy idle compaction suppression", () => {
             }),
         );
       }),
+  );
+
+  it.effect(
+    "acknowledges a suppressed tagged onReturn as a no-op without advancing existing runnable queued work",
+    () =>
+      withClaudeHarness("p2-1-early-ack-preflight", {}, (harness) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const threadId = ThreadId.make("p2-1-early-ack-thread");
+          yield* harness.createThread(threadId);
+          yield* dispatchPrompt(threadId, "p2-1-blocker", "First work", {
+            dispatchMode: "start_immediately",
+          });
+          yield* dispatchPrompt(threadId, "p2-1-real", "Already queued real prompt", {
+            dispatchMode: "queue_after_active",
+          });
+          yield* harness.settings.updateSettings({
+            projectContextDefaults: { [harness.projectId]: { contextPolicy: { mode: "off" } } },
+          });
+
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          const blocker = before.runs.find(
+            (run) => run.userMessageId === MessageId.make("msg:p2-1-blocker"),
+          )!;
+          const real = before.runs.find(
+            (run) => run.userMessageId === MessageId.make("msg:p2-1-real"),
+          )!;
+          assert.equal(real.status, "queued");
+
+          // Pin the interval after blocker's terminal write and before the run-end reaction runs.
+          const now = yield* DateTime.now;
+          yield* eventSink.write({
+            commandId: CommandId.make("command:runtime-reconcile:p2-1-blocker-ended"),
+            events: [
+              {
+                type: "run.updated",
+                id: EventId.make("p2-1-blocker-ended"),
+                threadId,
+                runId: blocker.id,
+                occurredAt: now,
+                payload: { ...blocker, status: "cancelled", completedAt: now },
+              },
+            ],
+          });
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.id === real.id,
+            )?.status,
+            "queued",
+          );
+
+          const ack = yield* dispatchTaggedCompact(threadId, "p2-1-new-tag", "onReturn", {
+            creationSource: "mobile",
+            dispatchMode: "queue_after_active",
+          });
+          assert.deepEqual(
+            ack.storedEvents.map(({ event }) => event.type),
+            ["thread.metadata-updated"],
+          );
+          // Replaying the same commandId replays the accepted no-op receipt and still leaves real queued.
+          const replayed = yield* dispatchTaggedCompact(threadId, "p2-1-new-tag", "onReturn", {
+            creationSource: "mobile",
+            dispatchMode: "queue_after_active",
+          });
+          assert.isTrue(replayed.replayed);
+          assert.equal(replayed.sequence, ack.sequence);
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(after.runs.find((run) => run.id === real.id)?.status, "queued");
+          assert.isUndefined(
+            after.messages.find((message) => message.id === MessageId.make("msg:p2-1-new-tag")),
+          );
+        }),
+      ),
   );
 });

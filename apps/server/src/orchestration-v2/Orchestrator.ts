@@ -8789,6 +8789,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     continuationRequest?: ProviderContinuationDispatch,
     recordHostQueueResume?: (resume: ProviderHostQueueResume) => void,
+    preflightSuppressedTaggedIdleCompaction?: boolean,
   ) {
     // A compacted thread reads every run, but attempts, nodes, messages, provider turns and prompts
     // only for its recent runs and the runs this command names. An idle compaction reads in full:
@@ -9090,13 +9091,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     if (
       command.idleCompaction !== undefined &&
-      (yield* isSuppressedTaggedIdleCompaction({
-        thread: projection.thread,
-        modelSelection: command.modelSelection ?? projection.thread.modelSelection,
-        freshContext: command.freshContext === true,
-        providerThreads: projection.providerThreads,
-        message: command,
-      }).pipe(mapDispatchError(command)))
+      (preflightSuppressedTaggedIdleCompaction === true ||
+        (preflightSuppressedTaggedIdleCompaction === undefined &&
+          (yield* isSuppressedTaggedIdleCompaction({
+            thread: projection.thread,
+            modelSelection: command.modelSelection ?? projection.thread.modelSelection,
+            freshContext: command.freshContext === true,
+            providerThreads: projection.providerThreads,
+            message: command,
+          }).pipe(mapDispatchError(command)))))
     ) {
       yield* emit(
         events,
@@ -18127,6 +18130,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const dispatchOnce = Effect.fn("orchestrationV2.dispatch.once")(function* (
     command: OrchestrationV2ServerCommand,
     sideChatIds: ReadonlyArray<ThreadId>,
+    preflightSuppressedTaggedIdleCompaction?: boolean,
   ): Effect.fn.Return<
     {
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
@@ -18451,6 +18455,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           effects,
           undefined,
           recordHostQueueResume,
+          preflightSuppressedTaggedIdleCompaction,
         );
         yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
         break;
@@ -18829,18 +18834,50 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
     }
 
+    // A suppressed tagged idle compaction must acknowledge as a no-op without running the
+    // generic queue preflight, so already-queued real work stays governed by its own dispatch
+    // and the run-end reaction.
+    let suppressedTaggedDispatch: boolean | undefined;
+    if (
+      command.type === "message.dispatch" &&
+      command.idleCompaction !== undefined &&
+      isCompactionCommandMessage({
+        role: "user",
+        text: command.text,
+        attachments: command.attachments,
+      })
+    ) {
+      const preview = yield* projectionStore
+        .getThreadRecords(command.threadId, ["providerThreads"])
+        .pipe(Effect.option);
+      if (
+        Option.isSome(preview) &&
+        preview.value.thread.archivedAt === null &&
+        preview.value.thread.deletedAt === null
+      ) {
+        suppressedTaggedDispatch = yield* isSuppressedTaggedIdleCompaction({
+          thread: preview.value.thread,
+          modelSelection: command.modelSelection ?? preview.value.thread.modelSelection,
+          freshContext: command.freshContext === true,
+          providerThreads: preview.value.providerThreads,
+          message: command,
+        }).pipe(mapDispatchError(command));
+      }
+    }
+
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
     // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
     // beats the run-end reaction places the ended run's unread steers before it starts anything.
     if (
-      command.type === "provider-continuation.dispatch" ||
-      (command.type === "message.dispatch" &&
-        command.restartContinuationOfRunId === undefined &&
-        command.steerFollowUpOfRunId === undefined &&
-        (command.dispatchMode.type === "start_immediately" ||
-          command.dispatchMode.type === "queue_after_active" ||
-          command.dispatchMode.type === "defer_start"))
+      suppressedTaggedDispatch !== true &&
+      (command.type === "provider-continuation.dispatch" ||
+        (command.type === "message.dispatch" &&
+          command.restartContinuationOfRunId === undefined &&
+          command.steerFollowUpOfRunId === undefined &&
+          (command.dispatchMode.type === "start_immediately" ||
+            command.dispatchMode.type === "queue_after_active" ||
+            command.dispatchMode.type === "defer_start")))
     ) {
       yield* mapDispatchError(command)(
         requeueUnreadSteers(command.threadId).pipe(
@@ -18849,7 +18886,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
-    const plan = yield* dispatchOnce(command, sideChatIds).pipe(
+    const plan = yield* dispatchOnce(command, sideChatIds, suppressedTaggedDispatch).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
         (planned) =>
@@ -19015,7 +19052,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { piDurableQueueRecheckSource: plan.piDurableQueueRecheckSource }),
         ...(command.type === "queue.resume" ||
         command.type === "queued-run.start" ||
-        (command.type === "message.dispatch" &&
+        (suppressedTaggedDispatch !== true &&
+          command.type === "message.dispatch" &&
           isClientUserMessage(command) &&
           command.deliveryIntent !== "steer" &&
           command.dispatchMode.type !== "steer_active" &&
