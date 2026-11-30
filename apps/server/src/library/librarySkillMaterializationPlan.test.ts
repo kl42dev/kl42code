@@ -471,10 +471,46 @@ describe("planSkillMaterialization", () => {
   });
 
   it("rejects every frozen activation/config dotfile and manifest anywhere in the skill tree", () => {
-    // 10 provider dotfiles + 12 manifest/MCP names + 12 lsp/dap json|yaml|yml (dotted + undotted)
-    expect(REJECTED_SKILL_ACTIVATION_SEGMENTS.size).toBe(34);
+    const expectedFrozenSegments = [
+      ".agents",
+      ".app.json",
+      ".claude",
+      ".claude-plugin",
+      ".codex",
+      ".codex-plugin",
+      ".cursor",
+      ".cursor-plugin",
+      ".dap.json",
+      ".dap.yaml",
+      ".dap.yml",
+      ".gemini",
+      ".lsp.json",
+      ".lsp.yaml",
+      ".lsp.yml",
+      ".mcp.json",
+      ".mcp.yaml",
+      ".mcp.yml",
+      ".omp",
+      ".omp-plugin",
+      "dap.json",
+      "dap.yaml",
+      "dap.yml",
+      "lsp.json",
+      "lsp.yaml",
+      "lsp.yml",
+      "marketplace.json",
+      "mcp.json",
+      "mcp.yaml",
+      "mcp.yml",
+      "plugin.json",
+      "settings.json",
+      "t3-mcp.json",
+      "t3-package.json",
+    ];
+    expect(expectedFrozenSegments).toHaveLength(34);
+    expect([...REJECTED_SKILL_ACTIVATION_SEGMENTS].toSorted()).toEqual(expectedFrozenSegments);
 
-    for (const segment of REJECTED_SKILL_ACTIVATION_SEGMENTS) {
+    for (const segment of expectedFrozenSegments) {
       const upper = segment.toUpperCase();
       for (const relativePath of [`${segment}`, `nested/dir/${upper}`, `${segment}/inside.txt`]) {
         const { revision, skillMdText } = makeFixture({

@@ -124,9 +124,6 @@ export function planSkillMaterialization(input: {
   }
 
   const byId = new Map(revision.components.map((component) => [component.id, component]));
-  const manifestById = new Map(
-    revision.manifest.components.map((component) => [component.id, component]),
-  );
   const component = byId.get(componentId);
   if (component === undefined) {
     return fail("component-not-found", `Component '${componentId}' is not in this revision.`);
@@ -141,35 +138,12 @@ export function planSkillMaterialization(input: {
   const skillPrefix = `${component.path}/`;
   const isInsideSkillDir = (candidatePath: string) =>
     candidatePath === component.path || candidatePath.startsWith(skillPrefix);
-  const hasSecrets = (id: LibraryComponentId) => {
-    const resolved = byId.get(id);
-    const declared = manifestById.get(id);
-    return (
-      (resolved?.requiredSecrets.length ?? 0) > 0 || (declared?.requires?.secrets?.length ?? 0) > 0
-    );
-  };
 
-  if (hasSecrets(component.id)) {
+  if (component.requiredSecrets.length > 0) {
     return fail("unsupported-layout", "Skill component requires secrets.");
   }
 
-  // Walk both resolved closure and manifest dependsOn so synthetic revisions cannot bypass checks.
-  const closureIds = new Set<LibraryComponentId>();
-  const pending: Array<LibraryComponentId> = [
-    ...component.closure,
-    ...(manifestById.get(component.id)?.dependsOn ?? []),
-  ];
-  while (pending.length > 0) {
-    const memberId = pending.pop()!;
-    if (closureIds.has(memberId)) continue;
-    closureIds.add(memberId);
-    const resolved = byId.get(memberId);
-    if (resolved !== undefined) pending.push(...resolved.closure);
-    const declared = manifestById.get(memberId);
-    if (declared?.dependsOn !== undefined) pending.push(...declared.dependsOn);
-  }
-
-  for (const memberId of closureIds) {
+  for (const memberId of component.closure) {
     if (memberId === component.id) continue;
     const member = byId.get(memberId);
     if (member === undefined) {
@@ -181,7 +155,7 @@ export function planSkillMaterialization(input: {
         `Skill closure includes non-support dependency '${memberId}' (${member.kind}).`,
       );
     }
-    if (hasSecrets(memberId)) {
+    if (member.requiredSecrets.length > 0) {
       return fail("unsupported-layout", `Support dependency '${memberId}' requires secrets.`);
     }
     if (!isPortablePackagePath(member.path)) {
@@ -209,7 +183,7 @@ export function planSkillMaterialization(input: {
         `Skill directory contains embedded ${other.kind} component '${other.id}'.`,
       );
     }
-    if (hasSecrets(other.id)) {
+    if (other.requiredSecrets.length > 0) {
       return fail(
         "unsupported-layout",
         `Skill directory contains embedded support component '${other.id}' requiring secrets.`,
