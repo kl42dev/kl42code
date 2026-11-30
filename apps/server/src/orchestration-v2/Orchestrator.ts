@@ -215,6 +215,7 @@ import type {
   RecordThreadTaskOutcomeInTxResult,
   ThreadTaskStopTargetKind,
 } from "./ThreadTaskStopStore.ts";
+import { completionCohortMembers } from "./ThreadTaskStopPlanning.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -20689,14 +20690,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 });
                 break;
               }
-              const actualMembers = initialProjection.subagents
-                .filter((task) => task.origin === "app_owned" && task.runId === fence.parentRunId)
-                .map((task) => ({
-                  taskId: task.id,
-                  state: task.completionDelivery?.state ?? ("pending" as const),
-                  observedByRunId: task.completionDelivery?.observedByRunId ?? null,
-                }))
-                .toSorted((a, b) => a.taskId.localeCompare(b.taskId));
+              const actualMembers = completionCohortMembers(
+                initialProjection.subagents,
+                fence.parentRunId,
+              ).toSorted((a, b) => a.taskId.localeCompare(b.taskId));
               const expectedMembers = [...fence.members].toSorted((a, b) =>
                 a.taskId.localeCompare(b.taskId),
               );

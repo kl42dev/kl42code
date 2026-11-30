@@ -3,8 +3,10 @@ import * as NodeCrypto from "node:crypto";
 import {
   AuthOrchestrationOperateScope,
   DEFAULT_THREAD_TASKS_POLICY,
+  isOrchestrationV2WorkActive,
   resolveThreadTaskPermission,
   type EnvironmentId,
+  type RunId,
   type ThreadId,
   type ThreadTaskAction,
   type ThreadTaskAudience,
@@ -22,6 +24,7 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import type { ProjectionActiveWorkSubagent } from "./ProjectionStore.ts";
 import type {
   CompletionCohortFence,
   PlannedTarget,
@@ -39,6 +42,35 @@ export class ThreadTasksPolicyService extends Context.Service<
   ThreadTasksPolicyService,
   ThreadTasksPolicy
 >()("t3/orchestration-v2/ThreadTaskStopPlanning/ThreadTasksPolicyService") {}
+
+export function completionCohortMembers(
+  subagents: ReadonlyArray<
+    Pick<ProjectionActiveWorkSubagent, "id" | "origin" | "runId" | "status"> & {
+      readonly completionDelivery?: ProjectionActiveWorkSubagent["completionDelivery"] | undefined;
+    }
+  >,
+  parentRunId: RunId,
+): CompletionCohortFence["members"] {
+  return subagents
+    .filter((task) => {
+      const delivery = task.completionDelivery?.state;
+      return (
+        task.origin === "app_owned" &&
+        task.runId === parentRunId &&
+        delivery !== "acknowledged" &&
+        delivery !== "delivered" &&
+        delivery !== "disposed" &&
+        (isOrchestrationV2WorkActive(task.status) ||
+          delivery === "pending" ||
+          delivery === "claimed")
+      );
+    })
+    .map((task) => ({
+      taskId: task.id,
+      state: task.completionDelivery?.state ?? "pending",
+      observedByRunId: task.completionDelivery?.observedByRunId ?? null,
+    }));
+}
 
 function normalizeCanonicalValue(value: unknown): unknown {
   if (value === null || typeof value !== "object") {

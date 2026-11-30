@@ -96,6 +96,7 @@ import {
 } from "./ThreadTaskStopService.ts";
 import {
   ThreadTasksService,
+  layer as layerThreadTasksService,
   type ThreadTaskActiveWork,
   type ThreadTasksAuthority,
 } from "./ThreadTasksService.ts";
@@ -1534,6 +1535,7 @@ function makeIntegrationHarness(options?: {
   >;
   readonly providerIssuer?: ThreadTaskProviderStopIssuer["Service"];
   readonly includeThreadTasksService?: boolean;
+  readonly useLiveTasks?: boolean;
   readonly readLocalCount?: Ref.Ref<number>;
   readonly onStartAttempt?: Ref.Ref<number>;
   readonly wrapSql?: (sql: SqlClient.SqlClient) => SqlClient.SqlClient;
@@ -1776,6 +1778,16 @@ function makeIntegrationHarness(options?: {
           }),
         );
 
+  const layerTasks = options?.useLiveTasks
+    ? layerThreadTasksService.pipe(
+        Layer.provide(
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+            listForThread: () => Effect.succeed([]),
+          }),
+        ),
+      )
+    : layerTasksFixture;
+
   const layerProviderIssuer =
     options?.providerIssuer === undefined
       ? Layer.empty
@@ -1785,7 +1797,7 @@ function makeIntegrationHarness(options?: {
     Layer.provide(layerProviderIssuer),
   );
   const layerStopService = Layer.fresh(layerThreadTaskStopService).pipe(
-    Layer.provide(Layer.mergeAll(layerTasksFixture, layerProviderIssuer)),
+    Layer.provide(Layer.mergeAll(layerTasks, layerProviderIssuer)),
   );
   const layerRecovery = Layer.fresh(ProviderRuntimeRecoveryService.layer).pipe(
     Layer.provide(IdAllocator.layer),
@@ -1843,7 +1855,7 @@ function makeIntegrationHarness(options?: {
     layerStopWorker,
     layerEffectWorkerWithStop,
     layerRecovery,
-    layerTasksFixture,
+    layerTasks,
   ).pipe(Layer.provide(baseLayer));
 
   return Layer.mergeAll(baseLayer, seedDefaultSession, overrideLayer).pipe(
@@ -1991,6 +2003,106 @@ const createQueuedFollowupDelegate = (
   });
 
 describe("ThreadTaskStopService integration", () => {
+  it.effect("closes a completion cohort after one sibling was acknowledged", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const tasks = yield* ThreadTasksService;
+      const stop = yield* ThreadTaskStopService;
+      const now = yield* DateTime.now;
+      const tid = ThreadId.make("thread:mixed-completion-cohort");
+      const owner = { environmentId: envId, threadId: tid };
+      const actions = { enabled: Effect.succeed(true), changes: Stream.empty };
+      yield* createThread(tid);
+      yield* sendMessage(tid, "delegate two tasks", "start_immediately");
+      const [run] = (yield* orchestrator.getThreadProjection(tid)).runs;
+      assert(run?.rootNodeId);
+      for (const name of ["first", "second"]) {
+        yield* orchestrator.dispatch({
+          type: "delegated_task.remote.request",
+          commandId: CommandId.make(`delegate:cohort:${name}`),
+          parentThreadId: tid,
+          parentRunId: run.id,
+          parentNodeId: run.rootNodeId,
+          task: name,
+          title: name,
+          driver: ProviderDriverKind.make("codex"),
+          modelSelection,
+          remoteChild: {
+            environmentId: EnvironmentId.make("env:cohort-peer"),
+            threadId: ThreadId.make(`thread:cohort-child:${name}`),
+            label: "Test peer",
+            title: name,
+          },
+        });
+      }
+      const [first, second] = (yield* orchestrator.getThreadProjection(tid)).subagents;
+      assert(first && second);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:cohort:parent-completed"),
+            type: "run.updated",
+            threadId: tid,
+            runId: run.id,
+            occurredAt: now,
+            payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+
+      const complete = (taskId: NodeId) =>
+        orchestrator.dispatch({
+          type: "delegated_task.remote.complete",
+          commandId: CommandId.make(`delegate:cohort:complete:${taskId}`),
+          parentThreadId: tid,
+          taskId,
+          status: "completed",
+          result: "Finished",
+          stoppedThere: "ran-out",
+        });
+      yield* complete(first.id);
+      yield* orchestrator.dispatch({
+        type: "delegated_task.completion-delivery.acknowledge",
+        commandId: CommandId.make("delegate:cohort:acknowledge"),
+        parentThreadId: tid,
+        taskId: first.id,
+        observedByRunId: run.id,
+      });
+      const before = yield* orchestrator.getThreadProjection(tid);
+      assert.strictEqual(before.runs[0]?.delegatedCompletion?.disposition, "open");
+      assert.strictEqual(
+        before.subagents.find((task) => task.id === first.id)?.completionDelivery?.state,
+        "acknowledged",
+      );
+
+      const cut = yield* tasks.readSnapshot({ owner, authority: defaultAuthority, actions });
+      assert(cut.stopAll);
+      assert.includeDeepMembers([...cut.stopAll.targets], [{ kind: "completionWake", count: 1 }]);
+      const result = yield* stop.apply({
+        owner,
+        authority: defaultAuthority,
+        request: {
+          threadId: tid,
+          requestId: uuid(2410),
+          selection: { kind: "all", actionSetStamp: cut.stopAll.actionSetStamp },
+        },
+      });
+      assert.strictEqual(result.receipt.totals.refused, 0);
+      const stopped = yield* orchestrator.getThreadProjection(tid);
+      assert.strictEqual(stopped.runs[0]?.delegatedCompletion?.disposition, "stopped");
+      assert.strictEqual(
+        stopped.subagents.find((task) => task.id === first.id)?.completionDelivery?.state,
+        "acknowledged",
+      );
+
+      yield* complete(second.id);
+      const finished = yield* orchestrator.getThreadProjection(tid);
+      assert.lengthOf(finished.runs, stopped.runs.length);
+      assert.deepEqual(finished.runs[0]?.delegatedCompletion, stopped.runs[0]?.delegatedCompletion);
+    }).pipe(Effect.provide(makeIntegrationHarness({ useLiveTasks: true }))),
+  );
+
   it.effect("returns unsupported without writing a receipt when ThreadTasksService is absent", () =>
     Effect.gen(function* () {
       const taskStop = yield* ThreadTaskStopService;

@@ -71,6 +71,7 @@ import type { ThreadTaskCandidate, ThreadTaskStopReader } from "./ThreadTaskStop
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import { readThreadTaskStopFences, threadTaskWatchKey } from "./ThreadTaskStopFences.ts";
 import {
+  completionCohortMembers,
   computeThreadTaskGeneration,
   makeRowStopCandidate,
   planThreadTaskControls,
@@ -1653,23 +1654,7 @@ const make = Effect.gen(function* () {
       ) {
         continue;
       }
-      const members = activeWork.subagents
-        .filter(
-          (subagent) =>
-            subagent.origin === "app_owned" &&
-            subagent.runId === run.id &&
-            subagent.completionDelivery?.state !== "acknowledged" &&
-            subagent.completionDelivery?.state !== "delivered" &&
-            subagent.completionDelivery?.state !== "disposed" &&
-            (isOrchestrationV2WorkActive(subagent.status) ||
-              subagent.completionDelivery?.state === "pending" ||
-              subagent.completionDelivery?.state === "claimed"),
-        )
-        .map((subagent) => ({
-          taskId: subagent.id,
-          state: subagent.completionDelivery?.state ?? ("pending" as const),
-          observedByRunId: subagent.completionDelivery?.observedByRunId ?? null,
-        }));
+      const members = completionCohortMembers(activeWork.subagents, run.id);
       if (members.length === 0) continue;
 
       const key = threadTasksSha256([
