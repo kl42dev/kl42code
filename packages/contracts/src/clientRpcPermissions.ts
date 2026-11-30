@@ -49,6 +49,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.activePromptsWriteSkill]: AuthFilesystemWriteScope,
   [WS_METHODS.activePromptsCreateSkill]: AuthFilesystemWriteScope,
   [WS_METHODS.activePromptsDeleteSkill]: AuthFilesystemWriteScope,
+  [WS_METHODS.activePromptsGetProjectHarnessPins]: AuthSettingsWriteScope,
+  [WS_METHODS.activePromptsSetProjectHarnessPins]: AuthSettingsWriteScope,
   [ORCHESTRATION_V2_WS_METHODS.readThreadTools]: AuthOrchestrationReadScope,
   [WS_METHODS.threadInstructionsRead]: AuthOrchestrationReadScope,
   [WS_METHODS.threadContextFilesList]: AuthOrchestrationReadScope,
