@@ -3968,11 +3968,13 @@ effectIt.effect(
       const pt1Id = afterR1.thread.activeProviderThreadId!;
       expect(afterR1.thread.contextRescueBoundaryOrdinal).toBe(2);
 
+      const tasksReader = yield* sink.openTasksInvalidationReader({ threadIds: [threadId] });
       // Discard Rescue 1 (keeps queueHeld: true), then queue Q1 on PT_1.
       yield* service.discard(
         { threadId, receiptId: r1.id, commandId: CommandId.make("discard-succ-1") },
         human,
       );
+      expect(yield* tasksReader.clearDirty).toBe(true);
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make("queue-q1-on-pt1"),

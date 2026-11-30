@@ -2091,7 +2091,7 @@ const layerBase: Layer.Layer<
             : storedEventPublication(
                 committed.storedEvents,
                 committed.outcomes,
-                committed.ownershipThreadIds,
+                [receipt.threadId, ...committed.ownershipThreadIds],
                 Effect.void,
                 input.expected === undefined ? effectOutbox.notifyAvailable() : Effect.void,
               ),
@@ -2304,7 +2304,11 @@ const layerBase: Layer.Layer<
             const projected = yield* appendProjectedEvents(rescueEvents, input.commandId);
             storedEvents = [...storedEvents, ...projected.storedEvents];
             outcomes = [...outcomes, ...projected.outcomes];
-            ownershipThreadIds = [...ownershipThreadIds, ...projected.ownershipThreadIds];
+            ownershipThreadIds = [
+              input.threadId,
+              ...ownershipThreadIds,
+              ...projected.ownershipThreadIds,
+            ];
           }
           if (composerMessageId !== undefined) {
             const committedMessage = storedEvents.find(
@@ -2751,7 +2755,11 @@ const layerBase: Layer.Layer<
               appended = {
                 storedEvents: [...appended.storedEvents, ...settled.storedEvents],
                 outcomes: [...appended.outcomes, ...settled.outcomes],
-                ownershipThreadIds: [...appended.ownershipThreadIds, ...settled.ownershipThreadIds],
+                ownershipThreadIds: [
+                  input.threadId,
+                  ...appended.ownershipThreadIds,
+                  ...settled.ownershipThreadIds,
+                ],
               };
               cancelledEffectIds.push(contextRescueCancellationId(rescue.receipt.id));
             }
