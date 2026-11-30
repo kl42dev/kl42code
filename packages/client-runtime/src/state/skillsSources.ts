@@ -227,6 +227,17 @@ export function createSkillsSources(
     l.progress = { mode: s.mode === "skills" ? "skills" : "packages", reason: null };
   }
 
+  function evictConnect(scopes: readonly ConnectRegistryScope[]) {
+    const ids = new Set<SkillsOwner>(["connect-account", "private", ...teams, ...scopes]);
+    for (const id of lanes.keys()) if (id !== "inventory" && id !== "local") ids.add(id);
+    teams = [];
+    proofs.clear();
+    for (const id of ids) {
+      invalidate(id, true);
+      if (id !== "connect-account") drop(id);
+    }
+  }
+
   function sync() {
     if (!read().visible) return;
     const snapshot = store!.getSnapshot();
@@ -234,21 +245,7 @@ export function createSkillsSources(
     shared = snapshot;
     const accountChanged = previous && snapshot.account !== previous.account;
     const resetDemand = accountChanged && teams.length > 0;
-    if (accountChanged) {
-      const oldScopes = new Set<SkillsOwner>([
-        "connect-account",
-        "private",
-        ...teams,
-        ...previous.spaces.map(({ ref }) => ref.scope),
-      ]);
-      for (const id of lanes.keys()) if (id !== "inventory" && id !== "local") oldScopes.add(id);
-      teams = [];
-      proofs.clear();
-      for (const id of oldScopes) {
-        invalidate(id, true);
-        if (id !== "connect-account") drop(id);
-      }
-    }
+    if (accountChanged) evictConnect(previous.spaces.map(({ ref }) => ref.scope));
     const active = ["private", ...teams];
     for (const id of lanes.keys())
       if (id !== "inventory" && id !== "local" && !active.includes(id)) drop(id, true);
@@ -743,11 +740,8 @@ export function createSkillsSources(
     },
     disableConnect() {
       detachConnect();
-      invalidate("connect-account", true);
-      for (const id of lanes.keys()) if (id !== "inventory" && id !== "local") drop(id, true);
+      evictConnect(shared?.spaces.map(({ ref }) => ref.scope) ?? []);
       store = shared = undefined;
-      teams = [];
-      proofs.clear();
       changed();
     },
     setTeams,

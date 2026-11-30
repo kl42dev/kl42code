@@ -293,6 +293,7 @@ function setup(
   } as unknown as ConnectSkillsStore;
   const connectFactory = vi.fn(() => store);
   const readHeld = vi.fn(() => projection);
+  const connectConfigured = Atom.make(options.connectConfigured ?? true);
   const adapter = createSkillsShellAdapter({
     registry,
     context: options.context ?? context,
@@ -302,7 +303,7 @@ function setup(
     commands,
     ...(options.destinations && { destinations: options.destinations }),
     ...(options.connectConfigured !== undefined && {
-      connectConfigured: Atom.make(options.connectConfigured),
+      connectConfigured,
     }),
   });
   const when = (predicate: (state: SkillsManagerSnapshot) => boolean) => {
@@ -340,6 +341,7 @@ function setup(
     demand,
     withdrawn,
     connectFactory,
+    connectConfigured,
     readHeld,
     loadMore,
     cancelReview,
@@ -4307,6 +4309,111 @@ describe("Skills contracts state review", () => {
       detail: null,
       packageTools: false,
       toolsTarget: null,
+    });
+  });
+
+  it("F4 evicts Connect details if registry configuration is removed during suspension", async () => {
+    const personal = space("private");
+    using h = setupSuspend({
+      connect: { account, teamsStatus: "ready", spaces: [personal], evictionGeneration: 0 },
+      connectConfigured: true,
+    });
+    h.adapter.setTab("connect");
+    h.open();
+    h.adapter.openDetail(h.adapter.getSnapshot().rows[0]!.ref, personal.ref);
+    expect(h.adapter.getSnapshot().detail?.kind).toBe("connect");
+    h.adapter.setSuspended(true);
+    h.registry.set(h.connectConfigured, false);
+    h.adapter.setSuspended(false);
+    await h.when(({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready");
+    expect(h.adapter.getSnapshot()).toMatchObject({ detail: null, teams: [] });
+    expect(h.adapter.getSnapshot().detailStatus).toBeUndefined();
+    expect(h.demand).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["suspend", "retry"] as const)(
+    "F5 can reopen a Local detail after %s interrupts its load",
+    async (event) => {
+      const entered = Promise.withResolvers<AbortSignal>();
+      const pending = Promise.withResolvers<unknown>();
+      using h = setupSuspend({
+        replies: {
+          readRevision: vi
+            .fn<Reply>()
+            .mockImplementationOnce(() =>
+              Effect.promise((signal) => {
+                entered.resolve(signal);
+                return pending.promise;
+              }),
+            )
+            .mockImplementation(fake({ summary: localSummary, components: [] })),
+        },
+      });
+      h.adapter.setTab("library");
+      h.open();
+      h.adapter.openDetail(
+        (await h.when(({ rows }) => rows[0]?.ref.kind === "local")).rows[0]!.ref,
+      );
+      const signal = await entered.promise;
+      if (event === "suspend") {
+        h.adapter.setSuspended(true);
+        h.adapter.setSuspended(false);
+      } else h.adapter.retry("local");
+      await h.when(({ sources }) => sources.find(({ id }) => id === "local")?.status === "ready");
+      expect(signal.aborted).toBe(true);
+      expect(h.adapter.getSnapshot().detail).toBeNull();
+      h.adapter.openDetail(h.adapter.getSnapshot().rows[0]!.ref);
+      await h.when(({ detail }) => detail?.kind === "local");
+      pending.resolve({ summary: localSummary, components: [] });
+      expect(h.adapter.getSnapshot().detail?.kind).toBe("local");
+    },
+  );
+
+  it("F5 rebinds an error operation to the refreshed copy before retrying it", async () => {
+    const refreshed = decodePage({ ...first, snapshotId: "dddddddddddddddddddddddddddddddd" });
+    using h = setupSuspend({
+      replies: {
+        listSkillInventory: vi
+          .fn<Reply>()
+          .mockImplementationOnce(fake(first))
+          .mockImplementation(fake(refreshed)),
+        readSkillInventoryFile: vi
+          .fn<Reply>()
+          .mockImplementationOnce(() =>
+            Effect.fail(new SkillInventoryError({ reason: "io-error" })),
+          )
+          .mockImplementation(fake(inventory.found)),
+      },
+    });
+    h.open();
+    h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+    await h.when(({ detail }) => detail?.kind === "error");
+    h.adapter.refresh();
+    await h.when(({ detailStatus }) => detailStatus === undefined);
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "error",
+      operation: { kind: "row", ref: { snapshotId: refreshed.snapshotId } },
+    });
+    expect(h.adapter.getSnapshot().controls.retryDetail.enabled).toBe(true);
+    await expect(h.adapter.retryDetail()).resolves.toMatchObject({ ok: true });
+    expect(
+      h.counts.filter(({ name }) => name === "readSkillInventoryFile").at(-1)?.request.input,
+    ).toMatchObject({ snapshotId: refreshed.snapshotId });
+  });
+
+  it("F6 clears the selected driver baseline when the target changes with no detail open", async () => {
+    using h = setupSuspend({ held: projectHeld });
+    h.open();
+    await h.adapter.openPins("driver", driver);
+    h.adapter.closeDetail();
+    expect(h.adapter.getSnapshot().pinTarget).toEqual({ scope: "driver", driver });
+    h.registry.set(h.projection, {
+      ...projectHeld,
+      thread: { ...held.thread!, projectId: projectB },
+    });
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      pinTarget: { scope: "thread" },
+      configuredPins: [],
     });
   });
 

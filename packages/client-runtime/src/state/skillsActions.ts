@@ -401,6 +401,11 @@ export function createSkillsActions(
       advance();
     }
   }
+  function recheckPanel(event: "invalidate" | "resume") {
+    if (!panel) return;
+    if (panel.detail.kind === "loading" && panel.row?.ref.kind !== "inventory") leaveDetail();
+    else transitionSkillsPanel(panel, { kind: event });
+  }
   function openRow(row: NonNullable<ReturnType<SkillsSources["row"]>>) {
     const { ref } = row.view;
     const operation = { kind: "row", ref } as const;
@@ -763,7 +768,7 @@ export function createSkillsActions(
       if (!read().visible) return;
       if (tools && tools !== panel && tools.owners.includes(id))
         transitionSkillsPanel(tools, { kind: "invalidate" });
-      if (panel?.owners.includes(id)) transitionSkillsPanel(panel, { kind: "invalidate" });
+      if (panel?.owners.includes(id)) recheckPanel("invalidate");
     },
     suspend() {
       standalone?.abort();
@@ -772,14 +777,12 @@ export function createSkillsActions(
     },
     resume() {
       if (tools && tools !== panel) transitionSkillsPanel(tools, { kind: "resume" });
-      if (panel) transitionSkillsPanel(panel, { kind: "resume" });
+      recheckPanel("resume");
     },
-    launchChanged() {
-      if (
-        panel &&
-        read().launch.inventoryTarget &&
-        !sameSkillsTarget(panel.launch, read().launch)
-      ) {
+    launchChanged(before: SkillsView["launch"]) {
+      const { launch } = read();
+      if (launch.inventoryTarget && !sameSkillsTarget(panel?.launch ?? before, launch)) {
+        pins.select(null);
         tools = null;
         close();
       }

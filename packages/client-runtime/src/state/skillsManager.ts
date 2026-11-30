@@ -548,7 +548,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         else sources.disableConnect();
       }
       if (changed) {
-        actions.launchChanged();
+        actions.launchChanged(before);
         sources.start();
       } else if (providersChanged && sources.snapshot().sourceProgress.inventory?.mode === "held")
         sources.start("inventory");
@@ -568,7 +568,10 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       actions.resume();
       authority.watchDestinations();
       bind();
-      if (view.visible && connectConfigured()) sources.open(input.connect(actions.portable));
+      if (view.visible) {
+        if (connectConfigured()) sources.open(input.connect(actions.portable));
+        else sources.disableConnect();
+      }
     } else {
       unwatch?.();
       unwatch = undefined;

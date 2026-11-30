@@ -101,6 +101,10 @@ export function revalidateSkillsDetail(
       return identityChanged;
     case "inventory":
       return identityChanged;
+    case "error":
+      return row && detail.operation?.kind === "row"
+        ? current({ ...detail, operation: { kind: "row", ref: row.view.ref } }, row.view)
+        : current();
     case "connect": {
       if (!row) return identityChanged;
       const action =
