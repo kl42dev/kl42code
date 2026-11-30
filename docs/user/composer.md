@@ -387,44 +387,34 @@ MCP servers keep their own permissions.
 
 ## Active prompts
 
-Turn on **Active prompts** in Settings > Labs to keep a skill's instructions in force for a whole
-thread instead of adding it to one message. On web and desktop, open **Active prompts** in the
-thread details panel; on mobile, tap the pin button in the thread's top bar. The manager lists the
-skills of every enabled provider on the environment, with the providers that list each one. Flip a
-skill's switch to turn it on or off for the thread; that never deletes the skill. A skill the
-thread's provider does not list still applies when another enabled provider lists it with a
-readable file: T3 Code reads that copy, preferring a personal copy over a project one so a
-repository cannot replace a skill you keep yourself, and marks it **Delivered by T3**. Skills a
-provider provides without a file, such as OMP's or an ACP agent's own, do not transfer. A skill no
-provider lists, or one the thread's provider has turned off (shown as **Off**), is skipped until it
-is available again. Select a skill to read the instructions a turn receives; when providers list
-different files under the same name, pick the copy to read or change. Viewing another copy does not
-change which one a turn receives. If a provider's list could not be read in time or is out of date,
-the manager says so; **Refresh** rereads every provider's list. You can edit or delete a
-`SKILL.md` in the selected project or your personal folders; built-in, system, Library and linked
-skills from elsewhere are read-only, and a file over 128 KB is shown cut and read-only. If the file
-changed or the name now leads to another file since you opened it, the save or delete is refused
-and the manager shows the current file. **New** asks for the provider and the location,
-creates a project or personal skill for Claude, Codex, Cursor, fx, Antigravity or OpenCode under the
-name that provider lists, and turns it on once it lists it. Other providers' skills can be listed
-and turned on but not created here.
+Turn on **Active prompts** in **Settings → Labs** to apply a skill's instructions to every turn.
+On web and desktop, open **Skills** in thread details or run **Open Skills** from the command palette.
+Select a result to inspect the copy and its provider observations. Open **Active prompt pins** to
+pin its key or remove an existing pin. Unpinning keeps the skill file. **Reset to inherited pins**
+restores the defaults, while **Turn pins off** saves an empty list for the selected scope.
 
-On **This thread**, open a section under **T3** to read the built-in instructions for the running
-session or preview what the next session will get. These instructions are read-only. **Agent browser
-access**, **Device hub**, and **Agent device access** can affect which sections apply, and **Linked
-environments** changes the content of **Threads and environments**.
+Use the **Project** or **Environment** view to change defaults. **Settings → Threads → Default
+active prompts → Manage** opens Skills at the selected scope. For a project with several
+checkouts, choose a checkout before editing. **Harness pins** under Project sets a separate list
+for an agent type, such as Claude or oMLX. Turning Active prompts off pauses delivery and keeps
+your configured pins visible. While paused, you can still remove pins or reset an override where
+your connection permits it.
 
-You can also set default active prompts for a project or the whole environment from the manager's
-scope tabs or from Settings, which needs one environment or project checkout selected. Threads
-inherit those defaults until you customize them, and **Reset to defaults** returns a thread to them.
-A change applies from the thread's next turn; a message you send to steer a turn that is still
-running does not pick it up. Work the agent continues on its own, for example after a background
-task, picks up a change only from your next message: Claude, Grok, Kiro, fx, Antigravity, ACP
-Registry agents and Muse Code keep the earlier active prompts, and OMP and Pi may continue without
-them. Pins belong to the thread, so switching provider keeps them, and a skill the new provider
-doesn't list is delivered from another provider's copy. A fork keeps the pins of the thread it came
-from. Turning the setting off keeps each thread's pins and tells the agent that earlier active
-prompts no longer apply. Agents can read and set a thread's pins with `t3_thread_configure`.
+Use **Create new prompt skill** to create a skill for a supported provider in the project or
+your personal folders. To pin it immediately, choose **Pin if the provider discovers this skill**.
+Select an editable skill to change or delete its `SKILL.md`. Built-in and protected copies are
+read-only. When the file changes while you have it open, reopen the result before editing again.
+The source status shows when provider information is held or incomplete.
+
+In the Thread view, **T3 instructions** shows the read-only instructions for the running session
+or a preview for the next one. On mobile, use the pin button in the thread's top bar to open the
+active prompts manager and its **T3** section.
+
+Pin changes apply when you send the next turn. Work the agent continues on its own after a
+background task can retain earlier instructions. Switching provider keeps the thread's pins.
+If another enabled provider lists a readable copy of a pinned skill, T3 Code can deliver that
+copy. A fork keeps the original thread's pins. Agents can read and set them with
+`t3_thread_configure`.
 
 ## Plan mode
 

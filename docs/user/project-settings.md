@@ -334,9 +334,11 @@ Missing evidence and unsupported inventory are shown separately from a verified 
 
 ## Local Library selections
 
-Select a project in **Settings → Projects → Agent capabilities → Local Library**. From
-**Settings → Connections → Library**, choose **Open project Library** on web or desktop, or
-**Local Library** on mobile. This keeps the selected project and checkout.
+On web and desktop, select a checkout in **Settings → Skills**, then open **Local Library**.
+Select a skill to review the saved project selection, or open **Package tools** to import,
+transfer, or work with complete packages. You can also open Skills from a project's
+**Agent capabilities**. On mobile, select the project in **Settings → Projects → Agent
+capabilities → Local Library**.
 Each checkout shows its destination environment and project. Refresh the Library, inspect an absolute package
 directory on that environment, then confirm its exact revision to import it. The directory must
 contain a valid `t3-package.json`. Re-importing the same revision checks and repairs stored files.
@@ -402,8 +404,10 @@ gets the same revisions. Add the exact revisions to the checkout's `t3.json` as 
 }
 ```
 
-Then open **Checkout Library pin** next to Local Library, choose **Inspect checkout pin**, and
-choose **Generate lock**. T3 Code writes `t3.library.lock.json` beside `t3.json` and leaves
+Open **Package tools** under **Settings → Skills → Local Library**, then inspect the
+**Registered checkout** before writing the lock. A thread worktree shows its own lock
+read-only. In the mobile project's capabilities, open **Checkout Library pin**, choose
+**Inspect checkout pin**, and choose **Generate lock**. T3 Code writes `t3.library.lock.json` beside `t3.json` and leaves
 `t3.json` untouched. Commit both files. Import the revisions into each environment's Library
 before starting sessions there.
 
@@ -417,10 +421,12 @@ Remove the `library` key to use the saved project selection again. Generating a 
 
 ## Connect registry
 
-Open **Settings → Connections → Library** on web, desktop or mobile. Connect registry loads
-automatically when you are signed in to T3 Connect and lists the packages published to your Private
-Library or team Libraries; choose **Refresh** to reload it. The local Library works independently of
-that connection.
+On web and desktop, open **Settings → Skills → WS Connect** to browse the skills published
+to your Personal space and the teams you select. Search covers the results already loaded
+from the listed sources. Use **Load more** for additional pages, and **Back to first results**
+to return to the start. Open **Package tools** for package history, registry projects and
+placements. On mobile, open **Settings → Connections → Library**. The local Library works
+independently of Connect.
 
 **Private Library** belongs to your account and is selected when you sign in. If you belong to
 one or more teams on your Connect relay, choose a team in the Library space picker to browse its
@@ -432,9 +438,10 @@ repeating the action.
 
 To publish, inspect an imported revision under **Local Library**, choose the destination Library
 space, choose **Review publish**, and confirm the destination and file list. A revision must stay
-within 8 MiB and 2,048 files. To pull from the selected space, choose **Show revisions** and
-**Review pull**, check the files, then pick the environment Library to import into. The import
-adds the revision for future selection in that environment.
+within 8 MiB and 2,048 files. To pull a skill's package on web or desktop, choose its
+Personal or team source, open **Review pull**, and check the files and destination environment
+before confirming. In Package tools, you can also pull an earlier revision. The import adds
+the revision for future selection in that environment.
 
 Under **Local Library**, **Connect registry project** lets you pick the Library space and
 register a checkout as a new logical project or link it to an existing one there. Team project
