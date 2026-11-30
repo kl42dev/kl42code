@@ -14,7 +14,7 @@ import { supportsPiDurableHost } from "@t3tools/provider-pi-durable/server";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import type * as Stream from "effect/Stream";
+import * as Stream from "effect/Stream";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -69,6 +69,11 @@ export class ThreadTaskActionsGate extends Context.Service<
     readonly changes: Stream.Stream<void>;
   }
 >()("t3/environment/ServerEnvironment/ThreadTaskActionsGate") {}
+
+export const layerThreadTaskActionsEnabled = Layer.succeed(ThreadTaskActionsGate, {
+  enabled: Effect.succeed(true),
+  changes: Stream.empty,
+});
 
 function platformOs(platform: NodeJS.Platform): ExecutionEnvironmentDescriptor["platform"]["os"] {
   switch (platform) {

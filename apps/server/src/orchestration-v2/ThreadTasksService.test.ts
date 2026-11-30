@@ -332,7 +332,7 @@ function makeHarness<ReceiptError = never>(options?: {
 
 describe("ThreadTasksService", () => {
   it.effect(
-    "assembles a live Tasks cut with a roster and no controls before action proofs are published",
+    "assembles a live Tasks cut with a selectable queue removal, Stop all, and receipt access",
     () =>
       Effect.gen(function* () {
         const threadId = ThreadId.make("thread:tasks-client-cut");
@@ -341,6 +341,8 @@ describe("ThreadTasksService", () => {
         const now = yield* DateTime.now;
         const eventSink = yield* EventSink.EventSinkV2;
         const tasks = yield* ThreadTasksService.ThreadTasksService;
+        const actions = yield* ServerEnvironment.ThreadTaskActionsGate;
+        const actionsEnabled = yield* actions.enabled;
         yield* eventSink.write({
           events: [
             {
@@ -382,20 +384,25 @@ describe("ThreadTasksService", () => {
         let pageRequests = 0;
         const socket = {
           initialConfig: Effect.succeed({
-            environment: { capabilities: { threadTasksV1: true } },
+            environment: {
+              capabilities: {
+                threadTasksV1: true,
+                ...(actionsEnabled ? { threadTaskActionsV1: true } : {}),
+              },
+            },
           }),
           client: {
             [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: () => {
               subscriptions += 1;
-              return tasks.subscribe({ owner, authority: ordinaryOperator });
+              return tasks.subscribe({ owner, authority: ordinaryOperator, actions });
             },
             [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: () => {
               actionRequests += 1;
-              return Effect.die("Read-only Tasks must not send an action");
+              return Effect.die("Tasks must wait for the user to select an action");
             },
             [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: () => {
               pageRequests += 1;
-              return Effect.die("Read-only Tasks must not request receipt pages");
+              return Effect.die("Tasks must wait for the user to open receipt history");
             },
           },
         } as unknown as RpcSession;
@@ -423,20 +430,14 @@ describe("ThreadTasksService", () => {
         assert.strictEqual(view.rowCount, 1);
         const row = view.rows[0]!;
         assert.strictEqual(row.kind, "queue");
-        assert.isNull(selectThreadTaskAction(ready, row.key));
-        assert.isNull(view.stopAllAction);
+        const selected = selectThreadTaskAction(ready, row.key);
+        assert(selected?.selection.action === "removeQueued");
+        assert.deepEqual(selected.selection.locator, { kind: "run", runId });
+        assert(view.stopAllAction);
+        assert.strictEqual(view.stopAll?.queuePolicy, "hold");
         const access = registry.get(atoms.readAccessAtom(envId));
         assert.isTrue(access.readable);
-        assert.isFalse(canPageThreadTaskReceipts(ready, access));
-        const page = yield* Effect.promise(() =>
-          atoms.fetchReceiptPage(registry, {
-            environmentId: envId,
-            input: { threadId, page: { kind: "history" } },
-            expectedAccessKey: access.accessKey,
-            state: ready,
-          }),
-        );
-        assert.strictEqual(page._tag, "Failure");
+        assert.isTrue(canPageThreadTaskReceipts(ready, access));
         assert.deepStrictEqual(
           { subscriptions, actionRequests, pageRequests },
           {
@@ -445,7 +446,9 @@ describe("ThreadTasksService", () => {
             pageRequests: 0,
           },
         );
-      }).pipe(Effect.provide(makeHarness())),
+      }).pipe(
+        Effect.provide(Layer.merge(makeHarness(), ServerEnvironment.layerThreadTaskActionsEnabled)),
+      ),
   );
 
   it.effect("publishes committed receipt-only revisions to the mounted owner reader", () =>
