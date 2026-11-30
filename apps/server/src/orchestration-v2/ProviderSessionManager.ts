@@ -342,7 +342,6 @@ export interface ProviderSessionManagerV2Shape {
   readonly peek: (
     providerSessionId: ProviderSessionId,
     continuationGeneration?: string,
-    threadId?: ThreadId,
   ) => Effect.Effect<Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>>;
   readonly sessionChanges: Stream.Stream<ThreadId>;
   readonly peekThreadToolsAttachment: (input: {
@@ -3831,11 +3830,10 @@ export const layerWithOptions = (
       );
 
       const peek: ProviderSessionManagerV2Shape["peek"] = Effect.fn("ProviderSessionManager.peek")(
-        function* (providerSessionId, continuationGeneration, threadId) {
+        function* (providerSessionId, continuationGeneration) {
           const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
           if (
             entry === undefined ||
-            (threadId !== undefined && !entry.attachedThreadIds.has(threadId)) ||
             (continuationGeneration !== undefined &&
               entry.continuationGeneration !== continuationGeneration)
           )

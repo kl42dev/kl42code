@@ -6,10 +6,7 @@ import {
   filterContextPolicyEvidence,
   matchesContextPolicyAttachment,
 } from "./ContextPolicyAttachment.ts";
-import {
-  isClaudeLegacyIdleCompactionSuppressed,
-  latestObservedProviderThreadWindowTokens,
-} from "./EffectiveContextPolicy.ts";
+import { resolveEffectiveContextPolicy } from "./EffectiveContextPolicy.ts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
@@ -1056,37 +1053,15 @@ export const layer: Layer.Layer<
       const checkTaggedIdleCompactionSuppressed = Effect.fn(
         "ProviderTurnStartService.checkTaggedIdleCompactionSuppressed",
       )(function* (settings: ServerSettingsValue) {
-        const current = yield* projectionStore.getThreadRecords(
-          projection.thread.id,
-          run.freshContext === true ? [] : ["providerThreads", "providerTurns"],
-          {
-            providerThreadIds: [providerThread.id],
-            providerTurnThreadIds: [providerThread.id],
-            latestProviderTurnUsageOnly: "highestOrdinal",
-          },
-        );
-        const currentProviderThread = current.providerThreads[0];
-        const suppressed = yield* isClaudeLegacyIdleCompactionSuppressed({
-          driver: providerThread.driver,
-          thread: current.thread,
-          modelSelection: run.modelSelection,
-          settings,
-          providerThread: currentProviderThread,
-          observedWindowTokens: latestObservedProviderThreadWindowTokens(
-            currentProviderThread?.id,
-            current.providerTurns,
-          ),
-          providerSessions,
-        });
+        const thread = yield* projectionStore.getThread(projection.thread.id);
         return {
-          suppressed,
-          currentProviderThread: currentProviderThread ?? providerThread,
-          threadContextPolicyRevision: current.thread.contextPolicyRevision ?? null,
+          suppressed: resolveEffectiveContextPolicy(thread, settings).policy?.mode === "off",
+          threadContextPolicyRevision: thread.contextPolicyRevision ?? null,
         };
       });
       const cancelSuppressedIdleCompaction = Effect.fn(
         "ProviderTurnStartService.cancelSuppressedIdleCompaction",
-      )(function* (currentProviderThread: OrchestrationV2ProviderThread) {
+      )(function* () {
         const now = yield* DateTime.now;
         yield* settleRunBeforeStart({
           run,
@@ -1097,13 +1072,13 @@ export const layer: Layer.Layer<
           status: "cancelled",
           now,
           providerInstanceId: run.providerInstanceId,
-          itemProviderThreadId: currentProviderThread.id,
+          itemProviderThreadId: providerThread.id,
           providerThreadUpdate: {
-            ...currentProviderThread,
+            ...providerThread,
             status:
-              currentProviderThread.status === "error"
+              providerThread.status === "error"
                 ? "error"
-                : currentProviderThread.nativeThreadRef === null
+                : providerThread.nativeThreadRef === null
                   ? "not_loaded"
                   : "idle",
             updatedAt: now,
@@ -1115,7 +1090,7 @@ export const layer: Layer.Layer<
           checkTaggedIdleCompactionSuppressed,
         );
         if (decision.suppressed) {
-          yield* cancelSuppressedIdleCompaction(decision.currentProviderThread);
+          yield* cancelSuppressedIdleCompaction();
           return;
         }
       }
@@ -2551,7 +2526,7 @@ export const layer: Layer.Layer<
                 while (true) {
                   const decision = yield* checkTaggedIdleCompactionSuppressed(settings);
                   if (decision.suppressed) {
-                    yield* cancelSuppressedIdleCompaction(decision.currentProviderThread);
+                    yield* cancelSuppressedIdleCompaction();
                     return false;
                   }
                   const written = yield* eventSink.writeIfRunCurrent({

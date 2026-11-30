@@ -4,7 +4,6 @@ import {
   DEFAULT_SERVER_SETTINGS,
   EventId,
   MessageId,
-  type ContextPolicyBinding,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadProjection,
   type ThreadContextPolicy,
@@ -12,7 +11,6 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunId,
@@ -22,9 +20,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import type { ProviderAdapterV2SessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
@@ -35,7 +31,6 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as IdleCompactionService from "./IdleCompactionService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
 import { idleCompactionWindow, type IdleCompactionRecords } from "./IdleCompaction.ts";
 
@@ -476,119 +471,13 @@ describe("IdleCompactionService", () => {
       expectedReads: 1,
       expectedDispatches: 1,
     },
-    {
-      name: "verified live applied native threshold suppresses timer",
-      threadPolicy: {
-        mode: "threshold" as const,
-        at: { unit: "tokens" as const, value: 120_000 },
-      },
-      bindingResult: {
-        status: "applied" as const,
-        target: { mode: "threshold" as const, atTokens: 120_000 },
-      },
-      bindingLive: true,
-      expectedReads: 1,
-      expectedDispatches: 0,
-    },
-    {
-      name: "applied native threshold does not suppress when session is no longer live",
-      threadPolicy: {
-        mode: "threshold" as const,
-        at: { unit: "tokens" as const, value: 120_000 },
-      },
-      bindingResult: {
-        status: "applied" as const,
-        target: { mode: "threshold" as const, atTokens: 120_000 },
-      },
-      bindingLive: false,
-      expectedReads: 1,
-      expectedDispatches: 1,
-    },
-    {
-      name: "pending native threshold keeps legacy timer active",
-      threadPolicy: {
-        mode: "threshold" as const,
-        at: { unit: "tokens" as const, value: 120_000 },
-      },
-      bindingResult: { status: "pending" as const, reason: "safeSession" as const },
-      bindingLive: true,
-      expectedReads: 1,
-      expectedDispatches: 1,
-    },
-    {
-      name: "applied native threshold with mismatched observed window keeps legacy timer active",
-      threadPolicy: {
-        mode: "threshold" as const,
-        at: { unit: "tokens" as const, value: 120_000 },
-      },
-      bindingResult: {
-        status: "applied" as const,
-        target: { mode: "threshold" as const, atTokens: 120_000 },
-      },
-      observedWindowTokens: 400_000,
-      bindingLive: true,
-      expectedReads: 1,
-      expectedDispatches: 1,
-    },
-    {
-      name: "applied native threshold with missing observed window keeps legacy timer active",
-      threadPolicy: {
-        mode: "threshold" as const,
-        at: { unit: "tokens" as const, value: 120_000 },
-      },
-      bindingResult: {
-        status: "applied" as const,
-        target: { mode: "threshold" as const, atTokens: 120_000 },
-      },
-      observedWindowTokens: undefined,
-      bindingLive: true,
-      expectedReads: 1,
-      expectedDispatches: 1,
-    },
-    {
-      name: "applied native threshold stops suppressing immediately when the live SDK query is replaced under the same manager generation before invalidation persists",
-      threadPolicy: {
-        mode: "threshold" as const,
-        at: { unit: "tokens" as const, value: 120_000 },
-      },
-      bindingResult: {
-        status: "applied" as const,
-        target: { mode: "threshold" as const, atTokens: 120_000 },
-      },
-      bindingLive: true,
-      queryBindingReplaced: true,
-      expectedReads: 1,
-      expectedDispatches: 1,
-    },
   ])("$name", (scenario) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const base = records({ cacheExpiresInMs: 2 * MINUTE_MS });
       const revision = CommandId.make("cmd-policy-1");
-      const sessionId = ProviderSessionId.make("claude-session-1");
-      const generation = "gen-live-1";
-      const threadPolicy: ThreadContextPolicy | undefined =
-        "threadPolicy" in scenario ? scenario.threadPolicy : undefined;
-      const projectPolicy = "projectPolicy" in scenario ? scenario.projectPolicy : undefined;
-      const bindingResult: ContextPolicyBinding["result"] | undefined =
-        "bindingResult" in scenario ? scenario.bindingResult : undefined;
-      const observedWindowTokens =
-        "observedWindowTokens" in scenario ? scenario.observedWindowTokens : 200_000;
-      const binding: ContextPolicyBinding | undefined =
-        bindingResult === undefined
-          ? undefined
-          : {
-              key: { source: "thread", revision },
-              threadRevision: revision,
-              basis: { modelSelection, windowTokens: 200_000 },
-              attachment: {
-                providerSessionId: sessionId,
-                providerThreadId,
-                nativeThreadId: "native-1",
-                generation,
-              },
-              result: bindingResult,
-            };
+      const threadPolicy = scenario.threadPolicy;
+      const projectPolicy = scenario.projectPolicy;
       const data: OrchestrationV2ThreadProjection = {
         ...base,
         thread: {
@@ -597,29 +486,6 @@ describe("IdleCompactionService", () => {
             ? {}
             : { contextPolicy: threadPolicy, contextPolicyRevision: revision }),
         },
-        providerThreads: [
-          {
-            ...base.providerThreads[0]!,
-            providerSessionId: sessionId,
-            nativeThreadRef: {
-              driver: ProviderDriverKind.make("claudeAgent"),
-              nativeId: "native-1",
-              strength: "strong",
-            },
-            ...(binding === undefined ? {} : { contextPolicyBinding: binding }),
-          },
-        ],
-        providerTurns: [
-          {
-            ...base.providerTurns[0]!,
-            tokenUsage: {
-              ...base.providerTurns[0]!.tokenUsage!,
-              ...(observedWindowTokens === undefined
-                ? { maxTokens: undefined }
-                : { maxTokens: observedWindowTokens }),
-            },
-          },
-        ],
         attempts: [],
         nodes: [],
         subagents: [],
@@ -632,7 +498,6 @@ describe("IdleCompactionService", () => {
         updatedAt: at(),
       };
       let historyReads = 0;
-      let policyWindowReads = 0;
       let dispatches = 0;
       const done = yield* Deferred.make<void>();
       const tracer = Tracer.make({
@@ -665,10 +530,9 @@ describe("IdleCompactionService", () => {
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getThread: () => Effect.succeed(data.thread),
-          getThreadRecords: (_threadId, _fields, filter) =>
+          getThreadRecords: () =>
             Effect.sync(() => {
-              if (filter?.latestProviderTurnUsageOnly === "highestOrdinal") policyWindowReads++;
-              else historyReads++;
+              historyReads++;
               return data;
             }),
         }),
@@ -687,33 +551,6 @@ describe("IdleCompactionService", () => {
                   },
           }),
         }),
-        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-          peek: (id, gen, tid) =>
-            Effect.succeed(
-              "bindingLive" in scenario &&
-                scenario.bindingLive === true &&
-                id === sessionId &&
-                gen === generation &&
-                tid === threadId
-                ? Option.some({
-                    currentContextPolicyBinding: Effect.succeed(
-                      binding !== undefined &&
-                        !(
-                          "queryBindingReplaced" in scenario &&
-                          scenario.queryBindingReplaced === true
-                        )
-                        ? {
-                            binding,
-                            ...(observedWindowTokens === undefined
-                              ? {}
-                              : { windowTokens: binding.basis.windowTokens }),
-                          }
-                        : undefined,
-                    ),
-                  } as ProviderAdapterV2SessionRuntime)
-                : Option.none(),
-            ),
-        }),
       );
       yield* Effect.gen(function* () {
         const service = yield* IdleCompactionService.make;
@@ -721,7 +558,6 @@ describe("IdleCompactionService", () => {
         yield* Deferred.await(done);
       }).pipe(Effect.provide(dependencies), Effect.withTracer(tracer));
       expect(historyReads).toBe(scenario.expectedReads);
-      expect(policyWindowReads).toBe(bindingResult?.status === "applied" ? 1 : 0);
       expect(dispatches).toBe(scenario.expectedDispatches);
     }),
   );

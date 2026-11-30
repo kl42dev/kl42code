@@ -181,10 +181,7 @@ import {
   isDelegatedAppThread,
 } from "@t3tools/contracts";
 import { matchesContextPolicyAttachment } from "../ContextPolicyAttachment.ts";
-import {
-  resolveEffectiveContextPolicy,
-  suppressesClaudeLegacyIdleCompaction,
-} from "../EffectiveContextPolicy.ts";
+import { resolveEffectiveContextPolicy } from "../EffectiveContextPolicy.ts";
 
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import * as Arr from "effect/Array";
@@ -567,8 +564,6 @@ function previousClaudeThreshold(binding: ContextPolicyBinding | undefined) {
   }
   return binding?.previousApplied;
 }
-
-export { suppressesClaudeLegacyIdleCompaction };
 
 function claudeAutoCompactThreshold(autoCompactWindow: string, maxTokens: number | null) {
   const windowTokens = Number(autoCompactWindow);
@@ -5772,13 +5767,6 @@ interface ActiveClaudeSubagent {
   lastAssistantMessageId: string | null;
 }
 
-interface ClaudeResumeDialogOwner {
-  readonly appThread: OrchestrationV2AppThread;
-  readonly modelSelection: ModelSelection;
-  readonly providerThread: OrchestrationV2ProviderThread;
-  readonly contextPolicy?: ContextPolicySnapshot;
-}
-
 interface ClaudeLiveQueryContext {
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
   readonly nativeThreadId: string;
@@ -5790,7 +5778,7 @@ interface ClaudeLiveQueryContext {
   contextPolicyBinding?: ContextPolicyBinding;
   contextPolicyQualification?: ClaudeContextPolicyModelQualification;
   contextPolicyWindow?: { readonly model: string; readonly tokens: number };
-  dialogOwner: ClaudeResumeDialogOwner;
+  dialogOwner: OrchestrationV2AppThread;
   observedApiProvider?: string | undefined;
   selection: CompiledClaudeModelSelection;
   // The flag layer's env as this process last received it.
@@ -14015,20 +14003,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           callbackOptions,
         ) => runPromise(onElicitationEffect(request, callbackOptions));
 
-        const dialogOwnerForTurn = (
-          turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
-        ): ClaudeResumeDialogOwner => ({
-          appThread: turnInput.appThread,
-          modelSelection: turnInput.modelSelection,
-          providerThread: turnInput.providerThread,
-          ...(turnInput.contextPolicy === undefined
-            ? {}
-            : { contextPolicy: turnInput.contextPolicy }),
-        });
-
         const makeOnUserDialog =
           (
-            initialOwner: ClaudeResumeDialogOwner,
+            initialOwner: OrchestrationV2AppThread,
             getOpenedQuery: () => ClaudeLiveQueryContext | null,
           ): NonNullable<ClaudeQueryOptions["onUserDialog"]> =>
           (request, callbackOptions) =>
@@ -14050,60 +14027,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   const opened = getOpenedQuery();
                   const owner = opened?.dialogOwner ?? initialOwner;
                   const latestOwnerThread = yield* (
-                    input.readThreadContextPolicy?.(owner.appThread.id) ?? Effect.undefined
+                    input.readThreadContextPolicy?.(owner.id) ?? Effect.undefined
                   );
-                  if (latestOwnerThread === null || owner.appThread.deletedAt !== null) {
+                  if (latestOwnerThread === null || owner.deletedAt !== null) {
                     return { behavior: "cancelled" as const };
                   }
                   const effective = resolveEffectiveContextPolicy(
-                    latestOwnerThread ?? owner.appThread,
+                    latestOwnerThread ?? owner,
                     Option.isSome(currentSettings)
                       ? currentSettings.value
                       : { projectSettingsOverrides: {} },
                   );
-                  const currentLive =
-                    opened !== null &&
-                    (yield* Ref.get(queryContext)) === opened &&
-                    !opened.stopping &&
-                    opened.dialogOwner === owner
-                      ? opened
-                      : null;
-                  const liveBinding = currentLive?.contextPolicyBinding;
-                  const windowTokens =
-                    currentLive !== null &&
-                    currentLive.contextPolicyWindow?.model === currentLive.selection.apiModelId
-                      ? currentLive.contextPolicyWindow.tokens
-                      : owner.contextPolicy !== undefined &&
-                          modelSelectionsEqual(
-                            owner.contextPolicy.basis.modelSelection,
-                            owner.modelSelection,
-                          ) &&
-                          owner.contextPolicy.basis.windowTokens !== undefined
-                        ? owner.contextPolicy.basis.windowTokens
-                        : (claudeContextWindow(owner.modelSelection) ?? undefined);
-                  if (
-                    suppressesClaudeLegacyIdleCompaction({
-                      driver: CLAUDE_PROVIDER,
-                      desired: {
-                        ...effective,
-                        basis: {
-                          modelSelection: owner.modelSelection,
-                          ...(windowTokens === undefined ? {} : { windowTokens }),
-                        },
-                      },
-                      ...(liveBinding === undefined
-                        ? {}
-                        : {
-                            providerThread: {
-                              ...owner.providerThread,
-                              contextPolicyBinding: liveBinding,
-                            },
-                          }),
-                      ...(currentLive === null || input.continuationGeneration === undefined
-                        ? {}
-                        : { liveGeneration: input.continuationGeneration }),
-                    })
-                  ) {
+                  if (effective.policy?.mode === "off") {
                     return { behavior: "completed" as const, result: "continue" as const };
                   }
                 }
@@ -14614,7 +14549,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             !existing.stopping &&
             isClaudeProviderContinuationTurn(turnInput)
           ) {
-            existing.dialogOwner = dialogOwnerForTurn(turnInput);
+            existing.dialogOwner = turnInput.appThread;
             return existing;
           }
           const reuseLaunchSettings =
@@ -14673,7 +14608,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             live: ClaudeLiveQueryContext,
             plan: ClaudeContextPolicyPlan | undefined,
           ) {
-            live.dialogOwner = dialogOwnerForTurn(turnInput);
+            live.dialogOwner = turnInput.appThread;
             if (live.selection.queryIdentity !== initialSelection.queryIdentity) {
               yield* applySelectionLive(live, initialSelection);
             }
@@ -14803,7 +14738,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             pending: undefined,
             injected: undefined,
           };
-          const initialDialogOwner = dialogOwnerForTurn(turnInput);
+          const initialDialogOwner = turnInput.appThread;
           let openedQuery: ClaudeLiveQueryContext | null = null;
           const onUserDialog = makeOnUserDialog(initialDialogOwner, () => openedQuery);
           const queryOptions = makeClaudeQueryOptions({
@@ -16180,24 +16115,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           driver: CLAUDE_PROVIDER,
           providerSessionId: input.providerSessionId,
           providerSession: session,
-          currentContextPolicyBinding:
-            CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent
-              ? Ref.get(queryContext).pipe(
-                  Effect.map((live) => {
-                    if (live === null || live.stopping || live.contextPolicyBinding === undefined) {
-                      return undefined;
-                    }
-                    const windowTokens =
-                      live.contextPolicyWindow?.model === live.selection.apiModelId
-                        ? live.contextPolicyWindow.tokens
-                        : undefined;
-                    return {
-                      binding: live.contextPolicyBinding,
-                      ...(windowTokens === undefined ? {} : { windowTokens }),
-                    };
-                  }),
-                )
-              : Effect.undefined,
           getModelContextWindow: (selection) => claudeContextWindow(selection) ?? undefined,
           events: Stream.fromEffectRepeat(Queue.take(events)),
           backgroundTasksEndWithProcess: true,

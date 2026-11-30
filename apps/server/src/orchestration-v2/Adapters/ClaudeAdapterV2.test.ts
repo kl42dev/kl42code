@@ -38,7 +38,6 @@ import {
   ClaudeSettings,
   CommandId,
   type ContextPolicyBasis,
-  type ContextPolicyBinding,
   type ContextPolicySnapshot,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
@@ -5121,141 +5120,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }).pipe(Effect.provide(services)),
     );
 
-    it.effect("supplies an attachment-qualified decision for legacy idle compaction", () =>
-      Effect.gen(function* () {
-        const harness = yield* makeWakeHarnessWithOptions({
-          contextPolicyQualification: Effect.succeed(qualification),
-          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
-        });
-        const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
-        const desired = policy(1, fixed(100_000), basis);
-        yield* harness.runtime.startTurn(turn(harness, yield* DateTime.now, 1, desired));
-        yield* result(harness, 1);
-        const applied = binding(harness);
-        assert.isDefined(applied);
-        const matched = {
-          driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
-          desired,
-          providerThread: { ...harness.providerThread, contextPolicyBinding: applied! },
-          liveGeneration: "context-policy-fixture",
-        };
-        const inheritedKey = {
-          source: "project",
-          projectId: ProjectId.make("policy-project"),
-          revision: "project-policy",
-        } as const;
-        const suppressed = ClaudeAdapterV2.suppressesClaudeLegacyIdleCompaction;
-        assert.isFunction(suppressed);
-        assert.isTrue(suppressed(matched));
-        assert.isTrue(suppressed({ ...matched, desired: policy(1, share(5_000), basis) }));
-        const { liveGeneration: _liveGeneration, ...detached } = matched;
-        assert.isFalse(suppressed(detached));
-        const { windowTokens: _windowTokens, ...unknownWindow } = basis;
-        for (const differentPolicy of [
-          policy(1, fixed(120_000), basis),
-          policy(1, fixed(100_000), unknownWindow),
-          { ...desired, threadRevision: CommandId.make("superseded-policy-revision") },
-        ]) {
-          assert.isFalse(suppressed({ ...matched, desired: differentPolicy }));
-        }
-        assert.isFalse(
-          suppressed({
-            ...matched,
-            providerThread: {
-              ...matched.providerThread,
-              providerInstanceId: ProviderInstanceId.make("other-claude"),
-            },
-          }),
-        );
-        for (const status of ["error", "closed", "archived"] as const) {
-          assert.isFalse(
-            suppressed({
-              ...matched,
-              providerThread: { ...matched.providerThread, status },
-            }),
-          );
-        }
-        assert.isFalse(suppressed({ ...matched, driver: T3_INSTRUCTION_DRIVERS.omlx }));
-        assert.isFalse(suppressed({ ...matched, liveGeneration: "detached-generation" }));
-        assert.isFalse(suppressed({ ...matched, desired: policy(2, fixed(100_000), basis) }));
-        assert.isFalse(
-          suppressed({
-            ...matched,
-            desired: policy(1, fixed(100_000), { ...basis, windowTokens: 400_000 }),
-          }),
-        );
-        assert.isFalse(
-          suppressed({
-            ...matched,
-            desired: policy(1, fixed(100_000), {
-              ...basis,
-              modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
-            }),
-          }),
-        );
-        assert.isFalse(
-          suppressed({
-            ...matched,
-            providerThread: {
-              ...matched.providerThread,
-              nativeThreadRef: {
-                driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
-                nativeId: "superseded",
-                strength: "strong",
-              },
-            },
-          }),
-        );
-        const reasons = [
-          { status: "pending", reason: "safeSession" },
-          { status: "parked", reason: "providerDisabled" },
-          { status: "failed", reason: "bindingFailed" },
-        ] satisfies ReadonlyArray<ContextPolicyBinding["result"]>;
-        for (const result of reasons) {
-          assert.isFalse(
-            suppressed({
-              ...matched,
-              providerThread: {
-                ...matched.providerThread,
-                contextPolicyBinding: {
-                  ...applied!,
-                  result,
-                  previousApplied: {
-                    key: desired.key,
-                    basis,
-                    target: { mode: "threshold", atTokens: 100_000 },
-                  },
-                },
-              },
-            }),
-          );
-        }
-        const inherited = {
-          ...matched,
-          desired: { ...desired, key: inheritedKey },
-          providerThread: {
-            ...matched.providerThread,
-            contextPolicyBinding: { ...applied!, key: inheritedKey },
-          },
-        };
-        assert.isTrue(suppressed(inherited));
-        for (const key of [desired.key, inheritedKey]) {
-          assert.isTrue(
-            suppressed({
-              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
-              desired: { ...policy(2, { mode: "off" }, basis), key },
-            }),
-          );
-        }
-        assert.isFalse(
-          suppressed({ ...inherited, desired: policy(2, { mode: "providerDefaults" }, basis) }),
-        );
-        assert.isFalse(suppressed({ ...matched, desired: policy(2, undefined, basis) }));
-      }).pipe(Effect.provide(services)),
-    );
-
     it.effect(
-      "suppresses resume_return dialog fired during SDK open under explicit and inherited Off, not under default, opening threshold, or oMLX, and keeps manual compact available",
+      "suppresses resume_return dialog fired during SDK open under explicit and inherited Off, not under default or oMLX, and keeps manual compact available",
       () =>
         Effect.gen(function* () {
           const invokeResumeDialog = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions) =>
@@ -5269,7 +5135,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               ),
             );
           const now = yield* DateTime.now;
-          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
 
           // 1. Explicit thread Off during SDK open (no qualification table / parked native provider).
           let openDialogResult: unknown;
@@ -5402,34 +5267,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           );
           assert.deepEqual(defaultDialogResult, { behavior: "cancelled" });
 
-          // 4. Threshold while opening (not yet proved applied): legacy behavior stays during open.
-          let openingThresholdDialogResult: unknown;
-          const openingThresholdHarness = yield* makeWakeHarnessWithOptions({
-            contextPolicyQualification: Effect.succeed(qualification),
-            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
-            beforeOpen: (_index, queryOptions) =>
-              invokeResumeDialog(queryOptions).pipe(
-                Effect.tap((outcome) =>
-                  Effect.sync(() => {
-                    openingThresholdDialogResult = outcome;
-                  }),
-                ),
-                Effect.asVoid,
-              ),
-          });
-          const thresholdPolicy = policy(1, fixed(100_000), basis);
-          const thresholdTurn = turn(openingThresholdHarness, now, 1, thresholdPolicy);
-          yield* openingThresholdHarness.runtime.startTurn({
-            ...thresholdTurn,
-            appThread: {
-              ...thresholdTurn.appThread,
-              contextPolicy: fixed(100_000),
-              contextPolicyRevision: thresholdPolicy.threadRevision!,
-            },
-          });
-          assert.deepEqual(openingThresholdDialogResult, { behavior: "cancelled" });
-
-          // 5. oMLX driver with explicit Off: excluded from Claude legacy suppression.
+          // oMLX driver with explicit Off: excluded from Claude legacy suppression.
           let omlxDialogResult: unknown;
           let omlxPolicyReads = 0;
           const omlxHarness = yield* makeWakeHarnessWithOptions({
@@ -5623,153 +5461,52 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }),
     );
 
-    it.effect(
-      "suppresses resume_return for a current verified applied threshold binding and stops suppressing after query replacement",
-      () =>
-        Effect.gen(function* () {
-          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
-          let secondOpenDialogResult: unknown;
-          let secondOpenLiveBinding: unknown = "unset";
-          let readLiveBindingDuringSecondOpen: Effect.Effect<unknown> = Effect.succeed("unset");
-          const harness = yield* makeWakeHarnessWithOptions({
-            contextPolicyQualification: Effect.succeed(qualification),
-            readContextPolicy: (queryOptions) =>
-              Effect.succeed(
-                launchWindow(queryOptions) === "153000"
-                  ? enabled(model, 153_000, 120_000)
-                  : enabled(model, 133_000, 100_000),
-              ),
-            freshQueueOnReopen: true,
-            close: () => Effect.void,
-            beforeOpen: (index, queryOptions) =>
-              index === 1
-                ? readLiveBindingDuringSecondOpen.pipe(
-                    Effect.tap((live) =>
-                      Effect.sync(() => {
-                        secondOpenLiveBinding = live;
-                      }),
-                    ),
-                    Effect.andThen(
-                      Effect.promise(() =>
-                        queryOptions.onUserDialog!(
-                          {
-                            dialogKind: "resume_return",
-                            payload: { sessionAgeMinutes: 90, estimatedTokens: 250_000 },
-                          },
-                          { signal: new AbortController().signal, requestId: "dialog-reopen-q2" },
-                        ),
-                      ),
-                    ),
-                    Effect.tap((outcome) =>
-                      Effect.sync(() => {
-                        secondOpenDialogResult = outcome;
-                      }),
-                    ),
-                    Effect.asVoid,
-                  )
-                : Effect.void,
-          });
-          readLiveBindingDuringSecondOpen =
-            harness.runtime.currentContextPolicyBinding ?? Effect.succeed("missing-reader");
-          const now = yield* DateTime.now;
-          const firstPolicy = policy(1, fixed(100_000), basis);
-          const firstTurn = turn(harness, now, 1, firstPolicy);
-          yield* harness.runtime.startTurn({
-            ...firstTurn,
-            appThread: {
-              ...firstTurn.appThread,
-              contextPolicy: fixed(100_000),
-              contextPolicyRevision: firstPolicy.threadRevision!,
-            },
-          });
-          const q1Options = harness.openedQueries[0]!;
-          // Live runtime exposes the confirmed query binding once Q1 is installed, without
-          // inventing an observed runtime window before a result frame reports modelUsage.
-          assert.isDefined(harness.runtime.currentContextPolicyBinding);
-          const q1LiveBinding = yield* harness.runtime.currentContextPolicyBinding!;
-          assert.isUndefined(q1LiveBinding?.windowTokens);
-          assert.equal(q1LiveBinding?.binding.basis.windowTokens, 200_000);
-          assert.deepEqual(q1LiveBinding?.binding.result, {
-            status: "applied",
-            target: { mode: "threshold", atTokens: 100_000 },
-          });
-          // Current live Q1 has a verified applied threshold binding -> suppressed without prompting.
-          const q1Outcome = yield* Effect.race(
-            Effect.promise(() =>
-              q1Options.onUserDialog!(
-                {
-                  dialogKind: "resume_return",
-                  payload: { sessionAgeMinutes: 90, estimatedTokens: 250_000 },
-                },
-                { signal: new AbortController().signal, requestId: "dialog-q1-applied" },
-              ),
-            ),
-            Queue.take(harness.runtimeRequestReceipts).pipe(Effect.as("prompted" as const)),
-          );
-          assert.deepEqual(q1Outcome, { behavior: "completed", result: "continue" });
-          yield* result(harness, 1);
-
-          // Replace Q1 with Q2 for a new threshold: Q2 must not inherit Q1's binding while opening.
-          const secondPolicy = policy(2, fixed(120_000), basis);
-          const secondTurn = turn(harness, now, 2, secondPolicy);
-          yield* harness.runtime.startTurn({
-            ...secondTurn,
-            providerThread: { ...harness.providerThread, contextPolicyBinding: binding(harness)! },
-            appThread: {
-              ...secondTurn.appThread,
-              contextPolicy: fixed(120_000),
-              contextPolicyRevision: secondPolicy.threadRevision!,
-            },
-          });
-          assert.isUndefined(secondOpenLiveBinding);
-          assert.deepEqual(secondOpenDialogResult, { behavior: "cancelled" });
-          const q2LiveBinding = yield* harness.runtime.currentContextPolicyBinding!;
-          assert.isUndefined(q2LiveBinding?.windowTokens);
-          assert.equal(q2LiveBinding?.binding.basis.windowTokens, 200_000);
-          assert.deepEqual(q2LiveBinding?.binding.result, {
-            status: "applied",
-            target: { mode: "threshold", atTokens: 120_000 },
-          });
-
-          // Stale Q1 callback after replacement must NOT suppress -> falls through to ask user.
-          const staleQ1Dialog = yield* Effect.promise(() =>
-            q1Options.onUserDialog!(
-              {
-                dialogKind: "resume_return",
-                payload: { sessionAgeMinutes: 90, estimatedTokens: 250_000 },
-              },
-              { signal: new AbortController().signal, requestId: "dialog-q1-stale" },
-            ),
-          ).pipe(Effect.forkScoped);
-          const staleRequest = yield* Queue.take(harness.runtimeRequestReceipts);
-          yield* harness.runtime.respondToRuntimeRequest({
-            requestId: staleRequest.runtimeRequest.id,
-            answers: {
-              [formatClaudeResumeCompactionQuestion({ ageMinutes: 90, estimatedTokens: 250_000 })]:
-                "Compact and continue",
-            },
-          });
-          assert.deepEqual(yield* Fiber.join(staleQ1Dialog), {
-            behavior: "completed",
-            result: "compact",
-          });
-
-          // Current Q2 now has its own verified applied threshold -> suppressed without prompting.
-          const q2Options = harness.openedQueries[1]!;
-          const q2Outcome = yield* Effect.race(
-            Effect.promise(() =>
-              q2Options.onUserDialog!(
-                {
-                  dialogKind: "resume_return",
-                  payload: { sessionAgeMinutes: 90, estimatedTokens: 250_000 },
-                },
-                { signal: new AbortController().signal, requestId: "dialog-q2-applied" },
-              ),
-            ),
-            Queue.take(harness.runtimeRequestReceipts).pipe(Effect.as("prompted" as const)),
-          );
-          assert.deepEqual(q2Outcome, { behavior: "completed", result: "continue" });
-        }).pipe(Effect.provide(services)),
+    it.effect("keeps the legacy resume dialog with a saved Claude threshold", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+        });
+        const threshold = fixed(100_000);
+        const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+        const desired = policy(1, threshold, basis);
+        const input = turn(harness, yield* DateTime.now, 1, desired);
+        yield* harness.runtime.startTurn({
+          ...input,
+          appThread: {
+            ...input.appThread,
+            contextPolicy: threshold,
+            contextPolicyRevision: desired.threadRevision!,
+          },
+        });
+        const request = { sessionAgeMinutes: 90, estimatedTokens: 250_000 };
+        const dialog = yield* Effect.promise(() =>
+          harness.openedQueries[0]!.onUserDialog!(
+            { dialogKind: "resume_return", payload: request },
+            { signal: new AbortController().signal, requestId: "dialog-with-threshold" },
+          ),
+        ).pipe(Effect.forkScoped);
+        const offered = yield* Effect.race(
+          Fiber.join(dialog).pipe(
+            Effect.map((outcome) => ({ kind: "answered" as const, outcome })),
+          ),
+          Queue.take(harness.runtimeRequestReceipts).pipe(
+            Effect.map((receipt) => ({ kind: "prompted" as const, receipt })),
+          ),
+        );
+        if (offered.kind === "answered") {
+          assert.fail(`Expected the resume prompt, received ${JSON.stringify(offered.outcome)}`);
+          return;
+        }
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: offered.receipt.runtimeRequest.id,
+          answers: {
+            [formatClaudeResumeCompactionQuestion({ ageMinutes: 90, estimatedTokens: 250_000 })]:
+              "Compact and continue",
+          },
+        });
+        assert.deepEqual(yield* Fiber.join(dialog), { behavior: "completed", result: "compact" });
+      }).pipe(Effect.provide(services)),
     );
 
     it.effect(

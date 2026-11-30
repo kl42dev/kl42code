@@ -338,7 +338,7 @@ describe("compactBeforeSendTokens", () => {
       expected: 293_611,
     },
     {
-      name: "keeps client return compaction active for an applied thread threshold (server proves live generation)",
+      name: "keeps client return compaction active for an applied thread threshold",
       effectiveContextPolicy: {
         key: { source: "thread", revision: CommandId.make("cmd-1") } as ContextPolicyEffectiveKey,
         policy: { mode: "threshold" as const, at: { unit: "tokens" as const, value: 160_000 } },
@@ -350,7 +350,7 @@ describe("compactBeforeSendTokens", () => {
       expected: 293_611,
     },
     {
-      name: "keeps client return compaction active for an applied inherited project threshold (server proves live generation)",
+      name: "keeps client return compaction active for an applied inherited project threshold",
       effectiveContextPolicy: {
         key: {
           source: "project",

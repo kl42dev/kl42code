@@ -10,8 +10,6 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   ThreadId,
-  type ContextPolicyBinding,
-  type ContextPolicyCapability,
   type ModelSelection,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2IdleCompaction,
@@ -68,7 +66,6 @@ interface RecordedCall {
 const withClaudeHarness = <A, E, R>(
   name: string,
   options: {
-    readonly threadContextPolicy?: ContextPolicyCapability;
     readonly onOpenSession?: (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) => Effect.Effect<void>;
@@ -80,7 +77,6 @@ const withClaudeHarness = <A, E, R>(
     readonly counts: () => { readonly getSettings: number; readonly withSettingsSnapshot: number };
     readonly resetCounts: () => void;
     readonly calls: ReadonlyArray<RecordedCall>;
-    readonly liveGenerations: () => ReadonlyMap<string, string>;
     readonly createThread: (
       threadId: ThreadId,
       selection?: ModelSelection,
@@ -89,14 +85,6 @@ const withClaudeHarness = <A, E, R>(
       threadId: ThreadId,
       driver?: ProviderDriverKind,
     ) => Effect.Effect<void, never, Scope.Scope>;
-    readonly emitThreadBinding: (
-      threadId: ThreadId,
-      binding: ContextPolicyBinding,
-    ) => Effect.Effect<void, never>;
-    readonly setLiveQueryBinding: (
-      providerSessionId: string,
-      state: { readonly binding: ContextPolicyBinding; readonly windowTokens?: number } | undefined,
-    ) => void;
     readonly watch: (
       predicate: (event: OrchestrationV2DomainEvent) => boolean,
     ) => Effect.Effect<Fiber.Fiber<void, Orchestrator.OrchestratorV2Error>, never, Scope.Scope>;
@@ -109,11 +97,6 @@ const withClaudeHarness = <A, E, R>(
       const claudeEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
       const omlxEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
       const calls: RecordedCall[] = [];
-      const liveGenerations = new Map<string, string>();
-      const liveQueryBindings = new Map<
-        string,
-        { readonly binding: ContextPolicyBinding; readonly windowTokens?: number }
-      >();
       let getSettingsCount = 0;
       let withSettingsSnapshotCount = 0;
 
@@ -121,22 +104,15 @@ const withClaudeHarness = <A, E, R>(
         instanceId: ProviderInstanceId,
         driver: ProviderDriverKind,
         events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>,
-        threadContextPolicy?: ContextPolicyCapability,
       ): ProviderAdapter.ProviderAdapterV2["Service"] => ({
         instanceId,
         driver,
         getCapabilities: () => Effect.succeed(claudeCapabilities),
-        ...(threadContextPolicy === undefined
-          ? {}
-          : { threadContextPolicy: Effect.succeed(threadContextPolicy) }),
         planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
         openSession: (input) =>
           Effect.gen(function* () {
             if (driver === claudeDriver && options.onOpenSession !== undefined) {
               yield* options.onOpenSession(input);
-            }
-            if (input.continuationGeneration !== undefined) {
-              liveGenerations.set(String(input.providerSessionId), input.continuationGeneration);
             }
             const now = yield* DateTime.now;
             const providerThreadFor = (threadId: ThreadId) => ({
@@ -196,12 +172,6 @@ const withClaudeHarness = <A, E, R>(
               instanceId,
               driver,
               providerSessionId: input.providerSessionId,
-              ...(input.continuationGeneration === undefined
-                ? {}
-                : { contextPolicyGeneration: input.continuationGeneration }),
-              currentContextPolicyBinding: Effect.sync(() =>
-                liveQueryBindings.get(String(input.providerSessionId)),
-              ),
               providerSession: {
                 id: input.providerSessionId,
                 driver,
@@ -266,14 +236,13 @@ const withClaudeHarness = <A, E, R>(
       );
 
       const registryLayer = ProviderAdapterRegistry.layerFromAdapters([
-        makeAdapter(claudeInstanceId, claudeDriver, claudeEvents, options.threadContextPolicy),
+        makeAdapter(claudeInstanceId, claudeDriver, claudeEvents),
         makeAdapter(omlxInstanceId, omlxDriver, omlxEvents),
       ]);
 
       return yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const eventSink = yield* EventSink.EventSinkV2;
         const settings = (yield* Ref.get(baseSettingsRef))!;
 
         const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
@@ -346,29 +315,6 @@ const withClaudeHarness = <A, E, R>(
             yield* worker.drain();
           }).pipe(Effect.orDie);
 
-        const emitThreadBinding = (threadId: ThreadId, binding: ContextPolicyBinding) =>
-          Effect.gen(function* () {
-            const projection = yield* orchestrator.getThreadProjection(threadId);
-            const pt = projection.providerThreads.find(
-              (candidate) => candidate.id === projection.thread.activeProviderThreadId,
-            )!;
-            yield* eventSink.write({
-              events: [
-                {
-                  id: EventId.make(
-                    `binding:${threadId}:${binding.key.source}:${binding.attachment.generation}`,
-                  ),
-                  type: "provider-thread.updated",
-                  threadId,
-                  driver: claudeDriver,
-                  providerInstanceId: claudeInstanceId,
-                  occurredAt: yield* DateTime.now,
-                  payload: { ...pt, contextPolicyBinding: binding, updatedAt: yield* DateTime.now },
-                },
-              ],
-            });
-          }).pipe(Effect.orDie);
-
         const createThread = (threadId: ThreadId, selection: ModelSelection = claudeSelection) =>
           orchestrator.dispatch({
             type: "thread.create",
@@ -398,14 +344,8 @@ const withClaudeHarness = <A, E, R>(
             withSettingsSnapshotCount = 0;
           },
           calls,
-          liveGenerations: () => liveGenerations,
           createThread,
           completeLatestTurn,
-          emitThreadBinding,
-          setLiveQueryBinding: (providerSessionId, state) => {
-            if (state === undefined) liveQueryBindings.delete(providerSessionId);
-            else liveQueryBindings.set(providerSessionId, state);
-          },
           watch,
         });
       }).pipe(
@@ -802,100 +742,31 @@ describe("Claude legacy idle compaction suppression", () => {
       }),
   );
 
-  it.effect(
-    "suppresses tagged onReturn for a verified live applied native threshold, stops suppressing after detach, and excludes oMLX",
-    () =>
-      withClaudeHarness(
-        "applied-threshold-and-omlx",
-        {
-          threadContextPolicy: {
-            mode: "native",
-            thresholds: 1,
-            canDisableRoutine: false,
-            scope: "process",
-            applies: "nextSession",
-            limits: { minTokens: 67_000, maxTokens: 967_000, windowReserveTokens: 33_000 },
-          },
-        },
-        (harness) =>
-          Effect.gen(function* () {
-            const orchestrator = yield* Orchestrator.OrchestratorV2;
-            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-            const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
-            const threadId = ThreadId.make("threshold-thread");
-            yield* harness.createThread(threadId);
-            yield* dispatchPrompt(threadId, "init", "Initial", {
-              dispatchMode: "start_immediately",
-            });
-            yield* worker.drain();
-            yield* harness.completeLatestTurn(threadId);
-
-            // Save project threshold and attach a verified live applied binding matching the live session.
-            const saved = yield* harness.settings.updateSettings({
-              projectContextDefaults: {
-                [harness.projectId]: {
-                  contextPolicy: {
-                    mode: "threshold",
-                    at: { unit: "tokens", value: 100_000 },
-                  },
-                },
-              },
-            });
-            const projRevision =
-              saved.projectSettingsOverrides[harness.projectId]!.contextPolicyRevision!;
-            const pt = (yield* orchestrator.getThreadProjection(threadId)).providerThreads[0]!;
-            const generation = harness.liveGenerations().get(String(pt.providerSessionId!))!;
-            const appliedThresholdBinding: ContextPolicyBinding = {
-              key: { source: "project", projectId: harness.projectId, revision: projRevision },
-              basis: { modelSelection: claudeSelection, windowTokens: 200_000 },
-              attachment: {
-                providerSessionId: pt.providerSessionId!,
-                providerThreadId: pt.id,
-                nativeThreadId: pt.nativeThreadRef!.nativeId!,
-                generation,
-              },
-              result: { status: "applied", target: { mode: "threshold", atTokens: 100_000 } },
-            };
-            yield* harness.emitThreadBinding(threadId, appliedThresholdBinding);
-            harness.setLiveQueryBinding(String(pt.providerSessionId!), {
-              binding: appliedThresholdBinding,
-              windowTokens: 200_000,
-            });
-
-            // Live applied threshold suppresses tagged onReturn.
-            yield* dispatchTaggedCompact(threadId, "threshold-live-compact", "onReturn");
-            yield* worker.drain();
-            assert.equal(harness.calls.filter((c) => c.kind === "compactThread").length, 0);
-
-            // Closing the session invalidates liveness: tagged onReturn is no longer suppressed.
-            yield* sessions.close(pt.providerSessionId!);
-            yield* dispatchTaggedCompact(threadId, "threshold-detached-compact", "onReturn");
-            yield* worker.drain();
-            assert.equal(harness.calls.filter((c) => c.kind === "compactThread").length, 1);
-
-            // oMLX thread under project Off: excluded from Claude legacy idle suppression.
-            yield* harness.settings.updateSettings({
-              projectContextDefaults: { [harness.projectId]: { contextPolicy: { mode: "off" } } },
-            });
-            const omlxThreadId = ThreadId.make("omlx-thread");
-            yield* harness.createThread(omlxThreadId, omlxSelection);
-            yield* dispatchPrompt(omlxThreadId, "omlx-seed", "Hello oMLX", {
-              dispatchMode: "start_immediately",
-              modelSelection: omlxSelection,
-            });
-            yield* worker.drain();
-            yield* harness.completeLatestTurn(omlxThreadId, omlxDriver);
-            yield* dispatchTaggedCompact(omlxThreadId, "omlx-compact", "onReturn", {
-              modelSelection: omlxSelection,
-            });
-            yield* worker.drain();
-            assert.equal(
-              harness.calls.filter((c) => c.driver === omlxDriver && c.kind === "compactThread")
-                .length,
-              1,
-            );
-          }),
-      ),
+  it.effect("keeps tagged return compaction on oMLX under Off", () =>
+    withClaudeHarness("omlx-under-off", {}, (harness) =>
+      Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        yield* harness.settings.updateSettings({
+          projectContextDefaults: { [harness.projectId]: { contextPolicy: { mode: "off" } } },
+        });
+        const omlxThreadId = ThreadId.make("omlx-thread");
+        yield* harness.createThread(omlxThreadId, omlxSelection);
+        yield* dispatchPrompt(omlxThreadId, "omlx-seed", "Hello oMLX", {
+          dispatchMode: "start_immediately",
+          modelSelection: omlxSelection,
+        });
+        yield* worker.drain();
+        yield* harness.completeLatestTurn(omlxThreadId, omlxDriver);
+        yield* dispatchTaggedCompact(omlxThreadId, "omlx-compact", "onReturn", {
+          modelSelection: omlxSelection,
+        });
+        yield* worker.drain();
+        assert.equal(
+          harness.calls.filter((c) => c.driver === omlxDriver && c.kind === "compactThread").length,
+          1,
+        );
+      }),
+    ),
   );
 
   it.effect(
@@ -1179,17 +1050,9 @@ describe("Claude legacy idle compaction suppression", () => {
           cause: "Injected tagged admission projection read failure",
         });
         const getThread = store.getThread;
-        const getThreadRecords = store.getThreadRecords;
         using _threadRead = vi
           .spyOn(store, "getThread")
           .mockImplementation((id) => (id === threadId ? Effect.fail(readError) : getThread(id)));
-        using _recordRead = vi
-          .spyOn(store, "getThreadRecords")
-          .mockImplementation((id, fields, filter) =>
-            id === threadId && filter?.latestProviderTurnUsageOnly === "highestOrdinal"
-              ? Effect.fail(readError)
-              : getThreadRecords(id, fields, filter),
-          );
         yield* worker.drain();
         assert.deepEqual(
           harness.calls.map(({ kind }) => kind),
@@ -1434,8 +1297,7 @@ describe("Claude legacy idle compaction suppression", () => {
               if (
                 preview === "failed" &&
                 id === threadId &&
-                fields.length === 1 &&
-                fields[0] === "providerThreads" &&
+                fields.length === 0 &&
                 rejectedPreviewReads === 0
               ) {
                 rejectedPreviewReads++;
@@ -1477,125 +1339,6 @@ describe("Claude legacy idle compaction suppression", () => {
           assert.isUndefined(
             after.messages.find((message) => message.id === MessageId.make("msg:p2-1-new-tag")),
           );
-        }),
-      ),
-  );
-
-  it.effect(
-    "does not suppress tagged compaction when a newer observed turn window contradicts the applied binding, when window evidence is missing, or when the live SDK query is replaced under the same manager generation",
-    () =>
-      withClaudeHarness("p2-2-threshold-window-and-query", {}, (harness) =>
-        Effect.gen(function* () {
-          const orchestrator = yield* Orchestrator.OrchestratorV2;
-          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-          const eventSink = yield* EventSink.EventSinkV2;
-          const threadId = ThreadId.make("p2-2-threshold-thread");
-          yield* harness.createThread(threadId);
-          yield* dispatchPrompt(threadId, "p2-2-seed", "Seed", {
-            dispatchMode: "start_immediately",
-          });
-          yield* worker.drain();
-          yield* harness.completeLatestTurn(threadId);
-          const saved = yield* harness.settings.updateSettings({
-            projectContextDefaults: {
-              [harness.projectId]: {
-                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
-              },
-            },
-          });
-          const before = yield* orchestrator.getThreadProjection(threadId);
-          const pt = before.providerThreads[0]!;
-          const firstTurn = before.providerTurns[0]!;
-          const revision =
-            saved.projectSettingsOverrides[harness.projectId]!.contextPolicyRevision!;
-          const appliedBinding: ContextPolicyBinding = {
-            key: { source: "project", projectId: harness.projectId, revision },
-            basis: { modelSelection: claudeSelection, windowTokens: 200_000 },
-            attachment: {
-              providerSessionId: pt.providerSessionId!,
-              providerThreadId: pt.id,
-              nativeThreadId: pt.nativeThreadRef!.nativeId!,
-              generation: harness.liveGenerations().get(String(pt.providerSessionId!))!,
-            },
-            result: { status: "applied", target: { mode: "threshold", atTokens: 100_000 } },
-          };
-          yield* harness.emitThreadBinding(threadId, appliedBinding);
-
-          // Case 1: Missing current window evidence (no live query window, no contextUsage, no turn maxTokens)
-          // must not self-fulfill from binding.basis.windowTokens.
-          harness.setLiveQueryBinding(String(pt.providerSessionId!), { binding: appliedBinding });
-          yield* dispatchTaggedCompact(threadId, "p2-2-missing-window", "onReturn");
-          yield* worker.drain();
-          assert.equal(harness.calls.filter((c) => c.kind === "compactThread").length, 1);
-          yield* harness.completeLatestTurn(threadId);
-
-          // Case 2: Matching 200K live query window suppresses while the live SDK query owns the binding,
-          // then stops suppressing immediately when that query is replaced under the SAME manager
-          // generation while the old projected binding is still in SQLite (invalidation delayed).
-          harness.setLiveQueryBinding(String(pt.providerSessionId!), {
-            binding: appliedBinding,
-            windowTokens: 200_000,
-          });
-          yield* dispatchTaggedCompact(threadId, "p2-2-matching-live", "onReturn");
-          yield* worker.drain();
-          assert.equal(harness.calls.filter((c) => c.kind === "compactThread").length, 1);
-
-          harness.setLiveQueryBinding(String(pt.providerSessionId!), undefined);
-          yield* dispatchTaggedCompact(threadId, "p2-2-replaced-query", "onReturn");
-          yield* worker.drain();
-          assert.equal(harness.calls.filter((c) => c.kind === "compactThread").length, 2);
-          yield* harness.completeLatestTurn(threadId);
-
-          // Case 3: Live query reports 200K, but a newer provider-turn observation reports a 1M window
-          // (providerThread.contextUsage still unset) -> disagreement keeps legacy compaction active.
-          harness.setLiveQueryBinding(String(pt.providerSessionId!), {
-            binding: appliedBinding,
-            windowTokens: 200_000,
-          });
-          const now = yield* DateTime.now;
-          const latestTurn = (yield* orchestrator.getThreadProjection(
-            threadId,
-          )).providerTurns.toSorted((a, b) => b.ordinal - a.ordinal)[0]!;
-          assert.isAbove(latestTurn.ordinal, firstTurn.ordinal);
-          yield* eventSink.write({
-            events: [
-              {
-                type: "provider-turn.updated",
-                id: EventId.make("p2-2-older-window-fact"),
-                threadId,
-                providerInstanceId: claudeInstanceId,
-                occurredAt: now,
-                payload: {
-                  ...firstTurn,
-                  tokenUsage: {
-                    usedTokens: 150_000,
-                    maxTokens: 200_000,
-                    updatedAt: DateTime.formatIso(now),
-                  },
-                },
-              },
-              {
-                type: "provider-turn.updated",
-                id: EventId.make("p2-2-newer-window-fact"),
-                threadId,
-                providerInstanceId: claudeInstanceId,
-                occurredAt: now,
-                payload: {
-                  ...latestTurn,
-                  tokenUsage: {
-                    usedTokens: 250_000,
-                    maxTokens: 1_000_000,
-                    updatedAt: DateTime.formatIso(now),
-                  },
-                },
-              },
-            ],
-          });
-          const beforeNewer = yield* orchestrator.getThreadProjection(threadId);
-          assert.isNull(beforeNewer.providerThreads[0]?.contextUsage);
-          yield* dispatchTaggedCompact(threadId, "p2-2-newer-window", "onReturn");
-          yield* worker.drain();
-          assert.equal(harness.calls.filter((c) => c.kind === "compactThread").length, 3);
         }),
       ),
   );
