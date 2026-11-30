@@ -641,6 +641,7 @@ export class ThreadTasksError extends Schema.TaggedError<ThreadTasksError>()("Th
     "unsupported",
     "incompatible",
     "thread_not_found",
+    "conflict",
     "request_conflict",
     "receipt_not_found",
   ]),

@@ -219,6 +219,7 @@ import {
 import {
   EventSinkV2,
   EventSinkV2Error,
+  EventSinkWriteError,
   type EventSinkV2Shape,
   type ProviderHostQueueResume,
   type ThreadTaskPendingStartCancellation,
@@ -424,6 +425,8 @@ export class OrchestratorProviderSelectionBusyError extends Schema.TaggedError<O
 }
 
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
+const isEventSinkWriteError = Schema.is(EventSinkWriteError);
+const isThreadTasksError = Schema.is(ThreadTasksError);
 
 /** The ceiling refusal under however many dispatch errors wrapped it on the way out. */
 function runtimePolicyCeilingCause(error: unknown) {
@@ -17114,7 +17117,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               effects: [],
               writeComposerStop,
             })
-            .pipe(Effect.mapError(failed));
+            .pipe(
+              Effect.mapError((error) =>
+                isEventSinkWriteError(error) && isThreadTasksError(error.cause)
+                  ? error.cause
+                  : failed(error),
+              ),
+            );
           return yield* replay(result.receipt);
         }),
       );

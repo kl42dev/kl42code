@@ -74,6 +74,7 @@ import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import {
   ThreadTaskStopStore,
+  composerStopDigest,
   composerStopOperationId,
 } from "../orchestration-v2/ThreadTaskStopStore.ts";
 import * as ComposerWorker from "../orchestration-v2/RemoteComposerStopWorker.ts";
@@ -1810,7 +1811,8 @@ const serveComposerLoopback = Effect.fn("ComposerStopTest.serveLoopback")(functi
 const senderFixture = Effect.fn("ComposerStopTest.sender")(function* (
   wrapFetch?: (nativeFetch: typeof fetch) => typeof fetch,
 ) {
-  const db = Layer.fresh(Sqlite.layerMemory);
+  const dbContext = yield* Layer.build(Layer.fresh(Sqlite.layerMemory));
+  const db = Layer.succeedContext(dbContext);
   const settings = ServerSettings.layerTest({ linkedEnvironmentsEnabled: true }).pipe(Layer.orDie);
   const fetchLayer =
     wrapFetch === undefined
@@ -1848,9 +1850,10 @@ const senderFixture = Effect.fn("ComposerStopTest.sender")(function* (
           streamChanges: Stream.empty,
         }),
       ),
+      Layer.fresh, // The sender and receiver share service layer definitions.
     ),
   );
-  const dbClient = Context.get(runtime, SqlClient.SqlClient);
+  const dbClient = Context.get(dbContext, SqlClient.SqlClient);
   const secrets = Context.get(runtime, ServerSecretStore.ServerSecretStore);
   const auth = Context.get(runtime, AuthSessions.AuthSessionRepository);
   const orchestrator = Context.get(runtime, Orchestrator.OrchestratorV2);
@@ -1969,6 +1972,7 @@ const senderFixture = Effect.fn("ComposerStopTest.sender")(function* (
     parent,
     service,
     store,
+    sink,
     orchestrator,
     auth,
     dbClient,
@@ -1983,6 +1987,60 @@ const guarded = (suffix: string) => ({
   type: "thread.stop" as const,
   remoteStopMode: "guarded" as const,
 });
+
+it.effect.each(["pending", "finished"] as const)(
+  "rejects a second session's command id reuse when the remote child is %s",
+  (state) =>
+    Effect.gen(function* () {
+      const s = yield* senderFixture();
+      yield* s.link(destinationId, "http://127.0.0.1:1", "fixture-token");
+      yield* s.parent([
+        { threadId: ThreadId.make("remote-child"), runId: RunId.make("remote-run") },
+      ]);
+      const first = yield* s.session("first");
+      const second = yield* s.session("second");
+      const input = guarded("shared");
+      const operationId = composerStopOperationId(
+        parentEnvironmentId,
+        parentThreadId,
+        input.commandId,
+      );
+      const receipt = yield* s.service.dispatch(input, first);
+      const readReceipt = (owner: typeof first) => {
+        const key = composerStopDigest([operationId, owner.sessionId]);
+        return s.dbClient`
+          SELECT command_id FROM orchestration_command_receipts
+          WHERE command_id = ${`command:remote-composer-stop:${key}`}
+        `;
+      };
+      assert.lengthOf(yield* readReceipt(first), 1);
+      const prior = Option.getOrThrow(yield* s.store.getOperation(operationId));
+      assert.lengthOf(prior.targets, 1);
+      if (state === "finished") {
+        const [task] = (yield* s.orchestrator.getThreadProjection(parentThreadId)).subagents;
+        assert(task);
+        const now = yield* DateTime.now;
+        yield* s.sink.write({
+          events: [
+            {
+              type: "subagent.updated",
+              id: EventId.make("event:remote-child-finished"),
+              threadId: parentThreadId,
+              occurredAt: now,
+              payload: { ...task, status: "completed", result: "Done", completedAt: now },
+            },
+          ],
+        });
+      }
+
+      const result = yield* s.service.dispatch(input, second).pipe(Effect.result);
+      if (result._tag === "Success") return assert.fail("A colliding command was accepted");
+      assert.deepInclude(result.failure, { _tag: "ThreadTasksError", reason: "conflict" });
+      assert.isEmpty(yield* readReceipt(second));
+      assert.deepEqual(Option.getOrThrow(yield* s.store.getOperation(operationId)), prior);
+      assert.deepEqual(yield* s.service.dispatch(input, first), receipt);
+    }).pipe(Effect.provide(fixtureLayer())),
+);
 
 it.effect("guards two remote children over loopback and settles each owner's subscription", () =>
   Effect.gen(function* () {

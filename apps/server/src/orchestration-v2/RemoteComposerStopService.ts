@@ -59,6 +59,7 @@ export class RemoteComposerStopService extends Context.Service<
 >()("t3/orchestration-v2/RemoteComposerStopService") {}
 
 const encodePayload = Schema.encodeEffect(Schema.fromJsonString(ComposerStopTargetPayload));
+const isThreadTasksError = Schema.is(ThreadTasksError);
 
 const unavailable = () => new ThreadTasksError({ reason: "unavailable" });
 
@@ -181,7 +182,6 @@ const make = Effect.gen(function* () {
           return Effect.gen(function* () {
             if (!worker.canIssue() || (yield* live) === null || !worker.parentModesAllowed(parent))
               return yield* unavailable();
-            if (targets.length === 0) return;
             const deadlineNanos = String(
               clock.monotonicTimeNanosUnsafe() +
                 BigInt(REMOTE_COMPOSER_STOP_BUDGET_MS) * 1_000_000n,
@@ -208,7 +208,7 @@ const make = Effect.gen(function* () {
           });
         }),
       })
-      .pipe(Effect.mapError(unavailable));
+      .pipe(Effect.mapError((error) => (isThreadTasksError(error) ? error : unavailable())));
   });
 
   const subscribe: RemoteComposerStopService["Service"]["subscribe"] = (

@@ -1370,8 +1370,20 @@ export class ThreadTaskStopStore extends Context.Service<
           insertComposerOperationInTransaction: Effect.fn(
             "ThreadTaskStopStore.insertComposerOperation",
           )(function* (input) {
-            const result = yield* insertOperationInTransaction(input);
-            if (result.kind !== "inserted") return;
+            const result =
+              input.targets.length === 0 ? undefined : yield* insertOperationInTransaction(input);
+            if (result?.kind !== "inserted") {
+              const existing =
+                result?.operation ??
+                Option.getOrUndefined(yield* loadOperationWithTargets(input.operationId))
+                  ?.operation;
+              if (
+                existing !== undefined &&
+                existing.canonicalRequestDigest !== input.canonicalRequestDigest
+              )
+                return yield* new ThreadTasksError({ reason: "conflict" });
+              return;
+            }
             const cutoff = DateTime.formatIso(
               DateTime.subtractDuration(
                 result.operation.requestedAt,
