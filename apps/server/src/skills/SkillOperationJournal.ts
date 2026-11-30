@@ -400,7 +400,7 @@ const make = Effect.gen(function* () {
       return yield* new SkillOperationJournalRefused({ reason: "undo-capacity" });
     }
     const now = yield* Clock.currentTimeMillis;
-    const admission = yield* NodeSqlite.readOnly(checkReservation(input, now, reservedBytes));
+    const admission = yield* snapshot(checkReservation(input, now, reservedBytes));
     if (admission.kind === "existing") return admission;
 
     const opId = SkillOperationId.make(NodeCrypto.randomBytes(16).toString("hex"));

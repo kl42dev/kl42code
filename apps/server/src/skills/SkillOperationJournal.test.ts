@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
@@ -47,6 +48,7 @@ const input = (request = "request", target = "/private/target", session = "sessi
 const fixture = Effect.fn("SkillOperationJournal.testFixture")(function* (
   writerWorker = false,
   synchronous: "FULL" | "NORMAL" = "FULL",
+  readerWorker = false,
 ) {
   const { stateDir, dbPath } = yield* ServerConfig.ServerConfig;
   const path = yield* Path.Path;
@@ -60,7 +62,9 @@ const fixture = Effect.fn("SkillOperationJournal.testFixture")(function* (
         ? sql`PRAGMA synchronous = FULL`
         : sql`PRAGMA synchronous = NORMAL`;
     }),
-  ).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath, writerWorker })));
+  ).pipe(
+    Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath, writerWorker, readerWorker })),
+  );
   yield* Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`PRAGMA journal_mode = WAL`;
@@ -870,6 +874,81 @@ it.effect.each(["staging", "writer permit"] as const)(
           assert.equal((yield* journal.reserve(input("retry"))).kind, "reserved");
         }),
         fileSystem,
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect.each(["request replay", "quota"] as const)(
+  "keeps one admission snapshot across history eviction for %s",
+  (scenario) =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture(false, "FULL", true);
+      yield* open(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const journal = yield* SkillOperationJournal;
+          const oldRequest = {
+            ...input("oldest", "/oldest"),
+            steps: [{ ...threeSteps[0]!, undo: null }],
+          };
+          const oldest = yield* journal.reserve(oldRequest);
+          yield* journal.finish(oldest.operation.opId, "conflict");
+          const extra = yield* journal.reserve({
+            ...oldRequest,
+            requestId: SkillOperationRequestId.make("extra"),
+          });
+
+          yield* sql`
+          WITH RECURSIVE entries(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM entries WHERE i < 99)
+          INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+            operation_kind, schema_version, status, precondition_digest, plan_json, reserved_bytes,
+            created_at, finished_at)
+          SELECT printf('%032x', i), 'fixture', 'seed:' || i, 'target:' || i,
+            'update', 1, 'conflict', 'fixture', '{}', 0, 0, 1 FROM entries
+        `;
+          if (scenario === "quota") {
+            yield* sql`
+            UPDATE skill_operations SET reserved_bytes = ${16 * MiB}, preimage_ref = op_id
+            WHERE op_id = ${oldest.operation.opId}
+          `;
+            yield* sql`
+            WITH RECURSIVE entries(i) AS (VALUES (100) UNION ALL SELECT i+1 FROM entries WHERE i < 114)
+            INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+              operation_kind, schema_version, status, precondition_digest, plan_json, reserved_bytes,
+              preimage_ref, created_at)
+            SELECT printf('%032x', i), 'fixture', 'protected:' || i, 'target:' || i,
+              'update', 1, 'pending', 'fixture', '{}', ${16 * MiB}, printf('%032x', i), 0 FROM entries
+          `;
+          }
+          yield* TestClock.setTime(2);
+
+          const paused = yield* Deferred.make<void>();
+          const resume = yield* Deferred.make<void>();
+          const boundary =
+            scenario === "request replay"
+              ? "FROM skill_operation_steps WHERE op_id"
+              : "ORDER BY finished_at ASC, op_id ASC";
+          const observe: Statement.Transformer = (statement) =>
+            statement.compile()[0].includes(boundary)
+              ? Deferred.succeed(paused, undefined).pipe(
+                  Effect.andThen(Deferred.await(resume)),
+                  Effect.as(statement),
+                )
+              : Effect.succeed(statement);
+          const reservation = yield* journal
+            .reserve(scenario === "request replay" ? oldRequest : input())
+            .pipe(Effect.provideService(Statement.CurrentTransformer, observe), Effect.forkChild);
+          yield* Deferred.await(paused);
+          yield* open(
+            SkillOperationJournal.use((writer) => writer.finish(extra.operation.opId, "conflict")),
+          );
+          assert.isUndefined(
+            yield* journal.findByRequest(oldRequest.issuerSessionId, oldRequest.requestId),
+          );
+          yield* Deferred.succeed(resume, undefined);
+          const result = yield* Fiber.join(reservation);
+          assert.equal(result.kind, scenario === "request replay" ? "existing" : "reserved");
+        }),
       );
     }).pipe(Effect.provide(setup)),
 );
