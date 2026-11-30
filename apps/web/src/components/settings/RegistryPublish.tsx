@@ -99,9 +99,16 @@ export function RegistryPublish(props: {
               )}
             </p>
           ) : (
-            <p className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
-              {spaceText.publishReviewNotice}
-            </p>
+            <>
+              <p className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
+                {spaceText.publishReviewNotice}
+              </p>
+              <p className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
+                {gt(
+                  "Package bytes (including file paths, URLs, commands, and arguments) are visible to recipients. Only declared secret slots stay unbound; review this exact revision before confirming.",
+                )}
+              </p>
+            </>
           )}
           <div className="flex flex-wrap gap-2">
             <Button

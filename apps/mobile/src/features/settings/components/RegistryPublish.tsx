@@ -99,7 +99,14 @@ export function RegistryPublish(props: {
               )}
             </Text>
           ) : (
-            <Text className="text-xs text-foreground-muted">{spaceText.publishReviewNotice}</Text>
+            <>
+              <Text className="text-xs text-foreground-muted">{spaceText.publishReviewNotice}</Text>
+              <Text className="text-xs text-foreground-muted">
+                {gt(
+                  "Package bytes (including file paths, URLs, commands, and arguments) are visible to recipients. Only declared secret slots stay unbound; review this exact revision before confirming.",
+                )}
+              </Text>
+            </>
           )}
           <Button
             tone="secondary"

@@ -1,10 +1,12 @@
 import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { LibraryGithubSource } from "./LibraryGithubSource";
+import { LibraryMcpAuthor } from "./LibraryMcpAuthor";
 import { LibraryTransfer } from "./LibraryTransfer";
 import { ProjectRegistry } from "./ProjectRegistry";
 import { RegistryPublish } from "./RegistryPublish";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type { LibraryBlockedMcpReason } from "@t3tools/contracts/library";
 import {
   createLibraryWorkflow,
   supportsLibraryManagement,
@@ -48,6 +50,18 @@ export function ProjectLibrary(props: {
   const canImport = useAtomValue(library.import.permissionAtom(props.environmentId));
   const canWrite = useAtomValue(library.commitSelection.permissionAtom(props.environmentId));
   const disabled = !supported || !props.connected || state.busy;
+  const blockedMcpReasonLabel = (reason: LibraryBlockedMcpReason | undefined) => {
+    switch (reason) {
+      case "broker-required":
+        return gt("Requires MCP broker (off in this release)");
+      case "definition-missing":
+        return gt("MCP definition file missing");
+      case "definition-too-large":
+        return gt("MCP definition exceeds 64 KiB");
+      default:
+        return gt("MCP definition invalid");
+    }
+  };
   const error = (() => {
     switch (state.error) {
       case null:
@@ -57,7 +71,9 @@ export function ProjectLibrary(props: {
       case "selection-stale":
         return gt("Selection changed elsewhere. Preview again before saving.");
       case "conflict":
-        return gt("Resolve selection conflicts before saving.");
+        return state.blockedMcp.length > 0
+          ? gt("Remove blocked MCP components before saving.")
+          : gt("Resolve selection conflicts before saving.");
       case "project-unavailable":
         return gt("Project no longer exists on this environment.");
       case "revision-unavailable":
@@ -105,6 +121,17 @@ export function ProjectLibrary(props: {
           {state.actualGeneration === null ? "" : ` · ${state.actualGeneration}`}
         </Text>
       ) : null}
+      {state.blockedMcp.map((blocked) => (
+        <Text
+          selectable
+          accessibilityRole="alert"
+          className="text-sm text-danger-foreground"
+          key={`${blocked.packageId}:${blocked.revisionId}:${blocked.componentId}`}
+        >
+          {gt("Blocked MCP")} · {blocked.packageId}/{blocked.componentId} ·{" "}
+          {blockedMcpReasonLabel(blocked.reason)}
+        </Text>
+      ))}
       <Button
         tone="secondary"
         disabled={disabled || !canRead}
@@ -146,6 +173,11 @@ export function ProjectLibrary(props: {
         environmentId={props.environmentId}
         connected={props.connected}
         onImported={() => void workflow.refresh()}
+      />
+      <LibraryMcpAuthor
+        environmentId={props.environmentId}
+        connected={props.connected}
+        onAuthored={() => void workflow.refresh()}
       />
       {state.inspection ? (
         <View className="gap-3 border-t border-border-subtle pt-3">
@@ -291,6 +323,11 @@ export function ProjectLibrary(props: {
                   <Text selectable className="text-xs text-foreground-muted">
                     {gt("Includes dependencies")}: {component.closure.join(", ")}
                   </Text>
+                  {component.requiredSecrets.length > 0 ? (
+                    <Text selectable className="text-xs text-foreground-muted">
+                      {gt("Declared secret slots")}: {component.requiredSecrets.join(", ")}
+                    </Text>
+                  ) : null}
                   <Button
                     tone="secondary"
                     disabled={disabled || !canWrite}
@@ -385,6 +422,17 @@ export function ProjectLibrary(props: {
                     : `${conflict.kind}/${conflict.exposedName}: ${conflict.components.map((c) => `${c.packageId}/${c.componentId}`).join(", ")}`}
                 </Text>
               ))}
+              {(state.review.preview.blockedMcp ?? []).map((blocked) => (
+                <Text
+                  selectable
+                  accessibilityRole="alert"
+                  className="text-sm text-danger-foreground"
+                  key={`${blocked.packageId}:${blocked.revisionId}:${blocked.componentId}`}
+                >
+                  {gt("Blocked MCP")} · {blocked.packageId}/{blocked.componentId} ·{" "}
+                  {blockedMcpReasonLabel(blocked.reason)}
+                </Text>
+              ))}
               {state.review.preview.locked.map((locked) => (
                 <Text
                   selectable
@@ -397,7 +445,12 @@ export function ProjectLibrary(props: {
               ))}
               <Button
                 tone="secondary"
-                disabled={disabled || !canWrite || state.review.preview.conflicts.length > 0}
+                disabled={
+                  disabled ||
+                  !canWrite ||
+                  state.review.preview.conflicts.length > 0 ||
+                  (state.review.preview.blockedMcp?.length ?? 0) > 0
+                }
                 onPress={() => void workflow.commit()}
                 label={gt("Save reviewed selection")}
               />
