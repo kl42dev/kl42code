@@ -16,10 +16,13 @@ import {
   type LibrarySkillSummaryPage,
   type LibrarySkillSummaryRecord,
 } from "@t3tools/contracts/libraryRpc";
-import { readVerifiedLibrarySkillManifest } from "@t3tools/shared/librarySkillManifest";
+import {
+  isLibrarySummaryIsoDateTime,
+  librarySkillDescriptionExcerpt,
+  readVerifiedLibrarySkillManifest,
+} from "@t3tools/shared/librarySkillManifest";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -386,15 +389,8 @@ export const makeListSkillSummaries = Effect.fn("PackageLibrary.makeListSkillSum
           ? decodeText(provenanceRead.bytes, decodeProvenance)
           : undefined;
       const timestamp = provenance?.importedAt;
-      const isoTimestamp =
-        timestamp === undefined
-          ? undefined
-          : Option.getOrUndefined(Option.map(DateTime.make(timestamp), DateTime.formatIso));
       const importedAt =
-        provenance?.revisionId === revisionId &&
-        timestamp !== undefined &&
-        timestamp.length <= 64 &&
-        isoTimestamp === timestamp
+        provenance?.revisionId === revisionId && isLibrarySummaryIsoDateTime(timestamp)
           ? timestamp
           : null;
       const revision = {
@@ -407,11 +403,7 @@ export const makeListSkillSummaries = Effect.fn("PackageLibrary.makeListSkillSum
         .filter((component) => component.kind === "skill")
         .sort((a, b) => compare(a.id, b.id))
         .map((component) => {
-          const description = component.description
-            ?.trim()
-            .slice(0, 256)
-            .replace(/[\uD800-\uDBFF]$/u, "")
-            .trimEnd();
+          const description = librarySkillDescriptionExcerpt(component.description);
           return {
             ...revision,
             kind: "skill",

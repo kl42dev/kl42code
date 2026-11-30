@@ -23,8 +23,11 @@ import {
 } from "@t3tools/contracts/library";
 import { isForbiddenPortableName } from "@t3tools/contracts/libraryPortable";
 import { WsConnectAccountIdentity } from "@t3tools/contracts/wsConnectAuth";
-import { readVerifiedLibrarySkillManifest } from "@t3tools/shared/librarySkillManifest";
-import * as DateTime from "effect/DateTime";
+import {
+  isLibrarySummaryIsoDateTime,
+  librarySkillDescriptionExcerpt,
+  readVerifiedLibrarySkillManifest,
+} from "@t3tools/shared/librarySkillManifest";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
@@ -54,15 +57,13 @@ const isRevisionId = Schema.is(LibraryRevisionId);
 const isComponentId = Schema.is(LibraryComponentId);
 const decodeFile = Schema.decodeUnknownOption(LibraryRevisionFile);
 const decodePublisher = Schema.decodeUnknownOption(WsConnectAccountIdentity);
-const isPublishedAt = (value: unknown): value is string =>
-  typeof value === "string" &&
-  value.length <= 64 &&
-  Option.exists(DateTime.make(value), (date) => DateTime.formatIso(date) === value);
 const decodeSummary = Schema.decodeUnknownEffect(
   Schema.Struct({
     ...ConnectRegistryRevisionSummary.fields,
     publishedAt: Schema.String.check(
-      Schema.makeFilter(isPublishedAt, { expected: "the stored ISO publication date" }),
+      Schema.makeFilter(isLibrarySummaryIsoDateTime, {
+        expected: "the stored ISO publication date",
+      }),
     ),
   }),
 );
@@ -107,7 +108,7 @@ function parseCursor(value: string, binding: string): Cursor | undefined {
     if (
       type === "r" &&
       json.length === 7 &&
-      isPublishedAt(key) &&
+      isLibrarySummaryIsoDateTime(key) &&
       isRevisionId(revisionId) &&
       (componentId === null || isComponentId(componentId)) &&
       typeof complete === "boolean"
@@ -268,11 +269,7 @@ export function makeRegistrySkillReads(db: RelayDb.RelayDb["Service"]) {
       .filter((component) => component.kind === "skill")
       .sort((a, b) => compare(a.id, b.id))
       .map((component) => {
-        const description = component.description
-          ?.trim()
-          .slice(0, 256)
-          .replace(/[\uD800-\uDBFF]$/u, "")
-          .trimEnd();
+        const description = librarySkillDescriptionExcerpt(component.description);
         return {
           componentId: component.id,
           name: component.name ?? component.id,

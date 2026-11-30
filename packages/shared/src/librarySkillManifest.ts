@@ -7,6 +7,8 @@ import {
   type LibraryPackageId,
   type LibraryRevisionFile,
 } from "@t3tools/contracts/library";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -59,4 +61,23 @@ export function readVerifiedLibrarySkillManifest(input: {
     return Result.fail("manifest-invalid");
   }
   return Result.succeed(manifest.value);
+}
+
+export function librarySkillDescriptionExcerpt(
+  description: string | undefined,
+): string | undefined {
+  const excerpt = description
+    ?.trim()
+    .slice(0, 256)
+    .replace(/[\uD800-\uDBFF]$/u, "")
+    .trimEnd();
+  return excerpt || undefined;
+}
+
+export function isLibrarySummaryIsoDateTime(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 64 &&
+    Option.exists(DateTime.make(value), (date) => DateTime.formatIso(date) === value)
+  );
 }

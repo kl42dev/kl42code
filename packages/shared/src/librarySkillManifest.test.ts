@@ -8,7 +8,11 @@ import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex } from "@noble/hashes/utils";
 import * as Result from "effect/Result";
 import libraryFixture from "../../contracts/src/__fixtures__/skillsS1Library.json" with { type: "json" };
-import { readVerifiedLibrarySkillManifest } from "./librarySkillManifest.ts";
+import {
+  isLibrarySummaryIsoDateTime,
+  librarySkillDescriptionExcerpt,
+  readVerifiedLibrarySkillManifest,
+} from "./librarySkillManifest.ts";
 
 const packageId = LibraryPackageId.make(libraryFixture.limit.packageId);
 const manifest = {
@@ -71,5 +75,27 @@ describe("readVerifiedLibrarySkillManifest", () => {
     expect(readVerifiedLibrarySkillManifest({ ...input, ...change })).toEqual(
       Result.fail(status ?? "manifest-invalid"),
     );
+  });
+});
+
+describe("Library skill summary metadata", () => {
+  it.each([
+    { input: undefined, excerpt: undefined },
+    { input: "   ", excerpt: undefined },
+    { input: "  Review  ", excerpt: "Review" },
+    { input: "x".repeat(255) + "😀", excerpt: "x".repeat(255) },
+    { input: "x".repeat(254) + "😀", excerpt: "x".repeat(254) + "😀" },
+  ])("excerpts a description with expected output $excerpt", ({ input, excerpt }) => {
+    expect(librarySkillDescriptionExcerpt(input)).toBe(excerpt);
+  });
+
+  it.each([
+    { value: "2026-11-30T12:00:00.000Z", valid: true },
+    { value: "2026-11-30T12:00:00Z", valid: false },
+    { value: "2026-02-30T12:00:00.000Z", valid: false },
+    { value: " ".repeat(65), valid: false },
+    { value: null, valid: false },
+  ])("validates canonical ISO value $value", ({ value, valid }) => {
+    expect(isLibrarySummaryIsoDateTime(value)).toBe(valid);
   });
 });
