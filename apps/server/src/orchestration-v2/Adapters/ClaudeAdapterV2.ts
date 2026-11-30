@@ -182,6 +182,7 @@ import {
   isDelegatedAppThread,
 } from "@t3tools/contracts";
 import { matchesContextPolicyAttachment } from "../ContextPolicyAttachment.ts";
+import { resolveEffectiveContextPolicy } from "../EffectiveContextPolicy.ts";
 
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import * as Arr from "effect/Array";
@@ -5769,6 +5770,13 @@ interface ActiveClaudeSubagent {
   lastAssistantMessageId: string | null;
 }
 
+interface ClaudeResumeDialogOwner {
+  readonly appThread: OrchestrationV2AppThread;
+  readonly modelSelection: ModelSelection;
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly contextPolicy?: ContextPolicySnapshot;
+}
+
 interface ClaudeLiveQueryContext {
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
   readonly nativeThreadId: string;
@@ -5780,6 +5788,7 @@ interface ClaudeLiveQueryContext {
   contextPolicyBinding?: ContextPolicyBinding;
   contextPolicyQualification?: ClaudeContextPolicyModelQualification;
   contextPolicyWindow?: { readonly model: string; readonly tokens: number };
+  dialogOwner: ClaudeResumeDialogOwner;
   observedApiProvider?: string | undefined;
   selection: CompiledClaudeModelSelection;
   // The flag layer's env as this process last received it.
@@ -14004,94 +14013,155 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           callbackOptions,
         ) => runPromise(onElicitationEffect(request, callbackOptions));
 
-        const onUserDialog: NonNullable<ClaudeQueryOptions["onUserDialog"]> = (
-          request,
-          callbackOptions,
-        ) =>
-          runPromise(
-            Effect.gen(function* () {
-              if (request.dialogKind !== "resume_return") {
-                return { behavior: "cancelled" as const };
-              }
-              const idleCompaction = Option.isSome(serverSettings)
-                ? yield* serverSettings.value.getSettings.pipe(
-                    Effect.map((settings) =>
-                      resolveIdleCompaction(settings, adapterOptions.instanceId),
-                    ),
-                    Effect.orElseSucceed(() => adapterOptions.settings.idleCompaction),
-                  )
-                : adapterOptions.settings.idleCompaction;
-              if (idleCompaction === "off") {
-                return { behavior: "completed" as const, result: "continue" as const };
-              }
-              const ageMinutes =
-                typeof request.payload.sessionAgeMinutes === "number" &&
-                Number.isFinite(request.payload.sessionAgeMinutes)
-                  ? Math.max(0, Math.floor(request.payload.sessionAgeMinutes))
-                  : 0;
-              const estimatedTokens =
-                typeof request.payload.estimatedTokens === "number" &&
-                Number.isFinite(request.payload.estimatedTokens)
-                  ? Math.max(0, Math.floor(request.payload.estimatedTokens))
-                  : 0;
-              const question = formatClaudeResumeCompactionQuestion({
-                ageMinutes,
-                estimatedTokens,
-              });
-              const result = yield* canUseToolEffect(
-                "AskUserQuestion",
-                {
-                  questions: [
-                    {
-                      header: "Resume session",
-                      question,
-                      options: [
-                        {
-                          label: CLAUDE_RESUME_COMPACTION_COMPACT_ANSWER,
-                          description: "Resume with a summary and use fewer tokens.",
-                        },
-                        {
-                          label: "Keep full history",
-                          description: "Resume without changing the conversation.",
-                        },
-                        {
-                          label: CLAUDE_RESUME_COMPACTION_NEVER_ANSWER,
-                          description: "Keep full history and skip future resume prompts.",
-                        },
-                      ],
-                      multiSelect: false,
+        const dialogOwnerForTurn = (
+          turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+        ): ClaudeResumeDialogOwner => ({
+          appThread: turnInput.appThread,
+          modelSelection: turnInput.modelSelection,
+          providerThread: turnInput.providerThread,
+          ...(turnInput.contextPolicy === undefined
+            ? {}
+            : { contextPolicy: turnInput.contextPolicy }),
+        });
+
+        const makeOnUserDialog =
+          (
+            initialOwner: ClaudeResumeDialogOwner,
+            getOpenedQuery: () => ClaudeLiveQueryContext | null,
+          ): NonNullable<ClaudeQueryOptions["onUserDialog"]> =>
+          (request, callbackOptions) =>
+            runPromise(
+              Effect.gen(function* () {
+                if (request.dialogKind !== "resume_return") {
+                  return { behavior: "cancelled" as const };
+                }
+                const currentSettings = Option.isSome(serverSettings)
+                  ? yield* serverSettings.value.getSettings.pipe(Effect.option)
+                  : Option.none();
+                const idleCompaction = Option.isSome(currentSettings)
+                  ? resolveIdleCompaction(currentSettings.value, adapterOptions.instanceId)
+                  : adapterOptions.settings.idleCompaction;
+                if (idleCompaction === "off") {
+                  return { behavior: "completed" as const, result: "continue" as const };
+                }
+                const opened = getOpenedQuery();
+                const currentLive =
+                  opened !== null && (yield* Ref.get(queryContext)) === opened && !opened.stopping
+                    ? opened
+                    : null;
+                const owner = currentLive?.dialogOwner ?? opened?.dialogOwner ?? initialOwner;
+                const effective = resolveEffectiveContextPolicy(
+                  owner.appThread,
+                  Option.isSome(currentSettings)
+                    ? currentSettings.value
+                    : { projectSettingsOverrides: {} },
+                );
+                const liveBinding = currentLive?.contextPolicyBinding;
+                const windowTokens =
+                  currentLive !== null &&
+                  currentLive.contextPolicyWindow?.model === currentLive.selection.apiModelId
+                    ? currentLive.contextPolicyWindow.tokens
+                    : owner.contextPolicy !== undefined &&
+                        modelSelectionsEqual(
+                          owner.contextPolicy.basis.modelSelection,
+                          owner.modelSelection,
+                        ) &&
+                        owner.contextPolicy.basis.windowTokens !== undefined
+                      ? owner.contextPolicy.basis.windowTokens
+                      : (claudeContextWindow(owner.modelSelection) ?? undefined);
+                if (
+                  suppressesClaudeLegacyIdleCompaction({
+                    driver: CLAUDE_PROVIDER,
+                    desired: {
+                      ...effective,
+                      basis: {
+                        modelSelection: owner.modelSelection,
+                        ...(windowTokens === undefined ? {} : { windowTokens }),
+                      },
                     },
-                  ],
-                },
-                {
-                  signal: callbackOptions.signal,
-                  requestId: callbackOptions.requestId,
-                  toolUseID: request.toolUseID ?? callbackOptions.requestId,
-                },
-                // The dialog is a control request, not a tool call, so no
-                // tool_result would ever settle a tool row started for it.
-                { startToolCall: false },
-              );
-              if (result.behavior !== "allow") return { behavior: "cancelled" as const };
-              const answers =
-                result.updatedInput === undefined
-                  ? undefined
-                  : Reflect.get(result.updatedInput, "answers");
-              const selection =
-                typeof answers === "object" && answers !== null
-                  ? Reflect.get(answers, question)
-                  : undefined;
-              return {
-                behavior: "completed" as const,
-                result:
-                  selection === CLAUDE_RESUME_COMPACTION_COMPACT_ANSWER
-                    ? ("compact" as const)
-                    : selection === CLAUDE_RESUME_COMPACTION_NEVER_ANSWER
-                      ? ("never" as const)
-                      : ("continue" as const),
-              };
-            }),
-          );
+                    ...(liveBinding === undefined
+                      ? {}
+                      : {
+                          providerThread: {
+                            ...owner.providerThread,
+                            contextPolicyBinding: liveBinding,
+                          },
+                        }),
+                    ...(currentLive === null || input.continuationGeneration === undefined
+                      ? {}
+                      : { liveGeneration: input.continuationGeneration }),
+                  })
+                ) {
+                  return { behavior: "completed" as const, result: "continue" as const };
+                }
+                const ageMinutes =
+                  typeof request.payload.sessionAgeMinutes === "number" &&
+                  Number.isFinite(request.payload.sessionAgeMinutes)
+                    ? Math.max(0, Math.floor(request.payload.sessionAgeMinutes))
+                    : 0;
+                const estimatedTokens =
+                  typeof request.payload.estimatedTokens === "number" &&
+                  Number.isFinite(request.payload.estimatedTokens)
+                    ? Math.max(0, Math.floor(request.payload.estimatedTokens))
+                    : 0;
+                const question = formatClaudeResumeCompactionQuestion({
+                  ageMinutes,
+                  estimatedTokens,
+                });
+                const result = yield* canUseToolEffect(
+                  "AskUserQuestion",
+                  {
+                    questions: [
+                      {
+                        header: "Resume session",
+                        question,
+                        options: [
+                          {
+                            label: CLAUDE_RESUME_COMPACTION_COMPACT_ANSWER,
+                            description: "Resume with a summary and use fewer tokens.",
+                          },
+                          {
+                            label: "Keep full history",
+                            description: "Resume without changing the conversation.",
+                          },
+                          {
+                            label: CLAUDE_RESUME_COMPACTION_NEVER_ANSWER,
+                            description: "Keep full history and skip future resume prompts.",
+                          },
+                        ],
+                        multiSelect: false,
+                      },
+                    ],
+                  },
+                  {
+                    signal: callbackOptions.signal,
+                    requestId: callbackOptions.requestId,
+                    toolUseID: request.toolUseID ?? callbackOptions.requestId,
+                  },
+                  // The dialog is a control request, not a tool call, so no
+                  // tool_result would ever settle a tool row started for it.
+                  { startToolCall: false },
+                );
+                if (result.behavior !== "allow") return { behavior: "cancelled" as const };
+                const answers =
+                  result.updatedInput === undefined
+                    ? undefined
+                    : Reflect.get(result.updatedInput, "answers");
+                const selection =
+                  typeof answers === "object" && answers !== null
+                    ? Reflect.get(answers, question)
+                    : undefined;
+                return {
+                  behavior: "completed" as const,
+                  result:
+                    selection === CLAUDE_RESUME_COMPACTION_COMPACT_ANSWER
+                      ? ("compact" as const)
+                      : selection === CLAUDE_RESUME_COMPACTION_NEVER_ANSWER
+                        ? ("never" as const)
+                        : ("continue" as const),
+                };
+              }),
+            );
 
         const liveProcessRunsBackgroundWork = Effect.fnUntraced(function* (
           live: ClaudeLiveQueryContext,
@@ -14531,6 +14601,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             !existing.stopping &&
             isClaudeProviderContinuationTurn(turnInput)
           ) {
+            existing.dialogOwner = dialogOwnerForTurn(turnInput);
             return existing;
           }
           const reuseLaunchSettings =
@@ -14589,6 +14660,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             live: ClaudeLiveQueryContext,
             plan: ClaudeContextPolicyPlan | undefined,
           ) {
+            live.dialogOwner = dialogOwnerForTurn(turnInput);
             if (live.selection.queryIdentity !== initialSelection.queryIdentity) {
               yield* applySelectionLive(live, initialSelection);
             }
@@ -14718,6 +14790,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             pending: undefined,
             injected: undefined,
           };
+          const initialDialogOwner = dialogOwnerForTurn(turnInput);
+          let openedQuery: ClaudeLiveQueryContext | null = null;
+          const onUserDialog = makeOnUserDialog(initialDialogOwner, () => openedQuery);
           const queryOptions = makeClaudeQueryOptions({
             driver: CLAUDE_PROVIDER,
             activePromptsHook: makeClaudeActivePromptsHook(activePrompts),
@@ -14875,6 +14950,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(contextPolicyPlan?.launchWindow === undefined
               ? {}
               : { contextPolicyLaunchWindow: contextPolicyPlan.launchWindow }),
+            dialogOwner: initialDialogOwner,
             selection: compiledSelection,
             flagEnvironment,
             closed,
@@ -14945,6 +15021,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 status: "active",
               });
               yield* Ref.set(queryContext, context);
+              openedQuery = context;
             }).pipe(queryTransitionLock.withPermits(1)),
           );
           yield* querySession.messages.pipe(
