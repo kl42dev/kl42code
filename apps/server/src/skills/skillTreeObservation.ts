@@ -61,6 +61,7 @@ export function observeSkillTree(
   leaf: string,
   device: bigint,
   afterRead?: (fd: number) => void,
+  expectedRoot?: SkillTreeIdentity,
 ): SkillTreeImage {
   const entries: TreeEntry[] = [];
   let files = 0;
@@ -68,7 +69,8 @@ export function observeSkillTree(
 
   function walk(dir: number, name: string, path: string, depth: number) {
     const observed = native.statAt(dir, name);
-    if (observed === null) throw new SkillTreeObservationError({ reason: "changed" });
+    if (observed === null || (depth === 0 && expectedRoot && !sameIdentity(observed, expectedRoot)))
+      throw new SkillTreeObservationError({ reason: "changed" });
     if (observed.dev !== device) throw new SkillTreeObservationError({ reason: "cross-device" });
     if (entries.length > maxEntries) throw new SkillTreeObservationError({ reason: "limit" });
     if (
@@ -135,20 +137,7 @@ export function observeSkillTree(
   return {
     kind: "tree",
     identity: { dev, ino },
-    digest: sha256Digest(
-      JSON.stringify(
-        entries.map((entry) => [
-          entry.path,
-          entry.kind,
-          entry.dev.toString(),
-          entry.ino.toString(),
-          entry.mode,
-          entry.size.toString(),
-          entry.sha256,
-          entry.nlink,
-        ]),
-      ),
-    ),
+    digest: digestSkillTreeEntries(entries, entries[0]!.mode),
     descriptorDigest: digestSkillFileDescriptors(
       entries.flatMap((entry) =>
         entry.kind === "file"
@@ -158,4 +147,21 @@ export function observeSkillTree(
     ),
     entries,
   };
+}
+
+export function digestSkillTreeEntries(entries: ReadonlyArray<TreeEntry>, rootMode: number) {
+  return sha256Digest(
+    JSON.stringify(
+      entries.map((entry) => [
+        entry.path,
+        entry.kind,
+        entry.dev.toString(),
+        entry.ino.toString(),
+        entry.path === "" ? rootMode : entry.mode,
+        entry.size.toString(),
+        entry.sha256,
+        entry.nlink,
+      ]),
+    ),
+  );
 }

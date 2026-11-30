@@ -277,7 +277,7 @@ function checkHeldAction(action: Action, fx: Fixture, result: unknown) {
       assertTree(fx, leaf);
       break;
     case "publish":
-      expect(NodeFS.lstatSync(fx.path.join(leaf, "bin/run")).mode & 0o777).toBe(0o700);
+      expect(NodeFS.lstatSync(fx.path.join(leaf, "bin/run")).mode & 0o100).toBe(0o100);
       expect(diskImage(fx.path.join(fx.root, stage))).toBeNull();
       assertTree(fx, leaf);
       break;
@@ -699,6 +699,137 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       if (result._tag === "Failure") expect(result.failure.reason).toBe("conflict");
       expect(NodeFS.readFileSync(upper, "utf8")).toBe("person");
     }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect.each(["case", "NFKC"] as const)("rejects %s copy collisions before staging", (form) =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      const names = form === "case" ? ["a", "A"] : ["ff", "ﬀ"];
+      const files = names.map((path) => ({ path, bytes: Buffer.from("data"), executable: false }));
+      const descriptorDigest = sha256Digest(
+        JSON.stringify(names.toSorted().map((name) => [name, sha256Digest("data"), 4, false])),
+      );
+      const result = yield* Effect.result(
+        onTree((tree) => tree.publishCopy(fx.proof(), absent, opId, { files, descriptorDigest })),
+      );
+      expect(result).toMatchObject({ _tag: "Failure", failure: { reason: "conflict" } });
+      expect(NodeFS.readdirSync(fx.root)).toEqual([".agents"]);
+    }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect("checks the expected stage identity before opening or reading its contents", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      let opened = 0;
+      let reads = 0;
+      const load: typeof openSkillTreeNative = (...args) => {
+        const library = openSkillTreeNative(...args);
+        return {
+          ...library,
+          native: {
+            ...library.native,
+            openDirectory(fd, name) {
+              if (name === stage) opened++;
+              return library.native.openDirectory(fd, name);
+            },
+            statAt(fd, name) {
+              const stat = library.native.statAt(fd, name);
+              return name === stage && opened > 0 && stat ? { ...stat, ino: stat.ino + 1n } : stat;
+            },
+            read(fd, bytes) {
+              reads++;
+              return library.native.read(fd, bytes);
+            },
+          },
+        };
+      };
+      const result = yield* Effect.result(
+        onTree((tree) => tree.publishCopy(fx.proof(), absent, opId, copy)).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, load),
+        ),
+      );
+      expect(result).toMatchObject({ _tag: "Failure", failure: { reason: "repair-required" } });
+      expect(opened).toBe(1);
+      expect(reads).toBe(0);
+    }),
+  );
+
+  it.effect("keeps the stage private until publishing with checkout modes", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture();
+      const mask = Number.parseInt(
+        NodeChildProcess.execFileSync("/bin/sh", ["-c", "umask"], { encoding: "utf8" }).trim(),
+        8,
+      );
+      const mode = (path: string) => NodeFS.lstatSync(path).mode & 0o777;
+      const slot = fx.path.join(fx.root, stage);
+      const beforeWrites: number[] = [];
+      const beforeRename: number[] = [];
+      const load = nativeProbe((call, invoke) => {
+        if (call.funcName === "write") beforeWrites.push(mode(slot));
+        if (call.funcName.startsWith("renameat")) beforeRename.push(mode(slot));
+        return invoke();
+      });
+      const image = yield* onTree((tree) => tree.publishCopy(fx.proof(), absent, opId, copy)).pipe(
+        Effect.provide(Tree.layer),
+        Effect.provideService(Tree.LoadSkillTreeNative, load),
+      );
+      expect(beforeWrites).toEqual([0o700, 0o700]);
+      expect(beforeRename).toEqual([0o777 & ~mask]);
+      expect(image.entries.map(({ path, mode }) => [path, mode & 0o777])).toEqual([
+        ["", 0o777 & ~mask],
+        ["SKILL.md", 0o666 & ~mask],
+        ["bin", 0o777 & ~mask],
+        ["bin/run", 0o777 & ~mask],
+      ]);
+      expect(image.descriptorDigest).toBe(copy.descriptorDigest);
+    }),
+  );
+
+  it.effect("preserves Linux set-group-ID inheritance during Setup and Copy", () =>
+    Effect.gen(function* () {
+      // Darwin does not inherit set-group-ID onto directories.
+      if ((yield* HostProcess.Platform) !== "linux") return;
+      const fx = yield* fixture("missing");
+      NodeFS.chmodSync(fx.root, 0o2775);
+      const tree = yield* Tree.SkillMutationTree;
+      const first = yield* tree.createSetupParent(fx.setupProof(), [null, null]);
+      yield* tree.createSetupParent(fx.setupProof(), first);
+      const result = yield* tree.publishCopy(fx.proof(), absent, opId, copy);
+      expect(NodeFS.lstatSync(fx.agents).mode & 0o2000).toBe(0o2000);
+      expect(
+        result.entries.filter(({ kind }) => kind === "directory").map(({ mode }) => mode & 0o2000),
+      ).toEqual([0o2000, 0o2000]);
+    }).pipe(Effect.provide(Tree.layer)),
+  );
+
+  it.effect("accepts inherited set-group-ID in the new Setup directory stat", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture("missing");
+      const load: typeof openSkillTreeNative = (...args) => {
+        const library = openSkillTreeNative(...args);
+        return {
+          ...library,
+          native: {
+            ...library.native,
+            statAt(fd, name) {
+              const stat = library.native.statAt(fd, name);
+              return name === ".agents" && stat ? { ...stat, mode: stat.mode | 0o2000 } : stat;
+            },
+          },
+        };
+      };
+      yield* onTree((tree) => tree.createSetupParent(fx.setupProof(), [null, null])).pipe(
+        Effect.provide(Tree.layer),
+        Effect.provideService(Tree.LoadSkillTreeNative, load),
+      );
+      expect(NodeFS.lstatSync(fx.agents).isDirectory()).toBe(true);
+    }),
   );
 
   it.effect("refuses a staging descriptor reporting another device before writing files", () =>

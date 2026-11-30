@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Read the inherited umask in an isolated shell.
+import * as NodeChildProcess from "node:child_process";
 import { isPortablePackagePath, type LibraryContentDigest } from "@t3tools/contracts/library";
 import { SkillOperationId } from "@t3tools/contracts/skillOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -19,6 +21,7 @@ import {
   type SkillTreeNative,
 } from "./skillTreeNative.ts";
 import {
+  digestSkillTreeEntries,
   holdDescriptor,
   observeSkillTree,
   sameIdentity,
@@ -194,7 +197,7 @@ function newDirectory(
   native.mkdir(parent, name);
   held.changed = true;
   const observed = native.statAt(parent, name);
-  if (observed?.kind !== "directory" || observed.mode !== 0o700) conflict();
+  if (observed?.kind !== "directory" || (observed.mode & ~0o2000) !== 0o700) conflict();
   const fd = holdDirectory(held, parent, name, observed, device, scope);
   return { fd, identity: identity(observed) };
 }
@@ -294,6 +297,13 @@ type CopyDirectory = Map<string, CopyFile | CopyDirectory>;
 function prepareCopy(plan: CopyPlan) {
   if (plan.files.length > limits.maxFiles || plan.files.length === 0) conflict();
   const root: CopyDirectory = new Map();
+  const spellings = new Map<string, string>();
+  function checkSpelling(path: string) {
+    const key = path.normalize("NFKC").toLowerCase();
+    const previous = spellings.get(key);
+    if (previous !== undefined && previous !== path) conflict();
+    spellings.set(key, path);
+  }
   let bytes = 0;
   let count = 1;
   for (const file of plan.files) {
@@ -309,7 +319,10 @@ function prepareCopy(plan: CopyPlan) {
       conflict();
     const leaf = segments.pop()!;
     let parent = root;
+    let prefix = "";
     for (const name of segments) {
+      prefix = prefix === "" ? name : prefix + "/" + name;
+      checkSpelling(prefix);
       let existing = parent.get(name);
       if (existing === undefined) {
         existing = new Map();
@@ -319,6 +332,7 @@ function prepareCopy(plan: CopyPlan) {
       if (!(existing instanceof Map)) conflict();
       parent = existing;
     }
+    checkSpelling(file.path);
     if (parent.has(leaf)) conflict();
     parent.set(leaf, file);
     count++;
@@ -337,15 +351,27 @@ function prepareCopy(plan: CopyPlan) {
   return { root, count };
 }
 
-function writeCopy(held: Held, parent: number, copy: CopyDirectory, device: bigint) {
+function readCopyMask() {
+  const mask = NodeChildProcess.execFileSync("/bin/sh", ["-c", "umask"], {
+    encoding: "utf8",
+    env: {},
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  if (!/^[0-7]{3,4}$/u.test(mask)) throw new SkillTreeNativeError({ call: "umask", reason: "io" });
+  return Number.parseInt(mask, 8);
+}
+
+function writeCopy(held: Held, parent: number, copy: CopyDirectory, device: bigint, mask: number) {
   const { native } = held;
   for (const [name, entry] of copy) {
     using scope = new DisposableStack();
     if (entry instanceof Map) {
       const child = newDirectory(held, parent, name, device, scope);
-      writeCopy(held, child.fd, entry, device);
+      writeCopy(held, child.fd, entry, device, mask);
+      native.chmod(child.fd, (native.stat(child.fd).mode & 0o2000) | (0o777 & ~mask));
+      native.sync(child.fd);
     } else {
-      const mode = entry.executable ? 0o700 : 0o600;
+      const mode = (entry.executable ? 0o777 : 0o666) & ~mask;
       const fd = holdDescriptor(native, native.create(parent, name, mode), scope);
       const opened = native.stat(fd);
       if (opened.dev !== device || opened.kind !== "file" || opened.nlink !== 1) conflict();
@@ -359,7 +385,6 @@ function writeCopy(held: Held, parent: number, copy: CopyDirectory, device: bigi
       native.sync(fd);
     }
   }
-  native.sync(parent);
 }
 
 function discardTree(held: Held, parent: number, slot: string, image: SkillTreeImage) {
@@ -621,25 +646,43 @@ const make = Effect.gen(function* () {
       const device = proof.boundary.identity.dev;
       if (!sameEntry(readTarget(native, parent, proof), expected)) conflict();
       const copy = prepareCopy(plan);
+      const mask = readCopyMask();
       const stage = newDirectory(held, root, staging, device);
-      writeCopy(held, stage.fd, copy.root, device);
-      const staged = observeSkillTree(native, root, staging, device);
+      writeCopy(held, stage.fd, copy.root, device, mask);
+      const staged = observeSkillTree(native, root, staging, device, undefined, stage.identity);
       if (
-        !sameIdentity(stage.identity, staged.identity) ||
         staged.descriptorDigest !== plan.descriptorDigest ||
         staged.entries.length !== copy.count ||
-        staged.entries.some(
-          (item) =>
-            item.mode !== (item.kind === "directory" || (item.mode & 0o111) !== 0 ? 0o700 : 0o600),
-        )
+        (staged.entries[0]!.mode & ~0o2000) !== 0o700 ||
+        staged.entries
+          .slice(1)
+          .some(
+            (item) =>
+              (item.mode & ~0o2000) !==
+              ((item.kind === "directory" || (item.mode & 0o111) !== 0 ? 0o777 : 0o666) & ~mask),
+          )
       )
         conflict();
       native.sync(root);
+      const finalMode = (staged.entries[0]!.mode & 0o2000) | (0o777 & ~mask);
+      const expectedTree = {
+        identity: staged.identity,
+        digest: digestSkillTreeEntries(staged.entries, finalMode),
+      };
+      native.chmod(stage.fd, finalMode);
+      native.sync(stage.fd);
+      const namedStage = native.statAt(root, staging);
+      if (
+        namedStage?.kind !== "directory" ||
+        !sameIdentity(namedStage, stage.identity) ||
+        namedStage.mode !== finalMode
+      )
+        conflict();
       native.rename(root, staging, parent, proof.leaf, "exclusive");
       native.sync(parent);
       native.sync(root);
       expectAbsent(native, root, staging);
-      return expectTree(observeSkillTree(native, parent, proof.leaf, device), staged);
+      return expectTree(observeSkillTree(native, parent, proof.leaf, device), expectedTree);
     });
   });
 
