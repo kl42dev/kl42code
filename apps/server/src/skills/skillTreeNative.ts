@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Use the host's POSIX flag values.
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
+import * as NodeOS from "node:os";
 import * as NodeUtil from "node:util";
 
 import * as Schema from "effect/Schema";
@@ -31,7 +32,15 @@ export class SkillTreeNativeError extends Schema.TaggedError<
 export const isSkillTreeNativeError = Schema.is(SkillTreeNativeError);
 
 function systemFailure(call: string, errno: number) {
-  const code = NodeUtil.getSystemErrorName(-errno);
+  const codes = NodeOS.constants.errno;
+  const code =
+    errno === codes.ESTALE
+      ? "ESTALE"
+      : errno === codes.ENOTSUP
+        ? "ENOTSUP"
+        : errno === codes.EOPNOTSUPP
+          ? "EOPNOTSUPP"
+          : NodeUtil.getSystemErrorName(-errno);
   switch (code) {
     case "ENOENT":
       return new SkillTreeNativeError({ call, code, reason: "missing" });
@@ -256,7 +265,11 @@ export function openSkillTreeNative(
         call("mkdirat", [I32, String, I32], [fd, leaf(name), 0o700]);
       },
       symlink: (literal: string, fd: number, name: string) => {
-        if (literal.includes("\0") || Buffer.from(literal).toString() !== literal) {
+        if (
+          Buffer.byteLength(literal) >= 4096 ||
+          literal.includes("\0") ||
+          Buffer.from(literal).toString() !== literal
+        ) {
           throw new SkillTreeNativeError({ call: "symlinkat", reason: "invalid-name" });
         }
         call("symlinkat", [String, I32, String], [literal, fd, leaf(name)]);

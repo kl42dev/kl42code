@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Create a physical symlink hard link on both hosts.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeOS from "node:os";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous fixture changes at the native call boundary.
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
@@ -554,31 +557,104 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
     }).pipe(Effect.provide(Tree.layer)),
   );
 
-  it.effect("reverses an exchange that displaced a person's different entry", () =>
+  it.effect.each(["file", "hard-linked symlink"] as const)(
+    "reverses an exchange that displaced a person's %s",
+    (kind) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        NodeFS.symlinkSync(fx.materialized, fx.location);
+        const proof = fx.proof();
+        const link = yield* linkImage(proof).pipe(Effect.provide(Tree.layer));
+        let exchanged = false;
+        const load = nativeProbe((call, run) => {
+          if (!exchanged && call.funcName.startsWith("renameat") && call.paramsValue[4] === 2) {
+            exchanged = true;
+            NodeFS.renameSync(fx.location, fx.path.join(fx.temp, "original"));
+            if (kind === "file") NodeFS.writeFileSync(fx.location, "person");
+            else {
+              const other = fx.path.join(fx.temp, "person-link");
+              NodeFS.symlinkSync("person-target", other);
+              NodeChildProcess.execFileSync("/bin/ln", ["-P", other, fx.location], {
+                stdio: "ignore",
+              });
+            }
+          }
+          return run();
+        });
+        const failure = yield* Effect.flip(
+          onTree((tree) => tree.replaceLink(proof, link, fx.successor, opId)).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, load),
+          ),
+        );
+        expect(failure.reason).toBe("conflict");
+        if (kind === "file") expect(NodeFS.readFileSync(fx.location, "utf8")).toBe("person");
+        else {
+          expect(NodeFS.readlinkSync(fx.location)).toBe("person-target");
+          expect(NodeFS.lstatSync(fx.location).nlink).toBe(2);
+        }
+        expect(NodeFS.readdirSync(fx.parent)).toEqual([fx.leaf]);
+      }),
+  );
+
+  it.effect.each(["ENOENT", "ENOSYS", "EOPNOTSUPP", "ESTALE"] as const)(
+    "reports %s from a failed exchange and clears the verified staging link",
+    (code) =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture();
+        NodeFS.symlinkSync(fx.materialized, fx.location);
+        const proof = fx.proof();
+        const link = yield* linkImage(proof).pipe(Effect.provide(Tree.layer));
+        const load = nativeProbe((call, invoke) =>
+          call.funcName.startsWith("renameat") && call.paramsValue[4] === 2
+            ? { ...injectedIo, errnoCode: NodeOS.constants.errno[code] }
+            : invoke(),
+        );
+        const result = yield* Effect.result(
+          onTree((tree) => tree.replaceLink(proof, link, fx.successor, opId)).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, load),
+          ),
+        );
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: {
+            reason: code === "ENOENT" || code === "ESTALE" ? "conflict" : "unsupported",
+            cause: {
+              code:
+                code === "EOPNOTSUPP" &&
+                NodeOS.constants.errno.EOPNOTSUPP === NodeOS.constants.errno.ENOTSUP
+                  ? "ENOTSUP"
+                  : code,
+            },
+          },
+        });
+        expect(NodeFS.readdirSync(fx.parent)).toEqual([fx.leaf]);
+        expect(NodeFS.readlinkSync(fx.location)).toBe(fx.materialized);
+      }),
+  );
+
+  it.effect("rejects a 4096-byte link literal before calling symlinkat", () =>
     Effect.gen(function* () {
       if (!(yield* isPosix)) return;
       const fx = yield* fixture();
-      NodeFS.symlinkSync(fx.materialized, fx.location);
       const proof = fx.proof();
-      const link = yield* linkImage(proof).pipe(Effect.provide(Tree.layer));
-      let exchanged = false;
-      const load = nativeProbe((call, run) => {
-        if (!exchanged && call.funcName.startsWith("renameat") && call.paramsValue[4] === 2) {
-          exchanged = true;
-          NodeFS.renameSync(fx.location, fx.path.join(fx.temp, "original"));
-          NodeFS.writeFileSync(fx.location, "person");
-        }
-        return run();
-      });
-      const failure = yield* Effect.flip(
-        onTree((tree) => tree.replaceLink(proof, link, fx.successor, opId)).pipe(
+      const load = nativeProbe((call, invoke) =>
+        call.funcName === "symlinkat" ? injectedIo : invoke(),
+      );
+      const result = yield* Effect.result(
+        onTree((tree) => tree.placeLink(proof, absent, "/" + "é".repeat(2047) + "x")).pipe(
           Effect.provide(Tree.layer),
           Effect.provideService(Tree.LoadSkillTreeNative, load),
         ),
       );
-      expect(failure.reason).toBe("conflict");
-      expect(NodeFS.readFileSync(fx.location, "utf8")).toBe("person");
-      expect(NodeFS.readdirSync(fx.parent)).toEqual([fx.leaf]);
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { reason: "conflict", cause: { reason: "invalid-name" } },
+      });
+      expect(NodeFS.readdirSync(fx.parent)).toEqual([]);
     }),
   );
 
@@ -731,10 +807,11 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
           if (action === "discard" && call.paramsValue[1] === quarantine) {
             inspectingQuarantine = true;
           }
+          const exchange = action === "replace" && call.funcName.startsWith("renameat");
           trace.push({
             call: call.funcName,
-            before,
-            repair: inspectingQuarantine || before !== initial,
+            before: exchange ? initial : before,
+            repair: inspectingQuarantine || (!exchange && before !== initial),
           });
           const outcome = invoke();
           countDescriptors(call, outcome, descriptors);

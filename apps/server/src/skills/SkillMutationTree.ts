@@ -525,21 +525,44 @@ const make = Effect.gen(function* () {
       native.symlink(materialized, parent, temporary);
       held.changed = true;
       const newLink = readLink(native, parent, temporary, materialized);
-      native.rename(parent, temporary, parent, leaf, "exchange");
-      if (!sameEntry(readEntry(native, parent, leaf), newLink)) conflict();
-      const displaced = readEntry(native, parent, temporary);
-      if (!sameEntry(displaced, expected)) {
-        if (displaced.kind === "absent") conflict();
-        native.rename(parent, temporary, parent, leaf, "exchange");
-        if (
-          !sameEntry(readEntry(native, parent, leaf), displaced) ||
-          !sameEntry(readEntry(native, parent, temporary), newLink)
-        )
-          conflict();
+      const clearTemporary = () => {
+        if (!sameEntry(readEntry(native, parent, temporary), newLink)) conflict();
         native.unlink(parent, temporary, "file");
         native.sync(parent);
         expectAbsent(native, parent, temporary);
-        if (!sameEntry(readEntry(native, parent, leaf), displaced)) conflict();
+      };
+      try {
+        native.rename(parent, temporary, parent, leaf, "exchange");
+      } catch (error) {
+        clearTemporary();
+        held.changed = false;
+        throw error;
+      }
+      if (!sameEntry(readEntry(native, parent, leaf), newLink)) conflict();
+      const displaced = native.statAt(parent, temporary);
+      if (displaced === null) conflict();
+      let matches = false;
+      if (
+        displaced.kind === "link" &&
+        displaced.nlink === 1 &&
+        sameIdentity(displaced, expected.identity)
+      ) {
+        try {
+          matches = native.readlink(parent, temporary) === expected.target;
+        } catch (error) {
+          if (!isSkillTreeNativeError(error) || error.reason !== "invalid-name") throw error;
+        }
+      }
+      if (!sameStat(displaced, native.statAt(parent, temporary))) conflict();
+      if (!matches) {
+        native.rename(parent, temporary, parent, leaf, "exchange");
+        const restored = () => {
+          const stat = native.statAt(parent, leaf);
+          return stat !== null && stat.kind === displaced.kind && sameIdentity(stat, displaced);
+        };
+        if (!restored()) conflict();
+        clearTemporary();
+        if (!restored()) conflict();
         held.changed = false;
         conflict();
       }
