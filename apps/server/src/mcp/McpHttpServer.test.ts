@@ -14,6 +14,7 @@ import {
   OrchestratorMcpFailure,
   PreviewTabId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderInteractionMode,
   RuntimeMode,
@@ -1496,6 +1497,110 @@ it.effect("answers an agent's pull of its own thread's active prompts with its M
       expect(asked).toHaveLength(2);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "forwards the admitted providerDriver from the MCP token to ActivePrompts.forThread without reading mutable settings",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const boundToken = "boundDriverToken";
+        const unboundToken = "unboundDriverToken";
+        const asked: Array<unknown> = [];
+        const customInstanceId = ProviderInstanceId.make("reconfigured-instance");
+        yield* HttpRouter.serve(
+          McpHttpServer.layerActivePromptsRoute.pipe(
+            Layer.provide(
+              Layer.mock(ActivePrompts.ActivePrompts)({
+                forThread: (input) =>
+                  Effect.sync(() => {
+                    asked.push(input);
+                    return input.driver === "omp" ? ["omp-skill"] : [];
+                  }),
+              }),
+            ),
+            // Mutable settings now claim this instance belongs to a different driver.
+            Layer.provide(
+              ServerSettings.layerTest({
+                providerInstances: {
+                  [customInstanceId]: {
+                    driver: "pi",
+                    label: "Reconfigured Pi",
+                    enabled: true,
+                    config: {},
+                  },
+                },
+              }),
+            ),
+            Layer.provide(
+              Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                resolve: (token) =>
+                  Effect.succeed(
+                    token === boundToken
+                      ? {
+                          environmentId,
+                          requestNamespace: "provider-session-bound",
+                          thread: {
+                            threadId,
+                            providerSessionId: "provider-session-bound",
+                            providerInstanceId: customInstanceId,
+                            providerDriver: ProviderDriverKind.make("omp"),
+                          },
+                          client: undefined,
+                          capabilities: new Set<McpInvocationContext.McpCapability>(),
+                          issuedAt: 1,
+                        }
+                      : token === unboundToken
+                        ? {
+                            environmentId,
+                            requestNamespace: "provider-session-unbound",
+                            thread: {
+                              threadId,
+                              providerSessionId: "provider-session-unbound",
+                              providerInstanceId: customInstanceId,
+                            },
+                            client: undefined,
+                            capabilities: new Set<McpInvocationContext.McpCapability>(),
+                            issuedAt: 1,
+                          }
+                        : undefined,
+                  ),
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+                authenticate: () => Effect.undefined,
+              }),
+            ),
+          ),
+          { disableListenLog: true, disableLogger: true },
+        ).pipe(Layer.build);
+        const httpClient = yield* HttpClient.HttpClient;
+        const boundResponse = yield* httpClient.get("/mcp/active-prompts", {
+          headers: { authorization: `Bearer ${boundToken}` },
+        });
+        expect(boundResponse.status).toBe(200);
+        expect(yield* boundResponse.json).toEqual({ skills: ["omp-skill"] });
+
+        const unboundResponse = yield* httpClient.get("/mcp/active-prompts", {
+          headers: { authorization: `Bearer ${unboundToken}` },
+        });
+        expect(unboundResponse.status).toBe(200);
+        expect(yield* unboundResponse.json).toEqual({ skills: [] });
+
+        expect(asked).toEqual([
+          {
+            threadId,
+            instanceId: customInstanceId,
+            driver: ProviderDriverKind.make("omp"),
+          },
+          {
+            threadId,
+            instanceId: customInstanceId,
+          },
+        ]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 const makeMcpAuthTestLayer = (prefix: string) =>

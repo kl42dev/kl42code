@@ -895,6 +895,7 @@ export const layerWithOptions = (
       const prepareMcpSession = (
         threadId: ThreadId,
         providerInstanceId: ProviderInstanceId,
+        driver: ProviderDriverKind,
       ): Effect.Effect<string | undefined, never, Scope.Scope> =>
         options.configureMcp === false
           ? mcpSessions.clear(threadId).pipe(Effect.as(undefined))
@@ -929,6 +930,8 @@ export const layerWithOptions = (
                     resolved !== undefined &&
                     resolved.thread.threadId === threadId &&
                     resolved.thread.providerInstanceId === providerInstanceId &&
+                    resolved.thread.providerSessionId === existing.providerSessionId &&
+                    resolved.thread.providerDriver === driver &&
                     resolved.capabilities.has("preview") === browserToolsAvailable &&
                     resolved.capabilities.has("device") === deviceToolsAvailable &&
                     existing.linkedEnvironmentsEnabled === linkedEnvironmentsEnabled &&
@@ -957,6 +960,7 @@ export const layerWithOptions = (
                     const credential = yield* mcpSessionRegistry.issue({
                       threadId,
                       providerInstanceId,
+                      providerDriver: driver,
                       browserToolsAvailable,
                       capabilities,
                       subagent,
@@ -2275,7 +2279,11 @@ export const layerWithOptions = (
                 beginPendingToolsOpen(threadId, runtime.instanceId);
                 yield* restore(
                   Effect.gen(function* () {
-                    const mcpCredentialId = yield* prepareMcpSession(threadId, runtime.instanceId);
+                    const mcpCredentialId = yield* prepareMcpSession(
+                      threadId,
+                      runtime.instanceId,
+                      runtime.driver,
+                    );
                     const entry = (yield* Ref.get(sessions)).get(key);
                     if (entry?.runtime !== runtime || !entry.attachedThreadIds.has(threadId)) {
                       return yield* released();
@@ -4013,6 +4021,7 @@ export const layerWithOptions = (
                   const mcpCredentialId = yield* prepareMcpSession(
                     input.threadId,
                     input.modelSelection.instanceId,
+                    adapter.driver,
                   );
                   let published = false;
                   const sessionScope = yield* Effect.acquireRelease(
