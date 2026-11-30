@@ -1203,18 +1203,18 @@ describe("shapePiDurableCatalog", () => {
     if (!lateDuplicate.ok) expect(lateDuplicate.reason).toBe("invalid-catalog");
   });
 
-  it("checks the UTF-8 serialized JSON + newline byte budget before admitting each row", () => {
+  it("checks the UTF-8 serialized JSON + newline byte budget and validates optional maxBytes lowering", () => {
     const route = mustResolve({ routeId: "openrouter-chat-v1" });
     const rows = [
       stagedRow({
         modelId: "alpha/model-1",
-        name: "日本語モデル α",
+        name: '日本語モデル "',
         vendor: "openrouter",
         api: "openai-completions",
       }),
       stagedRow({
         modelId: "beta/model-2",
-        name: "日本語モデル β",
+        name: "日本語モデル\\β",
         vendor: "openrouter",
         api: "openai-completions",
       }),
@@ -1226,7 +1226,7 @@ describe("shapePiDurableCatalog", () => {
       }),
     ];
 
-    const full = shapePiDurableCatalog({ route, rows });
+    const full = shapePiDurableCatalog({ route, rows, maxBytes: 262_144 });
     expect(full.ok).toBe(true);
     if (!full.ok) return;
 
@@ -1234,8 +1234,7 @@ describe("shapePiDurableCatalog", () => {
       `${JSON.stringify(full.models.slice(0, 2))}\n`,
     ).byteLength;
 
-    const fitsTwo = shapePiDurableCatalog({ route, rows, maxBytes: exactTwoBytes });
-    expect(fitsTwo).toEqual({
+    expect(shapePiDurableCatalog({ route, rows, maxBytes: exactTwoBytes })).toEqual({
       ok: true,
       models: full.models.slice(0, 2),
       omittedCount: 1,
@@ -1255,13 +1254,20 @@ describe("shapePiDurableCatalog", () => {
       ).toBeLessThanOrEqual(exactTwoBytes - 1);
     }
 
-    const tooSmall = shapePiDurableCatalog({ route, rows, maxBytes: 10 });
-    expect(tooSmall.ok).toBe(false);
-    if (!tooSmall.ok) expect(tooSmall.reason).toBe("invalid-catalog");
-
-    const aboveCeiling = shapePiDurableCatalog({ route, rows, maxBytes: 256 * 1024 + 1 });
-    expect(aboveCeiling.ok).toBe(false);
-    if (!aboveCeiling.ok) expect(aboveCeiling.reason).toBe("invalid-catalog");
+    for (const invalidBudget of [
+      10,
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      262_145,
+      "256" as unknown as number,
+    ]) {
+      const rejected = shapePiDurableCatalog({ route, rows, maxBytes: invalidBudget });
+      expect(rejected.ok).toBe(false);
+      if (!rejected.ok) expect(rejected.reason).toBe("invalid-catalog");
+    }
   });
 
   it.each([
