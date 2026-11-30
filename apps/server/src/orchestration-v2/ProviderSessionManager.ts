@@ -1735,12 +1735,16 @@ export const layerWithOptions = (
           readonly onlyIfIdleGeneration?: number;
           readonly keepIfBusyOtherThan?: OwnBusyTurns;
           readonly keepIf?: Effect.Effect<boolean>;
-        }): Effect.fn.Return<readonly [Option.Option<LiveSessionEntry>, DateTime.Utc]> {
+        }): Effect.fn.Return<
+          Option.Option<{
+            readonly entry: LiveSessionEntry;
+            readonly releasedAt: DateTime.Utc;
+            readonly retireExactWork: (() => void) | undefined;
+          }>
+        > {
           const key = sessionKey(input.providerSessionId);
           const candidate = (yield* Ref.get(sessions)).get(key);
-          if (candidate === undefined) {
-            return [Option.none<LiveSessionEntry>(), yield* DateTime.now] as const;
-          }
+          if (candidate === undefined) return Option.none();
           const remove = (keepRequested: boolean) =>
             Effect.zip(
               Ref.modify(sessions, (current) => {
@@ -1784,14 +1788,22 @@ export const layerWithOptions = (
             candidate.requestEventPermit.withPermits(1),
           );
           if (outcome === "changed") return yield* removeLiveEntry(input);
-          if (outcome === "removed") {
-            candidate.runtime.exactWork?.retire();
-            yield* notifySessionChanged(candidate.attachedThreadIds);
-          }
-          return [
-            outcome === "removed" ? Option.some(candidate) : Option.none<LiveSessionEntry>(),
+          if (outcome !== "removed") return Option.none();
+          yield* notifySessionChanged(candidate.attachedThreadIds);
+          const exactWork = candidate.runtime.exactWork;
+          let retired = false;
+          return Option.some({
+            entry: candidate,
             releasedAt,
-          ] as const;
+            retireExactWork:
+              exactWork === undefined
+                ? undefined
+                : () => {
+                    if (retired) return;
+                    retired = true;
+                    exactWork.retire();
+                  },
+          });
         },
       );
 
@@ -1809,8 +1821,8 @@ export const layerWithOptions = (
         const closeExit = yield* Fiber.join(closeFiber).pipe(
           Effect.timeoutOption(RELEASE_SCOPE_CLOSE_TIMEOUT_MS),
         );
+        retireExactWork?.();
         if (Option.isNone(closeExit)) {
-          retireExactWork?.();
           yield* Effect.logWarning("orchestration-v2.provider-session-scope-close-timeout", {
             ...annotations,
             timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
@@ -1847,10 +1859,10 @@ export const layerWithOptions = (
       }) =>
         Effect.acquireUseRelease(
           removeLiveEntry(input),
-          ([entry, releasedAt]) =>
-            Option.match(entry, {
+          (removed) =>
+            Option.match(removed, {
               onNone: () => Effect.void,
-              onSome: (entry) =>
+              onSome: ({ entry, releasedAt, retireExactWork }) =>
                 Effect.gen(function* () {
                   const detachedThread =
                     input.detachedThreadId === undefined
@@ -1889,7 +1901,7 @@ export const layerWithOptions = (
                   const closeExit = yield* closeScopeWithin(
                     entry.scope,
                     { providerSessionId: input.providerSessionId, reason: input.reason },
-                    entry.runtime.exactWork?.retire,
+                    retireExactWork,
                   );
                   const records = {
                     entry,
@@ -1920,17 +1932,21 @@ export const layerWithOptions = (
                   }),
                 ),
             }),
-          ([entry]) =>
-            Option.match(entry, {
+          (removed) =>
+            Option.match(removed, {
               onNone: () => Effect.void,
-              onSome: (entry) =>
+              onSome: ({ entry, retireExactWork }) => {
                 // Revoke recorded credentials after process death, except those held by live replacements.
-                Effect.forEach(
+                const revoke = Effect.forEach(
                   entry.mcpCredentialIdByThread,
                   ([threadId, mcpCredentialId]) =>
                     revokeUnusedMcpCredential(threadId, entry.runtime.instanceId, mcpCredentialId),
                   { discard: true },
-                ),
+                );
+                return retireExactWork === undefined
+                  ? revoke
+                  : Effect.sync(retireExactWork).pipe(Effect.ensuring(revoke));
+              },
             }),
         ).pipe(
           Effect.catchCause((cause) =>

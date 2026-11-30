@@ -577,6 +577,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly hangSessionScopeClose?: boolean;
+    readonly onScopeClose?: Effect.Effect<void>;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
     readonly interruptTurn?: Effect.Effect<void>;
     readonly beforeUnload?: Effect.Effect<void>;
@@ -660,6 +661,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
         if (options.spawnBeforeOpen !== true) {
           yield* countClose;
           if (options.hangSessionScopeClose === true) yield* hangClose;
+        }
+        if (options.onScopeClose !== undefined) {
+          const onScopeClose = options.onScopeClose;
+          yield* Effect.addFinalizer(() => onScopeClose);
         }
 
         return {
@@ -822,6 +827,7 @@ function layerTest(input: {
   readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly hangSessionScopeClose?: boolean;
+  readonly onScopeClose?: Effect.Effect<void>;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
   readonly interruptTurn?: Effect.Effect<void>;
   readonly beforeUnload?: Effect.Effect<void>;
@@ -891,6 +897,7 @@ function layerTest(input: {
       ...(input.hangSessionScopeClose === undefined
         ? {}
         : { hangSessionScopeClose: input.hangSessionScopeClose }),
+      ...(input.onScopeClose === undefined ? {} : { onScopeClose: input.onScopeClose }),
       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
       ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
       ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
@@ -10195,4 +10202,100 @@ it.effect(
         Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, exactWork: fake.exactWork })),
       );
     }),
+);
+
+it.effect.each([
+  { close: "drained", timesOut: false, expected: ["terminal", "lost"] },
+  { close: "timed out", timesOut: true, expected: ["lost", "terminal"] },
+])("separates exact admission close from observation loss when scope close is $close", (row) =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const fake = makeExactWorkAdapter(modelSelection.instanceId);
+    const closeStarted = yield* Deferred.make<void>();
+    const allowClose = yield* Deferred.make<void>();
+    const closeFinished = yield* Deferred.make<void>();
+    const observations: string[] = [];
+    let retireReceiver: unknown;
+    const exactWork = {
+      ...fake.exactWork,
+      retire() {
+        retireReceiver = this;
+        fake.exactWork.retire();
+      },
+    };
+    const onScopeClose = Deferred.succeed(closeStarted, undefined).pipe(
+      Effect.andThen(Deferred.await(allowClose)),
+      Effect.andThen(
+        Effect.sync(() => {
+          for (const { admission } of fake.offered) {
+            admission.observe({ kind: "terminal", status: "interrupted" });
+          }
+        }),
+      ),
+      Effect.andThen(Deferred.succeed(closeFinished, undefined)),
+      Effect.asVoid,
+    );
+
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:exact-release");
+      const providerSessionId = ProviderSessionId.make("session:exact-release");
+      yield* sink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const providerThread = makeProviderThread({
+        idAllocator,
+        threadId,
+        providerSessionId,
+        now,
+        nativeThreadId: "native-thread:exact-release",
+      });
+      const owner = { threadId, providerSessionId, providerThreadId: providerThread.id };
+      fake.setWork(
+        makeExactTurnCapture({
+          ...owner,
+          providerInstanceId: modelSelection.instanceId,
+          suffix: "exact-release",
+        }),
+      );
+      const runtime = yield* manager.open({ ...owner, modelSelection, runtimePolicy });
+      yield* runtime.resumeThread({ providerThread, threadId, modelSelection, runtimePolicy });
+      const capture = manager.captureExactWork(owner).eligible[0];
+      assert(capture);
+      const prepared = yield* manager.prepareExactStop(capture);
+      assert(prepared.kind === "prepared");
+      const offer = prepared.request.tryOffer(() => undefined, {
+        offer: (enqueue) => enqueue(),
+        observe: (observation) => {
+          observations.push(observation.kind);
+        },
+      });
+      assert.deepEqual(yield* offer, { kind: "admitted" });
+
+      const closing = yield* manager.close(providerSessionId).pipe(Effect.forkChild);
+      yield* Deferred.await(closeStarted);
+      const whileDraining = [...observations];
+      const offerWhileDraining = yield* offer;
+      if (row.timesOut) yield* TestClock.adjust("30 seconds");
+      else yield* Deferred.succeed(allowClose, undefined);
+      const released = yield* Fiber.await(closing);
+      const atRelease = [...observations];
+      yield* Deferred.succeed(allowClose, undefined);
+      yield* Deferred.await(closeFinished);
+
+      assert.deepEqual(whileDraining, []);
+      assert.deepEqual(offerWhileDraining, {
+        kind: "zero_send",
+        outcome: { state: "refused", reason: "stale_generation" },
+      });
+      assert.isTrue(Exit.isSuccess(released));
+      assert.deepEqual(atRelease, row.timesOut ? ["lost"] : row.expected);
+      assert.deepEqual(observations, row.expected);
+      assert.equal(fake.controls.retirements, 1);
+      assert.strictEqual(retireReceiver, exactWork);
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, exactWork, onScopeClose })));
+  }),
 );
