@@ -280,6 +280,53 @@ describe("PackageLibrary skill summaries", () => {
       }).pipe(Effect.provide(libraryLayer)),
   );
 
+  it.effect("keeps a terminal overflow visible across cursor spellings", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const { root } = yield* makeSource(summaryTree);
+      yield* importSource(root);
+      const query = { packageId: summaryPackageId };
+      let index = 0;
+      vi.mocked(NodeFSP.opendir).mockImplementationOnce(() =>
+        Promise.resolve({
+          read: () =>
+            Promise.resolve(
+              index <= 32_768
+                ? {
+                    name: `${(index++).toString(16).padStart(64, "0")}.json`,
+                  }
+                : null,
+            ),
+          close: () => Promise.resolve(),
+        } as unknown as NodeFS.Dir),
+      );
+      let page = yield* library.listSkillSummaries(query, sessionId);
+      let last: string | null = null;
+      for (let step = 0; page.nextCursor !== null && step < 20; step++) {
+        last = page.nextCursor;
+        page = yield* library.listSkillSummaries({ ...query, cursor: last }, sessionId);
+      }
+      expect(page).toEqual(skillsFixture.indexTooLarge);
+      if (last === null) return yield* Effect.die("Expected an indexing continuation");
+      const [, id, , sequence] = JSON.parse(Buffer.from(last, "base64url").toString()) as [
+        1,
+        string,
+        "index",
+        number,
+      ];
+      for (const token of [
+        [1, id, "index", sequence],
+        [1, id, "index", sequence + 1],
+        [1, id, "skills", 0, null, true],
+      ]) {
+        const cursor = Buffer.from(JSON.stringify(token)).toString("base64url");
+        expect(yield* library.listSkillSummaries({ ...query, cursor }, sessionId)).toEqual(
+          skillsFixture.indexTooLarge,
+        );
+      }
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
   it.effect(
     "makes a valid cold 5 MiB manifest searchable and advances past oversized records",
     () =>

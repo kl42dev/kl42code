@@ -90,6 +90,7 @@ type Index = {
   expiresAt: number;
   scan: Enumeration | undefined;
   sequence: number;
+  terminal?: true;
   replay?: { readonly sequence: number; readonly page: LibrarySkillSummaryPage } | undefined;
 };
 type ReadBudget = { remaining: number };
@@ -473,6 +474,7 @@ export const makeListSkillSummaries = Effect.fn("PackageLibrary.makeListSkillSum
       limit: number,
       cursor: Cursor | undefined,
     ): Effect.fn.Return<LibrarySkillSummaryPage, LibraryOperationError> {
+      if (index.terminal) return { status: "index-too-large", items: [], nextCursor: null };
       if (cursor?.[2] === "skills") {
         if (index.scan !== undefined)
           return yield* new LibraryOperationError({ reason: "cursor-invalid" });
@@ -499,13 +501,15 @@ export const makeListSkillSummaries = Effect.fn("PackageLibrary.makeListSkillSum
                 items: [],
                 nextCursor: encodeCursor([1, index.id, "index", index.sequence + 1]),
               };
-      if (status !== "ready") index.sequence++;
+      if (status === "indexing") index.sequence++;
       if (status === "index-too-large") {
         index.scan = undefined;
+        index.terminal = true;
+        index.replay = undefined;
         index.identities.length = 0;
         index.identityBytes = 0;
       }
-      if (sequence !== undefined) index.replay = { sequence, page };
+      if (sequence !== undefined && !index.terminal) index.replay = { sequence, page };
       return page;
     });
 
