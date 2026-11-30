@@ -844,20 +844,7 @@ export function createSkillsActions(
           previewSelection: skillCapability(
             selection.previewReason(current?.kind === "local" ? current : null),
           ),
-          setPins: skillCapability(
-            blocked() ??
-              (current?.kind === "pins" && editing
-                ? auth.allows(
-                    editing.scope === "thread"
-                      ? "setActivePrompts"
-                      : editing.scope === "driver"
-                        ? "setProjectHarnessPins"
-                        : "updateSettings",
-                  )
-                  ? null
-                  : "denied"
-                : "needs-detail"),
-          ),
+          setPins: pinEdits.set,
         },
         pinEditors: [
           ...(["thread", "project", "environment"] as const).map((scope) => ({

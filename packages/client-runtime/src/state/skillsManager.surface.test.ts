@@ -889,6 +889,7 @@ describe("Skills published surface", () => {
     expect(snap.configuredPins[0]).toMatchObject({
       remove: { enabled: false, reason: "policy-locked" },
     });
+    expect(snap.controls.setPins).toEqual({ enabled: false, reason: "policy-locked" });
     expect(snap.pinEdits.reset).toEqual({ enabled: true, reason: null });
     await h.adapter.turnOffPins();
     expect(h.counts.some((c) => c.name === "updateSettings")).toBe(false);

@@ -77,13 +77,18 @@ export function createSkillsPinEdits(
     const reason = blocked ?? (!p ? "needs-detail" : !auth.allows(command(p)) ? "denied" : null);
     if (!p || reason) {
       const cap = skillCapability(reason ?? "needs-detail");
-      return { edits: { add: cap, turnOff: cap, reset: cap, clear: cap }, remove: () => cap };
+      return {
+        set: cap,
+        edits: { add: cap, turnOff: cap, reset: cap, clear: cap },
+        remove: () => cap,
+      };
     }
     const names = configuredPins(p);
     const locked = policyLocked(p);
     const pinned = names.length > 0;
     const paused = auth.paused();
     return {
+      set: skillCapability(locked ? "policy-locked" : null),
       remove(key: string) {
         const remaining = names.filter(
           (name) => activePromptSkillKey(name) !== activePromptSkillKey(key),
