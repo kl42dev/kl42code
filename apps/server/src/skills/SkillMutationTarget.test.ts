@@ -14,6 +14,7 @@ import {
   type OrchestrationV2AppThread,
   type ServerProvider,
   type ServerProviderSkill,
+  type SkillInventoryPage,
   type SkillInventoryTarget,
   type TaskFolder,
 } from "@t3tools/contracts";
@@ -79,6 +80,20 @@ const git = (cwd: string, ...args: string[]) =>
       GIT_COMMITTER_EMAIL: "test@example.test",
     },
   }).trim();
+
+const sourceRef = (page: SkillInventoryPage, row = page.rows[0]!) => ({
+  snapshotId: page.snapshotId,
+  copyId: row.copyId,
+  aliasId: row.aliases[0]!.aliasId,
+});
+
+const expectRefusal = Effect.fn(function* (
+  proof: Effect.Effect<unknown, { readonly reason: string }>,
+  reason: string,
+) {
+  const result = yield* Effect.result(proof);
+  assert.strictEqual(result._tag === "Failure" ? result.failure.reason : "accepted", reason);
+});
 
 const fixture = Effect.fn(function* (inspectGit?: (input: VcsProcess.VcsProcessInput) => void) {
   const fs = yield* FileSystem.FileSystem;
@@ -267,40 +282,31 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         Effect.gen(function* () {
           const proofs = yield* Target.SkillMutationTarget;
           const missingThread = { ...CHECKOUT, threadId: ThreadId.make("missing") };
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, missingThread, "a"))).reason,
+          yield* expectRefusal(
+            proofs.proveDestination(SESSION, missingThread, "a"),
             "wrong-checkout",
           );
           const original = fx.rows.thread!;
           fx.rows.thread = { ...original, projectId: ProjectId.make("other") };
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, CHECKOUT, "a"))).reason,
-            "wrong-checkout",
-          );
+          yield* expectRefusal(proofs.proveDestination(SESSION, CHECKOUT, "a"), "wrong-checkout");
           fx.rows.thread = { ...original, deletedAt: DateTime.makeUnsafe(AT) };
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, CHECKOUT, "a"))).reason,
-            "wrong-checkout",
-          );
+          yield* expectRefusal(proofs.proveDestination(SESSION, CHECKOUT, "a"), "wrong-checkout");
           fx.rows.thread = original;
           const project = fx.rows.project!;
           fx.rows.project = null;
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, CHECKOUT, "a"))).reason,
+          yield* expectRefusal(
+            proofs.proveDestination(SESSION, CHECKOUT, "a"),
             "target-unavailable",
           );
           fx.rows.project = { ...project, deletedAt: AT };
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, REGISTERED, "a"))).reason,
+          yield* expectRefusal(
+            proofs.proveDestination(SESSION, REGISTERED, "a"),
             "target-unavailable",
           );
           const scratch = fx.path.join(fx.baseDir, "scratch");
           yield* fx.fs.makeDirectory(fx.neutral(scratch), { recursive: true });
           fx.rows.project = { ...project, workspaceRoot: scratch };
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, CHECKOUT, "a"))).reason,
-            "scratch",
-          );
+          yield* expectRefusal(proofs.proveDestination(SESSION, CHECKOUT, "a"), "scratch");
         }),
       );
     }),
@@ -316,22 +322,14 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         Effect.gen(function* () {
           const proofs = yield* Target.SkillMutationTarget;
           const page = yield* fx.snapshot({ kind: "thread", threadId: THREAD });
-          const row = page.rows[0]!;
-          const ref = {
-            snapshotId: page.snapshotId,
-            copyId: row.copyId,
-            aliasId: row.aliases[0]!.aliasId,
-          };
+          const ref = sourceRef(page);
           const before = yield* proofs.proveSource(SESSION, ref, CHECKOUT);
           assert.deepStrictEqual(before.operationClasses, ["filesystem"]);
           const old = fx.path.join(fx.root, "old");
           yield* fx.fs.rename(fx.repo, old);
           yield* fx.fs.makeDirectory(fx.repo);
           yield* fx.fs.rename(fx.path.join(old, ".git"), fx.path.join(fx.repo, ".git"));
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveSource(SESSION, ref, CHECKOUT))).reason,
-            "changed",
-          );
+          yield* expectRefusal(proofs.proveSource(SESSION, ref, CHECKOUT), "changed");
           fx.rows.project = null;
           const after = yield* Effect.result(proofs.proveSource(SESSION, ref, CHECKOUT));
           const comparison = proofs.sameTarget(before, after);
@@ -372,7 +370,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           ] as const) {
             const valid = yield* fx.fs.readFileString(file);
             yield* fx.fs.writeFileString(file, invalid);
-            assert.strictEqual((yield* Effect.flip(prove)).reason, "wrong-checkout");
+            yield* expectRefusal(prove, "wrong-checkout");
             yield* fx.fs.writeFileString(file, valid);
           }
           const rogue = fx.path.join(fx.root, "unregistered");
@@ -384,10 +382,10 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           yield* fx.fs.writeFileString(fx.path.join(rogue, "gitdir"), dotGit + "\n");
           const recordedGitDir = yield* fx.fs.readFileString(dotGit);
           yield* fx.fs.writeFileString(dotGit, `gitdir: ${rogue}\n`);
-          assert.strictEqual((yield* Effect.flip(prove)).reason, "wrong-checkout");
+          yield* expectRefusal(prove, "wrong-checkout");
           yield* fx.fs.writeFileString(dotGit, recordedGitDir);
           yield* fx.fs.rename(real.cwd, fx.path.join(fx.root, "removed"));
-          assert.strictEqual((yield* Effect.flip(prove)).reason, "checkout-fallback");
+          yield* expectRefusal(prove, "checkout-fallback");
         }),
       );
     }),
@@ -417,23 +415,23 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           const proofs = yield* Target.SkillMutationTarget;
           const prove = proofs.proveDestination(SESSION, CHECKOUT, "a");
           place(outside);
-          assert.strictEqual((yield* Effect.flip(prove)).reason, "read-only-task");
+          yield* expectRefusal(prove, "read-only-task");
           place(inside);
           assert.deepStrictEqual((yield* prove).git, { kind: "none", reason: "task-folder" });
           const nested = fx.path.join(inside, "project");
           yield* fx.fs.makeDirectory(fx.neutral(nested), { recursive: true });
           place(inside, nested);
           fx.rows.thread = { ...fx.rows.thread!, worktreePath: inside };
-          assert.strictEqual((yield* Effect.flip(prove)).reason, "wrong-checkout");
+          yield* expectRefusal(prove, "wrong-checkout");
           place(inside);
           yield* fx.init(inside);
-          assert.strictEqual((yield* Effect.flip(prove)).reason, "unowned-repository");
+          yield* expectRefusal(prove, "unowned-repository");
         }),
       );
     }),
   );
 
-  it.effect("refuses a registered submodule and an unrelated alternate checkout", () =>
+  it.effect("refuses a modern submodule and owns its old-layout repository", () =>
     Effect.gen(function* () {
       const fx = yield* fixture();
       yield* fx.init(fx.repo);
@@ -446,13 +444,10 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         Effect.gen(function* () {
           const proofs = yield* Target.SkillMutationTarget;
           fx.rows.thread = { ...fx.rows.thread!, worktreePath: source };
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, CHECKOUT, "a"))).reason,
-            "wrong-checkout",
-          );
+          yield* expectRefusal(proofs.proveDestination(SESSION, CHECKOUT, "a"), "wrong-checkout");
           fx.rows.project = { ...fx.rows.project!, workspaceRoot: sub };
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, REGISTERED, "a"))).reason,
+          yield* expectRefusal(
+            proofs.proveDestination(SESSION, REGISTERED, "a"),
             "unowned-repository",
           );
           const embeddedGitDir = git(
@@ -473,10 +468,9 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             "--unset",
             "core.worktree",
           );
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, REGISTERED, "a"))).reason,
-            "unowned-repository",
-          );
+          const embedded = yield* proofs.proveDestination(SESSION, REGISTERED, "a");
+          assert(embedded.git.kind === "owned");
+          assert.strictEqual(embedded.git.commonDir.path, dotGit);
         }),
       );
     }),
@@ -544,10 +538,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             if (bound.lexicalPath === providerPath) alternate.push(ref);
           }
           assert.lengthOf(alternate, 1);
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveSource(SESSION, alternate[0]!, REGISTERED))).reason,
-            "symlink",
-          );
+          yield* expectRefusal(proofs.proveSource(SESSION, alternate[0]!, REGISTERED), "symlink");
           git(fx.repo, "add", "--", ".claude/skills");
           git(fx.repo, "commit", "-qm", "Track Claude alias");
           const targets = yield* Effect.forEach(refs, (ref) =>
@@ -565,8 +556,8 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           const wrong = yield* Effect.flip(proofs.proveSource(SESSION, refs[0]!, CHECKOUT));
           assert.strictEqual(wrong.reason, "wrong-checkout");
           yield* fx.fs.writeFileString(fx.path.join(claude, ".git"), "gitdir: outside");
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveSource(SESSION, alternate[0]!, REGISTERED))).reason,
+          yield* expectRefusal(
+            proofs.proveSource(SESSION, alternate[0]!, REGISTERED),
             "unowned-repository",
           );
         }),
@@ -659,18 +650,14 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             ["arbitrary", "protected"],
           ] as const) {
             const row = page.rows.find((row) => row.name === name)!;
-            const ref = {
-              snapshotId: page.snapshotId,
-              copyId: row.copyId,
-              aliasId: row.aliases[0]!.aliasId,
-            };
+            const ref = sourceRef(page, row);
             assert.strictEqual(
               (yield* Effect.flip(proofs.proveSource(SESSION, ref, REGISTERED))).reason,
               reason,
             );
           }
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, REGISTERED, "arbitrary"))).reason,
+          yield* expectRefusal(
+            proofs.proveDestination(SESSION, REGISTERED, "arbitrary"),
             "symlink",
           );
 
@@ -679,10 +666,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           const target = fx.path.join(aboveState, fx.path.relative(config.baseDir, library));
           yield* fx.fs.makeDirectory(fx.neutral(library), { recursive: true });
           fx.rows.project = { ...fx.rows.project!, workspaceRoot: target };
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, REGISTERED, "new"))).reason,
-            "protected",
-          );
+          yield* expectRefusal(proofs.proveDestination(SESSION, REGISTERED, "new"), "protected");
         }),
       );
     }),
@@ -749,9 +733,9 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             assert.strictEqual((yield* prove(decomposed)).targetIdentity, accent.targetIdentity);
           } else {
             yield* fx.skill(fx.repo, decomposed);
-            assert.strictEqual((yield* Effect.flip(prove(decomposed))).reason, "invalid-leaf");
+            yield* expectRefusal(prove(decomposed), "invalid-leaf");
           }
-          assert.strictEqual((yield* Effect.flip(prove("../Alpha"))).reason, "invalid-leaf");
+          yield* expectRefusal(prove("../Alpha"), "invalid-leaf");
           assert.strictEqual(
             (yield* proofs.proveDestination(SESSION, CHECKOUT, "Alpha")).targetIdentity,
             alpha.targetIdentity,
@@ -772,7 +756,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         yield* fx.use(
           Effect.gen(function* () {
             const proofs = yield* Target.SkillMutationTarget;
-            const { snapshotId, rows } = yield* fx.snapshot();
+            const page = yield* fx.snapshot();
             if (component === ".agents")
               yield* fx.fs.symlink("missing", fx.path.join(nested, ".git"));
             else yield* fx.init(nested);
@@ -781,21 +765,9 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               REGISTERED,
               component.endsWith("example") ? "example" : "new",
             );
-            const error = yield* Effect.result(dest);
-            assert.strictEqual(
-              error._tag === "Failure" ? error.failure.reason : "accepted",
-              "unowned-repository",
-            );
-            const row = rows[0]!;
-            const source = yield* Effect.result(
-              proofs.proveSource(
-                SESSION,
-                { snapshotId, copyId: row.copyId, aliasId: row.aliases[0]!.aliasId },
-                REGISTERED,
-              ),
-            );
-            assert.strictEqual(
-              source._tag === "Failure" ? source.failure.reason : "accepted",
+            yield* expectRefusal(dest, "unowned-repository");
+            yield* expectRefusal(
+              proofs.proveSource(SESSION, sourceRef(page), REGISTERED),
               "unowned-repository",
             );
           }),
@@ -823,9 +795,8 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
       yield* fx.use(
         Effect.gen(function* () {
           const proofs = yield* Target.SkillMutationTarget;
-          const result = yield* Effect.result(proofs.proveDestination(SESSION, CHECKOUT, "a"));
-          assert.strictEqual(
-            result._tag === "Failure" ? result.failure.reason : "accepted",
+          yield* expectRefusal(
+            proofs.proveDestination(SESSION, CHECKOUT, "a"),
             "unowned-repository",
           );
         }),
@@ -833,17 +804,25 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
     }),
   );
 
-  it.effect(
-    "one reservation covers absent case variants, including pending and repair-required",
-    () =>
+  it.effect.each(["absent case variants", "personal and HOME project destinations"] as const)(
+    "one reservation covers %s, including pending and repair-required",
+    (scenario) =>
       Effect.gen(function* () {
         const fx = yield* fixture();
+        const personal = scenario === "personal and HOME project destinations";
+        if (personal) {
+          yield* fx.init(fx.home);
+          fx.rows.project = { ...fx.rows.project!, workspaceRoot: fx.home };
+        }
         yield* fx.use(
           Effect.gen(function* () {
             const proofs = yield* Target.SkillMutationTarget;
-            const first = yield* proofs.proveDestination(SESSION, REGISTERED, "AbsentSkill");
-            const lower = yield* proofs.proveDestination(SESSION, REGISTERED, "absentskill");
-            assert.deepStrictEqual([first.leaf, lower.leaf], ["AbsentSkill", "absentskill"]);
+            const first = yield* proofs.proveDestination(
+              SESSION,
+              personal ? ENVIRONMENT : REGISTERED,
+              "AbsentSkill",
+            );
+            assert.strictEqual(first.leaf, "AbsentSkill");
             const sql = NodeSqliteClient.layer({ filename: ":memory:" });
             const migrated = Layer.effectDiscard(runMigrations()).pipe(Layer.provideMerge(sql));
             yield* Effect.gen(function* () {
@@ -853,26 +832,39 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
                   issuerSessionId: SESSION.sessionId,
                   requestId: SkillOperationRequestId.make(request),
                   targetIdentity: proof.targetIdentity,
-                  kind: "install-link",
+                  kind: "install-copy",
                   preconditionDigest: "a".repeat(64),
                   plan: { leaf: proof.leaf },
-                  steps: [{ preimage: "absent", postimage: "linked", undo: null }],
+                  steps: [{ preimage: "absent", postimage: "copied", undo: null }],
                 });
+              const attempt = Effect.fn(function* (
+                request: string,
+                intent: typeof REGISTERED | typeof CHECKOUT,
+              ) {
+                const proof = yield* Effect.result(
+                  proofs.proveDestination(SESSION, intent, personal ? first.leaf : "absentskill"),
+                );
+                if (proof._tag === "Failure") return proof.failure.reason;
+                assert.strictEqual(proof.success.parent.path, first.parent.path);
+                if (!personal) assert.strictEqual(proof.success.leaf, "absentskill");
+                const result = yield* Effect.result(reserve(request, proof.success));
+                if (result._tag === "Failure")
+                  return result.failure._tag === "SkillOperationJournalRefused"
+                    ? result.failure.reason
+                    : "sql-error";
+                yield* journal.finish(result.success.operation.opId, "conflict");
+                return "accepted";
+              });
               const pending = yield* reserve("first", first);
-              const parallel = yield* Effect.result(reserve("parallel", lower));
-              if (parallel._tag === "Success")
-                yield* journal.finish(parallel.success.operation.opId, "conflict");
+              const whilePending = yield* attempt("project-pending", REGISTERED);
               yield* journal.finish(pending.operation.opId, "repair-required");
-              const duringRepair = yield* Effect.result(reserve("repair", lower));
+              const whileRepair = yield* attempt("project-repair", REGISTERED);
+              const throughThread = yield* attempt("thread-repair", CHECKOUT);
+              const expected = personal ? "alternate-parent" : "target-conflict";
               assert.deepStrictEqual(
-                [parallel, duringRepair].map((r) =>
-                  r._tag === "Failure" && r.failure._tag === "SkillOperationJournalRefused"
-                    ? r.failure.reason
-                    : "accepted",
-                ),
-                ["target-conflict", "target-conflict"],
+                [whilePending, whileRepair, throughThread],
+                [expected, expected, expected],
               );
-              assert.strictEqual(first.targetIdentity, lower.targetIdentity);
             }).pipe(Effect.provide(Journal.layer.pipe(Layer.provide(migrated))));
           }),
         );
@@ -905,7 +897,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             const renamed = locator + "-saved";
             yield* fx.fs.rename(locator, renamed);
             yield* fx.fs.symlink(renamed, locator);
-            assert.strictEqual((yield* Effect.flip(prove)).reason, "unreadable");
+            yield* expectRefusal(prove, "unreadable");
             yield* fx.fs.remove(locator);
             yield* fx.fs.rename(renamed, locator);
           }
@@ -916,31 +908,8 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             `gitdir: ${fx.path.join(sideways, fx.path.basename(wt.gitDir))}
 `,
           );
-          const hidden = yield* Effect.result(prove);
-          assert.strictEqual(
-            hidden._tag === "Failure" ? hidden.failure.reason : "accepted",
-            "unreadable",
-          );
+          yield* expectRefusal(prove, "unreadable");
           yield* fx.fs.writeFileString(dotGit, pointer);
-          const nested = fx.path.join(wt.cwd, "nested");
-          yield* fx.init(nested);
-          yield* fx.fs.makeDirectory(fx.neutral(nested), { recursive: true });
-          git(
-            wt.cwd,
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            `160000,${git(nested, "rev-parse", "HEAD")},nested`,
-          );
-          fx.rows.project = { ...fx.rows.project!, workspaceRoot: nested };
-          const outer = proofs.proveDestination(SESSION, REGISTERED, "a");
-          assert.strictEqual((yield* Effect.flip(outer)).reason, "unowned-repository");
-          yield* fx.fs.writeFileString(
-            dotGit,
-            `gitdir: ${sideways}
-`,
-          );
-          assert.strictEqual((yield* Effect.flip(outer)).reason, "unreadable");
         }),
       );
     }),
@@ -958,20 +927,31 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
       yield* fx.use(
         Effect.gen(function* () {
           const proofs = yield* Target.SkillMutationTarget;
-          const direct = yield* Effect.result(proofs.proveDestination(SESSION, REGISTERED, "a"));
-          const linked = yield* Effect.result(proofs.proveDestination(SESSION, CHECKOUT, "a"));
-          assert.deepStrictEqual(
-            [
-              direct._tag === "Failure" ? direct.failure.reason : "accepted",
-              linked._tag === "Success" && linked.success.git.kind === "owned"
-                ? linked.success.git.commonDir.path
-                : "refused",
-            ],
-            ["unowned-repository", bare],
-          );
+          const direct = proofs.proveDestination(SESSION, REGISTERED, "a");
+          yield* expectRefusal(direct, "unowned-repository");
+          const linked = yield* proofs.proveDestination(SESSION, CHECKOUT, "a");
+          assert(linked.git.kind === "owned");
+          assert.strictEqual(linked.git.commonDir.path, bare);
+          for (const name of ["HEAD", "objects", "refs"]) {
+            const entry = fx.path.join(bare, name);
+            const saved = entry + "-saved";
+            yield* fx.fs.rename(entry, saved);
+            yield* fx.fs.symlink(saved, entry);
+            yield* expectRefusal(proofs.proveDestination(SESSION, REGISTERED, "a"), "unreadable");
+            yield* fx.fs.remove(entry);
+            yield* fx.fs.rename(saved, entry);
+            if ((yield* HostProcess.Platform) !== "win32") {
+              const { mode } = yield* fx.fs.lstat(entry);
+              yield* fx.fs.chmod(entry, 0);
+              yield* Effect.gen(function* () {
+                if (yield* Effect.isFailure(fx.fs.access(entry, { readable: true })))
+                  yield* expectRefusal(direct, "unreadable");
+              }).pipe(Effect.ensuring(fx.fs.chmod(entry, mode).pipe(Effect.orDie)));
+            }
+          }
           fx.rows.project = { ...fx.rows.project!, workspaceRoot: wt.cwd };
-          assert.strictEqual(
-            (yield* Effect.flip(proofs.proveDestination(SESSION, REGISTERED, "a"))).reason,
+          yield* expectRefusal(
+            proofs.proveDestination(SESSION, REGISTERED, "a"),
             "unowned-repository",
           );
         }),
@@ -979,28 +959,76 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
     }),
   );
 
-  it.effect("owns an embedded repository until the outer index marks it as a gitlink", () =>
+  it.effect.each([
+    "dotfiles",
+    "fake bare shadow",
+    "sibling head folder",
+    "plain project head folder",
+  ] as const)("proves the registered root with %s", (layout) =>
     Effect.gen(function* () {
-      const fx = yield* fixture();
-      yield* fx.init(fx.home);
-      const nested = fx.path.join(fx.home, "project");
-      yield* fx.init(nested);
-      yield* fx.fs.makeDirectory(fx.neutral(nested), { recursive: true });
-      fx.rows.project = { ...fx.rows.project!, workspaceRoot: nested };
+      const reads: VcsProcess.VcsProcessInput[] = [];
+      const fx = yield* fixture((request) => reads.push(request));
+      const parent = fx.path.join(fx.home, "vendor");
+      const project = fx.path.join(parent, "app");
+      if (layout === "dotfiles" || layout === "fake bare shadow") yield* fx.init(fx.home);
+      if (layout !== "plain project head folder") yield* fx.init(project);
+      yield* fx.fs.makeDirectory(fx.neutral(project), { recursive: true });
+      switch (layout) {
+        case "fake bare shadow": {
+          for (const dir of ["objects", "refs"]) {
+            yield* fx.fs.makeDirectory(fx.path.join(parent, dir));
+            yield* fx.fs.writeFileString(fx.path.join(parent, dir, ".keep"), "");
+          }
+          yield* fx.fs.writeFileString(fx.path.join(parent, "HEAD"), "ref: refs/heads/main");
+          git(
+            fx.home,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `160000,${git(project, "rev-parse", "HEAD")},vendor/app`,
+          );
+          yield* fx.fs.copyFile(
+            fx.path.join(fx.home, ".git", "index"),
+            fx.path.join(parent, "index"),
+          );
+          git(
+            fx.home,
+            "add",
+            "vendor/HEAD",
+            "vendor/objects/.keep",
+            "vendor/refs/.keep",
+            "vendor/index",
+          );
+          git(fx.home, "commit", "-qm", "Track fake bare markers");
+          break;
+        }
+        case "sibling head folder":
+        case "plain project head folder": {
+          const cwd = layout === "sibling head folder" ? parent : project;
+          yield* fx.fs.makeDirectory(fx.path.join(cwd, "head"));
+          if (!(yield* fx.fs.exists(fx.path.join(cwd, "HEAD"))))
+            yield* fx.fs.makeDirectory(fx.path.join(cwd, "HEAD"));
+          break;
+        }
+      }
+      fx.rows.project = { ...fx.rows.project!, workspaceRoot: project };
       yield* fx.use(
         Effect.gen(function* () {
           const proofs = yield* Target.SkillMutationTarget;
-          const prove = proofs.proveDestination(SESSION, REGISTERED, "a");
-          const first = yield* Effect.result(prove);
+          const result = yield* Effect.result(proofs.proveDestination(SESSION, REGISTERED, "a"));
+          const gitOwner =
+            result._tag === "Failure"
+              ? result.failure.reason
+              : result.success.git.kind === "owned"
+                ? result.success.git.commonDir.path
+                : result.success.git.reason;
           assert.strictEqual(
-            first._tag === "Success" && first.success.git.kind === "owned"
-              ? first.success.git.commonDir.path
-              : "refused",
-            fx.path.join(nested, ".git"),
+            gitOwner,
+            layout === "plain project head folder"
+              ? "no-repository"
+              : fx.path.join(project, ".git"),
           );
-          const oid = git(nested, "rev-parse", "HEAD");
-          git(fx.home, "update-index", "--add", "--cacheinfo", `160000,${oid},project`);
-          assert.strictEqual((yield* Effect.flip(prove)).reason, "unowned-repository");
+          assert.lengthOf(reads, 0);
         }),
       );
     }),
@@ -1024,8 +1052,8 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
           const proofs = yield* Target.SkillMutationTarget;
           if (shape === "registered linked worktree") {
             fx.rows.project = { ...fx.rows.project!, workspaceRoot: wt.cwd };
-            assert.strictEqual(
-              (yield* Effect.flip(proofs.proveDestination(SESSION, REGISTERED, "a"))).reason,
+            yield* expectRefusal(
+              proofs.proveDestination(SESSION, REGISTERED, "a"),
               "unowned-repository",
             );
           } else {
@@ -1038,10 +1066,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               kind: "none",
               reason: "no-repository",
             });
-            assert.strictEqual(
-              (yield* Effect.flip(proofs.proveDestination(SESSION, CHECKOUT, "a"))).reason,
-              "wrong-checkout",
-            );
+            yield* expectRefusal(proofs.proveDestination(SESSION, CHECKOUT, "a"), "wrong-checkout");
           }
         }),
       );
@@ -1107,49 +1132,32 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               [{ kind: "project", projectId: PROJECT }, REGISTERED],
               [{ kind: "thread", threadId: THREAD }, CHECKOUT],
             ] as const) {
-              const { snapshotId, rows } = yield* fx.snapshot(target);
-              const row = rows.find((row) => row.provenance === "neutral")!;
-              const ref = { snapshotId, copyId: row.copyId, aliasId: row.aliases[0]!.aliasId };
+              const page = yield* fx.snapshot(target);
+              const ref = sourceRef(
+                page,
+                page.rows.find((row) => row.provenance === "neutral")!,
+              );
               const proved = yield* proofs.proveSource(SESSION, ref, ENVIRONMENT);
               keys.push(proved.targetIdentity);
               if (intent.kind !== "environment") {
-                assert.strictEqual(
-                  (yield* Effect.flip(proofs.proveSource(SESSION, ref, intent))).reason,
-                  "alternate-parent",
-                );
-                const workspace = rows.find((row) => row.provenance === "workspace")!;
-                assert.strictEqual(
-                  (yield* Effect.flip(
-                    proofs.proveSource(
-                      SESSION,
-                      {
-                        snapshotId,
-                        copyId: workspace.copyId,
-                        aliasId: workspace.aliases[0]!.aliasId,
-                      },
-                      ENVIRONMENT,
-                    ),
-                  )).reason,
+                yield* expectRefusal(proofs.proveSource(SESSION, ref, intent), "alternate-parent");
+                const workspace = page.rows.find((row) => row.provenance === "workspace")!;
+                yield* expectRefusal(
+                  proofs.proveSource(SESSION, sourceRef(page, workspace), ENVIRONMENT),
                   "wrong-checkout",
                 );
               }
               const other = { ...SESSION, sessionId: AuthSessionId.make("session-b") };
-              assert.strictEqual(
-                (yield* Effect.flip(proofs.proveSource(other, ref, ENVIRONMENT))).reason,
+              yield* expectRefusal(
+                proofs.proveSource(other, ref, ENVIRONMENT),
                 "snapshot-mismatch",
               );
             }
             assert.strictEqual(new Set(keys).size, 1);
             fx.rows.project = { ...fx.rows.project!, workspaceRoot: fx.home };
-            const { snapshotId, rows } = yield* fx.snapshot();
-            const row = rows[0]!;
-            const overlapping = {
-              snapshotId,
-              copyId: row.copyId,
-              aliasId: row.aliases[0]!.aliasId,
-            };
-            assert.strictEqual(
-              (yield* Effect.flip(proofs.proveSource(SESSION, overlapping, REGISTERED))).reason,
+            const overlapping = sourceRef(yield* fx.snapshot());
+            yield* expectRefusal(
+              proofs.proveSource(SESSION, overlapping, REGISTERED),
               "alternate-parent",
             );
             assert.strictEqual(
@@ -1172,9 +1180,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
       yield* fx.use(
         Effect.gen(function* () {
           const proofs = yield* Target.SkillMutationTarget;
-          const { snapshotId, rows } = yield* fx.snapshot();
-          const row = rows[0]!;
-          const ref = { snapshotId, copyId: row.copyId, aliasId: row.aliases[0]!.aliasId };
+          const ref = sourceRef(yield* fx.snapshot());
           yield* proofs.proveSource(SESSION, ref, REGISTERED);
           if (change === "definition inode replaced") {
             yield* fx.fs.rename(file, fx.path.join(fx.root, "old-file"));
@@ -1185,11 +1191,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
             yield* fx.fs.makeDirectory(skill, { recursive: true });
             yield* fx.fs.link(fx.path.join(old, "a", "SKILL.md"), file);
           }
-          const result = yield* Effect.result(proofs.proveSource(SESSION, ref, REGISTERED));
-          assert.strictEqual(
-            result._tag === "Failure" ? result.failure.reason : "accepted",
-            "changed",
-          );
+          yield* expectRefusal(proofs.proveSource(SESSION, ref, REGISTERED), "changed");
         }),
       );
     }),

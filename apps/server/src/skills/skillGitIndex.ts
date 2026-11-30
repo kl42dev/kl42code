@@ -62,5 +62,3 @@ export const makeReadSkillGitIndex = Effect.gen(function* () {
     return result.stdout;
   });
 });
-
-export type ReadSkillGitIndex = Effect.Success<typeof makeReadSkillGitIndex>;

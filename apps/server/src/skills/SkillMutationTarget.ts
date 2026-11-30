@@ -202,7 +202,7 @@ const make = Effect.gen(function* () {
   const threads = yield* ProjectionStore.ProjectionStoreV2;
   const readIndex = yield* makeReadSkillGitIndex;
   const inventory = yield* Inventory.SkillInventory;
-  const resolveCheckout = yield* makeResolveSkillCheckoutEvidence(readIndex);
+  const resolveCheckout = yield* makeResolveSkillCheckoutEvidence("mutation");
   const bounded = (p: string) =>
     resolvePathBounded(p).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
@@ -503,6 +503,17 @@ const make = Effect.gen(function* () {
     };
   };
 
+  const rejectPersonalOverlap = Effect.fn("SkillMutationTarget.rejectPersonalOverlap")(function* (
+    owner: Effect.Success<ReturnType<typeof locateOwner>>,
+    kind: RootKind,
+  ) {
+    if (owner.scope === "environment" || !SOURCE_ROOTS.environment.some((root) => root === kind))
+      return;
+    const personal = yield* bounded(home);
+    if (personal.status === "found" && personal.canonicalPath === owner.root.path)
+      return yield* refuse("alternate-parent");
+  });
+
   const proveSource: SkillMutationTarget["Service"]["proveSource"] = Effect.fn(
     "SkillMutationTarget.proveSource",
   )(function* (session, ref, intent) {
@@ -530,14 +541,7 @@ const make = Effect.gen(function* () {
     if (file?.toLowerCase() !== "skill.md" || leaf === undefined || aliasKind === undefined)
       return yield* refuse("alternate-parent");
 
-    if (
-      intent.kind !== "environment" &&
-      SOURCE_ROOTS.environment.some((kind) => kind === aliasKind)
-    ) {
-      const personal = yield* bounded(home);
-      if (personal.status === "found" && personal.canonicalPath === owner.root.path)
-        return yield* refuse("alternate-parent");
-    }
+    yield* rejectPersonalOverlap(owner, aliasKind);
 
     let claudeAlias = false;
     if (aliasKind === CLAUDE) {
@@ -581,6 +585,7 @@ const make = Effect.gen(function* () {
     yield* requireAuthority(session);
     if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
     const owner = yield* locateOwner(destination);
+    yield* rejectPersonalOverlap(owner, NEUTRAL);
     const observed = yield* proveEntry(owner, NEUTRAL, leaf);
     return seal(session, destination, owner, NEUTRAL, observed, null);
   });
