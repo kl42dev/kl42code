@@ -170,6 +170,17 @@ describe("validateBrokerMcpHttpUrl", () => {
       },
     },
     {
+      name: "DNS trailing dot FQDN",
+      url: "https://example.test./mcp",
+      ok: true,
+      tuple: {
+        origin: "https://example.test.",
+        hostname: "example.test.",
+        port: 443,
+        pathname: "/mcp",
+      },
+    },
+    {
       name: "punycode IDN host",
       url: "https://xn--bcher-kva.example/mcp",
       ok: true,
@@ -237,6 +248,14 @@ describe("validateBrokerMcpHttpUrl", () => {
     { name: "non-punycode IDN host", url: "https://bücher.example/mcp", ok: false },
     { name: "non-canonical IPv4", url: "https://0177.0.0.1/", ok: false },
     { name: "non-canonical IPv6", url: "https://[0:0:0:0:0:0:0:1]/", ok: false },
+    { name: "empty authority triple slash", url: "https:///example.test/mcp", ok: false },
+    { name: "empty port after colon", url: "https://example.test:/mcp", ok: false },
+    { name: "empty interior DNS label", url: "https://a..test/mcp", ok: false },
+    { name: "dot-only host", url: "https://./mcp", ok: false },
+    { name: "double trailing dot host", url: "https://example.test../mcp", ok: false },
+    { name: "leading hyphen DNS label", url: "https://-bad.example/mcp", ok: false },
+    { name: "trailing hyphen DNS label", url: "https://bad-.example/mcp", ok: false },
+    { name: "underscore in DNS host", url: "https://bad_host.example/mcp", ok: false },
   ])("URL rule: $name", ({ url, ok, tuple }) => {
     const result = validateBrokerMcpHttpUrl(url);
     expect(result.ok).toBe(ok);
@@ -250,20 +269,57 @@ describe("validateBrokerMcpHttpUrl", () => {
     }
   });
 
-  it("normalizes benign authoring UI URLs without silently rewriting invalid forms", () => {
-    expect(normalizeBrokerMcpHttpUrl("  HTTPS://MCP.Example.COM:443  ")).toBe(
-      "https://mcp.example.com/",
-    );
-    expect(normalizeBrokerMcpHttpUrl("https://bücher.example/mcp")).toBe(
-      "https://xn--bcher-kva.example/mcp",
-    );
-    expect(normalizeBrokerMcpHttpUrl("https://100.64.0.1:8443/mcp")).toBe(
-      "https://100.64.0.1:8443/mcp",
-    );
-    expect(normalizeBrokerMcpHttpUrl("https://mcp.example.com/a/../b")).toBeNull();
-    expect(normalizeBrokerMcpHttpUrl("https://mcp.example.com/mcp?a=1")).toBeNull();
-    expect(normalizeBrokerMcpHttpUrl("https://user@mcp.example.com/")).toBeNull();
-    expect(normalizeBrokerMcpHttpUrl("http://mcp.example.com/")).toBeNull();
+  it.each([
+    {
+      name: "uppercase scheme/host and default port with outer spaces",
+      raw: "  HTTPS://MCP.Example.COM:443  ",
+      expected: "https://mcp.example.com/",
+    },
+    {
+      name: "IDN punycode host",
+      raw: "https://bücher.example/mcp",
+      expected: "https://xn--bcher-kva.example/mcp",
+    },
+    {
+      name: "IDN eszett host",
+      raw: "https://faß.example/mcp",
+      expected: "https://xn--fa-hia.example/mcp",
+    },
+    {
+      name: "DNS trailing dot",
+      raw: "https://example.test./mcp",
+      expected: "https://example.test./mcp",
+    },
+    {
+      name: "IPv6 compression and default port",
+      raw: "https://[0:0:0:0:0:0:0:1]:443/mcp",
+      expected: "https://[::1]/mcp",
+    },
+    { name: "IPv6 custom port", raw: "https://[::1]:9443/mcp", expected: "https://[::1]:9443/mcp" },
+    {
+      name: "IPv4 custom port",
+      raw: "https://100.64.0.1:8443/mcp",
+      expected: "https://100.64.0.1:8443/mcp",
+    },
+    { name: "dot-dot path segment", raw: "https://mcp.example.com/a/../b", expected: null },
+    { name: "query string", raw: "https://mcp.example.com/mcp?a=1", expected: null },
+    { name: "userinfo", raw: "https://user@mcp.example.com/", expected: null },
+    { name: "http scheme", raw: "http://mcp.example.com/", expected: null },
+    { name: "empty authority triple slash", raw: "https:///example.test/mcp", expected: null },
+    { name: "empty port after colon", raw: "https://example.test:/mcp", expected: null },
+    { name: "empty IPv6 port after colon", raw: "https://[::1]:/mcp", expected: null },
+    {
+      name: "trailing newline control character",
+      raw: "https://example.test/mcp\n",
+      expected: null,
+    },
+    { name: "leading tab control character", raw: "\thttps://example.test/mcp", expected: null },
+    { name: "empty interior DNS label", raw: "https://a..test/mcp", expected: null },
+    { name: "dot-only host", raw: "https://./mcp", expected: null },
+    { name: "double trailing dot host", raw: "https://example.test../mcp", expected: null },
+    { name: "leading hyphen DNS label", raw: "https://-bad.example/mcp", expected: null },
+  ])("normalizeBrokerMcpHttpUrl: $name", ({ raw, expected }) => {
+    expect(normalizeBrokerMcpHttpUrl(raw)).toBe(expected);
   });
 });
 

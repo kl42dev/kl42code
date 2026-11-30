@@ -500,6 +500,10 @@ const MCP_URL_DISALLOWED_CHAR_PATTERN = /[\u0000-\u0020\u007f-\u009f\\?#]/;
 const BROKER_STDIO_COMMAND_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const BROKER_MCP_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9a-z]{1,64}$/;
 const PERCENT_HEX_PATTERN = /^[0-9A-Fa-f]{2}$/;
+const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const IPV4_CANONICAL_PATTERN =
+  /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$/;
+const RAW_PORT_PATTERN = /^[0-9]{1,5}$/;
 const MAX_UNAMBIGUOUS_JSON_DEPTH = 32;
 
 const compareLibraryCodeUnits = (left: string, right: string) =>
@@ -589,6 +593,42 @@ function hasUnsafePathSegments(pathname: string): boolean {
   return false;
 }
 
+function hasValidRawAuthority(rawAuthority: string): boolean {
+  if (rawAuthority.length === 0 || rawAuthority.includes("@")) return false;
+  if (rawAuthority.startsWith("[")) {
+    const closeIndex = rawAuthority.indexOf("]");
+    if (closeIndex <= 1) return false;
+    const rest = rawAuthority.slice(closeIndex + 1);
+    if (rest.length === 0) return true;
+    if (!rest.startsWith(":")) return false;
+    const portText = rest.slice(1);
+    if (!RAW_PORT_PATTERN.test(portText)) return false;
+    const port = Number(portText);
+    return port >= 1 && port <= 65535;
+  }
+  if (rawAuthority.includes("[") || rawAuthority.includes("]")) return false;
+  const colonIndex = rawAuthority.indexOf(":");
+  if (colonIndex === -1) return true;
+  if (rawAuthority.indexOf(":", colonIndex + 1) !== -1) return false;
+  const hostText = rawAuthority.slice(0, colonIndex);
+  const portText = rawAuthority.slice(colonIndex + 1);
+  if (hostText.length === 0 || !RAW_PORT_PATTERN.test(portText)) return false;
+  const port = Number(portText);
+  return port >= 1 && port <= 65535;
+}
+
+function isValidBrokerMcpHostname(hostname: string): boolean {
+  if (hostname.startsWith("[") && hostname.endsWith("]")) {
+    return hostname.length > 2;
+  }
+  if (IPV4_CANONICAL_PATTERN.test(hostname)) {
+    return true;
+  }
+  const base = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
+  if (base.length === 0 || base.length > 253) return false;
+  return base.split(".").every((label) => DNS_LABEL_PATTERN.test(label));
+}
+
 /**
  * Single authoring/admission URL rule for broker HTTP MCP definitions: HTTPS only, DNS name or IP
  * literal on any valid port (1..65535), explicit normalized path, exact WHATWG canonical bytes,
@@ -618,6 +658,9 @@ export function validateBrokerMcpHttpUrl(input: string): BrokerMcpHttpUrlValidat
   if (rawAuthority.includes("@")) {
     return { ok: false, reason: "userinfo" };
   }
+  if (!hasValidRawAuthority(rawAuthority)) {
+    return { ok: false, reason: "syntax" };
+  }
   let parsed: URL;
   try {
     parsed = new URL(input);
@@ -629,7 +672,7 @@ export function validateBrokerMcpHttpUrl(input: string): BrokerMcpHttpUrlValidat
   if (parsed.search !== "" || parsed.hash !== "") {
     return { ok: false, reason: "query-or-fragment" };
   }
-  if (parsed.hostname.length === 0) return { ok: false, reason: "syntax" };
+  if (!isValidBrokerMcpHostname(parsed.hostname)) return { ok: false, reason: "syntax" };
   const port = parsed.port === "" ? 443 : Number(parsed.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return { ok: false, reason: "port" };
@@ -653,12 +696,14 @@ export function validateBrokerMcpHttpUrl(input: string): BrokerMcpHttpUrlValidat
 }
 
 /**
- * UI-side normalizer: trims outer whitespace, lowercases scheme/host, punycode-encodes IDN hosts,
- * strips default `:443`, and appends root `/`, without ever silently rewriting queries, fragments,
- * userinfo, backslashes, or dot segments.
+ * UI-side normalizer: rejects control characters before trimming outer ASCII spaces, validates raw
+ * authority structure before `new URL`, lowercases scheme/host, punycode-encodes IDN hosts,
+ * compresses IPv6, strips default `:443`, and appends root `/`, without ever silently repairing
+ * malformed authorities, queries, fragments, userinfo, backslashes, or dot segments.
  */
 export function normalizeBrokerMcpHttpUrl(raw: string): string | null {
-  const trimmed = raw.trim();
+  if (MCP_CONTROL_CHAR_PATTERN.test(raw)) return null;
+  const trimmed = raw.replace(/^ +| +$/g, "");
   const bytes = utf8ByteLength(trimmed);
   if (bytes <= 0 || bytes > LIBRARY_BROKER_MCP_URL_MAX_BYTES) return null;
   if (MCP_URL_DISALLOWED_CHAR_PATTERN.test(trimmed)) return null;
@@ -668,7 +713,7 @@ export function normalizeBrokerMcpHttpUrl(raw: string): string | null {
   const pathStart = trimmed.indexOf("/", authorityStart);
   const rawAuthority =
     pathStart === -1 ? trimmed.slice(authorityStart) : trimmed.slice(authorityStart, pathStart);
-  if (rawAuthority.includes("@")) return null;
+  if (!hasValidRawAuthority(rawAuthority)) return null;
   if (pathStart !== -1 && hasUnsafePathSegments(trimmed.slice(pathStart))) return null;
   let parsed: URL;
   try {
