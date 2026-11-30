@@ -9,7 +9,7 @@ import {
   activePromptCopyMatchesFilePath,
   unpinsAfterActivePromptDelete,
 } from "../providerSkills.ts";
-import { validateSkillsPinEdit } from "../skillsManager.ts";
+import { resolveSkillsPins, validateSkillsPinEdit } from "../skillsManager.ts";
 import { checkoutInput, type SkillsAuthority } from "./skillsAuthority.ts";
 import { failure, invalidCursor, type SkillsSources } from "./skillsSources.ts";
 import type {
@@ -59,6 +59,7 @@ export function createSkillsActions(
   sources: SkillsSources,
   changed: () => void,
   canAct: () => boolean,
+  selectedDriver: () => ProviderDriverKind | undefined,
 ) {
   let panel: Panel | null = null;
   let active: Panel | null = null;
@@ -149,17 +150,21 @@ export function createSkillsActions(
   const scopePins = (scope: Detail<"pins">["scope"]) => {
     const { launch } = read();
     const settings = auth.settings();
-    const project = launch.project
-      ? settings?.projectSettingsOverrides[launch.project.projectId]
-      : undefined;
-    const defaults = settings?.defaultActivePromptSkills ?? [];
-    if (scope === "environment") return { stored: defaults, inherited: defaults };
-    if (scope === "project")
-      return { stored: project?.defaultActivePromptSkills ?? null, inherited: defaults };
-    return {
-      stored: scope === "thread" ? (launch.thread?.activePromptSkills ?? null) : null,
-      inherited: project?.defaultActivePromptSkills ?? defaults,
-    };
+    const projectId = launch.project?.projectId ?? null;
+    const inherited = resolveSkillsPins(
+      scope === "environment" ? undefined : settings,
+      scope === "driver" || scope === "thread" ? projectId : null,
+      scope === "thread" ? selectedDriver() : undefined,
+    );
+    const stored =
+      scope === "environment"
+        ? (settings?.defaultActivePromptSkills ?? [])
+        : scope === "project" && projectId
+          ? (settings?.projectSettingsOverrides[projectId]?.defaultActivePromptSkills ?? null)
+          : scope === "thread"
+            ? (launch.thread?.activePromptSkills ?? null)
+            : null;
+    return { stored, inherited: inherited.configured, inheritedSource: inherited.source };
   };
   async function writePins(
     p: Detail<"pins">,
@@ -227,7 +232,7 @@ export function createSkillsActions(
     if (value?.kind === "pins") return value;
     const { tab } = read();
     return tab === "thread" || tab === "project" || tab === "environment"
-      ? ({ kind: "pins", scope: tab, stored: scopePins(tab).stored } as const)
+      ? ({ kind: "pins", scope: tab, ...scopePins(tab) } as const)
       : null;
   }
   function inspect(launch: SkillsView["launch"], registered: boolean, signal: AbortSignal) {
@@ -318,12 +323,14 @@ export function createSkillsActions(
         { projectId, ...(afterDriver ? { afterDriver } : {}) },
         signal,
       );
+      if (signal.aborted) throw stale;
       const entry = view.entries.find((e) => e.driver === driver);
       if (entry || !view.nextDriver || view.nextDriver >= driver)
         return {
           kind: "pins",
           scope: "driver",
           driver,
+          ...scopePins("driver"),
           stored: entry?.skillNames ?? null,
           lockedByPolicy: view.lockedByPolicy,
         };
@@ -568,7 +575,7 @@ export function createSkillsActions(
       )
         return Promise.resolve(denied);
       if (scope !== "driver") {
-        begin(["inventory"], { kind: "pins", scope, stored: scopePins(scope).stored });
+        begin(["inventory"], { kind: "pins", scope, ...scopePins(scope) });
         changed();
         return Promise.resolve(done);
       }
@@ -928,10 +935,11 @@ export function createSkillsActions(
     },
     snapshot() {
       const p = canAct() ? detail() : null;
+      const pins = p?.kind === "pins" ? scopePins(p.scope) : null;
       return {
         detail:
-          p?.kind === "pins" && p.scope !== "driver"
-            ? { ...p, stored: scopePins(p.scope).stored }
+          p?.kind === "pins" && pins
+            ? { ...p, ...pins, stored: p.scope === "driver" ? p.stored : pins.stored }
             : detail(),
         busy: busy || p?.kind === "loading",
         packageTools,

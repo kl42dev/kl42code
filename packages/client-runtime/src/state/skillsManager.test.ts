@@ -1015,6 +1015,85 @@ describe("Skills source replacement", () => {
   });
 });
 
+it("shows the configured fallback at each pins scope, even under a driver override", async () => {
+  const driver = ProviderDriverKind.make("codex");
+  using h = setup({
+    context: { ...context, savedThreadId: null, draftProjectId: project, requestedDriver: driver },
+    capabilities: {
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        defaultActivePromptSkills: ["base"],
+        projectSettingsOverrides: {
+          [project]: { activePromptSkillsByDriver: { [driver]: ["harness"] } },
+        },
+      },
+    },
+    replies: {
+      getProjectHarnessPins: fake({
+        projectId: project,
+        entries: [],
+        nextDriver: null,
+        lockedByPolicy: null,
+      }),
+    },
+  });
+  h.open();
+  for (const scope of ["project", "driver", "environment"] as const) {
+    await h.adapter.openPins(scope, driver);
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "pins",
+      scope,
+      inherited: scope === "environment" ? [] : ["base"],
+      inheritedSource: scope === "environment" ? "none" : "environment",
+    });
+  }
+  const current = h.registry.get(h.envs(host));
+  if (!current.config) throw new Error("Missing held settings");
+  const settings = {
+    ...current.config.settings,
+    projectSettingsOverrides: {
+      [project]: {
+        defaultActivePromptSkills: ["project"],
+        activePromptSkillsByDriver: { [driver]: ["harness"] },
+      },
+    },
+  };
+  h.registry.set(h.envs(host), {
+    ...current,
+    config: {
+      ...current.config,
+      settings,
+      providers: [
+        {
+          instanceId: ProviderInstanceId.make("codex"),
+          driver,
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-01-01T00:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        },
+      ],
+    },
+  });
+  await h.adapter.openPins("driver", driver);
+  expect(h.adapter.getSnapshot().detail).toMatchObject({
+    inherited: ["project"],
+    inheritedSource: "project",
+  });
+  h.adapter.setContext(context);
+  await h.adapter.openPins("thread");
+  expect(h.adapter.getSnapshot().detail).toMatchObject({
+    stored: null,
+    inherited: ["harness"],
+    inheritedSource: "driver",
+  });
+});
+
 describe("Skills Local revision details", () => {
   it("keeps the saved selection separate from the inspected worktree lock", async () => {
     const summary = {

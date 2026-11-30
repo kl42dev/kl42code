@@ -3381,6 +3381,8 @@
       "scope": "driver",
       "driver": "codex",
       "stored": ["review"],
+      "inherited": [],
+      "inheritedSource": "none",
       "lockedByPolicy": {
         "path": "activePromptsEnabled",
         "organization": "Fixture"

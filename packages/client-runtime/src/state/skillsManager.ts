@@ -165,6 +165,8 @@ export type SkillsDetail =
       readonly scope: PinScope;
       readonly driver?: ProviderDriverKind;
       readonly stored: readonly string[] | null;
+      readonly inherited: readonly string[];
+      readonly inheritedSource: ReturnType<typeof resolveSkillsPins>["source"];
       readonly lockedByPolicy?: ProjectHarnessPinsView["lockedByPolicy"];
     }
   | {
@@ -414,7 +416,6 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     if (evicted || !panel) actions.close(id);
     else if (panel.state === "current" && actions.owns(id)) panel.state = "checking";
   });
-  const actions = createSkillsActions(read, authority, sources, update, canAct);
   const selectedDriver = () => {
     const { launch, context } = view;
     return (
@@ -422,6 +423,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       (launch.thread === null ? context.requestedDriver : undefined)
     );
   };
+  const actions = createSkillsActions(read, authority, sources, update, canAct, selectedDriver);
   function update() {
     const previous = snapshot;
     const rendered = sources.rows();
