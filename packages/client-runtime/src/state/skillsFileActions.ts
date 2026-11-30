@@ -51,8 +51,6 @@ export function createSkillsFileActions({
   publishReceipt: (receipt: SkillsFileReceipt) => void;
   transition: (p: ActionPanel, event: "conflict" | "recovered") => void;
 }) {
-  const targetChanged = (target: SkillsTargetId | undefined) =>
-    target !== undefined && target !== targetId();
   async function write<A>(
     operation: "create" | "save" | "delete",
     target: SkillsTargetId,
@@ -175,7 +173,7 @@ export function createSkillsFileActions({
   };
   const methods = {
     async createSkill(input, pinOnCreate = false, targetIdentity) {
-      if (targetChanged(targetIdentity)) return changedTarget;
+      if (targetIdentity !== targetId()) return changedTarget;
       const { launch, tab, context } = read();
       if (!canAct()) return denied;
       const identity = targetId();
@@ -225,7 +223,7 @@ export function createSkillsFileActions({
       return result;
     },
     async saveFile(content, targetIdentity) {
-      if (targetChanged(targetIdentity)) return changedTarget;
+      if (targetIdentity !== targetId()) return changedTarget;
       const p = panel();
       const value = p?.detail;
       if (!p || value?.kind !== "inventory" || value.saveError || !value.binding?.canEdit)

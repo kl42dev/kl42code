@@ -503,6 +503,7 @@ describe("Skills manager QA-2 regressions", () => {
     const pending = h.adapter.createSkill(
       { instanceId: codexProvider.instanceId, scope: "user", name: "Skill A", body: "Body" },
       true,
+      h.adapter.getSnapshot().target.id,
     );
     await createStarted.promise;
 
@@ -562,6 +563,7 @@ describe("Skills manager QA-2 regressions", () => {
     const pending = h.adapter.createSkill(
       { instanceId: codexProvider.instanceId, scope: "user", name: "Proj Skill", body: "Body" },
       true,
+      h.adapter.getSnapshot().target.id,
     );
     await createStarted.promise;
 
@@ -602,6 +604,7 @@ describe("Skills manager QA-2 regressions", () => {
       const result = h.adapter.createSkill(
         { instanceId: codexProvider.instanceId, scope: "user", name: "Skill", body: "Body" },
         true,
+        h.adapter.getSnapshot().target.id,
       );
       const signal = await started.promise;
       if (exit === "hide") h.adapter.setVisible(false);
@@ -632,6 +635,7 @@ describe("Skills manager QA-2 regressions", () => {
     const result = h.adapter.createSkill(
       { instanceId: codexProvider.instanceId, scope: "user", name: "Created", body: "Body" },
       true,
+      h.adapter.getSnapshot().target.id,
     );
     h.adapter.setContext(contextB);
     await expect(result).resolves.toEqual({
@@ -1201,6 +1205,7 @@ describe("Skills manager QA-2 ordering controls", () => {
     const result = await h.adapter.createSkill(
       { instanceId: codexProvider.instanceId, scope: "user", name: "Disk OK", body: "Body" },
       true,
+      h.adapter.getSnapshot().target.id,
     );
     expect(result).toEqual({
       ok: true,

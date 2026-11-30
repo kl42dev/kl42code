@@ -427,8 +427,8 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
   clearPins(): Promise<SkillsResult>;
   createSkill(
     input: Omit<ActivePromptCreateSkillInput, "cwd">,
-    pinOnCreate?: boolean,
-    target?: SkillsTargetId,
+    pinOnCreate: boolean | undefined,
+    target: SkillsTargetId,
   ): Promise<
     SkillsResult<{
       readonly name: string;
@@ -437,7 +437,7 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
       readonly pinError?: string;
     }>
   >;
-  saveFile(content: string, target?: SkillsTargetId): Promise<SkillsResult>;
+  saveFile(content: string, target: SkillsTargetId): Promise<SkillsResult>;
   deleteFile(): Promise<
     SkillsResult<ActivePromptDeleteSkillResult & { readonly pinError?: string }>
   >;
@@ -454,7 +454,7 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
     entry: Pick<LibrarySelectionEntry, "packageId" | "revisionId">,
   ): Promise<SkillsResult>;
   discardSelectionReview(): void;
-  commitSelection(target?: SkillsTargetId): Promise<SkillsResult>;
+  commitSelection(target: SkillsTargetId): Promise<SkillsResult>;
   writeLock(): Promise<SkillsResult>;
   previewPull(ref: ConnectSkillsActionRef, destination: EnvironmentId): Promise<SkillsResult>;
   previewPublish(ref: LocalRef, destination: ConnectSkillsScopeRef): Promise<SkillsResult>;

@@ -151,7 +151,7 @@ export function createSkillsSelectionActions({
       changed();
     },
     commitSelection(targetIdentity) {
-      if (targetIdentity !== undefined && targetIdentity !== targetId())
+      if (targetIdentity !== targetId())
         return Promise.resolve({ ok: false, error: "target-changed" } as const);
       const p = panel();
       const value = p?.detail;

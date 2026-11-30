@@ -876,7 +876,9 @@ describe("Skills guarded actions", () => {
       await h.when(({ detail }) => detail?.kind === "inventory");
       expect(h.adapter.getSnapshot().permissions.saveFile).toBe(false);
       expect(h.adapter.getSnapshot().permissions.deleteFile).toBe(false);
-      await expect(h.adapter.saveFile("new")).resolves.toMatchObject({ ok: false });
+      await expect(
+        h.adapter.saveFile("new", h.adapter.getSnapshot().target.id),
+      ).resolves.toMatchObject({ ok: false });
       expect(h.names()).not.toContain("writeActivePromptSkill");
     }
   });
@@ -1139,7 +1141,7 @@ it.each(["saved", "conflict"] as const)(
     h.adapter.setQuery("different search");
     expect(h.adapter.getSnapshot().detail).toBe(detail);
     expect(h.adapter.getSnapshot().rows).toEqual([]);
-    const result = await h.adapter.saveFile("Draft");
+    const result = await h.adapter.saveFile("Draft", h.adapter.getSnapshot().target.id);
     if (outcome === "saved") {
       expect(result).toEqual({ ok: true, value: undefined });
       expect(h.adapter.getSnapshot().detail).toMatchObject({
@@ -1175,8 +1177,12 @@ it("forwards both file CAS tokens and advances only the revision after a save", 
   h.open();
   h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
   await h.when(({ permissions }) => permissions.saveFile);
-  await expect(h.adapter.saveFile("First draft")).resolves.toMatchObject({ ok: true });
-  await expect(h.adapter.saveFile("Second draft")).resolves.toMatchObject({ ok: true });
+  await expect(
+    h.adapter.saveFile("First draft", h.adapter.getSnapshot().target.id),
+  ).resolves.toMatchObject({ ok: true });
+  await expect(
+    h.adapter.saveFile("Second draft", h.adapter.getSnapshot().target.id),
+  ).resolves.toMatchObject({ ok: true });
   h.adapter.closeDetail();
   h.adapter.refresh();
   expect(h.adapter.getSnapshot().fileReceipt).toMatchObject({ kind: "saved" });
@@ -1460,7 +1466,7 @@ describe("Skills shell contracts", () => {
           body: "Draft",
         },
         false,
-        draft?.id,
+        draft.id,
       ),
     ).resolves.toEqual({ ok: false, error: "target-changed" });
     expect(h.counts.filter(({ name }) => name === "createActivePromptSkill")).toEqual([]);
@@ -1878,7 +1884,9 @@ describe("Skills Local revision details", () => {
     expect(h.adapter.getSnapshot().detail).not.toMatchObject({
       review: { entries: [{ componentIds: expect.anything() }] },
     });
-    await expect(h.adapter.commitSelection()).resolves.toMatchObject({ ok: false });
+    await expect(
+      h.adapter.commitSelection(h.adapter.getSnapshot().target.id),
+    ).resolves.toMatchObject({ ok: false });
     expect(h.names()).not.toContain("commitSelection");
     const calls = h.names();
     const environment = h.envs(host);
@@ -1988,6 +1996,7 @@ it.each([
       h.adapter.createSkill(
         { instanceId: provider.instanceId, scope: "user", name: "Created", body: "Example" },
         true,
+        h.adapter.getSnapshot().target.id,
       ),
     ).resolves.toEqual({ ok: true, value: { name: "created", discovered, pinned } });
     const write = h.counts.find(({ name }) => name === "setActivePrompts")?.request;
@@ -2114,7 +2123,9 @@ describe("Skills suspension", () => {
       h.adapter.loadMore("local");
       h.adapter.backToFirstResults();
       h.adapter.openDetail(listed.rows[0]!.ref);
-      await expect(h.adapter.saveFile("draft")).resolves.toEqual({ ok: false, error: "denied" });
+      await expect(h.adapter.saveFile("draft", h.adapter.getSnapshot().target.id)).resolves.toEqual(
+        { ok: false, error: "denied" },
+      );
       expect(h.adapter.getSnapshot().detail).toBe(detail);
       expect(h.names()).toEqual([
         "listSkillInventory",
@@ -2192,7 +2203,10 @@ describe("Skills suspension", () => {
     expect(stale.detail).toBe(detail);
     expect(stale.permissions.saveFile).toBe(false);
     expect(stale.permissions.deleteFile).toBe(false);
-    await expect(adapter.saveFile("draft")).resolves.toEqual({ ok: false, error: "denied" });
+    await expect(adapter.saveFile("draft", adapter.getSnapshot().target.id)).resolves.toEqual({
+      ok: false,
+      error: "denied",
+    });
     expect(h.names()).not.toContain("writeActivePromptSkill");
     adapter.setSuspended(true);
     h.close();
@@ -2498,7 +2512,7 @@ describe("Skills suspension", () => {
       h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
       const { detail } = await h.when(({ permissions }) => permissions.saveFile);
       const completed = vi.fn();
-      const write = h.adapter.saveFile("draft");
+      const write = h.adapter.saveFile("draft", h.adapter.getSnapshot().target.id);
       void write.then(completed);
       const signal = await entered.promise;
       h.adapter.setSuspended(true);
@@ -3201,7 +3215,7 @@ describe("Skills suspension review", () => {
     h.adapter.setVisible(true);
     h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
     await h.when(({ permissions }) => permissions.saveFile);
-    const save = h.adapter.saveFile("my local edit");
+    const save = h.adapter.saveFile("my local edit", h.adapter.getSnapshot().target.id);
     const signal = await entered.promise;
     h.publishConnect({ account: null, teamsStatus: "idle", spaces: [], evictionGeneration: 1 });
     expect(signal.aborted).toBe(false);
@@ -3430,7 +3444,7 @@ describe("Skills suspension review", () => {
       h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
       await h.when(({ detail }) => detail?.kind === "local");
       await h.adapter.previewSelection([{ packageId, revisionId, componentIds: [componentId] }]);
-      const commit = h.adapter.commitSelection();
+      const commit = h.adapter.commitSelection(h.adapter.getSnapshot().target.id);
       await entered.promise;
       h.adapter.setSuspended(true);
       reply.resolve({ ...localSelection, generation: 8 });
@@ -3949,7 +3963,7 @@ describe("Skills suspension review", () => {
       h.adapter.setVisible(true);
       h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
       await h.when(({ permissions }) => permissions.saveFile);
-      const write = h.adapter.saveFile("draft");
+      const write = h.adapter.saveFile("draft", h.adapter.getSnapshot().target.id);
       await writeEntered.promise;
       h.adapter.setSuspended(true);
       const listener = vi.fn();
@@ -4117,4 +4131,72 @@ describe("Skills contracts state review", () => {
             : null,
     );
   });
+
+  it("F2 refuses an unbound Create after switching environments", async () => {
+    using h = setupSuspend({
+      context: { ...context, savedThreadId: null },
+      capabilities: { providers: [creatableProvider("codex")] },
+      replies: { createActivePromptSkill: fake({ name: "fresh", discovered: true }) },
+    });
+    h.open();
+    h.adapter.setContext({ ...context, savedThreadId: null, environmentId: linked });
+    const createWithoutTarget = Reflect.apply(h.adapter.createSkill, h.adapter, [
+      { ...draft, scope: "user" },
+      false,
+    ]);
+    await expect(createWithoutTarget).resolves.toEqual({ ok: false, error: "target-changed" });
+    expect(h.names()).not.toContain("createActivePromptSkill");
+  });
+
+  it("F2 refuses unbound save and selection writes on otherwise valid details", async () => {
+    using h = setupSuspend({ replies: { previewSelection: fake(preview) } });
+    h.open();
+    h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+    await h.when(({ permissions }) => permissions.saveFile);
+    await expect(Reflect.apply(h.adapter.saveFile, h.adapter, ["edited"])).resolves.toEqual({
+      ok: false,
+      error: "target-changed",
+    });
+    expect(h.names()).not.toContain("writeActivePromptSkill");
+
+    h.adapter.setTab("library");
+    h.adapter.openDetail((await h.when(({ rows }) => rows[0]?.ref.kind === "local")).rows[0]!.ref);
+    await h.when(({ detail }) => detail?.kind === "local");
+    await expect(h.adapter.previewSelectionIntent("whole")).resolves.toMatchObject({ ok: true });
+    await expect(Reflect.apply(h.adapter.commitSelection, h.adapter, [])).resolves.toEqual({
+      ok: false,
+      error: "target-changed",
+    });
+    expect(h.names()).not.toContain("commitSelection");
+  });
+
+  it.each(["project id", "workspace root"] as const)(
+    "F2 binds a thread draft to its %s",
+    async (change) => {
+      using h = setupSuspend({
+        held: projectHeld,
+        capabilities: { providers: [creatableProvider("codex")] },
+        replies: { createActivePromptSkill: fake({ name: "fresh", discovered: true }) },
+      });
+      h.open();
+      const before = h.adapter.getSnapshot().target;
+      h.registry.set(
+        h.projection,
+        change === "project id"
+          ? { ...projectHeld, thread: { ...held.thread!, projectId: projectB } }
+          : {
+              ...projectHeld,
+              projects: projectHeld.projects.map((p) =>
+                p.projectId === project ? { ...p, workspaceRoot: "/moved" } : p,
+              ),
+            },
+      );
+      expect(h.adapter.getSnapshot().target.id).not.toBe(before.id);
+      await expect(h.adapter.createSkill(draft, false, before.id)).resolves.toEqual({
+        ok: false,
+        error: "target-changed",
+      });
+      expect(h.names()).not.toContain("createActivePromptSkill");
+    },
+  );
 });

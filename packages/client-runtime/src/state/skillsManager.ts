@@ -271,11 +271,13 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     const { context, launch, tab } = view;
     return JSON.stringify([
       context.environmentId,
+      launch.kind,
       launch.inventoryTarget,
+      launch.project?.projectId ?? null,
+      launch.project?.workspaceRoot ?? null,
       launch.checkout,
       launch.cwd,
       launch.instanceId,
-      tab === "environment",
       tab,
       context.requestedDriver,
     ]) as SkillsTargetId;

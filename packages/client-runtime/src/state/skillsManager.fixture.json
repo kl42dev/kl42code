@@ -495,7 +495,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -1013,7 +1013,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -1582,7 +1582,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -2114,7 +2114,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -2644,7 +2644,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -3309,7 +3309,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"connect\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -4141,7 +4141,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"connect\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -4734,7 +4734,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"connect\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -5356,7 +5356,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"connect\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -5981,7 +5981,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"connect\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -6404,7 +6404,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"connect\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -6856,7 +6856,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"project\",\"projectId\":\"project\"},\"registered\",\"/registered\",null,false,\"project\",null]",
+      "id": "[\"host\",\"project\",{\"kind\":\"project\",\"projectId\":\"project\"},\"project\",\"/registered\",\"registered\",\"/registered\",null,\"project\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -7277,7 +7277,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},null,null,\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"scratch\",{\"kind\":\"thread\",\"threadId\":\"thread\"},null,null,null,null,\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": null,
@@ -7704,7 +7704,7 @@
       }
     ],
     "target": {
-      "id": "[\"host\",null,null,null,null,false,\"project\",null]",
+      "id": "[\"host\",\"group\",null,null,null,null,null,null,\"project\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": null,
@@ -8303,7 +8303,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -8851,7 +8851,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"connect\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -9397,7 +9397,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"connect\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -9892,7 +9892,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -10445,7 +10445,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"library\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -10938,7 +10938,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"library\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -11433,7 +11433,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"library\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -11910,7 +11910,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -12404,7 +12404,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -12764,7 +12764,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -13300,7 +13300,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"connect\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -13711,7 +13711,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"connect\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -14119,7 +14119,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -14580,7 +14580,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",true,\"environment\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"environment\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": null,
@@ -15069,7 +15069,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -15574,7 +15574,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -15846,7 +15846,7 @@
     "busy": false,
     "fileReceipt": {
       "kind": "saved",
-      "target": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]"
+      "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]"
     },
     "packageTools": false,
     "toolsTarget": null,
@@ -16100,7 +16100,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -16420,7 +16420,7 @@
     "fileReceipt": {
       "kind": "conflict",
       "operation": "delete",
-      "target": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]"
+      "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]"
     },
     "packageTools": false,
     "toolsTarget": null,
@@ -16674,7 +16674,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -16928,7 +16928,7 @@
     "busy": false,
     "fileReceipt": {
       "kind": "created",
-      "target": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "name": "draft",
       "discovered": false,
       "pin": {
@@ -17188,7 +17188,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -17789,7 +17789,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"library\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -18366,7 +18366,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"library\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -18892,7 +18892,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -19491,7 +19491,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"connect\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -19794,7 +19794,7 @@
     "busy": false,
     "fileReceipt": {
       "kind": "deleted",
-      "target": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "pin": {
         "kind": "kept-copy"
       }
@@ -20044,7 +20044,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -20267,7 +20267,7 @@
     "busy": false,
     "fileReceipt": {
       "kind": "deleted",
-      "target": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "pin": {
         "kind": "kept-unknown"
       }
@@ -20517,7 +20517,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -20793,7 +20793,7 @@
     "busy": false,
     "fileReceipt": {
       "kind": "not-deleted",
-      "target": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "pin": {
         "kind": "kept-not-deleted"
       }
@@ -21052,7 +21052,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"thread\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -21605,7 +21605,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"library\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {
@@ -22164,7 +22164,7 @@
     ],
     "projectChoices": [],
     "target": {
-      "id": "[\"host\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"worktree\",\"/worktree\",\"codex\",false,\"library\",null]",
+      "id": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]",
       "environmentId": "host",
       "environmentLabel": "host",
       "project": {

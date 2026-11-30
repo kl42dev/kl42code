@@ -1228,6 +1228,7 @@ describe("Skills WP5 QA reproductions (expected to FAIL on 9861af7aac)", () => {
     const created = await h.adapter.createSkill(
       { instanceId: claudeProvider.instanceId, scope: "user", name: "Claude Skill", body: "Body" },
       true,
+      h.adapter.getSnapshot().target.id,
     );
     expect(created.ok).toBe(true);
     const driverPinWrites = h.counts.filter(({ name }) => name === "setProjectHarnessPins");
