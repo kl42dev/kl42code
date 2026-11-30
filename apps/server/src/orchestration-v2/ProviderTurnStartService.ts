@@ -2815,16 +2815,9 @@ export const layer: Layer.Layer<
                   }),
                 ),
             };
-      const currentAppThread =
-        providerThread.driver === CLAUDE_PROVIDER
-          ? yield* projectionStore.getThreadRecords(projection.thread.id, []).pipe(
-              Effect.map(({ thread }) => thread),
-              Effect.orElseSucceed(() => projection.thread),
-            )
-          : projection.thread;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
-        appThread: currentAppThread,
+        appThread: projection.thread,
         ...(input.deliveryRequestId === undefined
           ? {}
           : { deliveryRequestId: input.deliveryRequestId }),

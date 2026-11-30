@@ -899,15 +899,23 @@ describe("Claude legacy idle compaction suppression", () => {
   );
 
   it.effect(
-    "makes zero settings reads on ordinary sends and Stop when neither thread nor project has a context policy",
+    "keeps the baseline reads on ordinary Claude sends and Stop without a context policy",
     () =>
       withClaudeHarness("no-policy-zero-reads", {}, (harness) =>
         Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
           const store = yield* ProjectionStore.ProjectionStoreV2;
           const threadId = ThreadId.make("no-policy-thread");
           yield* harness.createThread(threadId);
-          // Warm settings cache once, then reset counters before measuring.
+          using records = vi.spyOn(store, "getThreadRecords");
+          const reads = () => ({
+            ...harness.counts(),
+            threadOnlyTransactions: records.mock.calls.filter(
+              ([id, fields]) => id === threadId && fields.length === 0,
+            ).length,
+          });
+          // Warm settings once before measuring.
           yield* harness.settings.getSettings;
           harness.resetCounts();
 
@@ -915,13 +923,27 @@ describe("Claude legacy idle compaction suppression", () => {
             dispatchMode: "start_immediately",
           });
           assert.deepEqual(harness.counts(), { getSettings: 0, withSettingsSnapshot: 0 });
+          yield* worker.drain();
+          assert.deepEqual(
+            harness.calls.map(({ kind, text }) => [kind, text]),
+            [["startTurn", "Plain prompt"]],
+          );
+          const sendReads = reads();
 
+          harness.resetCounts();
+          records.mockClear();
           yield* orchestrator.dispatch({
             type: "thread.stop",
             commandId: CommandId.make("cmd:ordinary-stop"),
             threadId,
           });
-          assert.deepEqual(harness.counts(), { getSettings: 0, withSettingsSnapshot: 0 });
+          assert.deepEqual(
+            { send: sendReads, stop: reads() },
+            {
+              send: { getSettings: 1, withSettingsSnapshot: 0, threadOnlyTransactions: 1 },
+              stop: { getSettings: 0, withSettingsSnapshot: 0, threadOnlyTransactions: 0 },
+            },
+          );
 
           // Resetting to baseline leaves threadRevision stamped with contextPolicy undefined;
           // ordinary send on a reset thread still makes zero settings reads when project has no policy.
@@ -1128,7 +1150,7 @@ describe("Claude legacy idle compaction suppression", () => {
   );
 
   it.effect(
-    "delivers the latest committed thread override and live policy reader to an ordinary Claude turn after a change during session open",
+    "reads the latest Claude query owner policy when the original turn projection is stale",
     () =>
       Effect.gen(function* () {
         const openEntered = yield* Deferred.make<void>();
@@ -1191,8 +1213,10 @@ describe("Claude legacy idle compaction suppression", () => {
               yield* Fiber.join(inFlight);
               const delivered = harness.calls.find((call) => call.text === "Real prompt")!;
               assert.isTrue(delivered.input.nativeThreadHasTurns);
-              assert.isUndefined(delivered.input.appThread.contextPolicy);
-              assert.equal(delivered.input.appThread.contextPolicyRevision, resetId);
+              assert.deepEqual(delivered.input.appThread.contextPolicy, {
+                mode: "providerDefaults",
+              });
+              assert.equal(delivered.input.appThread.contextPolicyRevision, "p1-2:initial-bypass");
               assert.isDefined(capturedReader);
               const latest = yield* capturedReader!(threadId);
               assert.isUndefined(latest?.contextPolicy);
