@@ -779,13 +779,24 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
       const fx = yield* fixture();
       const parent = fx.neutral(fx.repo);
       yield* fx.fs.makeDirectory(parent, { recursive: true });
-      yield* fx.fs.symlink("missing", fx.path.join(parent, "owned-link"));
+      const actual = "Owned-Link";
+      const query = actual.toLowerCase();
+      yield* fx.fs.symlink("missing", fx.path.join(parent, actual));
+      const lookup = yield* Effect.result(fx.fs.lstat(fx.path.join(parent, query)));
       yield* fx.use(
         Effect.gen(function* () {
           const proofs = yield* Target.SkillMutationTarget;
-          const proof = yield* proofs.proveDestination(SESSION, REGISTERED, "owned-link", {
+          const proof = yield* proofs.proveDestination(
+            SESSION,
+            REGISTERED,
+            lookup._tag === "Success" ? query : actual,
+            { observeLink: true },
+          );
+          assert.strictEqual(proof.leaf, actual);
+          const exact = yield* proofs.proveDestination(SESSION, REGISTERED, actual, {
             observeLink: true,
           });
+          assert.strictEqual(proof.observedAt, exact.observedAt);
           if (proof.entry.kind !== "present") assert.fail("Expected the link entry");
           assert.strictEqual(proof.entry.type, "SymbolicLink");
           assert.strictEqual(proof.entry.linkTarget, "missing");

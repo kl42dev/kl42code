@@ -443,17 +443,33 @@ const make = Effect.gen(function* () {
     const stat = yield* lstat(requested);
     if (stat?.type === "SymbolicLink") {
       if (!observeLink) return yield* refuse("symlink");
-      if (!portableLeaf(requestedLeaf)) return yield* refuse("invalid-leaf");
-      const linkTarget = yield* fs
-        .readLink(requested)
-        .pipe(Effect.mapError(() => refuse("changed")));
       const id = yield* identity(stat);
-      const current = yield* lstat(requested);
+      const names = yield* fs
+        .readDirectory(parent.path)
+        .pipe(Effect.mapError(() => refuse("changed")));
+      let leaf = requestedLeaf;
+      if (!names.includes(requestedLeaf)) {
+        const matches: string[] = [];
+        for (const name of names) {
+          const candidate = yield* lstat(path.join(parent.path, name));
+          if (candidate?.type === "SymbolicLink" && sameIdentity(id, yield* identity(candidate)))
+            matches.push(name);
+        }
+        if (matches.length !== 1) return yield* refuse("changed");
+        leaf = matches[0]!;
+      }
+      if (!portableLeaf(leaf)) return yield* refuse("invalid-leaf");
+      const actual = path.join(parent.path, leaf);
+      const before = yield* lstat(actual);
+      if (before?.type !== "SymbolicLink" || !sameIdentity(id, yield* identity(before)))
+        return yield* refuse("changed");
+      const linkTarget = yield* fs.readLink(actual).pipe(Effect.mapError(() => refuse("changed")));
+      const current = yield* lstat(actual);
       if (current?.type !== "SymbolicLink" || !sameIdentity(id, yield* identity(current)))
         return yield* refuse("changed");
       return {
         parent,
-        leaf: requestedLeaf,
+        leaf,
         entry: { kind: "present", type: stat.type, identity: id, linkTarget } satisfies Entry,
         parents,
       };
