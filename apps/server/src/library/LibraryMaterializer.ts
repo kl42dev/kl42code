@@ -29,7 +29,6 @@ import {
   type ExpectedFile,
   type HeldDirectory,
   type StagingLaunch,
-  type StagingTree,
 } from "./libraryProjectionStaging.ts";
 import { sha256Digest } from "./libraryRevision.ts";
 import {
@@ -273,16 +272,73 @@ const make = Effect.gen(function* () {
       return directory;
     });
 
-    const matchOptions = (createdHere: boolean, directoryMode: number) => ({
-      createdHere,
-      directoryMode,
-      fileModes: { regular: PUBLISHED_FILE_MODE, executable: PUBLISHED_EXEC_MODE },
-      requireSingleLink: true,
-      strictDirectories: true,
-      maxEntriesPerDirectory: SKILL_MATERIALIZATION_LIMITS.maxFiles,
+    const verifyTree = Effect.fnUntraced(function* (target: HeldDirectory, createdHere: boolean) {
+      const valid = yield* Effect.tryPromise({
+        try: () =>
+          tree.matches(target, expectedFiles, {
+            createdHere,
+            directoryMode: PUBLISHED_DIR_MODE,
+            fileModes: { regular: PUBLISHED_FILE_MODE, executable: PUBLISHED_EXEC_MODE },
+            requireSingleLink: true,
+            strictDirectories: true,
+            maxEntriesPerDirectory: SKILL_MATERIALIZATION_LIMITS.maxFiles,
+          }),
+        catch: (cause) =>
+          new LibraryMaterializerError({
+            ref,
+            reason:
+              isUnsafeStagingEntry(cause) || errorCode(cause) === "ENOENT"
+                ? "cache-conflict"
+                : "io",
+            cause,
+          }),
+      });
+      if (!valid) return yield* fail(ref, "cache-conflict");
     });
 
-    const verifyPublished = Effect.fnUntraced(function* (
+    const writeOrVerifyReceipt = Effect.fnUntraced(function* (revisionDir: HeldDirectory) {
+      const created = yield* Effect.tryPromise({
+        try: async () => {
+          try {
+            await tree.writeFile(
+              revisionDir,
+              receiptName,
+              expectedReceiptBytes,
+              RECEIPT_FILE_MODE,
+              { fsync: true, unpublished: false },
+            );
+            return true;
+          } catch (cause) {
+            if (errorCode(cause) === "EEXIST") return false;
+            throw cause;
+          }
+        },
+        catch: (cause) =>
+          new LibraryMaterializerError({
+            ref,
+            reason: isUnsafeStagingEntry(cause) ? "cache-conflict" : "io",
+            cause,
+          }),
+      });
+      if (!created) {
+        const existingReceipt = yield* runStaging(() =>
+          tree.readSmallFile(revisionDir, receiptName, {
+            maxBytes: RECEIPT_MAX_BYTES,
+            expectedMode: RECEIPT_FILE_MODE,
+            requireSingleLink: true,
+          }),
+        );
+        if (
+          existingReceipt.status !== "ok" ||
+          !bytesEqual(existingReceipt.bytes, expectedReceiptBytes)
+        ) {
+          return yield* fail(ref, "cache-conflict");
+        }
+      }
+      yield* runStaging(() => tree.fsyncDirectory(revisionDir));
+    });
+
+    const verifyPublishedOrAdopt = Effect.fnUntraced(function* (
       revisionDir: HeldDirectory,
       directory: string,
     ) {
@@ -294,58 +350,31 @@ const make = Effect.gen(function* () {
         }),
       );
       if (receipt.status === "invalid") return yield* fail(ref, "cache-conflict");
+      if (receipt.status === "ok" && !bytesEqual(receipt.bytes, expectedReceiptBytes)) {
+        return yield* fail(ref, "cache-conflict");
+      }
 
       const existing = yield* runStaging(() => tree.openExisting(revisionDir, ref.componentId));
       if (existing === null && receipt.status === "missing") return false;
-      if (existing === null || receipt.status !== "ok") return yield* fail(ref, "cache-conflict");
-      if (!bytesEqual(receipt.bytes, expectedReceiptBytes)) {
-        return yield* fail(ref, "cache-conflict");
+      if (existing === null) return yield* fail(ref, "cache-conflict");
+
+      yield* verifyTree(existing, false);
+      if (receipt.status === "missing") {
+        // Flush the published directory entry in revisionDir before writing its receipt.
+        yield* runStaging(() => tree.fsyncDirectory(revisionDir));
+        yield* writeOrVerifyReceipt(revisionDir);
       }
-
-      const validTree = yield* Effect.tryPromise({
-        try: () => tree.matches(existing, expectedFiles, matchOptions(false, PUBLISHED_DIR_MODE)),
-        catch: (cause) =>
-          new LibraryMaterializerError({
-            ref,
-            reason:
-              isUnsafeStagingEntry(cause) || errorCode(cause) === "ENOENT"
-                ? "cache-conflict"
-                : "io",
-            cause,
-          }),
-      });
-      if (!validTree) return yield* fail(ref, "cache-conflict");
-
-      const confirmedReceipt = yield* runStaging(() =>
-        tree.readSmallFile(revisionDir, receiptName, {
-          maxBytes: RECEIPT_MAX_BYTES,
-          expectedMode: RECEIPT_FILE_MODE,
-          requireSingleLink: true,
-        }),
-      );
-      if (
-        confirmedReceipt.status !== "ok" ||
-        confirmedReceipt.dev !== receipt.dev ||
-        confirmedReceipt.ino !== receipt.ino ||
-        !bytesEqual(confirmedReceipt.bytes, expectedReceiptBytes)
-      ) {
-        return yield* fail(ref, "cache-conflict");
-      }
-
       yield* runStaging(() => tree.confirmPath(directory, existing));
       return true;
     });
 
     const stageAndPublish = Effect.fnUntraced(function* (
-      activeTree: StagingTree,
       revisionDir: HeldDirectory,
       directory: string,
     ) {
       const stagingName = `.staging-${NodeCrypto.randomBytes(8).toString("hex")}`;
       const staging = yield* runStaging(() =>
-        activeTree.makeDirectory(revisionDir, stagingName, "new", OWNER_DIR_MODE, {
-          exactMode: true,
-        }),
+        tree.makeDirectory(revisionDir, stagingName, "new", OWNER_DIR_MODE, { exactMode: true }),
       );
 
       type StagedDir = {
@@ -369,7 +398,7 @@ const make = Effect.gen(function* () {
           const parent = current;
           const name = segments[index]!;
           current = yield* runStaging(() =>
-            activeTree.makeDirectory(parent, name, "new", OWNER_DIR_MODE, { exactMode: true }),
+            tree.makeDirectory(parent, name, "new", OWNER_DIR_MODE, { exactMode: true }),
           );
           dirsByKey.set(key, current);
           subdirs.push({ dir: current, parent, name, depth: index + 1 });
@@ -387,79 +416,36 @@ const make = Effect.gen(function* () {
         const parent = yield* ensureStagedParent(segments.slice(0, -1));
         const mode = descriptor.executable ? PUBLISHED_EXEC_MODE : PUBLISHED_FILE_MODE;
         yield* runStaging(() =>
-          activeTree.writeFile(parent, segments.at(-1)!, bytes, mode, { fsync: true }),
+          tree.writeFile(parent, segments.at(-1)!, bytes, mode, { fsync: true }),
         );
       }
 
-      const stagedOk = yield* runStaging(() =>
-        activeTree.matches(staging, expectedFiles, matchOptions(true, OWNER_DIR_MODE)),
-      );
-      if (!stagedOk) return yield* fail(ref, "cache-conflict");
-
-      // Lock down subdirectories bottom-up while keeping the staging root 0700 until just before rename.
+      // Lock down subdirectories bottom-up, then staging root, and verify before renaming.
       for (const subdir of subdirs.toSorted((left, right) => right.depth - left.depth)) {
         yield* runStaging(() =>
-          activeTree.chmodDirectory(subdir.parent, subdir.name, subdir.dir, PUBLISHED_DIR_MODE),
+          tree.chmodDirectory(subdir.parent, subdir.name, subdir.dir, PUBLISHED_DIR_MODE),
         );
-        yield* runStaging(() => activeTree.fsyncDirectory(subdir.dir));
+        yield* runStaging(() => tree.fsyncDirectory(subdir.dir));
       }
 
       yield* runStaging(() =>
-        activeTree.chmodDirectory(revisionDir, stagingName, staging, PUBLISHED_DIR_MODE),
+        tree.chmodDirectory(revisionDir, stagingName, staging, PUBLISHED_DIR_MODE),
       );
-      yield* runStaging(() => activeTree.fsyncDirectory(staging));
+      yield* runStaging(() => tree.fsyncDirectory(staging));
+      yield* verifyTree(staging, true);
 
       const renamed = yield* runStaging(() =>
-        activeTree.publish(revisionDir, stagingName, ref.componentId, { noReplace: true }),
+        tree.publish(revisionDir, stagingName, ref.componentId, { noReplace: true }),
       );
       if (!renamed) {
-        yield* runStaging(() => activeTree.discard());
-        if (yield* verifyPublished(revisionDir, directory)) return true;
+        yield* runStaging(() => tree.discard());
+        if (yield* verifyPublishedOrAdopt(revisionDir, directory)) return true;
         return yield* fail(ref, "cache-conflict");
       }
 
-      const published = yield* runStaging(() =>
-        activeTree.openExisting(revisionDir, ref.componentId),
-      );
-      if (published === null || published.dev !== staging.dev || published.ino !== staging.ino) {
-        return yield* fail(ref, "cache-conflict");
-      }
-
-      yield* runStaging(() => activeTree.fsyncDirectory(revisionDir));
-      yield* Effect.tryPromise({
-        try: () =>
-          activeTree.writeFile(revisionDir, receiptName, expectedReceiptBytes, RECEIPT_FILE_MODE, {
-            fsync: true,
-            unpublished: false,
-          }),
-        catch: (cause) =>
-          new LibraryMaterializerError({
-            ref,
-            reason:
-              isUnsafeStagingEntry(cause) || errorCode(cause) === "EEXIST"
-                ? "cache-conflict"
-                : "io",
-            cause,
-          }),
-      });
-      yield* runStaging(() => activeTree.fsyncDirectory(revisionDir));
-
-      const verified = yield* runStaging(() =>
-        activeTree.matches(published, expectedFiles, matchOptions(true, PUBLISHED_DIR_MODE)),
-      );
-      if (!verified) return yield* fail(ref, "cache-conflict");
-
-      const receipt = yield* runStaging(() =>
-        activeTree.readSmallFile(revisionDir, receiptName, {
-          maxBytes: RECEIPT_MAX_BYTES,
-          expectedMode: RECEIPT_FILE_MODE,
-          requireSingleLink: true,
-        }),
-      );
-      if (receipt.status !== "ok" || !bytesEqual(receipt.bytes, expectedReceiptBytes)) {
-        return yield* fail(ref, "cache-conflict");
-      }
-      yield* runStaging(() => activeTree.confirmPath(directory, published));
+      yield* runStaging(() => tree.fsyncDirectory(revisionDir));
+      yield* writeOrVerifyReceipt(revisionDir);
+      yield* runStaging(() => tree.confirmPath(directory, staging));
       return false;
     });
 
@@ -488,8 +474,8 @@ const make = Effect.gen(function* () {
         reused,
       });
 
-      if (yield* verifyPublished(revisionDir, directory)) return finish(true);
-      const reusedWinner = yield* stageAndPublish(tree, revisionDir, directory);
+      if (yield* verifyPublishedOrAdopt(revisionDir, directory)) return finish(true);
+      const reusedWinner = yield* stageAndPublish(revisionDir, directory);
       return finish(reusedWinner);
     });
 

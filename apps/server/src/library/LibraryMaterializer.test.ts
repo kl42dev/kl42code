@@ -673,7 +673,7 @@ describe("LibraryMaterializer", () => {
         const reusedAfterCrash = yield* materializer.materialize(fooRef);
         expect(reusedAfterCrash.reused).toBe(true);
 
-        // FP-4: Hard crash BETWEEN rename and writing .ready.foo.ready -> permanent typed cache-conflict, never overwritten.
+        // FP-4: Hard crash BETWEEN rename and writing .ready.foo.ready -> next call verifies and adopts it.
         {
           using hook = interposeStaging({
             op: "create",
@@ -688,16 +688,71 @@ describe("LibraryMaterializer", () => {
           expect(err.reason).toBe("io");
         }
         const dotDir = NodePath.join(revisionDir, "foo.ready");
+        const dotReceipt = NodePath.join(revisionDir, ".ready.foo.ready");
         expect(NodeFS.existsSync(dotDir)).toBe(true);
-        expect(NodeFS.existsSync(NodePath.join(revisionDir, ".ready.foo.ready"))).toBe(false);
+        expect(NodeFS.existsSync(dotReceipt)).toBe(false);
         const dotInoBefore = NodeFS.lstatSync(dotDir).ino;
 
-        const conflict = yield* materializer.materialize(dotRef).pipe(Effect.flip);
-        expect(conflict.reason).toBe("cache-conflict");
+        const adopted = yield* materializer.materialize(dotRef);
+        expect(adopted.reused).toBe(true);
         expect(NodeFS.lstatSync(dotDir).ino).toBe(dotInoBefore);
-        expect(NodeFS.existsSync(NodePath.join(revisionDir, ".ready.foo.ready"))).toBe(false);
+        expect(NodeFS.existsSync(dotReceipt)).toBe(true);
+        expect(modeOf(dotReceipt)).toBe(0o400);
+        expect(NodeFS.readFileSync(dotReceipt, "utf8")).toBe(`v1 ${adopted.treeDigest}\n`);
 
-        chmodTreeWritableForCleanup(revisionDir);
+        // Sole waiter interrupted after rename and before receipt -> retry verifies and adopts cleanly.
+        const cancelTree: SourceTree = {
+          "t3-package.json": JSON.stringify({
+            schemaVersion: 1,
+            packageId: "acme.cancel-pack",
+            components: [{ id: "cancel", kind: "skill", path: "skills/cancel" }],
+          }),
+          "skills/cancel/SKILL.md": skillMd("cancel"),
+        };
+        const cancelRevId = yield* importFixture(cancelTree);
+        const cancelRef = {
+          packageId: "acme.cancel-pack" as LibraryPackageId,
+          revisionId: cancelRevId,
+          componentId: "cancel" as LibraryComponentId,
+        };
+        const cancelRevDir = NodePath.join(
+          config.stateDir,
+          "library",
+          "materialized",
+          "v1",
+          "acme.cancel-pack",
+          cancelRevId.slice("sha256:".length),
+        );
+        const cancelDir = NodePath.join(cancelRevDir, "cancel");
+        const cancelReceipt = NodePath.join(cancelRevDir, ".ready.cancel");
+        {
+          const entered = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          using hook = interposeStaging({
+            op: "fsyncDirectory",
+            matches: () => NodeFS.existsSync(cancelDir),
+            before: async () => {
+              entered.resolve();
+              await release.promise;
+            },
+          });
+          const waiter = yield* Effect.forkChild(materializer.materialize(cancelRef));
+          yield* Effect.promise(() => entered.promise);
+          const interrupting = yield* Fiber.interrupt(waiter).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          );
+          release.resolve();
+          yield* Effect.promise(() => hook.answered);
+          yield* Fiber.join(interrupting);
+          expect(Exit.hasInterrupts(yield* Fiber.await(waiter))).toBe(true);
+          expect(NodeFS.existsSync(cancelDir)).toBe(true);
+          expect(NodeFS.existsSync(cancelReceipt)).toBe(false);
+        }
+        const retried = yield* materializer.materialize(cancelRef);
+        expect(retried.reused).toBe(true);
+        expect(NodeFS.existsSync(cancelReceipt)).toBe(true);
+
+        chmodTreeWritableForCleanup(NodePath.join(config.stateDir, "library", "materialized"));
       }).pipe(Effect.provide(makeMaterializerEnv())),
   );
 
@@ -1078,10 +1133,38 @@ describe("LibraryMaterializer", () => {
       },
     },
     {
-      label: "missing receipt",
-      tamper: (_dir: string, revDir: string) => {
+      label: "receiptless tree differing by one byte",
+      tamper: (dir: string, revDir: string) => {
         NodeFS.unlinkSync(NodePath.join(revDir, ".ready.foo"));
+        NodeFS.chmodSync(dir, 0o700);
+        const file = NodePath.join(dir, "SKILL.md");
+        const original = NodeFS.readFileSync(file, "utf8");
+        NodeFS.chmodSync(file, 0o600);
+        NodeFS.writeFileSync(file, `X${original.slice(1)}`);
+        NodeFS.chmodSync(file, 0o400);
+        NodeFS.chmodSync(dir, 0o500);
       },
+      expectNoReceipt: true,
+    },
+    {
+      label: "receiptless tree differing by one mode",
+      tamper: (dir: string, revDir: string) => {
+        NodeFS.unlinkSync(NodePath.join(revDir, ".ready.foo"));
+        NodeFS.chmodSync(dir, 0o700);
+        NodeFS.chmodSync(NodePath.join(dir, "SKILL.md"), 0o444);
+        NodeFS.chmodSync(dir, 0o500);
+      },
+      expectNoReceipt: true,
+    },
+    {
+      label: "receiptless tree with one extra entry",
+      tamper: (dir: string, revDir: string) => {
+        NodeFS.unlinkSync(NodePath.join(revDir, ".ready.foo"));
+        NodeFS.chmodSync(dir, 0o700);
+        NodeFS.writeFileSync(NodePath.join(dir, "stray.txt"), "stray", { mode: 0o400 });
+        NodeFS.chmodSync(dir, 0o500);
+      },
+      expectNoReceipt: true,
     },
     {
       label: "orphaned receipt without component directory",
@@ -1122,7 +1205,7 @@ describe("LibraryMaterializer", () => {
         NodeFS.writeFileSync(dir, "not a directory", { mode: 0o400 });
       },
     },
-  ])("refuses tampered/corrupt cache without overwriting: $label", ({ tamper }) =>
+  ])("refuses tampered/corrupt cache without overwriting: $label", ({ tamper, expectNoReceipt }) =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
       const materializer = yield* LibraryMaterializer.LibraryMaterializer;
@@ -1138,6 +1221,9 @@ describe("LibraryMaterializer", () => {
       tamper(published.directory, revDir, config.stateDir);
       const conflict = yield* materializer.materialize(fooRef).pipe(Effect.flip);
       expect(conflict.reason).toBe("cache-conflict");
+      if (expectNoReceipt) {
+        expect(NodeFS.existsSync(NodePath.join(revDir, ".ready.foo"))).toBe(false);
+      }
 
       chmodTreeWritableForCleanup(NodePath.join(config.stateDir, "library", "materialized"));
     }).pipe(Effect.provide(makeMaterializerEnv())),
