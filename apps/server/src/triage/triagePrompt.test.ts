@@ -38,6 +38,7 @@ it("context file labels the CLI version as the CLI's, not the user's build", () 
   assert.notInclude(context, "Release tag");
   assert.include(context, "- Triage CLI version: 0.0.42 (");
   assert.include(context, "version 0.0.43-nightly.20260923.2173");
+  assert.include(context, "/home/u/.t3/userdata/library/undo");
   assert.notInclude(context, "runs inside T3 Code");
 });
 

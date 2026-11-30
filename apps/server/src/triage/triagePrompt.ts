@@ -320,6 +320,7 @@ ${input.entry.kind === "app" ? IN_APP_SECTION : ""}${input.sourceClone === undef
 - Terminal logs: ${input.paths.terminalLogsDir}
 - Provider status cache: ${input.paths.providerStatusCacheDir}
 - Secrets dir (NEVER read this): ${input.paths.secretsDir}
+- Skill undo store (NEVER read this): ${input.paths.stateDir}/library/undo
 - Source cache dir (clone the repo here): ${input.paths.sourceCacheDir}
 `;
 };
