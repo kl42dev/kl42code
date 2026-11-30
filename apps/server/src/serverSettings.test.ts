@@ -30,6 +30,7 @@ import {
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
+import skillsSettings from "../../../packages/contracts/src/__fixtures__/skillsS1Settings.json" with { type: "json" };
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -868,13 +869,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
   );
 
   it.effect.each(["settings", "providerInstance"] as const)(
-    "ignores whole-entry policy echoes and revision spoofs through the %s write path",
+    "guards whole-entry context and driver pins through the %s write path",
     (branch) =>
       Effect.gen(function* () {
         const { settingsPath } = yield* ServerConfig.ServerConfig;
         const fs = yield* FileSystem.FileSystem;
         const service = yield* ServerSettingsModule.ServerSettingsService;
-        const projectId = ProjectId.make("project-legacy-echo");
+        const projectId = ProjectId.make("project-a");
+        const noPinsProject = ProjectId.make("project-no-driver-pins");
+        const instanceId = ProviderInstanceId.make("codex_work");
         yield* recordContextProject(projectId);
         const saved = {
           contextPolicy: projectContextPolicy,
@@ -882,10 +885,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           contextRescueOrder: projectContextRescueOrder,
           contextRescueOrderRevision: "committed-order",
         };
+        const providerInstances = { [instanceId]: { enabled: false } };
         yield* fs.writeFileString(
           settingsPath,
           JSON.stringify({
-            projectSettingsOverrides: { [projectId]: { ...saved, defaultAutoPull: true } },
+            projectSettingsFolded: true,
+            providerInstances: { [instanceId]: { driver: "codex", enabled: true } },
+            projectSettingsOverrides: {
+              [projectId]: {
+                ...skillsSettings.stored.projectSettingsOverrides["project-a"],
+                ...saved,
+                providerInstances,
+              },
+              [noPinsProject]:
+                skillsSettings.noStoredOverride.projectSettingsOverrides["project-a"],
+            },
           }),
         );
         const write = (patch: ServerSettingsPatch) =>
@@ -895,32 +909,58 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
                 { operation: "remove", instanceId: ProviderInstanceId.make("unused_fixture") },
                 patch,
               );
-        const echo = yield* decodeServerSettingsPatch({
+        const injection = yield* decodeServerSettingsPatch({
           projectSettingsOverrides: {
-            [projectId]: {
-              ...saved,
-              defaultAutoPull: false,
-              contextPolicy: { mode: "off" },
-              contextPolicyRevision: "spoofed-policy",
-              contextRescueOrderRevision: "spoofed-order",
-            },
+            [noPinsProject]: skillsSettings.overwrite.projectSettingsOverrides["project-a"],
           },
         });
-        assert.deepEqual((yield* write(echo)).projectSettingsOverrides[projectId], {
-          ...saved,
+        assert.deepEqual((yield* write(injection)).projectSettingsOverrides[noPinsProject], {
           defaultAutoPull: false,
         });
+        for (const patch of [skillsSettings.overwrite, skillsSettings.malformedEcho]) {
+          const echo = yield* decodeServerSettingsPatch({
+            projectSettingsOverrides: {
+              [projectId]: {
+                ...saved,
+                ...patch.projectSettingsOverrides["project-a"],
+                contextPolicy: { mode: "off" },
+                contextPolicyRevision: "spoofed-policy",
+                contextRescueOrderRevision: "spoofed-order",
+              },
+            },
+          });
+          assert.deepEqual((yield* write(echo)).projectSettingsOverrides[projectId], {
+            ...saved,
+            ...skillsSettings.expectedAfterReplacement,
+            providerInstances,
+          });
+        }
         assert.deepEqual(
-          (yield* write({ projectSettingsOverrides: { [projectId]: null } }))
+          (yield* write(yield* decodeServerSettingsPatch(skillsSettings.reset)))
             .projectSettingsOverrides[projectId],
-          saved,
+          { ...saved, ...skillsSettings.expectedAfterReset },
         );
-        assert.isUndefined(
+        assert.deepEqual(
           (yield* write({
             projectContextDefaults: {
               [projectId]: { contextPolicy: null, contextRescueOrder: null },
             },
           })).projectSettingsOverrides[projectId],
+          skillsSettings.expectedAfterReset,
+        );
+        const reloaded = yield* Effect.gen(function* () {
+          const fresh = yield* ServerSettingsModule.ServerSettingsService;
+          return yield* fresh.getSettings;
+        }).pipe(
+          Effect.provide(
+            Layer.fresh(ServerSettingsModule.layer).pipe(
+              Layer.provide(Layer.merge(ServerSecretStore.layer, ManagedPolicy.layerTest())),
+            ),
+          ),
+        );
+        assert.deepEqual(
+          reloaded.projectSettingsOverrides[projectId],
+          skillsSettings.expectedAfterReset,
         );
       }).pipe(Effect.provide(layerServerSettings())),
   );

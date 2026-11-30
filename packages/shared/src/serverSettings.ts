@@ -17,11 +17,11 @@ import {
   type ModelSelection,
   type ProjectId,
   type ProjectScopedServerSettingKey,
-  ProjectContextDefaults,
   ProjectSettingsOverrides,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
+  SERVER_OWNED_PROJECT_OVERRIDE_KEYS,
   ServerSettings,
   type ServerSettingsPatch,
   withIdleCompaction,
@@ -267,7 +267,6 @@ const byHost = (tokens: unknown) =>
   );
 
 const knownProjectOverrideKeys = new Set(Object.keys(ProjectSettingsOverrides.fields));
-const projectContextDefaultKeys = Struct.keys(ProjectContextDefaults.fields);
 
 function pickOverrideKeys(entry: ProjectSettingsOverrides | undefined, known: boolean) {
   return Object.fromEntries(
@@ -285,18 +284,24 @@ function mergeProjectSettingsOverridesPatch(
   const next = new Map(Object.entries(current));
   for (const [projectId, entry] of Object.entries(patch)) {
     const stored = next.get(projectId);
-    const contextDefaults =
-      stored === undefined ? {} : Struct.pick(stored, projectContextDefaultKeys);
+    const serverOwned =
+      stored === undefined
+        ? {}
+        : Object.fromEntries(
+            Object.entries<unknown>(Struct.pick(stored, SERVER_OWNED_PROJECT_OVERRIDE_KEYS)).filter(
+              ([, value]) => value !== undefined,
+            ),
+          );
     if (entry === null) {
-      next.set(projectId, contextDefaults);
+      next.set(projectId, serverOwned);
       continue;
     }
     const storedProviderInstances = stored?.providerInstances;
     next.set(projectId, {
       // Preserve downgraded storage, but reject new unknown writes so clients can detect unsupported settings.
       ...pickOverrideKeys(stored, false),
-      ...pickOverrideKeys(Struct.omit(entry, projectContextDefaultKeys), true),
-      ...contextDefaults,
+      ...pickOverrideKeys(Struct.omit(entry, SERVER_OWNED_PROJECT_OVERRIDE_KEYS), true),
+      ...serverOwned,
       ...(Object.hasOwn(entry, "providerInstances") || storedProviderInstances === undefined
         ? {}
         : { providerInstances: storedProviderInstances }),
@@ -610,7 +615,7 @@ export function applyServerSettingsPatch(
                 current.projectSettingsOverrides,
                 projectSettingsOverridesPatch,
               ),
-            ).filter(([, entry]) => Object.keys(entry).length > 0),
+            ).filter(([, entry]) => Object.values(entry).some((value) => value !== undefined)),
           ),
         }
       : {}),

@@ -1,0 +1,110 @@
+{
+  "stored": {
+    "projectSettingsOverrides": {
+      "project-a": {
+        "activePromptSkillsByDriver": {
+          "codex": ["review"],
+          "omlx": []
+        },
+        "defaultAutoPull": true,
+        "futureKey": {
+          "enabled": true
+        }
+      }
+    }
+  },
+  "noStoredOverride": {
+    "projectSettingsOverrides": {
+      "project-a": {
+        "defaultAutoPull": true
+      }
+    }
+  },
+  "overwrite": {
+    "projectSettingsOverrides": {
+      "project-a": {
+        "activePromptSkillsByDriver": {
+          "codex": ["different"]
+        },
+        "defaultAutoPull": false
+      }
+    }
+  },
+  "malformedEcho": {
+    "projectSettingsOverrides": {
+      "project-a": {
+        "activePromptSkillsByDriver": {
+          "codex": [1]
+        },
+        "defaultAutoPull": false
+      }
+    }
+  },
+  "mapNullEcho": {
+    "projectSettingsOverrides": {
+      "project-a": {
+        "activePromptSkillsByDriver": null,
+        "defaultAutoPull": false
+      }
+    }
+  },
+  "reset": {
+    "projectSettingsOverrides": {
+      "project-a": null
+    }
+  },
+  "legacyAutoPull": {
+    "projectAutoPullOverrides": {
+      "project-a": false
+    }
+  },
+  "malformedPreviouslyUnknown": {
+    "projectSettingsOverrides": {
+      "project-a": {
+        "activePromptSkillsByDriver": "formerly unknown",
+        "defaultAutoPull": false
+      }
+    }
+  },
+  "badLegacyPinWrite": {
+    "projectSettingsOverrides": {
+      "project-a": {
+        "defaultActivePromptSkills": [
+          "pin-1",
+          "pin-2",
+          "pin-3",
+          "pin-4",
+          "pin-5",
+          "pin-6",
+          "pin-7",
+          "pin-8",
+          "pin-9",
+          "pin-10",
+          "pin-11",
+          "pin-12",
+          "pin-13",
+          "pin-14",
+          "pin-15",
+          "pin-16",
+          "pin-17"
+        ]
+      }
+    }
+  },
+  "expectedAfterReplacement": {
+    "activePromptSkillsByDriver": {
+      "codex": ["review"],
+      "omlx": []
+    },
+    "defaultAutoPull": false,
+    "futureKey": {
+      "enabled": true
+    }
+  },
+  "expectedAfterReset": {
+    "activePromptSkillsByDriver": {
+      "codex": ["review"],
+      "omlx": []
+    }
+  }
+}

@@ -542,6 +542,14 @@ import {
 import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
+export const SKILLS_S1_WS_METHODS = {
+  skillsListInventory: "skills.listInventory",
+  skillsReadFile: "skills.readFile",
+  activePromptsGetProjectHarnessPins: "activePrompts.getProjectHarnessPins",
+  activePromptsSetProjectHarnessPins: "activePrompts.setProjectHarnessPins",
+  libraryListSkillSummaries: "library.listSkillSummaries",
+} as const;
+
 export const WS_METHODS = {
   libraryPreviewExport: "library.previewExport",
   libraryExportRevision: "library.exportRevision",
@@ -1908,7 +1916,7 @@ const WsLibraryCommitSelectionRpc = Rpc.make(WS_METHODS.libraryCommitSelection, 
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
 const WsLibraryInspectCheckoutRpc = Rpc.make(WS_METHODS.libraryInspectCheckout, {
-  payload: LibraryRpc.LibraryProjectInput,
+  payload: LibraryRpc.LibraryInspectCheckoutInput,
   success: LibraryRpc.LibraryCheckoutPin,
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });

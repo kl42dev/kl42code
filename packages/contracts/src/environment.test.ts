@@ -1,7 +1,9 @@
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import { describe, expect, it } from "vite-plus/test";
 
-import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+import capabilities from "./__fixtures__/skillsS1Capabilities.json" with { type: "json" };
+import { ExecutionEnvironmentCapabilities, ExecutionEnvironmentDescriptor } from "./environment.ts";
 
 const decodeDescriptor = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor);
 
@@ -14,6 +16,29 @@ const descriptor = {
 } as const;
 
 describe("ExecutionEnvironmentDescriptor", () => {
+  it("reads absent, enabled and explicitly off Skills capabilities", () => {
+    for (const fixture of [
+      capabilities.environmentBefore,
+      capabilities.environmentNoCatalog,
+      capabilities.environmentAfter,
+      capabilities.environmentOff,
+    ]) {
+      expect(decodeDescriptor({ ...descriptor, capabilities: fixture }).capabilities).toEqual({
+        repositoryIdentity: false,
+        ...fixture,
+      });
+    }
+    const decodeBeforeS1 = Schema.decodeUnknownSync(
+      ExecutionEnvironmentCapabilities.mapFields(
+        Struct.omit(["skillInventory", "projectDriverPromptPins"]),
+      ),
+    );
+    expect(decodeBeforeS1(capabilities.environmentAfter)).toEqual({
+      repositoryIdentity: false,
+      ...capabilities.environmentBefore,
+    });
+  });
+
   it("decodes old, recognized and future manual installation descriptors", () => {
     expect(decodeDescriptor(descriptor).capabilities.serverInstallation).toBeUndefined();
     for (const installation of [

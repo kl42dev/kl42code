@@ -14,6 +14,7 @@ import {
 import * as Duration from "effect/Duration";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
+import skillsSettings from "../../contracts/src/__fixtures__/skillsS1Settings.json" with { type: "json" };
 import { resolveServerBackgroundActivitySettings } from "./backgroundActivitySettings.ts";
 import { createModelSelection } from "./model.ts";
 import { resolveProjectScripts } from "./projectScripts.ts";
@@ -678,6 +679,47 @@ describe("serverSettings helpers", () => {
         projectSettingsOverrides: { [projectId]: null },
       }).projectSettingsOverrides[projectId],
     ).toBeUndefined();
+  });
+
+  it("guards driver pins on replacements, legacy writes and whole-entry resets", () => {
+    const projectId = ProjectId.make("project-a");
+    const current = decodeServerSettings({ ...skillsSettings.stored, projectSettingsFolded: true });
+    for (const patch of [
+      skillsSettings.overwrite,
+      skillsSettings.malformedEcho,
+      skillsSettings.mapNullEcho,
+      skillsSettings.legacyAutoPull,
+    ]) {
+      expect(
+        applyServerSettingsPatch(current, decodeServerSettingsPatch(patch))
+          .projectSettingsOverrides[projectId],
+      ).toStrictEqual(skillsSettings.expectedAfterReplacement);
+    }
+    expect(
+      applyServerSettingsPatch(
+        current,
+        decodeServerSettingsPatch({ ...skillsSettings.legacyAutoPull, ...skillsSettings.reset }),
+      ).projectSettingsOverrides[projectId],
+    ).toStrictEqual(skillsSettings.expectedAfterReset);
+    expect(
+      applyServerSettingsPatch(
+        decodeServerSettings(skillsSettings.noStoredOverride),
+        decodeServerSettingsPatch(skillsSettings.overwrite),
+      ).projectSettingsOverrides[projectId],
+    ).toStrictEqual({ defaultAutoPull: false });
+  });
+
+  it("prunes a reset even if stored override keys have undefined values", () => {
+    const projectId = ProjectId.make("project-a");
+    const current = decodeServerSettings(skillsSettings.malformedPreviouslyUnknown);
+    Object.defineProperty(current.projectSettingsOverrides[projectId]!, "contextPolicyRevision", {
+      value: undefined,
+      enumerable: true,
+    });
+    expect(
+      applyServerSettingsPatch(current, decodeServerSettingsPatch(skillsSettings.reset))
+        .projectSettingsOverrides,
+    ).toStrictEqual({});
   });
 
   it("clears a project's providerInstances override when a patch entry sends an empty map", () => {

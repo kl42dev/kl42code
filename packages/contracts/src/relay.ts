@@ -1354,16 +1354,19 @@ const RelayRegistryGroup = HttpApiGroup.make("registry")
     }).annotate(OpenApi.Summary, "Read Connect registry support and limits"),
     HttpApiEndpoint.get("listPackages", "/v1/registry/packages", {
       headers: RelayRegistryRequestHeaders,
-      query: Registry.ConnectRegistryPageQuery,
+      query: Registry.ConnectRegistryListPackagesQuery,
       success: Registry.ConnectRegistryListPackagesResponse,
-      error: registryErrors(),
+      error: registryErrors(Registry.ConnectRegistrySkillQueryError),
     }).annotate(OpenApi.Summary, "List published packages"),
     HttpApiEndpoint.get("listRevisions", "/v1/registry/packages/:packageId/revisions", {
       headers: RelayRegistryRequestHeaders,
       params: Registry.ConnectRegistryPackageParams,
-      query: Registry.ConnectRegistryPageQuery,
+      query: Registry.ConnectRegistryListRevisionsQuery,
       success: Registry.ConnectRegistryListRevisionsResponse,
-      error: registryErrors(),
+      error: registryErrors(
+        Registry.ConnectRegistrySkillQueryError,
+        Registry.ConnectRegistryNotFoundError,
+      ),
     }).annotate(OpenApi.Summary, "List a package's published revisions"),
     HttpApiEndpoint.post("publishRevision", "/v1/registry/packages/:packageId/revisions", {
       headers: RelayRegistryRequestHeaders,

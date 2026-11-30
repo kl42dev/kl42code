@@ -1,8 +1,15 @@
 import { LibraryPortableRevision } from "./libraryPortable.ts";
-import { EnvironmentId } from "./baseSchemas.ts";
 import * as Schema from "effect/Schema";
-import { NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
+  EnvironmentId,
+  IsoDateTime,
+  NonNegativeInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
+import {
+  LibraryComponentId,
   LibraryPackageId,
   LibraryRevisionId,
   LibraryPackageSummary,
@@ -30,6 +37,9 @@ export class LibraryOperationError extends Schema.TaggedError<LibraryOperationEr
       "conflict",
       "project-unavailable",
       "revision-unavailable",
+      "checkout-unavailable",
+      "cursor-invalid",
+      "cursor-expired",
       "import-unsupported",
       "source-invalid",
       /** The checkout's declaration or lock changed, or is being written elsewhere; inspect again. */
@@ -68,6 +78,47 @@ export const LibraryRevisionInput = Schema.Struct({
   revisionId: LibraryRevisionId,
 });
 export const LibraryProjectInput = Schema.Struct({ projectId: ProjectId });
+const LibrarySkillsCursor = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,512}$/u));
+const SummaryText = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+const SummaryRevisionFields = {
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+  packageName: Schema.NullOr(SummaryText),
+  version: Schema.NullOr(SummaryText),
+  importedAt: Schema.NullOr(IsoDateTime.check(Schema.isMaxLength(64))),
+} as const;
+export const LibraryListSkillSummariesInput = Schema.Struct({
+  packageId: Schema.optionalKey(LibraryPackageId),
+  cursor: Schema.optionalKey(LibrarySkillsCursor),
+  limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 250 }))),
+});
+export type LibraryListSkillSummariesInput = typeof LibraryListSkillSummariesInput.Type;
+export const LibrarySkillSummaryRecord = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("skill"),
+    ...SummaryRevisionFields,
+    componentId: LibraryComponentId,
+    skillName: SummaryText,
+    description: Schema.optionalKey(SummaryText),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("revision-status"),
+    ...SummaryRevisionFields,
+    status: Schema.Literals(["empty", "manifest-missing", "manifest-invalid", "too-large"]),
+  }),
+]);
+export type LibrarySkillSummaryRecord = typeof LibrarySkillSummaryRecord.Type;
+export const LibrarySkillSummaryPage = Schema.Struct({
+  status: Schema.Literals(["ready", "indexing", "index-too-large"]),
+  items: Schema.Array(LibrarySkillSummaryRecord).check(Schema.isMaxLength(250)),
+  nextCursor: Schema.NullOr(LibrarySkillsCursor),
+});
+export type LibrarySkillSummaryPage = typeof LibrarySkillSummaryPage.Type;
+export const LibraryInspectCheckoutInput = Schema.Struct({
+  ...LibraryProjectInput.fields,
+  threadId: Schema.optionalKey(ThreadId),
+});
+export type LibraryInspectCheckoutInput = typeof LibraryInspectCheckoutInput.Type;
 export const LibraryPreviewInput = Schema.Struct({
   ...LibraryProjectInput.fields,
   entries: Schema.Array(LibrarySelectionEntry).check(Schema.isMaxLength(1024)),
@@ -161,5 +212,6 @@ export const LibraryCheckoutPin = Schema.Struct({
   /** The components sessions receive: the verified lock, or the environment selection. */
   locked: Schema.Array(LibraryLockedComponent),
   environmentGeneration: NonNegativeInt,
+  checkoutState: Schema.optionalKey(Schema.Literals(["ready", "worktree-missing"])),
 });
 export type LibraryCheckoutPin = typeof LibraryCheckoutPin.Type;

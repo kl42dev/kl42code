@@ -4,15 +4,55 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
+import skillsLibrary from "./__fixtures__/skillsS1Library.json" with { type: "json" };
 import { AssetCreateUrlResult, AttachmentCreateUploadUrlResult } from "./assets.ts";
+import { clientRpcRequiredScopes } from "./clientRpcPermissions.ts";
+import { LibraryCheckoutPin } from "./libraryRpc.ts";
 import { GatewayMutation } from "./modelGateway.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
-import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
+import { SKILLS_S1_WS_METHODS, WS_METHODS, WsRpcGroup } from "./rpc.ts";
 
 const encodeGatewayMutation = Schema.encodeSync(GatewayMutation);
 
 describe("WebSocket RPC contracts", () => {
+  it("requires orchestration read only when checkout inspect carries a thread", () => {
+    const method = WS_METHODS.libraryInspectCheckout;
+    expect(clientRpcRequiredScopes(method, skillsLibrary.inspect)).toEqual(["filesystem:read"]);
+    expect(clientRpcRequiredScopes(method, skillsLibrary.inspectThread)).toEqual([
+      "filesystem:read",
+      "orchestration:read",
+    ]);
+  });
+
+  it("decodes both checkout inspect payloads and preserves the old response shape", () => {
+    const rpc = WsRpcGroup.requests.get(WS_METHODS.libraryInspectCheckout);
+    if (rpc === undefined) throw new Error("library.inspectCheckout is not registered");
+    const decodeInput = Schema.decodeUnknownSync(rpc.payloadSchema);
+    expect(decodeInput(skillsLibrary.inspect)).toEqual(skillsLibrary.inspect);
+    expect(decodeInput(skillsLibrary.inspectThread)).toEqual(skillsLibrary.inspectThread);
+
+    const decodePin = Schema.decodeUnknownSync(rpc.successSchema);
+    const decodeBeforeS1 = Schema.decodeUnknownSync(
+      LibraryCheckoutPin.mapFields(Struct.omit(["checkoutState"])),
+    );
+    expect(decodePin(skillsLibrary.oldInspection)).toEqual(skillsLibrary.oldInspection);
+    expect(decodePin(skillsLibrary.readyInspection)).toEqual(skillsLibrary.readyInspection);
+    expect(decodePin(skillsLibrary.missingInspection)).toEqual(skillsLibrary.missingInspection);
+    expect(decodeBeforeS1(skillsLibrary.readyInspection)).toEqual(skillsLibrary.oldInspection);
+  });
+
+  it("keeps the S1 method names stable across packages", () => {
+    expect(SKILLS_S1_WS_METHODS).toEqual({
+      skillsListInventory: "skills.listInventory",
+      skillsReadFile: "skills.readFile",
+      activePromptsGetProjectHarnessPins: "activePrompts.getProjectHarnessPins",
+      activePromptsSetProjectHarnessPins: "activePrompts.setProjectHarnessPins",
+      libraryListSkillSummaries: "library.listSkillSummaries",
+    });
+  });
+
   it("redacts model gateway key input, including full malformed RPC payloads", () => {
     const decode = Schema.decodeUnknownResult(GatewayMutation);
     const key = SecureRandom.uuidV4Unsafe();

@@ -1,0 +1,37 @@
+{
+  "environmentBefore": {
+    "activePrompts": true,
+    "activePromptsCatalog": true,
+    "activePromptsManage": true,
+    "threadInstructionsRead": true
+  },
+  "environmentNoCatalog": {
+    "activePrompts": true
+  },
+  "environmentAfter": {
+    "activePrompts": true,
+    "activePromptsCatalog": true,
+    "activePromptsManage": true,
+    "threadInstructionsRead": true,
+    "skillInventory": true,
+    "projectDriverPromptPins": true
+  },
+  "environmentOff": {
+    "skillInventory": false,
+    "projectDriverPromptPins": false
+  },
+  "serverBefore": {
+    "libraryManagement": 1,
+    "libraryCheckoutLock": 1,
+    "libraryPortable": 1,
+    "librarySources": 1
+  },
+  "serverAfter": {
+    "libraryManagement": 1,
+    "libraryCheckoutLock": 1,
+    "libraryPortable": 1,
+    "librarySources": 1,
+    "librarySkillSummaries": 1,
+    "libraryCheckoutThreadInspect": 1
+  }
+}
