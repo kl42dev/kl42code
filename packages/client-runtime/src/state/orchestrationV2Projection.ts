@@ -499,11 +499,19 @@ export function applyOrchestrationV2ProjectionEvent(
         ),
       };
     case "provider-thread.updated":
+      if (
+        base.providerThreads.some(
+          (thread) => thread.id === event.payload.id && thread.contextRescueRetired === true,
+        )
+      ) {
+        return base;
+      }
       return {
         ...base,
         thread:
           event.preserveActiveProviderThread !== true &&
           event.payload.appThreadId === base.thread.id &&
+          event.payload.contextRescueRetired !== true &&
           (event.payload.providerInstanceId === base.thread.providerInstanceId ||
             (base.thread.activeProviderThreadId === null &&
               event.payload.nativeThreadRef === null)) &&

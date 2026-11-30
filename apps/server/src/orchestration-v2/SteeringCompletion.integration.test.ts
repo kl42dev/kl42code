@@ -4384,7 +4384,7 @@ it.effect.each(["ordinary", "trusted-operator"] as const)(
               candidate.userMessageId === MessageId.make("message:legacy-deferred-steer"),
           )!;
           assert.equal(legacyQueued.steerWhenReadyRunId, activeRun.id);
-          assert.isUndefined(legacyQueued.queueHoldReason);
+          assert.equal(legacyQueued.queueHoldReason, "automatic");
 
           // Native turn now becomes ready. Wait for deliverDeferredSteers to promote the
           // non-Tasks-held entry before draining the outbox worker (runEffectWorker: false).
@@ -4448,7 +4448,7 @@ it.effect.each(["ordinary", "trusted-operator"] as const)(
           const plainQueued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
             (candidate) => candidate.userMessageId === MessageId.make("message:plain-agent"),
           )!;
-          assert.isUndefined(plainQueued.queueHoldReason);
+          assert.equal(plainQueued.queueHoldReason, "automatic");
           yield* orchestrator.dispatch({
             type: "queued-message.promote-to-steer",
             commandId: CommandId.make("explicit-promote-plain"),

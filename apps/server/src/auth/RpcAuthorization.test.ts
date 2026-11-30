@@ -96,6 +96,21 @@ describe("RPC authorization scopes", () => {
     }
   });
 
+  it("separates bounded rescue status and private content from operate scope", () => {
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueStatus)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueDetails)).toBe(
+      AuthFilesystemReadScope,
+    );
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueStart)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+  });
+
   it("lets thread readers observe and refresh checkout branches", () => {
     for (const method of [
       WS_METHODS.subscribeVcsBranch,
@@ -346,6 +361,7 @@ it.effect.each(["viewer", "trusted-operator", "owner"] as const)(
           contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
         },
         { type: "thread.context-policy.set", threadId, commandId, contextPolicy: null },
+        { type: "thread.context-rescue-order.set", threadId, commandId, order: null },
         {
           type: "runtime-request.respond",
           threadId,
@@ -425,6 +441,83 @@ it.effect("requires orchestration read scope before opening the Tools observatio
     });
   }),
 );
+
+describe("contextRescueDetails authorization", () => {
+  const detailsMethod = ORCHESTRATION_V2_WS_METHODS.contextRescueDetails;
+  const group = WsRpcGroup.omit(
+    ...[...WsRpcGroup.requests.keys()].filter(
+      (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof detailsMethod> =>
+        tag !== detailsMethod,
+    ),
+  );
+
+  it.effect.each([
+    { scopes: [AuthFilesystemReadScope], missing: AuthOrchestrationReadScope },
+    { scopes: [AuthOrchestrationReadScope], missing: AuthFilesystemReadScope },
+  ])(
+    "rejects contextRescueDetails when only $scopes is granted (missing $missing)",
+    ({ scopes, missing }) =>
+      Effect.gen(function* () {
+        let called = false;
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              group.toLayerHandler(detailsMethod, () =>
+                Effect.sync(() => {
+                  called = true;
+                  return null;
+                }),
+              ),
+              RpcAuthorization.layer(scopes),
+            ),
+          ),
+        );
+        expect(
+          yield* client[detailsMethod]({ threadId: ThreadId.make("t-details") }).pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: missing,
+        });
+        expect(called).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "allows contextRescueDetails when both orchestration:read and filesystem:read are granted, and denies team host profiles",
+    () =>
+      Effect.gen(function* () {
+        const handler = group.toLayerHandler(detailsMethod, () => Effect.succeed(null));
+        const allowed = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              handler,
+              RpcAuthorization.layer([AuthOrchestrationReadScope, AuthFilesystemReadScope]),
+            ),
+          ),
+        );
+        expect(yield* allowed[detailsMethod]({ threadId: ThreadId.make("t-details") })).toBeNull();
+
+        // Even if a team host session had filesystem:read, trusted-operator is not allowlisted for rescue details.
+        const teamOperator = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              handler,
+              RpcAuthorization.layer(
+                [...TEAM_HOST_PERMISSIONS["trusted-operator"], AuthFilesystemReadScope],
+                undefined,
+                { profile: "trusted-operator", isActive: Effect.succeed(true) },
+              ),
+            ),
+          ),
+        );
+        expect(
+          yield* teamOperator[detailsMethod]({ threadId: ThreadId.make("t-details") }).pipe(
+            Effect.flip,
+          ),
+        ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+      }),
+  );
+});
 
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>
   Effect.gen(function* () {

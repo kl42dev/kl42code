@@ -21,6 +21,7 @@ import {
 } from "../observability/Metrics.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
+import * as ContextRescueService from "./ContextRescueService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
@@ -932,6 +933,9 @@ export const layerWithOptions = (
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const executor = yield* OrchestrationEffectExecutorV2;
       const stopWorkerOpt = yield* Effect.serviceOption(ThreadTaskStopWorker);
+      const rescue = Option.getOrUndefined(
+        yield* Effect.serviceOption(ContextRescueService.ContextRescueService),
+      );
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
       const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
       const wasCancelled = (effectId: string) =>
@@ -1035,6 +1039,14 @@ export const layerWithOptions = (
       // The worker probes for work repeatedly, including when the outbox is empty.
       const runOutboxOnce = Effect.fnUntraced(
         function* (filter: ClaimFilter = {}) {
+          if (
+            filter.excludeRestartContinuations !== true &&
+            rescue !== undefined &&
+            rescue.hasPendingWork() &&
+            (yield* rescue.runOne())
+          ) {
+            return true;
+          }
           const claimExit = yield* Effect.exit(outbox.claimNext({ workerId, ...filter }));
           yield* increment(orchestrationEffectClaimsTotal, {
             result: Exit.isFailure(claimExit)

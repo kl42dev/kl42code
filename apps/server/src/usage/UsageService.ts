@@ -47,7 +47,9 @@ import {
   lookupRate,
   parseRateTable,
   priceProviderTurn,
+  quoteCachedRescueRate,
   type RateTable,
+  type RescueQuoteInput,
 } from "./usagePricing.ts";
 import { ProviderTurnPricing, type ProviderTurnPricingInput } from "./ProviderTurnPricing.ts";
 import {
@@ -172,6 +174,9 @@ export class UsageService extends Context.Service<
     readonly refreshRates: Effect.Effect<UsagePricing>;
     readonly warmRates: Effect.Effect<void>;
     readonly priceTurn: (input: ProviderTurnPricingInput) => Effect.Effect<TurnCost | undefined>;
+    readonly quoteRescue?: (
+      input: RescueQuoteInput,
+    ) => Effect.Effect<ReturnType<typeof quoteCachedRescueRate>>;
   }
 >()("t3/usage/UsageService") {}
 
@@ -410,6 +415,17 @@ export const make = Effect.gen(function* () {
             aliases: resolveModelAliases(settings.usageModelAliases),
           }),
     });
+  });
+
+  const quoteRescue = Effect.fn("UsageService.quoteRescue")(function* (input: RescueQuoteInput) {
+    yield* loadSavedRates;
+    const settings = yield* settingsService.getSettings.pipe(Effect.option);
+    if (Option.isNone(settings)) return undefined;
+    return quoteCachedRescueRate(
+      rates,
+      createOverrideRateTable(settings.value.usagePriceOverrides),
+      input,
+    );
   });
 
   const readSettings = settingsService.getSettings.pipe(
@@ -1325,6 +1341,7 @@ export const make = Effect.gen(function* () {
     awaitPersisted,
     warmRates: ensureRates(false),
     priceTurn,
+    quoteRescue,
   } as const;
 });
 

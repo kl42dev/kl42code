@@ -475,6 +475,7 @@ export function presentThreadTaskRow(
       };
     }
     case "queue": {
+      const rescueHeld = row.holdReasons?.includes("context_rescue") === true;
       const originLabel =
         row.origin === "delegatedCompletion"
           ? resolve(msg("Completion wake"))
@@ -489,14 +490,15 @@ export function presentThreadTaskRow(
                   : resolve(msg("Queued message"));
       return {
         title: row.title ?? originLabel,
-        statusLabel:
-          row.status === "held"
+        statusLabel: rescueHeld
+          ? resolve(msg("Held for context rescue"))
+          : row.status === "held"
             ? resolve(msg("Held", { $context: "queued task state" }))
             : resolve(msg("Queued", { $context: "queued task state" })),
         detail:
           row.title !== undefined
             ? originLabel
-            : row.status === "held"
+            : row.status === "held" && !rescueHeld
               ? resolve(msg("Held for Resume queue."))
               : null,
       };

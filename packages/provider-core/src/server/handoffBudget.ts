@@ -226,6 +226,7 @@ const MAX_LISTED_OMITTED_ITEMS = 20;
 export function selectHistory(input: {
   readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
   readonly coverage: string;
+  readonly protectedItemIds?: ReadonlySet<string>;
   readonly omittedItems?: number;
   readonly omittedItemIds?: ReadonlyArray<string>;
   readonly budget: number;
@@ -264,6 +265,11 @@ export function selectHistory(input: {
     selected.add(index);
     remaining -= cost;
   };
+  if (input.protectedItemIds !== undefined) {
+    messages.forEach((message, index) => {
+      if (input.protectedItemIds?.has(message.itemId)) tryAdd(index);
+    });
+  }
   tryAdd(messages.findLastIndex((message) => message.role === "user"));
   tryAdd(messages.findLastIndex((message) => message.role === "assistant"));
   tryAdd(messages.findIndex((message) => message.role === "user"));

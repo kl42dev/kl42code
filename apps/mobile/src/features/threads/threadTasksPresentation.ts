@@ -189,8 +189,9 @@ export function threadTaskRowStatusLabel(
           return resolve(msg("Not responding"));
       }
     case "queue": {
-      const base =
-        row.status === "held"
+      const base = row.holdReasons?.includes("context_rescue")
+        ? resolve(msg("Held for context rescue"))
+        : row.status === "held"
           ? resolve(msg("Paused", { $context: "Tasks queued message status" }))
           : resolve(msg("Queued", { $context: "Tasks queued message status" }));
       return row.queuePosition != null ? `${base} #${row.queuePosition}` : base;
