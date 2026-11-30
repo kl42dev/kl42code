@@ -76,6 +76,7 @@ import {
   ThreadTaskStopStore,
   composerStopDigest,
   composerStopOperationId,
+  decodeComposerStopPayload,
 } from "../orchestration-v2/ThreadTaskStopStore.ts";
 import * as ComposerWorker from "../orchestration-v2/RemoteComposerStopWorker.ts";
 import * as ComposerService from "../orchestration-v2/RemoteComposerStopService.ts";
@@ -2243,6 +2244,84 @@ it.effect("keeps a reachable child's budget when a peer probe never replies", ()
     );
     assert.equal(receipt.targets.filter((entry) => entry.issuedAt !== null).length, 1);
     assert.isFalse(yield* sender.runNext);
+  }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect.each([
+  ["incompatible", "peer_unsupported"],
+  ["unreachable", "peer_offline"],
+  ["timeout", "peer_offline"],
+  ["timeout at deadline", "peer_offline"],
+  ["unknown link", "unverified"],
+  ["expired", "unverified"],
+] as const)("settles a %s composer probe as %s without a POST", ([kind, reason]) =>
+  Effect.gen(function* () {
+    const probeArrived = yield* Deferred.make<void>();
+    const releaseProbe = yield* Deferred.make<void>();
+    const silent = kind === "timeout" || kind === "timeout at deadline";
+    let posts = 0;
+    const url = yield* serveComposerLoopback({
+      beforeRequest: (path) => {
+        if (path === postRoute || path === readRoute) posts += 1;
+        if (path !== "/.well-known/t3/environment") return Effect.undefined;
+        if (kind === "incompatible") {
+          return Effect.succeed(
+            HttpServerResponse.jsonUnsafe({
+              ...descriptorOf(destinationId, "Receiver"),
+              capabilities: { repositoryIdentity: true },
+            }),
+          );
+        }
+        const offline = HttpServerResponse.empty({ status: 503 });
+        return silent
+          ? Deferred.succeed(probeArrived, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseProbe)),
+              Effect.as(offline),
+            )
+          : Effect.succeed(offline);
+      },
+    });
+    yield* Effect.addFinalizer(() => Deferred.succeed(releaseProbe, undefined));
+    const s = yield* senderFixture();
+    yield* s.link(destinationId, url, "fixture-token");
+    yield* s.parent([{ threadId: ThreadId.make("remote-child"), runId: RunId.make("remote-run") }]);
+    const operator = yield* s.session("probe-operator");
+    const input = guarded(kind);
+    yield* s.service.dispatch(input, operator);
+    if (kind === "unknown link") {
+      yield* s.dbClient`DELETE FROM peer_environment_links WHERE environment_id = ${destinationId}`;
+    }
+    if (kind === "expired") {
+      const now = DateTime.formatIso(yield* DateTime.now);
+      yield* s.dbClient`
+        UPDATE peer_environment_links SET expires_at = ${now} WHERE environment_id = ${destinationId}
+      `;
+    }
+    if (kind === "timeout at deadline") yield* TestClock.adjust(17_000);
+    const attempt = yield* Effect.forkScoped(s.runOnce, { startImmediately: true });
+    if (silent) {
+      yield* Deferred.await(probeArrived);
+      yield* TestClock.adjust(kind === "timeout" ? 5_000 : 3_000);
+    }
+    assert.isTrue(yield* Fiber.join(attempt));
+    assert.equal(posts, 0);
+
+    const opId = composerStopOperationId(parentEnvironmentId, parentThreadId, input.commandId);
+    const { targets } = Option.getOrThrow(yield* s.store.getOperation(opId));
+    const [target] = targets;
+    assert(target && target.phase === "settled");
+    assert.isNull(target.issuedAt);
+    const payload = Option.getOrThrow(decodeComposerStopPayload(target.payloadJson));
+    assert.equal(payload.composerReason, reason === "peer_offline" ? reason : undefined);
+    const [frame] = yield* s.service.subscribe(input, operator).pipe(Stream.runCollect);
+    assert(frame?.audience === "ordinary");
+    assert.deepEqual(frame.entries, [
+      {
+        presentationState: "unverified",
+        reason,
+        ...(reason === "unverified" ? {} : { destinationLabel: "Receiver" }),
+      },
+    ]);
   }).pipe(Effect.provide(fixtureLayer())),
 );
 

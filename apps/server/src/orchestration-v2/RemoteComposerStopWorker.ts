@@ -231,10 +231,13 @@ const make = Effect.gen(function* () {
     const remaining = () =>
       Number(BigInt(payload.deadlineNanos) - clock.monotonicTimeNanosUnsafe()) / 1_000_000;
     const authorizeSource = authorize(payload.authority, row.threadId);
+    const peerUnsupported = { state: "unsupported", reason: "peer_unsupported" } as const;
+    let probing = false;
     const claim = Effect.gen(function* () {
       if ((yield* authorizeSource) === null || !(yield* peers.enabled)) return;
       let fingerprint: string | undefined;
-      const resolved = yield* peers
+      probing = true;
+      const probe = yield* peers
         .resolve(
           target.environmentId,
           (generation) => {
@@ -242,15 +245,18 @@ const make = Effect.gen(function* () {
           },
           { budgetMs: remaining() },
         )
-        .pipe(
-          Effect.timeoutOption(Math.min(remaining(), 5_000)),
-          Effect.orElseSucceed(Option.none),
-        );
-      if (Option.isNone(resolved)) return yield* settle(unverified, "peer_offline");
-      const peer = resolved.value;
+        .pipe(Effect.timeoutOption(Math.min(remaining(), 5_000)), Effect.result);
+      probing = false;
+      if (probe._tag === "Failure") {
+        const { reason } = probe.failure;
+        if (reason === "incompatible") return yield* settle(peerUnsupported);
+        return yield* settle(unverified, reason === "unreachable" ? "peer_offline" : undefined);
+      }
+      if (Option.isNone(probe.success)) return yield* settle(unverified, "peer_offline");
+      const peer = probe.success.value;
       if (fingerprint !== target.grantFingerprint) return;
       if (peer.capabilities.linkDelegatedComposerStopV1 !== true)
-        return yield* settle({ state: "unsupported", reason: "peer_unsupported" });
+        return yield* settle(peerUnsupported);
       const stillAuthorized = Effect.gen(function* () {
         return (
           remaining() > 0 &&
@@ -352,7 +358,7 @@ const make = Effect.gen(function* () {
       Option.contains(yield* tracked.pipe(Effect.timeoutOption(remaining())), true)
     )
       return;
-    yield* settle(unverified);
+    yield* settle(unverified, probing ? "peer_offline" : undefined);
   });
 
   return RemoteComposerStopWorker.of({
