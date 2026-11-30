@@ -151,6 +151,7 @@ export function deriveComposerStopWork(projection: ThreadStructure): ComposerSto
 }
 
 type WireEntry = Extract<RemoteComposerStopFeedbackV1, { audience: "ordinary" }>["entries"][number];
+/** @public */
 export interface ComposerStopEntry {
   readonly state: WireEntry["presentationState"];
   readonly reason: NonNullable<WireEntry["reason"]> | null;
@@ -160,6 +161,7 @@ export interface ComposerStopEntry {
     | { readonly kind: "open_child"; readonly child: ScopedThreadRef };
 }
 
+/** @public */
 export interface ComposerStopPresentation {
   readonly headline: RemoteComposerStopFeedbackV1["presentationState"];
   readonly entries: ReadonlyArray<ComposerStopEntry>;
@@ -211,10 +213,15 @@ export interface StopFacts<C> {
   readonly threadStop: boolean;
 }
 
+/** @public */
 export type RouteOptions = {
   readonly client: "web" | "mobile";
   readonly access: "direct" | "linked" | "guest";
 };
+
+export function composerStopRouteKey(thread: ScopedThreadRef, options: RouteOptions): string {
+  return JSON.stringify([thread.environmentId, thread.threadId, options.client, options.access]);
+}
 
 function selectComposerStopCommand(input: {
   readonly runId: RunId | null;

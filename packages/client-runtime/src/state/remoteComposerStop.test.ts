@@ -330,6 +330,66 @@ it.effect.each([
   }),
 );
 
+it.effect(
+  "shares one live Stop controller per registry and route until its last subscriber leaves",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* bindController("trusted-operator");
+      const registry = AtomRegistry.make();
+      const otherRegistry = AtomRegistry.make();
+      const options = { client: "web", access: "direct" } as const;
+      const cleanups: (() => void)[] = [];
+      vi.useFakeTimers();
+      try {
+        const composer = h.bind(registry, thread, options);
+        const background = h.bind(registry, { ...thread }, { access: "direct", client: "web" });
+        expect(background).toBe(composer);
+        expect(h.bind(otherRegistry, thread, options)).not.toBe(composer);
+        expect(
+          h.bind(registry, { ...thread, threadId: ThreadId.make("different") }, options),
+        ).not.toBe(composer);
+        expect(
+          h.bind(registry, { ...thread, environmentId: EnvironmentId.make("different") }, options),
+        ).not.toBe(composer);
+        expect(h.bind(registry, thread, { ...options, client: "mobile" })).not.toBe(composer);
+        expect(h.bind(registry, thread, { ...options, access: "linked" })).not.toBe(composer);
+
+        const listener = () => {};
+        const unsubscribeComposer = composer.subscribe(listener);
+        const unsubscribeBackground = background.subscribe(listener);
+        cleanups.push(unsubscribeComposer, unsubscribeBackground);
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(0));
+        yield* Effect.promise(() => composer.press());
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(0));
+        expect(h.mutations).toHaveLength(1);
+        expect(h.reads).toEqual(h.mutations);
+        expect(background.getSnapshot().phase).toBe("settled");
+
+        unsubscribeComposer();
+        expect(background.getSnapshot().phase).toBe("settled");
+        expect(h.bind(registry, thread, options)).toBe(background);
+        unsubscribeBackground();
+        expect(background.getSnapshot().phase).toBe("cleared");
+        expect(yield* Effect.promise(() => composer.press())).toEqual({ kind: "ignored" });
+
+        const replacement = h.bind(registry, thread, options);
+        expect(replacement).not.toBe(composer);
+        cleanups.push(replacement.subscribe(listener), composer.subscribe(listener));
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(0));
+        yield* Effect.promise(() => replacement.press());
+        expect(composer.getSnapshot()).toBe(replacement.getSnapshot());
+        expect(replacement.getSnapshot().phase).not.toBe("cleared");
+        expect(h.mutations).toHaveLength(2);
+        expect(h.reads).toEqual(h.mutations);
+      } finally {
+        for (const unsubscribe of cleanups) unsubscribe();
+        registry.dispose();
+        otherRegistry.dispose();
+        vi.useRealTimers();
+      }
+    }),
+);
+
 function setup(
   input: {
     facts?: Partial<StopFacts<typeof socket>>;
