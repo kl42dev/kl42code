@@ -466,6 +466,7 @@ export function createSkillsAuthority(
     },
     watchDestinations() {
       if (!destinations) return;
+      let ready = false;
       stopCatalog = registry.subscribe(
         destinations,
         (result) => {
@@ -476,9 +477,11 @@ export function createSkillsAuthority(
               mounts.delete(id);
             }
           for (const [id, entry] of result.value) if (entry.enabled) mount(id);
+          if (ready) changed();
         },
         { immediate: true },
       );
+      ready = true;
     },
     allows,
     createReason() {

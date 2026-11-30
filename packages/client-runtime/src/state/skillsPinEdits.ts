@@ -170,9 +170,8 @@ export function createSkillsPinEdits(
     rowReason: (ref: SkillsRowRef) => SkillsUnavailable | null,
     pending: ActionScope | undefined,
   ) {
-    const { tab } = read();
     const scope = current();
-    if (!scope || tab === "library" || tab === "connect") return () => noPins;
+    if (!scope) return () => noPins;
     const names = new Set(configuredPins(scope).map(activePromptSkillKey));
     const { edits, remove } = affordance(scope, blocked);
     const removals = new Map<string, ReturnType<typeof remove>>();

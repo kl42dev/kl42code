@@ -26,11 +26,14 @@ import type {
   LibraryRevisionId,
 } from "@t3tools/contracts/library";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import capabilities from "../../../contracts/src/__fixtures__/skillsS1Capabilities.json" with { type: "json" };
 import inventory from "../../../contracts/src/__fixtures__/skillsS1Inventory.json" with { type: "json" };
+import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
+import { RelayConnectionTarget } from "../connection/model.ts";
 import type { SkillsHeldState, SkillsLaunchContext } from "../skillsManager.ts";
 import type {
   ConnectSkillsChunk,
@@ -207,6 +210,7 @@ function setup(
     readonly replies?: Partial<Record<CommandName, Reply>>;
     readonly connect?: ConnectSkillsSnapshot;
     readonly hasCloudPublicConfig?: boolean;
+    readonly destinations?: Inputs["destinations"];
   } = {},
 ) {
   const registry = AtomRegistry.make();
@@ -362,6 +366,7 @@ function setup(
     connect: () => store,
     commands,
     hasCloudPublicConfig: options.hasCloudPublicConfig ?? true,
+    ...(options.destinations && { destinations: options.destinations }),
   });
 
   const when = (predicate: (state: SkillsManagerSnapshot) => boolean) => {
@@ -404,6 +409,157 @@ function setup(
 }
 
 describe("Skills published surface", () => {
+  it("publishes late destinations and catalog changes to rows and the open Connect detail", async () => {
+    const linked = EnvironmentId.make("linked");
+    const third = EnvironmentId.make("third");
+    const entry = (environmentId: EnvironmentId, label: string, enabled = true) => ({
+      enabled,
+      target: new RelayConnectionTarget({ environmentId, label }),
+      profile: Option.none(),
+    });
+    const destinations = Atom.make<
+      AsyncResult.AsyncResult<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>
+    >(AsyncResult.initial());
+    using h = setup({
+      destinations,
+      connect: {
+        account,
+        spaces: [makeSpace("private")],
+        teamsStatus: "ready",
+        evictionGeneration: 0,
+      },
+    });
+    h.adapter.setTab("connect");
+    h.adapter.setVisible(true);
+    const row = (await h.when(({ rows }) => rows.length > 0)).rows[0]!;
+    h.adapter.openDetail(row.ref);
+    expect(row.connectActions[0]!.pull.map(({ environmentId }) => environmentId)).toEqual([host]);
+
+    const updates = vi.fn();
+    const stop = h.adapter.subscribe(updates);
+    const expectDestinations = (hostLabel: string, otherId: EnvironmentId, otherLabel: string) => {
+      const { target, rows, detail } = h.adapter.getSnapshot();
+      const capability = { enabled: true, reason: null };
+      const pull = [
+        { environmentId: host, label: hostLabel, capability },
+        { environmentId: otherId, label: otherLabel, capability },
+      ];
+      expect(target.environmentLabel).toBe(hostLabel);
+      expect(rows[0]?.connectActions[0]?.pull).toEqual(pull);
+      expect(detail).toMatchObject({ kind: "connect", remoteActions: [{ pull }] });
+    };
+    h.registry.set(
+      destinations,
+      AsyncResult.success(
+        new Map([
+          [host, entry(host, "Host")],
+          [linked, entry(linked, "Linked")],
+        ]),
+      ),
+    );
+    expect(updates).toHaveBeenCalledTimes(1);
+    expectDestinations("Host", linked, "Linked");
+
+    h.registry.set(
+      destinations,
+      AsyncResult.success(
+        new Map([
+          [host, entry(host, "Renamed Host")],
+          [linked, entry(linked, "Linked", false)],
+          [third, entry(third, "Third")],
+        ]),
+      ),
+    );
+    expect(updates).toHaveBeenCalledTimes(2);
+    expectDestinations("Renamed Host", third, "Third");
+    await expect(h.adapter.previewPull(row.chips[0]!.ref, linked)).resolves.toEqual({
+      ok: false,
+      error: "denied",
+    });
+    stop();
+  });
+
+  it("updates Connect chips and rechecks the open detail when the space changes with the same page", async () => {
+    const personal = makeSpace("private");
+    const team = makeSpace(team1, { displayName: "Team A", role: "admin" });
+    const connect = {
+      account,
+      spaces: [personal, team],
+      teamsStatus: "ready",
+      evictionGeneration: 0,
+    } as const;
+    using h = setup({ connect });
+    h.adapter.setTab("connect");
+    h.adapter.setTeamScopes([team1]);
+    h.adapter.setVisible(true);
+    const row = (await h.when(({ rows }) => rows[0]?.chips.length === 2)).rows[0]!;
+    h.adapter.openDetail(row.ref, team.ref);
+
+    const publish = (next: ConnectSkillsSpace) =>
+      h.publishConnect({ ...connect, spaces: [personal, next] });
+    const expectChip = (displayName: string, role: "admin" | "member") => {
+      const { rows, detail } = h.adapter.getSnapshot();
+      const chip = { displayName, role };
+      expect.soft(rows[0]?.chips[1]).toMatchObject(chip);
+      if (detail?.kind !== "connect") throw new Error("Expected Connect detail");
+      expect.soft(detail.row.chips[1]).toMatchObject(chip);
+    };
+    expectChip("Team A", "admin");
+    const renamed = { ...team, displayName: "Core Team" };
+    publish(renamed);
+    expectChip("Core Team", "admin");
+
+    const demoted = { ...renamed, role: "member" } as const;
+    publish(demoted);
+    expectChip("Core Team", "member");
+    expect(h.adapter.getSnapshot().rows[0]?.connectActions[1]?.remove).toEqual({
+      enabled: false,
+      reason: "denied",
+    });
+
+    publish({ ...demoted, stale: true });
+    expect(h.adapter.getSnapshot().detailStatus).toBe("stale");
+    publish(demoted);
+    expect(h.adapter.getSnapshot().detailStatus).toBeUndefined();
+    expectChip("Core Team", "member");
+  });
+
+  it("uses the current Connect space name when an already requested page arrives", async () => {
+    const team = makeSpace(team1, { displayName: "Team A" });
+    const first = team.first;
+    if (first?.kind !== "packages") throw new Error("Expected a package page");
+    const connect = {
+      account,
+      spaces: [{ ...team, first: { ...first, nextCursor: "next" } }],
+      teamsStatus: "ready",
+      evictionGeneration: 0,
+    } as const;
+    const entered = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<Awaited<ReturnType<ConnectSkillsStore["loadMore"]>>>();
+    using h = setup({ connect });
+    h.loadMore.mockImplementation(() => {
+      entered.resolve();
+      return reply.promise;
+    });
+    h.adapter.setTab("connect");
+    h.adapter.setTeamScopes([team1]);
+    h.adapter.setVisible(true);
+    await entered.promise;
+    h.publishConnect({
+      ...connect,
+      spaces: [{ ...connect.spaces[0], displayName: "Core Team" }],
+    });
+    reply.resolve({
+      ok: true,
+      value: {
+        ...first,
+        packages: [{ ...first.packages[0]!, packageId: "another-kit" as LibraryPackageId }],
+      },
+    });
+    const { rows } = await h.when(({ rows }) => rows.length === 2);
+    expect(rows.map(({ chips }) => chips[0]?.displayName)).toEqual(["Core Team", "Core Team"]);
+  });
+
   it("R1 restores the tab's pin scope after closing Harness or Environment pins", async () => {
     using h = setup({
       context: { ...baseContext, savedThreadId: null, draftProjectId: project },
@@ -532,7 +688,9 @@ describe("Skills published surface", () => {
 
   it("R2 suspends every capability while retaining the visible data and pin keys", async () => {
     using h = setup({
-      capabilities: { providers: [creatableProvider(codexDriver)] },
+      capabilities: {
+        providers: [creatableProvider(codexDriver), creatableProvider(claudeDriver)],
+      },
       replies: { readSkillInventoryFile: fake(inventory.found) },
       connect: {
         account,
@@ -555,7 +713,17 @@ describe("Skills published surface", () => {
     expect(snap.filePins.map(({ key, pinned }) => ({ key, pinned }))).toEqual(
       visible.filePins.map(({ key, pinned }) => ({ key, pinned })),
     );
-    expect(snap.creatableInstances).toHaveLength(1);
+    expect(snap.creatableInstances).toHaveLength(2);
+    expect(visible.pinEditors.filter(({ scope }) => scope === "driver")).toMatchObject([
+      { driver: claudeDriver },
+      { driver: codexDriver },
+    ]);
+    expect(snap.pinEditors).toEqual(
+      visible.pinEditors.map((editor) => ({
+        ...editor,
+        open: { enabled: false, reason: "suspended" },
+      })),
+    );
     const collect = (value: unknown): unknown[] => {
       if (!value || typeof value !== "object") return [];
       if ("enabled" in value && "reason" in value) return [value];
@@ -584,6 +752,46 @@ describe("Skills published surface", () => {
     ).resolves.toEqual({ ok: false, error: "denied" });
     h.adapter.retry("inventory");
     expect(h.counts).toEqual([]);
+  });
+
+  it("drops a seeded tools request when bootstrap settles without authorization or a catalog", () => {
+    using h = setup({ context: { ...baseContext, packageTools: true } });
+    const environment = h.envs(host);
+    const waiting = { ...h.registry.get(environment), authorization: null, waiting: true };
+    h.registry.set(environment, waiting);
+    h.adapter.setVisible(true);
+    expect(h.adapter.getSnapshot().controls.closePackageTools.enabled).toBe(true);
+
+    h.registry.set(environment, { ...waiting, waiting: false });
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      toolsTarget: null,
+      detail: null,
+      controls: { closePackageTools: { enabled: false, reason: "needs-detail" } },
+    });
+  });
+
+  it("settles a checking detail when authorization fails before the destinations catalog arrives", async () => {
+    using h = setup({
+      destinations: Atom.make(AsyncResult.initial()),
+      replies: { readSkillInventoryFile: fake(inventory.found) },
+    });
+    h.adapter.setVisible(true);
+    const row = (await h.when(({ rows }) => rows.length > 0)).rows[0]!;
+    h.adapter.openDetail(row.ref);
+    await h.when(({ detail }) => detail?.kind === "inventory");
+
+    const environment = h.envs(host);
+    const waiting = { ...h.registry.get(environment), authorization: null, waiting: true };
+    h.adapter.setSuspended(true);
+    h.registry.set(environment, waiting);
+    h.adapter.setSuspended(false);
+    expect(h.adapter.getSnapshot().detailStatus).toBe("checking");
+
+    h.registry.set(environment, { ...waiting, waiting: false });
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      detailStatus: "stale",
+      detail: { kind: "inventory", row: { ref: row.ref } },
+    });
   });
 
   it("R3 respects the Local read grant and explains path-only checkout", async () => {
@@ -959,6 +1167,47 @@ describe("Skills published surface", () => {
     });
   });
 
+  it("marks the open pins editor busy while a row pin write waits for its reply", async () => {
+    const entered = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    using h = setup({
+      held: {
+        ...baseHeld,
+        thread: { ...baseHeld.thread!, activePromptSkills: ["existing"] },
+      },
+      replies: {
+        setActivePrompts: () =>
+          Effect.promise(() => {
+            entered.resolve();
+            return reply.promise;
+          }),
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.when(({ rows }) => rows.length > 0);
+    await h.adapter.openPins("thread");
+    const before = h.adapter.getSnapshot();
+    expect(before.pinEdits.add.enabled).toBe(true);
+
+    const write = h.adapter.togglePin(before.rows[0]!.ref);
+    await entered.promise;
+    try {
+      const during = h.adapter.getSnapshot();
+      const busy = { enabled: false, reason: "busy" };
+      const edits = { add: busy, turnOff: busy, reset: busy, clear: busy };
+      expect(during.rows[0]?.pin?.toggle).toEqual(busy);
+      expect(during.pinEdits).toEqual(edits);
+      expect(during.detail).toMatchObject({ kind: "pins", edits });
+      expect(during.configuredPins[0]?.remove).toEqual(busy);
+      expect(during.controls.setPins).toEqual(busy);
+      await expect(h.adapter.addPin("another")).resolves.toEqual({ ok: false, error: "busy" });
+    } finally {
+      reply.resolve();
+    }
+    await expect(write).resolves.toEqual({ ok: true, value: undefined });
+    expect(h.adapter.getSnapshot().pinEdits).toEqual(before.pinEdits);
+  });
+
   it("R8 leaves unrelated controls available beside a stale file", async () => {
     let listCalls = 0;
     using h = setup({
@@ -1209,6 +1458,75 @@ describe("Skills published surface", () => {
       createSkill: { enabled: false, reason: "no-providers" },
     });
   });
+
+  it.each(["library", "connect"] as const)(
+    "uses the open pins editor's scope for row pins and pin-after-create on %s",
+    async (tab) => {
+      using h = setup({
+        capabilities: {
+          providers: [creatableProvider(codexDriver)],
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            activePromptsEnabled: true,
+            defaultActivePromptSkills: ["review"],
+          },
+        },
+        replies: {
+          createActivePromptSkill: fake({
+            name: "fresh",
+            filePath: "/worktree/fresh/SKILL.md",
+            scope: "user",
+            discovered: true,
+          }),
+        },
+      });
+      h.adapter.setTab(tab);
+      h.adapter.setVisible(true);
+      await h.when(
+        ({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready",
+      );
+      h.adapter.setQuery("review");
+      const noEditor = h.adapter.getSnapshot();
+      expect(noEditor.pinTarget).toBeNull();
+      expect(noEditor.rows.find(({ ref }) => ref.kind === "inventory")?.pin).toBeUndefined();
+      expect(noEditor.creatableInstances[0]?.pinAfterCreate.reason).toBe("needs-pin-scope");
+      expect(noEditor.pinEditors.find(({ scope }) => scope === "project")?.open.enabled).toBe(true);
+
+      await expect(h.adapter.openPins("project")).resolves.toMatchObject({ ok: true });
+      const editing = h.adapter.getSnapshot();
+      expect(editing.pinTarget).toEqual({ scope: "project" });
+      expect(editing.configuredPins).toEqual([
+        { key: "review", status: "present", remove: { enabled: true, reason: null } },
+      ]);
+      expect
+        .soft(editing.creatableInstances[0]?.pinAfterCreate)
+        .toEqual({ enabled: true, reason: null });
+      const row = editing.rows.find(({ ref }) => ref.kind === "inventory")!;
+      expect
+        .soft(row.pin)
+        .toMatchObject({ key: "review", pinned: true, toggle: { enabled: true } });
+      await expect(h.adapter.togglePin(row.ref)).resolves.toMatchObject({ ok: true });
+      expect(h.counts.find(({ name }) => name === "updateSettings")?.request.input).toMatchObject({
+        patch: { projectSettingsOverrides: { [project]: { defaultActivePromptSkills: [] } } },
+      });
+      await expect(
+        h.adapter.createSkill(
+          {
+            instanceId: ProviderInstanceId.make("codex"),
+            scope: "user",
+            name: "fresh",
+            body: "Body",
+          },
+          true,
+          editing.target.id,
+        ),
+      ).resolves.toMatchObject({ ok: true, value: { pinned: true } });
+      expect(h.adapter.getSnapshot().fileReceipt).toMatchObject({
+        kind: "created",
+        pin: { kind: "pinned" },
+      });
+    },
+  );
 
   it("publishes copy identity and bounds an unknown transport failure", async () => {
     using h = setup({

@@ -144,6 +144,7 @@ export function createSkillsActions(
   const taskBlocked = () => surfaceReason() ?? (runs.detail() ? "busy" : null);
   const blocked = () =>
     taskBlocked() ?? (panel?.state.kind === "checking" ? "checking" : !canAct() ? "stale" : null);
+  const pinBlocked = () => blocked() ?? (runs.pendingPin() ? "busy" : null);
   const openingReason = () => {
     const pending = runs.detail();
     return (
@@ -172,7 +173,7 @@ export function createSkillsActions(
   };
   const editPins = (edit: keyof ReturnType<typeof pins.edits> | "remove", key?: string) => {
     const p = detail()?.kind === "pins" && edited();
-    const affordance = pins.affordance(p || null, blocked());
+    const affordance = pins.affordance(p || null, pinBlocked());
     const cap = edit === "remove" ? affordance.remove(key ?? "") : affordance.edits[edit];
     if (!p || !cap.enabled)
       return Promise.resolve({ ok: false, error: cap.reason ?? "needs-detail" } as const);
@@ -787,14 +788,14 @@ export function createSkillsActions(
       const p = canAct() ? detail() : null;
       const current = detail();
       const editing = edited();
-      const pinEdits = pins.affordance(current?.kind === "pins" ? editing : null, blocked());
+      const pinEdits = pins.affordance(current?.kind === "pins" ? editing : null, pinBlocked());
       const remote = remoteAffordance(true);
       const fileRow = current?.kind === "inventory" ? actionRow(current.row.ref) : undefined;
       const filePins = fileRow ? pinAffordance()(fileRow) : [];
       return {
         detail:
           current?.kind === "pins" && read().visible
-            ? pins.describe(editing ?? current, blocked())
+            ? pins.describe(editing ?? current, pinBlocked())
             : current?.kind === "inventory"
               ? files.describe(current)
               : current?.kind === "local"
