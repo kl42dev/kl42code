@@ -79,10 +79,9 @@ export function createSkillsActions(
   const toolsTarget = () => (tools?.detail.kind === "package" ? tools.detail.target : null);
   const detail = () => panel?.detail ?? null;
   const canAct = () => read().visible && (!panel || panel.state.kind === "current");
-  function close(id?: SkillsOwner) {
-    if (id === undefined) standalone?.abort();
+  function close() {
+    standalone?.abort();
     const p = panel;
-    if (id !== undefined && !p?.owners.includes(id)) return;
     if (!p) return;
     panel = null;
     transitionSkillsPanel(p, { kind: "close" });
@@ -201,13 +200,12 @@ export function createSkillsActions(
     sources,
     panel: () => panel,
     pins,
-    close,
+    close: leaveDetail,
     run,
     blocked,
     canAct,
     targetId,
     publishReceipt,
-    transition: (p, event) => transitionSkillsPanel(p, { kind: event }),
   });
   const selection = createSkillsSelectionActions({
     panel: () => panel,
@@ -756,7 +754,6 @@ export function createSkillsActions(
     files,
     selection,
     edited,
-    close,
     evict(id: SkillsOwner) {
       if (tools?.owners.includes(id)) {
         if (tools !== panel) transitionSkillsPanel(tools, { kind: "close" });

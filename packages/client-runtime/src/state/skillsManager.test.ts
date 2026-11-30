@@ -4417,6 +4417,96 @@ describe("Skills contracts state review", () => {
     });
   });
 
+  it("F7 keeps the last receipt when file actions are denied before dispatch", async () => {
+    using h = setupSuspend({
+      capabilities: { providers: [creatableProvider("codex")] },
+      replies: {
+        writeActivePromptSkill: fake({
+          filePath: "/worktree/SKILL.md",
+          body: inventory.found.content,
+          revision: inventory.found.s0EditContext.revision,
+        }),
+      },
+    });
+    h.open();
+    h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+    const { target } = await h.when(({ permissions }) => permissions.saveFile);
+    await expect(h.adapter.saveFile(inventory.found.content, target.id)).resolves.toMatchObject({
+      ok: true,
+    });
+    const receipt = h.adapter.getSnapshot().fileReceipt;
+    const before = h.registry.get(h.envs(host));
+    h.registry.set(h.envs(host), {
+      ...before,
+      authorization: {
+        ...before.authorization!,
+        session: auth([AuthFilesystemReadScope, AuthOrchestrationReadScope]),
+      },
+    });
+    await h.when(
+      ({ detailStatus, controls }) => !detailStatus && controls.saveFile.reason === "denied",
+    );
+    const count = h.counts.length;
+    await expect(h.adapter.saveFile("denied", target.id)).resolves.toMatchObject({ ok: false });
+    await expect(h.adapter.deleteFile()).resolves.toMatchObject({ ok: false });
+    await expect(h.adapter.createSkill(draft, false, target.id)).resolves.toMatchObject({
+      ok: false,
+    });
+    expect(h.counts).toHaveLength(count);
+    expect(h.adapter.getSnapshot().fileReceipt).toBe(receipt);
+  });
+
+  it.each(["save conflict", "deleted"] as const)(
+    "F7 handles %s before revalidating a refreshed file",
+    async (outcome) => {
+      const entered = Promise.withResolvers<void>();
+      const pending = Promise.withResolvers<void>();
+      using h = setupSuspend({
+        replies: {
+          [outcome === "deleted" ? "deleteActivePromptSkill" : "writeActivePromptSkill"]: () =>
+            Effect.promise(() => {
+              entered.resolve();
+              return pending.promise;
+            }).pipe(
+              Effect.andThen(
+                outcome === "deleted"
+                  ? Effect.succeed({
+                      deleted: true,
+                      remaining: "none",
+                      filePath: "/worktree/SKILL.md",
+                    })
+                  : Effect.fail(
+                      new ActivePromptSkillError({ code: "conflict", detail: "Changed on disk" }),
+                    ),
+              ),
+            ),
+        },
+      });
+      h.open();
+      h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+      const { target } = await h.when(({ permissions }) => permissions.saveFile);
+      const write =
+        outcome === "deleted" ? h.adapter.deleteFile() : h.adapter.saveFile("changed", target.id);
+      await entered.promise;
+      h.adapter.refresh();
+      await h.when(
+        ({ sources }) => sources.find(({ id }) => id === "inventory")?.status === "ready",
+      );
+      expect(h.names().filter((name) => name === "readSkillInventoryFile")).toHaveLength(1);
+      pending.resolve();
+      await expect(write).resolves.toMatchObject(
+        outcome === "deleted" ? { ok: true } : { ok: false, error: "conflict" },
+      );
+      expect(h.names().filter((name) => name === "readSkillInventoryFile")).toHaveLength(1);
+      if (outcome === "deleted") expect(h.adapter.getSnapshot().detail).toBeNull();
+      else
+        expect(h.adapter.getSnapshot()).toMatchObject({
+          detailStatus: "stale",
+          detail: { kind: "inventory", saveError: "conflict" },
+        });
+    },
+  );
+
   it("F8 automatically rechecks source-stale inventory when resuming", async () => {
     using h = setupSuspend({
       replies: {
