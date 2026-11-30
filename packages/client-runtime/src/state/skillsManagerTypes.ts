@@ -205,8 +205,15 @@ export type SkillsCapability =
   | { readonly enabled: false; readonly reason: SkillsUnavailable };
 
 const enabled = { enabled: true, reason: null } as const;
-export const skillCapability = (reason?: SkillsUnavailable | null): SkillsCapability =>
-  reason ? { enabled: false, reason } : enabled;
+const disabled = new Map<SkillsUnavailable, SkillsCapability>();
+export function skillCapability(reason?: SkillsUnavailable | null): SkillsCapability {
+  if (!reason) return enabled;
+  const previous = disabled.get(reason);
+  if (previous) return previous;
+  const capability = { enabled: false, reason } as const;
+  disabled.set(reason, capability);
+  return capability;
+}
 
 export type SkillsTargetId = string & { readonly __skillsTarget: unique symbol };
 export interface SkillsDraftTarget {

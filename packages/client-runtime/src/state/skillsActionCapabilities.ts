@@ -12,6 +12,7 @@ import {
   type SkillsUnavailable,
 } from "./skillsManagerTypes.ts";
 import type { SkillsSources } from "./skillsSources.ts";
+import { reuseProjectedArray } from "./skillsSourceRows.ts";
 import { checkoutLockAction } from "./libraryCheckout.ts";
 
 export function skillActionCapabilities({
@@ -130,22 +131,35 @@ export function skillActionCapabilities({
         : "denied");
   const remoteAffordance = () => {
     let destinations: ReturnType<typeof auth.pullDestinations> | undefined;
-    return (ref: SkillsConnectActions["ref"]): SkillsConnectActions => {
+    return (
+      ref: SkillsConnectActions["ref"],
+      previous?: SkillsConnectActions,
+    ): SkillsConnectActions => {
       const reason = relayReason(ref);
-      return {
-        ref,
-        open: skillCapability(surfaceReason()),
-        tools: skillCapability(connectToolsReason(ref.source)),
-        continueHead: skillCapability(sources.moreReason(ref.source.scope, ref)),
-        remove: skillCapability(removeReason(ref)),
-        pull: (destinations ??= auth.pullDestinations()).map(
-          ({ environmentId, label, reason: grant }) => ({
-            environmentId,
-            label,
-            capability: skillCapability(reason ?? grant),
-          }),
-        ),
-      };
+      const open = skillCapability(openingReason());
+      const tools = skillCapability(connectToolsReason(ref.source));
+      const continueHead = skillCapability(sources.moreReason(ref.source.scope, ref));
+      const remove = skillCapability(removeReason(ref));
+      const pull = reuseProjectedArray(
+        (destinations ??= auth.pullDestinations()),
+        previous?.pull,
+        ({ environmentId, label, reason: grant }, prior) => {
+          const capability = skillCapability(reason ?? grant);
+          return prior?.environmentId === environmentId &&
+            prior.label === label &&
+            prior.capability === capability
+            ? prior
+            : { environmentId, label, capability };
+        },
+      );
+      return previous?.ref === ref &&
+        previous.open === open &&
+        previous.tools === tools &&
+        previous.continueHead === continueHead &&
+        previous.remove === remove &&
+        previous.pull === pull
+        ? previous
+        : { ref, open, tools, continueHead, remove, pull };
     };
   };
   function confirmable(p: Detail<"pull" | "publish">) {

@@ -639,9 +639,10 @@ export function createSkillsSources(
     more,
     reset,
     rowReason,
-    openRowReason(ref: SkillsRowRef): SkillsUnavailable | null {
+    openRowReason(ref: SkillsRowRef, localRead?: boolean): SkillsUnavailable | null {
       return (
-        rowReason(ref) ?? (ref.kind === "local" && !auth.allows("readRevision") ? "denied" : null)
+        rowReason(ref) ??
+        (ref.kind === "local" && !(localRead ?? auth.allows("readRevision")) ? "denied" : null)
       );
     },
     retryTeamsReason: () => surfaceReason() ?? connectReason(),

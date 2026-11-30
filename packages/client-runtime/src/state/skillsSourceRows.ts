@@ -78,6 +78,25 @@ export const hasMore = (l: Lane) => Boolean(l.tail.length || l.heads.size || l.c
 export const isSkillName = Schema.is(ActivePromptSkillName);
 export const WINDOW = 1000;
 
+export function reuseProjectedArray<A, B>(
+  input: readonly A[],
+  previous: readonly B[] | undefined,
+  project: (value: A, previous: B | undefined) => B,
+): readonly B[] {
+  let next: B[] | undefined;
+  for (let i = 0; i < input.length; i++) {
+    const prior = previous?.[i];
+    const value = project(input[i]!, prior);
+    if (!next && (!previous || i >= previous.length || value !== prior))
+      next = previous?.slice(0, i) ?? [];
+    next?.push(value);
+  }
+  return (
+    next ??
+    (previous?.length === input.length ? previous : (previous?.slice(0, input.length) ?? []))
+  );
+}
+
 export function pinKeysForRow(
   row: Row,
   driver?: ProviderDriverKind,
@@ -98,6 +117,7 @@ export function pinKeysForRow(
   return scoped.length ? scoped : keys(observations);
 }
 
+const inventoryKeys = new WeakMap<readonly Row[], ReadonlySet<string>>();
 export function inventoryEvidence(l: Lane | undefined) {
   if (
     !l ||
@@ -109,7 +129,9 @@ export function inventoryEvidence(l: Lane | undefined) {
     l.shifted
   )
     return null;
-  return new Set(
+  const cached = inventoryKeys.get(l.rows);
+  if (cached) return cached;
+  const keys = new Set(
     l.rows.flatMap(
       (row) =>
         row.inventory?.observations.flatMap((o) =>
@@ -117,6 +139,8 @@ export function inventoryEvidence(l: Lane | undefined) {
         ) ?? [],
     ),
   );
+  inventoryKeys.set(l.rows, keys);
+  return keys;
 }
 
 export function fileRecovery(
@@ -168,6 +192,8 @@ export function createSkillsLaneRows({
   const overflowed = new Set<SkillsSourceId>();
   const rendered = new WeakMap<SkillsRowRef, Row>();
   const liveActions = new Map<ConnectSkillsActionRef, Row>();
+  const indexedRows = new Map<SkillsSourceId, readonly Row[]>();
+  let visibleRows: readonly Row[] = [];
   const actionRow = (ref: ConnectSkillsActionRef) =>
     exact(ref.source) ? liveActions.get(ref) : undefined;
   function mergeRows(left: Row, right: Row, prior?: Row) {
@@ -226,15 +252,22 @@ export function createSkillsLaneRows({
   const query = () => read().query.trim().toLowerCase();
   function render() {
     overflowed.clear();
-    liveActions.clear();
+    const reindex =
+      lanes.size !== indexedRows.size ||
+      [...lanes].some(([id, lane]) => indexedRows.get(id) !== lane.rows);
+    if (reindex) {
+      liveActions.clear();
+      indexedRows.clear();
+    }
     const result = new Map<string, Row>();
     const q = query();
     const lead = first();
     const ordered = [...lanes].sort(([a], [b]) => Number(b === lead) - Number(a === lead));
     for (const [id, l] of ordered) {
       const visible = active(id);
+      if (reindex) indexedRows.set(id, l.rows);
       for (const row of l.rows) {
-        for (const chip of row.view.chips) liveActions.set(chip.ref, row);
+        if (reindex) for (const chip of row.view.chips) liveActions.set(chip.ref, row);
         if (!visible) continue;
         if (q && !row.search.includes(q)) continue;
         const previous = result.get(row.view.id);
@@ -246,9 +279,10 @@ export function createSkillsLaneRows({
       }
     }
     cached = result;
-    for (const row of result.values()) rendered.set(row.view.ref, row);
+    visibleRows = reuseProjectedArray([...result.values()], visibleRows, (row) => row);
+    for (const row of visibleRows) rendered.set(row.view.ref, row);
   }
-  const readRows = () => [...cached.values()];
+  const readRows = () => visibleRows;
   return {
     overflowed: (id: SkillsSourceId) => overflowed.has(id),
     render,

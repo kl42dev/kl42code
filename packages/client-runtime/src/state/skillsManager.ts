@@ -47,6 +47,7 @@ import { createSkillsActions } from "./skillsActions.ts";
 import { sameSkillsTarget } from "./skillsActionPanel.ts";
 import { configuredPins } from "./skillsPinEdits.ts";
 import { createSkillsSources } from "./skillsSources.ts";
+import { reuseProjectedArray } from "./skillsSourceRows.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
 
 import {
@@ -55,6 +56,7 @@ import {
   type SkillsManagerAdapter,
   type SkillsManagerSnapshot,
   type SkillsManagerRow,
+  type SkillsInventoryPin,
   type SkillsTargetId,
 } from "./skillsManagerTypes.ts";
 export type * from "./skillsManagerTypes.ts";
@@ -218,10 +220,6 @@ function sameAuthorization(before: Authorization | null, after: Authorization | 
   );
 }
 
-function sameArray<T>(a: readonly T[], b: readonly T[]) {
-  return a.length === b.length && a.every((value, index) => value === b[index]);
-}
-
 export interface SkillsView {
   readonly context: SkillsLaunchContext;
   readonly launch: SkillsResolvedLaunch;
@@ -294,7 +292,13 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       update();
     },
   );
-  const rowViews = new WeakMap<SkillsRowView, SkillsManagerRow>();
+  const rowViews = new WeakMap<
+    SkillsRowView,
+    {
+      readonly value: SkillsManagerRow;
+      readonly pins: readonly SkillsInventoryPin[] | undefined;
+    }
+  >();
   const detailViews = new WeakMap<object, NonNullable<SkillsManagerSnapshot["detail"]>>();
   const suspensionViews = new WeakMap<object, object>();
   const suspendedCapability = skillCapability("suspended");
@@ -374,32 +378,51 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     const surface = skillCapability(inactive);
     const rowPin = actions.pinAffordance();
     const remote = actions.remoteAffordance();
-    const rendered = rawRows.map((entry) => {
-      const { view: row, legacy, inventory, package: parent } = entry;
-      const options = row.ref.kind === "inventory" ? rowPin(entry) : [];
-      const source =
-        parent?.source ?? (row.chips.length === 1 ? row.chips[0]?.ref.source : undefined);
-      const result = reuseUnchanged(rowViews.get(row), {
-        ...row,
-        open: skillCapability(actions.rowOpenReason(row.ref)),
-        tools: skillCapability(actions.rowToolsReason(row.ref, source)),
-        connectActions: row.chips.map(({ ref }) => remote(ref)),
-        ...(options.length === 1 && { pin: options[0]! }),
-        ...(options.length > 1 && { pinChoices: options }),
-        ...(row.ref.kind === "inventory" && {
-          copyLabel:
-            legacy?.copy.path ??
-            `${row.name} · ${inventory?.provenance ?? "held"} · ${row.ref.copyId}`,
-        }),
+    const rowCapabilities = actions.rowCapabilities();
+    const rendered =
+      frozen?.rows ??
+      reuseProjectedArray(rawRows, previous?.rows, (entry) => {
+        const { view: row, legacy, inventory, package: parent } = entry;
+        const prior = rowViews.get(row);
+        const options = row.ref.kind === "inventory" ? rowPin(entry, prior?.pins) : undefined;
+        const source =
+          parent?.source ?? (row.chips.length === 1 ? row.chips[0]?.ref.source : undefined);
+        const open = skillCapability(rowCapabilities.open(row.ref));
+        const tools = skillCapability(rowCapabilities.tools(row.ref, source));
+        const connectActions = reuseProjectedArray(
+          row.chips,
+          prior?.value.connectActions,
+          ({ ref }, previous) => remote(ref, previous),
+        );
+        if (
+          prior &&
+          prior.pins === options &&
+          prior.value.open === open &&
+          prior.value.tools === tools &&
+          prior.value.connectActions === connectActions
+        )
+          return prior.value;
+        const result: SkillsManagerRow = {
+          ...row,
+          open,
+          tools,
+          connectActions,
+          ...(options?.length === 1 && { pin: options[0]! }),
+          ...(options && options.length > 1 && { pinChoices: options }),
+          ...(row.ref.kind === "inventory" && {
+            copyLabel:
+              legacy?.copy.path ??
+              `${row.name} · ${inventory?.provenance ?? "held"} · ${row.ref.copyId}`,
+          }),
+        };
+        rowViews.set(row, { value: result, pins: options });
+        return result;
       });
-      rowViews.set(row, result);
-      return result;
-    });
     const rawDetail = actions.currentDetail();
     let projectedDetail = detail;
     if (detail && rawDetail && !frozen) {
       projectedDetail = reuseUnchanged(detailViews.get(rawDetail), detail);
-      if (!detailStatus) detailViews.set(rawDetail, projectedDetail);
+      detailViews.set(rawDetail, projectedDetail);
     }
     const pins = view.visible
       ? resolveSkillsPins(
@@ -485,8 +508,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
           publish: publishTo(team.ref),
         })),
       ),
-      rows:
-        frozen?.rows ?? (previous && sameArray(previous.rows, rendered) ? previous.rows : rendered),
+      rows: rendered,
       emptyReason: frozen
         ? frozen.emptyReason
         : rendered.length

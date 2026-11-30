@@ -8,10 +8,11 @@ import {
   type SkillsPackageTarget,
   type SkillsFileReceipt,
   type SkillsDetailOperation,
+  type SkillsInventoryPin,
 } from "./skillsManagerTypes.ts";
 import { type SkillsAuthority } from "./skillsAuthority.ts";
 import { failure, invalidCursor, type SkillsSources } from "./skillsSources.ts";
-import { pinKeysForRow } from "./skillsSourceRows.ts";
+import { pinKeysForRow, reuseProjectedArray, type Row } from "./skillsSourceRows.ts";
 import type {
   SkillsDetail,
   SkillsManagerAdapter,
@@ -249,11 +250,20 @@ export function createSkillsActions(
     const retained = panel?.row?.ref === ref && sources.rebound(panel.row);
     return sources.row(ref) ?? (retained && retained.view.ref === ref ? retained : undefined);
   };
+  const noPins: readonly SkillsInventoryPin[] = [];
+  const pinKeys = new WeakMap<
+    Row,
+    {
+      readonly driver: ProviderDriverKind | undefined;
+      readonly instanceId: SkillsView["launch"]["instanceId"];
+      readonly keys: readonly { readonly key: string; readonly canonical: string }[];
+    }
+  >();
   const pinAffordance = () => {
     const { tab } = read();
-    if (tab === "library" || tab === "connect") return () => [];
     const scope = edited();
-    const names = new Set(scope ? configuredPins(scope).map(activePromptSkillKey) : []);
+    if (!scope || tab === "library" || tab === "connect") return () => noPins;
+    const names = new Set(configuredPins(scope).map(activePromptSkillKey));
     const { edits, remove } = pins.affordance(
       scope,
       detail()?.kind === "pins" ? blocked() : surfaceReason(),
@@ -261,24 +271,37 @@ export function createSkillsActions(
     const removals = new Map<string, ReturnType<typeof remove>>();
     const pending = runs.get("row-pin")?.scope;
     const { instanceId } = read().launch;
-    return (row: Parameters<typeof pinKeysForRow>[0]) =>
-      pinKeysForRow(row, scope?.driver, instanceId).map((key) => {
-        const pinned = names.has(activePromptSkillKey(key));
-        const canonical = activePromptSkillKey(key);
+    const { driver } = scope;
+    return (row: Row, previous = noPins) => {
+      let cached = pinKeys.get(row);
+      if (!cached || cached.driver !== driver || cached.instanceId !== instanceId) {
+        cached = {
+          driver,
+          instanceId,
+          keys: pinKeysForRow(row, driver, instanceId).map((key) => ({
+            key,
+            canonical: activePromptSkillKey(key),
+          })),
+        };
+        pinKeys.set(row, cached);
+      }
+      const source = sources.rowReason(row.view.ref);
+      return reuseProjectedArray(cached.keys, previous, ({ key, canonical }, prior) => {
+        const pinned = names.has(canonical);
         const reason =
-          sources.rowReason(row.view.ref) ??
+          source ??
           (typeof pending === "object" &&
           pending.ref === row.view.ref &&
           activePromptSkillKey(pending.key) === canonical
             ? "busy"
             : null);
         if (pinned && !removals.has(canonical)) removals.set(canonical, remove(key));
-        return {
-          key,
-          pinned,
-          toggle: reason ? skillCapability(reason) : (removals.get(canonical) ?? edits.add),
-        };
+        const toggle = reason ? skillCapability(reason) : (removals.get(canonical) ?? edits.add);
+        return prior?.key === key && prior.pinned === pinned && prior.toggle === toggle
+          ? prior
+          : { key, pinned, toggle };
       });
+    };
   };
   async function history(first = false): Promise<SkillsResult> {
     const p = panel;
@@ -422,13 +445,10 @@ export function createSkillsActions(
   const rowToolsReason = (
     ref: SkillsRowView["ref"],
     source?: NonNullable<Extract<SkillsPackageTarget, { kind: "connect" }>["source"]>,
+    local = localToolsReason(),
   ) =>
     sources.rowReason(ref) ??
-    (ref.kind === "connect"
-      ? source
-        ? connectToolsReason(source)
-        : "needs-choice"
-      : localToolsReason());
+    (ref.kind === "connect" ? (source ? connectToolsReason(source) : "needs-choice") : local);
   function openTools(target: SkillsPackageTarget, row?: SkillsRowView, notify = true) {
     seedTools = false;
     const owners =
@@ -791,11 +811,19 @@ export function createSkillsActions(
     blocked,
     canAct,
     createBlocked,
-    rowOpenReason,
+    rowCapabilities() {
+      const opener = openingReason();
+      const localRead = !opener && auth.allows("readRevision");
+      const localTools = localToolsReason();
+      return {
+        open: (ref: SkillsRowView["ref"]) => opener ?? sources.openRowReason(ref, localRead),
+        tools: (ref: SkillsRowView["ref"], source?: Parameters<typeof rowToolsReason>[1]) =>
+          rowToolsReason(ref, source, localTools),
+      };
+    },
     pinAffordance,
     remoteAffordance,
     currentDetail: detail,
-    rowToolsReason,
     spaceToolsReason: connectToolsReason,
     files,
     selection,
@@ -861,7 +889,7 @@ export function createSkillsActions(
                     tools: skillCapability(rowToolsReason(current.ref)),
                   }
                 : current?.kind === "package"
-                  ? { ...current, remoteActions: current.actions.map(remote) }
+                  ? { ...current, remoteActions: current.actions.map((ref) => remote(ref)) }
                   : current?.kind === "connect"
                     ? {
                         ...current,
