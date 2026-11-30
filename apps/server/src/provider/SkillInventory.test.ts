@@ -294,6 +294,7 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
       const alternate = path.join(dir, "also-skill.md");
       yield* fs.writeFileString(alternate, "second copy");
       const target = { kind: "environment" } as const;
+      let environmentId = ENV_ID;
 
       yield* Effect.gen(function* () {
         const inventory = yield* SkillInventory.SkillInventory;
@@ -322,6 +323,16 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           assert.strictEqual(refusal.reason, reason);
         }
 
+        environmentId = OTHER_ENV_ID;
+        const elsewhere = yield* Effect.result(
+          SkillInventory.readSkillMutationBinding(session, ref),
+        );
+        assert.strictEqual(
+          elsewhere._tag === "Failure" ? elsewhere.failure.reason : "accepted",
+          "snapshot-mismatch",
+        );
+        environmentId = ENV_ID;
+
         const narrow = yield* inventory.listInventory(
           { target },
           { ...session, scopes: NARROW_SCOPES },
@@ -340,7 +351,11 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           (yield* Effect.flip(SkillInventory.readSkillMutationBinding(session, ref))).reason,
           "snapshot-expired",
         );
-      }).pipe(Effect.provide(makeSkillInventoryHarness({ root, home, path })));
+      }).pipe(
+        Effect.provide(
+          makeSkillInventoryHarness({ root, home, path, environmentId: () => environmentId }),
+        ),
+      );
 
       const alternateProvider = makeProvider({
         instanceId: "codex",

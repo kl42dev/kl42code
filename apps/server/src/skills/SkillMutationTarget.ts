@@ -30,14 +30,15 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { scratchFolderRoot } from "../project/scratchFolderRoot.ts";
 import * as Inventory from "../provider/SkillInventory.ts";
-import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { isWithinExactRoot, nativeRealPath } from "../workspace/resolvedPaths.ts";
 import {
   makeResolveSkillCheckoutEvidence,
+  SKILL_CHECKOUT_MAX_PARENT_STEPS,
   resolvePathBounded,
   resolveSkillPathAncestry,
 } from "../workspace/SkillCheckoutTarget.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
+import { makeReadSkillGitIndex } from "./skillGitIndex.ts";
 
 class SkillMutationTargetError extends Schema.TaggedError<
   SkillMutationTargetError,
@@ -199,9 +200,9 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const threads = yield* ProjectionStore.ProjectionStoreV2;
-  const vcs = yield* VcsProcess.VcsProcess;
+  const readIndex = yield* makeReadSkillGitIndex;
   const inventory = yield* Inventory.SkillInventory;
-  const resolveCheckout = yield* makeResolveSkillCheckoutEvidence("mutation");
+  const resolveCheckout = yield* makeResolveSkillCheckoutEvidence(readIndex);
   const bounded = (p: string) =>
     resolvePathBounded(p).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
@@ -215,6 +216,11 @@ const make = Effect.gen(function* () {
       ),
       Effect.mapError(() => refuse("unreadable")),
     );
+  const rejectNestedRepository = Effect.fn("SkillMutationTarget.rejectNestedRepository")(function* (
+    p: string,
+  ) {
+    if ((yield* lstat(path.join(p, ".git"))) !== null) return yield* refuse("unowned-repository");
+  });
   const realPath = (p: string) => nativeRealPath(p).pipe(Effect.mapError(() => refuse("changed")));
   const identity = (stat: FileSystem.File.Info) =>
     Option.isSome(stat.ino)
@@ -271,9 +277,11 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.mapError((e) =>
         refuse(
-          e.reason === "wrong-type" && namedCheckout === null
-            ? "unowned-repository"
-            : "wrong-checkout",
+          e.reason === "unreadable"
+            ? "unreadable"
+            : e.reason === "wrong-type" && namedCheckout === null
+              ? "unowned-repository"
+              : "wrong-checkout",
         ),
       ),
     );
@@ -313,6 +321,13 @@ const make = Effect.gen(function* () {
     // The active registered root proves this subset of the S0 workspace guard without a settings lookup.
     if (proof.task && !isWithinExactRoot(path, root.path, registered.path))
       return yield* refuse("read-only-task");
+    if (proof.task) {
+      let dir = root.path;
+      for (let steps = 0; dir !== registered.path; steps += 1, dir = path.dirname(dir)) {
+        if (steps === SKILL_CHECKOUT_MAX_PARENT_STEPS) return yield* refuse("unreadable");
+        yield* rejectNestedRepository(dir);
+      }
+    }
     const git: Git =
       proof.git === null
         ? { kind: "none", reason: proof.task ? "task-folder" : "no-repository" }
@@ -379,6 +394,7 @@ const make = Effect.gen(function* () {
       requestedParent = path.join(requestedParent, component);
       if (isWithinExactRoot(path, requestedParent, statePath)) return yield* refuse("protected");
       parents.push(yield* directory(requestedParent));
+      yield* rejectNestedRepository(requestedParent);
     }
     const parent = yield* directory(yield* realPath(requestedParent));
     if (
@@ -402,6 +418,7 @@ const make = Effect.gen(function* () {
       !sameIdentity(id, { dev: canonicalStat.dev, ino: Option.getOrUndefined(canonicalStat.ino) })
     )
       return yield* refuse("changed");
+    if (stat.type === "Directory") yield* rejectNestedRepository(actual);
     return {
       parent,
       leaf,
@@ -417,39 +434,16 @@ const make = Effect.gen(function* () {
     if (owner.git.kind !== "owned") return yield* refuse("symlink");
     const literal = yield* fs.readLink(alias).pipe(Effect.mapError(() => refuse("symlink")));
     if (literal !== CLAUDE_TARGET) return yield* refuse("symlink");
-    const index = yield* lstat(path.join(owner.git.gitDir.path, "index"));
-    if (index?.type !== "File") return yield* refuse("symlink");
-    const result = yield* vcs
-      .run({
-        operation: "SkillMutationTarget.proveClaudeAlias",
-        command: "git",
-        cwd: owner.root.path,
-        args: [
-          "-c",
-          "core.fsmonitor=false",
-          "--literal-pathspecs",
-          `--git-dir=${owner.git.gitDir.path}`,
-          `--work-tree=${owner.root.path}`,
-          "ls-files",
-          "--stage",
-          "-z",
-          "--",
-          CLAUDE,
-        ],
-        env: {
-          GIT_INDEX_FILE: path.join(owner.git.gitDir.path, "index"),
-          GIT_COMMON_DIR: owner.git.commonDir.path,
-          GIT_OPTIONAL_LOCKS: "0",
-          GIT_NO_LAZY_FETCH: "1",
-        },
-        maxOutputBytes: 512,
-      })
-      .pipe(Effect.mapError(() => refuse("unreadable")));
-    const oid = /^120000 ([0-9a-f]{40}|[0-9a-f]{64}) 0\t\.claude\/skills\0$/u.exec(
-      result.stdout,
-    )?.[1];
+    const stdout = yield* readIndex(
+      {
+        gitDir: owner.git.gitDir.path,
+        commonDir: owner.git.commonDir.path,
+        repoRoot: owner.root.path,
+      },
+      CLAUDE,
+    ).pipe(Effect.mapError((e) => refuse(e === "unsafe-index" ? "symlink" : e)));
+    const oid = /^120000 ([0-9a-f]{40}|[0-9a-f]{64}) 0\t\.claude\/skills\0$/u.exec(stdout)?.[1];
     if (
-      result.stdoutTruncated ||
       oid === undefined ||
       oid !==
         NodeCrypto.createHash(oid.length === 40 ? "sha1" : "sha256")
@@ -489,7 +483,7 @@ const make = Effect.gen(function* () {
       projectWideLink,
       operationClasses,
       targetIdentity: SkillOperationTargetIdentity.make(
-        `skill:v1:${digest([scope, projectId, checkoutKey, rootKind, leaf])}`,
+        `skill:v1:${digest([scope, projectId, checkoutKey, rootKind, leaf.normalize("NFC").toLowerCase()])}`,
       ),
       observedAt: digest([
         session.sessionId,
@@ -516,8 +510,14 @@ const make = Effect.gen(function* () {
     const binding = yield* Inventory.readSkillMutationBinding(session, ref).pipe(
       Effect.provideService(Inventory.SkillInventory, inventory),
     );
-    if (binding.logicalTargetKey !== snapshotKey(intent)) return yield* refuse("wrong-checkout");
+    if (intent.kind !== "environment" && binding.logicalTargetKey !== snapshotKey(intent))
+      return yield* refuse("wrong-checkout");
     const owner = yield* locateOwner(intent, binding);
+    if (
+      intent.kind === "environment" &&
+      !isWithinExactRoot(path, binding.canonicalPath, owner.root.path)
+    )
+      return yield* refuse("wrong-checkout");
     const lexicalRoot = [path.resolve(owner.namedRoot), owner.root.path].find((p) =>
       isWithinExactRoot(path, binding.lexicalPath, p),
     );
@@ -530,9 +530,19 @@ const make = Effect.gen(function* () {
     if (file?.toLowerCase() !== "skill.md" || leaf === undefined || aliasKind === undefined)
       return yield* refuse("alternate-parent");
 
+    if (
+      intent.kind !== "environment" &&
+      SOURCE_ROOTS.environment.some((kind) => kind === aliasKind)
+    ) {
+      const personal = yield* bounded(home);
+      if (personal.status === "found" && personal.canonicalPath === owner.root.path)
+        return yield* refuse("alternate-parent");
+    }
+
     let claudeAlias = false;
     if (aliasKind === CLAUDE) {
       const claude = yield* directory(path.join(owner.root.path, ".claude"));
+      yield* rejectNestedRepository(claude.path);
       const aliasPath = path.join(claude.path, "skills");
       if ((yield* lstat(aliasPath))?.type === "SymbolicLink") {
         yield* proveClaudeAlias(owner, aliasPath);

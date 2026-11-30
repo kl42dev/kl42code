@@ -11,6 +11,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
+import type { ReadSkillGitIndex } from "../skills/skillGitIndex.ts";
 import { parseGitFile } from "../vcs/mainCheckout.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import { isWithinExactRoot, nativeRealPath } from "./resolvedPaths.ts";
@@ -233,7 +234,8 @@ export const resolveSkillPathAncestry = Effect.fnUntraced(function* (
     observe: (info) => {
       if (Option.isNone(info.ino)) complete = false;
       else {
-        hash.update(`${info.type}:${info.dev}:${info.ino.value}\0`);
+        // The definition file has its own identity in the binding.
+        if (info.type !== "File") hash.update(`${info.type}:${info.dev}:${info.ino.value}\0`);
         belowBoundary ||=
           guard !== undefined && info.dev === guard.dev && info.ino.value === guard.ino;
       }
@@ -269,6 +271,17 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
     strict
       ? resolvePathWith(fileSystem, path, targetPath, { allowLink: () => false })
       : resolveBounded(targetPath);
+  const checkoutRootOfCommon = (common: string) =>
+    path.basename(common).toLowerCase() === ".git" ? path.dirname(common) : common;
+  const resolveGitPointer = Effect.fnUntraced(function* (target: string, root: string) {
+    if (!strict) return yield* resolveBounded(target);
+    const above = path.dirname(root);
+    const prefix = yield* resolveBounded(above, {
+      allowLink: (link) => !splitSegments(link, path).some((part) => part.toLowerCase() === ".git"),
+    });
+    if (prefix.status !== "found") return prefix;
+    return yield* resolveGitPath(path.join(prefix.canonicalPath, path.relative(above, target)));
+  });
   const failReason = <const R extends "exhausted" | "unreadable" | "wrong-project">(reason: R) =>
     Effect.fail(reason);
   const lstatDirectDir = (target: string) =>
@@ -337,7 +350,8 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
     if (meta === null) return gitDir;
     const trimmed = meta.trim();
     if (trimmed.length === 0) return yield* failReason("unreadable");
-    const resolved = yield* resolveGitPath(path.resolve(gitDir, trimmed));
+    const common = path.resolve(gitDir, trimmed);
+    const resolved = yield* resolveGitPointer(common, checkoutRootOfCommon(common));
     if (resolved.status === "exhausted") return yield* failReason("exhausted");
     if (resolved.status !== "found" || resolved.info.type !== "Directory") {
       return yield* failReason("unreadable");
@@ -347,6 +361,7 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
 
   const findNearestGitRepo = Effect.fnUntraced(function* (
     canonicalDir: string,
+    exact = false,
   ): Effect.fn.Return<GitRepoInfo | null, "exhausted" | "unreadable"> {
     let current = canonicalDir;
     for (let step = 0; step <= SKILL_CHECKOUT_MAX_PARENT_STEPS; step += 1) {
@@ -365,29 +380,34 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
           const text = yield* readGitMetadata(entry.canonicalPath);
           if (text === null) return yield* failReason("unreadable");
           const parsed = parseGitFile(text, current, path);
-          if (parsed === null) return null;
-          const resolvedGitDir = yield* resolveGitPath(parsed);
+          if (parsed === null) return strict ? yield* failReason("unreadable") : null;
+          const parent = path.dirname(parsed);
+          const resolvedGitDir = yield* path.basename(parent).toLowerCase() === "worktrees"
+            ? resolveGitPointer(parsed, checkoutRootOfCommon(path.dirname(parent)))
+            : resolveGitPath(parsed);
           if (resolvedGitDir.status === "exhausted") return yield* failReason("exhausted");
-          if (resolvedGitDir.status !== "found" || resolvedGitDir.info.type !== "Directory") {
-            return null;
-          }
+          if (resolvedGitDir.status !== "found" || resolvedGitDir.info.type !== "Directory")
+            return strict ? yield* failReason("unreadable") : null;
           kind = "gitfile";
           gitDir = resolvedGitDir.canonicalPath;
         } else {
-          return null;
+          return strict ? yield* failReason("unreadable") : null;
         }
         return { kind, repoRoot: current, gitDir, commonDir: yield* resolveCommonDir(gitDir) };
       }
 
       if (step === 0) {
-        const head = yield* ignoreUnreadable(readGitMetadata(path.join(current, "HEAD")));
+        const readHead = readGitMetadata(path.join(current, "HEAD"));
+        const head = yield* strict ? readHead : ignoreUnreadable(readHead);
         if (head !== null && head.trim().length > 0) {
-          const objects = yield* resolveBounded(path.join(current, "objects"));
+          const objects = yield* resolveGitPath(path.join(current, "objects"));
           const refs =
             objects.status === "found" && objects.info.type === "Directory"
-              ? yield* resolveBounded(path.join(current, "refs"))
+              ? yield* resolveGitPath(path.join(current, "refs"))
               : objects;
           if (refs.status === "exhausted") return yield* failReason("exhausted");
+          if (strict && (refs.status === "wrong-type" || refs.status === "unreadable"))
+            return yield* failReason("unreadable");
           if (refs.status === "found" && refs.info.type === "Directory") {
             return {
               kind: "bare",
@@ -399,7 +419,7 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
         }
       }
       const parent = path.dirname(current);
-      if (parent === current) return null;
+      if (exact || parent === current) return null;
       current = parent;
     }
     return yield* failReason("exhausted");
@@ -411,7 +431,7 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
     expectedCommonDir: string,
     allowMissingCheckout: boolean,
     requireT3Marker: boolean,
-  ): Effect.fn.Return<string | null, "exhausted"> {
+  ): Effect.fn.Return<string | null, "exhausted" | "unreadable"> {
     const worktreesDir = path.join(expectedCommonDir, "worktrees");
     if (
       path.dirname(registrationDir) !== worktreesDir ||
@@ -426,13 +446,27 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
     ) {
       return null;
     }
-    const backlink = yield* ignoreUnreadable(readGitMetadata(path.join(registrationDir, "gitdir")));
+    const readBacklink = readGitMetadata(path.join(registrationDir, "gitdir"));
+    const backlink = yield* strict ? readBacklink : ignoreUnreadable(readBacklink);
     if (backlink === null || backlink.trim().length === 0) return null;
 
     const backlinkGitFile = path.resolve(registrationDir, backlink.trim());
     if (path.basename(backlinkGitFile) !== ".git") return null;
-    const resolvedCheckout = yield* resolveBounded(path.dirname(backlinkGitFile));
+    const resolvedCheckout = yield* resolveBounded(
+      path.dirname(backlinkGitFile),
+      strict
+        ? {
+            allowLink: (link, leaf) =>
+              !leaf && !splitSegments(link, path).some((part) => part.toLowerCase() === ".git"),
+          }
+        : undefined,
+    );
     if (resolvedCheckout.status === "exhausted") return yield* failReason("exhausted");
+    if (
+      strict &&
+      (resolvedCheckout.status === "wrong-type" || resolvedCheckout.status === "unreadable")
+    )
+      return yield* failReason("unreadable");
     const checkoutLoc =
       resolvedCheckout.status === "found"
         ? resolvedCheckout.canonicalPath
@@ -457,8 +491,9 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
     canonicalWorktree: string,
     canonicalWorkspaceRoot: string,
     projectGit: GitRepoInfo | null,
-  ): Effect.fn.Return<GitRepoInfo | null, "exhausted" | "wrong-project"> {
-    const wtGit = yield* ignoreUnreadable(findNearestGitRepo(canonicalWorktree));
+  ): Effect.fn.Return<GitRepoInfo | null, ProofFailure> {
+    const lookup = findNearestGitRepo(canonicalWorktree);
+    const wtGit = yield* strict ? lookup : ignoreUnreadable(lookup);
     if (wtGit === null) return null;
     if (projectGit === null || wtGit.commonDir !== projectGit.commonDir) {
       return yield* failReason("wrong-project");
@@ -564,7 +599,7 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
     worktreePath: string,
   ): Effect.fn.Return<
     { readonly placedCwd: string; readonly repoCanonical: string } | null,
-    "exhausted" | "wrong-project"
+    ProofFailure
   > {
     const placed = yield* verifyContainedPlacement(
       taskRoot,
@@ -591,7 +626,7 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
     readonly allowMissingLocation: boolean;
   }): Effect.fn.Return<
     { readonly kind: "matched" | "requires-git"; readonly canonicalTaskRoot: string } | null,
-    "exhausted" | "wrong-project"
+    ProofFailure
   > {
     if (input.taskFolder.projectId !== input.projectId) {
       return yield* Effect.fail("wrong-project" as const);
@@ -629,9 +664,11 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
     ) {
       return null;
     }
-    const gitAtTarget = yield* resolveBounded(path.join(input.targetLocation, ".git"));
-    if (gitAtTarget.status === "exhausted") return yield* Effect.fail("exhausted" as const);
-    if (gitAtTarget.status === "found") return yield* Effect.fail("wrong-project" as const);
+    if (!strict) {
+      const gitAtTarget = yield* resolveBounded(path.join(input.targetLocation, ".git"));
+      if (gitAtTarget.status === "exhausted") return yield* Effect.fail("exhausted" as const);
+      if (gitAtTarget.status === "found") return yield* Effect.fail("wrong-project" as const);
+    }
 
     if (input.taskFolder.repositories.length > 0) {
       let verifiedRepos = 0;
@@ -665,8 +702,8 @@ function makeCheckoutProofs(fileSystem: FileSystem.FileSystem, path: Path.Path, 
 
 export const makeResolveSkillCheckoutEvidence = Effect.fn(
   "SkillCheckoutTarget.makeResolveCheckoutEvidence",
-)(function* (purpose: "inventory" | "mutation") {
-  const forMutation = purpose === "mutation";
+)(function* (purpose: "inventory" | ReadSkillGitIndex) {
+  const forMutation = purpose !== "inventory";
   const path = yield* Path.Path;
   const fileSystem = yield* FileSystem.FileSystem;
   const taskFolderStore = yield* TaskFolderStore;
@@ -710,20 +747,38 @@ export const makeResolveSkillCheckoutEvidence = Effect.fn(
         ),
         Effect.mapError(() => new SkillCheckoutTargetError({ reason: "unreadable" })),
       );
+      if (direct !== null && direct.type !== "Directory") return yield* failTarget("wrong-type");
+      const projectGit = yield* proofs
+        .findNearestGitRepo(registeredCwd, true)
+        .pipe(Effect.mapError(mapProofError));
+      if (projectGit?.kind === "bare") {
+        if (input.worktreePath === null || projectGit.commonDir !== registeredCwd)
+          return yield* failTarget("wrong-type");
+        return projectGit;
+      }
       if (direct === null) return null;
       const gitDir = path.join(registeredCwd, ".git");
-      if (direct.type !== "Directory") return yield* failTarget("wrong-type");
-      const projectGit = yield* proofs
-        .findNearestGitRepo(registeredCwd)
-        .pipe(Effect.mapError(mapProofError));
       if (projectGit?.commonDir !== gitDir || projectGit.gitDir !== gitDir) {
         return yield* failTarget("wrong-type");
       }
-      // An embedded .git directory may be a submodule in Git's old layout.
       const outerGit = yield* proofs
         .findNearestGitRepo(path.dirname(registeredCwd))
         .pipe(Effect.mapError(mapProofError));
-      if (outerGit !== null) return yield* failTarget("wrong-type");
+      if (outerGit !== null && forMutation) {
+        const relative = path.relative(outerGit.repoRoot, registeredCwd).split(path.sep).join("/");
+        const entries = yield* purpose(outerGit, relative).pipe(
+          Effect.mapError(() => mapProofError("unreadable")),
+        );
+        if (
+          entries
+            .split("\0")
+            .some(
+              (entry) =>
+                entry.startsWith("160000 ") && entry.slice(entry.indexOf("\t") + 1) === relative,
+            )
+        )
+          return yield* failTarget("wrong-type");
+      }
       return projectGit;
     });
 
@@ -762,6 +817,7 @@ export const makeResolveSkillCheckoutEvidence = Effect.fn(
         : resolvedWorktree.canonicalLocation
       : yield* requireReadableDir(resolvedWorktree);
 
+    const mutationGit = forMutation ? yield* projectGitForMutation : null;
     const taskFolder = yield* taskFolderStore
       .findContaining(targetLocation)
       .pipe(Effect.mapError(() => new SkillCheckoutTargetError({ reason: "unreadable" })));
@@ -780,6 +836,7 @@ export const makeResolveSkillCheckoutEvidence = Effect.fn(
         })
         .pipe(Effect.mapError(mapProofError));
       if (matched?.kind === "matched") {
+        if (mutationGit?.kind === "bare") return yield* failTarget("wrong-type");
         return isMissing
           ? missing()
           : resolution({ kind: "worktree", cwd: targetLocation }, null, true);
@@ -787,7 +844,7 @@ export const makeResolveSkillCheckoutEvidence = Effect.fn(
     }
 
     const projectGit = forMutation
-      ? yield* projectGitForMutation
+      ? mutationGit
       : yield* (
           isMissing
             ? proofs.findNearestGitRepo(registeredCwd)
