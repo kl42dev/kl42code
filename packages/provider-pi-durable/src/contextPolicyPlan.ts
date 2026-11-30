@@ -74,11 +74,12 @@ export function planCompactionPolicy(
     return { kind: "parked", reason: "collapsedPoints" };
   }
 
+  // Pi compacts when usage exceeds window - reserveTokens, so one more token makes each point the first that triggers.
   return {
     kind: "ready",
     settings: {
       enabled: true,
-      reserveTokens: windowTokens - atTokens,
+      reserveTokens: windowTokens - atTokens + 1,
       keepRecentTokens: PI_DURABLE_DEFAULT_COMPACTION_POLICY.keepRecentTokens,
       backgroundTokens: backgroundAtTokens === undefined ? 0 : atTokens - backgroundAtTokens,
     },

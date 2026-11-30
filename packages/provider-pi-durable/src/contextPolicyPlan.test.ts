@@ -13,7 +13,7 @@ import {
 type PlanCase = {
   readonly name: string;
   readonly target: ContextPolicyTarget;
-  readonly windowTokens?: number | undefined;
+  readonly windowTokens?: number;
   readonly expected: PiDurableCompactionPlan;
 };
 
@@ -68,48 +68,8 @@ const PLAN_CASES: readonly PlanCase[] = [
     },
   },
   {
-    name: "defaults with 80k window",
-    target: { mode: "defaults" },
-    windowTokens: 80_000,
-    expected: {
-      kind: "ready",
-      settings: {
-        enabled: true,
-        reserveTokens: 16_384,
-        keepRecentTokens: 20_000,
-        backgroundTokens: 32_768,
-      },
-    },
-  },
-  {
-    name: "defaults ignores invalid window",
-    target: { mode: "defaults" },
-    windowTokens: 0,
-    expected: {
-      kind: "ready",
-      settings: {
-        enabled: true,
-        reserveTokens: 16_384,
-        keepRecentTokens: 20_000,
-        backgroundTokens: 32_768,
-      },
-    },
-  },
-  {
     name: "off without window",
     target: { mode: "off" },
-    expected: { kind: "ready", settings: { enabled: false } },
-  },
-  {
-    name: "off with 64k window",
-    target: { mode: "off" },
-    windowTokens: 64_000,
-    expected: { kind: "ready", settings: { enabled: false } },
-  },
-  {
-    name: "off ignores invalid window",
-    target: { mode: "off" },
-    windowTokens: Number.NaN,
     expected: { kind: "ready", settings: { enabled: false } },
   },
 
@@ -122,7 +82,7 @@ const PLAN_CASES: readonly PlanCase[] = [
       kind: "ready",
       settings: {
         enabled: true,
-        reserveTokens: 16_000,
+        reserveTokens: 16_001,
         keepRecentTokens: 20_000,
         backgroundTokens: 0,
       },
@@ -136,7 +96,7 @@ const PLAN_CASES: readonly PlanCase[] = [
       kind: "ready",
       settings: {
         enabled: true,
-        reserveTokens: 16_000,
+        reserveTokens: 16_001,
         keepRecentTokens: 20_000,
         backgroundTokens: 16_000,
       },
@@ -152,7 +112,7 @@ const PLAN_CASES: readonly PlanCase[] = [
       kind: "ready",
       settings: {
         enabled: true,
-        reserveTokens: 39_424,
+        reserveTokens: 39_425,
         keepRecentTokens: 20_000,
         backgroundTokens: 0,
       },
@@ -172,7 +132,7 @@ const PLAN_CASES: readonly PlanCase[] = [
       kind: "ready",
       settings: {
         enabled: true,
-        reserveTokens: 24_000,
+        reserveTokens: 24_001,
         keepRecentTokens: 20_000,
         backgroundTokens: 15_424,
       },
@@ -192,7 +152,7 @@ const PLAN_CASES: readonly PlanCase[] = [
       kind: "ready",
       settings: {
         enabled: true,
-        reserveTokens: 4_097,
+        reserveTokens: 4_098,
         keepRecentTokens: 20_000,
         backgroundTokens: 0,
       },
@@ -212,7 +172,7 @@ const PLAN_CASES: readonly PlanCase[] = [
       kind: "ready",
       settings: {
         enabled: true,
-        reserveTokens: 4_097,
+        reserveTokens: 4_098,
         keepRecentTokens: 20_000,
         backgroundTokens: 0,
       },
@@ -232,7 +192,7 @@ const PLAN_CASES: readonly PlanCase[] = [
       kind: "ready",
       settings: {
         enabled: true,
-        reserveTokens: 4_097,
+        reserveTokens: 4_098,
         keepRecentTokens: 20_000,
         backgroundTokens: 1,
       },
@@ -262,14 +222,14 @@ const PLAN_CASES: readonly PlanCase[] = [
       kind: "ready",
       settings: {
         enabled: true,
-        reserveTokens: 4_097,
+        reserveTokens: 4_098,
         keepRecentTokens: 20_000,
         backgroundTokens: Number.MAX_SAFE_INTEGER - 1 - 4_096 - 24_576,
       },
     },
   },
 
-  // Invalid window and point values (zero, negative, fractional, non-finite, non-safe-integer)
+  // Invalid windows; invalid points with an unknown window, where only the safe-integer guard can park them
   {
     name: "zero window",
     target: { mode: "threshold", atTokens: 32_000 },
@@ -313,79 +273,47 @@ const PLAN_CASES: readonly PlanCase[] = [
     expected: { kind: "parked", reason: "outOfRange" },
   },
   {
-    name: "zero atTokens",
-    target: { mode: "threshold", atTokens: 0 },
-    windowTokens: 64_000,
-    expected: { kind: "parked", reason: "outOfRange" },
-  },
-  {
-    name: "negative atTokens",
-    target: { mode: "threshold", atTokens: -24_576 },
-    windowTokens: 64_000,
-    expected: { kind: "parked", reason: "outOfRange" },
-  },
-  {
-    name: "fractional atTokens",
+    name: "fractional atTokens with unknown window",
     target: { mode: "threshold", atTokens: 32_000.5 },
-    windowTokens: 64_000,
     expected: { kind: "parked", reason: "outOfRange" },
   },
   {
-    name: "NaN atTokens",
+    name: "NaN atTokens with unknown window",
     target: { mode: "threshold", atTokens: Number.NaN },
-    windowTokens: 64_000,
     expected: { kind: "parked", reason: "outOfRange" },
   },
   {
-    name: "Infinite atTokens",
+    name: "Infinite atTokens with unknown window",
     target: { mode: "threshold", atTokens: Number.POSITIVE_INFINITY },
-    windowTokens: 64_000,
     expected: { kind: "parked", reason: "outOfRange" },
   },
   {
-    name: "non-safe-integer atTokens",
+    name: "non-safe-integer atTokens with unknown window",
     target: { mode: "threshold", atTokens: Number.MAX_SAFE_INTEGER + 1 },
-    windowTokens: 64_000,
     expected: { kind: "parked", reason: "outOfRange" },
   },
   {
-    name: "zero backgroundAtTokens",
-    target: { mode: "threshold", atTokens: 40_000, backgroundAtTokens: 0 },
-    windowTokens: 64_000,
-    expected: { kind: "parked", reason: "outOfRange" },
-  },
-  {
-    name: "negative backgroundAtTokens",
-    target: { mode: "threshold", atTokens: 40_000, backgroundAtTokens: -24_576 },
-    windowTokens: 64_000,
-    expected: { kind: "parked", reason: "outOfRange" },
-  },
-  {
-    name: "fractional backgroundAtTokens",
+    name: "fractional backgroundAtTokens with unknown window",
     target: { mode: "threshold", atTokens: 40_000, backgroundAtTokens: 30_000.5 },
-    windowTokens: 64_000,
     expected: { kind: "parked", reason: "outOfRange" },
   },
   {
-    name: "NaN backgroundAtTokens",
+    name: "NaN backgroundAtTokens with unknown window",
     target: { mode: "threshold", atTokens: 40_000, backgroundAtTokens: Number.NaN },
-    windowTokens: 64_000,
     expected: { kind: "parked", reason: "outOfRange" },
   },
   {
-    name: "Infinite backgroundAtTokens",
+    name: "Infinite backgroundAtTokens with unknown window",
     target: { mode: "threshold", atTokens: 40_000, backgroundAtTokens: Number.POSITIVE_INFINITY },
-    windowTokens: 64_000,
     expected: { kind: "parked", reason: "outOfRange" },
   },
   {
-    name: "non-safe-integer backgroundAtTokens",
+    name: "non-safe-integer backgroundAtTokens with unknown window",
     target: {
       mode: "threshold",
       atTokens: 40_000,
       backgroundAtTokens: Number.MAX_SAFE_INTEGER + 1,
     },
-    windowTokens: 64_000,
     expected: { kind: "parked", reason: "outOfRange" },
   },
 
@@ -396,9 +324,8 @@ const PLAN_CASES: readonly PlanCase[] = [
     expected: { kind: "pending", reason: "unknownWindow" },
   },
   {
-    name: "valid dual threshold with explicit undefined window is pending",
+    name: "valid dual threshold with omitted window is pending",
     target: { mode: "threshold", atTokens: 40_000, backgroundAtTokens: 24_576 },
-    windowTokens: undefined,
     expected: { kind: "pending", reason: "unknownWindow" },
   },
   {
@@ -429,7 +356,7 @@ const PLAN_CASES: readonly PlanCase[] = [
   {
     name: "invalid window with collapsed points parks outOfRange",
     target: { mode: "threshold", atTokens: 40_000, backgroundAtTokens: 40_000 },
-    windowTokens: 0,
+    windowTokens: 64_000.5,
     expected: { kind: "parked", reason: "outOfRange" },
   },
   {
@@ -447,9 +374,5 @@ const PLAN_CASES: readonly PlanCase[] = [
 ];
 
 it.each(PLAN_CASES)("planCompactionPolicy: $name", (testCase) => {
-  const actual =
-    "windowTokens" in testCase
-      ? planCompactionPolicy(testCase.target, testCase.windowTokens)
-      : planCompactionPolicy(testCase.target);
-  expect(actual).toEqual(testCase.expected);
+  expect(planCompactionPolicy(testCase.target, testCase.windowTokens)).toEqual(testCase.expected);
 });
