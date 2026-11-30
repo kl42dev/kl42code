@@ -134,6 +134,7 @@ interface DirectoryState {
 
 interface ScopeState {
   readonly revision: number;
+  readonly refusals: number;
   readonly refusedAt: number | null;
 }
 
@@ -196,7 +197,7 @@ function verifiedDirectory(
     byScope: new Map(choices.map((choice) => [choice.scope, choice])),
   };
 }
-const emptyScope: ScopeState = { revision: 0, refusedAt: null };
+const emptyScope: ScopeState = { revision: 0, refusals: 0, refusedAt: null };
 
 class SharedRead<A> {
   private readonly result = deferredRegistryResult<A>();
@@ -261,6 +262,7 @@ interface VerificationRead<A> {
 interface Attempt<Plan> {
   readonly plan: Plan;
   readonly abort: AbortController;
+  readonly generation: number;
   started: boolean;
 }
 
@@ -269,6 +271,7 @@ interface Flight<A, Plan> {
   next: Plan | null;
   direct: Plan | null;
   attempt: Attempt<Plan> | null;
+  generation: number;
   queued: boolean;
 }
 
@@ -295,6 +298,7 @@ export class VerificationFlight<A, Plan extends VerificationRead<A>> {
       next: null,
       direct: null,
       attempt: null,
+      generation: 0,
       queued: false,
     };
     this.flight = flight;
@@ -316,6 +320,7 @@ export class VerificationFlight<A, Plan extends VerificationRead<A>> {
   invalidate(): void {
     if (!this.flight) return;
     this.flight.next = null;
+    this.flight.generation += 1;
     this.queue(this.flight);
   }
 
@@ -342,9 +347,14 @@ export class VerificationFlight<A, Plan extends VerificationRead<A>> {
         this.close(flight, STALE);
         return;
       }
-      if (flight.attempt?.plan === plan) return;
       const previous = flight.attempt;
-      const attempt = { plan, abort: new AbortController(), started: false };
+      if (previous?.plan === plan && previous.generation === flight.generation) return;
+      const attempt = {
+        plan,
+        abort: new AbortController(),
+        generation: flight.generation,
+        started: false,
+      };
       flight.attempt = attempt;
       previous?.abort.abort();
       if (previous?.started) this.onAbandoned?.();
@@ -356,6 +366,8 @@ export class VerificationFlight<A, Plan extends VerificationRead<A>> {
     const { plan, abort } = attempt;
     const owned = () =>
       this.flight === flight && flight.attempt === attempt && flight.next === plan;
+    // A direct caller already waiting on this flight is not made to wait for a consumer's queue.
+    const direct = flight.direct !== null && flight.direct.current?.() !== false;
     let admitted = false;
     const request = () => {
       admitted = true;
@@ -370,7 +382,7 @@ export class VerificationFlight<A, Plan extends VerificationRead<A>> {
     try {
       result = {
         ok: true,
-        value: await (plan.admit ? plan.admit(request, abort.signal) : request()),
+        value: await (plan.admit && !direct ? plan.admit(request, abort.signal) : request()),
       };
     } catch (error) {
       result = { ok: false, error };
@@ -507,7 +519,11 @@ class ConnectRegistryAuthority {
   refuse(scope: ConnectRegistryScope, failure: ConnectRegistryFailure, initiator?: symbol): void {
     const scopes = new Map(this.state.scopes);
     const previous = this.scope(scope);
-    scopes.set(scope, { revision: previous.revision + 1, refusedAt: this.nowMs() });
+    scopes.set(scope, {
+      revision: previous.revision + 1,
+      refusals: previous.refusals + 1,
+      refusedAt: this.nowMs(),
+    });
     const directory = scope.startsWith("team:")
       ? this.invalidateDirectoryState()
       : this.state.directory;
@@ -609,7 +625,7 @@ class ConnectRegistryAuthority {
   ): Promise<A> {
     const self = this;
     const current = () => self.isCurrent(account, epoch) && (options.guard?.() ?? true);
-    const revision = this.scope(scope).revision;
+    const refusals = this.scope(scope).refusals;
     let dispatchFailure: EDispatch | undefined;
     const exit = await run(
       Effect.gen(function* () {
@@ -633,12 +649,15 @@ class ConnectRegistryAuthority {
     if (Exit.isFailure(exit)) {
       const error = Cause.squash(exit.cause);
       if (error === dispatchFailure) throw error;
-      const accept = () =>
-        this.isCurrent(account, epoch) &&
-        revision === this.scope(scope).revision &&
-        (options.acceptFailure?.() ?? options.guard?.() ?? true);
-      const accepted = accept();
       const failure = registryRequestError(error);
+      // A refusal already recorded for this scope answers a later refusal from the same window.
+      const accepted =
+        this.isCurrent(account, epoch) &&
+        !(
+          registryFailure(failure).kind === "space-forbidden" &&
+          refusals !== this.scope(scope).refusals
+        ) &&
+        (options.acceptFailure?.() ?? options.guard?.() ?? true);
       this.routeFailure(failure, account, epoch, {
         scope,
         initiator: options.initiator,
@@ -646,10 +665,20 @@ class ConnectRegistryAuthority {
         repair: () => this.repairDirectory(run, account, scope, options.verification?.()),
       });
       if (!accepted && error !== CANCELLED && error !== ORIGIN_CHANGED) throw STALE;
+      if (this.rotating(failure, account, epoch)) throw STALE;
       throw failure;
     }
     if (!current()) throw STALE;
     return exit.value;
+  }
+
+  // WS Connect kept the session after a rejected credential: it is rotating, nobody is signed out.
+  private rotating(error: unknown, account: RegistryAccount, epoch: number): boolean {
+    return (
+      registryFailure(error).kind === "unauthorized" &&
+      this.registry.get(managedRelaySessionAtom)?.kind === "ws-connect" &&
+      this.isCurrent(account, epoch)
+    );
   }
 
   private routeFailure(
@@ -676,7 +705,7 @@ class ConnectRegistryAuthority {
         this.fail(account, epoch, "unauthorized");
       return true;
     }
-    if (context.current?.() === false) return false;
+    // A disabled or missing registry is true for the account, whichever request saw it.
     if (
       (failure.kind === "disabled" && (context.probe || context.scope !== undefined)) ||
       (failure.kind === "unsupported" &&
@@ -685,6 +714,7 @@ class ConnectRegistryAuthority {
       this.fail(account, epoch, failure.kind);
       return true;
     }
+    if (context.current?.() === false) return false;
     if (failure.kind === "space-forbidden" && context.scope !== undefined && this.state.probe) {
       this.refuse(
         context.scope,
@@ -781,6 +811,7 @@ class ConnectRegistryAuthority {
               initiator,
               probe: true,
             });
+            if (this.rotating(result.error, account, epoch)) throw STALE;
             if (
               !handled &&
               result.error !== STALE &&

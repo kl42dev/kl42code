@@ -598,7 +598,7 @@ describe("Skills WP4 fix round", () => {
   );
 
   it.effect(
-    "does not admit a pre-refusal WS teams response when forced verification is queued",
+    "does not admit a pre-refusal WS teams response when forced verification supersedes it",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -685,7 +685,7 @@ describe("Skills WP4 fix round", () => {
           yield* Effect.promise(() => waitForActiveRuns());
 
           expect(refused).toEqual({ ok: false, error: "denied" });
-          expect(beforeOldSettles).toBe(2);
+          expect(beforeOldSettles).toBe(3);
           expect({ staleRole, staleStatus }).not.toEqual({
             staleRole: "admin",
             staleStatus: "ready",
