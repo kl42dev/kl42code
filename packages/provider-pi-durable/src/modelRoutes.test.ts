@@ -840,13 +840,18 @@ describe("shapePiDurableCatalog", () => {
     });
   });
 
-  it("shapes custom-responses-v1 using staged OpenAI filtering with isCustom false", () => {
+  it("shapes custom-responses-v1 with staged official filtering above 32 rows while keeping custom route pricing", () => {
     const route = mustResolve({
       vendor: "openai",
       endpoint: "https://proxy.tailnet-01.ts.net/v1",
     });
+    expect(route.candidateState).toBe("custom");
+    expect(route.pricingClass).toBe("custom");
+    expect(route.reportedCostEligible).toBe(false);
+
     const rows: PiDurableCatalogInputRow[] = [
       stagedRow({ modelId: "gpt-legacy", api: "openai-completions", modelType: "chat" }),
+      stagedRow({ modelId: "gpt-bad-tokens", maxOutputTokens: -1 }),
       ...Array.from({ length: 35 }, (_, index) =>
         stagedRow({ modelId: `gpt-model-${String(index).padStart(2, "0")}` }),
       ),

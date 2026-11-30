@@ -618,6 +618,11 @@ function buildCatalogModel(
   };
 }
 
+// D1 openai overrides store no model declarations; only custom-chat-v1 validates a 1..32 declared list.
+function usesDeclaredCatalog(route: PiDurableResolvedRoute): boolean {
+  return route.routeId === "custom-chat-v1";
+}
+
 export function shapePiDurableCatalog({
   route,
   rows,
@@ -632,11 +637,9 @@ export function shapePiDurableCatalog({
     return invalidCatalog(`Catalog byte budget must be an integer in 1..${MAX_CATALOG_BYTES}.`);
   }
 
-  // Only openai-compatible carries user-declared 1..32 lists; custom-responses-v1 shapes the staged OpenAI catalog.
-  const isDeclaredCustomRoute = route.routeId === "custom-chat-v1";
   const survivingById = new Map<string, PiDurableCatalogModel>();
 
-  if (isDeclaredCustomRoute) {
+  if (usesDeclaredCatalog(route)) {
     if (rows.length < MIN_CUSTOM_CATALOG_MODELS || rows.length > MAX_CUSTOM_CATALOG_MODELS) {
       return invalidCatalog(
         `Custom catalog must declare ${MIN_CUSTOM_CATALOG_MODELS}..${MAX_CUSTOM_CATALOG_MODELS} models.`,
