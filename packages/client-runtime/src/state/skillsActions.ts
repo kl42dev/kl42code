@@ -44,6 +44,10 @@ const revisionInput = ({
   packageId: Detail<"local">["ref"]["packageId"];
   revisionId: Detail<"local">["ref"]["revisionId"];
 }) => ({ packageId, revisionId });
+const pinTarget = ({ project, thread }: SkillsView["launch"]) => ({
+  projectId: project?.projectId,
+  threadId: thread?.threadId,
+});
 
 export function createSkillsActions(
   read: () => SkillsView,
@@ -53,10 +57,12 @@ export function createSkillsActions(
 ) {
   let panel: Panel | null = null;
   let active: Panel | null = null;
+  let standalone: AbortController | undefined;
   let busy = false;
   let packageTools = read().context.packageTools === true;
   const detail = () => panel?.detail ?? null;
   function close(id?: SkillsSourceId) {
+    if (id === undefined) standalone?.abort();
     const p = panel;
     if (!p || (id !== undefined && !p.owners.includes(id))) return;
     panel = null;
@@ -111,15 +117,18 @@ export function createSkillsActions(
     const owner = panel;
     busy = true;
     active = detached ? owner : null;
-    const signal = detached || !owner ? new AbortController().signal : owner.controller.signal;
+    const signal = detached
+      ? new AbortController().signal
+      : (owner?.controller ?? (standalone = new AbortController())).signal;
     changed();
     try {
       return { ok: true, value: await execute(signal) };
     } catch (error) {
-      return { ok: false, error: failure(error) };
+      return signal.aborted ? stale : { ok: false, error: failure(error) };
     } finally {
       busy = false;
       active = null;
+      standalone = undefined;
       changed();
     }
   }
@@ -142,21 +151,17 @@ export function createSkillsActions(
     p: Detail<"pins">,
     names: readonly string[] | null,
     signal: AbortSignal,
+    { projectId, threadId }: ReturnType<typeof pinTarget>,
   ) {
-    const { launch } = read();
-    const projectId = launch.project?.projectId;
+    if (signal.aborted) throw stale;
     const baseline = scopePins(p.scope);
     const stored = p.scope === "driver" ? p.stored : baseline.stored;
     const error = validateSkillsPinEdit(stored ?? baseline.inherited, names, auth.paused());
     if (error) throw { reason: error };
     switch (p.scope) {
       case "thread":
-        if (!launch.thread) throw denied;
-        await auth.call(
-          "setActivePrompts",
-          { threadId: launch.thread.threadId, skillNames: names },
-          signal,
-        );
+        if (!threadId) throw denied;
+        await auth.call("setActivePrompts", { threadId, skillNames: names }, signal);
         return;
       case "environment":
         if (auth.locked()) throw { reason: "policy-locked" };
@@ -209,8 +214,8 @@ export function createSkillsActions(
       ? ({ kind: "pins", scope: tab, stored: scopePins(tab).stored } as const)
       : null;
   }
-  function inspect(registered: boolean, signal: AbortSignal) {
-    const payload = checkoutInput(read().launch, registered);
+  function inspect(launch: SkillsView["launch"], registered: boolean, signal: AbortSignal) {
+    const payload = !signal.aborted && checkoutInput(launch, registered);
     return payload && auth.allows("inspectCheckout", payload)
       ? auth.call("inspectCheckout", payload, signal)
       : null;
@@ -282,10 +287,10 @@ export function createSkillsActions(
     });
   }
   async function readDriver(
+    projectId: ReturnType<typeof pinTarget>["projectId"],
     driver: NonNullable<Detail<"pins">["driver"]>,
     signal: AbortSignal,
   ): Promise<Detail<"pins">> {
-    const projectId = read().launch.project?.projectId;
     if (!projectId) throw denied;
     let afterDriver: typeof driver | undefined;
     for (;;) {
@@ -323,18 +328,20 @@ export function createSkillsActions(
         changed();
       } else if (ref.kind === "local")
         void open(["local"], async (signal) => {
+          const { launch } = read();
           const revision = await auth.call("readRevision", revisionInput(ref), signal);
           if (
+            signal.aborted ||
             revision.summary.revisionId !== ref.revisionId ||
             revision.summary.packageId !== ref.packageId
           )
             throw stale;
-          const projectId = read().launch.project?.projectId;
+          const projectId = launch.project?.projectId;
           const selection =
             projectId && auth.allows("getSelection")
               ? await auth.call("getSelection", { projectId }, signal)
               : null;
-          const checkout = await Promise.resolve(inspect(false, signal)).catch(() => null);
+          const checkout = await Promise.resolve(inspect(launch, false, signal)).catch(() => null);
           return { kind: "local", ref, revision, selection, checkout };
         });
       else
@@ -461,6 +468,7 @@ export function createSkillsActions(
     loadPackageHistory: () => history(),
     openPins(scope, driver) {
       const { launch, visible } = read();
+      const projectId = launch.project?.projectId;
       if (
         !visible ||
         !launch.inventoryTarget ||
@@ -473,8 +481,8 @@ export function createSkillsActions(
         changed();
         return Promise.resolve(done);
       }
-      if (!launch.project || !driver) return Promise.resolve(denied);
-      return open(["inventory"], (signal) => readDriver(driver, signal));
+      if (!projectId || !driver) return Promise.resolve(denied);
+      return open(["inventory"], (signal) => readDriver(projectId, driver, signal));
     },
     openInstructions() {
       const thread = read().launch.thread;
@@ -495,15 +503,18 @@ export function createSkillsActions(
         kind: "checkout",
         registered,
         path,
-        pin: await inspect(registered, s),
+        pin: await inspect(launch, registered, s),
       }));
     },
     setPins(names) {
       const p = detail();
-      return p?.kind === "pins" ? run((s) => writePins(p, names, s)) : Promise.resolve(denied);
+      const target = pinTarget(read().launch);
+      return p?.kind === "pins"
+        ? run((s) => writePins(p, names, s, target))
+        : Promise.resolve(denied);
     },
     async createSkill(input, pinOnCreate = false) {
-      const { launch, tab } = read();
+      const { launch, tab, context } = read();
       if (!read().visible) return denied;
       const provider = auth
         .value()
@@ -523,22 +534,17 @@ export function createSkillsActions(
       )
         return denied;
       const p = edited();
-      const context = read().context;
+      const target = pinTarget(launch);
       const result = await run(async (s) => {
         const created = await auth.call("createActivePromptSkill", { ...input, cwd }, s);
-        const before = p?.stored ?? (p && scopePins(p.scope).inherited) ?? [];
         const value = { name: created.name, discovered: created.discovered, pinned: false };
-        if (
-          !pinOnCreate ||
-          !created.discovered ||
-          !p ||
-          auth.paused() ||
-          before.includes(created.name) ||
-          (p.driver && p.driver !== provider.driver)
-        )
+        if (!pinOnCreate || !created.discovered || !p || (p.driver && p.driver !== provider.driver))
           return value;
+        if (read().context !== context || s.aborted) return { ...value, pinError: "stale" };
+        const before = p.stored ?? scopePins(p.scope).inherited;
+        if (auth.paused() || before.includes(created.name)) return value;
         try {
-          await writePins(p, [...before, created.name], s);
+          await writePins(p, [...before, created.name], s, target);
           return { ...value, pinned: true };
         } catch (error) {
           return { ...value, pinError: failure(error) };
@@ -579,27 +585,26 @@ export function createSkillsActions(
         revision: expectedRevision,
       } = value.binding;
       const editedPins = edited();
+      const { context, launch } = read();
+      const target = pinTarget(launch);
+      const hasCatalog =
+        auth.value().authorization?.config.environment.capabilities.activePromptsCatalog === true;
       const result = await run(async (s) => {
         const removed = await auth.call(
           "deleteActivePromptSkill",
           { instanceId, cwd, skillName, expectedFileId, expectedRevision },
           s,
         );
-        if (
-          removed.deleted &&
-          unpinsAfterActivePromptDelete(
-            auth.value().authorization?.config.environment.capabilities.activePromptsCatalog ===
-              true,
-            removed,
-          )
-        ) {
+        if (removed.deleted && unpinsAfterActivePromptDelete(hasCatalog, removed)) {
+          if (s.aborted || read().context !== context) return { ...removed, pinError: "stale" };
           try {
-            const pins = driver ? await readDriver(driver, s) : editedPins;
+            const pins = driver ? await readDriver(target.projectId, driver, s) : editedPins;
             if (pins?.stored?.includes(skillName))
               await writePins(
                 pins,
                 pins.stored.filter((name) => name !== skillName),
                 s,
+                target,
               );
           } catch (error) {
             return { ...removed, pinError: failure(error) };
