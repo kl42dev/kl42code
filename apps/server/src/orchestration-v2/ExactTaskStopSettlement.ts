@@ -85,7 +85,7 @@ export const makeExactTaskStopSettlement = Effect.gen(function* () {
   const slots = new Map<string, Slot>();
   let started = false;
   let closed = false;
-  let claimsInCommitOrRecovery = 0;
+  let replyRetirementFailures = 0;
   let lastHealthLogAt = -Infinity;
 
   const signal = () => Queue.offerUnsafe(wake, undefined);
@@ -100,8 +100,19 @@ export const makeExactTaskStopSettlement = Effect.gen(function* () {
   const retireReply = (state: Extract<JobState, { kind: "admitted" }>) => {
     const retire = state.retireReply;
     state.retireReply = undefined;
-    retire?.();
+    try {
+      retire?.();
+    } catch {
+      replyRetirementFailures++;
+      signal();
+    }
   };
+  const reportReplyRetirementFailures = Effect.suspend(() => {
+    const failures = replyRetirementFailures;
+    if (failures === 0) return Effect.void;
+    replyRetirementFailures = 0;
+    return Effect.logError("thread-task-stop.exact-reply-retirement-failed", { failures });
+  }).pipe(Effect.uninterruptible);
   const expireReply = (state: Extract<JobState, { kind: "admitted" }>, now: number) => {
     if (state.deadline === undefined || state.deadline > now) return;
     state.deadline = undefined;
@@ -110,8 +121,14 @@ export const makeExactTaskStopSettlement = Effect.gen(function* () {
     retireReply(state);
   };
 
-  const providerClaimsBlocked = () =>
-    closed || slots.size >= CAPACITY || claimsInCommitOrRecovery > 0;
+  const providerClaimsBlocked = () => {
+    if (closed || slots.size >= CAPACITY) return true;
+    if (slots.size === 0) return false;
+    for (const { state } of slots.values()) {
+      if (state.kind === "committing" || state.kind === "uncertain_claim") return true;
+    }
+    return false;
+  };
 
   const reserve = (key: ExactStopTargetKey) => {
     const id = slotId(key);
@@ -177,19 +194,23 @@ export const makeExactTaskStopSettlement = Effect.gen(function* () {
     };
     const slot: Slot = { key, job, state: { kind: "reserved" }, failures: 0, due: 0 };
     slots.set(id, slot);
+    const reservationPending = () =>
+      (slot.state.kind === "reserved" || slot.state.kind === "committing") &&
+      slots.get(id) === slot;
 
     return {
       ...job,
-      rollback: () => release(slot),
+      rollback: () => {
+        if (reservationPending()) release(slot);
+      },
       beginCommit: () => {
-        claimsInCommitOrRecovery++;
-        slot.state = { kind: "committing" };
+        if (reservationPending()) slot.state = { kind: "committing" };
       },
       committed: () => {
-        if (slot.state.kind === "committing") claimsInCommitOrRecovery--;
-        slot.state = { kind: "claimed" };
+        if (reservationPending()) slot.state = { kind: "claimed" };
       },
       uncertain: () => {
+        if (!reservationPending()) return;
         slot.state = { kind: "uncertain_claim" };
         slot.due = clock.currentTimeMillisUnsafe() + RETRY_DELAYS_MS[0];
         signal();
@@ -230,7 +251,7 @@ export const makeExactTaskStopSettlement = Effect.gen(function* () {
         expireReply(state, now);
         nextAt = Math.min(nextAt, state.deadline ?? Infinity);
       }
-      return wait(nextAt);
+      return reportReplyRetirementFailures.pipe(Effect.andThen(wait(nextAt)));
     }),
   );
   const withReplyDeadlines = <A>(persist: Effect.Effect<A>) =>
@@ -258,7 +279,6 @@ export const makeExactTaskStopSettlement = Effect.gen(function* () {
             nextAt = Math.min(nextAt, slot.due);
             continue;
           }
-          claimsInCommitOrRecovery--;
           const recovered = result.value;
           if (
             Option.isSome(recovered) &&
@@ -304,6 +324,7 @@ export const makeExactTaskStopSettlement = Effect.gen(function* () {
         }
       }
 
+      yield* reportReplyRetirementFailures;
       yield* wait(nextAt);
     }),
   ).pipe(Effect.withSpan("ExactTaskStopSettlement.dispatch"));

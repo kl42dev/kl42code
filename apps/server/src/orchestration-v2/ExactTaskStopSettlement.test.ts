@@ -3,6 +3,7 @@ import { ThreadTaskRequestId, ThreadTasksError } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 import { makeExactTaskStopSettlement } from "./ExactTaskStopSettlement.ts";
@@ -111,28 +112,64 @@ it.effect(
     }),
 );
 
-it.effect("pauses provider claims during recovery and releases a still-pending target", () =>
+it.effect("ignores repeated and stale reservation hooks without blocking provider claims", () =>
   Effect.gen(function* () {
-    const notify = yield* Deferred.make<void>();
     const settlement = yield* makeExactTaskStopSettlement.pipe(
-      Effect.provide(
-        Layer.mock(ThreadTaskStopStore)({
-          readExactClaim: () => Effect.succeedSome({ phase: "pending", outcomeState: "accepted" }),
-          notifyAvailable: Deferred.succeed(notify, undefined).pipe(Effect.asVoid),
-        }),
-      ),
+      Effect.provide(Layer.mock(ThreadTaskStopStore)({})),
     );
-    const reservation = settlement.reserve(key(4))!;
-    reservation.beginCommit();
-    reservation.uncertain();
+    const rolledBack = settlement.reserve(key(4))!;
+    rolledBack.beginCommit();
+    rolledBack.beginCommit();
     assert.isTrue(settlement.providerClaimsBlocked());
-    assert.isUndefined(settlement.reserve(key(2)));
-    yield* settlement.start;
-    yield* TestClock.adjust(50);
-    yield* Deferred.await(notify);
+    rolledBack.rollback();
     assert.isFalse(settlement.providerClaimsBlocked());
-    assert.deepEqual(settlement.activeKeys(), []);
+
+    const replacement = settlement.reserve(key(4))!;
+    assert.isDefined(replacement);
+    rolledBack.uncertain();
+    rolledBack.rollback();
+    assert.deepEqual(settlement.activeKeys(), [key(4)]);
+    assert.isFalse(settlement.providerClaimsBlocked());
+
+    replacement.beginCommit();
+    replacement.beginCommit();
+    replacement.committed();
+    assert.isFalse(settlement.providerClaimsBlocked());
+    replacement.rollback();
+    assert.deepEqual(settlement.activeKeys(), [key(4)]);
   }),
+);
+
+it.effect.each(["committing", "reserved"] as const)(
+  "pauses provider claims during recovery of a still-pending target from %s",
+  (state) =>
+    Effect.gen(function* () {
+      const notify = yield* Deferred.make<void>();
+      const settlement = yield* makeExactTaskStopSettlement.pipe(
+        Effect.provide(
+          Layer.mock(ThreadTaskStopStore)({
+            readExactClaim: () =>
+              Effect.succeedSome({ phase: "pending", outcomeState: "accepted" }),
+            notifyAvailable: Deferred.succeed(notify, undefined).pipe(Effect.asVoid),
+          }),
+        ),
+      );
+      const reservation = settlement.reserve(key(4))!;
+      if (state === "committing") reservation.beginCommit();
+      reservation.uncertain();
+      assert.isTrue(settlement.providerClaimsBlocked());
+      assert.isUndefined(settlement.reserve(key(2)));
+      yield* settlement.start;
+      yield* TestClock.adjust(50);
+      yield* Deferred.await(notify);
+      assert.isFalse(settlement.providerClaimsBlocked());
+      assert.deepEqual(settlement.activeKeys(), []);
+      const next = settlement.reserve(key(2))!;
+      next.beginCommit();
+      assert.isTrue(settlement.providerClaimsBlocked());
+      next.rollback();
+      assert.isFalse(settlement.providerClaimsBlocked());
+    }),
 );
 
 it.effect.each(["ack", "silence"] as const)("keeps the observation arm after %s", (reply) =>
@@ -211,41 +248,76 @@ it.effect("counts reserved, armed and write-pending slots toward admission capac
   }),
 );
 
-it.effect("retires the unanswered protocol reply while a receipt write is blocked", () =>
-  Effect.gen(function* () {
-    const writes = yield* Queue.unbounded<ExactStopWrite>();
-    const commit = yield* Deferred.make<void>();
-    const retirement = yield* Deferred.make<void>();
-    const settlement = yield* makeExactTaskStopSettlement.pipe(
-      Effect.provide(
-        Layer.mock(ThreadTaskStopStore)({
-          writeExactOutcome: ({ write }) =>
-            Queue.offer(writes, write).pipe(
-              Effect.andThen(
-                write.kind === "awaiting_provider" ? Deferred.await(commit) : Effect.void,
-              ),
-            ),
-          notifyAvailable: Effect.void,
-        }),
-      ),
-    );
-    const reservation = settlement.reserve(key(5))!;
-    reservation.committed();
-    const attempt = reservation.openAttempt();
-    assert.isTrue(
-      attempt.admission.offer(
-        () => true,
-        () => {
-          Deferred.doneUnsafe(retirement, Effect.void);
-        },
-      ),
-    );
-    yield* settlement.start;
-    assert.deepEqual(yield* Queue.take(writes), { kind: "awaiting_provider" });
-    yield* TestClock.adjust(10_000);
-    yield* Deferred.await(retirement);
-    assert.deepEqual(yield* Queue.clear(writes), []);
-    yield* Deferred.succeed(commit, undefined);
-    assert.deepEqual(yield* Queue.take(writes), { kind: "timeout_unverified" });
-  }),
+it.effect.each(["returns", "throws"] as const)(
+  "retires the unanswered protocol reply while a receipt write is blocked and cleanup %s",
+  (cleanup) =>
+    Effect.gen(function* () {
+      const logs: unknown[] = [];
+      yield* Effect.gen(function* () {
+        const writes = yield* Queue.unbounded<ExactStopWrite>();
+        const commit = yield* Deferred.make<void>();
+        const retirement = yield* Deferred.make<void>();
+        const settlement = yield* makeExactTaskStopSettlement.pipe(
+          Effect.provide(
+            Layer.mock(ThreadTaskStopStore)({
+              writeExactOutcome: ({ write }) =>
+                Queue.offer(writes, write).pipe(
+                  Effect.andThen(
+                    write.kind === "awaiting_provider" ? Deferred.await(commit) : Effect.void,
+                  ),
+                ),
+              notifyAvailable: Effect.void,
+            }),
+          ),
+        );
+        const reservation = settlement.reserve(key(5))!;
+        reservation.committed();
+        const attempt = reservation.openAttempt();
+        assert.isTrue(
+          attempt.admission.offer(
+            () => true,
+            () => {
+              Deferred.doneUnsafe(retirement, Effect.void);
+              if (cleanup === "throws") throw new Error("test reply cleanup failed");
+            },
+          ),
+        );
+        yield* settlement.start;
+        assert.deepEqual(yield* Queue.take(writes), { kind: "awaiting_provider" });
+        yield* TestClock.adjust(10_000);
+        yield* Deferred.await(retirement);
+        assert.deepEqual(yield* Queue.clear(writes), []);
+
+        const other = settlement.reserve(key(6))!;
+        other.committed();
+        other.finish({ state: "refused", reason: "thread_deleted" });
+        yield* Deferred.succeed(commit, undefined);
+        yield* TestClock.adjust(0);
+        assert.deepEqual(yield* Queue.clear(writes), [
+          { kind: "timeout_unverified" },
+          { kind: "zero_send", outcome: { state: "refused", reason: "thread_deleted" } },
+        ]);
+        assert.deepEqual(
+          logs.filter(
+            (message) =>
+              Array.isArray(message) &&
+              message[0] === "thread-task-stop.exact-reply-retirement-failed",
+          ),
+          cleanup === "throws"
+            ? [["thread-task-stop.exact-reply-retirement-failed", { failures: 1 }]]
+            : [],
+        );
+      }).pipe(
+        Effect.provide(
+          Logger.layer(
+            [
+              Logger.make(({ message }) => {
+                logs.push(message);
+              }),
+            ],
+            { mergeWithExisting: false },
+          ),
+        ),
+      );
+    }),
 );
