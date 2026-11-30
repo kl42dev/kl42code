@@ -4449,7 +4449,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           const ok = yield* service.evaluateSkillEditContext({
             instanceId: codexId,
             driver: ProviderDriverKind.make("codex"),
-            skill: { name: "review", path: editable.file, enabled: true, scope: "project" },
+            skill: { name: "review", path: editable.file, scope: "project" },
             cwd: workspace,
             file: { file: editable.file, real: editable.file, info: editableInfo },
             bytes: bytesOf("# Review\n"),
@@ -4465,7 +4465,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           const viaLink = yield* service.evaluateSkillEditContext({
             instanceId: codexId,
             driver: ProviderDriverKind.make("codex"),
-            skill: { name: "linked", path: linkedFile, enabled: true, scope: "project" },
+            skill: { name: "linked", path: linkedFile, scope: "project" },
             cwd: workspace,
             file: { file: linkedFile, real: editable.file, info: editableInfo },
             bytes: bytesOf("# Review\n"),
@@ -4478,7 +4478,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           const unowned = yield* service.evaluateSkillEditContext({
             instanceId: codexId,
             driver: ProviderDriverKind.make("codex"),
-            skill: { name: "task-skill", path: taskSkill.file, enabled: true, scope: "project" },
+            skill: { name: "task-skill", path: taskSkill.file, scope: "project" },
             cwd: taskOnlyCheckout,
             file: { file: taskSkill.file, real: taskSkill.file, info: taskInfo },
             bytes: bytesOf("# Task\n"),
@@ -4497,7 +4497,6 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
               skill: {
                 name: candidate.name,
                 path: candidate.file,
-                enabled: true,
                 scope: candidate.scope,
               },
               cwd: workspace,

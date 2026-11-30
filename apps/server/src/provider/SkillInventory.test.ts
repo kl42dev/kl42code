@@ -195,7 +195,7 @@ const makeSkillInventoryHarness = (input: {
     refresh: () => Effect.die("SkillInventory must never call ProviderRegistry.refresh"),
     refreshInstance: () =>
       input.allowRefreshMachineSkills?.()
-        ? Effect.void
+        ? Effect.sync(() => (input.providers ? input.providers() : []))
         : Effect.die("SkillInventory must never call refreshInstance"),
     refreshMachineSkills: () =>
       input.allowRefreshMachineSkills?.()
@@ -1956,7 +1956,10 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
                 return {
                   ...handle,
                   stat: handle.stat.pipe(
-                    Effect.map((info) => ({ ...info, size: 8192n as FileSystem.Size })),
+                    Effect.map((info) => ({
+                      ...info,
+                      size: 8192n as FileSystem.File.Info["size"],
+                    })),
                   ),
                   read: (buf) => {
                     readCalls += 1;
@@ -1964,19 +1967,19 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
                       const n = Math.min(buf.length, 4096);
                       buf.fill(0x61, 0, n);
                       pos += n;
-                      return Effect.succeed(n as unknown as FileSystem.Size);
+                      return Effect.succeed(n);
                     }
                     if (target === failFile) {
                       return fs
                         .open(path.join(root, "does-not-exist-io-err"), { flag: "r" })
-                        .pipe(Effect.scoped, Effect.as(0 as unknown as FileSystem.Size));
+                        .pipe(Effect.scoped, Effect.as(0));
                     }
                     const rem = Math.max(0, 8192 - pos);
                     const n = Math.min(buf.length, rem);
                     buf.fill(0x61, 0, n);
                     pos += n;
                     if (target === lastFile) bytesReadFromLastFile += n;
-                    return Effect.succeed(n as unknown as FileSystem.Size);
+                    return Effect.succeed(n);
                   },
                 };
               }),

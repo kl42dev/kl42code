@@ -298,6 +298,7 @@ type ActiveJob = {
 
 const compareAscii = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const utf8Len = (v: string | null | undefined) => (v ? Buffer.byteLength(v, "utf8") : 0);
+const jsonByteLength = (v: unknown) => utf8Len(JSON.stringify(v));
 const hashId = (...parts: ReadonlyArray<string>) =>
   NodeCrypto.createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 32) as SkillRowId;
 const newOpaqueId = () => NodeCrypto.randomBytes(16).toString("hex") as SkillSnapshotId;
@@ -571,7 +572,7 @@ const make = Effect.gen(function* () {
   const serviceScope = yield* Effect.scope;
 
   const ignoreMissingPathCase = platform === "darwin" || platform === "win32";
-  const provideFsPath = <A, E>(ef: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
+  const provideFsPath = <A, E, R>(ef: Effect.Effect<A, E, R>) =>
     ef.pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
@@ -607,7 +608,7 @@ const make = Effect.gen(function* () {
     for (const [sid, h] of sessionHandles) if (h.generationId === id) sessionHandles.delete(sid);
   };
 
-  const syncExpiryTimer = Effect.fnUntraced(function* (now: number) {
+  const syncExpiryTimer = Effect.fnUntraced(function* (now: number): Effect.fn.Return<void> {
     const earliest =
       generations.size === 0
         ? null
@@ -1241,7 +1242,7 @@ const make = Effect.gen(function* () {
       const rowJsonBytes: Array<number> = [];
       const descriptors =
         input.mode === "canonical" ? new Map<SkillRowId, PrivateDescriptor>() : null;
-      let retainedBytes = utf8Len(JSON.stringify(input.held.instances));
+      let retainedBytes = jsonByteLength(input.held.instances);
 
       for (const draft of [...drafts.values()].sort((a, b) => compareAscii(a.copyId, b.copyId))) {
         if (rows.length >= MAX_ROWS_PER_SNAPSHOT) {
@@ -1296,7 +1297,7 @@ const make = Effect.gen(function* () {
                           compareAscii(a.pinKey, b.pinKey),
                       ),
               };
-        const rowBytes = utf8Len(JSON.stringify(row));
+        const rowBytes = jsonByteLength(row);
         const entryBytes = rowBytes + estimateDescriptorBytes(descriptor) + 64;
         if (retainedBytes + entryBytes > MAX_RETAINED_SNAPSHOT_BYTES) {
           truncated = true;
@@ -1323,17 +1324,15 @@ const make = Effect.gen(function* () {
         instancesTruncated: input.held.instancesTruncated,
         rows,
         rowJsonBytes,
-        envelopeBaseBytes: utf8Len(
-          JSON.stringify({
-            snapshotId: TEMPLATE_SNAPSHOT_ID,
-            checkout: input.checkout,
-            coverage,
-            instances: input.held.instances,
-            instancesTruncated: input.held.instancesTruncated,
-            rows: [],
-            nextCursor: null,
-          } satisfies SkillInventoryPage),
-        ),
+        envelopeBaseBytes: jsonByteLength({
+          snapshotId: TEMPLATE_SNAPSHOT_ID,
+          checkout: input.checkout,
+          coverage,
+          instances: input.held.instances,
+          instancesTruncated: input.held.instancesTruncated,
+          rows: [],
+          nextCursor: null,
+        } satisfies SkillInventoryPage),
         descriptors,
         verifiedCheckout: input.verifiedCheckout,
       };
@@ -2125,12 +2124,15 @@ const make = Effect.gen(function* () {
       const descriptor = generation.payload.descriptors.get(input.copyId);
       if (descriptor === undefined) {
         const row = generation.payload.rows.find((r) => r.copyId === input.copyId);
-        return { status: row?.kind === "virtual" ? "virtual" : "missing", copyId: input.copyId };
+        return {
+          status: row?.kind === "virtual" ? ("virtual" as const) : ("missing" as const),
+          copyId: input.copyId,
+        };
       }
       const { canonicalPath, stat: expectedStat } = descriptor;
 
       return yield* previewSemaphore.withPermits(1)(
-        Effect.gen(function* () {
+        Effect.gen(function* (): Effect.fn.Return<SkillReadFileResult, SkillInventoryError> {
           yield* verifyLiveCheckoutForSnapshot(resolvedTarget, generation.payload.verifiedCheckout);
           const aliasCheck = yield* verifyApprovedReadAliases(descriptor);
           if (aliasCheck === "changed")
