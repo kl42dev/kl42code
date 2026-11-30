@@ -2054,6 +2054,51 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
       }),
   );
 
+  it.effect("refresh keeps another session's pages and previews on the old generation", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const home = path.join(root, "home");
+      const skills = path.join(root, ".agents", "skills");
+      const projectId = ProjectId.make("shared-refresh");
+      const target = { kind: "project", projectId } as const;
+      const owner = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+      const refresher = { sessionId: SESSION_B, scopes: FULL_SCOPES };
+      yield* fs.makeDirectory(home);
+      yield* writeSkillFile(skills, "first", "# First\n");
+      yield* writeSkillFile(skills, "second", "# Second\n");
+
+      yield* Effect.gen(function* () {
+        const service = yield* SkillInventory.SkillInventory;
+        const first = yield* service.listInventory({ target, limit: 1 }, owner);
+        yield* writeSkillFile(skills, "third", "# Third\n");
+        const refreshed = yield* service.listInventory({ target, refresh: true }, refresher);
+        assert.lengthOf(refreshed.rows, 3);
+
+        const next = yield* service.listInventory({ target, cursor: first.nextCursor! }, owner);
+        assert.strictEqual(next.snapshotId, first.snapshotId);
+        assert.lengthOf(next.rows, 1);
+        const preview = yield* service.readFile(
+          { target, snapshotId: first.snapshotId, copyId: first.rows[0]!.copyId },
+          owner,
+        );
+        assert.strictEqual(preview.status, "found");
+        const current = yield* service.listInventory({ target }, owner);
+        assert.deepStrictEqual(current.rows, refreshed.rows);
+      }).pipe(
+        Effect.provide(
+          makeSkillInventoryHarness({
+            root,
+            home,
+            path,
+            projects: [makeProjectRow({ projectId, workspaceRoot: root })],
+          }),
+        ),
+      );
+    }),
+  );
+
   it.effect(
     "P1-6: enforces single 16-payload budget, cross-session handle fairness, completion-anchored active expiry, and auth before LRU touch",
     () =>
@@ -2233,6 +2278,44 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           assert.strictEqual(activelyPurged._tag, "SkillInventoryError");
           if (activelyPurged._tag === "SkillInventoryError") {
             assert.strictEqual(activelyPurged.reason, "cursor-expired");
+          }
+
+          // One session refreshing distinct canonical targets must churn its own payloads first.
+          const quietTarget = { kind: "project", projectId: ProjectId.make("p16-17") } as const;
+          const quietSession = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+          const quiet = yield* service.listInventory(
+            { target: quietTarget, limit: 1 },
+            quietSession,
+          );
+          let firstNoisy: SkillInventoryPage | undefined;
+          for (const project of projectRows.slice(0, 16)) {
+            const page = yield* service.listInventory(
+              {
+                target: { kind: "project", projectId: project.projectId },
+                refresh: true,
+                limit: 1,
+              },
+              { sessionId: SESSION_B, scopes: FULL_SCOPES },
+            );
+            firstNoisy ??= page;
+          }
+          const quietNext = yield* service.listInventory(
+            { target: quietTarget, cursor: quiet.nextCursor! },
+            quietSession,
+          );
+          assert.strictEqual(quietNext.snapshotId, quiet.snapshotId);
+          const noisyEvicted = yield* Effect.flip(
+            service.listInventory(
+              {
+                target: { kind: "project", projectId: projectRows[0]!.projectId },
+                cursor: firstNoisy!.nextCursor!,
+              },
+              { sessionId: SESSION_B, scopes: FULL_SCOPES },
+            ),
+          );
+          assert.instanceOf(noisyEvicted, SkillInventoryError);
+          if (noisyEvicted._tag === "SkillInventoryError") {
+            assert.strictEqual(noisyEvicted.reason, "cursor-expired");
           }
         }).pipe(Effect.provide(layer));
       }),

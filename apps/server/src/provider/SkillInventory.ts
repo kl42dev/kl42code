@@ -246,7 +246,7 @@ type SnapshotPayload = {
 };
 type GenerationEntry = {
   readonly generationId: string;
-  readonly canonicalKey: string | null;
+  canonicalKey: string | null;
   readonly ownerSessionId: AuthSessionId | null;
   readonly expiresAt: number;
   readonly payload: SnapshotPayload;
@@ -608,6 +608,35 @@ const make = Effect.gen(function* () {
     for (const [sid, h] of sessionHandles) if (h.generationId === id) sessionHandles.delete(sid);
   };
 
+  const evictPayload = () => {
+    const owners = new Map<string, Set<AuthSessionId>>();
+    const payloadCounts = new Map<AuthSessionId, number>();
+    for (const { generationId, sessionId } of sessionHandles.values()) {
+      if (!owners.has(generationId)) owners.set(generationId, new Set());
+      const sessions = owners.get(generationId)!;
+      if (!sessions.has(sessionId)) {
+        sessions.add(sessionId);
+        payloadCounts.set(sessionId, (payloadCounts.get(sessionId) ?? 0) + 1);
+      }
+    }
+    let victim: string | undefined;
+    let highestShare = 0;
+    for (const id of generations.keys()) {
+      const sessions = owners.get(id);
+      if (sessions === undefined) {
+        deleteGeneration(id);
+        return;
+      }
+      // A shared payload consumes a slot for each owner; protect the owner with the fewest slots.
+      const share = Math.min(...Array.from(sessions, (sessionId) => payloadCounts.get(sessionId)!));
+      if (share > highestShare) {
+        victim = id;
+        highestShare = share;
+      }
+    }
+    if (victim !== undefined) deleteGeneration(victim);
+  };
+
   const syncExpiryTimer = Effect.fnUntraced(function* (now: number): Effect.fn.Return<void> {
     const earliest =
       generations.size === 0
@@ -648,7 +677,7 @@ const make = Effect.gen(function* () {
     for (const [id, g] of generations) if (completedAt >= g.expiresAt) deleteGeneration(id);
     if (canonicalKey !== null) {
       for (const g of generations.values())
-        if (g.canonicalKey === canonicalKey) deleteGeneration(g.generationId);
+        if (g.canonicalKey === canonicalKey) g.canonicalKey = null;
     } else if (ownerSessionId !== null) {
       const owned = [...generations.values()].filter(
         (g) => g.canonicalKey === null && g.ownerSessionId === ownerSessionId,
@@ -663,12 +692,8 @@ const make = Effect.gen(function* () {
       expiresAt: completedAt + SKILL_INVENTORY_CACHE_TTL_MS,
       payload,
     };
+    if (generations.size >= SKILL_INVENTORY_CACHE_MAX_ENTRIES) evictPayload();
     generations.set(gen.generationId, gen);
-    while (generations.size > SKILL_INVENTORY_CACHE_MAX_ENTRIES) {
-      const oldest = generations.keys().next();
-      if (oldest.done) break;
-      deleteGeneration(oldest.value);
-    }
     yield* syncExpiryTimer(completedAt);
     return gen;
   });
