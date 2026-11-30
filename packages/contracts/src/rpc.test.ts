@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
 import skillsLibrary from "./__fixtures__/skillsS1Library.json" with { type: "json" };
+import skillsPins from "./__fixtures__/skillsS1Pins.json" with { type: "json" };
 import { AssetCreateUrlResult, AttachmentCreateUploadUrlResult } from "./assets.ts";
 import { clientRpcRequiredScopes } from "./clientRpcPermissions.ts";
 import { LibraryCheckoutPin } from "./libraryRpc.ts";
@@ -15,6 +16,28 @@ import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { SKILLS_S1_WS_METHODS, WS_METHODS, WsRpcGroup } from "./rpc.ts";
 
 const encodeGatewayMutation = Schema.encodeSync(GatewayMutation);
+const getProjectHarnessPinsRpc = WsRpcGroup.requests.get(
+  WS_METHODS.activePromptsGetProjectHarnessPins,
+);
+const setProjectHarnessPinsRpc = WsRpcGroup.requests.get(
+  WS_METHODS.activePromptsSetProjectHarnessPins,
+);
+const decodeGetProjectHarnessPinsInput =
+  getProjectHarnessPinsRpc === undefined
+    ? undefined
+    : Schema.decodeUnknownSync(getProjectHarnessPinsRpc.payloadSchema);
+const decodeGetProjectHarnessPinsResult =
+  getProjectHarnessPinsRpc === undefined
+    ? undefined
+    : Schema.decodeUnknownSync(getProjectHarnessPinsRpc.successSchema);
+const decodeSetProjectHarnessPinsInput =
+  setProjectHarnessPinsRpc === undefined
+    ? undefined
+    : Schema.decodeUnknownSync(setProjectHarnessPinsRpc.payloadSchema);
+const decodeSetProjectHarnessPinsResult =
+  setProjectHarnessPinsRpc === undefined
+    ? undefined
+    : Schema.decodeUnknownSync(setProjectHarnessPinsRpc.successSchema);
 
 describe("WebSocket RPC contracts", () => {
   it("requires orchestration read only when checkout inspect carries a thread", () => {
@@ -51,6 +74,34 @@ describe("WebSocket RPC contracts", () => {
       activePromptsSetProjectHarnessPins: "activePrompts.setProjectHarnessPins",
       libraryListSkillSummaries: "library.listSkillSummaries",
     });
+  });
+
+  it("registers the project harness pin RPCs with settings:write scope and frozen pin codecs", () => {
+    expect(WS_METHODS.activePromptsGetProjectHarnessPins).toBe(
+      SKILLS_S1_WS_METHODS.activePromptsGetProjectHarnessPins,
+    );
+    expect(WS_METHODS.activePromptsSetProjectHarnessPins).toBe(
+      SKILLS_S1_WS_METHODS.activePromptsSetProjectHarnessPins,
+    );
+    expect(clientRpcRequiredScopes(WS_METHODS.activePromptsGetProjectHarnessPins, {})).toEqual([
+      "settings:write",
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.activePromptsSetProjectHarnessPins, {})).toEqual([
+      "settings:write",
+    ]);
+
+    if (
+      decodeGetProjectHarnessPinsInput === undefined ||
+      decodeGetProjectHarnessPinsResult === undefined ||
+      decodeSetProjectHarnessPinsInput === undefined ||
+      decodeSetProjectHarnessPinsResult === undefined
+    ) {
+      throw new Error("Project harness pin RPCs are not registered");
+    }
+    expect(decodeGetProjectHarnessPinsInput(skillsPins.read)).toEqual(skillsPins.read);
+    expect(decodeGetProjectHarnessPinsResult(skillsPins.lockedPage)).toEqual(skillsPins.lockedPage);
+    expect(decodeSetProjectHarnessPinsInput(skillsPins.add)).toEqual(skillsPins.add);
+    expect(decodeSetProjectHarnessPinsResult(skillsPins.written)).toEqual(skillsPins.written);
   });
 
   it("redacts model gateway key input, including full malformed RPC payloads", () => {

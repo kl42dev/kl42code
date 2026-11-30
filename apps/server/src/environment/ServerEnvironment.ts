@@ -307,6 +307,7 @@ export const make = Effect.gen(function* () {
       activePrompts: true,
       activePromptsManage: true,
       activePromptsCatalog: true,
+      projectDriverPromptPins: true,
       threadInstructionsRead: true,
       threadContextFilesList: true,
       threadAutoSettlementScope: true,

@@ -2,7 +2,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
@@ -260,4 +265,42 @@ it.effect.each(["provider-session", "thread", "all"] as const)(
       yield* registry.touch(threadId);
       expect(yield* registry.resolve(token)).toBeUndefined();
     }),
+);
+
+it.effect("records an immutable providerDriver alongside thread, instance, and session IDs", () =>
+  Effect.gen(function* () {
+    const registry = yield* makeRegistry(() => 1_000);
+    const threadId = ThreadId.make("thread-driver-binding");
+    const bound = yield* registry.issue({
+      threadId,
+      providerInstanceId: ProviderInstanceId.make("custom-omlx"),
+      providerDriver: ProviderDriverKind.make("omlx"),
+    });
+    const unbound = yield* registry.issue({
+      threadId,
+      providerInstanceId: ProviderInstanceId.make("custom-omlx"),
+    });
+
+    const boundScope = yield* registry.resolve(
+      bound.config.authorizationHeader.replace(/^Bearer\s+/, ""),
+    );
+    expect(boundScope?.thread).toEqual({
+      threadId,
+      providerSessionId: bound.config.providerSessionId,
+      providerInstanceId: ProviderInstanceId.make("custom-omlx"),
+      providerDriver: ProviderDriverKind.make("omlx"),
+      subagent: false,
+    });
+
+    const unboundScope = yield* registry.resolve(
+      unbound.config.authorizationHeader.replace(/^Bearer\s+/, ""),
+    );
+    expect(unboundScope?.thread).toEqual({
+      threadId,
+      providerSessionId: unbound.config.providerSessionId,
+      providerInstanceId: ProviderInstanceId.make("custom-omlx"),
+      subagent: false,
+    });
+    expect(unboundScope?.thread.providerDriver).toBeUndefined();
+  }),
 );

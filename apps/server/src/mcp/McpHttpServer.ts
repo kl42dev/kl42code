@@ -491,6 +491,7 @@ export const layerActivePromptsRoute = Layer.unwrap(
       const skills = yield* activePrompts.forThread({
         threadId: caller.threadId,
         instanceId: caller.providerInstanceId,
+        ...(caller.providerDriver === undefined ? {} : { driver: caller.providerDriver }),
       });
       return HttpServerResponse.jsonUnsafe({ skills: skills ?? null } satisfies ActivePromptsPull, {
         headers: { "cache-control": "no-store" },

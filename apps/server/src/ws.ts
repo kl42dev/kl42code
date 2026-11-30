@@ -3261,6 +3261,10 @@ export const layerWsRpc = (
         [WS_METHODS.activePromptsWriteSkill]: (input) => activePrompts.writeSkill(input),
         [WS_METHODS.activePromptsCreateSkill]: (input) => activePrompts.createSkill(input),
         [WS_METHODS.activePromptsDeleteSkill]: (input) => activePrompts.deleteSkill(input),
+        [WS_METHODS.activePromptsGetProjectHarnessPins]: (input) =>
+          serverSettings.getProjectHarnessPins(input),
+        [WS_METHODS.activePromptsSetProjectHarnessPins]: (input) =>
+          serverSettings.setProjectHarnessPins(input),
         [WS_METHODS.projectsCreateNew]: (input) =>
           managedFolders
             .createNamedProject(input)
