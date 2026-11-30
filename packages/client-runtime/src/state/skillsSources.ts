@@ -60,6 +60,7 @@ type Head = Extract<ConnectSkillsContinuation, { kind: "head-skills" }>;
 type Lane = {
   rows: Row[];
   tail: Row[];
+  shifted: number;
   cursor: string | null;
   heads: Map<LibraryPackageId, Head>;
   state: SkillsSourceStatus;
@@ -70,6 +71,7 @@ type Lane = {
 const lane = (): Lane => ({
   rows: [],
   tail: [],
+  shifted: 0,
   cursor: null,
   heads: new Map(),
   state: "loading",
@@ -519,7 +521,10 @@ export function createSkillsSources(
     const l = lanes.get(id);
     if (!l || !active(id)) return;
     const advance = () =>
-      windows.set(windowKey(), { index: (viewport()?.index ?? 0) + 1, first: id });
+      windows.set(windowKey(), {
+        index: Math.max(viewport()?.index ?? 0, l.shifted) + 1,
+        first: id,
+      });
     if (unread(l)) {
       advance();
       changed();
@@ -533,6 +538,7 @@ export function createSkillsSources(
       delete l.job;
       const rest = l.tail;
       l.rows = [];
+      l.shifted++;
       add(l, rest);
       if (l.rows.length) {
         changed();
@@ -695,7 +701,10 @@ export function createSkillsSources(
     },
     snapshot() {
       const progress: Partial<Record<SkillsSourceId, SkillsSourceProgress>> = {};
+      let window = viewport()?.index ?? 0;
       const sources = [...lanes].map(([id, l]) => {
+        const shown = active(id);
+        if (shown) window = Math.max(window, l.shifted);
         const s = space(id);
         progress[id] = s?.error ? { ...l.progress, reason: s.error } : l.progress;
         const status =
@@ -720,12 +729,12 @@ export function createSkillsSources(
           id,
           status,
           label: s?.displayName ?? id,
-          hasMore: hasMore(l) || Boolean(active(id) && unread(l)),
+          hasMore: hasMore(l) || Boolean(shown && unread(l)),
           stale: s?.stale ?? false,
         } as const;
       });
       return {
-        window: viewport()?.index ?? 0,
+        window,
         localPackageFilter: filter,
         teamScopes: teams,
         sources,
