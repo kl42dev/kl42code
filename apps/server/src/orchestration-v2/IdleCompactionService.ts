@@ -15,6 +15,7 @@ import * as Stream from "effect/Stream";
 
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { resolveEffectiveContextPolicy } from "./EffectiveContextPolicy.ts";
 import { idleCompactionWindow } from "./IdleCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -47,7 +48,8 @@ export const make = Effect.gen(function* () {
             current,
             thread.projectId,
             thread.providerInstanceId,
-          )
+          ) ||
+          resolveEffectiveContextPolicy(thread, current).policy?.mode === "off"
         )
           return;
         const activeProviderThreadIds =
@@ -85,7 +87,8 @@ export const make = Effect.gen(function* () {
             current,
             records.thread.projectId,
             records.thread.providerInstanceId,
-          )
+          ) ||
+          resolveEffectiveContextPolicy(records.thread, current).policy?.mode === "off"
         )
           return;
         const latestRun = records.runs

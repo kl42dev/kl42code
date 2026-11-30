@@ -306,6 +306,7 @@ import {
   useQuietThreadVisibleTurnItems,
   useThreadError,
   useThreadStatus,
+  useThreadSynchronized,
   useThreadHistory,
   useQuietThreadShell,
   useThreadCheckpointSummaries,
@@ -378,6 +379,7 @@ import {
   hasDismissedResumeCompaction,
   latestProviderTurnTokenUsage,
   shouldOfferResumeCompaction,
+  suppressesClientLegacyIdleCompaction,
 } from "@t3tools/client-runtime/state/context-window";
 import {
   MOBILE_COMPOSER_VIEW_TRANSITION_NAME,
@@ -575,6 +577,7 @@ export default function ChatView(props: ChatViewProps) {
     ? deriveReportedModelSelection(serverProjection)
     : null;
   const threadStatus = useThreadStatus(routeThreadDetailRef);
+  const threadSynchronized = useThreadSynchronized(routeThreadDetailRef);
   const threadSyncError = useThreadError(routeThreadDetailRef);
   const threadSyncPhase = resolveThreadSyncPhase({
     detailExists: serverProjection !== null,
@@ -2725,6 +2728,13 @@ export default function ChatView(props: ChatViewProps) {
       settings,
       activeProviderInstanceId ?? ProviderInstanceId.make("claudeAgent"),
     ) !== "off" &&
+    !(
+      threadSynchronized &&
+      suppressesClientLegacyIdleCompaction({
+        driver: selectedProvider,
+        projection: serverProjection,
+      })
+    ) &&
     !resumeCompactionPermanentlyDismissed &&
     !nativeResumeCompactionDismissed &&
     !compactDisabled &&

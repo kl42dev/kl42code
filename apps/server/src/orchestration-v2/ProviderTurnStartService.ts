@@ -6,6 +6,7 @@ import {
   filterContextPolicyEvidence,
   matchesContextPolicyAttachment,
 } from "./ContextPolicyAttachment.ts";
+import { resolveEffectiveContextPolicy } from "./EffectiveContextPolicy.ts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
@@ -21,6 +22,7 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  type ServerSettings as ServerSettingsValue,
   isCompactionCommandMessage,
   parseGoalCommand,
   resolveProjectProviderInstanceEnabled,
@@ -1043,6 +1045,54 @@ export const layer: Layer.Layer<
           },
         });
         return;
+      }
+      const isTaggedClaudeIdleCompaction =
+        providerMessage.idleCompaction !== undefined &&
+        isCompactionCommandMessage(providerMessage) &&
+        providerThread.driver === CLAUDE_PROVIDER;
+      const checkTaggedIdleCompactionSuppressed = Effect.fn(
+        "ProviderTurnStartService.checkTaggedIdleCompactionSuppressed",
+      )(function* (settings: ServerSettingsValue) {
+        const thread = yield* projectionStore.getThread(projection.thread.id);
+        return {
+          suppressed: resolveEffectiveContextPolicy(thread, settings).policy?.mode === "off",
+          threadContextPolicyRevision: thread.contextPolicyRevision ?? null,
+        };
+      });
+      const cancelSuppressedIdleCompaction = Effect.fn(
+        "ProviderTurnStartService.cancelSuppressedIdleCompaction",
+      )(function* () {
+        const now = yield* DateTime.now;
+        yield* settleRunBeforeStart({
+          run,
+          rootNode,
+          attempt,
+          turnItems: projection.turnItems,
+          signal: "idle-compaction-suppressed",
+          status: "cancelled",
+          now,
+          providerInstanceId: run.providerInstanceId,
+          itemProviderThreadId: providerThread.id,
+          providerThreadUpdate: {
+            ...providerThread,
+            status:
+              providerThread.status === "error"
+                ? "error"
+                : providerThread.nativeThreadRef === null
+                  ? "not_loaded"
+                  : "idle",
+            updatedAt: now,
+          },
+        });
+      });
+      if (isTaggedClaudeIdleCompaction) {
+        const decision = yield* serverSettings.withSettingsSnapshot(
+          checkTaggedIdleCompactionSuppressed,
+        );
+        if (decision.suppressed) {
+          yield* cancelSuppressedIdleCompaction();
+          return;
+        }
       }
       if (
         providerMessage.attachments.length === 0 &&
@@ -2470,7 +2520,26 @@ export const layer: Layer.Layer<
                   ),
             };
       if (piDurableDelivery === undefined) {
-        const { committed } = yield* eventSink.writeIfRunCurrent(runningWrite);
+        const committed = yield* isTaggedClaudeIdleCompaction
+          ? serverSettings.withSettingsSnapshot((settings) =>
+              Effect.gen(function* () {
+                while (true) {
+                  const decision = yield* checkTaggedIdleCompactionSuppressed(settings);
+                  if (decision.suppressed) {
+                    yield* cancelSuppressedIdleCompaction();
+                    return false;
+                  }
+                  const written = yield* eventSink.writeIfRunCurrent({
+                    ...runningWrite,
+                    expectedThreadContextPolicyRevision: decision.threadContextPolicyRevision,
+                  });
+                  if (written.threadContextPolicyChanged !== true) return written.committed;
+                }
+              }),
+            )
+          : eventSink
+              .writeIfRunCurrent(runningWrite)
+              .pipe(Effect.map(({ committed }) => committed));
         if (!committed) {
           if (managedHost) yield* requeueIfHostHeld();
           return;

@@ -703,6 +703,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       yield* fs.writeFileString(settingsPath, raw);
 
       const loaded = yield* service.getSettings;
+      assert.isFalse(yield* service.peekHasProjectContextPolicy(projectId));
       const lines = warnings
         .filter((entry) => entry.logLevel === "Warn")
         .map(Logger.formatLogFmt.log);
@@ -836,9 +837,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       });
       assert.deepEqual(equalSave.projectSettingsOverrides[projectId], saved);
 
+      assert.isTrue(yield* service.peekHasProjectContextPolicy(projectId));
       const cleared = yield* service.updateSettings({
         projectContextDefaults: { [projectId]: { contextPolicy: null } },
       });
+      assert.isFalse(yield* service.peekHasProjectContextPolicy(projectId));
       assert.deepEqual(cleared.projectSettingsOverrides[projectId], {
         ...siblings,
         contextRescueOrder: projectContextRescueOrder,
@@ -2561,6 +2564,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       yield* Effect.gen(function* () {
         const fresh = yield* ServerSettingsModule.ServerSettingsService;
         assert.isUndefined(yield* fresh.peekAgentToolSettings(projectId));
+        assert.isUndefined(yield* fresh.peekHasProjectContextPolicy(projectId));
         yield* fresh.getWsConnectClientConfig;
         reads = 0;
         assert.deepEqual(yield* fresh.peekAgentToolSettings(projectId), {
@@ -2568,6 +2572,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           browser: true,
           devices: true,
         });
+        assert.isFalse(yield* fresh.peekHasProjectContextPolicy(projectId));
         assert.equal(reads, 0);
         yield* fresh.getSettings;
         assert.isAbove(reads, 0);

@@ -1029,6 +1029,10 @@ export class ServerSettingsService extends Context.Service<
       projectId: ProjectId | null,
     ) => Effect.Effect<ReturnType<typeof resolveAgentToolSettings> | undefined>;
 
+    readonly peekHasProjectContextPolicy: (
+      projectId: ProjectId,
+    ) => Effect.Effect<boolean | undefined>;
+
     readonly getWsConnectClientConfig: Effect.Effect<WsConnectClientConfig>;
 
     /** The precondition sees the same materialized, effective settings as getSettings. */
@@ -1099,6 +1103,16 @@ function selectAgentToolSettings(settings: ServerSettings) {
     deviceSupport: settings.enableDeviceSupport,
     overrides: settings.projectSettingsOverrides,
   };
+}
+
+function selectProjectContextPolicyIds(settings: ServerSettings): ReadonlySet<ProjectId> {
+  const ids = new Set<ProjectId>();
+  for (const [projectId, override] of Object.entries(settings.projectSettingsOverrides)) {
+    if (override.contextPolicy !== undefined && override.contextPolicyRevision !== undefined) {
+      ids.add(projectId as ProjectId);
+    }
+  }
+  return ids;
 }
 
 function resolveAgentToolSettings(
@@ -1311,6 +1325,12 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       Ref.get(currentSettingsRef).pipe(
         Effect.map((settings) =>
           resolveAgentToolSettings(selectAgentToolSettings(settings), projectId),
+        ),
+      ),
+    peekHasProjectContextPolicy: (projectId) =>
+      Ref.get(currentSettingsRef).pipe(
+        Effect.map((settings) =>
+          selectProjectContextPolicyIds(visibleProjectSettings(settings)).has(projectId),
         ),
       ),
     getWsConnectClientConfig: yield* makeWsConnectClientConfig(getSettings),
@@ -2006,6 +2026,9 @@ const make = Effect.gen(function* () {
     settings,
     parseFailure,
     agentTools: selectAgentToolSettings(managed.applyLocks(settings)),
+    projectContextPolicyIds: selectProjectContextPolicyIds(
+      normalizeProjectSettingsOverrides(managed.applyLocks(settings), "effective"),
+    ),
   });
   const settingsCache = yield* Cache.makeWith(
     (_key: typeof cacheKey) => loadSettingsFromDisk.pipe(Effect.map(cacheEntry)),
@@ -2807,6 +2830,12 @@ const make = Effect.gen(function* () {
           Option.isSome(cached)
             ? resolveAgentToolSettings(cached.value.agentTools, projectId)
             : undefined,
+        ),
+      ),
+    peekHasProjectContextPolicy: (projectId) =>
+      Cache.getSuccess(settingsCache, cacheKey).pipe(
+        Effect.map((cached) =>
+          Option.isSome(cached) ? cached.value.projectContextPolicyIds.has(projectId) : undefined,
         ),
       ),
     getWsConnectClientConfig: yield* makeWsConnectClientConfig(

@@ -4259,6 +4259,9 @@ export const layerWithOptions = (
                                   ),
                                 ),
                             }),
+                        ...(adapter.driver === "claudeAgent"
+                          ? { readThreadContextPolicy: eventSink.readThreadContextPolicy }
+                          : {}),
                         promptSuggestions: promptSuggestionsEnabled,
                         ...(input.resumeFromSession === undefined
                           ? {}

@@ -442,6 +442,7 @@ function makeMutableServerSettingsService(
       getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
       getSettings: Ref.get(settingsRef),
       peekAgentToolSettings: () => Effect.undefined,
+      peekHasProjectContextPolicy: () => Effect.undefined,
       updateSettings: (patch) =>
         Effect.gen(function* () {
           const current = yield* Ref.get(settingsRef);

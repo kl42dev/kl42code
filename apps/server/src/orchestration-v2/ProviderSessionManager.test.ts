@@ -78,7 +78,6 @@ import {
   ClaudeAgentSdkQueryRunnerError,
   claudeThreadContextPolicyCapabilityFor,
   makeClaudeAdapterV2,
-  suppressesClaudeLegacyIdleCompaction,
 } from "./Adapters/ClaudeAdapterV2.ts";
 import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
@@ -8867,16 +8866,6 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
           status: "applied",
           target: { mode: "threshold", atTokens: 100_000 },
         });
-        assert.isTrue(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(beforeIdle === undefined ? {} : { providerThread: beforeIdle }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
 
         // Commit idle status as run settlement would, so the test also proves idle invalidation
         // leaves the stored status at "idle" instead of republishing an "active" snapshot.
@@ -8976,16 +8965,6 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
         ])).providerThreads.find((candidate) => candidate.id === providerThread.id);
         assert.isUndefined(afterIdle?.contextPolicyBinding);
         assert.equal(afterIdle?.status, "idle");
-        assert.isFalse(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(afterIdle === undefined ? {} : { providerThread: afterIdle }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -9552,16 +9531,6 @@ it.effect.each([
         assert.equal(finalThread?.status, "idle");
         assert.equal(finalProjection.thread.activeProviderThreadId, initialProviderThread.id);
         assert.equal(finalThread?.nativeThreadRef?.nativeId, nativeSessionId);
-        assert.isFalse(
-          suppressesClaudeLegacyIdleCompaction({
-            driver: CLAUDE_PROVIDER,
-            desired,
-            ...(finalThread === undefined ? {} : { providerThread: finalThread }),
-            ...(runtime.contextPolicyGeneration === undefined
-              ? {}
-              : { liveGeneration: runtime.contextPolicyGeneration }),
-          }),
-        );
 
         // Verify a fresh query opened after the invalidation can rebind the same attachment
         // (the epoch fence only rejects pre-invalidation snapshots).
