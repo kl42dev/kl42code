@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests inject a failure into streaming directory reads.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
@@ -51,6 +53,11 @@ import { claudeManagedSkillRoots } from "./Drivers/ClaudeSkills.ts";
 import { ProviderInstanceRegistry } from "./ProviderInstanceRegistry.ts";
 import { ProviderRegistry, type WorkspaceSkillInventory } from "./ProviderRegistry.ts";
 import * as SkillInventory from "./SkillInventory.ts";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const native = await importOriginal<typeof NodeFSP>();
+  return { ...native, opendir: vi.fn(native.opendir) };
+});
 
 const ENV_ID = EnvironmentId.make("env-skill-test");
 const OTHER_ENV_ID = EnvironmentId.make("env-other-test");
@@ -2049,7 +2056,7 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             { sessionId: SESSION_A, scopes: FULL_SCOPES },
           );
           assert.strictEqual(truncPage.coverage, "partial-truncated");
-          assert.isAtMost(bytesReadFromLastFile, 4096);
+          assert.strictEqual(bytesReadFromLastFile, 4096);
 
           const descPage = yield* service.listInventory(
             { target: { kind: "project", projectId: projA } },
@@ -2070,6 +2077,68 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           assert.isFalse("description" in observedEditSkills[0]!);
         }).pipe(Effect.provide(layerB));
       }),
+  );
+
+  it.effect("charges partial directory reads even when the directory fails mid-stream", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const home = path.join(root, "home");
+      const repo = path.join(root, "repo");
+      const homeSkills = path.join(home, ".agents", "skills");
+      const repoSkills = path.join(repo, ".agents", "skills");
+      yield* fs.makeDirectory(homeSkills, { recursive: true });
+      yield* fs.makeDirectory(repoSkills, { recursive: true });
+      yield* fs.writeFileString(path.join(homeSkills, "SKILL.md"), "# Discarded\n");
+      yield* fs.writeFileString(path.join(repoSkills, "SKILL.md"), "# Over budget\n");
+      yield* fs.writeFileString(path.join(repoSkills, "other"), "");
+
+      const { opendir } = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      const beforeError = SkillInventory.SKILL_INVENTORY_MAX_DIR_ENTRIES - 1;
+      let consumed = 0;
+      let closed = false;
+      using _open = vi.spyOn(NodeFSP, "opendir").mockImplementation(async (target, options) => {
+        const dir = await opendir(target, options);
+        if (target !== homeSkills) return dir;
+        const close = dir.close.bind(dir);
+        return Object.assign(dir, {
+          read: () =>
+            consumed === beforeError
+              ? Promise.reject(
+                  Object.assign(new Error("Fixture directory read failed"), { code: "EIO" }),
+                )
+              : Promise.resolve({ name: consumed++ === 0 ? "SKILL.md" : "unrelated" }),
+          close: () => {
+            closed = true;
+            return close();
+          },
+        });
+      });
+
+      const projectId = ProjectId.make("partial-dir-read");
+      yield* Effect.gen(function* () {
+        const service = yield* SkillInventory.SkillInventory;
+        const page = yield* service.listInventory(
+          { target: { kind: "project", projectId } },
+          { sessionId: SESSION_A, scopes: FULL_SCOPES },
+        );
+        assert.strictEqual(consumed, beforeError);
+        assert.isTrue(closed);
+        assert.deepEqual([page.coverage, page.rows], ["partial-truncated", []]);
+      }).pipe(
+        Effect.provide(
+          makeSkillInventoryHarness({
+            root,
+            home,
+            path,
+            projects: [makeProjectRow({ projectId, workspaceRoot: repo })],
+          }),
+        ),
+      );
+    }),
   );
 
   it.effect("starts lexical snapshot expiry after held evidence has finished collecting", () =>
