@@ -613,7 +613,7 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
     for (const [id, providerThreadId, ordinal, usageAt] of [
       ["turn:idle-old", selected, 1, minutes(1)],
       ["turn:idle-newest", selected, 2, minutes(3)],
-      ["turn:idle-later-ordinal", selected, 3, minutes(2)],
+      ["turn:idle-later-ordinal", selected, 3, minutes(3)],
       ["turn:idle-no-usage", selected, 4, null],
       [
         "turn:idle-other-thread",
@@ -843,6 +843,14 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
     assert.deepEqual(
       records.providerTurns.map((turn) => turn.id),
       ["turn:idle-newest"],
+    );
+    const policy = yield* store.getThreadRecords(threadId, ["providerTurns"], {
+      providerTurnThreadIds: [selected],
+      latestProviderTurnUsageOnly: "highestOrdinal",
+    });
+    assert.deepEqual(
+      policy.providerTurns.map((turn) => turn.id),
+      ["turn:idle-later-ordinal"],
     );
     assert.deepEqual(
       records.runtimeRequests.map((request) => request.id),

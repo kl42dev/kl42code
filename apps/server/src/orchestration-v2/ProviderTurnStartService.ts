@@ -1074,7 +1074,7 @@ export const layer: Layer.Layer<
                   .getThreadRecords(projection.thread.id, ["providerThreads", "providerTurns"], {
                     providerThreadIds: [providerThread.id],
                     providerTurnThreadIds: [providerThread.id],
-                    latestProviderTurnUsageOnly: true,
+                    latestProviderTurnUsageOnly: "highestOrdinal",
                   })
                   .pipe(Effect.option),
               );

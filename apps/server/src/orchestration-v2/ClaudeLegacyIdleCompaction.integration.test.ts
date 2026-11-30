@@ -1503,8 +1503,27 @@ describe("Claude legacy idle compaction suppression", () => {
             windowTokens: 200_000,
           });
           const now = yield* DateTime.now;
+          const latestTurn = (yield* orchestrator.getThreadProjection(
+            threadId,
+          )).providerTurns.toSorted((a, b) => b.ordinal - a.ordinal)[0]!;
+          assert.isAbove(latestTurn.ordinal, firstTurn.ordinal);
           yield* eventSink.write({
             events: [
+              {
+                type: "provider-turn.updated",
+                id: EventId.make("p2-2-older-window-fact"),
+                threadId,
+                providerInstanceId: claudeInstanceId,
+                occurredAt: now,
+                payload: {
+                  ...firstTurn,
+                  tokenUsage: {
+                    usedTokens: 150_000,
+                    maxTokens: 200_000,
+                    updatedAt: DateTime.formatIso(now),
+                  },
+                },
+              },
               {
                 type: "provider-turn.updated",
                 id: EventId.make("p2-2-newer-window-fact"),
@@ -1512,7 +1531,7 @@ describe("Claude legacy idle compaction suppression", () => {
                 providerInstanceId: claudeInstanceId,
                 occurredAt: now,
                 payload: {
-                  ...firstTurn,
+                  ...latestTurn,
                   tokenUsage: {
                     usedTokens: 250_000,
                     maxTokens: 1_000_000,

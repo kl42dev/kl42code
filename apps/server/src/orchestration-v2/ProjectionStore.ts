@@ -634,8 +634,8 @@ export interface ProjectionRecordFilter {
   /** Keeps the run `latestExecutedRun` picks even when `runStatuses` excludes it. Ignores `includeLatestRun`. */
   readonly includeLatestExecutedRun?: true;
   readonly providerTurnThreadIds?: ReadonlyArray<ProviderThreadId>;
-  /** Only the provider turn whose token usage was updated last. */
-  readonly latestProviderTurnUsageOnly?: true;
+  /** Keep the latest usage. The timer retains its historical tie order. */
+  readonly latestProviderTurnUsageOnly?: true | "highestOrdinal";
   readonly runtimeRequestStatuses?: ReadonlyArray<OrchestrationV2RuntimeRequest["status"]>;
   readonly contextTransferStatuses?: ReadonlyArray<OrchestrationV2ContextTransfer["status"]>;
   readonly subagentIds?: ReadonlyArray<NodeId>;
@@ -4993,10 +4993,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ${filter?.providerTurnAttemptIds === undefined ? sql`` : sql`AND run_attempt_id IN (SELECT value FROM json_each(${encodeIdList(filter.providerTurnAttemptIds)}))`}
               ${filter?.providerTurnThreadIds === undefined ? sql`` : sql`AND provider_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.providerTurnThreadIds)}))`}
               ${
-                filter?.latestProviderTurnUsageOnly === true
+                filter?.latestProviderTurnUsageOnly !== undefined
                   ? sql`AND json_extract(payload_json, '$.tokenUsage') IS NOT NULL
             ORDER BY julianday(json_extract(payload_json, '$.tokenUsage.updatedAt')) DESC,
-              provider_thread_id ASC, ordinal ASC
+              provider_thread_id ASC,
+              ${filter.latestProviderTurnUsageOnly === "highestOrdinal" ? sql`ordinal DESC` : sql`ordinal ASC`}
             LIMIT 1`
                   : sql`ORDER BY provider_thread_id ASC, ordinal ASC`
               }

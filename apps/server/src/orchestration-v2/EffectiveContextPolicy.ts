@@ -49,18 +49,23 @@ function positiveContextWindow(value: number | null | undefined): number | undef
 export function latestObservedProviderThreadWindowTokens(
   providerThreadId: ProviderThreadId | null | undefined,
   providerTurns: ReadonlyArray<
-    Pick<OrchestrationV2ProviderTurn, "providerThreadId" | "tokenUsage">
+    Pick<OrchestrationV2ProviderTurn, "providerThreadId" | "tokenUsage" | "ordinal">
   >,
 ): number | undefined {
   if (providerThreadId == null) return undefined;
   let latestUpdatedAt = Number.NEGATIVE_INFINITY;
+  let latestOrdinal = Number.NEGATIVE_INFINITY;
   let latestWindow: number | undefined;
   for (const turn of providerTurns) {
     if (turn.providerThreadId !== providerThreadId || turn.tokenUsage === undefined) continue;
     const updatedAt = Date.parse(turn.tokenUsage.updatedAt);
     if (!Number.isFinite(updatedAt)) continue;
-    if (updatedAt >= latestUpdatedAt) {
+    if (
+      updatedAt > latestUpdatedAt ||
+      (updatedAt === latestUpdatedAt && turn.ordinal > latestOrdinal)
+    ) {
       latestUpdatedAt = updatedAt;
+      latestOrdinal = turn.ordinal;
       latestWindow = positiveContextWindow(turn.tokenUsage.maxTokens);
     }
   }

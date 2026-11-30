@@ -18581,7 +18581,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               {
                 providerThreadIds: activeProviderThreadIds,
                 providerTurnThreadIds: activeProviderThreadIds,
-                latestProviderTurnUsageOnly: true,
+                latestProviderTurnUsageOnly: "highestOrdinal",
               },
             ).pipe(mapDispatchError(command));
             if (
@@ -18871,7 +18871,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : (yield* projectionStore
                 .getThreadRecords(command.threadId, ["providerTurns"], {
                   providerTurnThreadIds: [activeProviderThreadId],
-                  latestProviderTurnUsageOnly: true,
+                  latestProviderTurnUsageOnly: "highestOrdinal",
                 })
                 .pipe(mapDispatchError(command))).providerTurns;
         suppressedTaggedDispatch = yield* isSuppressedTaggedIdleCompaction({

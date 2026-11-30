@@ -20,6 +20,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import {
   isClaudeLegacyIdleCompactionSuppressed,
   latestObservedProviderThreadWindowTokens,
+  resolveEffectiveContextPolicy,
 } from "./EffectiveContextPolicy.ts";
 import { idleCompactionWindow } from "./IdleCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -99,10 +100,6 @@ export const make = Effect.gen(function* () {
         const activeProviderThread = records.providerThreads.find(
           (candidate) => candidate.id === records.thread.activeProviderThreadId,
         );
-        const latestUsageWindow = latestObservedProviderThreadWindowTokens(
-          activeProviderThread?.id,
-          records.providerTurns,
-        );
         if (
           resolveIdleCompaction(current, records.thread.providerInstanceId) !==
             "beforeCacheExpires" ||
@@ -110,16 +107,38 @@ export const make = Effect.gen(function* () {
             current,
             records.thread.projectId,
             records.thread.providerInstanceId,
-          ) ||
-          (yield* isClaudeLegacyIdleCompactionSuppressed({
+          )
+        )
+          return;
+        let observedWindowTokens: number | undefined;
+        if (
+          activeProviderThread?.contextPolicyBinding?.result.status === "applied" &&
+          resolveEffectiveContextPolicy(records.thread, current).policy?.mode === "threshold"
+        ) {
+          // Cache expiry still uses the legacy observation and its original tie order.
+          const { providerTurns } = yield* projections.getThreadRecords(
+            threadId,
+            ["providerTurns"],
+            {
+              providerTurnThreadIds: [activeProviderThread.id],
+              latestProviderTurnUsageOnly: "highestOrdinal",
+            },
+          );
+          observedWindowTokens = latestObservedProviderThreadWindowTokens(
+            activeProviderThread.id,
+            providerTurns,
+          );
+        }
+        if (
+          yield* isClaudeLegacyIdleCompactionSuppressed({
             driver: activeProviderThread?.driver ?? CLAUDE_DRIVER,
             thread: records.thread,
             modelSelection: records.thread.modelSelection,
             settings: current,
             providerThread: activeProviderThread,
-            observedWindowTokens: latestUsageWindow,
+            observedWindowTokens,
             providerSessions: Option.getOrUndefined(providerSessions),
-          }))
+          })
         )
           return;
         const latestRun = records.runs

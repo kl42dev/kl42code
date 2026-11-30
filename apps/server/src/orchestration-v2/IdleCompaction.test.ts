@@ -630,6 +630,7 @@ describe("IdleCompactionService", () => {
         updatedAt: at(),
       };
       let historyReads = 0;
+      let policyWindowReads = 0;
       let dispatches = 0;
       const done = yield* Deferred.make<void>();
       const tracer = Tracer.make({
@@ -662,9 +663,10 @@ describe("IdleCompactionService", () => {
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getThread: () => Effect.succeed(data.thread),
-          getThreadRecords: () =>
+          getThreadRecords: (_threadId, _fields, filter) =>
             Effect.sync(() => {
-              historyReads++;
+              if (filter?.latestProviderTurnUsageOnly === "highestOrdinal") policyWindowReads++;
+              else historyReads++;
               return data;
             }),
         }),
@@ -721,6 +723,7 @@ describe("IdleCompactionService", () => {
         yield* Deferred.await(done);
       }).pipe(Effect.provide(dependencies), Effect.withTracer(tracer));
       expect(historyReads).toBe(scenario.expectedReads);
+      expect(policyWindowReads).toBe(bindingResult?.status === "applied" ? 1 : 0);
       expect(dispatches).toBe(scenario.expectedDispatches);
     }),
   );
