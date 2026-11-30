@@ -166,6 +166,7 @@ export function createComposerStopStore<C extends object, Legacy>(
     if (lost || localWork !== facts.work) localWork = null;
     if (press !== null && (lost || facts.work === null)) {
       stopReading();
+      press.readOn = null;
       press.frame = null;
       press.phase = "settled";
       press.disconnected ||= moved || facts.connection === null;

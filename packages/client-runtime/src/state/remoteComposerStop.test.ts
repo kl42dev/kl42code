@@ -446,6 +446,34 @@ it.each(["work removed", "permission lost"] as const)(
   },
 );
 
+it.each(["canOperate", "guarded"] as const)(
+  "opens one feedback read after %s recovers on the same socket",
+  async (authority) => {
+    const view = setup();
+    await view.press();
+    const initial = view.reads[0]!;
+    initial.emit(decode(wire.pending));
+    view.update({ [authority]: false });
+    expect(initial.signal.aborted).toBe(true);
+    expect(view.getSnapshot()).toMatchObject({
+      phase: "settled",
+      feedback: { headline: "unverified", entries: [] },
+    });
+
+    view.update({ [authority]: true });
+    view.update({ [authority]: true });
+    expect(view.reads).toHaveLength(2);
+    expect(view.reads[1]!.connection).toBe(initial.connection);
+    expect(view.reads[1]!.id).toBe(initial.id);
+    initial.emit(decode(wire.removed));
+    expect(view.getSnapshot().feedback?.headline).toBe("unverified");
+    view.reads[1]!.emit(decode(wire.removed));
+    expect(view.getSnapshot().feedback?.headline).toBe("confirmed");
+    expect(view.mutations).toHaveLength(1);
+    view.unmount();
+  },
+);
+
 it("clears pending and links on stream error without changing the Stop kind", async () => {
   const failed = Promise.withResolvers<void>();
   const view = setup();
