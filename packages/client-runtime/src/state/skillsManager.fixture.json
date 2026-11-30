@@ -4050,5 +4050,186 @@
       "confirmPull": false,
       "confirmPublish": false
     }
+  },
+  "staleDetail": {
+    "context": {
+      "environmentId": "host",
+      "savedThreadId": "thread",
+      "draftProjectId": null,
+      "isScratch": false
+    },
+    "launch": {
+      "kind": "thread",
+      "thread": {
+        "environmentId": "host",
+        "threadId": "thread",
+        "projectId": "project",
+        "worktreePath": "/worktree",
+        "providerInstanceId": "codex"
+      },
+      "project": {
+        "environmentId": "host",
+        "projectId": "project",
+        "workspaceRoot": "/registered"
+      },
+      "choices": [],
+      "inventoryTarget": {
+        "kind": "thread",
+        "threadId": "thread"
+      },
+      "cwd": "/worktree",
+      "checkout": "worktree",
+      "instanceId": "codex"
+    },
+    "tab": "thread",
+    "visible": true,
+    "query": "",
+    "detailStatus": "stale",
+    "detail": {
+      "kind": "inventory",
+      "row": {
+        "id": "[\"inventory\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]",
+        "ref": {
+          "kind": "inventory",
+          "environmentId": "host",
+          "target": {
+            "kind": "thread",
+            "threadId": "thread"
+          },
+          "snapshotId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "copyId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "name": "Review",
+        "description": null,
+        "badges": ["workspace"],
+        "chips": []
+      },
+      "content": "# Review\n",
+      "truncated": false,
+      "binding": {
+        "instanceId": "codex",
+        "skillName": "review",
+        "cwd": "/example/task",
+        "fileId": "file-fixture",
+        "revision": "revision-fixture",
+        "canEdit": true,
+        "canDelete": true
+      },
+      "validUtf8": true,
+      "observations": [
+        {
+          "instanceId": "codex",
+          "driver": "codex",
+          "nativeName": "review",
+          "pinKey": "review",
+          "enabled": true,
+          "observationKind": "native",
+          "provenance": "workspace",
+          "deliveryChannels": ["native"],
+          "listingOrder": 0,
+          "resolution": "winner"
+        }
+      ],
+      "status": "found"
+    },
+    "busy": false,
+    "packageTools": false,
+    "window": 0,
+    "localPackageFilter": null,
+    "teamScopes": [],
+    "sources": [
+      {
+        "id": "inventory",
+        "status": "ready",
+        "label": "inventory",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "local",
+        "status": "loading",
+        "label": "local",
+        "hasMore": false,
+        "stale": false
+      },
+      {
+        "id": "private",
+        "status": "unavailable",
+        "label": "private",
+        "hasMore": false,
+        "stale": false
+      }
+    ],
+    "sourceProgress": {
+      "inventory": {
+        "mode": "skills",
+        "reason": "held",
+        "inventory": {
+          "coverage": "held",
+          "checkout": "worktree",
+          "instances": [
+            {
+              "instanceId": "codex",
+              "driver": "codex",
+              "status": "held"
+            }
+          ],
+          "instancesTruncated": false
+        }
+      },
+      "local": {
+        "mode": "skills",
+        "reason": null
+      },
+      "private": {
+        "mode": "skills",
+        "reason": null
+      }
+    },
+    "teams": [],
+    "teamsStatus": "idle",
+    "rows": [],
+    "paused": false,
+    "locked": false,
+    "pins": {
+      "source": "none",
+      "configured": [],
+      "effective": []
+    },
+    "permissions": {
+      "listSkillInventory": false,
+      "readSkillInventoryFile": false,
+      "readActivePromptSkill": false,
+      "writeActivePromptSkill": false,
+      "deleteActivePromptSkill": false,
+      "createActivePromptSkill": false,
+      "setActivePrompts": false,
+      "updateSettings": false,
+      "getProjectHarnessPins": false,
+      "setProjectHarnessPins": false,
+      "readThreadInstructions": false,
+      "listLibrarySkillSummaries": false,
+      "list": false,
+      "readRevision": false,
+      "inspect": false,
+      "import": false,
+      "getSelection": false,
+      "previewSelection": false,
+      "commitSelection": false,
+      "previewExport": false,
+      "exportRevision": false,
+      "importRevision": false,
+      "previewTransfer": false,
+      "transfer": false,
+      "inspectSource": false,
+      "importSource": false,
+      "inspectCheckout": false,
+      "writeCheckoutLock": false,
+      "saveFile": false,
+      "deleteFile": false,
+      "writeLock": false,
+      "confirmPull": false,
+      "confirmPublish": false
+    }
   }
 }

@@ -30,6 +30,7 @@ import type {
   ConnectSkillsScopeRef,
   ConnectSkillsObservation,
 } from "./connectRegistry.ts";
+import { reuseUnchanged } from "./serverConfigProjection.ts";
 
 type Row = {
   readonly view: SkillsRowView;
@@ -95,7 +96,7 @@ export function createSkillsSources(
   read: () => SkillsView,
   auth: SkillsAuthority,
   changed: () => void,
-  invalidate: (id?: SkillsSourceId) => void,
+  invalidate: (id?: SkillsSourceId, evicted?: boolean) => void,
 ) {
   const lanes = new Map<SkillsSourceId, Lane>();
   const proofs = new Map<
@@ -244,14 +245,16 @@ export function createSkillsSources(
   }
 
   function sync() {
+    if (!read().visible) return;
     const snapshot = store!.getSnapshot();
     const previous = shared;
     shared = snapshot;
     const accountChanged = previous && snapshot.account !== previous.account;
+    const resetDemand = accountChanged && teams.length > 0;
     if (accountChanged) {
       teams = [];
       proofs.clear();
-      invalidate();
+      invalidate(undefined, true);
       const jobs = [...lanes].filter(([id, l]) => (id === "local" || id === "inventory") && l.job);
       for (const [id] of jobs) start(id as "local" | "inventory");
     }
@@ -261,6 +264,11 @@ export function createSkillsSources(
     for (const id of active as ConnectRegistryScope[]) {
       const before = previous?.spaces.find((s) => s.ref.scope === id);
       const s = space(id);
+      if (
+        before &&
+        (before.ref !== s?.ref || (s?.status === "denied" && before.status !== "denied"))
+      )
+        invalidate(id, true);
       if (!lanes.has(id) || before?.ref !== s?.ref || before?.first !== s?.first) {
         drop(id);
         for (const [key, proof] of proofs)
@@ -278,7 +286,7 @@ export function createSkillsSources(
         if (ready(before)) invalidate(id);
       }
     }
-    if (accountChanged) observation?.setDemand({ visible: true, scopes: ["private"] });
+    if (resetDemand) observation?.setDemand({ visible: true, scopes: ["private"] });
     changed();
     pump();
   }
@@ -505,6 +513,7 @@ export function createSkillsSources(
   function pump() {
     const all = [...lanes];
     if (
+      !read().visible ||
       viewport() ||
       pages >= 4 ||
       all.some(([, l]) => l.job) ||
@@ -552,6 +561,7 @@ export function createSkillsSources(
     changed();
   }
   function retry(id: SkillsSourceId) {
+    if (!read().visible) return;
     if (id === "local" || id === "inventory") start(id, id === "inventory");
     else {
       const s = space(id);
@@ -576,6 +586,8 @@ export function createSkillsSources(
 
   let cached: ReadonlyMap<string, Row> = new Map();
   const overflowed = new Set<SkillsSourceId>();
+  const actionRow = (ref: ConnectSkillsActionRef) =>
+    [...cached.values()].find((r) => r.view.chips.some((c) => c.ref === ref));
   const query = () => read().query.trim().toLowerCase();
   function rows() {
     overflowed.clear();
@@ -626,9 +638,29 @@ export function createSkillsSources(
     more,
     reset,
     row: (ref: SkillsRowRef) => [...cached.values()].find((r) => r.view.ref === ref),
-    live: (ref: ConnectSkillsActionRef) =>
-      exact(ref.source) &&
-      [...cached.values()].some((r) => r.view.chips.some((c) => c.ref === ref)),
+    actionRow,
+    live: (ref: ConnectSkillsActionRef) => exact(ref.source) && Boolean(actionRow(ref)),
+    rebound(row: SkillsRowView) {
+      return row.ref.kind === "local"
+        ? [...cached.values()].find((r) => reuseUnchanged(row.ref, r.view.ref) === row.ref)
+        : cached.get(row.id);
+    },
+    settled(ids: readonly SkillsSourceId[]) {
+      return (
+        observation &&
+        ids.every((id) => {
+          const l = lanes.get(id);
+          const status = space(id)?.status;
+          return (
+            l &&
+            !l.job &&
+            status !== "loading" &&
+            status !== "idle" &&
+            ((id !== "inventory" && id !== "local") || !auth.value().waiting)
+          );
+        })
+      );
+    },
     get store() {
       return store;
     },
@@ -642,17 +674,28 @@ export function createSkillsSources(
     },
     open(nextStore: ConnectSkillsStore) {
       store = nextStore;
-      shared = undefined;
-      subscription = store.subscribe(sync);
-      observation = store.observeSkillSummaries({ visible: true, scopes: ["private", ...teams] });
+      if (shared && shared.account !== store.getSnapshot().account) teams = [];
+      const stop = (subscription = store.subscribe(sync));
+      const observed = store.observeSkillSummaries({
+        visible: true,
+        scopes: ["private", ...teams],
+      });
+      if (stop !== subscription) {
+        observed.dispose();
+        return;
+      }
+      observation = observed;
       sync();
     },
-    close() {
+    close(keep = false) {
       subscription?.();
+      subscription = undefined;
       observation?.dispose();
       observation = undefined;
-      shared = undefined;
-      teams = [];
+      if (!keep) {
+        store = shared = undefined;
+        teams = [];
+      }
       reset();
     },
     setTeams(scopes: readonly ConnectRegistryScope[]) {

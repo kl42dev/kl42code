@@ -229,6 +229,8 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
   readonly detail: SkillsDetail | null;
   readonly busy: boolean;
   readonly visible: boolean;
+  readonly suspended?: true;
+  readonly detailStatus?: "checking" | "stale";
   readonly query: string;
   readonly window: number;
   readonly localPackageFilter: LibraryPackageId | null;
@@ -247,6 +249,7 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
 
 export interface SkillsManagerAdapter extends SkillsShellAdapter {
   readonly getSnapshot: () => SkillsManagerSnapshot;
+  setSuspended(suspended: boolean): void;
   setContext(context: SkillsLaunchContext): void;
   selectProject(projectId: ProjectId): void;
   backToFirstResults(): void;
@@ -358,11 +361,22 @@ function sameArray<T>(a: readonly T[], b: readonly T[]) {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
+function sameTarget(a: SkillsResolvedLaunch, b: SkillsResolvedLaunch) {
+  return (
+    a.kind === b.kind &&
+    a.cwd === b.cwd &&
+    a.instanceId === b.instanceId &&
+    a.project?.projectId === b.project?.projectId &&
+    a.project?.workspaceRoot === b.project?.workspaceRoot
+  );
+}
+
 export interface SkillsView {
   readonly context: SkillsLaunchContext;
   readonly launch: SkillsResolvedLaunch;
   readonly tab: SkillsTab;
   readonly visible: boolean;
+  readonly suspended?: true;
   readonly query: string;
 }
 
@@ -377,16 +391,30 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
   };
   let disposed = false;
   let unwatch: (() => void) | undefined;
+  let retained: {
+    key: object;
+    launch: SkillsResolvedLaunch;
+    state: "checking" | "reading" | "missing" | "stale" | "current";
+  } | null = null;
   let snapshot: SkillsManagerSnapshot;
   const listeners = new Set<() => void>();
   const read = () => view;
+  const kept = () => (retained?.key === actions.panelKey ? retained : null);
+  const canAct = () => {
+    const panel = kept();
+    return view.visible && (!panel || panel.state === "current");
+  };
   const authority = createSkillsAuthority(
     input,
     () => ({ id: view.context.environmentId, launch: view.launch, visible: view.visible }),
     update,
   );
-  const sources = createSkillsSources(read, authority, update, (id) => actions.close(id));
-  const actions = createSkillsActions(read, authority, sources, update);
+  const sources = createSkillsSources(read, authority, update, (id, evicted) => {
+    const panel = kept();
+    if (evicted || !panel) actions.close(id);
+    else if (panel.state === "current" && actions.owns(id)) panel.state = "checking";
+  });
+  const actions = createSkillsActions(read, authority, sources, update, canAct);
   const selectedDriver = () => {
     const { launch, context } = view;
     return (
@@ -395,9 +423,34 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     );
   };
   function update() {
-    const { detail, busy, packageTools, actionPermissions } = actions.snapshot();
     const previous = snapshot;
     const rendered = sources.rows();
+    retained = kept();
+    if (view.visible && (retained?.state === "checking" || retained?.state === "missing")) {
+      const pending = retained;
+      const previousState = pending.state;
+      pending.state = "reading";
+      const result = actions.revalidate();
+      const finish = (state: "current" | "checking" | "stale") => {
+        if (kept() !== pending) return;
+        pending.state = state;
+        update();
+      };
+      if (result === "missing") pending.state = result;
+      else if (result) void result.then(finish, () => finish("stale"));
+      else pending.state = previousState;
+    }
+    const { detail, busy, packageTools, actionPermissions } = actions.snapshot();
+    const frozen = view.suspended && previous?.context === view.context ? previous : undefined;
+    const stage = retained?.state;
+    const detailStatus =
+      !stage || stage === "current"
+        ? undefined
+        : frozen
+          ? frozen.detailStatus
+          : stage === "stale" || stage === "missing"
+            ? "stale"
+            : "checking";
     const { launch, tab } = view;
     const pins = view.visible
       ? resolveSkillsPins(
@@ -409,21 +462,24 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       : resolveSkillsPins(undefined, null, undefined);
     const next: SkillsManagerSnapshot = {
       ...view,
+      ...(detailStatus && { detailStatus }),
       detail: detail?.kind === "pins" ? reuseUnchanged(previous?.detail, detail) : detail,
       busy,
       packageTools,
       ...reuseUnchanged(previous, sources.snapshot()),
       rows: previous && sameArray(previous.rows, rendered) ? previous.rows : rendered,
-      paused: view.visible && authority.paused(),
-      locked: view.visible && authority.locked(),
-      pins: reuseUnchanged(previous?.pins, pins),
+      paused: frozen?.paused ?? (view.visible && authority.paused()),
+      locked: frozen?.locked ?? (view.visible && authority.locked()),
+      pins: frozen?.pins ?? reuseUnchanged(previous?.pins, pins),
       permissions: reuseUnchanged(previous?.permissions, {
-        ...authority.permissions(),
+        ...authority.permissions(canAct()),
         ...actionPermissions,
       }),
     };
     if (
       previous &&
+      previous.detailStatus === next.detailStatus &&
+      previous.suspended === next.suspended &&
       (Object.keys(next) as (keyof SkillsManagerSnapshot)[]).every(
         (key) => previous[key] === next[key],
       )
@@ -447,17 +503,15 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       const changed =
         !previous ||
         !sameAuthorization(previous.environment.authorization, next.environment.authorization) ||
-        before.kind !== launch.kind ||
-        before.cwd !== launch.cwd ||
-        before.project?.projectId !== launch.project?.projectId ||
-        before.project?.workspaceRoot !== launch.project?.workspaceRoot ||
-        before.instanceId !== launch.instanceId;
+        !sameTarget(before, launch);
       view = { ...view, launch: reuseUnchanged(before, launch) };
       const providersChanged =
         previous?.environment.config?.providers !== next.environment.config?.providers;
       previous = next;
       if (changed) {
-        actions.close();
+        const keptLaunch = kept()?.launch;
+        if (!keptLaunch || (launch.inventoryTarget && !sameTarget(keptLaunch, launch)))
+          actions.close();
         sources.start();
       } else if (providersChanged && sources.snapshot().sourceProgress.inventory?.mode === "held")
         sources.start("inventory");
@@ -466,22 +520,35 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     unwatch = registry.subscribe(values, sync);
     sync();
   }
-  function setVisible(visible: boolean) {
-    if (disposed || visible === view.visible) return;
-    view = { ...view, visible };
+  function setSurface(surface: "visible" | "suspended" | "hidden") {
+    const { suspended, ...before } = view;
+    const visible = surface === "visible";
+    const suspending = surface === "suspended";
+    if (disposed || (suspending ? !before.visible : !suspended && visible === before.visible))
+      return;
+    view = { ...before, visible, ...(suspending && { suspended: true }) };
     if (visible) {
       authority.watchDestinations();
       bind();
-      sources.open(input.connect(actions.portable));
+      if (view.visible) sources.open(input.connect(actions.portable));
     } else {
+      if (suspending) {
+        const key = actions.panelKey;
+        retained = key ? { key, launch: view.launch, state: "checking" } : null;
+        actions.pause(snapshot.detail);
+      } else {
+        retained = null;
+        actions.close();
+        view = { ...view, launch: resolveSkillsLaunch(view.context, { projects: [] }) };
+      }
       unwatch?.();
+      unwatch = undefined;
       authority.clear();
-      actions.close();
-      sources.close();
-      view = { ...view, launch: resolveSkillsLaunch(view.context, { projects: [] }) };
+      sources.close(suspending);
     }
     update();
   }
+  const setVisible = (visible: boolean) => setSurface(visible ? "visible" : "hidden");
   function setContext(context: SkillsLaunchContext) {
     if (disposed || reuseUnchanged(view.context, context) === view.context) return;
     view = {
@@ -506,13 +573,16 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     },
     getSnapshot: () => snapshot,
     setVisible,
+    setSuspended(suspended) {
+      if (suspended || view.suspended) setSurface(suspended ? "suspended" : "visible");
+    },
     setContext,
     selectProject(id) {
       if (view.visible && view.launch.choices.some((p) => p.projectId === id))
         setContext({ ...view.context, draftProjectId: id, requestedTab: view.tab });
     },
     setTab(tab) {
-      if (disposed || tab === view.tab) return;
+      if (disposed || view.suspended || tab === view.tab) return;
       const restart = (tab === "environment") !== (view.tab === "environment");
       view = { ...view, tab };
       actions.reset(false);
@@ -520,17 +590,17 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       update();
     },
     setQuery(query) {
-      if (!disposed && query !== view.query) {
+      if (!disposed && !view.suspended && query !== view.query) {
         view = { ...view, query };
         actions.close();
         update();
       }
     },
     setTeamScopes(scopes) {
-      if (!disposed) sources.setTeams(scopes);
+      if (!disposed && !view.suspended) sources.setTeams(scopes);
     },
     setLocalPackageFilter(id) {
-      if (!disposed) sources.setFilter(id);
+      if (!disposed && !view.suspended) sources.setFilter(id);
     },
     refresh() {
       if (view.visible) {
@@ -554,7 +624,9 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       if (sources.live(ref)) sources.more(ref.source.scope, ref);
     },
     compareHead: sources.compare,
-    retryTeams: sources.retryTeams,
+    retryTeams() {
+      if (view.visible) sources.retryTeams();
+    },
     dispose() {
       setVisible(false);
       disposed = true;

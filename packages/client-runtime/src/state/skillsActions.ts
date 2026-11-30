@@ -16,18 +16,22 @@ import type {
   SkillsDetail,
   SkillsManagerAdapter,
   SkillsResult,
+  SkillsRowView,
   SkillsSourceId,
   SkillsView,
 } from "./skillsManager.ts";
 import type { ConnectSkillsResult } from "./connectRegistry.ts";
 import { checkoutLockAction } from "./libraryCheckout.ts";
 import { canCommitLibrarySelection } from "./libraryWorkflow.ts";
+import { reuseUnchanged } from "./serverConfigProjection.ts";
 
 type Detail<K> = Extract<SkillsDetail, { kind: K }>;
 type Panel = {
   owners: readonly SkillsSourceId[];
   controller: AbortController;
   detail: SkillsDetail;
+  row: SkillsRowView | undefined;
+  consumed?: true;
   stop?: () => void;
 };
 const denied = { ok: false, error: "denied" } as const;
@@ -54,32 +58,41 @@ export function createSkillsActions(
   auth: SkillsAuthority,
   sources: SkillsSources,
   changed: () => void,
+  canAct: () => boolean,
 ) {
   let panel: Panel | null = null;
   let active: Panel | null = null;
   let standalone: AbortController | undefined;
+  let write: AbortController | undefined;
   let busy = false;
   let packageTools = read().context.packageTools === true;
   const detail = () => panel?.detail ?? null;
   function close(id?: SkillsSourceId) {
     if (id === undefined) standalone?.abort();
     const p = panel;
-    if (!p || (id !== undefined && !p.owners.includes(id))) return;
+    if (id !== undefined && !p?.owners.includes(id)) return;
+    write?.abort();
+    if (!p) return;
     panel = null;
     p.controller.abort();
     p.stop?.();
     if (p !== active && (p.detail.kind === "pull" || p.detail.kind === "publish"))
       sources.store?.cancelReview(p.detail.review.reviewId);
   }
-  function begin(owners: Panel["owners"], value: SkillsDetail = { kind: "loading" }) {
+  function begin(
+    owners: Panel["owners"],
+    value: SkillsDetail = { kind: "loading" },
+    row?: SkillsRowView,
+  ) {
     close();
-    return (panel = { owners, controller: new AbortController(), detail: value });
+    return (panel = { owners, controller: new AbortController(), detail: value, row });
   }
   async function open(
     owners: Panel["owners"],
+    row: SkillsRowView | undefined,
     load: (signal: AbortSignal, panel: Panel) => Promise<SkillsDetail>,
   ): Promise<SkillsResult> {
-    const p = begin(owners);
+    const p = begin(owners, undefined, row);
     const signal = p.controller.signal;
     const reply = load(signal, p).then(
       (value) => {
@@ -110,22 +123,23 @@ export function createSkillsActions(
     });
   }
   async function run<A>(
-    execute: (signal: AbortSignal) => Promise<A>,
-    detached = false,
+    mode: "write" | "read" | "relay",
+    execute: (signal: AbortSignal, receipt: AbortSignal) => Promise<A>,
   ): Promise<SkillsResult<A>> {
-    if (!read().visible || busy) return denied;
+    if (!canAct() || busy) return denied;
     const owner = panel;
     busy = true;
-    active = detached ? owner : null;
-    const signal = detached
-      ? new AbortController().signal
-      : (owner?.controller ?? (standalone = new AbortController())).signal;
+    active = mode === "relay" ? owner : null;
+    const signal = (owner?.controller ?? (standalone = new AbortController())).signal;
+    const receipt = mode === "write" ? (write = new AbortController()).signal : signal;
     changed();
     try {
-      return { ok: true, value: await execute(signal) };
+      if (signal.aborted || !canAct()) return stale;
+      return { ok: true, value: await execute(signal, receipt) };
     } catch (error) {
-      return signal.aborted ? stale : { ok: false, error: failure(error) };
+      return receipt.aborted && mode !== "relay" ? stale : { ok: false, error: failure(error) };
     } finally {
+      write = undefined;
       busy = false;
       active = null;
       standalone = undefined;
@@ -152,6 +166,7 @@ export function createSkillsActions(
     names: readonly string[] | null,
     signal: AbortSignal,
     { projectId, threadId }: ReturnType<typeof pinTarget>,
+    receipt: AbortSignal,
   ) {
     if (signal.aborted) throw stale;
     const baseline = scopePins(p.scope);
@@ -161,14 +176,14 @@ export function createSkillsActions(
     switch (p.scope) {
       case "thread":
         if (!threadId) throw denied;
-        await auth.call("setActivePrompts", { threadId, skillNames: names }, signal);
+        await auth.call("setActivePrompts", { threadId, skillNames: names }, receipt);
         return;
       case "environment":
         if (auth.locked()) throw { reason: "policy-locked" };
         await auth.call(
           "updateSettings",
           { patch: { defaultActivePromptSkills: names ?? [] } },
-          signal,
+          receipt,
         );
         return;
       case "project": {
@@ -189,7 +204,7 @@ export function createSkillsActions(
               },
             },
           },
-          signal,
+          receipt,
         );
         return;
       }
@@ -200,9 +215,10 @@ export function createSkillsActions(
         const result = await auth.call(
           "setProjectHarnessPins",
           { projectId, driver: p.driver, skillNames: names, expectedOverride: stored },
-          signal,
+          receipt,
         );
-        if (panel?.detail === p) panel.detail = { ...p, stored: result.configuredOverride };
+        if (!signal.aborted && panel?.detail === p)
+          panel.detail = { ...p, stored: result.configuredOverride };
       }
     }
   }
@@ -235,7 +251,7 @@ export function createSkillsActions(
     )
       return denied;
     const { source, packageId } = value.target;
-    return run(async (signal) => {
+    return run("read", async (signal) => {
       const result = await store.openPackage(source, packageId, value.nextCursor ?? undefined);
       if (signal.aborted) throw stale;
       if (!result.ok) {
@@ -266,11 +282,14 @@ export function createSkillsActions(
     id: SkillsView["context"]["environmentId"],
     owners: Panel["owners"],
     name: "importRevision" | "previewExport",
+    row: SkillsRowView | undefined,
     load: () => Promise<Detail<"pull" | "publish">>,
   ) {
-    if (!read().visible || busy) return Promise.resolve(denied);
-    return open(owners, async (signal, p) => {
+    if (!canAct() || busy) return Promise.resolve(denied);
+    const store = sources.store;
+    return open(owners, row, async (signal, p) => {
       if (!(await auth.awaitDestination(name, id, signal))) throw denied;
+      if (signal.aborted) throw stale;
       const before = auth.value(id).authorization;
       p.stop = auth.observe(id, ({ authorization }) => {
         if (
@@ -282,7 +301,7 @@ export function createSkillsActions(
         }
       });
       const value = await load();
-      if (signal.aborted) sources.store?.cancelReview(value.review.reviewId);
+      if (signal.aborted) store?.cancelReview(value.review.reviewId);
       return value;
     });
   }
@@ -312,6 +331,149 @@ export function createSkillsActions(
       afterDriver = view.nextDriver;
     }
   }
+  async function readInventory(
+    row: NonNullable<ReturnType<SkillsSources["row"]>>,
+    signal: AbortSignal,
+  ): Promise<Detail<"inventory">> {
+    const ref = row.view.ref;
+    if (ref.kind !== "inventory") throw stale;
+    const item = row.inventory;
+    const base = {
+      kind: "inventory",
+      row: row.view,
+      content: null,
+      truncated: false,
+      binding: null,
+      validUtf8: null,
+      observations: item?.observations ?? [],
+    } as const;
+    if (row.legacy && auth.allows("readActivePromptSkill", row.legacy.input)) {
+      const value = await auth.call("readActivePromptSkill", row.legacy.input, signal);
+      const found =
+        value.found &&
+        value.filePath &&
+        activePromptCopyMatchesFilePath(row.legacy.copy, value.filePath);
+      const binding =
+        found &&
+        !value.truncated &&
+        !value.managed &&
+        !row.legacy.copy.managed &&
+        value.fileId &&
+        value.revision
+          ? {
+              ...row.legacy.input,
+              fileId: value.fileId,
+              revision: value.revision,
+              canEdit: value.editable,
+              canDelete: value.deletable,
+            }
+          : null;
+      return {
+        ...base,
+        status: found ? "found" : (value.unavailableReason ?? "missing"),
+        content: found ? value.rawContent : null,
+        truncated: value.truncated,
+        binding,
+      };
+    }
+    if (
+      item?.kind !== "file" ||
+      item.identityMode !== "canonical" ||
+      item.state !== "active" ||
+      !auth.allows("readSkillInventoryFile", ref)
+    )
+      return { ...base, status: item?.kind === "virtual" ? "virtual" : "held" };
+    const { target, snapshotId, copyId } = ref;
+    const value = await auth.call("readSkillInventoryFile", { target, snapshotId, copyId }, signal);
+    if (value.copyId !== copyId) throw stale;
+    if (value.status !== "found") return { ...base, status: value.status };
+    const page = sources.snapshot().sourceProgress.inventory?.inventory;
+    const binding =
+      !item.protected &&
+      page &&
+      page.checkout !== "worktree-missing" &&
+      page.checkout !== "held" &&
+      page.coverage !== "partial-pending" &&
+      page.coverage !== "partial-no-fs-read" &&
+      value.validUtf8 &&
+      !value.truncated
+        ? (value.s0EditContext ?? null)
+        : null;
+    return {
+      ...base,
+      status: "found",
+      content: value.content,
+      truncated: value.truncated,
+      binding,
+      validUtf8: value.validUtf8,
+    };
+  }
+  async function revalidatePanel(
+    p: Panel,
+    row: ReturnType<SkillsSources["row"]>,
+  ): Promise<"current" | "stale" | "checking"> {
+    const previous = p.detail;
+    if (p.consumed) return "stale";
+    if (
+      p.owners.some((id) => id === "inventory" || id === "local") &&
+      !read().launch.inventoryTarget
+    )
+      return "stale";
+    if (
+      row?.view.ref.kind === "inventory" &&
+      (previous.kind === "inventory" || previous.kind === "loading")
+    ) {
+      const signal = p.controller.signal;
+      const current = await readInventory(row, signal);
+      if (signal.aborted || sources.rebound(row.view) !== row) return "checking";
+      if (
+        previous.kind === "inventory" &&
+        (previous.status !== current.status ||
+          previous.content !== current.content ||
+          previous.truncated !== current.truncated ||
+          reuseUnchanged(previous.binding, current.binding) !== previous.binding)
+      )
+        return "stale";
+      p.detail = previous.kind === "inventory" ? { ...previous, row: current.row } : current;
+      return "current";
+    }
+    switch (previous.kind) {
+      case "loading":
+      case "error":
+      case "inventory":
+        return "stale";
+      case "connect": {
+        if (!row) return "stale";
+        const action =
+          previous.action &&
+          row.view.chips.find((chip) => chip.ref.source === previous.action?.source)?.ref;
+        if (previous.action && (!action || !sources.exact(action.source))) return "stale";
+        p.detail = { ...previous, row: row.view, action: action ?? null };
+        break;
+      }
+      case "local":
+        if (row?.view.ref.kind !== "local") return "stale";
+        p.detail = { ...previous, ref: row.view.ref };
+        break;
+      case "package":
+        if (previous.target.kind === "connect")
+          return sources.exact(previous.target.source) ? "current" : "stale";
+        if (row?.view.ref.kind === "local")
+          p.detail = { ...previous, target: { kind: "local", ref: row.view.ref } };
+        break;
+      case "pull":
+        return sources.exact(previous.review.ref.source) ? "current" : "stale";
+      case "publish":
+        return sources.exact(previous.review.destination) ? "current" : "stale";
+    }
+    return "current";
+  }
+  function refreshWrittenFile(value: SkillsDetail, result: SkillsResult<unknown>) {
+    if (canAct() && panel?.detail === value && (result.ok || result.error === "conflict")) {
+      close("inventory");
+      sources.retry("inventory");
+    }
+  }
   const methods = {
     openDetail(ref, source) {
       if (!read().visible) return;
@@ -324,10 +486,10 @@ export function createSkillsActions(
         const owners = row.package
           ? [row.package.source.scope]
           : row.view.chips.map((c) => c.ref.source.scope);
-        begin(owners, { kind: "connect", row: row.view, action: picked?.ref ?? null });
+        begin(owners, { kind: "connect", row: row.view, action: picked?.ref ?? null }, row.view);
         changed();
       } else if (ref.kind === "local")
-        void open(["local"], async (signal) => {
+        void open(["local"], row.view, async (signal) => {
           const { launch } = read();
           const revision = await auth.call("readRevision", revisionInput(ref), signal);
           if (
@@ -345,87 +507,12 @@ export function createSkillsActions(
           return { kind: "local", ref, revision, selection, checkout };
         });
       else
-        void open(["inventory"], async (signal) => {
-          const item = row.inventory;
-          const base = {
-            kind: "inventory",
-            row: row.view,
-            content: null,
-            truncated: false,
-            binding: null,
-            validUtf8: null,
-            observations: item?.observations ?? [],
-          } as const;
-          if (row.legacy && auth.allows("readActivePromptSkill", row.legacy.input)) {
-            const value = await auth.call("readActivePromptSkill", row.legacy.input, signal);
-            const found =
-              value.found &&
-              value.filePath &&
-              activePromptCopyMatchesFilePath(row.legacy.copy, value.filePath);
-            const binding =
-              found &&
-              !value.truncated &&
-              !value.managed &&
-              !row.legacy.copy.managed &&
-              value.fileId &&
-              value.revision
-                ? {
-                    ...row.legacy.input,
-                    fileId: value.fileId,
-                    revision: value.revision,
-                    canEdit: value.editable,
-                    canDelete: value.deletable,
-                  }
-                : null;
-            return {
-              ...base,
-              status: found ? "found" : (value.unavailableReason ?? "missing"),
-              content: found ? value.rawContent : null,
-              truncated: value.truncated,
-              binding,
-            };
-          }
-          if (
-            item?.kind !== "file" ||
-            item.identityMode !== "canonical" ||
-            item.state !== "active" ||
-            !auth.allows("readSkillInventoryFile", ref)
-          )
-            return { ...base, status: item?.kind === "virtual" ? "virtual" : "held" };
-          const { target, snapshotId, copyId } = ref;
-          try {
-            const value = await auth.call(
-              "readSkillInventoryFile",
-              { target, snapshotId, copyId },
-              signal,
-            );
-            if (value.copyId !== copyId) throw stale;
-            if (value.status !== "found") return { ...base, status: value.status };
-            const page = sources.snapshot().sourceProgress.inventory?.inventory;
-            const binding =
-              !item.protected &&
-              page &&
-              page.checkout !== "worktree-missing" &&
-              page.checkout !== "held" &&
-              page.coverage !== "partial-pending" &&
-              page.coverage !== "partial-no-fs-read" &&
-              value.validUtf8 &&
-              !value.truncated
-                ? (value.s0EditContext ?? null)
-                : null;
-            return {
-              ...base,
-              status: "found",
-              content: value.content,
-              truncated: value.truncated,
-              binding,
-              validUtf8: value.validUtf8,
-            };
-          } catch (error) {
+        void open(["inventory"], row.view, (signal) =>
+          readInventory(row, signal).catch((error: unknown) => {
             if (!signal.aborted && invalidCursor(failure(error))) sources.retry("inventory");
             throw error;
-          }
-        });
+          }),
+        );
     },
     openPackageTools(ref, scope) {
       if (!read().visible) return;
@@ -443,16 +530,20 @@ export function createSkillsActions(
       )
         return;
       packageTools = true;
-      begin([remote?.source.scope ?? "local"], {
-        kind: "package",
-        target: remote
-          ? { kind: "connect", source: remote.source, packageId: remote.packageId }
-          : { kind: "local", ref: ref?.kind === "local" ? ref : null },
-        revisions: [],
-        actions: [],
-        nextCursor: null,
-        error: null,
-      });
+      begin(
+        [remote?.source.scope ?? "local"],
+        {
+          kind: "package",
+          target: remote
+            ? { kind: "connect", source: remote.source, packageId: remote.packageId }
+            : { kind: "local", ref: ref?.kind === "local" ? ref : null },
+          revisions: [],
+          actions: [],
+          nextCursor: null,
+          error: null,
+        },
+        row?.view,
+      );
       changed();
       if (remote?.packageId) void history(true);
     },
@@ -482,12 +573,12 @@ export function createSkillsActions(
         return Promise.resolve(done);
       }
       if (!projectId || !driver) return Promise.resolve(denied);
-      return open(["inventory"], (signal) => readDriver(projectId, driver, signal));
+      return open(["inventory"], undefined, (signal) => readDriver(projectId, driver, signal));
     },
     openInstructions() {
       const thread = read().launch.thread;
       if (!thread || !auth.allows("readThreadInstructions")) return Promise.resolve(denied);
-      return open(["inventory"], async (s) => ({
+      return open(["inventory"], undefined, async (s) => ({
         kind: "instructions",
         value: await auth.call("readThreadInstructions", { threadId: thread.threadId }, s),
       }));
@@ -499,7 +590,7 @@ export function createSkillsActions(
       const path = registered
         ? launch.project.workspaceRoot
         : (launch.cwd ?? launch.project.workspaceRoot);
-      return open(["local"], async (s) => ({
+      return open(["local"], undefined, async (s) => ({
         kind: "checkout",
         registered,
         path,
@@ -510,12 +601,12 @@ export function createSkillsActions(
       const p = detail();
       const target = pinTarget(read().launch);
       return p?.kind === "pins"
-        ? run((s) => writePins(p, names, s, target))
+        ? run("write", (s, receipt) => writePins(p, names, s, target, receipt))
         : Promise.resolve(denied);
     },
     async createSkill(input, pinOnCreate = false) {
       const { launch, tab, context } = read();
-      if (!read().visible) return denied;
+      if (!canAct()) return denied;
       const provider = auth
         .value()
         .config?.providers.find((p) => p.instanceId === input.instanceId);
@@ -535,8 +626,8 @@ export function createSkillsActions(
         return denied;
       const p = edited();
       const target = pinTarget(launch);
-      const result = await run(async (s) => {
-        const created = await auth.call("createActivePromptSkill", { ...input, cwd }, s);
+      const result = await run("write", async (s, receipt) => {
+        const created = await auth.call("createActivePromptSkill", { ...input, cwd }, receipt);
         const value = { name: created.name, discovered: created.discovered, pinned: false };
         if (!pinOnCreate || !created.discovered || !p || (p.driver && p.driver !== provider.driver))
           return value;
@@ -544,13 +635,13 @@ export function createSkillsActions(
         const before = p.stored ?? scopePins(p.scope).inherited;
         if (auth.paused() || before.includes(created.name)) return value;
         try {
-          await writePins(p, [...before, created.name], s, target);
+          await writePins(p, [...before, created.name], s, target, receipt);
           return { ...value, pinned: true };
         } catch (error) {
           return { ...value, pinError: failure(error) };
         }
       });
-      if (result.ok && read().visible && read().context === context) sources.retry("inventory");
+      if (result.ok && canAct() && read().context === context) sources.retry("inventory");
       return result;
     },
     async saveFile(content) {
@@ -563,20 +654,19 @@ export function createSkillsActions(
         fileId: expectedFileId,
         revision: expectedRevision,
       } = value.binding;
-      const result = await run(async (s) => {
+      const result = await run("write", async (_, receipt) => {
         await auth.call(
           "writeActivePromptSkill",
           { instanceId, cwd, skillName, expectedFileId, expectedRevision, content },
-          s,
+          receipt,
         );
       });
-      if (panel?.detail === value && (result.ok || result.error === "conflict"))
-        sources.retry("inventory");
+      refreshWrittenFile(value, result);
       return result;
     },
     async deleteFile(driver) {
       const value = detail();
-      if (value?.kind !== "inventory" || !value.binding?.canDelete) return denied;
+      if (!canAct() || value?.kind !== "inventory" || !value.binding?.canDelete) return denied;
       const {
         instanceId,
         cwd,
@@ -589,11 +679,11 @@ export function createSkillsActions(
       const target = pinTarget(launch);
       const hasCatalog =
         auth.value().authorization?.config.environment.capabilities.activePromptsCatalog === true;
-      const result = await run(async (s) => {
+      const result = await run("write", async (s, receipt) => {
         const removed = await auth.call(
           "deleteActivePromptSkill",
           { instanceId, cwd, skillName, expectedFileId, expectedRevision },
-          s,
+          receipt,
         );
         if (removed.deleted && unpinsAfterActivePromptDelete(hasCatalog, removed)) {
           if (s.aborted || read().context !== context) return { ...removed, pinError: "stale" };
@@ -605,6 +695,7 @@ export function createSkillsActions(
                 pins.stored.filter((name) => name !== skillName),
                 s,
                 target,
+                receipt,
               );
           } catch (error) {
             return { ...removed, pinError: failure(error) };
@@ -612,8 +703,7 @@ export function createSkillsActions(
         }
         return removed;
       });
-      if (panel?.detail === value && (result.ok || result.error === "conflict"))
-        sources.retry("inventory");
+      refreshWrittenFile(value, result);
       return result;
     },
     previewSelection(entries) {
@@ -621,7 +711,7 @@ export function createSkillsActions(
       const value = p?.detail;
       if (!p || value?.kind !== "local" || !value.selection) return Promise.resolve(denied);
       const projectId = value.selection.projectId;
-      return run(async (s) => {
+      return run("read", async (s) => {
         const submitted = structuredClone(entries);
         const preview = await auth.call("previewSelection", { projectId, entries: submitted }, s);
         if (
@@ -644,7 +734,7 @@ export function createSkillsActions(
       )
         return Promise.resolve(denied);
       const { review, ...previous } = value;
-      return run(async (s) => {
+      return run("write", async (s, receipt) => {
         p.detail = previous;
         const selection = await auth.call(
           "commitSelection",
@@ -653,7 +743,7 @@ export function createSkillsActions(
             entries: review.entries,
             expectedGeneration: review.preview.baseGeneration,
           },
-          s,
+          receipt,
         );
         if (!s.aborted) p.detail = { ...previous, selection };
       });
@@ -674,45 +764,56 @@ export function createSkillsActions(
       )
         return Promise.resolve(denied);
       const { lockGeneration, selectionDigest } = value.pin;
-      return run(async (s) => {
-        p.detail = {
-          ...value,
-          pin: await auth.call(
-            "writeCheckoutLock",
-            {
-              projectId,
-              expectedGeneration: lockGeneration,
-              expectedSelectionDigest: selectionDigest,
-            },
-            s,
-          ),
-        };
+      return run("write", async (s, receipt) => {
+        const pin = await auth.call(
+          "writeCheckoutLock",
+          {
+            projectId,
+            expectedGeneration: lockGeneration,
+            expectedSelectionDigest: selectionDigest,
+          },
+          receipt,
+        );
+        if (!s.aborted) p.detail = { ...value, pin };
       });
     },
     previewPull(ref, destination) {
       const store = sources.store;
       return store && live(ref)
-        ? review(destination, [ref.source.scope], "importRevision", async () => ({
-            kind: "pull",
+        ? review(
             destination,
-            review: unwrap(await store.previewPull(ref)),
-          }))
+            [ref.source.scope],
+            "importRevision",
+            sources.actionRow(ref)?.view,
+            async () => ({
+              kind: "pull",
+              destination,
+              review: unwrap(await store.previewPull(ref)),
+            }),
+          )
         : Promise.resolve(denied);
     },
     previewPublish(ref, destination) {
       const store = sources.store;
-      return store && sources.row(ref) && sources.exact(destination)
-        ? review(ref.environmentId, ["local", destination.scope], "previewExport", async () => ({
-            kind: "publish",
-            review: unwrap(
-              await store.previewPublish(
-                destination,
-                ref.environmentId,
-                ref.packageId,
-                ref.revisionId,
+      const row = sources.row(ref);
+      return store && row && sources.exact(destination)
+        ? review(
+            ref.environmentId,
+            ["local", destination.scope],
+            "previewExport",
+            row.view,
+            async () => ({
+              kind: "publish",
+              review: unwrap(
+                await store.previewPublish(
+                  destination,
+                  ref.environmentId,
+                  ref.packageId,
+                  ref.revisionId,
+                ),
               ),
-            ),
-          }))
+            }),
+          )
         : Promise.resolve(denied);
     },
     confirmRelayReview() {
@@ -722,13 +823,16 @@ export function createSkillsActions(
       if (!store || (p?.kind !== "pull" && p?.kind !== "publish") || !confirmable(p))
         return Promise.resolve(denied);
       const context = read().context;
-      return run(async () => {
+      return run("relay", async () => {
         unwrap(
           p.kind === "pull"
             ? await store.confirmPull(p.review, p.destination)
             : await store.confirmPublish(p.review),
         );
-        if (owner === panel) close();
+        if (owner && owner === panel) {
+          if (canAct()) close();
+          else owner.consumed = true;
+        }
         if (
           p.kind === "pull" &&
           read().visible &&
@@ -736,17 +840,18 @@ export function createSkillsActions(
           context.environmentId === p.destination
         )
           sources.retry("local");
-      }, true);
+      });
     },
     removeRevision(ref) {
       const role = sources.exact(ref.source)?.role;
       return live(ref) && (role === "owner" || role === "admin")
-        ? run(async () => unwrap(await sources.store!.removeRevision(ref)), true)
+        ? run("relay", async () => unwrap(await sources.store!.removeRevision(ref)))
         : Promise.resolve(denied);
     },
     canUsePackageTools(name, input, destination) {
       const p = detail();
       return (
+        canAct() &&
         packageTools &&
         (p?.kind !== "package" || p.target.kind === "local") &&
         auth.canUsePackageTools(name, input, destination)
@@ -790,6 +895,29 @@ export function createSkillsActions(
   return {
     methods,
     close,
+    get panelKey(): object | null {
+      return panel;
+    },
+    owns(id?: SkillsSourceId) {
+      return id === undefined || panel?.owners.includes(id);
+    },
+    pause(rendered: SkillsDetail | null) {
+      standalone?.abort();
+      // The write receipt outlives the read and follow-up work tied to this view.
+      write = undefined;
+      const p = panel;
+      if (!p) return;
+      p.stop?.();
+      delete p.stop;
+      p.controller.abort();
+      p.controller = new AbortController();
+      if (rendered) p.detail = rendered;
+    },
+    revalidate() {
+      if (!panel || busy || !sources.settled(panel.owners)) return;
+      const row = panel.row && sources.rebound(panel.row);
+      return panel.row && !row ? ("missing" as const) : revalidatePanel(panel, row);
+    },
     reset(tools: boolean) {
       close();
       packageTools = tools;
@@ -799,12 +927,12 @@ export function createSkillsActions(
       return auth.allows(kind === "pull" ? "importRevision" : "exportRevision", undefined, id);
     },
     snapshot() {
-      const p = detail();
+      const p = canAct() ? detail() : null;
       return {
         detail:
           p?.kind === "pins" && p.scope !== "driver"
             ? { ...p, stored: scopePins(p.scope).stored }
-            : p,
+            : detail(),
         busy: busy || p?.kind === "loading",
         packageTools,
         actionPermissions: {

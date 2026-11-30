@@ -675,11 +675,16 @@ describe("Skills result windows and late replies", () => {
       const row = h.adapter.getSnapshot().rows[0]!;
       expect(row.chips).toHaveLength(2);
       const ref = row.chips.find((chip) => chip.ref.source.scope === team)!.ref;
+      const started = Promise.withResolvers<void>();
       const late = Promise.withResolvers<ConnectSkillsResult<ConnectSkillsPullReview>>();
       const cancelled = Promise.withResolvers<string>();
-      h.previewPull.mockReturnValue(late.promise);
+      h.previewPull.mockImplementation(() => {
+        started.resolve();
+        return late.promise;
+      });
       h.cancelReview.mockImplementation(cancelled.resolve);
       const pending = h.adapter.previewPull(ref, linked);
+      await started.promise;
       const reply: ConnectSkillsPullReview = {
         ref,
         reviewId: "late",
@@ -1227,6 +1232,475 @@ it("drops a late exact WS preview when the view is hidden", async () => {
   expect(h.names().filter((name) => name === "readSkillInventoryFile")).toHaveLength(1);
 });
 
+describe("Skills suspension", () => {
+  it.each(["before suspension", "while suspended", "after resume"] as const)(
+    "retains the file editor and makes no demand while suspended with a source reply %s",
+    async (order) => {
+      const entered = Promise.withResolvers<AbortSignal>();
+      const old = Promise.withResolvers<{ status: "ready"; items: []; nextCursor: null }>();
+      const empty = { status: "ready", items: [], nextCursor: null } as const;
+      const local = vi
+        .fn<Reply>()
+        .mockImplementationOnce(() =>
+          Effect.promise((signal) => {
+            entered.resolve(signal);
+            return old.promise;
+          }),
+        )
+        .mockImplementation(fake(empty));
+      const fresh = { ...first, snapshotId: "cccccccccccccccccccccccccccccccc" };
+      using h = setup({
+        replies: {
+          listSkillInventory: vi
+            .fn<Reply>()
+            .mockImplementationOnce(fake(first))
+            .mockImplementation(fake(fresh)),
+          listLibrarySkillSummaries: local,
+          readSkillInventoryFile: fake(inventory.found),
+        },
+      });
+      h.adapter.setSuspended(true);
+      expect(h.names()).toEqual([]);
+      expect(h.demand).not.toHaveBeenCalled();
+      h.open();
+      const signal = await entered.promise;
+      const listed = await h.when(({ rows }) => rows.length > 0);
+      h.adapter.openDetail(listed.rows[0]!.ref);
+      const { detail, permissions } = await h.when(({ detail }) => detail?.kind === "inventory");
+      expect(permissions.saveFile).toBe(true);
+
+      if (order === "before suspension") {
+        old.resolve({ status: "ready", items: [], nextCursor: null });
+        await h.when(({ sources }) => sources.find(({ id }) => id === "local")?.status === "ready");
+      }
+      h.adapter.setSuspended(true);
+      h.adapter.setSuspended(true);
+      expect(signal.aborted).toBe(order !== "before suspension");
+      expect(h.adapter.getSnapshot()).toMatchObject({ suspended: true, visible: false });
+      expect(h.adapter.getSnapshot().detail).toBe(detail);
+      if (order === "while suspended") {
+        old.resolve({ status: "ready", items: [], nextCursor: null });
+        await old.promise;
+      }
+      h.publishConnect({ account: null, spaces: [], teamsStatus: "idle", evictionGeneration: 0 });
+      h.adapter.refresh();
+      h.adapter.retry("inventory");
+      h.adapter.retryTeams();
+      h.adapter.loadMore("local");
+      h.adapter.backToFirstResults();
+      h.adapter.openDetail(listed.rows[0]!.ref);
+      await expect(h.adapter.saveFile("draft")).resolves.toEqual({ ok: false, error: "denied" });
+      expect(h.adapter.getSnapshot().detail).toBe(detail);
+      expect(h.names()).toEqual([
+        "listSkillInventory",
+        "listLibrarySkillSummaries",
+        "readSkillInventoryFile",
+      ]);
+      expect(h.demand).toHaveBeenCalledTimes(1);
+      expect(h.withdrawn).toHaveBeenCalledTimes(1);
+
+      h.adapter.setSuspended(false);
+      const resumed = await h.when(
+        ({ detailStatus, permissions }) => !detailStatus && permissions.saveFile,
+      );
+      if (order === "after resume") {
+        old.resolve({ status: "ready", items: [], nextCursor: null });
+        await old.promise;
+      }
+      expect(h.adapter.getSnapshot()).toBe(resumed);
+      expect(resumed.suspended).toBeUndefined();
+      expect(resumed.detail).toMatchObject({
+        kind: "inventory",
+        content: inventory.found.content,
+        row: { id: listed.rows[0]!.id, ref: { snapshotId: fresh.snapshotId } },
+      });
+      expect(h.names()).toEqual([
+        "listSkillInventory",
+        "listLibrarySkillSummaries",
+        "readSkillInventoryFile",
+        "listSkillInventory",
+        "listLibrarySkillSummaries",
+        "readSkillInventoryFile",
+      ]);
+      expect(h.demand.mock.calls).toEqual([
+        [{ visible: true, scopes: ["private"] }],
+        [{ visible: true, scopes: ["private"] }],
+      ]);
+      h.close();
+      expect(h.adapter.getSnapshot()).toMatchObject({ visible: false, detail: null, rows: [] });
+      expect(h.withdrawn).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("keeps the original preview stale when its file is replaced at the same path", async () => {
+    const entered = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<typeof inventory.found>();
+    using h = setup({
+      replies: {
+        readSkillInventoryFile: vi
+          .fn<Reply>()
+          .mockImplementationOnce(fake(inventory.found))
+          .mockImplementationOnce(() =>
+            Effect.promise(() => {
+              entered.resolve();
+              return reply.promise;
+            }),
+          ),
+      },
+    });
+    const { adapter } = h;
+    h.open();
+    adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+    const { detail } = await h.when(({ detail }) => detail?.kind === "inventory");
+    adapter.setSuspended(true);
+    adapter.setSuspended(false);
+    await entered.promise;
+    expect(adapter.getSnapshot()).toMatchObject({
+      detailStatus: "checking",
+      permissions: { saveFile: false },
+    });
+    reply.resolve({
+      ...inventory.found,
+      s0EditContext: { ...inventory.found.s0EditContext, fileId: "replacement-file" },
+    });
+    const stale = await h.when(({ detailStatus }) => detailStatus === "stale");
+    expect(stale.detail).toBe(detail);
+    expect(stale.permissions.saveFile).toBe(false);
+    expect(stale.permissions.deleteFile).toBe(false);
+    await expect(adapter.saveFile("draft")).resolves.toEqual({ ok: false, error: "denied" });
+    expect(h.names()).not.toContain("writeActivePromptSkill");
+    adapter.setSuspended(true);
+    h.close();
+    expect(adapter.getSnapshot()).toMatchObject({ visible: false, detail: null, rows: [] });
+    expect(adapter.getSnapshot().detailStatus).toBeUndefined();
+  });
+
+  it("resumes the same Relay review and checks the destination grant again", async () => {
+    const personal = space("private");
+    using h = setup({
+      connect: { account, teamsStatus: "ready", spaces: [personal], evictionGeneration: 0 },
+    });
+    const { adapter } = h;
+    adapter.setTab("connect");
+    h.open();
+    const ref = adapter.getSnapshot().rows[0]!.chips[0]!.ref;
+    const review: ConnectSkillsPullReview = {
+      ref,
+      reviewId: "resume-review",
+      files: [],
+      totalBytes: 0,
+      summary: {
+        packageId,
+        revisionId,
+        name: "Review",
+        version: null,
+        publishedAt: head().publishedAt,
+        sourceEnvironmentId: null,
+        fileCount: 0,
+        totalBytes: 0,
+      },
+    };
+    h.previewPull.mockResolvedValue({ ok: true, value: review });
+    await expect(adapter.previewPull(ref, linked)).resolves.toMatchObject({ ok: true });
+    const original = adapter.getSnapshot().detail;
+    adapter.setSuspended(true);
+    const destination = h.envs(linked);
+    const bound = h.registry.get(destination);
+    h.registry.set(destination, { ...bound, authorization: null });
+    await expect(adapter.confirmRelayReview()).resolves.toEqual({ ok: false, error: "denied" });
+    expect(adapter.getSnapshot().detail).toBe(original);
+    expect(h.cancelReview).not.toHaveBeenCalled();
+
+    adapter.setSuspended(false);
+    await h.when(({ detailStatus }) => !detailStatus);
+    expect(adapter.getSnapshot().detail).toBe(original);
+    await expect(adapter.confirmRelayReview()).resolves.toEqual({ ok: false, error: "denied" });
+    expect(h.confirmPull).not.toHaveBeenCalled();
+    h.registry.set(destination, bound);
+    h.publishConnect({
+      account,
+      teamsStatus: "ready",
+      spaces: [{ ...personal, status: "loading", stale: true }],
+      evictionGeneration: 0,
+    });
+    expect(adapter.getSnapshot()).toMatchObject({
+      detail: original,
+      detailStatus: "checking",
+      permissions: { confirmPull: false },
+    });
+    h.publishConnect({
+      account,
+      teamsStatus: "ready",
+      spaces: [{ ...personal, first: { ...personal.first! } }],
+      evictionGeneration: 0,
+    });
+    await h.when(({ permissions }) => permissions.confirmPull);
+    expect(adapter.getSnapshot().detail).toBe(original);
+    const confirmed = Promise.withResolvers<ConnectSkillsResult<void>>();
+    h.confirmPull.mockReturnValue(confirmed.promise);
+    const commit = adapter.confirmRelayReview();
+    expect(h.confirmPull).toHaveBeenCalledExactlyOnceWith(review, linked);
+    expect(h.confirmPull.mock.calls[0]?.[0]).toBe(review);
+    adapter.setSuspended(true);
+    confirmed.resolve({ ok: true, value: undefined });
+    await expect(commit).resolves.toMatchObject({ ok: true });
+    expect(adapter.getSnapshot().detail).toBe(original);
+    adapter.setSuspended(false);
+    await h.when(({ detailStatus }) => detailStatus === "stale");
+    await expect(adapter.confirmRelayReview()).resolves.toEqual({ ok: false, error: "denied" });
+    expect(h.confirmPull).toHaveBeenCalledTimes(1);
+  });
+
+  it("revalidates a retained file found on a later page of the resumed inventory", async () => {
+    const later = Promise.withResolvers<SkillInventoryPage>();
+    const snapshotId = "cccccccccccccccccccccccccccccccc";
+    using h = setup({
+      replies: {
+        listSkillInventory: vi
+          .fn<Reply>()
+          .mockImplementationOnce(fake(first))
+          .mockImplementationOnce(
+            fake({ ...first, snapshotId, rows: [], nextCursor: "resume-page" }),
+          )
+          .mockImplementation(() => Effect.promise(() => later.promise)),
+        readSkillInventoryFile: fake(inventory.found),
+      },
+    });
+    h.open();
+    h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+    const { detail } = await h.when(({ permissions }) => permissions.saveFile);
+    h.adapter.setSuspended(true);
+    h.adapter.setSuspended(false);
+    await h.when(({ detailStatus }) => detailStatus === "stale");
+    expect(h.adapter.getSnapshot().detail).toBe(detail);
+    later.resolve({ ...first, snapshotId });
+    const loaded = await h.when(({ rows }) => rows.length > 0);
+    expect(loaded.detailStatus).toBe("checking");
+    const restored = await h.when(({ permissions }) => permissions.saveFile);
+    expect(restored.detail).toMatchObject({ kind: "inventory", row: { ref: { snapshotId } } });
+  });
+
+  it.each(["before", "after"] as const)(
+    "ignores the canceled preview released %s the resumed file preview",
+    async (order) => {
+      const entered = Promise.withResolvers<AbortSignal>();
+      const previous = Promise.withResolvers<typeof inventory.found>();
+      const restarted = Promise.withResolvers<void>();
+      const next = Promise.withResolvers<typeof inventory.found>();
+      using h = setup({
+        replies: {
+          readSkillInventoryFile: vi
+            .fn<Reply>()
+            .mockImplementationOnce(() =>
+              Effect.promise((signal) => {
+                entered.resolve(signal);
+                return previous.promise;
+              }),
+            )
+            .mockImplementationOnce(() =>
+              Effect.promise(() => {
+                restarted.resolve();
+                return next.promise;
+              }),
+            ),
+        },
+      });
+      const { adapter } = h;
+      h.open();
+      adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+      const signal = await entered.promise;
+      const loading = adapter.getSnapshot().detail;
+      adapter.setSuspended(true);
+      expect(signal.aborted).toBe(true);
+      expect(adapter.getSnapshot().detail).toBe(loading);
+      const release = async () => {
+        previous.resolve({ ...inventory.found, content: "Old preview" });
+        await previous.promise;
+      };
+      if (order === "before") await release();
+      adapter.setSuspended(false);
+      await restarted.promise;
+      next.resolve(inventory.found);
+      const current = await h.when(({ permissions }) => permissions.saveFile);
+      if (order === "after") await release();
+      expect(adapter.getSnapshot()).toBe(current);
+      expect(current.detail).toMatchObject({ kind: "inventory", content: inventory.found.content });
+      expect(h.names().filter((name) => name === "readSkillInventoryFile")).toHaveLength(2);
+    },
+  );
+
+  it("rebinds the Connect action to the same selected scope in the new rows", async () => {
+    const personal = space("private");
+    const teamSpace = space(team);
+    const connect = {
+      account,
+      teamsStatus: "ready",
+      spaces: [personal, teamSpace],
+      evictionGeneration: 0,
+    } as const;
+    using h = setup({ connect });
+    h.adapter.setTab("connect");
+    h.open();
+    h.adapter.setTeamScopes([team]);
+    const original = h.adapter.getSnapshot().rows[0]!;
+    h.adapter.openDetail(original.ref, teamSpace.ref);
+    h.adapter.setSuspended(true);
+    h.publishConnect({
+      ...connect,
+      spaces: [personal, { ...teamSpace, first: { ...teamSpace.first! } }],
+    });
+    h.adapter.setSuspended(false);
+    const restored = await h.when(({ detailStatus }) => !detailStatus);
+    const detail = restored.detail;
+    expect(detail?.kind).toBe("connect");
+    if (detail?.kind !== "connect") throw new Error("Missing retained Connect detail");
+    expect(detail.action).toBe(
+      restored.rows[0]!.chips.find(({ ref }) => ref.source === teamSpace.ref)?.ref,
+    );
+    expect(detail.action).not.toBe(
+      original.chips.find(({ ref }) => ref.source === teamSpace.ref)?.ref,
+    );
+    expect(restored.teamScopes).toEqual([team]);
+  });
+
+  it("keeps the pins editor and resumes it on the original thread", async () => {
+    using h = setup({
+      held: { ...held, thread: { ...held.thread!, activePromptSkills: ["review"] } },
+    });
+    h.open();
+    const { adapter } = h;
+    await adapter.openPins("thread");
+    const pins = adapter.getSnapshot().detail;
+    adapter.setSuspended(true);
+    expect(adapter.getSnapshot().detail).toBe(pins);
+    await expect(adapter.setPins(["review", "draft"])).resolves.toEqual({
+      ok: false,
+      error: "denied",
+    });
+    adapter.setSuspended(false);
+    await h.when(({ detailStatus }) => !detailStatus);
+    expect(adapter.getSnapshot().detail).toBe(pins);
+    await expect(adapter.setPins(["review", "draft"])).resolves.toMatchObject({ ok: true });
+    expect(h.counts.filter(({ name }) => name === "setActivePrompts")).toEqual([
+      {
+        name: "setActivePrompts",
+        request: {
+          environmentId: host,
+          input: { threadId: thread, skillNames: ["review", "draft"] },
+        },
+      },
+    ]);
+  });
+
+  it.each(["scope eviction", "account eviction", "explicit hide"] as const)(
+    "releases a held review after %s",
+    async (event) => {
+      const personal = space("private");
+      const shared = {
+        account,
+        teamsStatus: "ready",
+        spaces: [personal],
+        evictionGeneration: 0,
+      } as const;
+      using h = setup({ connect: shared });
+      h.adapter.setTab("connect");
+      h.open();
+      const ref = h.adapter.getSnapshot().rows[0]!.chips[0]!.ref;
+      h.previewPull.mockResolvedValue({
+        ok: true,
+        value: {
+          ref,
+          reviewId: "held-review",
+          files: [],
+          totalBytes: 0,
+          summary: {
+            packageId,
+            revisionId,
+            version: null,
+            name: null,
+            publishedAt: head().publishedAt,
+            sourceEnvironmentId: null,
+            fileCount: 0,
+            totalBytes: 0,
+          },
+        },
+      });
+      await h.adapter.previewPull(ref, linked);
+      const old = h.adapter.getSnapshot().detail;
+      h.adapter.setSuspended(true);
+      if (event === "explicit hide") h.close();
+      else {
+        h.publishConnect(
+          event === "scope eviction"
+            ? {
+                ...shared,
+                evictionGeneration: 1,
+                spaces: [
+                  {
+                    ...personal,
+                    ref: { ...personal.ref, generation: 2 },
+                    status: "denied",
+                    first: null,
+                  },
+                ],
+              }
+            : { account: null, teamsStatus: "idle", spaces: [], evictionGeneration: 1 },
+        );
+        expect(h.adapter.getSnapshot().detail).toBe(old);
+        h.adapter.setSuspended(false);
+      }
+      expect(h.adapter.getSnapshot().detail).toBeNull();
+      expect(h.cancelReview).toHaveBeenCalledExactlyOnceWith("held-review");
+    },
+  );
+
+  it.each(["success while suspended", "failure after resume"] as const)(
+    "settles a dispatched write with its real %s",
+    async (order) => {
+      const entered = Promise.withResolvers<AbortSignal>();
+      const reply = Promise.withResolvers<Effect.Effect<void, SkillInventoryError>>();
+      using h = setup({
+        replies: {
+          readSkillInventoryFile: fake(inventory.found),
+          writeActivePromptSkill: () =>
+            Effect.promise((signal) => {
+              entered.resolve(signal);
+              return reply.promise;
+            }).pipe(Effect.flatten),
+        },
+      });
+      h.open();
+      h.adapter.openDetail((await h.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+      const { detail } = await h.when(({ permissions }) => permissions.saveFile);
+      const completed = vi.fn();
+      const write = h.adapter.saveFile("draft");
+      void write.then(completed);
+      const signal = await entered.promise;
+      h.adapter.setSuspended(true);
+      expect(signal.aborted).toBe(false);
+      if (order === "failure after resume") h.adapter.setSuspended(false);
+      const failed = order === "failure after resume";
+      reply.resolve(
+        failed ? Effect.fail(new SkillInventoryError({ reason: "io-error" })) : Effect.void,
+      );
+      const result = failed ? { ok: false, error: "io-error" } : { ok: true, value: undefined };
+      await expect(write).resolves.toEqual(result);
+      expect(completed).toHaveBeenCalledExactlyOnceWith(result);
+      if (!failed) {
+        expect(h.adapter.getSnapshot().detail).toBe(detail);
+        expect(h.names()).toEqual([
+          "listSkillInventory",
+          "listLibrarySkillSummaries",
+          "readSkillInventoryFile",
+          "writeActivePromptSkill",
+        ]);
+        h.adapter.setSuspended(false);
+      }
+      await h.when(({ detailStatus, permissions }) => !detailStatus && permissions.saveFile);
+    },
+  );
+});
+
 it("matches every frozen shell fixture entry to a real adapter snapshot", async () => {
   const fixture: Record<string, SkillsManagerSnapshot> = {};
   const save = (key: string, adapter: ReturnType<typeof setup>["adapter"]) => {
@@ -1254,6 +1728,23 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("loading", adapter);
   await h.when(({ detail }) => detail?.kind === "inventory");
   save("inventory", adapter);
+  using missing = setup({
+    replies: {
+      readSkillInventoryFile: fake(inventory.found),
+      listSkillInventory: vi
+        .fn<Reply>()
+        .mockImplementationOnce(fake(first))
+        .mockImplementation(
+          fake({ ...first, snapshotId: "cccccccccccccccccccccccccccccccc", rows: [] }),
+        ),
+    },
+  });
+  missing.open();
+  missing.adapter.openDetail((await missing.when(({ rows }) => rows.length > 0)).rows[0]!.ref);
+  await missing.when(({ permissions }) => permissions.saveFile);
+  missing.adapter.setSuspended(true);
+  missing.adapter.setSuspended(false);
+  fixture.staleDetail = await missing.when(({ detailStatus }) => detailStatus === "stale");
   await adapter.openInstructions();
   save("instructions", adapter);
   await adapter.openCheckout();
@@ -1515,24 +2006,35 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   expect(fixture).toEqual(skillsManagerFixture);
 });
 
-it("awaits the linked destination before requesting a Pull review", async () => {
-  const personal = space("private");
-  using h = setup({
-    connect: { account, teamsStatus: "ready", spaces: [personal], evictionGeneration: 0 },
-  });
-  const target = h.envs(linked);
-  const authorized = h.registry.get(target);
-  h.registry.set(target, { ...authorized, authorization: null, waiting: true });
-  h.adapter.setTab("connect");
-  h.open();
-  const ref = h.adapter.getSnapshot().rows[0]!.chips[0]!.ref;
-  const operation = h.adapter.previewPull(ref, linked);
-  expect(h.previewPull).not.toHaveBeenCalled();
-  expect(h.adapter.getSnapshot().detail?.kind).toBe("loading");
-  h.registry.set(target, authorized);
-  await expect(operation).resolves.toMatchObject({ ok: false, error: "operation-failed" });
-  expect(h.previewPull).toHaveBeenCalledExactlyOnceWith(ref);
-});
+it.each(["visible", "suspended"] as const)(
+  "awaits the linked destination for a Pull review while %s",
+  async (surface) => {
+    const personal = space("private");
+    using h = setup({
+      connect: { account, teamsStatus: "ready", spaces: [personal], evictionGeneration: 0 },
+    });
+    const target = h.envs(linked);
+    const authorized = h.registry.get(target);
+    h.registry.set(target, { ...authorized, authorization: null, waiting: true });
+    h.adapter.setTab("connect");
+    h.open();
+    const ref = h.adapter.getSnapshot().rows[0]!.chips[0]!.ref;
+    const operation = h.adapter.previewPull(ref, linked);
+    expect(h.previewPull).not.toHaveBeenCalled();
+    const loading = h.adapter.getSnapshot().detail;
+    expect(loading?.kind).toBe("loading");
+    if (surface === "suspended") h.adapter.setSuspended(true);
+    h.registry.set(target, authorized);
+    if (surface === "suspended") {
+      await expect(operation).resolves.toEqual({ ok: false, error: "stale" });
+      expect(h.previewPull).not.toHaveBeenCalled();
+      expect(h.adapter.getSnapshot().detail).toBe(loading);
+      return;
+    }
+    await expect(operation).resolves.toMatchObject({ ok: false, error: "operation-failed" });
+    expect(h.previewPull).toHaveBeenCalledExactlyOnceWith(ref);
+  },
+);
 
 it("keeps source requests stable between tabs with the same inventory target", async () => {
   using h = setup();

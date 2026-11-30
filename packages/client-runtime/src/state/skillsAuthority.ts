@@ -304,11 +304,12 @@ export function createSkillsAuthority(
     packageAvailable: () => libraryCommands.some((name) => allows(name)),
     canUsePackageTools: (name: CommandName, input?: unknown, id?: EnvironmentId) =>
       libraryCommands.includes(name) && allows(name, input, id),
-    permissions: () =>
+    permissions: (enabled = true) =>
       Object.fromEntries(
         (Object.keys(capabilityFor) as CommandName[]).map((name) => [
           name,
-          allows(name, name === "inspectCheckout" ? checkoutInput(read().launch) : undefined),
+          enabled &&
+            allows(name, name === "inspectCheckout" ? checkoutInput(read().launch) : undefined),
         ]),
       ) as Record<CommandName, boolean>,
     async awaitDestination(name: CommandName, id: EnvironmentId, signal: AbortSignal) {
