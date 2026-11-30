@@ -39,7 +39,7 @@ export type SettingsPath =
   | "/settings/connections"
   | "/settings/access"
   | "/settings/ws-connect"
-  | "/settings/library"
+  | "/settings/skills"
   | "/settings/secrets"
   | "/settings/maintenance"
   | "/settings/labs"
@@ -124,7 +124,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/connections": msg("Environments"),
   "/settings/access": msg("Sharing & access"),
   "/settings/ws-connect": msg("WS Connect"),
-  "/settings/library": msg("Library"),
+  "/settings/skills": msg("Skills"),
   "/settings/secrets": msg("Secrets"),
   "/settings/maintenance": msg("Maintenance"),
   "/settings/labs": msg("Labs"),
@@ -166,6 +166,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
     paths: [
       "/settings/providers",
       "/settings/threads",
+      "/settings/skills",
       "/settings/browser",
       "/settings/devices",
       "/settings/scheduled-tasks",
@@ -181,7 +182,6 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
       "/settings/connections",
       "/settings/access",
       ...(isWsConnectAvailable() ? (["/settings/ws-connect"] as const) : []),
-      "/settings/library",
       ...(isSecretsFeatureEnabled ? (["/settings/secrets"] as const) : []),
     ],
   },
@@ -608,9 +608,8 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "default-active-prompts",
     title: msg("Default active prompts"),
-    to: "/settings/projects",
-    scope: "project",
-    activePromptsOnly: true,
+    to: "/settings/threads",
+    scope: "project-defaults",
     searchTerms: [msg("active prompts default skills standing instructions project environment")],
   },
   {
@@ -1553,7 +1552,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "library-checkouts",
     title: msg("Project Library"),
-    to: "/settings/library",
+    to: "/settings/skills",
     searchTerms: [
       "local library import package revision selection pin checkout t3.json lock github skills",
     ],
@@ -1561,7 +1560,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "connect-registry",
     title: msg("Connect registry"),
-    to: "/settings/library",
+    to: "/settings/skills",
     searchTerms: [
       "library private team published packages revision publish pull import registry projects placements desired selection",
     ],
@@ -1631,7 +1630,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/connections": "connections",
   "/settings/access": "connections",
   "/settings/ws-connect": "connections",
-  "/settings/library": "connections",
+  "/settings/skills": null,
   "/settings/secrets": null,
   "/settings/scheduled-tasks": null,
   "/settings/maintenance": null,

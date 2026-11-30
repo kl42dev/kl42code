@@ -6,9 +6,9 @@ import {
 } from "@t3tools/contracts";
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { summarizeSkillsDefaults } from "@t3tools/client-runtime/skillsManager";
 import { T, useGT, useMessages } from "gt-react";
-import { useState } from "react";
 
 import { useClientSettings } from "../../hooks/useSettings";
 import {
@@ -16,12 +16,10 @@ import {
   getCustomModelOptionsByInstance,
 } from "../../modelSelection";
 import { providerInstanceEntriesFor } from "../../providerInstances";
-import { useProject } from "../../state/entities";
 import { useEnvironmentProviders, useEnvironments } from "../../state/environments";
 import { firstManagedDenial } from "../../state/managedPolicy";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { resolveEnvModeLabel, WORKTREE_SUBMODULES_LABELS } from "../BranchToolbar.logic";
-import { ActivePromptsManagerDialog } from "../chat/ActivePromptsManagerDialog";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { runtimeModeConfig, runtimeModeOptions } from "../chat/runtimeModeConfig";
 import { PULL_REQUEST_MERGE_METHOD_LABELS } from "../pullRequest/pullRequestDetail.logic";
@@ -58,7 +56,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
   const m = useMessages();
-  const { scope, target, targets, connectedEnvironments } = useSettingsScope();
+  const { search, scope, target, targets, connectedEnvironments } = useSettingsScope();
   const settings = useScopedSettings();
   const clientSettings = useClientSettings();
   const updateSettings = useUpdateScopedSettings();
@@ -117,25 +115,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
   const mixedAgentCredits = useScopedSettingsMixed(["removeAgentCreditsOnMerge"]);
   const mixedMergeMethod = useScopedSettingsMixed(["pullRequestMergeMethod"]);
   const mixedActivePrompts = useScopedSettingsMixed(["defaultActivePromptSkills"]);
-  const [activePromptsDialogOpen, setActivePromptsDialogOpen] = useState(false);
-  // The manager changes one environment and edits one checkout's files, so it needs one target.
-  const activePromptsTarget = targets.length === 1 ? (targets[0] ?? null) : null;
-  const activePromptsEnvironment = activePromptsTarget
-    ? environments.find(
-        (environment) => environment.environmentId === activePromptsTarget.environmentId,
-      )
-    : undefined;
-  const scopedProject = useProject(
-    activePromptsTarget?.projectId
-      ? {
-          environmentId: activePromptsTarget.environmentId,
-          projectId: activePromptsTarget.projectId,
-        }
-      : null,
-  );
-  const showActivePromptsDefaults =
-    representative?.serverConfig?.environment.capabilities.activePromptsManage === true &&
-    representative.serverConfig.settings.activePromptsEnabled === true;
+  const activePromptsSummary = summarizeSkillsDefaults(settings);
   const modelSource = useScopedSettingSource(["defaultModelSelection"]);
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
   const unavailable = connectedEnvironments.length === 0;
@@ -375,77 +355,52 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     />
   ) : null;
 
-  const activePromptsDefaultsRow =
-    showActivePromptsDefaults && representative ? (
-      <>
-        <SettingsRow
-          serverScoped
-          settingKeys={["defaultActivePromptSkills"]}
-          mixed={mixedActivePrompts}
-          {...searchableSetting("default-active-prompts")}
-          description={
-            activePromptsTarget === null
-              ? gt(
-                  "Select one environment or project checkout to manage its default active prompts.",
-                )
-              : isProjectScope
-                ? gt("Skills applied by default to threads in this project.")
-                : gt(
-                    "Skills applied by default to threads on this environment. Projects and individual threads can override this.",
-                  )
-          }
-          resetAction={
-            settings.defaultActivePromptSkills.length > 0 ? (
-              <SettingResetButton
-                ariaLabel={gt("Reset default active prompts to off")}
-                tooltip={gt("Turn default active prompts off")}
-                onClick={() => updateSettings({ defaultActivePromptSkills: [] })}
+  const activePromptsDefaultsRow = (
+    <SettingsRow
+      {...searchableSetting("default-active-prompts")}
+      description={
+        isProjectScope
+          ? gt("Skills applied by default to threads in this project.")
+          : gt(
+              "Skills applied by default to threads on this environment. Projects and individual threads can override this.",
+            )
+      }
+      control={
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {mixedActivePrompts ? (
+            <Badge size="sm" variant="secondary">
+              {gt("Mixed", { $context: "values differ across targets" })}
+            </Badge>
+          ) : activePromptsSummary.kind === "count" ? (
+            <Badge size="sm" variant="success">
+              {gt("{count} on", { count: activePromptsSummary.count })}
+            </Badge>
+          ) : (
+            <Badge size="sm" variant="secondary">
+              {gt("Off")}
+            </Badge>
+          )}
+          <Button
+            size="sm"
+            variant="outline"
+            render={
+              <Link
+                to="/settings/skills"
+                search={{
+                  project: search.project,
+                  machine: search.machine,
+                  checkout: search.checkout,
+                  tab: isProjectScope ? "project" : "environment",
+                }}
               />
-            ) : null
-          }
-          control={
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              {mixedActivePrompts ? (
-                <Badge size="sm" variant="secondary">
-                  {gt("Mixed", { $context: "values differ across targets" })}
-                </Badge>
-              ) : settings.defaultActivePromptSkills.length > 0 ? (
-                <Badge size="sm" variant="success">
-                  {gt("{count} on", { count: settings.defaultActivePromptSkills.length })}
-                </Badge>
-              ) : (
-                <Badge size="sm" variant="secondary">
-                  {gt("Off")}
-                </Badge>
-              )}
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={activePromptsTarget === null}
-                onClick={() => setActivePromptsDialogOpen(true)}
-              >
-                {gt("Manage")}
-              </Button>
-            </div>
-          }
-        />
-        {activePromptsTarget !== null ? (
-          <ActivePromptsManagerDialog
-            open={activePromptsDialogOpen}
-            onOpenChange={setActivePromptsDialogOpen}
-            environmentId={activePromptsTarget.environmentId}
-            environmentLabel={activePromptsEnvironment?.label ?? activePromptsTarget.label}
-            projectId={activePromptsTarget.projectId}
-            projectName={scopedProject?.title}
-            gitCwd={scopedProject?.workspaceRoot ?? null}
-            defaultInstanceId={selection?.instanceId}
-            initialScope={
-              isProjectScope && activePromptsTarget.projectId ? "project" : "environment"
             }
-          />
-        ) : null}
-      </>
-    ) : null;
+          >
+            {gt("Manage")}
+          </Button>
+        </div>
+      }
+    />
+  );
 
   return (
     <SettingsSection

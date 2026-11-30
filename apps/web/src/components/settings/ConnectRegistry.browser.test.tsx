@@ -113,6 +113,7 @@ vi.mock(import("../../state/environments"), async (original) => ({
 }));
 
 import { ConnectRegistrySettings } from "./ConnectRegistrySettings";
+import { LibrarySettings } from "./LibrarySettings";
 import { ProjectRegistry } from "./ProjectRegistry";
 import { RegistryPublish } from "./RegistryPublish";
 
@@ -400,7 +401,7 @@ const setupHarness = Effect.fnUntraced(function* (
 });
 
 it.effect(
-  "switches between Private and multiple teams, shows publisher names, and disables member admin controls",
+  "preserves legacy Package tools team switching, attribution, and member restrictions",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -408,7 +409,7 @@ it.effect(
         yield* Effect.promise(async () => {
           await using screen = await render(
             <RegistryContext.Provider value={harness.registry}>
-              <ConnectRegistrySettings />
+              <LibrarySettings />
             </RegistryContext.Provider>,
           );
 

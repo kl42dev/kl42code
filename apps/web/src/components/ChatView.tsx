@@ -347,6 +347,7 @@ import {
 } from "./chat/PanelLayoutControls";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { ThreadDetailsPanel } from "./chat/ThreadDetailsPanel";
+import { ActivePromptsManagerDialog } from "./chat/ActivePromptsManagerDialog";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
   resolveEffectiveEnvMode,
@@ -1836,6 +1837,14 @@ export default function ChatView(props: ChatViewProps) {
   };
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const backgroundThread = use(BackgroundThreadContext);
+  const skillsTargetKey = isServerThread ? activeThreadKey : routeThreadKey;
+  const [openSkillsTarget, setOpenSkillsTarget] = useState<string | null>(null);
+  if (openSkillsTarget !== null && (backgroundThread || openSkillsTarget !== skillsTargetKey)) {
+    setOpenSkillsTarget(null);
+  }
+  const openSkillsStable = useStableCallback(() => setOpenSkillsTarget(skillsTargetKey));
+  const closeSkillsStable = useStableCallback(() => setOpenSkillsTarget(null));
+
   const scriptKeybindings =
     useAtomValue(serverEnvironment.configValueAtom(environmentId))?.keybindings ??
     DEFAULT_RESOLVED_KEYBINDINGS;
@@ -4332,7 +4341,27 @@ export default function ChatView(props: ChatViewProps) {
                   onConfirm={handleSwitchCheckoutToThreadStable}
                 />
 
+                {!backgroundThread &&
+                openSkillsTarget !== null &&
+                openSkillsTarget === skillsTargetKey ? (
+                  <ActivePromptsManagerDialog
+                    onOpenChange={closeSkillsStable}
+                    target={{
+                      context: {
+                        environmentId: activeThread.environmentId,
+                        savedThreadId: isServerThread ? activeThread.id : null,
+                        draftProjectId:
+                          isServerThread || activeProjectIsScratch ? null : activeThread.projectId,
+                        isScratch: activeProjectIsScratch,
+                      },
+                      ...(!isServerThread && activeProviderInstanceId
+                        ? { draftInstanceId: activeProviderInstanceId }
+                        : {}),
+                    }}
+                  />
+                ) : null}
                 <ThreadDetailsPanel
+                  onOpenSkills={openSkillsStable}
                   anchor={threadPanelPopoverAnchorRef}
                   handle={threadPanelPopoverHandle}
                   forceNewWorktree={multipleModelSelections !== null}

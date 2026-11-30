@@ -89,6 +89,7 @@ interface ThreadDetailsPanelProps extends Pick<
   onComposerFocusRequest: () => void;
   onOpenChanges?: () => void;
   onOpenAgent?: () => void;
+  onOpenSkills?: () => void;
   onRunProjectScript: (script: ProjectScript) => void;
   onAddProjectScript: (input: NewProjectScriptInput) => Promise<ProjectScriptActionResult>;
   onUpdateProjectScript: (
@@ -191,11 +192,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           environment: density === "full" && visible.environment,
           openIn: density !== "essential" && visible.openIn && props.showOpenInPicker,
           scripts: visible.scripts && props.activeProjectScripts !== undefined,
-          // Labs; pins live on the server thread, so a draft has none yet.
-          activePrompts:
-            props.isServerThread &&
-            serverConfig?.environment.capabilities.activePrompts === true &&
-            serverConfig.settings.activePromptsEnabled === true,
+          skills: props.onOpenSkills !== undefined,
           branch: offersGit && folderIsRepo && visible.branch,
           // Without a branch selector, linked pull requests still need somewhere to show.
           pullRequests: !(offersGit && folderIsRepo) && visible.branch,
@@ -211,11 +208,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
-              {show.project ||
-              show.environment ||
-              show.openIn ||
-              show.scripts ||
-              show.activePrompts ? (
+              {show.project || show.environment || show.openIn || show.scripts || show.skills ? (
                 <ThreadDetailsSection
                   headingId="thread-details-workspace-heading"
                   title={gt("Workspace")}
@@ -267,14 +260,8 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                       />
                     ) : null}
 
-                    {show.activePrompts ? (
-                      <ActivePromptsControl
-                        environmentId={props.environmentId}
-                        threadId={props.threadId}
-                        projectId={props.projectId}
-                        projectName={props.activeProjectName}
-                        gitCwd={props.gitCwd}
-                      />
+                    {props.onOpenSkills ? (
+                      <ActivePromptsControl onOpen={props.onOpenSkills} />
                     ) : null}
                   </div>
                 </ThreadDetailsSection>
