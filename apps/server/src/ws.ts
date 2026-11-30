@@ -5,6 +5,7 @@ import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibrarySources from "./library/LibrarySources.ts";
 import * as ProjectSetupService from "./project/ProjectSetupService.ts";
 import * as ActivePrompts from "./provider/ActivePrompts.ts";
+import * as SkillInventory from "./provider/SkillInventory.ts";
 import { GitCommandError, OrchestrationDispatchCommandError } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
@@ -1555,6 +1556,7 @@ export const layerWsRpc = (
       const librarySources = yield* LibrarySources.LibrarySources;
       const projectSetup = yield* ProjectSetupService.ProjectSetupService;
       const activePrompts = yield* ActivePrompts.ActivePrompts;
+      const skillInventory = yield* SkillInventory.SkillInventory;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const scratchThreadPromotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
@@ -3344,6 +3346,16 @@ export const layerWsRpc = (
         [WS_METHODS.activePromptsWriteSkill]: (input) => activePrompts.writeSkill(input),
         [WS_METHODS.activePromptsCreateSkill]: (input) => activePrompts.createSkill(input),
         [WS_METHODS.activePromptsDeleteSkill]: (input) => activePrompts.deleteSkill(input),
+        [WS_METHODS.skillsListInventory]: (input) =>
+          skillInventory.listInventory(input, {
+            sessionId: currentSessionId,
+            scopes: currentSession.scopes,
+          }),
+        [WS_METHODS.skillsReadFile]: (input) =>
+          skillInventory.readFile(input, {
+            sessionId: currentSessionId,
+            scopes: currentSession.scopes,
+          }),
         [WS_METHODS.activePromptsGetProjectHarnessPins]: (input) =>
           serverSettings.getProjectHarnessPins(input),
         [WS_METHODS.activePromptsSetProjectHarnessPins]: (input) =>
@@ -4137,6 +4149,7 @@ export const layer = Layer.unwrap(
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadTasks = yield* ThreadTasksService.ThreadTasksService;
     const activePrompts = yield* ActivePrompts.ActivePrompts;
+    const skillInventory = yield* SkillInventory.SkillInventory;
     const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
     const tasksPolicyOpt = yield* Effect.serviceOption(ThreadTasksPolicyService);
     const sql = yield* SqlClient.SqlClient;
@@ -4213,6 +4226,7 @@ export const layer = Layer.unwrap(
                   rpcSocketsBySession.set(session.sessionId, remaining);
                 } else {
                   rpcSocketsBySession.delete(session.sessionId);
+                  yield* skillInventory.releaseSession(session.sessionId);
                   yield* library.releaseSkillSummaryIndexes(session.sessionId);
                 }
               }),
@@ -4294,7 +4308,12 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
-              Layer.provide(Layer.succeed(ActivePrompts.ActivePrompts, activePrompts)),
+              Layer.provide(
+                Layer.merge(
+                  Layer.succeed(ActivePrompts.ActivePrompts, activePrompts),
+                  Layer.succeed(SkillInventory.SkillInventory, skillInventory),
+                ),
+              ),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

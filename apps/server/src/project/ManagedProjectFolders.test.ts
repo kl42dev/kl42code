@@ -37,6 +37,7 @@ import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as ProjectService from "./ProjectService.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
+import { isScratchFolderRoot } from "./scratchFolderRoot.ts";
 
 const layerGitWorkflow = (vcsProcess?: Layer.Layer<VcsProcess.VcsProcess>) =>
   GitWorkflow.layer.pipe(
@@ -665,4 +666,17 @@ it.effect("removes the folder when the create is cancelled before the project ex
       },
     );
   }),
+);
+
+it.effect("compares scratch folder roots lexically with platform case rules", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const baseDir = "/Users/dev/.t3";
+    assert.isTrue(isScratchFolderRoot("/Users/dev/.t3/scratch/", baseDir, path, "linux"));
+    assert.isTrue(isScratchFolderRoot("/Users/dev/.t3/sub/../scratch", baseDir, path, "linux"));
+    assert.isFalse(isScratchFolderRoot("/Users/dev/.t3/SCRATCH", baseDir, path, "linux"));
+    assert.isTrue(isScratchFolderRoot("/Users/dev/.t3/SCRATCH", baseDir, path, "darwin"));
+    assert.isTrue(isScratchFolderRoot("/Users/dev/.t3/SCRATCH/", baseDir, path, "win32"));
+    assert.isFalse(isScratchFolderRoot("/Users/dev/.t3/scratch/child", baseDir, path, "darwin"));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
