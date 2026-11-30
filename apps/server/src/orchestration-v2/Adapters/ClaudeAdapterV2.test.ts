@@ -5468,6 +5468,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           // was cleared before SDK open fires resume_return -> inherits project Off -> suppressed.
           let clearedDialogResult: unknown;
           yield* Effect.gen(function* () {
+            let ownerThreadId: ThreadId | undefined;
             let committedOverride:
               | {
                   readonly projectId: ProjectId;
@@ -5481,7 +5482,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             };
             const harness = yield* makeWakeHarnessWithOptions({
               readThreadContextPolicy: (id) =>
-                Effect.sync(() => (id === harness.threadId ? committedOverride : undefined)),
+                Effect.sync(() => (id === ownerThreadId ? committedOverride : undefined)),
               beforeOpen: (_index, queryOptions) =>
                 Effect.sync(() => {
                   // Second client clears bypass while SDK open is running.
@@ -5499,6 +5500,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   Effect.asVoid,
                 ),
             });
+            ownerThreadId = harness.threadId;
             const turnInput = makeClaudeTestTurnInput({
               threadId: harness.threadId,
               providerThread: harness.providerThread,
@@ -5523,6 +5525,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           // restored to providerDefaults before SDK open fires resume_return -> NOT suppressed.
           let restoredDialogResult: unknown;
           yield* Effect.gen(function* () {
+            let ownerThreadId: ThreadId | undefined;
             let committedOverride:
               | {
                   readonly projectId: ProjectId;
@@ -5532,7 +5535,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               | undefined = { projectId };
             const harness = yield* makeWakeHarnessWithOptions({
               readThreadContextPolicy: (id) =>
-                Effect.sync(() => (id === harness.threadId ? committedOverride : undefined)),
+                Effect.sync(() => (id === ownerThreadId ? committedOverride : undefined)),
               beforeOpen: (_index, queryOptions) =>
                 Effect.sync(() => {
                   // Second client restores providerDefaults bypass while SDK open is running.
@@ -5551,6 +5554,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   Effect.asVoid,
                 ),
             });
+            ownerThreadId = harness.threadId;
             const turnInput = makeClaudeTestTurnInput({
               threadId: harness.threadId,
               providerThread: harness.providerThread,

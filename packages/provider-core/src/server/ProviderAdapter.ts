@@ -6,6 +6,7 @@ import {
   ChatAttachment,
   ChatAttachmentId,
   ContextPolicyAttachment,
+  type ContextPolicyBinding,
   type ContextPolicyCapability,
   type ContextPolicySnapshot,
   CheckpointId,

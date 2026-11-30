@@ -4218,9 +4218,9 @@ export const layerWithOptions = (
                 !entry.attachedThreadIds.has(threadId) ||
                 entry.continuationGeneration !== continuationGeneration
               ) {
-                return Effect.succeed(undefined);
+                return Effect.undefined;
               }
-              return entry.runtime.currentContextPolicyBinding ?? Effect.succeed(undefined);
+              return entry.runtime.currentContextPolicyBinding ?? Effect.undefined;
             }),
           ),
         get: Effect.fn("ProviderSessionManager.get")(
