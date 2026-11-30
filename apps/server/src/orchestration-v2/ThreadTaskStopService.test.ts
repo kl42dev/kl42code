@@ -114,7 +114,11 @@ import {
   type ThreadTaskActiveWork,
   type ThreadTasksAuthority,
 } from "./ThreadTasksService.ts";
-import { ThreadTaskStopStore, summarizeThreadTaskOperation } from "./ThreadTaskStopStore.ts";
+import {
+  REMOTE_COMPOSER_STOP_UNVERIFIED,
+  ThreadTaskStopStore,
+  summarizeThreadTaskOperation,
+} from "./ThreadTaskStopStore.ts";
 
 const makeStoreLayer = () => {
   const sqlite = NodeSqliteClient.layer({ filename: ":memory:" });
@@ -8442,7 +8446,7 @@ describe("ThreadTaskStopService integration", () => {
   );
 });
 
-it.effect("settles expired and abandoned composer claims without another issue", () =>
+it.effect("settles expired, disabled and abandoned composer targets without another issue", () =>
   Effect.gen(function* () {
     yield* runMigrations();
     const store = yield* ThreadTaskStopStore;
@@ -8489,8 +8493,20 @@ it.effect("settles expired and abandoned composer claims without another issue",
         disposition: "removed",
       }),
     );
+    const remaining = Option.getOrThrow(yield* store.getOperation(operationId));
+    assert.equal(remaining.targets[3]?.phase, "pending");
+    assert.isTrue(
+      Option.isNone(yield* store.claimNextTarget({ workerId: "gate-off", composer: "disabled" })),
+    );
+    const disabled = Option.getOrThrow(yield* store.getOperation(operationId));
+    assert.deepInclude(disabled.targets[3], {
+      phase: "settled",
+      attemptCount: 0,
+      issuedAt: null,
+      outcome: REMOTE_COMPOSER_STOP_UNVERIFIED,
+    });
     assert.deepEqual(yield* store.reconcileAfterProcessLoss(), {
-      settledUnissued: 3,
+      settledUnissued: 2,
       requeued: 0,
       markedLost: 0,
     });

@@ -73,6 +73,7 @@ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecuto
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import {
+  REMOTE_COMPOSER_STOP_HORIZON_MS,
   ThreadTaskStopStore,
   composerStopDigest,
   composerStopOperationId,
@@ -1879,7 +1880,7 @@ const senderFixture = Effect.fn("ComposerStopTest.sender")(function* (
     `;
   });
 
-  const session = Effect.fn("ComposerStopTest.session")(function* (name: string) {
+  const session = Effect.fn("ComposerStopTest.session")(function* (name: string, hours = 1) {
     const value = {
       sessionId: AuthSessionId.make(name),
       subject: "one-time-token",
@@ -1890,7 +1891,7 @@ const senderFixture = Effect.fn("ComposerStopTest.sender")(function* (
     yield* auth.create({
       ...value,
       issuedAt: now,
-      expiresAt: DateTime.add(now, { hours: 1 }),
+      expiresAt: DateTime.add(now, { hours }),
       client: {
         label: null,
         ipAddress: null,
@@ -1907,7 +1908,7 @@ const senderFixture = Effect.fn("ComposerStopTest.sender")(function* (
     children: ReadonlyArray<{
       environmentId?: EnvironmentId;
       threadId: ThreadId;
-      runId: RunId;
+      runId?: RunId;
     }>,
     runtimeMode: RuntimeMode = "full-access",
   ) {
@@ -1946,7 +1947,7 @@ const senderFixture = Effect.fn("ComposerStopTest.sender")(function* (
         remoteChild: {
           environmentId: child.environmentId ?? destinationId,
           threadId: child.threadId,
-          runId: child.runId,
+          ...(child.runId === undefined ? {} : { runId: child.runId }),
           title: "Child",
           label: "Receiver",
         },
@@ -2501,13 +2502,15 @@ it.effect.each(["revoked_during_probe", "late_reply", "process_loss"] as const)(
     }).pipe(Effect.provide(fixtureLayer())),
 );
 
-it.effect.each([0, 9])("returns bounded feedback for a guarded cohort of %s", (count) =>
+it.effect.each([0, 2, 9])("returns bounded feedback for a guarded cohort of %s", (count) =>
   Effect.gen(function* () {
     const s = yield* senderFixture();
+    const oneMissingRun = count === 2;
+    if (oneMissingRun) yield* s.link(destinationId, "http://127.0.0.1:1", "fixture-token");
     yield* s.parent(
       Array.from({ length: count }, (_, i) => ({
         threadId: ThreadId.make(`child-${i}`),
-        runId: RunId.make(`run-${i}`),
+        ...(oneMissingRun && i === 0 ? {} : { runId: RunId.make(`run-${i}`) }),
       })),
     );
     const operator = yield* s.session("cohort-owner");
@@ -2520,19 +2523,102 @@ it.effect.each([0, 9])("returns bounded feedback for a guarded cohort of %s", (c
       assert.isTrue(Option.isNone(op));
     } else {
       const { operation, targets } = Option.getOrThrow(op);
-      assert.isTrue(operation.settled);
-      assert.deepEqual(
-        targets.map((row) => [row.ordinal, row.targetKind, row.phase]),
-        [[0, "sync", "settled"]],
+      assert.equal(operation.settled, !oneMissingRun);
+      assert.sameDeepMembers(
+        targets.map((row) => [row.targetKind, row.phase]),
+        oneMissingRun
+          ? [
+              ["sync", "settled"],
+              ["composer", "pending"],
+            ]
+          : [["sync", "settled"]],
       );
     }
-    const frames = yield* s.service.subscribe(input, operator).pipe(Stream.runCollect);
-    assert.lengthOf(frames, 1);
-    const result = frames[0];
-    assert.deepEqual(
-      result?.audience === "ordinary" && result.entries.map((entry) => entry.reason),
-      [count === 0 ? "unverified" : "cohort_exceeded"],
+    const feedback = s.service.subscribe(input, operator);
+    const frames = yield* (oneMissingRun ? feedback.pipe(Stream.take(1)) : feedback).pipe(
+      Stream.runCollect,
     );
-    assert.isFalse(yield* s.runNext);
+    assert.lengthOf(frames, 1);
+    const [frame] = frames;
+    assert(frame?.audience === "ordinary");
+    assert.equal(frame.settled, !oneMissingRun);
+    assert.sameDeepMembers(
+      [...frame.entries],
+      oneMissingRun
+        ? [
+            { presentationState: "pending", destinationLabel: "Receiver" },
+            { presentationState: "unverified", reason: "unverified" },
+          ]
+        : [
+            {
+              presentationState: "unverified",
+              reason: count === 0 ? "unverified" : "cohort_exceeded",
+            },
+          ],
+    );
+    if (!oneMissingRun) assert.isFalse(yield* s.runNext);
+  }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.effect("prunes seven-day settled sender rows and preserves receiver and command receipts", () =>
+  Effect.gen(function* () {
+    const s = yield* senderFixture();
+    yield* s.parent([{ threadId: ThreadId.make("legacy-child-without-run") }]);
+    const operator = yield* s.session("prune-operator", 8 * 24);
+    const original = guarded("first");
+    const idOf = (input: ReturnType<typeof guarded>) =>
+      composerStopOperationId(parentEnvironmentId, parentThreadId, input.commandId);
+    const operationId = idOf(original);
+    const originalReceipt = yield* s.service.dispatch(original, operator);
+    const settled = Option.getOrThrow(yield* s.store.getOperation(operationId));
+    const [target] = settled.targets;
+    assert(target && settled.operation.settled);
+    const receiverId = ThreadTaskRequestId.make("a971f7ca-2626-4f4c-9d65-fb4ac7367fc0");
+    yield* s.store.insertOperation({
+      operationId: receiverId,
+      threadId: parentThreadId,
+      operationKind: "composer",
+      requestMethod: "composer.stop.receive.v3",
+      selectionKind: "row",
+      destinationEnvironmentId: parentEnvironmentId,
+      audience: "ordinary",
+      principal: operator.subject,
+      canonicalRequestDigest: composerStopDigest(receiverId),
+      requestedAt: settled.operation.requestedAt,
+      targets: [
+        {
+          ordinal: 0,
+          rowKey: target.rowKey,
+          action: "cancelRemoteDelegateStart",
+          targetKind: "sync",
+          outcome: { state: "confirmed", disposition: "removed" },
+        },
+      ],
+    });
+    const receiver = Option.getOrThrow(yield* s.store.getOperation(receiverId));
+    const ordinaryReceipts = s.dbClient`
+      SELECT * FROM orchestration_command_receipts
+      WHERE command_id = 'create:remote-composer-parent'
+    `;
+    const ordinary = yield* ordinaryReceipts;
+    assert.lengthOf(ordinary, 1);
+
+    yield* TestClock.adjust(REMOTE_COMPOSER_STOP_HORIZON_MS - 1);
+    const young = guarded("before-horizon");
+    yield* s.service.dispatch(young, operator);
+    assert.deepEqual(Option.getOrThrow(yield* s.store.getOperation(operationId)), settled);
+
+    yield* TestClock.adjust(1);
+    yield* s.service.dispatch(guarded("at-horizon"), operator);
+    assert.isTrue(Option.isNone(yield* s.store.getOperation(operationId)));
+    assert.isEmpty(
+      yield* s.dbClient`
+      SELECT ordinal FROM orchestration_v2_thread_task_stop_targets WHERE operation_id = ${operationId}
+    `,
+    );
+    assert.isTrue(Option.isSome(yield* s.store.getOperation(idOf(young))));
+    assert.deepEqual(Option.getOrThrow(yield* s.store.getOperation(receiverId)), receiver);
+    assert.deepEqual(yield* ordinaryReceipts, ordinary);
+    assert.deepEqual(yield* s.service.dispatch(original, operator), originalReceipt);
   }).pipe(Effect.provide(fixtureLayer())),
 );

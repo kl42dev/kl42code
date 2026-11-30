@@ -7,11 +7,13 @@ import {
   EnvironmentId,
   EventId,
   NodeId,
+  RemoteComposerStopFeedbackV1,
   RunId,
   ThreadId,
   ThreadTaskKey,
   type OrchestrationV2DomainEvent,
   type PeerLink,
+  type ThreadTaskOutcomeV1,
 } from "@t3tools/contracts";
 import { TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
 import * as Clock from "effect/Clock";
@@ -27,6 +29,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import composerFeedback from "../../../../packages/contracts/src/__fixtures__/remoteComposerStop.json" with { type: "json" };
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
@@ -41,6 +44,7 @@ import {
   ComposerStopTargetPayload,
   REMOTE_COMPOSER_STOP_HORIZON_MS,
   REMOTE_COMPOSER_STOP_SEND_METHOD,
+  REMOTE_COMPOSER_STOP_UNVERIFIED,
   ThreadTaskStopStore,
   composerStopDigest,
   composerStopOperationId,
@@ -48,7 +52,9 @@ import {
 
 const threadId = ThreadId.make("parent");
 const environmentId = EnvironmentId.make("source");
-const destination = EnvironmentId.make("destination");
+const destination = EnvironmentId.make("peer");
+const child = ThreadId.make("child");
+const twoChildren = [ThreadId.make("child-a"), child];
 const bootId = "composer-test-boot";
 const session = (id: string): AuthenticatedSession => ({
   sessionId: AuthSessionId.make(id),
@@ -58,8 +64,17 @@ const session = (id: string): AuthenticatedSession => ({
 });
 const first = session("first");
 const second = session("second");
+const trustedOperator = (deadlineNanos: bigint) => ({
+  ...first,
+  teamHost: {
+    enrollmentId: TeamHostEnrollmentId.make("composer-test-team"),
+    profile: "trusted-operator" as const,
+    deadlineNanos,
+  },
+});
 const press = (name: string) => ({ threadId, commandId: CommandId.make(name) });
 const encodePayload = Schema.encodeEffect(Schema.fromJsonString(ComposerStopTargetPayload));
+const encodeFeedback = Schema.encodeEffect(RemoteComposerStopFeedbackV1);
 
 const fixture = Effect.gen(function* () {
   const now = yield* DateTime.now;
@@ -69,7 +84,7 @@ const fixture = Effect.gen(function* () {
   const authorized = yield* Ref.make(true);
   const link = yield* Ref.make<PeerLink>({
     environmentId: destination,
-    label: "Receiver",
+    label: "Remote environment",
     urls: ["http://127.0.0.1:1"],
     access: "full-access",
     linkedAt: now,
@@ -79,6 +94,7 @@ const fixture = Effect.gen(function* () {
   });
   const grantChanges = yield* PubSub.unbounded<void>();
   const sessions = yield* PubSub.unbounded<SessionStore.SessionCredentialChange>();
+  const enrollments = yield* PubSub.unbounded<void>();
   const store = yield* ThreadTaskStopStore;
   const parent = idleThreadProjection(liveThreadShell(threadId)).thread;
   const liveParent = yield* Ref.make(parent);
@@ -128,7 +144,9 @@ const fixture = Effect.gen(function* () {
               streamDomainEvents: Stream.fromPubSub(domainEvents),
             }),
             Layer.mock(Projections.ProjectionStoreV2)({ findThread: () => Ref.get(liveParent) }),
-            Layer.mock(TeamHostEnrollments.TeamHostEnrollments)({ changes: Stream.never }),
+            Layer.mock(TeamHostEnrollments.TeamHostEnrollments)({
+              changes: Stream.fromPubSub(enrollments),
+            }),
             Layer.mock(PeerLinks.PeerLinks)({
               enabled: Ref.get(linked),
               get: () => Ref.get(link).pipe(Effect.asSome),
@@ -148,7 +166,7 @@ const fixture = Effect.gen(function* () {
   const register = Effect.fn("ComposerFeedbackTest.register")(function* (
     input: ReturnType<typeof press>,
     owner: AuthenticatedSession,
-    count = 1,
+    selection: ReadonlyArray<ThreadId> | "cohort_exceeded" = [child],
   ) {
     const operationId = composerStopOperationId(environmentId, input.threadId, input.commandId);
     yield* store.insertOperation({
@@ -163,8 +181,8 @@ const fixture = Effect.gen(function* () {
       canonicalRequestDigest: composerStopDigest([operationId, owner.sessionId]),
       requestedAt: now,
       targets: yield* Effect.forEach(
-        Array.from({ length: count }, (_, ordinal) => ordinal),
-        (ordinal) =>
+        selection === "cohort_exceeded" ? [undefined] : selection,
+        (childId, ordinal) =>
           encodePayload({
             bootId,
             authority: {
@@ -182,24 +200,31 @@ const fixture = Effect.gen(function* () {
               principal: owner.subject,
             },
             deadlineNanos: String(mono + 20_000_000_000n),
-            target: {
-              environmentId: destination,
-              threadId: ThreadId.make(`child-${ordinal}`),
-              taskId: NodeId.make(`task-${ordinal}`),
-              runId: RunId.make(`run-${ordinal}`),
-              grantFingerprint: composerStopDigest("first-grant"),
-              modeLimit: {
-                runtimeMode: parent.runtimeMode,
-                interactionMode: parent.interactionMode,
-              },
-            },
+            ...(childId === undefined
+              ? { composerReason: "cohort_exceeded" as const }
+              : {
+                  target: {
+                    environmentId: destination,
+                    threadId: childId,
+                    taskId: NodeId.make(`task-${ordinal}`),
+                    runId: RunId.make(`run-${ordinal}`),
+                    grantFingerprint: composerStopDigest("first-grant"),
+                    modeLimit: {
+                      runtimeMode: parent.runtimeMode,
+                      interactionMode: parent.interactionMode,
+                    },
+                  },
+                }),
           }).pipe(
             Effect.map((payloadJson) => ({
               ordinal,
               rowKey: ThreadTaskKey.make("f".repeat(64)),
               action: "cancelRemoteDelegateStart" as const,
-              targetKind: "composer" as const,
-              outcome: { state: "accepted" as const },
+              targetKind: childId === undefined ? ("sync" as const) : ("composer" as const),
+              outcome:
+                childId === undefined
+                  ? REMOTE_COMPOSER_STOP_UNVERIFIED
+                  : { state: "accepted" as const },
               payloadJson,
             })),
           ),
@@ -227,6 +252,7 @@ const fixture = Effect.gen(function* () {
     link,
     grantChanges,
     sessions,
+    enrollments,
     liveParent,
     domainEvents,
     store,
@@ -299,7 +325,7 @@ it.effect.each(["unlink", "re-pair", "revoke", "deadline"] as const)(
     Effect.gen(function* () {
       const f = yield* fixture;
       const input = press(kind);
-      yield* f.register(input, first, 2);
+      yield* f.register(input, first, twoChildren);
       const feed = yield* f.observe(input, first);
       switch (kind) {
         case "unlink":
@@ -374,23 +400,19 @@ it.effect.each([
   }).pipe(Effect.provide(database)),
 );
 
-it.effect("gives a trusted operator a coarse result within the original monotonic lease", () =>
+it.effect.each(["lease", "enrollment"] as const)("redacts trusted operator feedback on %s", (cut) =>
   Effect.gen(function* () {
     const f = yield* fixture;
-    const input = press("team-original-lease");
+    const input = press(cut);
     const mono = yield* Clock.monotonicTimeNanos;
-    const teamHost = {
-      enrollmentId: TeamHostEnrollmentId.make("composer-test-team"),
-      profile: "trusted-operator" as const,
-      deadlineNanos: mono + 2_000_000_000n,
-    };
-    const operator = { ...first, teamHost };
-    yield* f.register(input, operator, 2);
-    const feed = yield* f.observe(input, {
-      ...operator,
-      teamHost: { ...teamHost, deadlineNanos: mono + 30_000_000_000n },
-    });
-    yield* TestClock.adjust(2_000);
+    yield* f.register(input, trustedOperator(mono + 2_000_000_000n), twoChildren);
+    const feed = yield* f.observe(input, trustedOperator(mono + 30_000_000_000n));
+    if (cut === "lease") {
+      yield* TestClock.adjust(2_000);
+    } else {
+      yield* Ref.set(f.authorized, false);
+      yield* PubSub.publish(f.enrollments, undefined);
+    }
     const frames = yield* Fiber.join(feed);
     assert.deepEqual(frames, [
       {
@@ -409,4 +431,76 @@ it.effect("gives a trusted operator a coarse result within the original monotoni
       },
     ]);
   }).pipe(Effect.provide(database)),
+);
+
+type FixtureCase = {
+  readonly outcomes?: ReadonlyArray<ThreadTaskOutcomeV1 | "peer_offline">;
+  readonly cohortExceeded?: true;
+  readonly accessLost?: true;
+  readonly teamHost?: true;
+};
+type FixtureEntry = keyof typeof composerFeedback;
+const fixtureCases: Record<FixtureEntry, FixtureCase> = {
+  pending: {},
+  removed: { outcomes: [{ state: "confirmed", disposition: "removed" }] },
+  cancelled: { outcomes: [{ state: "confirmed", disposition: "cancelled" }] },
+  phase_unsupported: { outcomes: [{ state: "unsupported", reason: "phase_unsupported" }] },
+  unproven_binding: { outcomes: [{ state: "unsupported", reason: "unproven_binding" }] },
+  stale_generation: { outcomes: [{ state: "refused", reason: "stale_generation" }] },
+  mode_limit: { outcomes: [{ state: "refused", reason: "mode_limit" }] },
+  thread_deleted: { outcomes: [{ state: "refused", reason: "thread_deleted" }] },
+  already_ended: { outcomes: [{ state: "ended" }] },
+  peer_offline: { outcomes: ["peer_offline"] },
+  peer_unsupported: { outcomes: [{ state: "unsupported", reason: "peer_unsupported" }] },
+  cohort_exceeded: { cohortExceeded: true },
+  unverified: { outcomes: [REMOTE_COMPOSER_STOP_UNVERIFIED] },
+  mixed: {
+    outcomes: [
+      { state: "confirmed", disposition: "cancelled" },
+      { state: "unsupported", reason: "phase_unsupported" },
+    ],
+  },
+  access_lost: { accessLost: true },
+  trusted_operator_pending: { teamHost: true },
+  trusted_operator_confirmed: {
+    teamHost: true,
+    outcomes: [{ state: "confirmed", disposition: "cancelled" }],
+  },
+  trusted_operator_access_lost: { teamHost: true, accessLost: true },
+};
+
+it.effect.each(Object.keys(fixtureCases) as FixtureEntry[])(
+  "emits the frozen composer feedback fixture for %s",
+  (key) =>
+    Effect.gen(function* () {
+      const { outcomes = [], cohortExceeded, accessLost, teamHost } = fixtureCases[key];
+      const f = yield* fixture;
+      const input = press("guarded-press");
+      const mono = yield* Clock.monotonicTimeNanos;
+      const owner = teamHost ? trustedOperator(mono + 30_000_000_000n) : first;
+      yield* f.register(
+        input,
+        owner,
+        cohortExceeded ? "cohort_exceeded" : outcomes.length > 1 ? twoChildren : [child],
+      );
+      for (const outcome of outcomes) {
+        const { target } = Option.getOrThrow(
+          yield* f.store.claimNextTarget({ workerId: "fixture" }),
+        );
+        assert.isTrue(yield* f.store.markComposerIssueIntent(target));
+        assert.isTrue(
+          yield* f.store.settleComposerTarget(
+            target,
+            outcome === "peer_offline" ? REMOTE_COMPOSER_STOP_UNVERIFIED : outcome,
+            outcome === "peer_offline" ? outcome : undefined,
+          ),
+        );
+      }
+      if (accessLost) yield* Ref.set(f.linked, false);
+      const frame = Option.getOrThrow(
+        yield* f.service.subscribe(input, owner).pipe(Stream.runHead),
+      );
+      const json = yield* encodeFeedback(frame);
+      assert.deepStrictEqual(json, composerFeedback[key]);
+    }).pipe(Effect.provide(database)),
 );

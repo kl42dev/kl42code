@@ -203,7 +203,8 @@
     "entries": [
       {
         "presentationState": "unverified",
-        "reason": "unverified"
+        "reason": "unverified",
+        "destinationLabel": "Remote environment"
       }
     ]
   },
