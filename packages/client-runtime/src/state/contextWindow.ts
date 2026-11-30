@@ -4,6 +4,7 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ProviderTurnTokenUsage,
   type OrchestrationV2ProviderThread,
+  type ProviderDriverKind,
   type ServerProvider,
   type ServerSettings,
   type ThreadTokenUsageSnapshot,
@@ -12,6 +13,7 @@ import {
   CLAUDE_RESUME_COMPACTION_NEVER_ANSWER,
   COMPACTION_SUGGESTION_MIN_TOKENS,
   isClaudeResumeCompactionQuestion,
+  suppressesClaudeLegacyIdleCompaction,
 } from "@t3tools/shared/claudeCompaction";
 import * as DateTime from "effect/DateTime";
 
@@ -280,6 +282,54 @@ export function shouldOfferResumeCompaction(input: {
 }
 
 /**
+ * Whether a synchronized client projection suppresses Claude's legacy return compaction.
+ * Clients do not carry the server's live session generation on the wire, so they suppress
+ * committed effective Off on `claudeAgent` while applied native threshold suppression stays
+ * server-authoritative.
+ */
+export function suppressesClientLegacyIdleCompaction(input: {
+  readonly driver: ProviderDriverKind | null | undefined;
+  readonly projection:
+    | Pick<ThreadStructure, "thread" | "effectiveContextPolicy">
+    | null
+    | undefined;
+  readonly selection: ModelSelection | null | undefined;
+}): boolean {
+  if (input.driver == null || input.projection == null || input.selection == null) return false;
+  const effective = input.projection.effectiveContextPolicy;
+  const thread = input.projection.thread;
+  const committedThreadPolicy =
+    thread.contextPolicy !== undefined && thread.contextPolicyRevision !== undefined
+      ? {
+          policy: thread.contextPolicy,
+          key: {
+            source: "thread" as const,
+            revision: thread.contextPolicyRevision,
+          },
+          threadRevision: thread.contextPolicyRevision,
+        }
+      : undefined;
+  const resolved =
+    effective !== undefined
+      ? {
+          policy: effective.policy,
+          key: effective.key,
+          ...(thread.contextPolicyRevision === undefined
+            ? {}
+            : { threadRevision: thread.contextPolicyRevision }),
+        }
+      : committedThreadPolicy;
+  if (resolved === undefined) return false;
+  return suppressesClaudeLegacyIdleCompaction({
+    driver: input.driver,
+    desired: {
+      ...resolved,
+      basis: { modelSelection: input.selection },
+    },
+  });
+}
+
+/**
  * The tokens a plain send into an idle thread compacts first, as web's composer does under
  * "When you return", or null when it sends as is. Web reads the same state for its "Compact and
  * send" button. A send that hands off to another conversation starts that one fresh, so only the
@@ -289,6 +339,7 @@ export function compactBeforeSendTokens(input: {
   readonly projection: Pick<
     ThreadStructure,
     | "thread"
+    | "effectiveContextPolicy"
     | "contextTransfers"
     | "providerThreads"
     | "providerTurns"
@@ -303,6 +354,7 @@ export function compactBeforeSendTokens(input: {
     ServerSettings,
     "providerInstances" | "compactIdleThreads" | "idleCompaction"
   >;
+  readonly synchronized?: boolean;
   readonly text: string;
   readonly threadIdle: boolean;
   readonly now: string;
@@ -314,6 +366,12 @@ export function compactBeforeSendTokens(input: {
     !input.threadIdle ||
     COMPACT_COMMAND_PATTERN.test(input.text) ||
     resolveIdleCompaction(input.settings, provider.instanceId) === "off" ||
+    (input.synchronized !== false &&
+      suppressesClientLegacyIdleCompaction({
+        driver: provider.driver,
+        projection,
+        selection: input.selection,
+      })) ||
     !provider.slashCommands.some((command) => command.name === "compact") ||
     resolvePendingHandoff(projection, input.selection, input.providers) !== null ||
     projection.runtimeRequests.some((request) => request.status === "pending") ||
