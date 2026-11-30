@@ -8,6 +8,9 @@ import {
   EnvironmentHttpApi,
   EnvironmentId,
   type ExecutionEnvironmentCapabilities,
+  ExecutionEnvironmentDescriptor,
+  PEER_LINK_ACCEPT_DELEGATED_STOP_HEADER,
+  THREAD_TASKS_MAX_FRAME_BYTES,
   MCP_PEER_LINK_SOFTWARE_ID,
   type PeerLink,
   type PeerLinkCreateInput,
@@ -38,6 +41,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassification";
@@ -137,6 +142,7 @@ export class PeerLinks extends Context.Service<
     readonly resolve: (
       environmentId: EnvironmentId,
       onGrantRead?: (generation: string) => void,
+      composerProbe?: { readonly budgetMs: number },
     ) => Effect.Effect<ResolvedPeerLink, PeerLinkError>;
     /** Records the outcome of a call, so listing shows whether the peer answered last time. */
     readonly recordOutcome: (
@@ -260,6 +266,33 @@ export const LoopbackHost = Context.Reference<(host: string) => boolean>(
 const linkLimitsHold = (peer: { readonly capabilities: ExecutionEnvironmentCapabilities }) =>
   peer.capabilities.mcpModeLimitHeader === true && peer.capabilities.linkFence === true;
 
+export const readComposerStopReply = Effect.fn("PeerLinks.readComposerStopReply")(function* (
+  response: HttpClientResponse.HttpClientResponse,
+) {
+  const limit = THREAD_TASKS_MAX_FRAME_BYTES;
+  if (Number(response.headers["content-length"]) > limit)
+    return yield* Effect.fail("invalid" as const);
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  yield* response.stream.pipe(
+    Stream.mapError(() => "lost" as const),
+    Stream.runForEach((chunk) => {
+      length += chunk.byteLength;
+      if (length > limit) return Effect.fail("invalid" as const);
+      chunks.push(chunk);
+      return Effect.void;
+    }),
+  );
+  return yield* Effect.try({
+    try: () => new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, length)),
+    catch: () => "invalid" as const,
+  });
+});
+
+const decodeComposerDescriptor = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ExecutionEnvironmentDescriptor),
+);
+
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
@@ -363,6 +396,18 @@ const make = Effect.gen(function* () {
       Effect.mapError((error) => probeFailure(origin, error, timeout)),
     );
   };
+
+  const probeComposerStop = Effect.fn("PeerLinks.probeComposerStop")(function* (origin: string) {
+    const response = yield* peerHttpClient.execute(
+      HttpClientRequest.get(`${origin}/.well-known/t3/environment`).pipe(
+        HttpClientRequest.setHeader(PEER_LINK_ACCEPT_DELEGATED_STOP_HEADER, "1"),
+      ),
+    );
+    if (response.status !== 200) return yield* Effect.fail("invalid" as const);
+    return yield* readComposerStopReply(response).pipe(
+      Effect.flatMap((body) => Effect.fromOption(decodeComposerDescriptor(body))),
+    );
+  });
 
   /** Whether `url` answers as `environmentId`, counting any failure as no. */
   const answersAs = Effect.fn("PeerLinks.answersAs")(function* (
@@ -787,7 +832,7 @@ const make = Effect.gen(function* () {
   );
 
   const resolve: PeerLinks["Service"]["resolve"] = Effect.fn("PeerLinks.resolve")(
-    function* (environmentId, onGrantRead) {
+    function* (environmentId, onGrantRead, composerProbe) {
       const notLinked = new PeerLinkError({
         reason: "unknown_link",
         message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
@@ -820,10 +865,16 @@ const make = Effect.gen(function* () {
           ? Option.none()
           : yield* Effect.raceAll(
               link.urls.map((url) =>
-                answersAs(url, environmentId).pipe(
-                  Effect.flatMap(Effect.fromOption),
-                  Effect.map((peer) => ({ url, peer })),
-                ),
+                (composerProbe === undefined
+                  ? answersAs(url, environmentId).pipe(Effect.flatMap(Effect.fromOption))
+                  : probeComposerStop(url).pipe(
+                      Effect.timeout(Math.min(composerProbe.budgetMs, 5_000)),
+                      Effect.filterOrElse(
+                        (peer) => peer.environmentId === environmentId,
+                        () => Effect.fail("invalid" as const),
+                      ),
+                    )
+                ).pipe(Effect.map((peer) => ({ url, peer }))),
               ),
             ).pipe(Effect.option);
       if (Option.isNone(answered)) {

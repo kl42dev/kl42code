@@ -7,6 +7,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -105,8 +106,45 @@ export const layerThreadTaskActionsEnabled = Layer.effect(
 
 export class PeerComposerStopGate extends Context.Service<
   PeerComposerStopGate,
-  { readonly enabled: Effect.Effect<boolean> }
+  {
+    readonly enabled: Effect.Effect<boolean>;
+    readonly isOpen?: () => boolean;
+    readonly enter?: () => (() => void) | undefined;
+    readonly close?: () => void;
+    readonly drain?: Effect.Effect<void>;
+  }
 >()("t3/environment/ServerEnvironment/PeerComposerStopGate") {}
+
+export const layerPeerComposerStopGate = Layer.effect(
+  PeerComposerStopGate,
+  Effect.gen(function* () {
+    let open = yield* ServerConfig.remoteComposerStopEnabled.pipe(
+      Effect.orElseSucceed(() => false),
+    );
+    let active = 0;
+    const drained = yield* Deferred.make<void>();
+    const signalIfDrained = () => {
+      if (!open && active === 0) Deferred.doneUnsafe(drained, Effect.void);
+    };
+    return PeerComposerStopGate.of({
+      enabled: Effect.sync(() => open),
+      isOpen: () => open,
+      enter: () => {
+        if (!open) return undefined;
+        active += 1;
+        return () => {
+          active -= 1;
+          signalIfDrained();
+        };
+      },
+      close: () => {
+        open = false;
+        signalIfDrained();
+      },
+      drain: Deferred.await(drained),
+    });
+  }),
+);
 
 function platformOs(platform: NodeJS.Platform): ExecutionEnvironmentDescriptor["platform"]["os"] {
   switch (platform) {

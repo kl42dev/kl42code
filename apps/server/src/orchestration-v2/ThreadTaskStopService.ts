@@ -1,6 +1,7 @@
 import {
   AuthEnvironmentScopes,
   AuthSessionId,
+  REMOTE_COMPOSER_STOP_MAX_TARGETS,
   DEFAULT_THREAD_TASKS_POLICY,
   threadTaskPermissionClass,
   ThreadTasksError,
@@ -47,6 +48,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as EnvironmentAuthPolicy from "../auth/EnvironmentAuthPolicy.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
@@ -85,7 +87,9 @@ import {
   authorizeDelayedTarget,
   ThreadTaskProviderStopIssuer,
 } from "./ThreadTaskProviderStopIssuer.ts";
+import { RemoteComposerStopWorker } from "./RemoteComposerStopWorker.ts";
 import {
+  REMOTE_COMPOSER_STOP_SEND_METHOD,
   isTerminalThreadTaskOutcome,
   summarizeThreadTaskOperation,
   ThreadTaskStopStore,
@@ -300,6 +304,7 @@ export class ThreadTaskStopWorker extends Context.Service<
   {
     readonly awaitWork: Effect.Effect<void>;
     readonly runOnce: Effect.Effect<boolean, ThreadTasksError>;
+    readonly runIn?: (scope: Scope.Scope) => Effect.Effect<boolean, ThreadTasksError>;
     readonly nextClaimableAt: Effect.Effect<Option.Option<DateTime.Utc>, ThreadTasksError>;
     readonly hasWorkForDrain: Effect.Effect<boolean, ThreadTasksError>;
   }
@@ -1599,26 +1604,72 @@ export const layerWorkerWithOptions = (
         });
       });
 
-      // Mask claim through handoff so interruption cannot leave a claimed leader without a slot owner.
-      const runOnce = Effect.uninterruptibleMask((restore) =>
-        Effect.gen(function* () {
-          const claimedOpt = yield* store
-            .claimNextTarget({ workerId, exact: settlement })
-            .pipe(Effect.ensuring(settlement.start));
-          if (Option.isNone(claimedOpt)) return false;
-          const { target } = claimedOpt.value;
-          if (target.targetKind === "provider") {
-            const job = settlement.claimedJob(target);
-            if (job === undefined) return yield* new ThreadTasksError({ reason: "unavailable" });
-            yield* restore(issueExact(claimedOpt.value, job)).pipe(
-              Effect.ensuring(Effect.sync(() => job.finish())),
-            );
-          } else {
-            yield* restore(issueLegacy(claimedOpt.value));
-          }
-          return true;
-        }),
+      const composerWorker = Option.getOrUndefined(
+        yield* Effect.serviceOption(RemoteComposerStopWorker),
       );
+      let composerClaims = 0;
+      const composerFull = () => composerClaims >= REMOTE_COMPOSER_STOP_MAX_TARGETS;
+
+      // Mask claim through handoff so interruption cannot orphan a reserved slot.
+      const run = (scope?: Scope.Scope) =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const reserve = composerWorker?.canIssue() === true && !composerFull();
+            if (reserve) composerClaims += 1;
+            let handedOff = false;
+            try {
+              const claimedOpt = yield* store
+                .claimNextTarget({
+                  workerId,
+                  exact: settlement,
+                  ...(!reserve
+                    ? { composer: composerWorker?.canIssue() === true ? "blocked" : "disabled" }
+                    : {}),
+                })
+                .pipe(Effect.ensuring(settlement.start));
+              if (Option.isNone(claimedOpt)) return false;
+              const { target, operation } = claimedOpt.value;
+              if (
+                operation.requestMethod === REMOTE_COMPOSER_STOP_SEND_METHOD &&
+                composerWorker !== undefined
+              ) {
+                const issue = composerWorker.issue(claimedOpt.value).pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      composerClaims -= 1;
+                    }).pipe(Effect.andThen(store.notifyAvailable)),
+                  ),
+                );
+                handedOff = true;
+                yield* store.notifyAvailable;
+                if (scope === undefined) yield* restore(issue);
+                else
+                  yield* Effect.forkIn(
+                    Effect.interruptible(
+                      issue.pipe(
+                        Effect.catch(() =>
+                          Effect.logWarning("Remote composer Stop settlement unavailable"),
+                        ),
+                      ),
+                    ),
+                    scope,
+                  );
+              } else if (target.targetKind === "provider") {
+                const job = settlement.claimedJob(target);
+                if (job === undefined)
+                  return yield* new ThreadTasksError({ reason: "unavailable" });
+                yield* restore(issueExact(claimedOpt.value, job)).pipe(
+                  Effect.ensuring(Effect.sync(() => job.finish())),
+                );
+              } else {
+                yield* restore(issueLegacy(claimedOpt.value));
+              }
+              return true;
+            } finally {
+              if (reserve && !handedOff) composerClaims -= 1;
+            }
+          }),
+        );
 
       const issueLegacy = Effect.fnUntraced(function* ({
         target,
@@ -1731,8 +1782,9 @@ export const layerWorkerWithOptions = (
 
       return ThreadTaskStopWorker.of({
         awaitWork: store.awaitAvailable,
-        runOnce,
-        nextClaimableAt: store.nextClaimableAt(settlement),
+        runOnce: run(),
+        ...(composerWorker === undefined ? {} : { runIn: run }),
+        nextClaimableAt: Effect.suspend(() => store.nextClaimableAt(settlement, composerFull())),
         hasWorkForDrain: store.hasWorkForDrain(settlement),
       });
     }),

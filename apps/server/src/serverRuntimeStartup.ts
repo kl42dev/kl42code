@@ -484,12 +484,16 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const random = yield* SecureRandom.SecureRandom;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
 
+  const composerGate = Option.getOrUndefined(
+    yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate),
+  );
   const commandGate = yield* makeCommandGate;
   const httpListening = yield* Deferred.make<void>();
   const effectWorkerFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
+      composerGate?.close?.();
       yield* commandGate.failCommandReady(
         new ServerRuntimeStartupError({
           mode: serverConfig.mode,
@@ -499,6 +503,9 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         }),
       );
       exactSettlement?.close();
+      if (composerGate?.drain !== undefined) {
+        yield* composerGate.drain.pipe(Effect.timeoutOption(20_000));
+      }
       const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
       if (workerFiber !== null) {
         yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);

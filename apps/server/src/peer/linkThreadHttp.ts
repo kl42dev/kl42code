@@ -212,50 +212,61 @@ const composerStopRoute = (
   HttpRouter.add(
     "POST",
     route,
-    Effect.gen(function* () {
-      const timeout = PeerComposerStopReceiver.PEER_COMPOSER_STOP_RECEIVE_TIMEOUT_MS;
-      const deadlineNanos = (yield* Clock.monotonicTimeNanos) + BigInt(timeout) * 1_000_000n;
-      if (!(yield* peerComposerStopAvailable)) return refusal(404, "not_available");
-      const request = yield* HttpServerRequest.HttpServerRequest;
-      if (request.headers.origin !== undefined) return refusal(403, "origin_not_allowed");
-      const auth = yield* EnvironmentAuth.EnvironmentAuth;
-      const verify = auth.verifyPeerBearer(request);
-      const session = yield* verify.pipe(Effect.option);
-      if (Option.isNone(session)) return refusal(401, "unauthorized");
-      const header = request.headers[McpInvocationContext.MODE_LIMIT_HEADER];
-      const headerMode =
-        header === undefined ? Option.none() : McpInvocationContext.parseModeLimit(header);
-      if (header !== undefined && Option.isNone(headerMode))
-        return refusal(400, "invalid_mode_limit");
-      const body = yield* readBoundedBody(request, THREAD_TASKS_MAX_FRAME_BYTES).pipe(
-        Effect.result,
-      );
-      if (body._tag === "Failure") {
-        return body.failure === "payload_too_large"
-          ? refusal(413, "payload_too_large")
-          : refusal(400, "invalid_request");
-      }
-      const decoded = (receiptOnly ? decodeComposerRead : decodeComposerPost)(body.success);
-      if (Option.isNone(decoded)) return refusal(400, "invalid_request");
-      if (decoded.value.kind !== "composer") return refusal(400, "unsupported_kind");
-      const result = yield* receiver
-        .receive({
-          request: decoded.value,
-          receiptOnly,
-          admitted: session.value,
-          verify,
-          headerLimit: Option.getOrUndefined(headerMode),
-          deadlineNanos,
-        })
-        .pipe(Effect.result);
-      if (result._tag === "Failure") {
-        const { reason } = result.failure;
-        return refusal(composerStopStatus[reason], reason);
-      }
-      if (threadTasksJsonBytes(result.success) > THREAD_TASKS_MAX_FRAME_BYTES)
-        return refusal(503, "receiver_unavailable");
-      return HttpServerResponse.jsonUnsafe(result.success, { headers: NO_STORE });
-    }).pipe(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const timeout = PeerComposerStopReceiver.PEER_COMPOSER_STOP_RECEIVE_TIMEOUT_MS;
+        const deadlineNanos = (yield* Clock.monotonicTimeNanos) + BigInt(timeout) * 1_000_000n;
+        if (!(yield* peerComposerStopAvailable)) return refusal(404, "not_available");
+        const gate = Option.getOrUndefined(
+          yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate),
+        );
+        if (gate?.enter !== undefined) {
+          const leave = yield* Effect.acquireRelease(Effect.sync(gate.enter), (release) =>
+            Effect.sync(() => release?.()),
+          );
+          if (leave === undefined) return refusal(404, "not_available");
+        }
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        if (request.headers.origin !== undefined) return refusal(403, "origin_not_allowed");
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const verify = auth.verifyPeerBearer(request);
+        const session = yield* verify.pipe(Effect.option);
+        if (Option.isNone(session)) return refusal(401, "unauthorized");
+        const header = request.headers[McpInvocationContext.MODE_LIMIT_HEADER];
+        const headerMode =
+          header === undefined ? Option.none() : McpInvocationContext.parseModeLimit(header);
+        if (header !== undefined && Option.isNone(headerMode))
+          return refusal(400, "invalid_mode_limit");
+        const body = yield* readBoundedBody(request, THREAD_TASKS_MAX_FRAME_BYTES).pipe(
+          Effect.result,
+        );
+        if (body._tag === "Failure") {
+          return body.failure === "payload_too_large"
+            ? refusal(413, "payload_too_large")
+            : refusal(400, "invalid_request");
+        }
+        const decoded = (receiptOnly ? decodeComposerRead : decodeComposerPost)(body.success);
+        if (Option.isNone(decoded)) return refusal(400, "invalid_request");
+        if (decoded.value.kind !== "composer") return refusal(400, "unsupported_kind");
+        const result = yield* receiver
+          .receive({
+            request: decoded.value,
+            receiptOnly,
+            admitted: session.value,
+            verify,
+            headerLimit: Option.getOrUndefined(headerMode),
+            deadlineNanos,
+          })
+          .pipe(Effect.result);
+        if (result._tag === "Failure") {
+          const { reason } = result.failure;
+          return refusal(composerStopStatus[reason], reason);
+        }
+        if (threadTasksJsonBytes(result.success) > THREAD_TASKS_MAX_FRAME_BYTES)
+          return refusal(503, "receiver_unavailable");
+        return HttpServerResponse.jsonUnsafe(result.success, { headers: NO_STORE });
+      }),
+    ).pipe(
       Effect.timeoutOption(PeerComposerStopReceiver.PEER_COMPOSER_STOP_RECEIVE_TIMEOUT_MS),
       Effect.map(Option.getOrElse(() => refusal(503, "receiver_timeout"))),
     ),

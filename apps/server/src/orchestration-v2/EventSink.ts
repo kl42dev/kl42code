@@ -665,6 +665,7 @@ export interface EventSinkV2Shape {
       readonly effectTypes: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
       readonly reason: string;
     };
+    readonly writeComposerStop?: Effect.Effect<void, import("@t3tools/contracts").ThreadTasksError>;
     readonly rescueComposerMessageId?: MessageId;
     readonly resumeContextRescue?: true;
     readonly expectedRescueStop?: {
@@ -2213,6 +2214,7 @@ const layerBase: Layer.Layer<
             const existing = yield* existingCommandResult(input.commandId);
             return { ...existing, committed: false as const, cancelledEffectIds: [] };
           }
+          if (input.writeComposerStop !== undefined) yield* input.writeComposerStop;
           const linkedCancel =
             input.piDurableCancelLinkedStart === undefined
               ? undefined
@@ -2472,6 +2474,7 @@ const layerBase: Layer.Layer<
           const sequence =
             withRescueClaims.at(-1)?.sequence ??
             (input.effects.length === 0 &&
+            input.writeComposerStop === undefined &&
             input.commandType !== "thread.stop" &&
             input.commandType !== "queue.resume" &&
             input.expectedRescueStop === undefined

@@ -114,7 +114,11 @@ import {
   type ThreadTaskActiveWork,
   type ThreadTasksAuthority,
 } from "./ThreadTasksService.ts";
-import { ThreadTaskStopStore, summarizeThreadTaskOperation } from "./ThreadTaskStopStore.ts";
+import {
+  REMOTE_COMPOSER_STOP_UNVERIFIED,
+  ThreadTaskStopStore,
+  summarizeThreadTaskOperation,
+} from "./ThreadTaskStopStore.ts";
 
 const makeStoreLayer = () => {
   const sqlite = NodeSqliteClient.layer({ filename: ":memory:" });
@@ -1489,7 +1493,17 @@ describe("ThreadTaskStopStore", () => {
           readonly params: ReadonlyArray<unknown>;
         }> = [];
         let currentLabel = "";
+        const transactions = new Map<string, number>();
         const proxiedSql = new Proxy(baseSql, {
+          get(target, property, receiver) {
+            if (property !== "withTransaction") return Reflect.get(target, property, receiver);
+            return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+              baseSql.withTransaction(
+                Effect.sync(() => {
+                  transactions.set(currentLabel, (transactions.get(currentLabel) ?? 0) + 1);
+                }).pipe(Effect.andThen(effect)),
+              );
+          },
           apply(target, thisArg, argArray) {
             const stmt = Reflect.apply(target, thisArg, argArray);
             if (currentLabel.length > 0 && Array.isArray(argArray[0])) {
@@ -1595,6 +1609,21 @@ describe("ThreadTaskStopStore", () => {
         // Capture idle worker queries when only settled receipts exist.
         currentLabel = "idle:claimNextTarget";
         assert.isTrue(Option.isNone(yield* store.claimNextTarget({ workerId: "w-idle" })));
+        currentLabel = "idle:composerGateOff";
+        assert.isTrue(
+          Option.isNone(yield* store.claimNextTarget({ workerId: "w-idle", composer: "disabled" })),
+        );
+        const statementsAt = (label: string) =>
+          captured
+            .filter((entry) => entry.label === label)
+            .map(({ sqlText, params }) => ({ sqlText, params }));
+        assert.deepEqual(
+          statementsAt("idle:claimNextTarget"),
+          statementsAt("idle:composerGateOff"),
+        );
+        assert.equal(statementsAt("idle:claimNextTarget").length, 2);
+        assert.equal(transactions.get("idle:claimNextTarget"), 1);
+        assert.equal(transactions.get("idle:composerGateOff"), 1);
         currentLabel = "idle:nextClaimableAt";
         assert.isTrue(Option.isNone(yield* store.nextClaimableAt()));
         currentLabel = "idle:hasWorkForDrain";
@@ -8416,3 +8445,86 @@ describe("ThreadTaskStopService integration", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 });
+
+it.effect("settles expired, disabled and abandoned composer targets without another issue", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const store = yield* ThreadTaskStopStore;
+    const operationId = ThreadTaskRequestId.make("91f40000-0000-4000-8000-000000000001");
+    yield* store.insertOperation({
+      operationId,
+      threadId,
+      operationKind: "composer",
+      selectionKind: "all",
+      requestMethod: "composer.stop.send.v3",
+      destinationEnvironmentId: envId,
+      principal: defaultAuthority.principal,
+      audience: "ordinary",
+      canonicalRequestDigest: digest,
+      targets: Array.from({ length: 4 }, (_, ordinal) => ({
+        ordinal,
+        rowKey: rowKeyA,
+        action: "cancelRemoteDelegateStart" as const,
+        targetKind: "composer" as const,
+        outcome: { state: "accepted" as const },
+        payloadJson: "{}",
+      })),
+    });
+    const sent = Option.getOrThrow(yield* store.claimNextTarget({ workerId: "before-crash" }));
+    assert.isTrue(yield* store.markComposerIssueIntent(sent.target));
+    assert.isFalse(yield* store.markComposerIssueIntent(sent.target));
+
+    const expired = Option.getOrThrow(
+      yield* store.claimNextTarget({
+        workerId: "before-crash",
+        leaseDurationMs: 1,
+      }),
+    );
+    assert.isTrue(yield* store.markComposerIssueIntent(expired.target));
+    const claimedOnly = Option.getOrThrow(
+      yield* store.claimNextTarget({ workerId: "before-crash" }),
+    );
+    assert.equal(claimedOnly.target.ordinal, 2);
+    yield* TestClock.adjust(Duration.millis(1));
+    assert.isTrue(Option.isNone(yield* store.claimNextTarget({ workerId: "other" })));
+    assert.isFalse(
+      yield* store.settleComposerTarget(expired.target, {
+        state: "confirmed",
+        disposition: "removed",
+      }),
+    );
+    const remaining = Option.getOrThrow(yield* store.getOperation(operationId));
+    assert.equal(remaining.targets[3]?.phase, "pending");
+    assert.isTrue(
+      Option.isNone(yield* store.claimNextTarget({ workerId: "gate-off", composer: "disabled" })),
+    );
+    const disabled = Option.getOrThrow(yield* store.getOperation(operationId));
+    assert.deepInclude(disabled.targets[3], {
+      phase: "settled",
+      attemptCount: 0,
+      issuedAt: null,
+      outcome: REMOTE_COMPOSER_STOP_UNVERIFIED,
+    });
+    assert.deepEqual(yield* store.reconcileAfterProcessLoss(), {
+      settledUnissued: 2,
+      requeued: 0,
+      markedLost: 0,
+    });
+    assert.isTrue(Option.isNone(yield* store.claimNextTarget({ workerId: "after-crash" })));
+    const settled = Option.getOrThrow(yield* store.getOperation(operationId));
+    assert.isTrue(settled.operation.settled);
+    assert.deepEqual(
+      settled.targets.map(({ phase, attemptCount, outcome }) => [
+        phase,
+        attemptCount,
+        outcome.state,
+      ]),
+      [
+        ["settled", 1, "failed"],
+        ["settled", 1, "failed"],
+        ["settled", 1, "failed"],
+        ["settled", 0, "failed"],
+      ],
+    );
+  }).pipe(Effect.provide(makeStoreLayer())),
+);

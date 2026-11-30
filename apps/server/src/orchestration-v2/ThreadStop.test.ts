@@ -25,11 +25,13 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RuntimeRequestId,
+  RunId,
   ScheduledTaskId,
   ThreadId,
   type ThreadTaskGeneration,
   ThreadTaskKey,
   ThreadTaskRequestId,
+  ThreadTasksError,
   type ThreadTasksPolicy,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -116,7 +118,7 @@ const pullRequest = (number: number) => ({
   number,
 });
 
-const createWatchingThread = (threadId: ThreadId, number: number) =>
+const createThread = (threadId: ThreadId) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     yield* orchestrator.dispatch({
@@ -133,8 +135,10 @@ const createWatchingThread = (threadId: ThreadId, number: number) =>
       createdBy: "user",
       creationSource: "web",
     });
-    yield* watch(threadId, number);
   });
+
+const createWatchingThread = (threadId: ThreadId, number: number) =>
+  createThread(threadId).pipe(Effect.andThen(() => watch(threadId, number)));
 
 const watch = (threadId: ThreadId, number: number) =>
   Effect.gen(function* () {
@@ -4104,4 +4108,307 @@ it.effect(
       assert.strictEqual(mixAfter.runs.find((r) => r.id === mixAuto.id)?.queueHeld, false);
       assert.strictEqual(mixAfter.runs.find((r) => r.id === mixUnheld.id)?.queueHeld, false);
     }).pipe(Effect.provide(makeTasksStopLayer())),
+);
+
+const startRemoteStopParent = Effect.fn("ThreadStopTest.startRemoteStopParent")(function* (
+  threadId: ThreadId,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  yield* createThread(threadId);
+  yield* send(threadId, "delegate", "start_immediately");
+  const [run] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+  assert(run?.rootNodeId);
+  yield* orchestrator.dispatch({
+    type: "delegated_task.remote.request",
+    commandId: CommandId.make(`delegate:${threadId}`),
+    parentThreadId: threadId,
+    parentRunId: run.id,
+    parentNodeId: run.rootNodeId,
+    task: "remote child",
+    driver: ProviderDriverKind.make("codex"),
+    modelSelection,
+    remoteChild: {
+      environmentId: EnvironmentId.make("env:guarded-stop"),
+      threadId: ThreadId.make("thread:remote-child"),
+      runId: RunId.make("run:remote-child"),
+      label: "Peer",
+      title: "Child",
+    },
+  });
+  return run;
+});
+
+it.effect.each([
+  ["queued run", "mixed"],
+  ["provider-native subagent", "mixed"],
+  ["limit recovery", "mixed"],
+  ["pending link request", "mixed"],
+  ["restart continuation", "mixed"],
+  ["pull request watch", "mixed"],
+  ["finished local child", "remote"],
+] as const)("classifies a guarded Stop with %s as %s", ([work, expected]) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:guarded-classifier");
+    const run = yield* startRemoteStopParent(threadId);
+    if (work === "queued run") yield* send(threadId, "queued", "queue_after_active");
+    const localChild =
+      work === "finished local child" ? yield* delegate(threadId, "finished local") : undefined;
+    const before = yield* orchestrator.getThreadProjection(threadId);
+    const now = yield* DateTime.now;
+    const event = { threadId, occurredAt: now };
+    yield* projections.apply({
+      ...event,
+      id: EventId.make("event:guarded-parent-ended"),
+      type: "run.updated",
+      payload: { ...run, status: "completed", completedAt: now },
+    });
+
+    switch (work) {
+      case "provider-native subagent": {
+        const [remote] = before.subagents;
+        assert(remote);
+        yield* projections.apply({
+          ...event,
+          id: EventId.make("event:guarded-provider-native"),
+          type: "subagent.updated",
+          payload: {
+            ...remote,
+            id: NodeId.make("node:guarded-provider-native"),
+            origin: "provider_native",
+            status: "running",
+            remoteChild: undefined,
+          },
+        });
+        break;
+      }
+      case "limit recovery":
+        yield* projections.apply({
+          ...event,
+          id: EventId.make("event:guarded-limit-recovery"),
+          type: "thread.metadata-updated",
+          payload: {
+            ...before.thread,
+            limitRecovery: {
+              runId: run.id,
+              resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+              autoResume: true,
+            },
+          },
+        });
+        break;
+      case "pending link request":
+        yield* projections.apply({
+          ...event,
+          id: EventId.make("event:guarded-link-request"),
+          type: "turn-item.updated",
+          payload: {
+            id: TurnItemId.make("item:guarded-link-request"),
+            threadId,
+            runId: run.id,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            title: "Link request",
+            type: "link_request",
+            status: "waiting",
+            linkStatus: "pending",
+            reason: "Link an environment",
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+          },
+        });
+        break;
+      case "restart continuation": {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        yield* outbox.enqueue([
+          {
+            id: "effect:guarded-restart-continuation",
+            commandId: CommandId.make("command:guarded-restart-continuation"),
+            threadId,
+            request: { type: "provider-runtime.continue", sourceRunId: run.id },
+          },
+        ]);
+        break;
+      }
+      case "pull request watch":
+        yield* watch(threadId, 87);
+        break;
+      case "finished local child": {
+        const task = before.subagents.find((candidate) => candidate.childThreadId === localChild);
+        assert(task);
+        yield* projections.apply({
+          ...event,
+          id: EventId.make("event:guarded-local-child-ended"),
+          type: "subagent.updated",
+          payload: {
+            ...task,
+            status: "completed",
+            result: "Done",
+            completedAt: now,
+            completionDelivery: { state: "acknowledged", observedByRunId: null },
+          },
+        });
+        const item = before.turnItems.find(
+          (item) => item.type === "subagent" && item.subagentId === task.id,
+        );
+        assert(item?.type === "subagent");
+        yield* projections.apply({
+          ...event,
+          id: EventId.make("event:guarded-local-item-ended"),
+          type: "turn-item.updated",
+          payload: { ...item, status: "completed", result: "Done" },
+        });
+        break;
+      }
+      case "queued run":
+        assert.isTrue(before.runs.some((run) => run.status === "queued"));
+        break;
+    }
+
+    const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+    const receipt = yield* orchestrator.dispatchGuardedRemoteComposerStop({
+      threadId,
+      commandId: CommandId.make("command:guarded-classifier"),
+      capture: (plan) =>
+        Effect.sync(() => {
+          assert.equal(plan.kind, expected);
+          if (plan.kind === "remote") assert.lengthOf(plan.targets, 1);
+          return Effect.void;
+        }),
+    });
+    assert.equal(receipt.sequence, sequence);
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+  }).pipe(Effect.provide(layerTest.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+it.effect("keeps a protected mailbox delivery when a remote Stop is confirmed", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = ThreadId.make("thread:guarded-mailbox");
+    const run = yield* startRemoteStopParent(threadId);
+    const [task] = (yield* orchestrator.getThreadProjection(threadId)).subagents;
+    assert(task?.remoteChild?.runId && run.activeAttemptId);
+    const now = yield* DateTime.now;
+    const messageId = MessageId.make("message:protected-completion");
+    const effectId = "effect:protected-completion";
+    yield* projections.apply({
+      id: EventId.make("event:guarded-mailbox-cohort"),
+      threadId,
+      occurredAt: now,
+      type: "run.updated",
+      payload: {
+        ...run,
+        status: "completed",
+        completedAt: now,
+        delegatedCompletion: {
+          disposition: "open",
+          nextGeneration: 2,
+          delivery: { generation: 1, messageId, taskIds: [task.id] },
+        },
+      },
+    });
+    yield* outbox.enqueue([
+      {
+        id: effectId,
+        commandId: CommandId.make("command:protected-completion"),
+        threadId,
+        request: {
+          type: "provider-turn.steer",
+          messageId,
+          providerThreadId: ProviderThreadId.make("provider-thread:protected-completion"),
+          providerTurnId: ProviderTurnId.make("provider-turn:protected-completion"),
+        },
+      },
+    ]);
+    yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_deliveries
+        (effect_id, operation, thread_id, instance_id, run_id, attempt_id, message_id, storage_id, conversation_id)
+      VALUES (${effectId}, 'steer', ${threadId}, ${instanceId}, ${run.id}, ${run.activeAttemptId},
+        ${messageId}, 'fixture-storage', 1)
+    `;
+    const before = yield* orchestrator.getThreadProjection(threadId);
+    const steer = Option.getOrThrow(yield* outbox.firstSteer(threadId, messageId));
+    const delivery = yield* sink.getPiDurableDelivery(effectId);
+    assert.equal(delivery?.operation, "steer");
+
+    const committed = yield* orchestrator.commitConfirmedRemoteComposerStop({
+      parentThreadId: threadId,
+      binding: {
+        taskId: task.id,
+        environmentId: task.remoteChild.environmentId,
+        threadId: task.remoteChild.threadId,
+        runId: task.remoteChild.runId,
+      },
+      commandId: CommandId.make("command:guarded-mailbox-confirmed"),
+      writeSettled: Effect.die("A protected delivery must prevent confirmed settlement"),
+    });
+    assert.isFalse(committed);
+    const after = yield* orchestrator.getThreadProjection(threadId);
+    assert.deepEqual(after.subagents, before.subagents);
+    assert.deepEqual(after.runs, before.runs);
+    assert.deepEqual(Option.getOrThrow(yield* outbox.firstSteer(threadId, messageId)), steer);
+    assert.deepEqual(yield* sink.getPiDurableDelivery(effectId), delivery);
+  }).pipe(Effect.provide(layerTest.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+it.effect(
+  "commits an eventless guarded Stop only once and rolls back its receipt on a failed write",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("thread:guarded-stop");
+      yield* startRemoteStopParent(threadId);
+
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const commandId = CommandId.make("stop:guarded-mixed");
+      const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+      const writeError = new ThreadTasksError({ reason: "unavailable" });
+      let writes = 0;
+      const capture = (plan: Orchestrator.RemoteComposerStopPlan) => {
+        assert.equal(plan.kind, "mixed");
+        return Effect.succeed(
+          Effect.sync(() => {
+            writes += 1;
+          }),
+        );
+      };
+      const failed = yield* Effect.exit(
+        orchestrator.dispatchGuardedRemoteComposerStop({
+          threadId,
+          commandId,
+          capture: () => Effect.succeed(Effect.fail(writeError)),
+        }),
+      );
+      assert(Exit.isFailure(failed));
+      assert(Option.isNone(yield* receipts.getByCommandId(commandId)));
+
+      const dispatch = orchestrator.dispatchGuardedRemoteComposerStop({
+        threadId,
+        commandId,
+        capture,
+      });
+      assert.equal((yield* dispatch).sequence, sequence);
+      assert.equal((yield* dispatch).sequence, sequence);
+      assert.equal(writes, 1);
+      assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+
+      const legacy = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "thread.stop",
+          threadId,
+          commandId,
+        }),
+      );
+      assert(Exit.isFailure(legacy));
+    }).pipe(Effect.provide(layerTest.pipe(Layer.provideMerge(NodeServices.layer)))),
 );

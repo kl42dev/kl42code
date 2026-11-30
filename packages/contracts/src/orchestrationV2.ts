@@ -4309,6 +4309,8 @@ export type OrchestrationV2ServerCommand =
 
 export const ORCHESTRATION_V2_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",
+  dispatchGuardedRemoteComposerStop: "orchestration.dispatchGuardedRemoteComposerStop",
+  subscribeRemoteComposerStop: "orchestration.subscribeRemoteComposerStop",
   getTurnDiff: "orchestration.getTurnDiff",
   getFullThreadDiff: "orchestration.getFullThreadDiff",
   searchThreads: "orchestration.searchThreads",

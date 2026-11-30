@@ -61,7 +61,12 @@ export const authorizeDelayedTarget = Effect.fn("ThreadTaskStopService.authorize
     readonly authPolicy?: ServerAuthPolicy | undefined;
     readonly policy: ThreadTasksPolicy;
     readonly selectionKind: "row" | "all";
-    readonly target: ThreadTaskIssueTarget;
+    readonly target:
+      | Extract<ThreadTaskIssueTarget, { readonly kind: "tasks" }>
+      | Pick<
+          Extract<ThreadTaskIssueTarget, { readonly kind: "composer" }>,
+          "kind" | "owner" | "authority"
+        >;
   }): Effect.fn.Return<AuthSessions.AuthSessionRecord | null, ThreadTasksError> {
     const { authSessions, enrollments, managedPolicy, authPolicy, policy, selectionKind, target } =
       input;

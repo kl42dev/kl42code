@@ -43,6 +43,13 @@ All linked teams can see the same shared threads. Trusted Operators can run agen
 under the host's OS account. Removing relay access stops fresh assertions. Detaching
 on the host also revokes that team's existing host sessions.
 
+Guarded composer Stop requires a live operate grant at acceptance and again
+before issue. Its feedback belongs to the session that pressed Stop. A trusted
+Team Host operator sees only a coarse result before the original lease expires.
+The receiving peer's private routes bind a single captured run to an authorized
+parent and child on the same link. A reply must pass the version, request key,
+outcome, size and time checks before it can confirm cancellation.
+
 ## A real finding crosses one of these
 
 1. **No credential → session.** Any route or socket that grants access without
@@ -99,6 +106,7 @@ on the host also revokes that team's existing host sessions.
 
 - Session issuance, pairing, token exchange: [`auth/http.ts`](apps/server/src/auth/http.ts), [`auth/EnvironmentAuth.ts`](apps/server/src/auth/EnvironmentAuth.ts), [`auth/dpop.ts`](apps/server/src/auth/dpop.ts)
 - Per-RPC scopes: [`auth/RpcAuthorization.ts`](apps/server/src/auth/RpcAuthorization.ts). [`clientRpcPermissions.ts`](packages/contracts/src/clientRpcPermissions.ts) only drives client UI and is never the boundary.
+- Guarded composer Stop and session-scoped feedback: [`RemoteComposerStopWorker.ts`](apps/server/src/orchestration-v2/RemoteComposerStopWorker.ts), [`RemoteComposerStopService.ts`](apps/server/src/orchestration-v2/RemoteComposerStopService.ts), and [`PeerComposerStopReceiver.ts`](apps/server/src/peer/PeerComposerStopReceiver.ts)
 - MCP: [`auth/McpOAuth.ts`](apps/server/src/auth/McpOAuth.ts), [`mcp/McpToolAccess.ts`](apps/server/src/mcp/McpToolAccess.ts), [`mcp/threadAccess.ts`](apps/server/src/mcp/threadAccess.ts), [`mcp/linkOrigin.ts`](apps/server/src/mcp/linkOrigin.ts)
 - Private peer Stop: [`peer/linkThreadHttp.ts`](apps/server/src/peer/linkThreadHttp.ts) and [`peer/PeerComposerStopReceiver.ts`](apps/server/src/peer/PeerComposerStopReceiver.ts). The write requires the live link's operate grant, original child ownership and admission proof in the same SQLite transaction as cancellation. A live read grant can recover only a receipt bound to that same session and current disclosure limits. Production leaves the route disabled.
 - Guest links: [`guest/GuestShareService.ts`](apps/server/src/guest/GuestShareService.ts)

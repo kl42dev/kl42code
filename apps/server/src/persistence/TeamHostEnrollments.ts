@@ -13,6 +13,8 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -23,6 +25,7 @@ type PersistenceError = PersistenceDecodeError | PersistenceSqlError;
 export class TeamHostEnrollments extends Context.Service<
   TeamHostEnrollments,
   {
+    readonly changes: Stream.Stream<void>;
     readonly current: Effect.Effect<Option.Option<TeamHostEnrollment>, PersistenceError>;
     readonly enroll: (input: {
       readonly enrollment: TeamHostEnrollment;
@@ -112,6 +115,8 @@ const decodeLinkRow = Effect.fnUntraced(function* (operation: string, row: LinkD
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const changes = yield* PubSub.unbounded<void>();
+  const changed = sql.afterCommit(PubSub.publish(changes, undefined).pipe(Effect.asVoid));
 
   const current = Effect.gen(function* () {
     const [row] = yield* sql<{ readonly enrollmentJson: string }>`
@@ -166,7 +171,9 @@ const make = Effect.gen(function* () {
           WHERE enrollment_id = ${enrollment.enrollmentId} AND removed_at IS NULL
             AND enrollment_json = ${encoded} AND challenge_digest = ${challengeDigest}
         `;
-            return row === undefined ? ("conflict" as const) : ("accepted" as const);
+            if (row === undefined) return "conflict" as const;
+            yield* changed;
+            return "accepted" as const;
           }),
         )
         .pipe(Effect.mapError(sqlError("TeamHostEnrollments.enroll")));
@@ -196,6 +203,7 @@ const make = Effect.gen(function* () {
         SET removed_at = coalesce(removed_at, ${removedAt})
         WHERE enrollment_id = ${id} AND removed_at IS NULL
       `.pipe(Effect.mapError(sqlError("TeamHostEnrollments.removeLinks")));
+      yield* changed;
     }
     return rows.length === 1;
   });
@@ -328,6 +336,7 @@ const make = Effect.gen(function* () {
     if (inserted.length !== 1) {
       return { status: "conflict" as const };
     }
+    yield* changed;
     return { status: "accepted" as const, superseded: supersededRows.length > 0 };
   });
 
@@ -347,7 +356,9 @@ const make = Effect.gen(function* () {
       WHERE enrollment_id = ${enrollmentId} AND team_id = ${teamId} AND removed_at IS NULL
       RETURNING approval_id
     `.pipe(Effect.mapError(sqlError("TeamHostEnrollments.detachLink")));
-    return rows.length > 0 ? ("detached" as const) : ("absent" as const);
+    if (rows.length === 0) return "absent" as const;
+    yield* changed;
+    return "detached" as const;
   });
 
   const consume: TeamHostEnrollments["Service"]["consume"] = Effect.fn(
@@ -370,6 +381,7 @@ const make = Effect.gen(function* () {
   });
 
   return TeamHostEnrollments.of({
+    changes: Stream.fromPubSub(changes),
     current,
     enroll,
     isActive,
