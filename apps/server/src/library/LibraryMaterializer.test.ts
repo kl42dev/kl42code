@@ -7,10 +7,11 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import type {
-  LibraryComponentId,
-  LibraryPackageId,
-  LibraryRevisionId,
+import {
+  isPortablePackagePath,
+  type LibraryComponentId,
+  type LibraryPackageId,
+  type LibraryRevisionId,
 } from "@t3tools/contracts/library";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
@@ -1294,43 +1295,65 @@ describe("LibraryMaterializer", () => {
     "enforces path-length bounds, volume EEXIST classification, and strict listing verification",
     () =>
       Effect.gen(function* () {
-        // 1. P2-2: exact platform absolute path length boundary.
+        // 1. P2-2: exact platform absolute path length boundary (padding lives in baseDir so package stays valid on Linux too).
         const maxPathBytes = (yield* HostProcess.Platform) === "darwin" ? 1023 : 4095;
+        const buildPathFixture = (tempRoot: string, componentId: string, targetBytes: number) => {
+          const rel = "data/file.txt";
+          const tail = join(
+            "userdata",
+            "library",
+            "materialized",
+            "v1",
+            PACKAGE_ID,
+            "0".repeat(64),
+            componentId,
+            rel,
+          );
+          let rem = targetBytes - Buffer.byteLength(join(tempRoot, tail));
+          const segs: Array<string> = [];
+          while (rem > 0) {
+            const len = Math.min(200, rem - 1);
+            if (len < 1) break;
+            segs.push("d".repeat(len));
+            rem -= len + 1;
+          }
+          if (rem > 0) segs[segs.length - 1] = `${segs.at(-1)!}${"e".repeat(rem)}`;
+          const baseDir = join(tempRoot, ...segs);
+          return { baseDir, rel, expectedPath: join(baseDir, tail) };
+        };
+        for (const boundary of [1023, 4095]) {
+          const sample = buildPathFixture("/tmp/t3-path-probe", "a".repeat(32), boundary);
+          expect(isPortablePackagePath(`skills/${"a".repeat(32)}/${sample.rel}`)).toBe(true);
+          expect(sample.rel.split("/").length - 1).toBeLessThanOrEqual(
+            SKILL_MATERIALIZATION_LIMITS.maxDepth,
+          );
+          expect(Buffer.byteLength(sample.expectedPath)).toBe(boundary);
+        }
         const runPathCase = (componentId: string, targetBytes: number) =>
           Effect.gen(function* () {
-            const config = yield* ServerConfig.ServerConfig;
-            const mat = yield* LibraryMaterializer.LibraryMaterializer;
-            const prefix = join(
-              config.stateDir,
-              "library",
-              "materialized",
-              "v1",
-              PACKAGE_ID,
-              "0".repeat(64),
+            const tempRoot = yield* makeSafeTempDir("t3-materializer-path-");
+            const { baseDir, rel, expectedPath } = buildPathFixture(
+              tempRoot,
               componentId,
+              targetBytes,
             );
-            let rem = targetBytes - Buffer.byteLength(prefix) - 6;
-            const segs: Array<string> = [];
-            while (rem > 0) {
-              const len = Math.min(200, rem - 1);
-              if (len < 1) break;
-              segs.push("d".repeat(len));
-              rem -= len + 1;
-            }
-            if (rem > 0) segs[segs.length - 1] = `${segs.at(-1)!}${"e".repeat(rem)}`;
-            const rel = `${segs.join("/")}/f.txt`;
-            expect(Buffer.byteLength(`${prefix}/${rel}`)).toBe(targetBytes);
-            const revId = yield* importFixture(singleSkillTree(componentId, { [rel]: "ok" }));
-            const exit = yield* Effect.exit(mat.materialize(refOf(revId, componentId)));
-            return { exit, rel, stateDir: config.stateDir };
-          }).pipe(Effect.provide(makeMaterializerEnv()));
+            expect(Buffer.byteLength(expectedPath)).toBe(targetBytes);
+            mkdir(baseDir, { recursive: true });
+            return yield* Effect.gen(function* () {
+              const config = yield* ServerConfig.ServerConfig;
+              const mat = yield* LibraryMaterializer.LibraryMaterializer;
+              const revId = yield* importFixture(singleSkillTree(componentId, { [rel]: "ok" }));
+              const exit = yield* Effect.exit(mat.materialize(refOf(revId, componentId)));
+              return { exit, rel, stateDir: config.stateDir };
+            }).pipe(Effect.provide(makeMaterializerEnv(baseDir)));
+          });
 
-        const exact = yield* runPathCase("a".repeat(128), maxPathBytes);
+        const exact = yield* runPathCase("a".repeat(32), maxPathBytes);
         expect(Exit.isSuccess(exact.exit)).toBe(true);
         if (Exit.isSuccess(exact.exit)) {
           expect(Buffer.byteLength(join(exact.exit.value.directory, exact.rel))).toBe(maxPathBytes);
         }
-        const over = yield* runPathCase("b".repeat(128), maxPathBytes + 1);
+        const over = yield* runPathCase("b".repeat(32), maxPathBytes + 1);
         expect(failReason(over.exit)).toBe("limit");
         expect(exists(join(over.stateDir, "library", "materialized"))).toBe(false);
 
