@@ -45,6 +45,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
@@ -2392,6 +2393,85 @@ effectIt.effect.each([
   }).pipe(Effect.provide(layerOrchestratorFixture())),
 );
 
+const layerRescueTasksTest = ThreadTasksService.layer.pipe(
+  Layer.provide(
+    Layer.merge(
+      NodeCrypto.layer,
+      Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+        listForThread: () => Effect.succeed([]),
+      }),
+    ),
+  ),
+);
+
+effectIt.effect("reads the rescue stop cut from the same WAL snapshot as Tasks actions", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-tasks-rescue-cut-" });
+
+    yield* Effect.gen(function* () {
+      const tasks = yield* ThreadTasksService.ThreadTasksService;
+      const sink = yield* EventSink.EventSinkV2;
+      const service = yield* ContextRescue.ContextRescueService;
+      const store = yield* Store.ContextRescueStore;
+      const { threadId, events } = yield* makeThread("tasks-rescue-wal");
+      yield* sink.write({ events });
+      const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+      yield* service.start({ threadId, cut, requestId: CommandId.make("reserve-for-wal") }, human);
+
+      for (const [query, projectionAlreadyRead] of [
+        ["AS watches_json", false],
+        ["AS queue_held", true],
+      ] as const) {
+        const before = yield* store.readStopCut(threadId);
+        expect(before).not.toBeNull();
+        const reading = yield* Deferred.make<void>();
+        const writer = yield* Deferred.await(reading).pipe(
+          Effect.andThen(stop(threadId, `stop-${query}`)),
+          Effect.forkScoped,
+        );
+        const work = yield* tasks
+          .readLocal({
+            owner: { environmentId: EnvironmentId.make("rescue-fixture"), threadId },
+            authority: {
+              audience: "ordinary",
+              principal: "owner",
+              sessionId: AuthSessionId.make("rescue-cut-session"),
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            },
+          })
+          .pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) =>
+              statement.compile()[0].includes(query)
+                ? Deferred.succeed(reading, undefined).pipe(
+                    Effect.andThen(Fiber.join(writer)),
+                    Effect.orDie,
+                    Effect.as(statement),
+                  )
+                : Effect.succeed(statement),
+            ),
+          );
+        const after = yield* store.readStopCut(threadId);
+        expect(after?.stopGeneration).toBe(before!.stopGeneration + 1);
+        expect(work.contextRescueStop).toEqual(projectionAlreadyRead ? before : after);
+      }
+    }).pipe(
+      Effect.provide(
+        layerRescueTasksTest.pipe(
+          Layer.provideMerge(
+            layerOrchestratorFixture({
+              databaseLayer: Sqlite.layerFromPath(path.join(directory, "state.sqlite")).pipe(
+                Layer.provide(NodeServices.layer),
+              ),
+            }),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 effectIt.effect.each([
   { case: "Tasks first, ordinary Resume first", tasksFirst: true },
   { case: "rescue first, Rescue Resume first", tasksFirst: false },
@@ -2410,16 +2490,6 @@ effectIt.effect.each([
       sessionId: AuthSessionId.make("rescue-tasks-session"),
       scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
     } as const;
-    const tasksLayer = ThreadTasksService.layer.pipe(
-      Layer.provide(
-        Layer.merge(
-          NodeCrypto.layer,
-          Layer.mock(ScheduledTaskService.ScheduledTaskService)({
-            listForThread: () => Effect.succeed([]),
-          }),
-        ),
-      ),
-    );
     yield* Effect.gen(function* () {
       const tasks = yield* ThreadTasksService.ThreadTasksService;
       const stopTasks = yield* ThreadTaskStopService.ThreadTaskStopService;
@@ -2661,7 +2731,9 @@ effectIt.effect.each([
       expect((yield* readRun())?.queueHeld).toBe(false);
       expect((yield* service.status({ threadId }, human))?.queueHeld).toBe(false);
     }).pipe(
-      Effect.provide(Layer.fresh(ThreadTaskStopService.layer).pipe(Layer.provideMerge(tasksLayer))),
+      Effect.provide(
+        Layer.fresh(ThreadTaskStopService.layer).pipe(Layer.provideMerge(layerRescueTasksTest)),
+      ),
     );
   }).pipe(Effect.provide(layerOrchestratorFixture())),
 );

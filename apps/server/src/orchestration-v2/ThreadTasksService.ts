@@ -532,12 +532,11 @@ const make = Effect.gen(function* () {
             includeChildren: targets.some((t) => t.kind === "subagent"),
           };
     const needSchedules = targets === undefined || targets.some((t) => t.kind === "schedule");
-    const contextRescueStop = yield* (
+    const readRescueStopCut =
       rescueStore
         ?.readStopCut(owner.threadId)
         .pipe(Effect.mapError(() => new ThreadTasksError({ reason: "unavailable" }))) ??
-        Effect.succeed(null)
-    );
+      Effect.succeed(null);
 
     const readProjection = projections
       .getThreadActiveWork(owner.threadId, activeWorkOptions)
@@ -554,7 +553,7 @@ const make = Effect.gen(function* () {
         ? Effect.succeed(null)
         : scheduledTasks.listForThread(owner.threadId).pipe(Effect.option);
 
-    // Fences and their visible rows must observe the same committed versions.
+    // Fences, their visible rows and the rescue cut must observe the same committed versions.
     const actionCut = withActions
       ? yield* sql
           .withTransaction(
@@ -568,7 +567,8 @@ const make = Effect.gen(function* () {
                   Option.isSome(boundSchedules) &&
                   boundSchedules.value.length > 0,
               ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
-              return { activeWork, boundSchedules, stopFences };
+              const contextRescueStop = yield* readRescueStopCut;
+              return { activeWork, boundSchedules, stopFences, contextRescueStop };
             }),
           )
           .pipe(
@@ -577,6 +577,8 @@ const make = Effect.gen(function* () {
             Effect.catchTags({ SqlError: () => new ThreadTasksError({ reason: "unavailable" }) }),
           )
       : undefined;
+    const contextRescueStop =
+      actionCut === undefined ? yield* readRescueStopCut : actionCut.contextRescueStop;
     const activeWork = actionCut?.activeWork ?? (yield* readProjection);
 
     const liveRuntimes =
