@@ -283,6 +283,7 @@ describe("SkillsRouteScreen and ThreadActivePromptsSheet", () => {
     mocks.useSkillsManager.mockReset().mockReturnValue({
       adapter: {},
       snapshot: skillsManagerFixture.draft,
+      setCreateSheetOpen: vi.fn(),
     });
     mocks.environments = [{ environmentId }];
 

@@ -19,6 +19,7 @@ const { mocks } = vi.hoisted(() => {
       appActive: true,
       paneRole: null as "sidebar" | "content" | "inspector" | null,
       backListeners,
+      alert: vi.fn(),
       createSkillsManager: vi.fn(),
       serverConfig: null as unknown,
       environments: [] as ReadonlyArray<{
@@ -49,6 +50,7 @@ vi.mock("gt-react-native", () => ({
 }));
 
 vi.mock("react-native", () => ({
+  Alert: { alert: mocks.alert },
   BackHandler: {
     addEventListener: (_event: string, listener: () => boolean) => {
       mocks.backListeners.add(listener);
@@ -188,13 +190,19 @@ vi.mock("../../components/ui/Sheet", () => ({
   Sheet: ({
     title,
     children,
+    dismissDisabled,
     onClose,
   }: {
     title: string;
     children?: ReactNode;
+    dismissDisabled?: boolean;
     onClose: () => void;
   }) => (
-    <section data-sheet="true" aria-label={title}>
+    <section
+      data-sheet="true"
+      data-dismiss-disabled={dismissDisabled ? "true" : "false"}
+      aria-label={title}
+    >
       <h1>{title}</h1>
       <button aria-label={`Close ${title}`} onClick={onClose}>
         Close sheet
@@ -359,6 +367,7 @@ function mountView(snapshot: SkillsManagerSnapshot, onOpenLabs?: () => void) {
   mocks.appActive = true;
   mocks.paneRole = null;
   mocks.backListeners.clear();
+  mocks.alert.mockReset();
   mocks.horizontalScrollUsed = false;
   const stub = makeStubAdapter(snapshot);
   const container = document.createElement("div");
@@ -676,10 +685,72 @@ describe("SkillsManagerView reverse states and native back", () => {
     expect(createScreen.triggerBack()).toBe(true);
     expect(createScreen.container.querySelector('[data-sheet="true"]')).toBeNull();
   });
+
+  it("asks before discarding unsaved text on system back for both file edit and Create skill sheets", async () => {
+    const typeValue = (input: HTMLInputElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      act(() => {
+        setter?.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+
+    // 1. Inventory skill file editor with unsaved edits
+    using editScreen = mountView(skillsManagerFixture.inventory);
+    await editScreen.press("Edit");
+    const contentInput = editScreen.container.querySelector<HTMLInputElement>(
+      'input[aria-label="Skill file content"]',
+    )!;
+    typeValue(contentInput, "# Review - unsaved edits");
+    expect(
+      editScreen.container
+        .querySelector('[data-sheet="true"]')
+        ?.getAttribute("data-dismiss-disabled"),
+    ).toBe("true");
+    expect(editScreen.triggerBack()).toBe(true);
+    expect(editScreen.adapter.closeDetail).not.toHaveBeenCalled();
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    const [editTitle, , editButtons] = mocks.alert.mock.calls[0] as [
+      string,
+      string,
+      Array<{ text: string; style?: string; onPress?: () => void }>,
+    ];
+    expect(editTitle).toBe("Discard unsaved changes?");
+    // Choosing "Keep editing" preserves the draft and keeps the detail open
+    expect(contentInput.value).toBe("# Review - unsaved edits");
+    // Choosing "Discard" closes the detail
+    act(() => editButtons.find((b) => b.style === "destructive")?.onPress?.());
+    expect(editScreen.adapter.closeDetail).toHaveBeenCalledTimes(1);
+
+    // 2. Create skill sheet with unsaved text
+    using createScreen = mountView(skillsManagerFixture.savedWorktree);
+    await createScreen.press("New skill");
+    const nameInput = createScreen.container.querySelector<HTMLInputElement>(
+      'input[aria-label="Skill name"]',
+    )!;
+    typeValue(nameInput, "my-unsaved-skill");
+    expect(
+      createScreen.container
+        .querySelector('[data-sheet="true"]')
+        ?.getAttribute("data-dismiss-disabled"),
+    ).toBe("true");
+    expect(createScreen.triggerBack()).toBe(true);
+    expect(createScreen.container.querySelector('[data-sheet="true"]')).not.toBeNull();
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    const [createTitle, , createButtons] = mocks.alert.mock.calls[0] as [
+      string,
+      string,
+      Array<{ text: string; style?: string; onPress?: () => void }>,
+    ];
+    expect(createTitle).toBe("Discard new skill?");
+    expect(nameInput.value).toBe("my-unsaved-skill");
+    act(() => createButtons.find((b) => b.style === "destructive")?.onPress?.());
+    expect(createScreen.container.querySelector('[data-sheet="true"]')).toBeNull();
+  });
 });
 
 describe("useSkillsManager closed-means-silent visibility accounting", () => {
-  it("tracks exact adapter calls across focus, blur, background, foreground, split pane visibility, and unmount", () => {
+  it("tracks exact adapter calls across focus, blur, background, foreground, split pane visibility, open detail, and unmount", () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const stub = makeStubAdapter(skillsManagerFixture.savedWorktree);
     mocks.createSkillsManager.mockReset().mockReturnValue(stub.adapter);
@@ -694,16 +765,18 @@ describe("useSkillsManager closed-means-silent visibility accounting", () => {
       isScratch: false,
     };
 
-    function Host(props: {
-      readonly context: typeof baseContext;
-      readonly tabActive?: boolean;
-      readonly headerOnly?: boolean;
-      readonly primaryPresented?: boolean;
-      readonly inspectorVisible?: boolean;
-      readonly visible?: boolean;
-    }) {
-      const { snapshot } = useSkillsManager({ context: props.context, visible: props.visible });
-      return <span>{snapshot.tab}</span>;
+    function Host(props: { readonly context: typeof baseContext; readonly visible?: boolean }) {
+      const { snapshot, setCreateSheetOpen } = useSkillsManager({
+        context: props.context,
+        visible: props.visible,
+      });
+      return (
+        <div>
+          <span>{snapshot.tab}</span>
+          <button data-create-toggle="open" onClick={() => setCreateSheetOpen(true)} />
+          <button data-create-toggle="close" onClick={() => setCreateSheetOpen(false)} />
+        </div>
+      );
     }
 
     const renderState = (state: {
@@ -765,7 +838,7 @@ describe("useSkillsManager closed-means-silent visibility accounting", () => {
     renderState({ focused: true });
     expect(stub.adapter.setVisible.mock.calls).toEqual([[false], [true]]);
 
-    // 3. App backgrounds -> hidden.
+    // 3. App backgrounds with NO detail open -> hidden (withdraws demand).
     renderState({ focused: true, appActive: false });
     expect(stub.adapter.setVisible.mock.calls).toEqual([[false], [true], [false]]);
 
@@ -773,7 +846,7 @@ describe("useSkillsManager closed-means-silent visibility accounting", () => {
     renderState({ focused: true, appActive: true });
     expect(stub.adapter.setVisible.mock.calls).toEqual([[false], [true], [false], [true]]);
 
-    // 5. Hidden in split pane sidebar (primaryColumn.presented === false) -> hidden.
+    // 5. Hidden in split pane sidebar with NO detail open -> hidden.
     renderState({ focused: true, appActive: true, paneRole: "sidebar", primaryPresented: false });
     expect(stub.adapter.setVisible.mock.calls).toEqual([[false], [true], [false], [true], [false]]);
 
@@ -788,15 +861,43 @@ describe("useSkillsManager closed-means-silent visibility accounting", () => {
       [true],
     ]);
 
-    // 7. Hidden in split pane inspector -> hidden.
-    renderState({ focused: true, appActive: true, paneRole: "inspector", inspectorVisible: false });
+    // 7. Open an inventory detail: backgrounding or split-pane hiding must NOT call setVisible(false).
+    act(() => stub.publish(skillsManagerFixture.inventory));
+    const countWithDetailOpen = stub.adapter.setVisible.mock.calls.length;
+    renderState({ focused: true, appActive: false });
+    renderState({ focused: true, appActive: false, paneRole: "sidebar", primaryPresented: false });
+    renderState({
+      focused: true,
+      appActive: false,
+      paneRole: "inspector",
+      inspectorVisible: false,
+    });
+    expect(stub.adapter.setVisible.mock.calls).toHaveLength(countWithDetailOpen);
+
+    // 8. Leaving navigation focus while detail is open DOES hide.
+    renderState({ focused: false, appActive: true });
     expect(stub.adapter.setVisible.mock.calls.at(-1)).toEqual([false]);
 
-    // 8. Inactive workspace tab -> stays hidden (no redundant true).
-    renderState({ focused: true, appActive: true, tabActive: false });
-    expect(stub.adapter.setVisible.mock.calls.filter(([v]) => v === true)).toHaveLength(3);
+    // 9. Refocusing with Create sheet open also protects against app backgrounding.
+    act(() => stub.publish(skillsManagerFixture.savedWorktree));
+    renderState({ focused: true, appActive: true });
+    act(() => container.querySelector<HTMLButtonElement>('[data-create-toggle="open"]')!.click());
+    const countWithCreateOpen = stub.adapter.setVisible.mock.calls.length;
+    renderState({ focused: true, appActive: false });
+    expect(stub.adapter.setVisible.mock.calls).toHaveLength(countWithCreateOpen);
+    act(() => container.querySelector<HTMLButtonElement>('[data-create-toggle="close"]')!.click());
+    expect(stub.adapter.setVisible.mock.calls.at(-1)).toEqual([false]);
 
-    // 9. Context update forwards setContext once; identical context does not re-fire.
+    // 10. Inactive workspace tab -> stays hidden (no redundant true).
+    const trueCallsBeforeInactiveTab = stub.adapter.setVisible.mock.calls.filter(
+      ([v]) => v === true,
+    ).length;
+    renderState({ focused: true, appActive: true, tabActive: false });
+    expect(stub.adapter.setVisible.mock.calls.filter(([v]) => v === true)).toHaveLength(
+      trueCallsBeforeInactiveTab,
+    );
+
+    // 11. Context update forwards setContext once; identical context does not re-fire.
     const nextContext = {
       ...baseContext,
       savedThreadId: null,
@@ -806,37 +907,63 @@ describe("useSkillsManager closed-means-silent visibility accounting", () => {
     renderState({ focused: true, appActive: true, context: { ...nextContext } });
     expect(stub.adapter.setContext).toHaveBeenCalledTimes(1);
 
-    // 10. Unmount disposes cleanly.
+    // 12. Unmount disposes cleanly.
     act(() => root.unmount());
     expect(stub.adapter.dispose).toHaveBeenCalledTimes(1);
     registry.dispose();
   });
 
-  it("computes visibility strictly for headerOnly and split pane roles", () => {
+  it("maps (focused, appActive, split-pane placement, sheetOpen, detailOpen) cleanly in computeSkillsVisibility", () => {
+    const base = {
+      sheetOpen: true,
+      focused: true,
+      appActive: true,
+      tabActive: true,
+      headerOnly: false,
+      paneRole: null as "sidebar" | "content" | "inspector" | null,
+      primaryColumnPresented: null as boolean | null,
+      inspectorVisible: false,
+      detailOpen: false,
+    };
+
+    // With no detail open: focus, sheetOpen, tabActive, headerOnly, appActive, and split-pane visibility all gate demand.
+    expect(computeSkillsVisibility(base)).toBe(true);
+    expect(computeSkillsVisibility({ ...base, sheetOpen: false })).toBe(false);
+    expect(computeSkillsVisibility({ ...base, focused: false })).toBe(false);
+    expect(computeSkillsVisibility({ ...base, tabActive: false })).toBe(false);
+    expect(computeSkillsVisibility({ ...base, headerOnly: true })).toBe(false);
+    expect(computeSkillsVisibility({ ...base, appActive: false })).toBe(false);
     expect(
-      computeSkillsVisibility({
-        explicitVisible: true,
-        focused: true,
-        appActive: true,
-        tabActive: true,
-        headerOnly: true,
-        paneRole: null,
-        primaryColumnPresented: null,
-        inspectorVisible: false,
-      }),
+      computeSkillsVisibility({ ...base, paneRole: "sidebar", primaryColumnPresented: false }),
     ).toBe(false);
     expect(
+      computeSkillsVisibility({ ...base, paneRole: "sidebar", primaryColumnPresented: true }),
+    ).toBe(true);
+    expect(
+      computeSkillsVisibility({ ...base, paneRole: "inspector", inspectorVisible: false }),
+    ).toBe(false);
+    expect(
+      computeSkillsVisibility({ ...base, paneRole: "inspector", inspectorVisible: true }),
+    ).toBe(true);
+
+    // With a detail open: background/inactive and split-pane placement changes stay visible so unsaved input survives.
+    const withDetail = { ...base, detailOpen: true };
+    expect(computeSkillsVisibility({ ...withDetail, appActive: false })).toBe(true);
+    expect(
       computeSkillsVisibility({
-        explicitVisible: true,
-        focused: true,
-        appActive: true,
-        tabActive: true,
-        headerOnly: false,
-        paneRole: "inspector",
-        primaryColumnPresented: null,
-        inspectorVisible: true,
+        ...withDetail,
+        paneRole: "sidebar",
+        primaryColumnPresented: false,
       }),
     ).toBe(true);
+    expect(
+      computeSkillsVisibility({ ...withDetail, paneRole: "inspector", inspectorVisible: false }),
+    ).toBe(true);
+    // Navigation blur, closing the hosting sheet, inactive tab, or headerOnly still hide.
+    expect(computeSkillsVisibility({ ...withDetail, focused: false })).toBe(false);
+    expect(computeSkillsVisibility({ ...withDetail, sheetOpen: false })).toBe(false);
+    expect(computeSkillsVisibility({ ...withDetail, tabActive: false })).toBe(false);
+    expect(computeSkillsVisibility({ ...withDetail, headerOnly: true })).toBe(false);
   });
 });
 

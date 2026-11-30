@@ -9,7 +9,7 @@ import {
 } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
-import { ScrollView, View } from "react-native";
+import { Alert, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
@@ -46,9 +46,24 @@ export function SkillsCreateSheet(props: {
   const [pinOnCreate, setPinOnCreate] = useState(!snapshot.paused);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [created, setCreated] = useState(false);
+
+  const hasUnsavedInput =
+    !created && (name.trim().length > 0 || description.trim().length > 0 || body.trim().length > 0);
+
+  const requestClose = () => {
+    if (!hasUnsavedInput) {
+      onClose();
+      return;
+    }
+    Alert.alert(gt("Discard new skill?"), gt("Your unsaved text will be lost."), [
+      { text: gt("Keep editing"), style: "cancel" },
+      { text: gt("Discard"), style: "destructive", onPress: onClose },
+    ]);
+  };
 
   useHardwareBack(true, () => {
-    onClose();
+    requestClose();
     return true;
   });
 
@@ -78,6 +93,7 @@ export function SkillsCreateSheet(props: {
       setError(formatSkillsError(result.error, gt));
       return;
     }
+    setCreated(true);
     if (result.value.pinError) {
       setNotice(
         gt("Created {name} on disk, but it was not pinned ({reason}).", {
@@ -99,7 +115,7 @@ export function SkillsCreateSheet(props: {
   };
 
   return (
-    <Sheet title={gt("New skill")} onClose={onClose}>
+    <Sheet title={gt("New skill")} dismissDisabled={hasUnsavedInput} onClose={requestClose}>
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
         keyboardShouldPersistTaps="handled"
@@ -208,7 +224,7 @@ export function SkillsCreateSheet(props: {
             label={gt("Create skill")}
             onPress={() => void handleSubmit()}
           />
-          <Button size="compact" tone="text" label={gt("Cancel")} onPress={onClose} />
+          <Button size="compact" tone="text" label={gt("Cancel")} onPress={requestClose} />
         </View>
       </ScrollView>
     </Sheet>

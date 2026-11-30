@@ -52,7 +52,7 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
     ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
   };
 
-  const { adapter } = useSkillsManager({
+  const { adapter, setCreateSheetOpen } = useSkillsManager({
     context,
     draftInstanceId: params?.draftInstanceId,
     groupProjectIds: params?.groupProjectIds,
@@ -67,6 +67,7 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
         <SkillsManagerView
           adapter={adapter}
           onOpenLabs={() => openSettings(navigation, "SettingsLabs")}
+          onCreateSheetOpenChange={setCreateSheetOpen}
         />
       </ScreenContent>
     </View>
@@ -85,7 +86,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
     isScratch: props.isScratch === true,
     ...(requestedTab !== undefined ? { requestedTab } : {}),
   };
-  const { adapter } = useSkillsManager({
+  const { adapter, setCreateSheetOpen } = useSkillsManager({
     context,
     draftInstanceId: props.instanceId ?? props.defaultInstanceId,
     groupProjectIds: props.groupProjectIds,
@@ -99,6 +100,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
           props.onClose();
           openSettings(navigation, "SettingsLabs");
         }}
+        onCreateSheetOpenChange={setCreateSheetOpen}
       />
     </Sheet>
   );

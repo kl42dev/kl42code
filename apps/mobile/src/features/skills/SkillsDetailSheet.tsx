@@ -20,7 +20,7 @@ import type {
 import type { LibrarySelectionEntry } from "@t3tools/contracts/library";
 import { useGT, useLocale, useMessages } from "gt-react-native";
 import { useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { Alert, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -70,20 +70,51 @@ export function SkillsDetailSheet(props: {
   const open = detail !== null || snapshot.packageTools;
   const gt = useGT();
   const insets = useSafeAreaInsets();
+  const inventoryKey =
+    detail?.kind === "inventory" ? `${detail.row.id}:${detail.binding?.revision ?? ""}` : null;
+  const [dirtyInventoryKey, setDirtyInventoryKey] = useState<string | null>(null);
+  const hasUnsavedEdits = inventoryKey !== null && dirtyInventoryKey === inventoryKey;
+
   const close = () =>
     detail === null || detail.kind === "package"
       ? adapter.closePackageTools()
       : adapter.closeDetail();
 
+  const requestClose = () => {
+    if (!hasUnsavedEdits) {
+      close();
+      return;
+    }
+    Alert.alert(
+      gt("Discard unsaved changes?"),
+      gt("Your edits to this skill have not been saved."),
+      [
+        { text: gt("Keep editing"), style: "cancel" },
+        {
+          text: gt("Discard"),
+          style: "destructive",
+          onPress: () => {
+            setDirtyInventoryKey(null);
+            close();
+          },
+        },
+      ],
+    );
+  };
+
   useHardwareBack(open, () => {
-    close();
+    requestClose();
     return true;
   });
 
   if (!open) return null;
 
   return (
-    <Sheet title={detail ? detailTitle(detail, gt) : gt("Package tools")} onClose={close}>
+    <Sheet
+      title={detail ? detailTitle(detail, gt) : gt("Package tools")}
+      dismissDisabled={hasUnsavedEdits}
+      onClose={requestClose}
+    >
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
         keyboardShouldPersistTaps="handled"
@@ -109,10 +140,11 @@ export function SkillsDetailSheet(props: {
           </View>
         ) : detail.kind === "inventory" ? (
           <InventoryDetailView
-            key={`${detail.row.id}:${detail.binding?.revision ?? ""}`}
+            key={inventoryKey}
             adapter={adapter}
             snapshot={snapshot}
             detail={detail}
+            onDirtyChange={(dirty) => setDirtyInventoryKey(dirty ? inventoryKey : null)}
           />
         ) : detail.kind === "pins" ? (
           <PinsDetailView
@@ -186,14 +218,16 @@ function InventoryDetailView(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly detail: Extract<SkillsDetail, { readonly kind: "inventory" }>;
+  readonly onDirtyChange: (dirty: boolean) => void;
 }) {
-  const { adapter, snapshot, detail } = props;
+  const { adapter, snapshot, detail, onDirtyChange } = props;
   const gt = useGT();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(detail.content ?? "");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const originalContent = detail.content ?? "";
 
   const canSave = snapshot.permissions.saveFile && !snapshot.busy;
   const canDelete = snapshot.permissions.deleteFile && !snapshot.busy;
@@ -214,8 +248,33 @@ function InventoryDetailView(props: {
     const res = await adapter.saveFile(draft);
     if (res.ok) {
       setEditing(false);
+      onDirtyChange(false);
       setNotice(gt("Saved skill file."));
     } else setError(formatSkillsError(res.error, gt));
+  };
+
+  const handleCancelEdit = () => {
+    if (draft === originalContent) {
+      setEditing(false);
+      onDirtyChange(false);
+      return;
+    }
+    Alert.alert(
+      gt("Discard unsaved changes?"),
+      gt("Your edits to this skill have not been saved."),
+      [
+        { text: gt("Keep editing"), style: "cancel" },
+        {
+          text: gt("Discard"),
+          style: "destructive",
+          onPress: () => {
+            setEditing(false);
+            setDraft(originalContent);
+            onDirtyChange(false);
+          },
+        },
+      ],
+    );
   };
 
   const handleDelete = async (driver?: ProviderDriverKind) => {
@@ -289,7 +348,10 @@ function InventoryDetailView(props: {
             accessibilityLabel={gt("Skill file content")}
             multiline
             value={draft}
-            onChangeText={setDraft}
+            onChangeText={(next) => {
+              setDraft(next);
+              onDirtyChange(next !== originalContent);
+            }}
             autoCapitalize="none"
             autoCorrect={false}
             className="min-h-40 rounded-xl border border-border bg-card p-3 font-mono text-xs text-foreground"
@@ -308,10 +370,7 @@ function InventoryDetailView(props: {
               tone="text"
               disabled={snapshot.busy}
               label={gt("Cancel")}
-              onPress={() => {
-                setEditing(false);
-                setDraft(detail.content ?? "");
-              }}
+              onPress={handleCancelEdit}
             />
           </View>
         </View>

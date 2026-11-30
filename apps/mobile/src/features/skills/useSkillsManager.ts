@@ -94,18 +94,33 @@ export function resolveLibraryDeepLinkParams(
   return { ...shared, requestedTab: "library", packageTools: explicitTools ?? true };
 }
 
-export function computeSkillsVisibility(input: {
-  readonly explicitVisible: boolean;
+export interface SkillsVisibilityInput {
+  /** Whether the hosting Skills sheet or route is open. */
+  readonly sheetOpen: boolean;
+  /** Whether the hosting navigation screen has focus. */
   readonly focused: boolean;
+  /** Whether the native app is in the active foreground state. */
   readonly appActive: boolean;
+  /** Whether the hosting workspace tab is active. */
   readonly tabActive: boolean;
+  /** Whether the route is rendered in header-only mode. */
   readonly headerOnly: boolean;
+  /** Split-pane placement when rendered inside a split layout. */
   readonly paneRole: PaneRole | null;
   readonly primaryColumnPresented: boolean | null;
   readonly inspectorVisible: boolean;
-}): boolean {
-  if (!input.explicitVisible || !input.focused || !input.appActive) return false;
-  if (!input.tabActive || input.headerOnly) return false;
+  /** Whether an inner detail sheet (model detail, Package tools, or Create form) is open. */
+  readonly detailOpen: boolean;
+}
+
+/**
+ * Maps focus, AppState, split-pane placement, and open-sheet state to `adapter.setVisible`.
+ * App backgrounding and split-pane moves stay visible while a detail or form is open so unsaved input survives.
+ */
+export function computeSkillsVisibility(input: SkillsVisibilityInput): boolean {
+  if (!input.sheetOpen || !input.focused || !input.tabActive || input.headerOnly) return false;
+  if (input.detailOpen) return true;
+  if (!input.appActive) return false;
   if (input.paneRole === "sidebar" && input.primaryColumnPresented !== null) {
     return input.primaryColumnPresented;
   }
@@ -146,6 +161,7 @@ export interface UseSkillsManagerOptions {
 export function useSkillsManager(options: UseSkillsManagerOptions): {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
+  readonly setCreateSheetOpen: (open: boolean) => void;
 } {
   const registry = useContext(RegistryContext);
   const focused = useIsFocused();
@@ -154,17 +170,7 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   const paneRole = usePaneRole();
   const primaryColumn = useContext(NativePrimaryColumnContext);
   const inspector = useContext(NativeWorkspaceInspectorContext);
-
-  const visible = computeSkillsVisibility({
-    explicitVisible: options.visible ?? true,
-    focused,
-    appActive,
-    tabActive: tabActivity?.active ?? true,
-    headerOnly: tabActivity?.headerOnly === true,
-    paneRole,
-    primaryColumnPresented: primaryColumn ? primaryColumn.presented : null,
-    inspectorVisible: inspector.visible || inspector.sheetOpen,
-  });
+  const [createSheetOpen, setCreateSheetOpen] = useState(false);
 
   const [state] = useState(() => {
     const metaAtom = Atom.make<HeldMeta>({
@@ -226,6 +232,23 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
     };
   });
 
+  const snapshot = useSyncExternalStore(
+    state.adapter.subscribe,
+    state.adapter.getSnapshot,
+    state.adapter.getSnapshot,
+  );
+  const visible = computeSkillsVisibility({
+    sheetOpen: options.visible ?? true,
+    focused,
+    appActive,
+    tabActive: tabActivity?.active ?? true,
+    headerOnly: tabActivity?.headerOnly === true,
+    paneRole,
+    primaryColumnPresented: primaryColumn ? primaryColumn.presented : null,
+    inspectorVisible: inspector.visible || inspector.sheetOpen,
+    detailOpen: snapshot.detail !== null || snapshot.packageTools || createSheetOpen,
+  });
+
   const lastContextRef = useRef(options.context);
   const lastMetaRef = useRef<HeldMeta>({
     draftInstanceId: options.draftInstanceId,
@@ -267,10 +290,5 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the WP5 adapter and withdraws demand on unmount
   useEffect(() => () => state.adapter.dispose(), [state.adapter]);
 
-  const snapshot = useSyncExternalStore(
-    state.adapter.subscribe,
-    state.adapter.getSnapshot,
-    state.adapter.getSnapshot,
-  );
-  return { adapter: state.adapter, snapshot };
+  return { adapter: state.adapter, snapshot, setCreateSheetOpen };
 }

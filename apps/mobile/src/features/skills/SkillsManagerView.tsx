@@ -23,10 +23,11 @@ import { tabLabel } from "./skillsLabels";
 export interface SkillsManagerViewProps {
   readonly adapter: SkillsManagerAdapter;
   readonly onOpenLabs?: (() => void) | undefined;
+  readonly onCreateSheetOpenChange?: ((open: boolean) => void) | undefined;
 }
 
 export function SkillsManagerView(props: SkillsManagerViewProps) {
-  const { adapter, onOpenLabs } = props;
+  const { adapter, onOpenLabs, onCreateSheetOpenChange } = props;
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const snapshot = useSyncExternalStore(
@@ -36,6 +37,10 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
   );
   const config = useEnvironmentServerConfig(snapshot.context.environmentId);
   const [createOpen, setCreateOpen] = useState(false);
+  const updateCreateOpen = (open: boolean) => {
+    setCreateOpen(open);
+    onCreateSheetOpenChange?.(open);
+  };
   const [packageFilterInput, setPackageFilterInput] = useState<string | null>(null);
   const packageFilterDraft = packageFilterInput ?? snapshot.localPackageFilter ?? "";
 
@@ -226,7 +231,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
           adapter={adapter}
           snapshot={snapshot}
           activeDriver={activeDriver}
-          onOpenCreate={() => setCreateOpen(true)}
+          onOpenCreate={() => updateCreateOpen(true)}
         />
 
         <SkillsGroupPickerSection adapter={adapter} snapshot={snapshot} />
@@ -279,7 +284,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         <SkillsCreateSheet
           adapter={adapter}
           snapshot={snapshot}
-          onClose={() => setCreateOpen(false)}
+          onClose={() => updateCreateOpen(false)}
         />
       ) : null}
     </View>

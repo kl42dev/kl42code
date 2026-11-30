@@ -65,7 +65,7 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
     ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
   };
 
-  const { adapter } = useSkillsManager({
+  const { adapter, setCreateSheetOpen } = useSkillsManager({
     context,
     draftInstanceId: params?.draftInstanceId,
     groupProjectIds,
@@ -78,6 +78,7 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
       <SkillsManagerView
         adapter={adapter}
         onOpenLabs={() => openSettings(navigation, "SettingsLabs")}
+        onCreateSheetOpenChange={setCreateSheetOpen}
       />
     </SettingsScreen>
   );
