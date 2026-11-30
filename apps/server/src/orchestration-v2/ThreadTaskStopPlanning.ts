@@ -15,6 +15,7 @@ import {
   type ThreadTaskLocator,
   type ThreadTaskPermissionClass,
   type ThreadTaskQueuePolicy,
+  type ThreadTaskQueueOrigin,
   type ThreadTaskRowSelectionV1,
   type ThreadTasksAvailability,
   type ThreadTasksPolicy,
@@ -24,7 +25,10 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import type { ProjectionActiveWorkSubagent } from "./ProjectionStore.ts";
+import type {
+  ProjectionActiveWorkSubagent,
+  ProjectionQueuedMessageSummary,
+} from "./ProjectionStore.ts";
 import type {
   CompletionCohortFence,
   PlannedTarget,
@@ -42,6 +46,33 @@ export class ThreadTasksPolicyService extends Context.Service<
   ThreadTasksPolicyService,
   ThreadTasksPolicy
 >()("t3/orchestration-v2/ThreadTaskStopPlanning/ThreadTasksPolicyService") {}
+
+export function classifyThreadTaskQueueOrigin(
+  message:
+    | Pick<
+        ProjectionQueuedMessageSummary,
+        | "createdBy"
+        | "creationSource"
+        | "hasDelegatedCompletion"
+        | "hasNotification"
+        | "hasScheduledTask"
+      >
+    | undefined,
+): ThreadTaskQueueOrigin {
+  if (message === undefined) return "server";
+  if (message.hasDelegatedCompletion) return "delegatedCompletion";
+  if (
+    message.createdBy === "agent" &&
+    message.creationSource === "provider" &&
+    message.hasNotification
+  ) {
+    return "providerNotification";
+  }
+  if (message.hasScheduledTask) return "scheduled";
+  if (message.createdBy === "user") return "human";
+  if (message.createdBy === "agent") return "agent";
+  return "server";
+}
 
 export function completionCohortMembers(
   subagents: ReadonlyArray<

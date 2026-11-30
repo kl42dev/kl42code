@@ -215,7 +215,10 @@ import type {
   RecordThreadTaskOutcomeInTxResult,
   ThreadTaskStopTargetKind,
 } from "./ThreadTaskStopStore.ts";
-import { completionCohortMembers } from "./ThreadTaskStopPlanning.ts";
+import {
+  classifyThreadTaskQueueOrigin,
+  completionCohortMembers,
+} from "./ThreadTaskStopPlanning.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -19990,21 +19993,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     };
   });
 
-  const threadTaskQueueOriginForMessage = (
-    message: OrchestrationV2ConversationMessage | undefined,
-  ): ThreadTaskQueueOrigin =>
-    message?.delegatedCompletion !== undefined
-      ? "delegatedCompletion"
-      : message?.creationSource === "provider" && message.notification !== undefined
-        ? "providerNotification"
-        : message?.scheduledTaskId !== undefined
-          ? "scheduled"
-          : message?.createdBy === "agent"
-            ? "agent"
-            : message?.creationSource === "server"
-              ? "server"
-              : "human";
-
   const terminalRunStatusOutcome = (
     status: OrchestrationV2Run["status"],
   ): ThreadTaskOutcomeV1 | null => {
@@ -20305,7 +20293,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     messageId: run.userMessageId,
                     attemptId: initialAttemptId,
                     queueGeneration: storedQueueGen.value,
-                    origin: threadTaskQueueOriginForMessage(queuedMessage),
+                    origin: classifyThreadTaskQueueOrigin(
+                      queuedMessage === undefined
+                        ? undefined
+                        : {
+                            createdBy: queuedMessage.createdBy,
+                            creationSource: queuedMessage.creationSource,
+                            hasDelegatedCompletion: queuedMessage.delegatedCompletion !== undefined,
+                            hasNotification: queuedMessage.notification !== undefined,
+                            hasScheduledTask: queuedMessage.scheduledTaskId !== undefined,
+                          },
+                    ),
                   })
                 ) {
                   const terminal = terminalRunStatusOutcome(run.status);

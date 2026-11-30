@@ -21,7 +21,6 @@ import {
   type ThreadTaskAudience,
   type ThreadTaskKey,
   type ThreadTaskLocator,
-  type ThreadTaskQueueOrigin,
   type ThreadTaskRequestId,
   type ThreadTasksAvailability,
   type ThreadTasksFrameV1,
@@ -72,6 +71,7 @@ import { ThreadTaskProviderStopIssuer } from "./ThreadTaskProviderStopIssuer.ts"
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import { readThreadTaskStopFences, threadTaskWatchKey } from "./ThreadTaskStopFences.ts";
 import {
+  classifyThreadTaskQueueOrigin,
   completionCohortMembers,
   computeThreadTaskGeneration,
   makeRowStopCandidate,
@@ -187,25 +187,6 @@ const ACTIVE_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
 
 function locatorFits(locator: ThreadTaskLocator): boolean {
   return threadTasksJsonBytes(locator) <= THREAD_TASKS_MAX_LOCATOR_BYTES;
-}
-
-function classifyQueueOrigin(
-  message: ProjectionStore.ProjectionQueuedMessageSummary | undefined,
-): ThreadTaskQueueOrigin {
-  if (message === undefined) return "server";
-  if (message.hasDelegatedCompletion) return "delegatedCompletion";
-  if (
-    message.createdBy === "agent" &&
-    message.creationSource === "provider" &&
-    message.hasNotification &&
-    !message.hasDelegatedCompletion
-  ) {
-    return "providerNotification";
-  }
-  if (message.hasScheduledTask) return "scheduled";
-  if (message.createdBy === "user") return "human";
-  if (message.createdBy === "agent") return "agent";
-  return "server";
 }
 
 function defaultReadOnlyReason(
@@ -767,7 +748,7 @@ const make = Effect.gen(function* () {
         return {
           run,
           message,
-          origin: classifyQueueOrigin(message),
+          origin: classifyThreadTaskQueueOrigin(message),
           ordinal: run.ordinal,
           queuePosition: run.queuePosition ?? null,
           requestedAt: run.requestedAt,

@@ -2005,6 +2005,52 @@ const createQueuedFollowupDelegate = (
   });
 
 describe("ThreadTaskStopService integration", () => {
+  it.effect("recognizes an ended queued message using the origin in its published proof", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const tasks = yield* ThreadTasksService;
+      const stop = yield* ThreadTaskStopService;
+      const tid = ThreadId.make("thread:ended-server-queued-message");
+      const owner = { environmentId: envId, threadId: tid };
+      yield* createThread(tid);
+      yield* sendMessage(tid, "first", "start_immediately");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send:ended-server-queued-message"),
+        threadId: tid,
+        messageId: MessageId.make("msg:ended-server-queued-message"),
+        text: "User input delivered by the server",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "server",
+      });
+      const snapshot = yield* tasks.readSnapshot({
+        owner,
+        authority: defaultAuthority,
+        actions: { enabled: Effect.succeed(true), changes: Stream.empty },
+      });
+      const row = snapshot.rows.find((candidate) => candidate.kind === "queue");
+      assert(row?.kind === "queue");
+      assert.strictEqual(row.origin, "human");
+      const selection = row.control;
+      assert(selection.kind === "row" && selection.action === "removeQueued");
+      yield* orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make("cancel:ended-server-queued-message"),
+        threadId: tid,
+        runId: selection.locator.runId,
+      });
+      const result = yield* stop.apply({
+        owner,
+        authority: defaultAuthority,
+        request: { threadId: tid, requestId: uuid(2411), selection },
+      });
+      assert.strictEqual(result.receipt.totals.ended, 1);
+      assert.strictEqual(result.receipt.totals.refused, 0);
+    }).pipe(Effect.provide(makeIntegrationHarness({ useLiveTasks: true }))),
+  );
+
   it.effect.each([
     "native-turn",
     "workspace-preparation",
