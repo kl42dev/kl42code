@@ -676,9 +676,10 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
 );
 
 const layerLibraryManagement = Layer.mergeAll(
-  LibraryManagement.layer.pipe(
+  LibraryManagement.layerWithThreadCheckout(undefined).pipe(
     Layer.provide(LibraryCheckoutSelection.layer),
     Layer.provide(RuntimeLayer.layerProjectService),
+    Layer.provide(ProjectionStoreV2.layer),
   ),
   LibrarySources.layer.pipe(Layer.provide(LibrarySources.layerTransport)),
 ).pipe(Layer.provide(PackageLibrary.layer));

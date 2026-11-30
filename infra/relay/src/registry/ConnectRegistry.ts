@@ -15,9 +15,12 @@ import {
   ConnectRegistryPlacement,
   ConnectRegistryProject,
   ConnectRegistryRevisionSummary,
+  ConnectRegistrySkillQueryError,
+  type ConnectRegistryListPackagesQuery,
   type ConnectRegistryListPackagesResponse,
   type ConnectRegistryListProjectsResponse,
   type ConnectRegistryListRevisionsResponse,
+  type ConnectRegistryListRevisionsQuery,
   type ConnectRegistryProjectId,
   type ConnectRegistryPublishRequest,
   type ConnectRegistryPublishResponse,
@@ -48,6 +51,7 @@ import { wsConnectUsers } from "../persistence/wsConnectAuthSchema.ts";
 import { type AuditEvent, appendAuditEvent } from "../selfHosted/AuditRecord.ts";
 import { verifyPortableRevision } from "./portableRevision.ts";
 import { lockRegistryNamespaces, reserveRegistryRevisions } from "./RegistryStorage.ts";
+import { makeRegistrySkillReads } from "./registrySkillReads.ts";
 
 export class ConnectRegistryPersistenceError extends Schema.TaggedError<ConnectRegistryPersistenceError>()(
   "ConnectRegistryPersistenceError",
@@ -62,7 +66,8 @@ type DomainError =
   | ConnectRegistryConflictError
   | ConnectRegistryInvalidRevisionError
   | ConnectRegistryLimitExceededError
-  | ConnectRegistryNotFoundError;
+  | ConnectRegistryNotFoundError
+  | ConnectRegistrySkillQueryError;
 
 const isDomainError = Schema.is(
   Schema.Union([
@@ -70,6 +75,7 @@ const isDomainError = Schema.is(
     ConnectRegistryInvalidRevisionError,
     ConnectRegistryLimitExceededError,
     ConnectRegistryNotFoundError,
+    ConnectRegistrySkillQueryError,
   ]),
 );
 
@@ -125,12 +131,21 @@ export const RegistryTeamAuditScope = Context.Reference<
 export class ConnectRegistry extends Context.Service<
   ConnectRegistry,
   {
-    readonly listPackages: (
+    readonly listBasePackages: (
       input: Account & Page,
     ) => Effect.Effect<ConnectRegistryListPackagesResponse, Errors>;
-    readonly listRevisions: (
+    readonly listBaseRevisions: (
       input: Account & Page & { readonly packageId: LibraryPackageId },
     ) => Effect.Effect<ConnectRegistryListRevisionsResponse, Errors>;
+    readonly listPackages: (
+      input: Account & ConnectRegistryListPackagesQuery,
+    ) => Effect.Effect<ConnectRegistryListPackagesResponse, Errors<ConnectRegistrySkillQueryError>>;
+    readonly listRevisions: (
+      input: Account & ConnectRegistryListRevisionsQuery & { readonly packageId: LibraryPackageId },
+    ) => Effect.Effect<
+      ConnectRegistryListRevisionsResponse,
+      Errors<ConnectRegistrySkillQueryError | ConnectRegistryNotFoundError>
+    >;
     readonly publish: (
       input: Account & {
         readonly packageId: LibraryPackageId;
@@ -252,6 +267,7 @@ export const limitExceeded = (limit: ConnectRegistryLimitExceededError["limit"],
 
 const make = Effect.gen(function* () {
   const db = yield* RelayDb.RelayDb;
+  const skillReads = makeRegistrySkillReads(db);
   const { withTransaction } = yield* RelayDb.RelayTransactions;
 
   const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
@@ -343,7 +359,7 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const listPackages: ConnectRegistry["Service"]["listPackages"] = Effect.fn(
+  const listBasePackages: ConnectRegistry["Service"]["listBasePackages"] = Effect.fn(
     "relay.registry.list_packages",
   )(function* (input) {
     const limit = pageSize(input);
@@ -379,7 +395,7 @@ const make = Effect.gen(function* () {
     return { packages, nextCursor: rows.length > limit ? page.at(-1)!.packageId : null };
   });
 
-  const listRevisions: ConnectRegistry["Service"]["listRevisions"] = Effect.fn(
+  const listBaseRevisions: ConnectRegistry["Service"]["listBaseRevisions"] = Effect.fn(
     "relay.registry.list_revisions",
   )(function* (input) {
     const limit = pageSize(input);
@@ -1003,8 +1019,24 @@ const make = Effect.gen(function* () {
   });
 
   return ConnectRegistry.of({
-    listPackages,
-    listRevisions,
+    listBasePackages,
+    listBaseRevisions,
+    listPackages: Effect.fn("relay.registry.list_packages_by_query")(function* (input) {
+      if (input.includeSkills === "true") {
+        return yield* skillReads.listPackages(input).pipe(persisted("list-package-skills"));
+      }
+      return yield* listBasePackages(input);
+    }),
+    listRevisions: Effect.fn("relay.registry.list_revisions_by_query")(function* (input) {
+      if (input.includeSkills === "true")
+        return yield* skillReads.listRevisions(input).pipe(persisted("list-revision-skills"));
+      if (input.revisionId !== undefined)
+        return yield* new ConnectRegistrySkillQueryError({
+          code: "registry_invalid_skill_query",
+          reason: "revision-filter-requires-skills",
+        });
+      return yield* listBaseRevisions(input);
+    }),
     publish,
     pull,
     removeRevision,

@@ -20,12 +20,13 @@ const WINDOWS_RESERVED_SEGMENT = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)
 const UNSAFE_SEGMENT_CHARACTER = /[\u0000-\u001f\u007f\\:*?"<>|]/;
 
 /** UTF-8 length of a string, or -1 when it holds a lone surrogate no filesystem can store. */
-function utf8ByteLength(value: string): number {
+function utf8ByteLength(value: string, maximum: number): number {
   let bytes = 0;
   for (const character of value) {
     const codePoint = character.codePointAt(0)!;
     if (codePoint >= 0xd800 && codePoint <= 0xdfff) return -1;
     bytes += codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
+    if (bytes > maximum) return -1;
   }
   return bytes;
 }
@@ -35,7 +36,7 @@ function utf8ByteLength(value: string): number {
  * reinterprets. Linux caps a name at 255 bytes, so the bound is UTF-8 bytes, not code units.
  */
 export function isPortablePathSegment(segment: string): boolean {
-  const bytes = utf8ByteLength(segment);
+  const bytes = utf8ByteLength(segment, 255);
   return (
     bytes > 0 &&
     bytes <= 255 &&
@@ -51,7 +52,7 @@ export function isPortablePathSegment(segment: string): boolean {
 
 /** A normalized, relative, forward-slash package path that stays inside the package root. */
 export function isPortablePackagePath(value: string): boolean {
-  const bytes = utf8ByteLength(value);
+  const bytes = utf8ByteLength(value, 1024);
   return bytes > 0 && bytes <= 1024 && value.split("/").every(isPortablePathSegment);
 }
 
@@ -236,12 +237,23 @@ export function checkLibraryManifestComponents(
     ids.add(component.id);
   }
   const present = new Set(paths);
+  const directories = new Set<string>();
+  for (const path of present) {
+    let end = path.length;
+    while (end > 0) {
+      const slash = path.lastIndexOf("/", end - 1);
+      if (slash < 0) break;
+      const directory = path.slice(0, slash);
+      if (directories.has(directory)) break;
+      directories.add(directory);
+      end = slash;
+    }
+  }
   for (const component of manifest.components) {
     if ((component.dependsOn ?? []).some((dependency) => !ids.has(dependency))) {
       return problem("unknown-dependency", component);
     }
-    const prefix = `${component.path}/`;
-    if (!present.has(component.path) && !paths.some((path) => path.startsWith(prefix))) {
+    if (!present.has(component.path) && !directories.has(component.path)) {
       return problem("missing-path", component);
     }
     if (component.kind === "skill" && !present.has(`${component.path}/SKILL.md`)) {
@@ -650,7 +662,7 @@ function isValidBrokerMcpHostname(hostname: string): boolean {
  * Egress policy is enforced separately at broker connect time.
  */
 export function validateBrokerMcpHttpUrl(input: string): BrokerMcpHttpUrlValidation {
-  const bytes = utf8ByteLength(input);
+  const bytes = utf8ByteLength(input, LIBRARY_BROKER_MCP_URL_MAX_BYTES);
   if (bytes <= 0 || bytes > LIBRARY_BROKER_MCP_URL_MAX_BYTES) {
     return { ok: false, reason: "length" };
   }
@@ -718,7 +730,7 @@ export function validateBrokerMcpHttpUrl(input: string): BrokerMcpHttpUrlValidat
 export function normalizeBrokerMcpHttpUrl(raw: string): string | null {
   if (MCP_CONTROL_CHAR_PATTERN.test(raw)) return null;
   const trimmed = raw.replace(/^ +| +$/g, "");
-  const bytes = utf8ByteLength(trimmed);
+  const bytes = utf8ByteLength(trimmed, LIBRARY_BROKER_MCP_URL_MAX_BYTES);
   if (bytes <= 0 || bytes > LIBRARY_BROKER_MCP_URL_MAX_BYTES) return null;
   if (MCP_URL_DISALLOWED_CHAR_PATTERN.test(trimmed)) return null;
   const schemeEnd = trimmed.indexOf("://");
@@ -740,7 +752,7 @@ export function normalizeBrokerMcpHttpUrl(raw: string): string | null {
 }
 
 function isValidBrokerMcpArg(value: string): boolean {
-  const bytes = utf8ByteLength(value);
+  const bytes = utf8ByteLength(value, LIBRARY_BROKER_MCP_ARG_MAX_BYTES);
   return (
     bytes >= 0 &&
     bytes <= LIBRARY_BROKER_MCP_ARG_MAX_BYTES &&
@@ -1076,7 +1088,7 @@ export function buildAuthoredMcpPackageFiles(
         };
   const manifestContents = serializeCanonicalLibraryJson(manifest);
   const definitionContents = serializeCanonicalLibraryJson(definition);
-  const definitionBytes = utf8ByteLength(definitionContents);
+  const definitionBytes = utf8ByteLength(definitionContents, LIBRARY_MCP_DEFINITION_MAX_BYTES);
   if (definitionBytes < 0 || definitionBytes > LIBRARY_MCP_DEFINITION_MAX_BYTES) {
     return { ok: false, reason: "definition-too-large" };
   }

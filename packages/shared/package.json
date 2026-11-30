@@ -87,6 +87,10 @@
       "types": "./src/logging.ts",
       "import": "./src/logging.ts"
     },
+    "./librarySkillManifest": {
+      "types": "./src/librarySkillManifest.ts",
+      "import": "./src/librarySkillManifest.ts"
+    },
     "./releaseResource": {
       "types": "./src/releaseResource.ts",
       "import": "./src/releaseResource.ts"

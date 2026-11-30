@@ -562,6 +562,7 @@ export const WS_METHODS = {
   libraryPreviewTransfer: "library.previewTransfer",
   libraryTransfer: "library.transfer",
   libraryList: "library.list",
+  libraryListSkillSummaries: SKILLS_S1_WS_METHODS.libraryListSkillSummaries,
   libraryReadRevision: "library.readRevision",
   libraryInspect: "library.inspect",
   libraryImport: "library.import",
@@ -1905,6 +1906,11 @@ const WsLibraryListRpc = Rpc.make(WS_METHODS.libraryList, {
   success: Schema.Array(LibraryRpc.LibraryPackageSummary),
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
+const WsLibraryListSkillSummariesRpc = Rpc.make(WS_METHODS.libraryListSkillSummaries, {
+  payload: LibraryRpc.LibraryListSkillSummariesInput,
+  success: LibraryRpc.LibrarySkillSummaryPage,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
 const WsLibraryReadRevisionRpc = Rpc.make(WS_METHODS.libraryReadRevision, {
   payload: LibraryRpc.LibraryRevisionInput,
   success: LibraryRpc.LibraryRevisionView,
@@ -2930,6 +2936,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsLibraryPreviewTransferRpc,
   WsLibraryTransferRpc,
   WsLibraryListRpc,
+  WsLibraryListSkillSummariesRpc,
   WsLibraryReadRevisionRpc,
   WsLibraryInspectRpc,
   WsLibraryImportRpc,

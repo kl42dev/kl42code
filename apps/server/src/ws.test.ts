@@ -1122,7 +1122,9 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
   Layer.mock(ProjectSetupService.ProjectSetupService)({}),
   ActivePrompts.layerEmpty,
-  Layer.mock(LibraryManagement.LibraryManagement)({}),
+  Layer.mock(LibraryManagement.LibraryManagement)({
+    releaseSkillSummaryIndexes: () => Effect.void,
+  }),
   Layer.mock(LibraryTransfer.LibraryTransfer)({}),
   Layer.mock(LibrarySources.LibrarySources)({}),
   Layer.mock(ProjectStore.ProjectStoreV2)({}),
@@ -1316,6 +1318,11 @@ it.effect("publishes gateway key presence through settings changes and all key w
     });
     const configRpcServices = Layer.mergeAll(
       layerSocketFixture,
+      Layer.mock(LibraryManagement.LibraryManagement)({
+        releaseSkillSummaryIndexes: () => Effect.void,
+        supportsThreadCheckout: true,
+      }),
+
       Layer.fresh(layerConfigSources),
       GatewayCredentials.layer.pipe(Layer.provide(secretStore)),
       Layer.mock(ExternalLauncher.ExternalLauncher)({
@@ -1378,7 +1385,11 @@ it.effect("publishes gateway key presence through settings changes and all key w
     const snapshot = yield* Queue.take(events);
     assert.equal(snapshot.type, "snapshot");
     if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial config");
-    assert.deepInclude(snapshot.config, { modelGatewayConfiguredVendors: [] });
+    assert.deepInclude(snapshot.config, {
+      modelGatewayConfiguredVendors: [],
+      librarySkillSummaries: 1,
+      libraryCheckoutThreadInspect: 1,
+    });
     assert.equal(secretReads, 0);
 
     const settings = yield* client[WS_METHODS.serverUpdateSettings]({
@@ -1621,6 +1632,125 @@ it.live.each([
       );
       assert.equal(socket.extensions, extensions);
     }).pipe(Effect.scoped),
+);
+
+it.live("releases Library indexes only after the last socket for a session ends", () =>
+  Effect.gen(function* () {
+    const sessionId = AuthSessionId.make("library-socket-test");
+    const events: string[] = [];
+    const firstDisconnected = yield* Deferred.make<void>();
+    const started = yield* Deferred.make<void>();
+    const released = yield* Deferred.make<void>();
+    let disconnected = 0;
+    const services = Layer.mergeAll(
+      layerSocketFixture,
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+        authenticateWebSocketUpgrade: () =>
+          Effect.succeed({
+            sessionId,
+            subject: "library-socket-test",
+            method: "bearer-access-token",
+            scopes: [AuthFilesystemReadScope],
+          }),
+      }),
+      Layer.mock(SessionStore.SessionStore)({
+        cookieName: "library-socket-test",
+        legacyCookieName: undefined,
+        markConnected: () => Effect.void,
+        markDisconnected: () =>
+          Effect.suspend(() => {
+            events.push("socket-ended");
+            return ++disconnected === 1
+              ? Deferred.succeed(firstDisconnected, undefined).pipe(Effect.asVoid)
+              : Effect.void;
+          }),
+        awaitInvalidation: () => Effect.never,
+      }),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      Layer.mock(LibraryManagement.LibraryManagement)({
+        listSkillSummaries: ({ limit }, owner) => {
+          assert.equal(owner, sessionId);
+          if (limit !== 2)
+            return Effect.succeed({ status: "indexing", items: [], nextCursor: "fixtureCursor" });
+          return Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.ensuring(
+              Effect.sync(() => {
+                events.push("rpc-ended");
+              }),
+            ),
+          );
+        },
+        releaseSkillSummaryIndexes: (owner) =>
+          Effect.sync(() => {
+            assert.equal(owner, sessionId);
+            events.push("released");
+          }).pipe(Effect.andThen(Deferred.succeed(released, undefined)), Effect.asVoid),
+      }),
+    );
+    const context = yield* Layer.build(
+      HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+        Layer.provideMerge(
+          NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 }),
+        ),
+        Layer.provide(services),
+        Layer.provide(layerConfigSources),
+      ),
+    );
+    const server = Context.get(context, HttpServer.HttpServer);
+    const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+    const openSocket = Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<WebSocket>((resolve, reject) => {
+            const socket = new WebSocket(
+              `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`,
+            );
+            socket.once("error", reject);
+            socket.once("open", () => resolve(socket));
+          }),
+      ),
+      (socket) => Effect.sync(() => socket.terminate()),
+    );
+    const frame = (id: string, limit: number) =>
+      encodeSocketFrame({
+        _tag: "Request",
+        id,
+        tag: WS_METHODS.libraryListSkillSummaries,
+        payload: { limit },
+        headers: [],
+      });
+    const list = (socket: WebSocket, id: string) =>
+      Effect.promise(
+        () =>
+          new Promise<unknown>((resolve, reject) => {
+            socket.once("error", reject);
+            socket.once("message", (data) => resolve(decodeSocketFrame(data.toString())));
+            socket.send(frame(id, 1));
+          }),
+      );
+
+    const first = yield* openSocket;
+    assert.equal(decodeSocketExit(yield* list(first, "first")).exit._tag, "Success");
+    assert.deepEqual(events, []);
+    const second = yield* openSocket;
+    assert.equal(decodeSocketExit(yield* list(second, "second")).exit._tag, "Success");
+    assert.deepEqual(events, []);
+
+    first.terminate();
+    yield* Deferred.await(firstDisconnected);
+    assert.equal(decodeSocketExit(yield* list(second, "still-open")).exit._tag, "Success");
+    assert.deepEqual(events, ["socket-ended"]);
+
+    second.send(frame("in-flight", 2));
+    yield* Deferred.await(started);
+    second.terminate();
+    yield* Deferred.await(released);
+    assert.deepEqual(
+      events.filter((event) => event !== "socket-ended"),
+      ["rpc-ended", "released"],
+    );
+  }).pipe(Effect.scoped),
 );
 
 it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] as const)(
@@ -2435,6 +2565,8 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
     });
     const snapshot = (yield* Queue.take(responses)) as ServerConfigStreamEvent;
     if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+    assert.equal(snapshot.config.librarySkillSummaries, 1);
+    assert.isUndefined(snapshot.config.libraryCheckoutThreadInspect);
     assert.isUndefined(snapshot.config.providers[0]?.workspaceSnapshots);
     // The cwd snapshot the client fetches carries the catalog, so only command names are sent.
     assert.deepEqual(snapshot.config.providers[0]?.slashCommands, [{ name: "machine-command" }]);
@@ -4319,6 +4451,8 @@ it.effect(
       // Viewer: sees threadTasksV1, NEVER threadTaskActionsV1 or remoteComposerStopReadV1 (config + welcome + ready)
       const viewer = yield* makeClient("viewer");
       const viewerConfig = yield* viewer[WS_METHODS.serverGetConfig]({});
+      assert.isUndefined(viewerConfig.librarySkillSummaries);
+      assert.isUndefined(viewerConfig.libraryCheckoutThreadInspect);
       assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
       assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
       assert.isUndefined(viewerConfig.environment.capabilities.remoteComposerStopReadV1);
@@ -4344,6 +4478,8 @@ it.effect(
       // Trusted-operator: sees threadTasksV1 AND allowlisted action flags when present on host descriptor (config + welcome + ready)
       const operator = yield* makeClient("trusted-operator");
       const operatorConfig = yield* operator[WS_METHODS.serverGetConfig]({});
+      assert.isUndefined(operatorConfig.librarySkillSummaries);
+      assert.isUndefined(operatorConfig.libraryCheckoutThreadInspect);
       assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
       assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
       assert.isTrue(operatorConfig.environment.capabilities.remoteComposerStopReadV1);

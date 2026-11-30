@@ -13,6 +13,8 @@ import {
   LIBRARY_MCP_DEFINITION_MAX_BYTES,
   LegacyLibraryMcpDefinition,
   LibraryComponentId,
+  LibraryPackageManifest,
+  checkLibraryManifestComponents,
   LibraryPackageId,
   LibraryRevisionId,
   LibraryRevisionLocalState,
@@ -658,5 +660,45 @@ describe("portable MCP server codecs and canonical bytes", () => {
     );
     expect(decodeRevisionView(revisionWireWithMcp)._tag).toBe("Some");
     expect(decodeOldRevisionView(revisionWireWithMcp)._tag).toBe("Some");
+  });
+});
+
+const decodeManifest = Schema.decodeUnknownSync(LibraryPackageManifest);
+const supportManifest = (path: string) =>
+  decodeManifest({
+    schemaVersion: 1,
+    packageId: "kit",
+    components: [{ id: "component", kind: "support", path }],
+  });
+
+describe("manifest component paths", () => {
+  it.each([
+    { path: "skills/a", paths: ["skills/a/deep/x"], reason: undefined },
+    { path: "README.md", paths: ["README.md"], reason: undefined },
+    { path: "skills/a", paths: ["skills/ab/x"], reason: "missing-path" },
+    { path: "skills/a", paths: [], reason: "missing-path" },
+  ])("checks file and directory boundaries for $path with $paths", ({ path, paths, reason }) => {
+    expect(checkLibraryManifestComponents(supportManifest(path), paths)?.reason).toBe(reason);
+  });
+
+  it("indexes the file table with linear path visits", () => {
+    const components = Array.from({ length: 100 }, (_, index) => ({
+      id: `s${index}`,
+      kind: "skill",
+      path: `skills/s${index}`,
+    }));
+    const manifest = decodeManifest({ schemaVersion: 1, packageId: "kit", components });
+    const files = components.map(({ path }) => `${path}/SKILL.md`);
+    let reads = 0;
+    for (const [index] of components.entries()) {
+      Object.defineProperty(files, index, {
+        get: () => {
+          reads++;
+          return `skills/s${index}/SKILL.md`;
+        },
+      });
+    }
+    expect(checkLibraryManifestComponents(manifest, files)).toBeNull();
+    expect(reads).toBeLessThanOrEqual(2 * files.length);
   });
 });
