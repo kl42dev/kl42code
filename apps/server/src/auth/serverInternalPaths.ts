@@ -20,13 +20,20 @@ export const makeIsServerInternalPath = Effect.gen(function* () {
       }),
     );
   const fileDescriptors = { path: path.resolve("/dev/fd"), missing: 0 };
+  const skillUndoDir = path.join(config.stateDir, "library", "undo");
   return Effect.fn("ServerInternalPaths.isServerInternalPath")(function* (filePath: string) {
-    const [file, stateDir, secretsDir] = yield* Effect.all(
-      [resolve(filePath), resolve(config.stateDir), resolve(config.secretsDir)],
+    const [file, stateDir, secretsDir, undoDir] = yield* Effect.all(
+      [
+        resolve(filePath),
+        resolve(config.stateDir),
+        resolve(config.secretsDir),
+        resolve(skillUndoDir),
+      ],
       { concurrency: "unbounded" },
     );
     return (
       isWithinResolvedRoot(path, file, secretsDir, ignoreMissingCase) ||
+      isWithinResolvedRoot(path, file, undoDir, ignoreMissingCase) ||
       (path.dirname(file.path) === stateDir.path && path.basename(file.path).includes(".sqlite")) ||
       // macOS does not resolve `/dev/fd/N` to the open file's path.
       isWithinResolvedRoot(path, file, fileDescriptors, ignoreMissingCase)

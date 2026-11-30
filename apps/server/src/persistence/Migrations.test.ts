@@ -11,7 +11,7 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127];
+const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -137,8 +137,29 @@ describe("runMigrations", () => {
               [125, "ProviderThreadContextPolicyBindingEpoch"],
               [127, "ContextRescue"],
               [128, "RescueHistoryIndexes"],
+              [129, "SkillOperationJournal"],
             ],
           );
+          if (from === 128) {
+            assert.deepStrictEqual(
+              yield* sql`SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'skill_%' ORDER BY name`,
+              [{ name: "skill_operation_steps" }, { name: "skill_operations" }],
+            );
+            if (!restart) {
+              const invalidIssuer = yield* Effect.exit(sql`
+                INSERT INTO skill_operations (
+                  op_id, issuer_session_id, request_id, target_identity, operation_kind,
+                  schema_version, status, precondition_digest, plan_json, reserved_bytes, created_at
+                ) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', char(9), 'req', 'target',
+                  'update', 1, 'pending', 'fixture', '{}', 0, 0)
+              `);
+              assert.isTrue(Exit.isFailure(invalidIssuer));
+            }
+            if (restart) {
+              assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 128 }), []);
+              assert.deepStrictEqual(yield* history, migrationManifest);
+            }
+          }
           assert.deepStrictEqual(
             yield* sql`
               SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (

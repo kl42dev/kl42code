@@ -27,6 +27,8 @@ import type { Borrower, Connection } from "effect/sql/SqlConnection";
 import { SqlError, classifySqliteError } from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
 
+import * as HostProcess from "./HostProcess.ts";
+
 const ATTR_DB_SYSTEM_NAME = "db.system.name";
 
 export interface SqliteClientConfig {
@@ -50,6 +52,31 @@ export const readOnly = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect
   Effect.uninterruptibleMask((restore) =>
     restore(Effect.provideService(effect, ReadOnly, restore)),
   );
+
+interface DurableLease {
+  readonly connection: Connection;
+  phase: "requested" | "active" | "closed";
+}
+
+const DurableWriter = Context.Reference<DurableLease | undefined>(
+  "@t3tools/shared/nodeSqliteClient/DurableWriter",
+  { defaultValue: () => undefined },
+);
+
+class DurableSqliteTransactionError extends Schema.TaggedError<
+  DurableSqliteTransactionError,
+  { readonly brand: unique symbol }
+>()("DurableSqliteTransactionError", {
+  reason: Schema.Literals(["unsupported-client", "ordinary-transaction"]),
+}) {}
+
+/** @public Runs a transaction with a durable commit on the client’s existing writer. */
+export const withDurableTransaction = (
+  sql: Client.SqlClient,
+): Client.SqlClient["withTransaction"] =>
+  "withDurableTransaction" in sql && typeof sql.withDurableTransaction === "function"
+    ? (sql.withDurableTransaction as Client.SqlClient["withTransaction"])
+    : () => Effect.die(new DurableSqliteTransactionError({ reason: "unsupported-client" }));
 
 interface Acquired {
   readonly connection: "writer" | "reader";
@@ -1072,6 +1099,44 @@ const make = Effect.fn("makeWithDatabase")(function* (
     Effect.withFiber((fiber) =>
       Scope.addFinalizer(Context.getUnsafe(fiber.context, Scope.Scope), release),
     );
+  const configureDurability = Effect.fn("NodeSqliteClient.configureDurability")(function* (
+    lease: DurableLease,
+  ) {
+    const scope = yield* Effect.scope;
+    yield* Scope.addFinalizer(
+      scope,
+      Effect.sync(() => {
+        lease.phase = "closed";
+      }),
+    );
+    lease.phase = "active";
+    if (!isFileDatabase) return;
+    const pragma = (statement: string) =>
+      lease.connection.executeUnprepared(statement, [], undefined);
+    const [settings] = yield* pragma(
+      "SELECT (SELECT synchronous FROM pragma_synchronous) AS synchronous, " +
+        "(SELECT fullfsync FROM pragma_fullfsync) AS fullfsync",
+    );
+    const darwin = (yield* HostProcess.Platform) === "darwin";
+    const restore = Effect.asVoid(
+      pragma(`PRAGMA synchronous = ${Number(settings.synchronous)}`).pipe(
+        Effect.andThen(
+          darwin ? pragma(`PRAGMA fullfsync = ${Number(settings.fullfsync)}`) : Effect.void,
+        ),
+      ),
+    );
+    // A failed COMMIT can leave SQLite in the transaction. Restore only once it is closed.
+    yield* Scope.addFinalizer(
+      scope,
+      restore.pipe(
+        Effect.catchTags({ SqlError: () => pragma("ROLLBACK").pipe(Effect.andThen(restore)) }),
+        Effect.orDie,
+      ),
+    );
+    yield* pragma("PRAGMA synchronous = FULL");
+    if (darwin) yield* pragma("PRAGMA fullfsync = ON");
+  });
+
   // Started before routing, so lock wait includes waiting for reader admission.
   const transactionAcquirer = Effect.uninterruptibleMask((maskRestore) =>
     Effect.withFiber((fiber) => {
@@ -1096,9 +1161,13 @@ const make = Effect.fn("makeWithDatabase")(function* (
             }).pipe(Effect.andThen(target.lock.release(1))),
           );
         });
+        // Only durable callers configure the connection, after leasing it and before BEGIN.
+        const lease = Effect.provideService(acquire, Scheduler.PreventSchedulerYield, true);
+        const durable = fiber.getRef(DurableWriter);
         return Effect.as(
-          // A scheduler yield after taking the permit must not precede its release finalizer.
-          Effect.provideService(acquire, Scheduler.PreventSchedulerYield, true),
+          durable?.phase === "requested" && durable.connection === target.connection
+            ? lease.pipe(Effect.andThen(configureDurability(durable)))
+            : lease,
           target.connection,
         );
       });
@@ -1120,6 +1189,22 @@ const make = Effect.fn("makeWithDatabase")(function* (
   });
   const withTransaction = client.withTransaction;
   return Object.assign(client, {
+    withDurableTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.withFiber<A, E | SqlError, R>((fiber) => {
+        const active = Context.getOrUndefined(fiber.context, client.transactionService);
+        if (active !== undefined) {
+          const lease = fiber.getRef(DurableWriter);
+          return lease?.phase === "active" && lease.connection === opened
+            ? client.withTransaction(effect)
+            : Effect.die(new DurableSqliteTransactionError({ reason: "ordinary-transaction" }));
+        }
+        return client
+          .withTransaction(effect)
+          .pipe(
+            Effect.provideService(DurableWriter, { connection: opened, phase: "requested" }),
+            Effect.provideService(ReadOnly, undefined),
+          );
+      }),
     withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       Effect.uninterruptibleMask((restore) => {
         // SqlClient masks setup; acquisition must preserve the caller's interruptibility.
