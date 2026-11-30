@@ -22,6 +22,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -38,6 +39,7 @@ import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeRecoveryService.ts";
+import { ExactTaskStopSettlement } from "./orchestration-v2/ExactTaskStopSettlement.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunch from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
@@ -460,6 +462,9 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const providerRuntimeRecovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const exactSettlement = Option.getOrUndefined(
+    yield* Effect.serviceOption(ExactTaskStopSettlement),
+  );
   const piDurableHosts = yield* PiDurableHostLifecycle.PiDurableHostLifecycle;
   const shutdownIntent = yield* ShutdownIntent;
   const agentAwarenessRelay = yield* AgentAwarenessRelay.AgentAwarenessRelay;
@@ -483,6 +488,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           cause: "Server runtime is shutting down.",
         }),
       );
+      exactSettlement?.close();
       const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
       if (workerFiber !== null) {
         yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
@@ -491,7 +497,17 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       yield* providerRuntimeRecovery.prepareForShutdown.pipe(
         Effect.ensuring(providerSessions.shutdown),
       );
-      const reconciliation = yield* providerRuntimeRecovery.reconcile("shutdown");
+      if (exactSettlement !== undefined) yield* exactSettlement.drain;
+      const excludeStopTargets = exactSettlement?.activeKeys() ?? [];
+      if (excludeStopTargets.length > 0) {
+        yield* Effect.logWarning("Exact Tasks stop settlement still pending at shutdown", {
+          activeSlots: excludeStopTargets.length,
+        });
+      }
+      const reconciliation = yield* providerRuntimeRecovery.reconcile(
+        "shutdown",
+        excludeStopTargets.length === 0 ? undefined : { excludeStopTargets },
+      );
       yield* Effect.logInfo("V2 orchestration shutdown reconciliation completed", reconciliation);
     }).pipe(
       Effect.withSpan("server.shutdown"),

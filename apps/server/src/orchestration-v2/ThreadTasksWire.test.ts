@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -180,6 +181,7 @@ function makeWireLayer(options?: {
   const layerSessions = Layer.succeed(
     ProviderSessionManager.ProviderSessionManagerV2,
     ProviderSessionManager.ProviderSessionManagerV2.of({
+      ...noExactWork,
       peekThreadToolsAttachment: () => Effect.undefined,
       readInstructionSessionContext: () => Effect.die("unused"),
       shutdown: Effect.void,

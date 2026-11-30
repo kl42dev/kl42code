@@ -230,6 +230,9 @@ const serveBox = Effect.gen(function* () {
             }),
           takeDirty: Queue.take(dirty),
           markDirty,
+          markDirtySync: () => {
+            Queue.offerUnsafe(dirty, undefined);
+          },
           markDirtyAfterCommit: markDirty,
           clearDirty: Queue.clear(dirty).pipe(Effect.map((items) => items.length > 0)),
         };

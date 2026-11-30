@@ -8,6 +8,8 @@ import {
   isOrchestrationV2WorkActive,
   type ThreadPullRequestKey,
 } from "@t3tools/contracts";
+import type { HostedExactWorkCapture } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -33,6 +35,74 @@ export function threadTaskWatchKey(key: ThreadPullRequestKey): string {
 const encodeIdList = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeBindings = Schema.encodeSync(
   Schema.fromJsonString(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
+);
+
+/** Tasks reads the current owner on WAL; the issuer calls the same predicate on its writer. */
+export const readExactProviderOwner = Effect.fn("ThreadTaskStopFences.readExactProviderOwner")(
+  function* ({ threadId, providerThreadId, providerSessionId, native }: HostedExactWorkCapture) {
+    if (native.action !== "interruptTurn") return false;
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ readonly ok: number }>`
+      SELECT 1 AS ok
+      FROM orchestration_v2_projection_threads AS thread
+      JOIN orchestration_v2_projection_runs AS run ON run.thread_id = thread.thread_id
+      JOIN orchestration_v2_projection_run_attempts AS attempt
+        ON attempt.run_id = run.run_id AND attempt.thread_id = thread.thread_id
+      JOIN orchestration_v2_projection_provider_turns AS turn
+        ON turn.provider_turn_id = attempt.provider_turn_id
+        AND turn.run_attempt_id = attempt.attempt_id
+        AND turn.thread_id = thread.thread_id
+      JOIN orchestration_v2_projection_provider_threads AS native_thread
+        ON native_thread.provider_thread_id = turn.provider_thread_id
+        AND native_thread.thread_id = thread.thread_id
+      JOIN orchestration_v2_projection_provider_session_bindings AS binding
+        ON binding.provider_session_id = native_thread.provider_session_id
+        AND binding.thread_id = thread.thread_id
+      JOIN orchestration_v2_projection_provider_sessions AS session
+        ON session.provider_session_id = binding.provider_session_id
+      WHERE thread.thread_id = ${threadId}
+        AND thread.deleted_at IS NULL
+        AND run.run_id = ${native.runId}
+        AND run.provider_thread_id = ${providerThreadId}
+        AND run.provider_instance_id = ${native.providerInstanceId}
+        AND run.status = 'running'
+        AND json_extract(run.payload_json, '$.activeAttemptId') = ${native.attemptId}
+        AND attempt.attempt_id = ${native.attemptId}
+        AND attempt.provider_thread_id = ${providerThreadId}
+        AND attempt.provider_instance_id = ${native.providerInstanceId}
+        AND attempt.status = 'running'
+        AND turn.provider_turn_id = ${native.providerTurnId}
+        AND turn.provider_thread_id = ${providerThreadId}
+        AND turn.status = 'running'
+        AND native_thread.provider_instance_id = ${native.providerInstanceId}
+        AND session.provider_instance_id = ${native.providerInstanceId}
+        AND binding.provider_session_id = ${providerSessionId}
+        AND json_extract(native_thread.payload_json, '$.nativeThreadRef.driver') = 'codex'
+        AND json_extract(native_thread.payload_json, '$.nativeThreadRef.strength') = 'strong'
+        AND json_extract(native_thread.payload_json, '$.nativeThreadRef.nativeId') = ${native.nativeThreadId}
+        AND json_extract(turn.payload_json, '$.nativeTurnRef.driver') = 'codex'
+        AND json_extract(turn.payload_json, '$.nativeTurnRef.strength') = 'strong'
+        AND json_extract(turn.payload_json, '$.nativeTurnRef.nativeId') = ${native.nativeTurnId}
+        AND (
+          json_type(attempt.payload_json, '$.nativeThreadId') IS NULL
+          OR json_extract(attempt.payload_json, '$.nativeThreadId') = ${native.nativeThreadId}
+        )
+        AND (
+          json_type(turn.payload_json, '$.nativeThreadRef') IS NULL
+          OR (
+            json_extract(turn.payload_json, '$.nativeThreadRef.driver') = 'codex'
+            AND json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') = ${native.nativeThreadId}
+          )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_turn_items AS item
+          WHERE item.run_id = run.run_id AND item.type = 'run_interrupt_request'
+            AND json_valid(item.payload_json)
+            AND json_type(item.payload_json, '$.unresponsiveAt') IS NOT NULL
+        )
+    `.pipe(NodeSqliteClient.readOnly);
+    return rows.length === 1;
+  },
 );
 
 export const readThreadTaskStopFences = Effect.fn("ThreadTasksService.readStopFences")(function* (

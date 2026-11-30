@@ -123,6 +123,7 @@ export interface TasksInvalidationReaderRegistration {
   /** Wait for a coalesced dirty signal (one slot per registration). */
   readonly takeDirty: Effect.Effect<void>;
   readonly markDirty: Effect.Effect<void>;
+  readonly markDirtySync: () => void;
   readonly markDirtyAfterCommit: Effect.Effect<void>;
   /** Clear any pending dirty signal and report whether one was waiting. */
   readonly clearDirty: Effect.Effect<boolean>;
@@ -850,6 +851,9 @@ const layerBase: Layer.Layer<
           setInterest,
           takeDirty: Queue.take(dirty),
           markDirty,
+          markDirtySync: () => {
+            Queue.offerUnsafe(dirty, undefined);
+          },
           markDirtyAfterCommit: publishLane.withPermit(markDirty),
           clearDirty: Queue.clear(dirty).pipe(Effect.map((items) => items.length > 0)),
         } satisfies TasksInvalidationReaderRegistration;

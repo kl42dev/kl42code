@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -38,7 +39,7 @@ import {
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
 import type {
-  ProviderAdapterV2ExactWorkHandle,
+  ProviderAdapterV2ExactNativeCapture,
   ProviderAdapterV2SessionRuntime,
 } from "@t3tools/provider-core/server/ProviderAdapter";
 import { Atom, AtomRegistry } from "effect/reactivity";
@@ -64,6 +65,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 import * as Sse from "effect/encoding/Sse";
@@ -249,6 +251,32 @@ function makeHarness<ReceiptError = never>(options?: {
           new Map(),
         ));
       return ProviderSessionManager.ProviderSessionManagerV2.of({
+        ...noExactWork,
+        captureExactWork: (owner) => {
+          const work = Ref.getUnsafe(ref).get(owner.providerSessionId)?.exactWork?.capture(owner);
+          if (work === undefined) return noExactWork.captureExactWork();
+          return {
+            prospective: work.prospective,
+            eligible: work.eligible.map((native) => ({
+              ...owner,
+              loadedProviderThreadId: owner.providerThreadId,
+              loadedCacheKey: "fixture-load",
+              continuationGeneration: "fixture-generation",
+              toolsIncarnation: 1,
+              native,
+            })),
+          };
+        },
+        openExactWorkInterest: (owner) => {
+          const watch = Ref.getUnsafe(ref).get(owner.providerSessionId)?.exactWork?.watch;
+          if (watch === undefined) return undefined;
+          let position = 0;
+          const close = watch(owner, () => {
+            position++;
+            owner.onChange();
+          });
+          return { position: () => position, close };
+        },
         peekThreadToolsAttachment: () => Effect.undefined,
         readInstructionSessionContext: () => Effect.die("unused"),
         shutdown: Effect.void,
@@ -463,15 +491,7 @@ describe("ThreadTasksService", () => {
       const layerStore = ThreadTaskStopStore.layer.pipe(Layer.provide(Sqlite.layerMemory));
       const harness = makeHarness({
         receiptReader: ThreadTasksService.layerReceiptReader.pipe(
-          Layer.provide(
-            Layer.merge(
-              layerStore,
-              Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, {
-                enabled: Effect.succeed(true),
-                changes: Stream.empty,
-              }),
-            ),
-          ),
+          Layer.provide(Layer.merge(layerStore, ServerEnvironment.layerThreadTaskActionsEnabled)),
         ),
         onScheduleRead: (id) =>
           Ref.update(id === otherThreadId ? otherReads : ownerReads, (n) => n + 1),
@@ -611,13 +631,14 @@ describe("ThreadTasksService", () => {
         );
 
         const before = yield* eventSink.latestSequence({ threadId });
-        const result = yield* store.recordOutcome({
+        const workerId = "receipt-reader-test";
+        yield* store.claimNextTarget({ workerId });
+        yield* store.markIssued({ operationId, ordinal: 0, workerId });
+        yield* store.writeExactOutcome({
           operationId,
           ordinal: 0,
-          outcome: { state: "confirmed", disposition: "interrupted" },
-          source: "evidence",
+          write: { kind: "ended", status: "interrupted" },
         });
-        assert.isTrue(result.updated);
         assert.strictEqual(yield* eventSink.latestSequence({ threadId }), before);
         yield* TestClock.adjust("1 second");
 
@@ -630,7 +651,7 @@ describe("ThreadTasksService", () => {
         );
         assert(updated?.kind === "receipt");
         assert.strictEqual(updated.receipt.revision, initial.receipt.revision + 1);
-        assert.strictEqual(updated.receipt.totals.confirmed, 1);
+        assert.strictEqual(updated.receipt.totals.ended, 1);
         assert.strictEqual(yield* Ref.get(otherReads), beforeOther);
         assert.deepEqual(yield* Queue.clear(otherFrames), []);
 
@@ -659,8 +680,7 @@ describe("ThreadTasksService", () => {
       const threadId = ThreadId.make("thread:tasks-receipt-gate");
       const owner = { environmentId: envId, threadId };
       const operationId = "00000000-0000-4000-8000-000000009104" as ThreadTaskRequestId;
-      const enabled = yield* Ref.make(false);
-      const gateChanges = yield* PubSub.unbounded<void>();
+      const gate = yield* ServerEnvironment.makeThreadTaskActionsGate(false);
       const actionsEnabled = yield* Ref.make(false);
       const actionChanges = yield* PubSub.unbounded<void>();
       const actions = {
@@ -668,7 +688,6 @@ describe("ThreadTasksService", () => {
         changes: Stream.fromPubSub(actionChanges),
       };
       const reads = yield* Ref.make(0);
-      const gate = { enabled: Ref.get(enabled), changes: Stream.fromPubSub(gateChanges) };
       const storeLayer = ThreadTaskStopStore.layer.pipe(Layer.provide(Sqlite.layerMemory));
       const harness = makeHarness({
         receiptReader: ThreadTasksService.layerReceiptReader.pipe(
@@ -762,16 +781,17 @@ describe("ThreadTasksService", () => {
           );
         yield* takeCut();
         const beforeOutcome = yield* Ref.get(reads);
-        yield* store.recordOutcome({
+        const workerId = "gate-receipt-reader-test";
+        yield* store.claimNextTarget({ workerId });
+        yield* store.markIssued({ operationId, ordinal: 0, workerId });
+        yield* store.writeExactOutcome({
           operationId,
           ordinal: 0,
-          outcome: { state: "confirmed", disposition: "interrupted" },
-          source: "evidence",
+          write: { kind: "ended", status: "interrupted" },
         });
         yield* TestClock.adjust("1 second");
         assert.strictEqual(yield* Ref.get(reads), beforeOutcome);
-        yield* Ref.set(enabled, true);
-        yield* PubSub.publish(gateChanges, undefined);
+        yield* gate.setEnabled(true);
         yield* TestClock.adjust("250 millis");
         const opened = yield* takeCut();
         assert(
@@ -783,8 +803,7 @@ describe("ThreadTasksService", () => {
               ),
           ),
         );
-        yield* Ref.set(enabled, false);
-        yield* PubSub.publish(gateChanges, undefined);
+        yield* gate.setEnabled(false);
         yield* TestClock.adjust("250 millis");
         assert(
           (yield* takeCut()).some(
@@ -2180,21 +2199,24 @@ describe("ThreadTasksService", () => {
         const ptId = ProviderThreadId.make("pt:roster:1");
         const turn2Id = ProviderTurnId.make("pturn:roster:2");
         const sessionId = ProviderSessionId.make("session:roster:1");
-        const handle: ProviderAdapterV2ExactWorkHandle = {
-          threadId,
+        let native: Extract<
+          ProviderAdapterV2ExactNativeCapture,
+          { readonly action: "interruptTurn" }
+        > = {
           providerInstanceId: instanceId,
-          providerThreadId: ptId,
-          providerSessionId: sessionId,
-          runtimeIncarnation: "runtime:roster",
-          bindingIncarnation: "binding:roster",
-          registrationKey: "c".repeat(64) as ThreadTaskKey,
-          incarnation: "handle:roster",
+          routeIncarnation: "route:roster",
           action: "interruptTurn",
           runId: run2Id,
           attemptId: attempt2Id,
           providerTurnId: turn2Id,
           nativeThreadId: "native-pt",
           nativeTurnId: "native-turn",
+        };
+        const exactWakes = new Set<() => void>();
+        let prospectiveOnly = false;
+        const rotate = (routeIncarnation: string) => {
+          native = { ...native, routeIncarnation };
+          for (const changed of exactWakes) changed();
         };
         const providerSession = {
           id: sessionId,
@@ -2226,8 +2248,19 @@ describe("ThreadTasksService", () => {
           rollbackThread: unexpectedProviderCall,
           forkThread: unexpectedProviderCall,
           exactWork: {
-            listHandles: () => Effect.succeed([handle]),
-            issueStop: unexpectedProviderCall,
+            capture: () => ({ prospective: true, eligible: prospectiveOnly ? [] : [native] }),
+            watch: (_owner, changed) => {
+              exactWakes.add(changed);
+              if (prospectiveOnly) {
+                prospectiveOnly = false;
+                changed();
+              }
+              return () => {
+                exactWakes.delete(changed);
+              };
+            },
+            prepareStop: unexpectedProviderCall,
+            retire: () => {},
           },
         };
         const liveSessions = yield* Ref.make<
@@ -2385,6 +2418,24 @@ describe("ThreadTasksService", () => {
                   ],
                   createdAt: now,
                   updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("e:roster:provider-turn"),
+                type: "provider-turn.updated",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: turn2Id,
+                  providerThreadId: ptId,
+                  nodeId: NodeId.make("node:roster:2"),
+                  runAttemptId: attempt2Id,
+                  nativeTurnRef: { driver, nativeId: "native-turn", strength: "strong" },
+                  ordinal: 1,
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
                 },
               },
               // Current foreground command on run2 reusing native ID "cmd-1"
@@ -2571,17 +2622,28 @@ describe("ThreadTasksService", () => {
           );
 
           const withIssuer = yield* ThreadTasksService.ThreadTasksService.pipe(
-            Effect.provide(Layer.fresh(ThreadTasksService.layer)),
-            Effect.provideService(ThreadTaskProviderStopIssuer, {
-              issue: () => Effect.die("inventory must not issue a provider stop"),
-            }),
-            Effect.provide(NodeCrypto.layer),
+            Effect.provide(
+              Layer.fresh(ThreadTasksService.layer).pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    Layer.succeed(ThreadTaskProviderStopIssuer, {
+                      exact: {
+                        issueCommitted: () =>
+                          Effect.die("inventory must not issue a provider stop"),
+                      },
+                    }),
+                    ServerEnvironment.layerThreadTaskActionsEnabled,
+                    NodeCrypto.layer,
+                  ),
+                ),
+              ),
+            ),
           );
           const resolved = yield* withIssuer.readLocal({ owner, authority: ordinaryOperator });
           assert.isTrue(
             resolved.candidates.some(
               (candidate) =>
-                candidate.fence.kind === "provider" && candidate.fence.handle === handle,
+                candidate.fence.kind === "provider" && candidate.fence.capture.native === native,
             ),
           );
           const actionable = yield* withIssuer.readSnapshot({
@@ -2593,6 +2655,136 @@ describe("ThreadTasksService", () => {
           assert(control?.kind === "row");
           assert.strictEqual(control.action, "interruptTurn");
           assert.deepEqual(actionable.stopAll?.targets, [{ kind: "run", count: 1 }]);
+
+          for (const authority of [ordinaryReader, teamHostViewer, linkedReader]) {
+            const cut = yield* withIssuer.readSnapshot({ owner, authority, actions });
+            assert.isFalse(
+              cut.rows.some(
+                (row) => row.control.kind === "row" && row.control.action === "interruptTurn",
+              ),
+            );
+          }
+          const operatorCut = yield* withIssuer.readSnapshot({
+            owner,
+            authority: teamHostOperator,
+            actions,
+          });
+          assert.isTrue(
+            operatorCut.rows.some(
+              (row) => row.control.kind === "row" && row.control.action === "interruptTurn",
+            ),
+          );
+          rotate("route:rotated");
+          const rotated = yield* withIssuer.readSnapshot({
+            owner,
+            authority: ordinaryOperator,
+            actions,
+          });
+          const next = rotated.rows.find((row) => row.kind === "run")?.control;
+          assert(next?.kind === "row");
+          assert.notEqual(next.expectedGeneration, control.expectedGeneration);
+          assert.notEqual(rotated.stopAll?.actionSetStamp, actionable.stopAll?.actionSetStamp);
+
+          const sql = yield* SqlClient.SqlClient;
+          const hasRunStop = (cut: ThreadTasksService.ThreadTasksSnapshot) =>
+            cut.rows.some(
+              (row) => row.control.kind === "row" && row.control.action === "interruptTurn",
+            );
+          const snapshot = () =>
+            withIssuer.readSnapshot({ owner, authority: ordinaryOperator, actions });
+          yield* sql`UPDATE orchestration_v2_projection_provider_turns
+            SET payload_json = json_set(payload_json, '$.nativeTurnRef.nativeId', 'different-native-turn')
+            WHERE provider_turn_id = ${turn2Id}`;
+          assert.isFalse(hasRunStop(yield* snapshot()));
+          yield* sql`UPDATE orchestration_v2_projection_provider_turns
+            SET payload_json = json_set(payload_json, '$.nativeTurnRef.nativeId', 'native-turn')
+            WHERE provider_turn_id = ${turn2Id}`;
+          yield* sql`DELETE FROM orchestration_v2_projection_provider_session_bindings
+            WHERE provider_session_id = ${sessionId} AND thread_id = ${threadId}`;
+          assert.isFalse(hasRunStop(yield* snapshot()));
+          yield* sql`INSERT INTO orchestration_v2_projection_provider_session_bindings (provider_session_id, thread_id)
+            VALUES (${sessionId}, ${threadId})`;
+          yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'waiting' WHERE run_id = ${run2Id}`;
+          assert.isFalse(hasRunStop(yield* snapshot()));
+          yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'running' WHERE run_id = ${run2Id}`;
+
+          const hasExact = (frames: ReadonlyArray<ThreadTasksFrameV1>) =>
+            frames.some((frame) => {
+              const entries =
+                frame.kind === "rows" ? frame.entries : frame.kind === "patch" ? frame.upserts : [];
+              return entries.some(
+                (entry) =>
+                  entry.kind === "row" &&
+                  entry.row.control.kind === "row" &&
+                  entry.row.control.action === "interruptTurn",
+              );
+            });
+          const subscribe = () =>
+            withIssuer.subscribe({ owner, authority: ordinaryOperator, actions });
+          const initial = subscribe().pipe(
+            Stream.takeUntil((frame) => frame.kind === "ready"),
+            Stream.runCollect,
+          );
+          prospectiveOnly = true;
+          assert.isTrue(hasExact(yield* initial), "a ready edge during registration is visible");
+          assert.equal(exactWakes.size, 0);
+
+          let reads = 0;
+          const tearCut = (limit: number) => (statement: Statement.Statement<unknown>) =>
+            Effect.sync(() => {
+              const [query] = statement.compile();
+              if (
+                query.includes(
+                  "JOIN orchestration_v2_projection_provider_session_bindings AS binding",
+                ) &&
+                ++reads <= limit
+              ) {
+                rotate(`route:torn:${limit}:${reads}`);
+              }
+              return statement;
+            });
+          reads = 0;
+          assert.isTrue(
+            hasExact(
+              yield* initial.pipe(Effect.provideService(Statement.CurrentTransformer, tearCut(1))),
+            ),
+            "the first torn cut gets one fresh proof",
+          );
+          assert.equal(reads, 2);
+          reads = 0;
+          assert.isFalse(
+            hasExact(
+              yield* initial.pipe(Effect.provideService(Statement.CurrentTransformer, tearCut(2))),
+            ),
+            "a second torn initial cut remains inventory-only",
+          );
+          assert.equal(reads, 2);
+          assert.equal(exactWakes.size, 0);
+
+          const frames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+          reads = 0;
+          let tearSteady = false;
+          const mounted = yield* subscribe().pipe(
+            Stream.runForEach((frame) => Queue.offer(frames, frame)),
+            Effect.provideService(Statement.CurrentTransformer, (statement) =>
+              tearSteady ? tearCut(1)(statement) : Effect.succeed(statement),
+            ),
+            Effect.forkScoped,
+          );
+          const revision = Stream.fromQueue(frames).pipe(
+            Stream.takeUntil((frame) => frame.kind === "ready"),
+            Stream.runCollect,
+          );
+          assert.isTrue(hasExact(yield* revision));
+          assert.equal(exactWakes.size, 1);
+          tearSteady = true;
+          rotate("route:steady");
+          yield* TestClock.adjust("300 millis");
+          assert.isFalse(hasExact(yield* revision), "a torn steady-state cut drops its old proof");
+          yield* TestClock.adjust("300 millis");
+          assert.isTrue(hasExact(yield* revision), "the dirty re-cut publishes the current proof");
+          yield* Fiber.interrupt(mounted);
+          assert.equal(exactWakes.size, 0);
 
           // 1. Earlier run roster job and current run2 foreground tool must remain separate!
           assert.isTrue(
@@ -3599,6 +3791,7 @@ describe("ThreadTasksService", () => {
         const layerSessions = Layer.succeed(
           ProviderSessionManager.ProviderSessionManagerV2,
           ProviderSessionManager.ProviderSessionManagerV2.of({
+            ...noExactWork,
             peekThreadToolsAttachment: () => Effect.undefined,
             readInstructionSessionContext: () => Effect.die("unused"),
             shutdown: Effect.void,

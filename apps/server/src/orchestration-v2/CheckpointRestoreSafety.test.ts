@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -153,6 +154,7 @@ it.effect.each([
           }),
           Layer.mock(EventSinkV2)({ write: () => Effect.succeed([]) }),
           Layer.mock(ProviderSessionManagerV2)({
+            ...noExactWork,
             open: () =>
               Effect.succeed({
                 rollbackThread: () =>

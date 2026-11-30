@@ -1,3 +1,4 @@
+import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -96,6 +97,7 @@ const readChildren = (olderRun: string, rootThreadSession = ROOT) =>
       NativeChildWorkQuery.layer.pipe(
         Layer.provide(
           Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+            ...noExactWork,
             get: () => Effect.succeedNone,
           }),
         ),
@@ -163,6 +165,7 @@ it.layer(
               ),
               Layer.provide(
                 Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                  ...noExactWork,
                   get: () =>
                     Effect.succeed(
                       available
