@@ -366,6 +366,12 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
       },
     ),
 
+    /** Unlinks a regular file entry (refusing symlinks and non-files). */
+    unlinkFile: tracked(async (parent: HeldDirectory, name: string) => {
+      childPath(parent, name);
+      return at<boolean>(parent, { op: "unlinkFile", name });
+    }),
+
     /**
      * Renames a finished staging directory to its final name, after which nothing in it is
      * removed by this tree. Resolves false when the target already exists.

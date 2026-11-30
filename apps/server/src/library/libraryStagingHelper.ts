@@ -320,14 +320,7 @@ const operations = {
       fs.renameSync(source, target);
       return true;
     } catch (cause) {
-      if (
-        cause.code === "EEXIST" ||
-        cause.code === "ENOTEMPTY" ||
-        cause.code === "ENOTDIR" ||
-        cause.code === "EISDIR"
-      ) {
-        return false;
-      }
+      if (cause.code === "EEXIST" || cause.code === "ENOTEMPTY" || cause.code === "ENOTDIR") return false;
       throw cause;
     }
   },
@@ -335,6 +328,24 @@ const operations = {
     try {
       if (!same(fs.lstatSync(single(name), big), { dev, ino })) return false;
       fs.unlinkSync(name);
+      return true;
+    } catch (cause) {
+      if (cause.code === "ENOENT") return false;
+      throw cause;
+    }
+  },
+  unlinkFile({ name }) {
+    const entry = single(name);
+    let stat;
+    try {
+      stat = fs.lstatSync(entry, big);
+    } catch (cause) {
+      if (cause.code === "ENOENT") return false;
+      throw cause;
+    }
+    if (!stat.isFile()) throw unsafe("not a regular file: " + name);
+    try {
+      fs.unlinkSync(entry);
       return true;
     } catch (cause) {
       if (cause.code === "ENOENT") return false;

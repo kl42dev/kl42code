@@ -695,7 +695,7 @@ describe("LibraryMaterializer", () => {
         expect(exists(orphan)).toBe(true);
         expect((yield* materializer.materialize(fooRef)).reused).toBe(true);
 
-        // FP-4 (R-2a): SIGKILL inside receipt creation (after open before write; after write before fchmod; before rename) -> retry adopts cleanly.
+        // FP-4 (R-2b): SIGKILL inside receipt creation (after open before write; after write before fchmod; before create) leaves no temp files; retry repairs cleanly.
         const killInsideReceiptCreate = Effect.fn("killInsideReceiptCreate")(function* (
           componentId: string,
           pkgId: string,
@@ -708,14 +708,14 @@ describe("LibraryMaterializer", () => {
           );
           const dir = revDirOf(config.stateDir, ref);
           const rcpt = join(dir, `.ready.${componentId}`);
-          spawnHook.sourcePrefix = `(()=>{const _fs=process.getBuiltinModule("node:fs"),_o=_fs.openSync,_t=_fs.${killBefore};let _fd=-1;_fs.openSync=(p,f,m)=>{const r=_o(p,f,m);if(typeof p==="string"&&(p.startsWith(".ready.")||p.startsWith(".ready-tmp-"))&&(f&_fs.constants.O_CREAT))_fd=r;return r;};_fs.${killBefore}=(fd,...a)=>{if(fd===_fd){_fd=-1;process.kill(process.pid,"SIGKILL");}return _t(fd,...a);};})();`;
+          spawnHook.sourcePrefix = `(()=>{const _fs=process.getBuiltinModule("node:fs"),_o=_fs.openSync,_t=_fs.${killBefore};let _fd=-1;_fs.openSync=(p,f,m)=>{const r=_o(p,f,m);if(p===${JSON.stringify(`.ready.${componentId}`)}&&(f&_fs.constants.O_CREAT))_fd=r;return r;};_fs.${killBefore}=(fd,...a)=>{if(fd===_fd){_fd=-1;process.kill(process.pid,"SIGKILL");}return _t(fd,...a);};})();`;
           try {
             expect((yield* materializer.materialize(ref).pipe(Effect.flip)).reason).toBe("io");
           } finally {
             spawnHook.sourcePrefix = undefined;
           }
           const compDir = join(dir, componentId);
-          expect([exists(compDir), exists(rcpt)]).toEqual([true, false]);
+          expect(readdir(dir).toSorted()).toEqual([`.ready.${componentId}`, componentId]);
           const compIno = lstat(compDir).ino;
           const adopted = yield* materializer.materialize(ref);
           expect([adopted.reused, lstat(compDir).ino, modeOf(rcpt)]).toEqual([
@@ -724,23 +724,25 @@ describe("LibraryMaterializer", () => {
             0o400,
           ]);
           expect(readText(rcpt, "utf8")).toBe(`v1 ${adopted.treeDigest}\n`);
+          expect(readdir(dir).toSorted()).toEqual([`.ready.${componentId}`, componentId]);
         });
         yield* killInsideReceiptCreate("rcpt-open", "acme.rcpt-open", "writeSync");
         yield* killInsideReceiptCreate("rcpt-mode", "acme.rcpt-mode", "fchmodSync");
 
-        yield* killAt(dotRef, "rename", (msg) => msg.to === ".ready.foo.ready");
+        yield* killAt(dotRef, "create", (msg) => msg.name === ".ready.foo.ready");
         const dotDir = join(revDir, "foo.ready");
         const dotReceipt = join(revDir, ".ready.foo.ready");
         expect([exists(dotDir), exists(dotReceipt)]).toEqual([true, false]);
         const dotIno = lstat(dotDir).ino;
-
         const adopted = yield* materializer.materialize(dotRef);
-        expect(adopted.reused).toBe(true);
-        expect(lstat(dotDir).ino).toBe(dotIno);
-        expect(modeOf(dotReceipt)).toBe(0o400);
+        expect([adopted.reused, lstat(dotDir).ino, modeOf(dotReceipt)]).toEqual([
+          true,
+          dotIno,
+          0o400,
+        ]);
         expect(readText(dotReceipt, "utf8")).toBe(`v1 ${adopted.treeDigest}\n`);
 
-        // R-2a: Two receipt writers overlapping deterministically at rename -> both succeed, winner kept, no tmp left.
+        // R-2b: Two receipt writers overlapping deterministically at exclusive create -> both succeed, winner kept, no extra files.
         {
           const raceRef = refOf(
             yield* importFixture(singleSkillTree("rcpt-race", {}, "acme.rcpt-race")),
@@ -749,7 +751,7 @@ describe("LibraryMaterializer", () => {
           );
           const raceRevDir = revDirOf(config.stateDir, raceRef);
           const raceReceipt = join(raceRevDir, ".ready.rcpt-race");
-          using gate = pauseStaging("rename", (msg) => msg.to === ".ready.rcpt-race");
+          using gate = pauseStaging("create", (msg) => msg.name === ".ready.rcpt-race");
           const writer1 = yield* Effect.forkChild(materializer.materialize(raceRef));
           yield* Effect.promise(() => gate.entered);
 
@@ -763,11 +765,9 @@ describe("LibraryMaterializer", () => {
 
           gate.release();
           yield* Effect.promise(() => gate.answered);
-          const r1 = yield* Fiber.join(writer1);
-          expect(r1).toEqual({ ...writer2, reused: false });
-          expect(lstat(raceReceipt).ino).toBe(winnerIno);
-          expect(modeOf(raceReceipt)).toBe(0o400);
-          expect(readdir(raceRevDir).filter((n) => n.startsWith(".ready-tmp-"))).toEqual([]);
+          expect(yield* Fiber.join(writer1)).toEqual({ ...writer2, reused: false });
+          expect([lstat(raceReceipt).ino, modeOf(raceReceipt)]).toEqual([winnerIno, 0o400]);
+          expect(readdir(raceRevDir).toSorted()).toEqual([".ready.rcpt-race", "rcpt-race"]);
         }
 
         // R-2: Sole waiter interrupted after rename and before receipt -> retry adopts cleanly.
@@ -782,7 +782,7 @@ describe("LibraryMaterializer", () => {
         yield* interruptAt(cancelRef, "fsyncDirectory", () => exists(cancelDir));
         expect([exists(cancelDir), exists(cancelReceipt)]).toEqual([true, false]);
         expect((yield* materializer.materialize(cancelRef)).reused).toBe(true);
-        expect(exists(cancelReceipt)).toBe(true);
+        expect(readdir(cancelRevDir).toSorted()).toEqual([".ready.cancel", "cancel"]);
 
         // R-2a: Wrong-mode, partial, oversized, hard-linked, and disagreeing receipts beside a good tree are replaced.
         const replaceableReceipts: ReadonlyArray<
