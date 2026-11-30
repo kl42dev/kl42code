@@ -11,6 +11,7 @@ import type { EnvironmentRegistry } from "../connection/registry.ts";
 import {
   createComposerStopCommands,
   type ComposerInterruptTurn,
+  type ComposerStopDispatchOutcome,
   type ComposerStopRpc,
 } from "../operations/commands.ts";
 import {
@@ -45,7 +46,7 @@ interface Press<C> {
   readonly dispatchedOn: C;
   readonly startedAt: number;
   commandId: CommandId | null;
-  accepted: boolean;
+  outcome: ComposerStopDispatchOutcome;
   readOn: C | null;
   phase: "pending" | "settled";
   frame: RemoteComposerStopFeedbackV1 | null;
@@ -174,7 +175,9 @@ export function createComposerStopStore<C extends object, Legacy>(
     }
     const ticket = press;
     if (
-      ticket?.accepted &&
+      ticket !== null &&
+      (ticket.outcome === "accepted" ||
+        (ticket.outcome === "uncertain" && facts.connection !== ticket.dispatchedOn)) &&
       ticket.commandId !== null &&
       facts.connection !== null &&
       facts.connection !== ticket.readOn &&
@@ -232,7 +235,7 @@ export function createComposerStopStore<C extends object, Legacy>(
         phase: "pending",
         commandId: null,
         frame: null,
-        accepted: false,
+        outcome: "unverified",
         readOn: null,
         disconnected: false,
       };
@@ -252,14 +255,14 @@ export function createComposerStopStore<C extends object, Legacy>(
           if (press === ticket) {
             if (result === "unsupported" && transport.read().connection === facts.connection)
               unsupported = facts.connection;
-            ticket.accepted = result === "accepted";
+            ticket.outcome = result;
           }
         }
       } catch {
-        ticket.accepted = false;
+        ticket.outcome = "unverified";
       } finally {
         if (press === ticket) {
-          if (!ticket.accepted) ticket.phase = "settled";
+          if (ticket.outcome !== "accepted") ticket.phase = "settled";
           changed();
         }
       }

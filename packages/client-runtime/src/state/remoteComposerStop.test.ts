@@ -8,6 +8,7 @@ import {
   RemoteComposerStopFeedbackV1,
   RunId,
   ThreadId,
+  ThreadTasksError,
   type AuthSessionState,
 } from "@t3tools/contracts";
 import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
@@ -22,6 +23,8 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { Atom, AtomRegistry } from "effect/reactivity";
+import { RpcClientError } from "effect/rpc";
+import { SocketCloseError } from "effect/socket/Socket";
 import { vi } from "vite-plus/test";
 import wire from "../../../contracts/src/__fixtures__/remoteComposerStop.json" with { type: "json" };
 import presentation from "./remoteComposerStop.fixture.json" with { type: "json" };
@@ -46,9 +49,11 @@ const decode = Schema.decodeUnknownSync(RemoteComposerStopFeedbackV1);
 const thread = { environmentId: EnvironmentId.make("here"), threadId: ThreadId.make("parent") };
 const work = { remoteOnly: true, hasWork: true, runId: null };
 const socket = { generation: 1 };
+const guardedRpc = ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop;
 
 const bindController = Effect.fn("TestComposerStop.bindController")(function* (
   access: "ordinary" | "trusted-operator" | "expired" | "viewer",
+  reply: ReturnType<WsRpcProtocolClient[typeof guardedRpc]> = Effect.succeed({ sequence: 1 }),
 ) {
   const { environmentId, threadId } = thread;
   const ordinary = access === "ordinary";
@@ -71,14 +76,16 @@ const bindController = Effect.fn("TestComposerStop.bindController")(function* (
         wsBaseUrl: "wss://environment.example.test",
       })
     : team;
+  let leaseExpired = access === "expired";
   const lease: TeamHostHttpAuthorization = {
     _tag: "TeamHost",
     permissions: TEAM_HOST_PERMISSIONS[viewer ? "viewer" : "trusted-operator"],
     expiresAtEpochMs: 1,
-    valid:
-      access === "expired"
+    valid: Effect.suspend(() =>
+      leaseExpired
         ? Effect.fail(new ConnectionBlockedError({ reason: "authentication", detail: "Expired" }))
         : Effect.void,
+    ),
     ended: Effect.never,
     release: Effect.void,
     deny: () => Effect.void,
@@ -96,11 +103,8 @@ const bindController = Effect.fn("TestComposerStop.bindController")(function* (
   const reads: CommandId[] = [];
   const session: RpcSession = {
     client: {
-      [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: ({ commandId }) =>
-        Effect.sync(() => {
-          mutations.push(commandId);
-          return { sequence: 1 };
-        }),
+      [guardedRpc]: ({ commandId }) =>
+        Effect.sync(() => mutations.push(commandId)).pipe(Effect.andThen(reply)),
       [ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop]: ({ commandId }) =>
         Stream.suspend(() => {
           reads.push(commandId);
@@ -210,7 +214,17 @@ const bindController = Effect.fn("TestComposerStop.bindController")(function* (
     server: { composerStopCapabilitiesAtom: () => caps },
     interruptTurn: { label: "legacy", run: () => Effect.die("unexpected ordinary Stop") },
   });
-  return { bind, mutations, reads };
+  return {
+    bind,
+    mutations,
+    reads,
+    supervisor,
+    session,
+    caps,
+    expireLease: (expired: boolean) => {
+      leaseExpired = expired;
+    },
+  };
 });
 
 it.effect.each([
@@ -252,6 +266,67 @@ it.effect.each([
         vi.useRealTimers();
       }
     });
+  }),
+);
+
+it.effect.each([
+  {
+    name: "socket close",
+    reply: Effect.fail(
+      new RpcClientError.RpcClientError({ reason: new SocketCloseError({ code: 1006 }) }),
+    ),
+    recover: true,
+  },
+  { name: "request interruption", reply: Effect.interrupt, recover: true },
+  {
+    name: "typed refusal",
+    reply: Effect.fail(new ThreadTasksError({ reason: "conflict" })),
+    recover: false,
+  },
+  {
+    name: "lease expires before the request",
+    reply: Effect.succeed({ sequence: 1 }),
+    recover: false,
+    expire: true,
+  },
+])("only reads feedback after reconnect for an uncertain dispatch ($name)", (scenario) =>
+  Effect.gen(function* () {
+    const h = yield* bindController("trusted-operator", scenario.reply);
+    vi.useFakeTimers();
+    const registry = AtomRegistry.make();
+    const controller = h.bind(registry, thread, { client: "web", access: "direct" });
+    const unsubscribe = controller.subscribe(() => {});
+    try {
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(0));
+      expect(controller.getSnapshot().action.kind).toBe("guarded_remote");
+      if (scenario.expire) h.expireLease(true);
+      yield* Effect.promise(() => controller.press());
+      expect(controller.getSnapshot()).toMatchObject({
+        phase: "settled",
+        feedback: { headline: "unverified", entries: [] },
+      });
+      expect(h.mutations).toHaveLength(scenario.expire ? 0 : 1);
+      expect(h.reads).toEqual([]);
+      h.expireLease(false);
+      yield* SubscriptionRef.set(h.supervisor.session, Option.none());
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(0));
+      expect(controller.getSnapshot().notice).toBe("disconnected");
+
+      const next = { ...h.session };
+      registry.set(h.caps, { ...registry.get(h.caps), session: next });
+      yield* SubscriptionRef.set(h.supervisor.session, Option.some(next));
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(0));
+      expect(controller.getSnapshot().action.kind).toBe("guarded_remote");
+      expect(h.reads).toEqual(scenario.recover ? h.mutations : []);
+      expect(h.mutations).toHaveLength(scenario.expire ? 0 : 1);
+      expect(controller.getSnapshot().feedback?.headline).toBe(
+        scenario.recover ? "confirmed" : "unverified",
+      );
+    } finally {
+      unsubscribe();
+      registry.dispose();
+      vi.useRealTimers();
+    }
   }),
 );
 

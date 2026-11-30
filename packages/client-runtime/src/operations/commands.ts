@@ -1047,13 +1047,16 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
 
 const guardedStopMethod = ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop;
 const isThreadTasksError = Schema.is(ThreadTasksError);
-type GuardedStopCommand = DispatchGuardedRemoteComposerStopInput & { readonly session: RpcSession };
+type GuardedStopCommand = DispatchGuardedRemoteComposerStopInput & {
+  readonly session: RpcSession;
+  readonly onRequest?: () => void;
+};
 
 export const dispatchGuardedComposerStop = Effect.fn(
   "EnvironmentCommands.dispatchGuardedComposerStop",
-)(function* ({ session, ...command }: GuardedStopCommand) {
+)(function* ({ session, onRequest, ...command }: GuardedStopCommand) {
   if ((yield* currentSession()) !== session) return yield* Effect.interrupt;
-  return yield* requestInSession(session, guardedStopMethod, command);
+  return yield* requestInSession(session, guardedStopMethod, command, onRequest);
 });
 
 export function isUnsupportedGuardedStop(cause: Cause.Cause<unknown>): boolean {
@@ -1071,13 +1074,12 @@ export function isUnsupportedGuardedStop(cause: Cause.Cause<unknown>): boolean {
   });
 }
 
+export type ComposerStopDispatchOutcome = "accepted" | "uncertain" | "unsupported" | "unverified";
+
 export type ComposerStopRpc<C, Legacy> = {
   readonly now: () => number;
   readonly commandId: () => Promise<CommandId>;
-  readonly guarded: (
-    session: C,
-    id: CommandId,
-  ) => Promise<"accepted" | "unsupported" | "unverified">;
+  readonly guarded: (session: C, id: CommandId) => Promise<ComposerStopDispatchOutcome>;
   readonly legacy: (runId: RunId | undefined) => Promise<Legacy>;
   readonly feedback: (
     session: C,
@@ -1129,7 +1131,11 @@ export function createComposerStopCommands<R, E, Legacy, LegacyError>(
             },
             { reportFailure: false },
           ),
-        guarded: async (session: RpcSession, commandId: CommandId) => {
+        guarded: async (
+          session: RpcSession,
+          commandId: CommandId,
+        ): Promise<ComposerStopDispatchOutcome> => {
+          let started = false;
           const result = await runAtomCommand(
             registry,
             guarded,
@@ -1141,15 +1147,23 @@ export function createComposerStopCommands<R, E, Legacy, LegacyError>(
                 threadId,
                 commandId,
                 session,
+                onRequest: () => {
+                  started = true;
+                },
               },
             },
             { reportFailure: false, reportDefect: false },
           );
-          return result._tag === "Success"
-            ? ("accepted" as const)
-            : isUnsupportedGuardedStop(result.cause)
-              ? ("unsupported" as const)
-              : ("unverified" as const);
+          if (result._tag === "Success") return "accepted";
+          if (isUnsupportedGuardedStop(result.cause)) return "unsupported";
+          const lostReply =
+            Cause.hasInterruptsOnly(result.cause) ||
+            result.cause.reasons.some(
+              (reason) =>
+                reason._tag === "Fail" &&
+                (isRpcClientError(reason.error) || Cause.isTimeoutError(reason.error)),
+            );
+          return started && lostReply ? "uncertain" : "unverified";
         },
         feedback: async (
           session: RpcSession,
