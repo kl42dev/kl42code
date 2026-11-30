@@ -1509,6 +1509,13 @@ export function applyToProjection(
         ),
       };
     case "provider-thread.updated":
+      if (
+        base.providerThreads.some(
+          (thread) => thread.id === event.payload.id && thread.contextRescueRetired === true,
+        )
+      ) {
+        return base;
+      }
       return {
         ...base,
         thread:
@@ -1517,6 +1524,7 @@ export function applyToProjection(
           (event.payload.providerInstanceId === base.thread.providerInstanceId ||
             (base.thread.activeProviderThreadId === null &&
               event.payload.nativeThreadRef === null)) &&
+          event.payload.contextRescueRetired !== true &&
           !isQueuedProviderThreadPlaceholder(event.payload)
             ? {
                 ...base.thread,
@@ -3397,7 +3405,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                         epoch: event.payload.contextPolicyBinding.epoch ?? 0,
                       })
                     : null;
-              yield* sql`
+              const written = yield* sql`
               INSERT INTO orchestration_v2_projection_provider_threads (
                 provider_thread_id,
                 thread_id,
@@ -3445,10 +3453,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   excluded.context_policy_binding_epoch_json,
                   orchestration_v2_projection_provider_threads.context_policy_binding_epoch_json
                 )
+              WHERE status <> 'closed' OR
+                json_extract(orchestration_v2_projection_provider_threads.payload_json, '$.contextRescueRetired') IS NOT 1
+              RETURNING provider_thread_id
             `;
               if (
+                written.length > 0 &&
                 event.preserveActiveProviderThread !== true &&
                 event.payload.appThreadId !== null &&
+                event.payload.contextRescueRetired !== true &&
                 !isQueuedProviderThreadPlaceholder(event.payload)
               ) {
                 const threadRows = yield* sql<PayloadRow>`

@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import {
   type ChatAttachment,
@@ -11,6 +12,7 @@ import { formatGeneratedBranchName, sanitizeFeatureBranchName } from "@t3tools/s
 import { extractJsonObject } from "@t3tools/shared/schemaJson";
 
 import type { ProviderTextGeneration } from "./textGeneration.ts";
+import type { RescueSummaryReply } from "./textGeneration.ts";
 import {
   buildBranchNamePrompt,
   buildCommitMessagePrompt,
@@ -25,6 +27,45 @@ import {
 } from "./textGenerationUtils.ts";
 
 export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: Schema.String });
+
+export const RESCUE_SUMMARY_INPUT_BYTES = 6_144;
+export const RESCUE_SUMMARY_OUTPUT_TOKENS = 1_024;
+export const RESCUE_SUMMARY_RESPONSE_BYTES = 32_768;
+export const RESCUE_SUMMARY_TEXT_BYTES = 4_096;
+
+export const rescueSummaryNotSent = {
+  type: "refused",
+  reason: "pre-issue-refused",
+  transfer: "not-sent",
+} as const satisfies RescueSummaryReply;
+
+export function rescueSummaryInputLimit(windowTokens: number, maxOutputTokens: number): number {
+  if (
+    !Number.isSafeInteger(windowTokens) ||
+    !Number.isSafeInteger(maxOutputTokens) ||
+    maxOutputTokens < 1
+  )
+    return 0;
+  return Math.max(
+    0,
+    Math.min(
+      RESCUE_SUMMARY_INPUT_BYTES,
+      Math.min(windowTokens, 8_192) - 1_024 - Math.max(1_024, maxOutputTokens),
+    ),
+  );
+}
+
+export function boundedRescueSummaryBytes<E, R>(
+  stream: Stream.Stream<Uint8Array, E, R>,
+  budget: { remaining: number },
+): Stream.Stream<Uint8Array, E | "response-limit", R> {
+  return stream.pipe(
+    Stream.mapEffect((chunk) => {
+      budget.remaining -= chunk.byteLength;
+      return budget.remaining < 0 ? Effect.fail("response-limit" as const) : Effect.succeed(chunk);
+    }),
+  );
+}
 
 export type Operation = keyof ProviderTextGeneration;
 

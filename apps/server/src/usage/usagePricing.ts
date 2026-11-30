@@ -41,6 +41,47 @@ export interface ModelRate extends SpeedRates {
 
 export type RateTable = ReadonlyMap<string, ModelRate>;
 
+export interface RescueQuoteInput {
+  /** A qualified billing-route rate key, including its vendor prefix. */
+  readonly rateKey: string;
+  readonly speed: UsageSpeed;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly contextTokens?: number | undefined;
+}
+
+export function quoteCachedRescueRate(
+  table: RateTable,
+  overrides: RateTable,
+  input: RescueQuoteInput,
+) {
+  if (
+    input.rateKey.length > 256 ||
+    !/^[\w.-]+\/[\w.:/[\]-]+$/u.test(input.rateKey) ||
+    [input.inputTokens, input.outputTokens, input.contextTokens ?? 0].some(
+      (tokens) => !Number.isSafeInteger(tokens) || tokens < 0,
+    )
+  )
+    return undefined;
+  const key = normalizeRateKey(input.rateKey);
+  const override = overrides.get(input.rateKey);
+  const rate = override ?? table.get(key);
+  if (rate === undefined || (input.contextTokens === undefined && rate.contextTiers.length > 0))
+    return undefined;
+  const tier = rate.contextTiers.find(
+    ({ thresholdTokens }) => (input.contextTokens ?? 0) > thresholdTokens,
+  );
+  const scoped = tier?.rate ?? rate;
+  const selected = input.speed === "standard" ? scoped : scoped[input.speed];
+  if (selected == null) return undefined;
+  const usd =
+    input.inputTokens * selected.inputCostPerToken +
+    input.outputTokens * selected.outputCostPerToken;
+  return Number.isFinite(usd) && usd >= 0
+    ? ({ usd, source: override === undefined ? "cached-rates" : "price-override" } as const)
+    : undefined;
+}
+
 export function createOverrideRateTable(
   overrides: Readonly<Record<string, UsageModelPriceOverride>>,
 ): RateTable {

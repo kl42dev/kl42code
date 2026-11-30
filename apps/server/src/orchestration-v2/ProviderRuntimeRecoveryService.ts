@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as ContextRescueService from "./ContextRescueService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -187,6 +188,9 @@ export const make = Effect.gen(function* () {
   const ids = yield* IdAllocator.IdAllocatorV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const stopStoreOpt = yield* Effect.serviceOption(ThreadTaskStopStore);
+  const rescue = Option.getOrUndefined(
+    yield* Effect.serviceOption(ContextRescueService.ContextRescueService),
+  );
   type RecoverySession = ProjectionStore.ProjectionRuntimeRecoveryState["providerSessions"][number];
   /** Shared sessions stop on their first recovered thread; later threads still decide wakes from pre-recovery liveness. */
   const sessionsLiveAtStart = (
@@ -1145,6 +1149,16 @@ export const make = Effect.gen(function* () {
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
   ) {
+    const recoveredRescueRunIds =
+      rescue !== undefined
+        ? yield* rescue
+            .recover()
+            .pipe(
+              Effect.mapError(
+                (cause) => new ProviderRuntimeRecoveryError({ operation: "reconcile", cause }),
+              ),
+            )
+        : undefined;
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     const threadIds = yield* projections
       .getRecoveryThreadIds("runtime")
@@ -1180,10 +1194,20 @@ export const make = Effect.gen(function* () {
             continueAfterRestart !== null &&
             resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
               .continueThreadsAfterServerUpdate;
+          const currentRun = projection.runs.findLast(
+            (run) =>
+              run.status === "starting" || run.status === "running" || run.status === "waiting",
+          );
+          const rescueDelivery =
+            currentRun !== undefined &&
+            (recoveredRescueRunIds?.has(currentRun.id) === true ||
+              (projection.thread.contextRescueBoundaryOrdinal !== undefined &&
+                rescue !== undefined &&
+                (yield* rescue.getDelivery(threadId, currentRun.id)) !== undefined));
           const result = yield* reconcileProjection(
             projection,
             trigger,
-            enabled,
+            enabled && !rescueDelivery,
             stoppedThisPass,
             continueAfterRestart?.providerInstances,
           );
