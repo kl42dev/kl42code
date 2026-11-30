@@ -30,6 +30,7 @@ import {
   CLIENT_MISSING,
   ORIGIN_CHANGED,
   STALE,
+  deferredRegistryResult,
   registryFailure,
   sameFiles,
   type RegistryApi,
@@ -325,7 +326,7 @@ interface ScheduledTask<A> {
 
 interface ScheduledJob {
   readonly task: ScheduledTask<unknown>;
-  readonly result: PromiseWithResolvers<unknown>;
+  readonly result: ReturnType<typeof deferredRegistryResult<unknown>>;
   readonly abort: AbortController;
   ready: boolean;
   dispatched: boolean;
@@ -355,7 +356,7 @@ class ConnectSkillsScheduler {
     }
     const job: ScheduledJob = {
       task,
-      result: Promise.withResolvers(),
+      result: deferredRegistryResult<unknown>(),
       abort: new AbortController(),
       ready: !task.prepare,
       dispatched: false,

@@ -32,6 +32,7 @@ import {
   ORIGIN_CHANGED,
   STALE,
   headersForScope,
+  deferredRegistryResult,
   registryFailure,
   RegistryRequestError,
   registryRequestError,
@@ -191,10 +192,10 @@ function verifiedDirectory(
 const emptyScope: ScopeState = { revision: 0, refusedAt: null };
 
 class SharedRead<A> {
-  private readonly result = Promise.withResolvers<A>();
+  private readonly result = deferredRegistryResult<A>();
   private readonly waiters = new Map<
     AbortSignal,
-    { readonly result: PromiseWithResolvers<A>; readonly abort: () => void }
+    { readonly result: ReturnType<typeof deferredRegistryResult<A>>; readonly abort: () => void }
   >();
   private uninterruptible = false;
 
@@ -213,7 +214,7 @@ class SharedRead<A> {
     if (signal.aborted) return Promise.reject(CANCELLED);
     const existing = this.waiters.get(signal);
     if (existing) return existing.result.promise;
-    const result = Promise.withResolvers<A>();
+    const result = deferredRegistryResult<A>();
     const abort = () => {
       this.waiters.delete(signal);
       result.reject(CANCELLED);
@@ -225,7 +226,7 @@ class SharedRead<A> {
   }
 
   finish(result: ReadResult<A>): void {
-    const settle = (waiter: PromiseWithResolvers<A>) =>
+    const settle = (waiter: ReturnType<typeof deferredRegistryResult<A>>) =>
       result.ok ? waiter.resolve(result.value) : waiter.reject(result.error);
     for (const [signal, waiter] of this.waiters) {
       signal.removeEventListener("abort", waiter.abort);

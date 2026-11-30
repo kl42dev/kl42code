@@ -926,9 +926,11 @@ class ConnectRegistrySharedStore {
   }
 
   patchActiveSlot(
+    account: RegistryAccount,
     spaceKey: ConnectRegistrySpaceKey,
     patch: Partial<ConnectRegistrySpaceSnapshot>,
   ): void {
+    if (!sameAccountIdentity(this.selection.account, account)) return;
     this.updateSlot(this.getOrCreateSlot(spaceKey), patch);
   }
 
@@ -1335,7 +1337,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
   };
   const updateShared = (patch: Partial<ConnectRegistrySpaceSnapshot>) => {
     if (!selection.account) return;
-    sharedStore.patchActiveSlot(selection.space, patch);
+    sharedStore.patchActiveSlot(selection.account, selection.space, patch);
     rebuildIfChanged();
   };
   const sync = () => {

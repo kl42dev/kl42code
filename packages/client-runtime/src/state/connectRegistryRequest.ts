@@ -136,6 +136,16 @@ export function sameFiles(
   return a.length === b.length && a.every((entry, index) => entry === b[index]);
 }
 
+export function deferredRegistryResult<A>() {
+  let resolve!: (value: A) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<A>((accept, decline) => {
+    resolve = accept;
+    reject = decline;
+  });
+  return { promise, resolve, reject };
+}
+
 export const abortSignal = (signal: AbortSignal) =>
   Effect.callback<never, typeof CANCELLED>((resume) => {
     const abort = () => resume(Effect.fail(CANCELLED));
