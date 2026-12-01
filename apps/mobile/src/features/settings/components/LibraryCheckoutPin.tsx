@@ -18,8 +18,11 @@ export function LibraryCheckoutPin(props: {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
   readonly connected: boolean;
+  readonly enabled?: boolean | undefined;
 }) {
   const gt = useGT();
+  const hostEnabled = props.enabled !== false;
+  const activeConnected = props.connected && hostEnabled;
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const supported = supportsLibraryCheckoutLock(config);
   const registry = useContext(RegistryContext);
@@ -38,7 +41,7 @@ export function LibraryCheckoutPin(props: {
   const state = useSyncExternalStore(workflow.subscribe, workflow.getSnapshot);
   const canRead = useAtomValue(library.inspectCheckout.permissionAtom(props.environmentId));
   const canWrite = useAtomValue(library.writeCheckoutLock.permissionAtom(props.environmentId));
-  const disabled = !supported || !props.connected || state.busy;
+  const disabled = !supported || !activeConnected || state.busy;
   const pin = state.pin;
   const action = checkoutLockAction(pin);
   const blockedMcpReasonLabel = (reason: LibraryBlockedMcpReason | undefined) => {

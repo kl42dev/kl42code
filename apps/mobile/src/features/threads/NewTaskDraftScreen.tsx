@@ -1037,8 +1037,36 @@ export function NewTaskDraftScreen(props: {
   );
 
   if (!flow.selectedModel) {
+    const fallbackSkillsLaunch = selectedProject
+      ? {
+          environmentId: selectedProject.environmentId,
+          savedThreadId: null,
+          draftProjectId: flow.isScratchDraft ? null : selectedProject.id,
+          isScratch: flow.isScratchDraft,
+          requestedTab: flow.isScratchDraft ? ("environment" as const) : ("project" as const),
+        }
+      : null;
     return (
-      <ThreadScreenFallback header={<AppBar title={gt("New thread")} onBack={goBack} />}>
+      <ThreadScreenFallback
+        header={
+          <AppBar
+            title={gt("New thread")}
+            onBack={goBack}
+            actions={
+              fallbackSkillsLaunch
+                ? [
+                    {
+                      accessibilityLabel: gt("Skills"),
+                      icon: "pin",
+                      separateBackground: false,
+                      onPress: () => navigation.navigate("Skills", fallbackSkillsLaunch),
+                    },
+                  ]
+                : undefined
+            }
+          />
+        }
+      >
         <View className="flex-1 justify-end gap-3 p-4">
           {environmentControl}
           <Text className="text-foreground-muted">
@@ -1085,7 +1113,12 @@ export function NewTaskDraftScreen(props: {
       <ThreadScreenBinding
         environmentId={selectedProject.environmentId}
         header={
-          <DraftThreadHeader thread={thread} project={selectedProject} cwd={flow.workspaceCwd} />
+          <DraftThreadHeader
+            thread={thread}
+            project={selectedProject}
+            cwd={flow.workspaceCwd}
+            isScratch={flow.isScratchDraft}
+          />
         }
         draftMode={{
           content: heroViewport,

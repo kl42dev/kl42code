@@ -30,9 +30,12 @@ interface IndexedArgRow {
 export function LibraryMcpAuthor(props: {
   readonly environmentId: EnvironmentId;
   readonly connected: boolean;
+  readonly enabled?: boolean | undefined;
   readonly onAuthored: () => void;
 }) {
   const gt = useGT();
+  const hostEnabled = props.enabled !== false;
+  const activeConnected = props.connected && hostEnabled;
   const registry = useContext(RegistryContext);
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const allowed = useAtomValue(library.authorMcpPackage.permissionAtom(props.environmentId));
@@ -64,7 +67,8 @@ export function LibraryMcpAuthor(props: {
   const [args, setArgs] = useState<ReadonlyArray<IndexedArgRow>>([]);
 
   if (!supportsLibraryMcpAuthor(config)) return null;
-  const disabled = !allowed || !props.connected || state.busy;
+  const disabled = !allowed || !activeConnected || state.busy;
+  const controlsDisabled = state.busy || !hostEnabled;
 
   const error = (() => {
     switch (state.error) {
@@ -122,6 +126,7 @@ export function LibraryMcpAuthor(props: {
   })();
 
   const submit = () => {
+    if (!hostEnabled) return;
     const draft: LibraryMcpAuthorDraft =
       transport === "http"
         ? {
@@ -168,7 +173,7 @@ export function LibraryMcpAuthor(props: {
         <Button
           size="compact"
           tone={transport === "http" ? "primary" : "secondary"}
-          disabled={state.busy}
+          disabled={controlsDisabled}
           onPress={() => {
             setTransport("http");
             workflow.clear();
@@ -178,7 +183,7 @@ export function LibraryMcpAuthor(props: {
         <Button
           size="compact"
           tone={transport === "stdio" ? "primary" : "secondary"}
-          disabled={state.busy}
+          disabled={controlsDisabled}
           onPress={() => {
             setTransport("stdio");
             workflow.clear();
@@ -194,7 +199,7 @@ export function LibraryMcpAuthor(props: {
           setPackageId(value);
           workflow.clear();
         }}
-        editable={!state.busy && props.connected}
+        editable={!state.busy && activeConnected}
         autoCapitalize="none"
         autoCorrect={false}
       />
@@ -206,7 +211,7 @@ export function LibraryMcpAuthor(props: {
           setName(value);
           workflow.clear();
         }}
-        editable={!state.busy && props.connected}
+        editable={!state.busy && activeConnected}
       />
       <AppTextInput
         accessibilityLabel={gt("Component ID")}
@@ -216,7 +221,7 @@ export function LibraryMcpAuthor(props: {
           setComponentId(value);
           workflow.clear();
         }}
-        editable={!state.busy && props.connected}
+        editable={!state.busy && activeConnected}
         autoCapitalize="none"
         autoCorrect={false}
       />
@@ -228,7 +233,7 @@ export function LibraryMcpAuthor(props: {
           setVersion(value);
           workflow.clear();
         }}
-        editable={!state.busy && props.connected}
+        editable={!state.busy && activeConnected}
         autoCapitalize="none"
         autoCorrect={false}
       />
@@ -242,7 +247,7 @@ export function LibraryMcpAuthor(props: {
               setUrl(value);
               workflow.clear();
             }}
-            editable={!state.busy && props.connected}
+            editable={!state.busy && activeConnected}
             autoCapitalize="none"
             autoCorrect={false}
             keyboardType="url"
@@ -251,7 +256,7 @@ export function LibraryMcpAuthor(props: {
             <Button
               size="compact"
               tone={auth === "none" ? "primary" : "secondary"}
-              disabled={state.busy}
+              disabled={controlsDisabled}
               onPress={() => {
                 setAuth("none");
                 workflow.clear();
@@ -261,7 +266,7 @@ export function LibraryMcpAuthor(props: {
             <Button
               size="compact"
               tone={auth === "secret" ? "primary" : "secondary"}
-              disabled={state.busy}
+              disabled={controlsDisabled}
               onPress={() => {
                 setAuth("secret");
                 workflow.clear();
@@ -285,7 +290,7 @@ export function LibraryMcpAuthor(props: {
                       );
                       workflow.clear();
                     }}
-                    editable={!state.busy && props.connected}
+                    editable={!state.busy && activeConnected}
                     autoCapitalize="none"
                     autoCorrect={false}
                   />
@@ -301,14 +306,14 @@ export function LibraryMcpAuthor(props: {
                       );
                       workflow.clear();
                     }}
-                    editable={!state.busy && props.connected}
+                    editable={!state.busy && activeConnected}
                     autoCapitalize="none"
                     autoCorrect={false}
                   />
                   <Button
                     size="compact"
                     tone="secondary"
-                    disabled={state.busy || headers.length <= 1}
+                    disabled={controlsDisabled || headers.length <= 1}
                     onPress={() => {
                       setHeaders((current) => current.filter((item) => item.id !== row.id));
                       workflow.clear();
@@ -320,7 +325,7 @@ export function LibraryMcpAuthor(props: {
               <Button
                 size="compact"
                 tone="secondary"
-                disabled={state.busy || headers.length >= LIBRARY_BROKER_MCP_MAX_HEADERS}
+                disabled={controlsDisabled || headers.length >= LIBRARY_BROKER_MCP_MAX_HEADERS}
                 onPress={() => {
                   const id = nextRowId;
                   setNextRowId((current) => current + 1);
@@ -342,7 +347,7 @@ export function LibraryMcpAuthor(props: {
               setCommand(value);
               workflow.clear();
             }}
-            editable={!state.busy && props.connected}
+            editable={!state.busy && activeConnected}
             autoCapitalize="none"
             autoCorrect={false}
           />
@@ -359,14 +364,14 @@ export function LibraryMcpAuthor(props: {
                     );
                     workflow.clear();
                   }}
-                  editable={!state.busy && props.connected}
+                  editable={!state.busy && activeConnected}
                   autoCapitalize="none"
                   autoCorrect={false}
                 />
                 <Button
                   size="compact"
                   tone="secondary"
-                  disabled={state.busy}
+                  disabled={controlsDisabled}
                   onPress={() => {
                     setArgs((current) => current.filter((item) => item.id !== row.id));
                     workflow.clear();
@@ -378,7 +383,7 @@ export function LibraryMcpAuthor(props: {
             <Button
               size="compact"
               tone="secondary"
-              disabled={state.busy || args.length >= LIBRARY_BROKER_MCP_MAX_ARGS}
+              disabled={controlsDisabled || args.length >= LIBRARY_BROKER_MCP_MAX_ARGS}
               onPress={() => {
                 const id = nextRowId;
                 setNextRowId((current) => current + 1);

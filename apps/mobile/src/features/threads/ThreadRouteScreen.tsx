@@ -1083,6 +1083,15 @@ function ThreadRouteContent({
             inspectorPresentation ? null : (
               <ThreadHeader
                 thread={selectedThread}
+                skillsLaunch={{
+                  environmentId: selectedThread.environmentId,
+                  savedThreadId: selectedThread.id,
+                  draftProjectId: null,
+                  isScratch:
+                    selectedThreadProject !== null &&
+                    isScratchProject(selectedThreadProject, serverConfig?.scratchWorkspaceRoot),
+                  requestedTab: "thread",
+                }}
                 projectRef={{
                   environmentId: selectedThread.environmentId,
                   projectId: selectedThread.projectId,
@@ -1091,7 +1100,6 @@ function ThreadRouteContent({
                 subtitle={threadStatusLabel ?? headerSubtitle}
                 gitControls={threadGitControlProps}
                 hasThreadCwd={selectedThreadCwd !== null}
-                threadCwd={selectedThreadCwd}
                 inspectorMode={inspectorMode}
                 onOpenFilesInspector={handleOpenFilesInspector}
                 onOpenAgentInspector={canOpenAgentInspector ? handleOpenAgentInspector : undefined}

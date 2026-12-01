@@ -37,6 +37,7 @@ export function rememberedSettingsPage(
   wsConnectConfigured: boolean,
 ): SettingsPageTarget {
   if (selections.settings === "SettingsMicrophone") return "SettingsVoice";
+  if (selections.settings === "SettingsLibrary") return "SettingsSkills";
   if (selections.settings === "SettingsWsConnect" && !wsConnectConfigured)
     return DEFAULT_SETTINGS_PAGE;
   return selections.settings && REMEMBERED_SETTINGS_PAGES.has(selections.settings)

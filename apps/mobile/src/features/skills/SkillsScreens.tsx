@@ -1,0 +1,101 @@
+import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
+import { EnvironmentId } from "@t3tools/contracts";
+import { useGT } from "gt-react-native";
+
+import { useEnvironments } from "../../state/environments";
+import { useSettingsEnvironmentMenu } from "../settings/components/SettingsEnvironmentFilterHeader";
+import { SettingsScreen } from "../settings/components/SettingsScreen";
+import { useSettingsEnvironmentFilter } from "../settings/settings-environment-filter";
+import { openSettings } from "../settings/settings-navigation";
+import { SkillsManagerView } from "./SkillsManagerView";
+import { useSkillsDirtyTargetLatch, type SkillsLatchedLaunch } from "./skillsDetailTypes";
+import { useSkillsManager, type SkillsRouteParams } from "./useSkillsManager";
+
+const FALLBACK_ENVIRONMENT_ID = EnvironmentId.make("none");
+
+/** Settings page route (`Settings → Skills` and deep-linked `Settings → Library`). */
+export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | undefined>) {
+  const gt = useGT();
+  const navigation = useNavigation();
+  const environmentMenu = useSettingsEnvironmentMenu();
+  const { environments } = useEnvironments();
+  const { availableTargets, selectedTargets, selectedProjectKey, selectedProjectMembers } =
+    useSettingsEnvironmentFilter();
+  const params = props.route.params;
+
+  const liveEnvironmentId =
+    params?.environmentId ??
+    selectedTargets[0]?.environmentId ??
+    availableTargets[0]?.environmentId ??
+    environments[0]?.environmentId ??
+    FALLBACK_ENVIRONMENT_ID;
+
+  const envProjectMembers =
+    selectedProjectKey !== null
+      ? selectedProjectMembers.filter((member) => member.environmentId === liveEnvironmentId)
+      : [];
+
+  const liveDraftProjectId =
+    params?.draftProjectId !== undefined
+      ? params.draftProjectId
+      : envProjectMembers.length === 1
+        ? envProjectMembers[0]!.id
+        : null;
+
+  const liveGroupProjectIds =
+    params?.groupProjectIds !== undefined
+      ? params.groupProjectIds
+      : liveDraftProjectId === null && envProjectMembers.length > 1
+        ? envProjectMembers.map((member) => member.id)
+        : undefined;
+
+  const liveRequestedTab =
+    params?.requestedTab ??
+    (liveDraftProjectId !== null || (liveGroupProjectIds && liveGroupProjectIds.length > 1)
+      ? "project"
+      : "environment");
+
+  const connectScope =
+    params?.packageTools && liveRequestedTab === "connect" && params?.teamScope !== undefined
+      ? params.teamScope
+      : undefined;
+
+  const liveLaunch: SkillsLatchedLaunch = {
+    context: {
+      environmentId: liveEnvironmentId,
+      savedThreadId: params?.savedThreadId ?? null,
+      draftProjectId: liveDraftProjectId,
+      isScratch: params?.isScratch === true,
+      requestedTab: liveRequestedTab,
+      ...(params?.requestedDriver !== undefined ? { requestedDriver: params.requestedDriver } : {}),
+      ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
+      ...(connectScope !== undefined ? { connectScope } : {}),
+    },
+    groupProjectIds: liveGroupProjectIds,
+  };
+
+  const { activeLaunch, isDirty, onDraftTargetChange } = useSkillsDirtyTargetLatch(liveLaunch);
+
+  const { adapter, cancelPendingPackageFilter } = useSkillsManager({
+    context: activeLaunch.context,
+    draftInstanceId: params?.draftInstanceId,
+    groupProjectIds: activeLaunch.groupProjectIds,
+    localPackageFilter: params?.localPackageFilter,
+    teamScope: params?.teamScope,
+  });
+
+  // Ruling 7: no environment/project menu while a file or Create draft is dirty.
+  const menus = !isDirty && environmentMenu ? [environmentMenu] : [];
+
+  return (
+    <SettingsScreen title={gt("Skills")} menus={menus}>
+      <SkillsManagerView
+        adapter={adapter}
+        activeLaunch={activeLaunch}
+        onOpenLabs={() => openSettings(navigation, "SettingsLabs")}
+        onDraftTargetChange={onDraftTargetChange}
+        onPackageFilterTouch={cancelPendingPackageFilter}
+      />
+    </SettingsScreen>
+  );
+}

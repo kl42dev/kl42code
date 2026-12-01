@@ -1,261 +1,311 @@
+import { skillsManagerFixture } from "@t3tools/client-runtime/state/skillsManager.fixture";
 import {
-  type ActivePromptListSkillsResult,
-  type ActivePromptReadSkillResult,
-  ActivePromptSkillError,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
-  mergeActivePromptCatalog,
+  ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
-import { RegistryContext } from "@effect/atom-react";
-import * as Cause from "effect/Cause";
-import * as Effect from "effect/Effect";
-import { AsyncResult, AtomRegistry } from "effect/reactivity";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
-const { Children, mocks } = vi.hoisted(() => ({
-  Children: ({ children }: { children?: ReactNode }) => children,
+const { mocks } = vi.hoisted(() => ({
   mocks: {
-    config: new Map(),
-    listSkills: vi.fn<() => Effect.Effect<ActivePromptListSkillsResult, string>>(),
-    readSkill: vi.fn(),
-    deleteSkill: vi.fn(),
+    configs: new Map<EnvironmentId, unknown>(),
+    environments: [] as Array<{ readonly environmentId: EnvironmentId }>,
+    navigate: vi.fn(),
+    goBack: vi.fn(),
+    openSettings: vi.fn(),
+    useSkillsManager: vi.fn(),
   },
 }));
 
-vi.mock("gt-react-native", () => ({ useGT: () => (text: string) => text }));
+vi.mock("gt-react-native", () => ({
+  useGT: () => (text: string, vars?: Record<string, unknown>) =>
+    vars ? text.replace(/\{(\w+)\}/g, (_, key) => String(vars[key] ?? "")) : text,
+}));
+vi.mock("@react-navigation/native", () => ({
+  useNavigation: () => ({ navigate: mocks.navigate, goBack: mocks.goBack }),
+}));
 vi.mock("react-native", () => ({
-  ActivityIndicator: () => <span>Loading</span>,
-  View: Children,
-  ScrollView: Children,
-  Pressable: ({
-    children,
-    onPress,
-    accessibilityState,
-  }: {
-    children?: ReactNode;
-    onPress?: () => void;
-    accessibilityState?: { selected?: boolean };
-  }) => (
-    <button onClick={onPress} aria-pressed={accessibilityState?.selected}>
-      {children}
-    </button>
-  ),
+  View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
-vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
-vi.mock("../../components/ui/AppText", () => ({ AppText: Children, AppTextInput: () => null }));
-vi.mock("../../components/ui/Button", () => ({
-  Button: ({
-    label,
-    onPress,
-    disabled,
-  }: {
-    label: string;
-    onPress?: () => void;
-    disabled?: boolean;
-  }) => (
-    <button onClick={onPress} disabled={disabled}>
-      {label}
-    </button>
-  ),
+vi.mock("../../components/ui/ScreenContent", () => ({
+  ScreenContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
-vi.mock("../../components/ui/Menu", () => ({ Menu: Children }));
-vi.mock("../../components/ui/SegmentedControl", () => ({ SegmentedControl: () => null }));
-vi.mock("../../components/ui/Sheet", () => ({
-  Sheet: ({ children, title }: { children?: ReactNode; title: string }) => (
-    <>
+vi.mock("../../components/ui/SheetHeader", () => ({
+  SheetHeader: ({ title, onClose }: { title: string; onClose: () => void }) => (
+    <header>
       <h1>{title}</h1>
-      {children}
-    </>
+      <button onClick={onClose}>Close route</button>
+    </header>
   ),
 }));
-vi.mock("../../components/ui/ThemedSwitch", () => ({ ThemedSwitch: () => null }));
-vi.mock("../../state/entities", () => ({ useServerConfigs: () => mocks.config }));
-vi.mock("../../state/provider-workspace-snapshot-refresh", () => ({
-  providerWorkspaceSnapshotRefresh: () => ({}),
+vi.mock("../../state/entities", () => ({
+  useServerConfigs: () => mocks.configs,
 }));
-vi.mock("../../state/server", () => ({
-  serverEnvironment: {
-    readActivePromptSkill: "read",
-    deleteActivePromptSkill: "delete",
-    listActivePromptSkills: { label: "list skills", run: mocks.listSkills },
-  },
+vi.mock("../../state/environments", () => ({
+  useEnvironments: () => ({ environments: mocks.environments }),
 }));
-vi.mock("../../state/session", () => ({ useEnvironmentScope: () => true }));
-vi.mock("../../state/threads", () => ({ threadEnvironment: {} }));
-vi.mock("../../state/use-atom-command", () => ({
-  useAtomCommand: (command: string) => {
-    if (command === "read") return mocks.readSkill;
-    if (command === "delete") return mocks.deleteSkill;
-    return vi.fn();
-  },
+vi.mock("../settings/settings-navigation", () => ({
+  openSettings: (...args: unknown[]) => mocks.openSettings(...args),
 }));
-vi.mock("./ThreadT3Instructions", () => ({
-  ThreadT3InstructionDetail: () => null,
-  ThreadT3Instructions: () => null,
-  useThreadInstructions: () => ({ state: { kind: "idle" }, refresh: () => {} }),
+vi.mock("../skills/useSkillsManager", () => ({
+  useSkillsManager: (input: unknown) => mocks.useSkillsManager(input),
+}));
+vi.mock("../skills/SkillsManagerView", () => ({
+  SkillsManagerView: ({ onOpenLabs }: { onOpenLabs?: () => void }) => (
+    <div data-skills-view="true">
+      {onOpenLabs ? <button onClick={onOpenLabs}>Open Labs</button> : null}
+    </div>
+  ),
 }));
 
-import { ThreadActivePromptsSheet } from "./ThreadActivePromptsSheet";
+import { SkillsRouteScreen } from "./ThreadActivePromptsSheet";
+import { useThreadActivePromptsControl } from "./useThreadActivePromptsMenu";
 
-const environmentId = EnvironmentId.make("environment");
-const instanceId = ProviderInstanceId.make("claudeAgent");
-const otherInstanceId = ProviderInstanceId.make("codex");
-const threadId = ThreadId.make("thread");
-const filePath = "/repo/.claude/skills/review/SKILL.md";
-const otherPath = "/repo/.agents/skills/review/SKILL.md";
+const environmentId = EnvironmentId.make("env-1");
+const projectId = ProjectId.make("proj-1");
+const threadId = ThreadId.make("thread-1");
+const instanceId = ProviderInstanceId.make("codex");
 
-const catalog = (otherStatus?: "ready" | "pending") =>
-  mergeActivePromptCatalog(
-    [
-      { instanceId, status: "ready", skills: [{ name: "review", path: filePath, enabled: true }] },
-      ...(otherStatus === undefined
-        ? []
-        : [
-            {
-              instanceId: otherInstanceId,
-              status: otherStatus,
-              skills: [{ name: "review", path: otherPath, enabled: true }],
-            },
-          ]),
-    ],
-    "/repo",
-  );
+function makeConfig(overrides?: {
+  readonly activePromptsEnabled?: boolean;
+  readonly envPins?: readonly string[];
+  readonly projectPins?: readonly string[];
+}) {
+  return {
+    environment: { environmentId },
+    settings: {
+      ...DEFAULT_SERVER_SETTINGS,
+      activePromptsEnabled: overrides?.activePromptsEnabled ?? true,
+      defaultActivePromptSkills: overrides?.envPins ?? [],
+      projectSettingsOverrides: overrides?.projectPins
+        ? { [projectId]: { defaultActivePromptSkills: [...overrides.projectPins] } }
+        : {},
+    },
+    providers: [{ instanceId, driver: "codex" as const }],
+  };
+}
 
-const preview = (path: string, body: string) =>
-  AsyncResult.success({
-    name: "review",
-    found: true,
-    filePath: path,
-    editable: true,
-    deletable: true,
-    rawContent: body,
-    body,
-    truncated: false,
-  } satisfies ActivePromptReadSkillResult);
-
-async function setup(initialCatalog = catalog()) {
-  const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
-  const previousActEnvironment = actEnvironment.IS_REACT_ACT_ENVIRONMENT;
-  actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
-  mocks.readSkill.mockReset();
-  mocks.deleteSkill.mockReset();
-  mocks.listSkills.mockReset().mockReturnValueOnce(Effect.succeed(initialCatalog));
-  mocks.config.set(environmentId, {
-    environment: { capabilities: { activePromptsCatalog: true, activePromptsManage: true } },
-    settings: { ...DEFAULT_SERVER_SETTINGS, activePromptsEnabled: true },
-    providers: [],
-  });
+function renderTree(element: ReactNode) {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const container = document.createElement("div");
   const root = createRoot(container);
-  const registry = AtomRegistry.make();
-  await act(async () => {
-    root.render(
-      <RegistryContext.Provider value={registry}>
-        <ThreadActivePromptsSheet
-          environmentId={environmentId}
-          threadId={threadId}
-          threadPins={["review", "missing"]}
-          cwd="/repo"
-          instanceId={instanceId}
-          onClose={() => {}}
-        />
-      </RegistryContext.Provider>,
-    );
+  act(() => {
+    root.render(element);
   });
   return {
     container,
-    press: async (label: string) => {
-      const button = [...container.querySelectorAll("button")].find((candidate) =>
-        candidate.textContent?.includes(label),
-      );
-      expect(button, label).toBeDefined();
-      await act(async () => button!.click());
-    },
-    async [Symbol.asyncDispose]() {
-      await act(async () => root.unmount());
-      registry.dispose();
-      actEnvironment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
+    [Symbol.dispose]() {
+      act(() => root.unmount());
     },
   };
 }
 
-it("discards a pending file read when a missing pin is opened", async () => {
-  await using sheet = await setup();
-  const read = Promise.withResolvers<AsyncResult.AsyncResult<ActivePromptReadSkillResult>>();
-  mocks.readSkill.mockReturnValue(read.promise);
-  await sheet.press("review");
-  expect(mocks.readSkill).toHaveBeenCalledOnce();
-  await sheet.press("Back to list");
-  await sheet.press("missing");
-  expect(sheet.container.querySelector("h1")?.textContent).toBe("missing");
-  expect(mocks.readSkill).toHaveBeenCalledOnce();
-
-  await act(async () => read.resolve(preview(filePath, "Review instructions.")));
-
-  expect(sheet.container.textContent).not.toContain("Review instructions.");
-  expect(sheet.container.textContent).not.toContain(filePath);
-  expect(sheet.container.textContent).not.toContain("Delete");
-});
-
-it.each(["pending", "failed", "ready"] as const)(
-  "reopens the selected copy after a conflict and a %s catalog response",
-  async (outcome) => {
-    await using sheet = await setup(catalog("ready"));
-    mocks.readSkill.mockImplementation(async ({ input }: { input: { instanceId: string } }) =>
-      input.instanceId === otherInstanceId
-        ? preview(otherPath, "Other copy.")
-        : preview(filePath, "Default copy."),
+describe("useThreadActivePromptsControl", () => {
+  it("opens Skills from saved project, saved scratch, project draft, and Chat draft without opening the adapter while closed", () => {
+    mocks.configs.clear();
+    mocks.navigate.mockReset();
+    mocks.useSkillsManager.mockReset();
+    mocks.configs.set(
+      environmentId,
+      makeConfig({ envPins: ["global-skill"], projectPins: ["project-skill"] }),
     );
-    mocks.deleteSkill.mockResolvedValue(
-      AsyncResult.failure(
-        Cause.fail(new ActivePromptSkillError({ code: "conflict", detail: "The file changed." })),
-      ),
-    );
-    const followUp = Promise.withResolvers<ActivePromptListSkillsResult>();
-    switch (outcome) {
-      case "pending":
-        mocks.listSkills
-          .mockReturnValueOnce(Effect.succeed(catalog("pending")))
-          .mockReturnValueOnce(Effect.promise(() => followUp.promise));
-        break;
-      case "failed":
-        mocks.listSkills.mockReturnValueOnce(Effect.fail("offline"));
-        break;
-      case "ready":
-        mocks.listSkills.mockReturnValueOnce(Effect.succeed(catalog("ready")));
-        break;
-    }
-    await sheet.press("review");
-    await sheet.press(otherPath);
-    expect(sheet.container.textContent).toContain("Other copy.");
-    await sheet.press("Delete");
-    await sheet.press("Confirm delete");
 
-    if (outcome !== "ready") {
-      expect(mocks.readSkill).toHaveBeenCalledTimes(2);
-      expect(sheet.container.textContent).not.toContain("Other copy.");
-      if (outcome === "pending") {
-        expect(sheet.container.textContent).not.toContain("Retry");
-        await act(async () => followUp.resolve(catalog("pending")));
-      }
-      expect(sheet.container.querySelector('[aria-pressed="true"]')?.textContent).toContain(
-        otherPath,
+    const savedThread = {
+      environmentId,
+      id: threadId,
+      projectId,
+      providerInstanceId: instanceId,
+      source: { activePromptSkills: ["review", "lint"] },
+    } as unknown as EnvironmentThreadShell;
+
+    function Probe(props: Parameters<typeof useThreadActivePromptsControl>[0]) {
+      const action = useThreadActivePromptsControl(props);
+      return (
+        <div>
+          {action ? (
+            <button aria-label={action.accessibilityLabel} onClick={action.onPress}>
+              {action.accessibilityLabel}
+            </button>
+          ) : null}
+        </div>
       );
-      expect(mocks.readSkill).toHaveBeenCalledTimes(2);
-      mocks.listSkills.mockReturnValueOnce(Effect.succeed(catalog("ready")));
-      await sheet.press("Retry");
     }
 
-    expect(mocks.readSkill).toHaveBeenCalledTimes(3);
-    expect(mocks.readSkill).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        input: expect.objectContaining({ instanceId: otherInstanceId }),
+    // 1. Saved project thread
+    {
+      using screen = renderTree(
+        <Probe
+          thread={savedThread}
+          skillsLaunch={{
+            environmentId,
+            savedThreadId: threadId,
+            draftProjectId: null,
+            isScratch: false,
+            requestedTab: "thread",
+          }}
+        />,
+      );
+      const btn = screen.container.querySelector("button")!;
+      expect(btn.getAttribute("aria-label")).toBe("Skills (2 on)");
+      act(() => btn.click());
+      expect(mocks.navigate).toHaveBeenLastCalledWith("Skills", {
+        environmentId,
+        savedThreadId: threadId,
+        draftProjectId: null,
+        isScratch: false,
+        requestedTab: "thread",
+      });
+    }
+
+    // 2. Saved scratch thread (paused D-3 still shows entry with paused count)
+    mocks.configs.set(
+      environmentId,
+      makeConfig({ activePromptsEnabled: false, envPins: ["global-skill"] }),
+    );
+    {
+      using screen = renderTree(
+        <Probe
+          thread={{ ...savedThread, source: {} } as unknown as EnvironmentThreadShell}
+          skillsLaunch={{
+            environmentId,
+            savedThreadId: threadId,
+            draftProjectId: null,
+            isScratch: true,
+            requestedTab: "thread",
+          }}
+        />,
+      );
+      const btn = screen.container.querySelector("button")!;
+      expect(btn.getAttribute("aria-label")).toBe("Skills (1 paused)");
+      act(() => btn.click());
+      expect(mocks.navigate).toHaveBeenLastCalledWith("Skills", {
+        environmentId,
+        savedThreadId: threadId,
+        draftProjectId: null,
+        isScratch: true,
+        requestedTab: "thread",
+      });
+    }
+
+    // 3. Project draft without a saved thread shell
+    mocks.configs.set(
+      environmentId,
+      makeConfig({
+        envPins: ["global-skill"],
+        projectPins: ["project-skill-a", "project-skill-b"],
       }),
     );
-    expect(sheet.container.textContent).toContain("Other copy.");
-  },
-);
+    {
+      using screen = renderTree(
+        <Probe
+          skillsLaunch={{
+            environmentId,
+            savedThreadId: null,
+            draftProjectId: projectId,
+            isScratch: false,
+            draftInstanceId: instanceId,
+            requestedTab: "project",
+          }}
+        />,
+      );
+      const btn = screen.container.querySelector("button")!;
+      expect(btn.getAttribute("aria-label")).toBe("Skills (2 on)");
+      act(() => btn.click());
+      expect(mocks.navigate).toHaveBeenLastCalledWith("Skills", {
+        environmentId,
+        savedThreadId: null,
+        draftProjectId: projectId,
+        isScratch: false,
+        draftInstanceId: instanceId,
+        requestedTab: "project",
+      });
+    }
+
+    // 4. Chat draft without a saved thread shell or project
+    {
+      using screen = renderTree(
+        <Probe
+          skillsLaunch={{
+            environmentId,
+            savedThreadId: null,
+            draftProjectId: null,
+            isScratch: true,
+            draftInstanceId: instanceId,
+            requestedTab: "environment",
+          }}
+        />,
+      );
+      const btn = screen.container.querySelector("button")!;
+      expect(btn.getAttribute("aria-label")).toBe("Skills (1 on)");
+      act(() => btn.click());
+      expect(mocks.navigate).toHaveBeenLastCalledWith("Skills", {
+        environmentId,
+        savedThreadId: null,
+        draftProjectId: null,
+        isScratch: true,
+        draftInstanceId: instanceId,
+        requestedTab: "environment",
+      });
+    }
+
+    expect(mocks.useSkillsManager).not.toHaveBeenCalled();
+  });
+});
+
+describe("SkillsRouteScreen", () => {
+  it("forwards explicit launch context even without a saved shell and wires close + Labs actions", () => {
+    mocks.goBack.mockReset();
+    mocks.openSettings.mockReset();
+    mocks.useSkillsManager.mockReset().mockReturnValue({
+      adapter: {},
+      snapshot: skillsManagerFixture.draft,
+      visibility: "visible",
+      setCreateSheetOpen: vi.fn(),
+    });
+    mocks.environments = [{ environmentId }];
+
+    using routeScreen = renderTree(
+      <SkillsRouteScreen
+        route={{
+          params: {
+            environmentId,
+            savedThreadId: null,
+            draftProjectId: projectId,
+            isScratch: false,
+            requestedTab: "project",
+            requestedDriver: ProviderDriverKind.make("codex"),
+            draftInstanceId: instanceId,
+            groupProjectIds: [projectId],
+          },
+        }}
+      />,
+    );
+
+    expect(mocks.useSkillsManager).toHaveBeenCalledWith({
+      context: {
+        environmentId,
+        savedThreadId: null,
+        draftProjectId: projectId,
+        isScratch: false,
+        requestedTab: "project",
+        requestedDriver: "codex",
+      },
+      draftInstanceId: instanceId,
+      groupProjectIds: [projectId],
+      localPackageFilter: undefined,
+      teamScope: undefined,
+    });
+
+    const buttons = [...routeScreen.container.querySelectorAll("button")];
+    act(() => buttons.find((b) => b.textContent === "Close route")!.click());
+    expect(mocks.goBack).toHaveBeenCalledTimes(1);
+    act(() => buttons.find((b) => b.textContent === "Open Labs")!.click());
+    expect(mocks.openSettings).toHaveBeenCalledWith(expect.anything(), "SettingsLabs");
+  });
+});

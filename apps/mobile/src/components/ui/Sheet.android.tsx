@@ -12,15 +12,27 @@ export type { SheetProps } from "./Sheet.types";
 export function Sheet(props: SheetProps) {
   const containerStyle = useResolveClassNames("bg-header");
   const [isOpen, setIsOpen] = useState(true);
+  const intercepted = Boolean(props.onRequestClose);
+  const close = () => {
+    if (props.dismissDisabled) return;
+    if (props.onRequestClose) {
+      props.onRequestClose();
+      return;
+    }
+    setIsOpen(false);
+  };
   return (
     <FormSheet
       isOpen={isOpen}
       detents={[0.5, 0.9]}
       prefersGrabberVisible={false}
-      preventNativeDismiss={props.dismissDisabled}
+      preventNativeDismiss={Boolean(props.dismissDisabled || intercepted)}
       nativeContainerStyle={containerStyle}
       onDismiss={props.onClose}
       onNativeDismiss={props.onClose}
+      onNativeDismissPrevented={
+        intercepted && !props.dismissDisabled ? () => props.onRequestClose?.() : undefined
+      }
     >
       <BottomSheetContext value>
         <RoutedFormSheetContext value={false}>
@@ -29,7 +41,7 @@ export function Sheet(props: SheetProps) {
             <AppBar
               sheet
               title={props.title}
-              onBack={props.dismissDisabled ? undefined : () => setIsOpen(false)}
+              onBack={props.dismissDisabled ? undefined : close}
               hideBottomBorder
             />
             <ScreenContent>{props.children}</ScreenContent>

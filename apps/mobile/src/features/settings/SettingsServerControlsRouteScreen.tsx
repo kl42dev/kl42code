@@ -55,10 +55,10 @@ import {
 } from "./settings-scoped-server";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { AutoSettleSettingsRows } from "./ThreadSettingsSections";
+import { summarizeSkillsDefaults } from "@t3tools/client-runtime/skillsManager";
 import { supportsSharedSettingsSync } from "@t3tools/client-runtime/state/shared-settings";
 
 import { SessionImportSection } from "./SessionImportSection";
-import { ThreadActivePromptsSheet } from "../threads/ThreadActivePromptsSheet";
 import { WsurfPairingTokenField } from "./components/WsurfPairingTokenField";
 
 type SettingsPage = "threads" | "source-control" | "worktrees" | "maintenance";
@@ -242,7 +242,6 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
     projectSelected ? selectedProjectMembers : null,
   );
   const [pendingWrites, setPendingWrites] = useState(0);
-  const [activePromptsSheetOpen, setActivePromptsSheetOpen] = useState(false);
   const writeInFlight = useRef(false);
   // Closing views can save after controls disable; queue those patches behind the pending write.
   const queuedPatch = useRef<{ key: string; patch: ServerSettingsPatch } | null>(null);
@@ -600,25 +599,18 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                   />
                 ) : null}
                 {reference !== null &&
-                reference.environment.serverConfig?.environment.capabilities.activePromptsManage ===
-                  true &&
-                reference.environment.serverConfig.settings.activePromptsEnabled === true ? (
-                  <SettingsSection title={gt("Active prompts")}>
-                    {/* Edits one environment and one checkout's files, so it needs one target. */}
-                    <SettingsRow
-                      icon="pin"
-                      label={gt("Default active prompts")}
-                      disabled={displayTargets.length !== 1}
-                      value={
-                        displayTargets.length !== 1
-                          ? gt("Select one environment or project checkout to manage.")
-                          : reference.settings.defaultActivePromptSkills.length > 0
-                            ? reference.settings.defaultActivePromptSkills.join(", ")
-                            : gt("Off")
-                      }
-                      onPress={() => setActivePromptsSheetOpen(true)}
-                    />
-                  </SettingsSection>
+                displayTargets.some(
+                  (target) =>
+                    target.environment.serverConfig.environment.capabilities.activePrompts ===
+                      true ||
+                    target.environment.serverConfig.environment.capabilities.skillInventory ===
+                      true,
+                ) ? (
+                  <ThreadsSkillsSummaryRow
+                    targets={displayTargets}
+                    projectSelected={projectSelected}
+                    onManage={(params) => navigation.navigate("Skills", params)}
+                  />
                 ) : null}
               </>
             ) : null}
@@ -813,22 +805,99 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
           </>
         )}
       </ScrollView>
-      {activePromptsSheetOpen && reference !== null && displayTargets.length === 1 ? (
-        <ThreadActivePromptsSheet
-          environmentId={reference.environment.environmentId}
-          environmentLabel={reference.environment.label}
-          projectId={reference.projectId}
-          projectName={selectedProjectGroup?.label}
-          defaultInstanceId={reference.settings.defaultModelSelection?.instanceId}
-          cwd={
-            selectedProjectMembers.find((project) => project.id === reference.projectId)
-              ?.workspaceRoot ?? null
-          }
-          initialScope={reference.projectId !== null ? "project" : "environment"}
-          onClose={() => setActivePromptsSheetOpen(false)}
-        />
-      ) : null}
     </SettingsScreen>
+  );
+}
+
+function summarizeScopedSkillsDefaults(
+  targets: readonly ScopedMobileSettingsTarget[],
+  projectSelected: boolean,
+) {
+  const paused = targets.some(
+    (target) => !target.environment.serverConfig.settings.activePromptsEnabled,
+  );
+  const first = targets[0];
+  if (!first) return { kind: "off", paused } as const;
+  const uniqueEnvironments = new Set(targets.map((target) => target.environment.environmentId));
+  if (uniqueEnvironments.size === 1) {
+    const projectIds = projectSelected
+      ? targets.flatMap((target) => (target.projectId === null ? [] : [target.projectId]))
+      : undefined;
+    return summarizeSkillsDefaults(first.environment.serverConfig.settings, projectIds);
+  }
+  const baseline = first.settings.defaultActivePromptSkills;
+  const mixed = targets.some((target) => {
+    const list = target.settings.defaultActivePromptSkills;
+    return list.length !== baseline.length || list.some((name, index) => name !== baseline[index]);
+  });
+  if (mixed) return { kind: "mixed", paused } as const;
+  return baseline.length === 0
+    ? ({ kind: "off", paused } as const)
+    : ({ kind: "count", count: baseline.length, paused } as const);
+}
+
+function ThreadsSkillsSummaryRow(props: {
+  readonly targets: readonly ScopedMobileSettingsTarget[];
+  readonly projectSelected: boolean;
+  readonly onManage: (params: {
+    readonly environmentId: ScopedMobileSettingsTarget["environment"]["environmentId"];
+    readonly savedThreadId: null;
+    readonly draftProjectId: ScopedMobileSettingsTarget["projectId"];
+    readonly isScratch: false;
+    readonly requestedTab: "project" | "environment";
+    readonly groupProjectIds?: readonly NonNullable<ScopedMobileSettingsTarget["projectId"]>[];
+  }) => void;
+}) {
+  const gt = useGT();
+  const reference = props.targets[0];
+  if (!reference) return null;
+  const summary = summarizeScopedSkillsDefaults(props.targets, props.projectSelected);
+  const uniqueEnvs = new Set(props.targets.map((target) => target.environment.environmentId));
+  const summaryText =
+    summary.kind === "mixed"
+      ? summary.paused
+        ? gt("Mixed · Paused")
+        : gt("Mixed")
+      : summary.kind === "count"
+        ? summary.paused
+          ? gt("{count, plural, one {{count} skill} other {{count} skills}} · Paused", {
+              count: summary.count,
+            })
+          : gt("{count, plural, one {{count} skill} other {{count} skills}}", {
+              count: summary.count,
+            })
+        : summary.paused
+          ? gt("Off · Paused")
+          : gt("Off");
+  const canOpen = uniqueEnvs.size === 1;
+  const groupProjectIds =
+    props.projectSelected && props.targets.length > 1
+      ? props.targets.flatMap((target) => (target.projectId === null ? [] : [target.projectId]))
+      : undefined;
+
+  return (
+    <SettingsSection title={gt("Active prompts")}>
+      <SettingsRow
+        icon="pin"
+        label={gt("Default active prompts")}
+        disabled={!canOpen}
+        value={
+          canOpen
+            ? summaryText
+            : gt("{summary} · Select one environment to manage.", { summary: summaryText })
+        }
+        onPress={() =>
+          props.onManage({
+            environmentId: reference.environment.environmentId,
+            savedThreadId: null,
+            draftProjectId: groupProjectIds ? null : reference.projectId,
+            isScratch: false,
+            requestedTab: props.projectSelected ? "project" : "environment",
+            ...(groupProjectIds ? { groupProjectIds } : {}),
+          })
+        }
+      />
+    </SettingsSection>
   );
 }
 

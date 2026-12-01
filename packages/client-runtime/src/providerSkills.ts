@@ -7,7 +7,6 @@ import {
   type ActivePromptListSkillsInput,
   type ActivePromptListSkillsResult,
   type ActivePromptReadSkillResult,
-  ActivePromptSkillError,
   activePromptCatalogCopyScope,
   activePromptSkillKey,
   activePromptSkillsByName,
@@ -28,7 +27,6 @@ import {
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 
 import { deadlineAfter, deadlineStore } from "./clock.ts";
@@ -622,16 +620,6 @@ export function activePromptChoices(
   ];
 }
 
-export function toggleActivePrompt(
-  pinned: ReadonlyArray<string>,
-  name: string,
-): ReadonlyArray<string> {
-  const key = activePromptSkillKey(name);
-  return pinned.some((candidate) => activePromptSkillKey(candidate) === key)
-    ? pinned.filter((candidate) => activePromptSkillKey(candidate) !== key)
-    : [...pinned, name];
-}
-
 export function observedProjectCapabilities(
   inventory: ProviderCapabilityInventory | undefined,
   connected: boolean,
@@ -910,43 +898,6 @@ export function unpinsAfterActivePromptDelete(
   return result.remaining === "none" || (!catalogCapability && result.remaining === undefined);
 }
 
-const isActivePromptSkillError = Schema.is(ActivePromptSkillError);
-
-/** A save or delete refused because the file changed or the name now resolves to another one. */
-export function isActivePromptConflict(error: unknown): boolean {
-  return isActivePromptSkillError(error) && error.code === "conflict";
-}
-
-/** Up to `max` provider names, the rest as a count, for a compact "listed by" line. */
-export function summarizeActivePromptProviders(
-  instanceIds: ReadonlyArray<ProviderInstanceId>,
-  labelOf: (instanceId: ProviderInstanceId) => string,
-  max = 2,
-): { readonly shown: ReadonlyArray<string>; readonly more: number } {
-  return {
-    shown: instanceIds.slice(0, max).map(labelOf),
-    more: Math.max(0, instanceIds.length - max),
-  };
-}
-
-/** The providers a catalog could not read in full, by what the manager says about them. */
-export function activePromptCatalogProblems(catalog: ActivePromptListSkillsResult | null): {
-  readonly pending: ReadonlyArray<ProviderInstanceId>;
-  readonly stale: ReadonlyArray<ProviderInstanceId>;
-  readonly failed: ReadonlyArray<ProviderInstanceId>;
-  readonly unsupported: ReadonlyArray<ProviderInstanceId>;
-} {
-  const instances = catalog?.instances ?? [];
-  const withStatus = (status: ActivePromptListSkillsResult["instances"][number]["status"]) =>
-    instances.filter((instance) => instance.status === status).map((entry) => entry.instanceId);
-  return {
-    pending: withStatus("pending"),
-    stale: withStatus("stale"),
-    failed: withStatus("failed"),
-    unsupported: withStatus("unsupported"),
-  };
-}
-
 export interface ActivePromptCatalogState {
   /** The last answer or the catalog held by the client before the first read. */
   readonly catalog: ActivePromptListSkillsResult | null;
@@ -961,12 +912,6 @@ export type ActivePromptCatalogAtom = Atom.Writable<
   ActivePromptCatalogState,
   typeof ACTIVE_PROMPT_CATALOG_REFRESH
 >;
-
-/** For servers without the catalog, or a connection that may not list skills. */
-export const idleActivePromptCatalog: ActivePromptCatalogAtom = Atom.writable(
-  (): ActivePromptCatalogState => ({ catalog: null, loading: false, failed: false }),
-  () => {},
-).pipe(Atom.withLabel("active-prompt-catalog:idle"));
 
 function keepUnconfirmedSkillRows(
   held: ActivePromptListSkillsResult | null,

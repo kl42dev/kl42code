@@ -1,24 +1,22 @@
-import { NativeCapabilityInventory } from "./NativeCapabilityInventory";
-import { ProjectLibrary } from "./ProjectLibrary";
-import { LibraryCheckoutPin } from "./LibraryCheckoutPin";
 import { useAtomValue } from "@effect/atom-react";
-import {
-  observedProjectSkills,
-  projectCapabilityProviders,
-} from "@t3tools/client-runtime/providerSkills";
+import { useNavigation } from "@react-navigation/native";
+import { projectCapabilityProviders } from "@t3tools/client-runtime/providerSkills";
+import { resolveSkillsPins } from "@t3tools/client-runtime/skillsManager";
 import type { EnvironmentId, ProjectId, ServerProvider } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { SymbolView } from "../../../components/ui/AppSymbol";
+import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { Menu } from "../../../components/ui/Menu";
 import { I18nProvider } from "../../../i18n/I18nProvider";
 import { useEnvironments } from "../../../state/environments";
 import { serverEnvironment } from "../../../state/server";
-import { useAtomCommand } from "../../../state/use-atom-command";
+import { LibraryCheckoutPin } from "./LibraryCheckoutPin";
+import { NativeCapabilityInventory } from "./NativeCapabilityInventory";
+import { ProjectLibrary } from "./ProjectLibrary";
 import { SettingsSection } from "./SettingsSection";
 
 interface ProjectCapabilitiesProps {
@@ -43,14 +41,15 @@ function TranslatedProjectCapabilities({ members }: ProjectCapabilitiesProps) {
   return (
     <SettingsSection title={gt("Agent capabilities")}>
       <Text className="px-4 py-3 text-sm text-foreground-muted">
-        {gt(
-          "Inspect skills already exposed to this project. Discovery does not prove that a running session has loaded them.",
-        )}
+        {gt("Inspect skills, Library selections, and native capabilities for this project.")}
       </Text>
       {members.map((member) => {
         const environment = environments.find(
           (entry) => entry.environmentId === member.environmentId,
         );
+        const sameEnvProjectIds = members
+          .filter((candidate) => candidate.environmentId === member.environmentId)
+          .map((candidate) => candidate.id);
         return (
           <CheckoutCapabilities
             key={`${member.environmentId}:${member.workspaceRoot}`}
@@ -59,6 +58,7 @@ function TranslatedProjectCapabilities({ members }: ProjectCapabilitiesProps) {
             cwd={member.workspaceRoot}
             label={environment?.label ?? member.environmentId}
             connected={environment?.connection.phase === "connected"}
+            sameEnvProjectIds={sameEnvProjectIds}
           />
         );
       })}
@@ -72,12 +72,14 @@ function CheckoutCapabilities({
   cwd,
   label,
   connected,
+  sameEnvProjectIds,
 }: {
   readonly projectId: ProjectId;
   readonly environmentId: EnvironmentId;
   readonly cwd: string;
   readonly label: string;
   readonly connected: boolean;
+  readonly sameEnvProjectIds: readonly ProjectId[];
 }) {
   const gt = useGT();
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
@@ -138,6 +140,7 @@ function CheckoutCapabilities({
           cwd={cwd}
           provider={selected.provider}
           connected={connected}
+          sameEnvProjectIds={sameEnvProjectIds}
         />
       ) : (
         <Text className="text-sm text-foreground-muted">
@@ -156,38 +159,21 @@ function ProviderCapabilities({
   cwd,
   provider,
   connected,
+  sameEnvProjectIds,
 }: {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
   readonly cwd: string;
   readonly provider: ServerProvider;
   readonly connected: boolean;
+  readonly sameEnvProjectIds: readonly ProjectId[];
 }) {
   const gt = useGT();
-  const canRead = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
-  const available =
-    provider.enabled && provider.installed && provider.availability !== "unavailable";
-  const canScan = connected && canRead && available;
-  const refresh = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
-  const [pending, setPending] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const [filter, setFilter] = useState("");
-  const inventory = observedProjectSkills(provider, cwd);
-  const skills = inventory.skills.filter(({ skill }) =>
-    `${skill.name} ${skill.displayName ?? ""} ${skill.description ?? ""} ${skill.path}`
-      .toLowerCase()
-      .includes(filter.toLowerCase()),
-  );
-  const inspect = async () => {
-    setPending(true);
-    setFailed(false);
-    const result = await refresh({
-      environmentId,
-      input: { instanceId: provider.instanceId, cwd, fresh: true },
-    });
-    setFailed(result._tag === "Failure");
-    setPending(false);
-  };
+  const navigation = useNavigation();
+  const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
+  const pins = resolveSkillsPins(config?.settings, projectId, provider.driver);
+  const paused = config?.settings.activePromptsEnabled === false;
+
   return (
     <View className="gap-3">
       <Text className="text-sm text-foreground-muted">
@@ -200,103 +186,42 @@ function ProviderCapabilities({
               : gt("Provider installed")}
         {provider.version ? ` · ${provider.version}` : ""}
       </Text>
-      <Button
-        label={pending ? gt("Inspecting skills…") : gt("Refresh skills")}
-        tone="secondary"
-        disabled={!canScan || pending}
-        onPress={() => void inspect()}
-      />
-      {connected && !canRead ? (
-        <Text className="text-sm text-foreground-muted">
-          {gt("This connection cannot inspect provider skills.")}
-        </Text>
-      ) : null}
-      {failed ? (
-        <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
-          {gt("Skill inspection failed. Last reported information is shown; try refreshing again.")}
-        </Text>
-      ) : null}
-      <Text className="text-xs text-foreground-muted">
-        {inventory.state === "observed"
-          ? gt("Project discovery observed")
-          : inventory.state === "pending"
-            ? gt("Project discovery incomplete; provider catalog shown")
-            : gt("Project discovery not yet observed; provider catalog shown")}
-        {inventory.checkedAt ? ` · ${inventory.checkedAt}` : ""}
-      </Text>
-      {provider.driver === "omp" ? (
+      <View className="gap-2 border-t border-border-subtle pt-3">
+        <Text className="text-sm font-t3-semibold text-foreground">{gt("Skills")}</Text>
         <Text className="text-xs text-foreground-muted">
-          {gt(
-            "OMP reports skills through slash commands. Hidden or disabled skill commands may be absent; this is not a complete installation inventory.",
-          )}
+          {paused && pins.configured.length > 0
+            ? gt(
+                "{count, plural, one {{count} pinned skill (paused)} other {{count} pinned skills (paused)}}",
+                {
+                  count: pins.configured.length,
+                },
+              )
+            : pins.effective.length > 0
+              ? gt(
+                  "{count, plural, one {{count} active skill pin} other {{count} active skill pins}}",
+                  {
+                    count: pins.effective.length,
+                  },
+                )
+              : gt("Browse inventory, Local Library, Connect spaces, and harness pin overrides.")}
         </Text>
-      ) : null}
-      {inventory.skills.length > 0 ? (
-        <AppTextInput
-          accessibilityLabel={gt("Filter skills")}
-          placeholder={gt("Filter skills")}
-          value={filter}
-          onChangeText={setFilter}
-          autoCorrect={false}
-          className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
+        <Button
+          size="compact"
+          tone="secondary"
+          label={gt("Open Skills")}
+          onPress={() =>
+            navigation.navigate("Skills", {
+              environmentId,
+              savedThreadId: null,
+              draftProjectId: projectId,
+              isScratch: false,
+              requestedTab: "project",
+              requestedDriver: provider.driver,
+              ...(sameEnvProjectIds.length > 1 ? { groupProjectIds: sameEnvProjectIds } : {}),
+            })
+          }
         />
-      ) : null}
-      {(["environment", "project", "provider"] as const).map((scope) => {
-        const entries = skills.filter((entry) => entry.scope === scope);
-        if (entries.length === 0) return null;
-        return (
-          <View key={scope} className="gap-3 border-t border-border-subtle pt-3">
-            <Text className="text-sm font-t3-semibold text-foreground">
-              {scope === "environment"
-                ? gt("Environment skills")
-                : scope === "project"
-                  ? gt("Project skills")
-                  : gt("Provider skills: scope unverified")}{" "}
-              ({entries.length})
-            </Text>
-            {entries.map(({ skill, syntheticPath }) => (
-              <View
-                key={`${skill.path}:${skill.name}:${skill.scope ?? ""}:${skill.enabled}`}
-                className="gap-1"
-              >
-                <Text className="text-sm font-t3-medium text-foreground">
-                  {skill.displayName ?? skill.name} ·{" "}
-                  {skill.enabled ? gt("Discovered") : gt("Disabled")}
-                </Text>
-                {skill.description ? (
-                  <Text className="text-xs text-foreground-muted">{skill.description}</Text>
-                ) : null}
-                <Text selectable className="text-xs text-foreground-muted">
-                  {skill.path}
-                </Text>
-                {syntheticPath ? (
-                  <Text className="text-xs text-foreground-muted">
-                    {gt("Synthetic identifier; file path and source scope are unverified.")}
-                  </Text>
-                ) : null}
-                {skill.userInvocable === false ? (
-                  <Text className="text-xs text-foreground-muted">
-                    {gt("Agent invocation only")}
-                  </Text>
-                ) : skill.userInvocationOnly ? (
-                  <Text className="text-xs text-foreground-muted">
-                    {gt("User invocation only")}
-                  </Text>
-                ) : null}
-              </View>
-            ))}
-          </View>
-        );
-      })}
-      {skills.length === 0 ? (
-        <Text className="text-sm text-foreground-muted">
-          {filter
-            ? gt("No matching skills.")
-            : inventory.state === "observed"
-              ? gt("No skills were reported for this project.")
-              : gt("No verified skills to show. Project availability remains unverified.")}
-        </Text>
-      ) : null}
+      </View>
       <NativeCapabilityInventory
         environmentId={environmentId}
         projectId={projectId}
