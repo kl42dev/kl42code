@@ -1967,38 +1967,21 @@ it.effect(
             "invalid-transition",
           );
 
-          // Repair relation: admitted under its repair-required parent's claim, single active child, cannot recordUndo.
+          // Repair admission (and its parent-claim exclusion / pinning headroom) belongs to C4 and fails closed here.
           const broken = yield* journal.reserve(
             { ...input("broken", "/repair/broken"), steps: oneStep },
             admissionOf([rootClaim], { projectId }),
           );
           yield* journal.finish(broken.operation.opId, "repair-required");
-          const repair = yield* journal.reserve(
-            { ...input("repair-1", "/repair/child-1"), steps: oneStep },
-            admissionOf([rootClaim], {
-              projectId,
-              related: { opId: broken.operation.opId, purpose: "repair" },
-            }),
-          );
-          assert.equal(repair.operation.repairsOpId, broken.operation.opId);
           assert.propertyVal(
             yield* journal
               .reserve(
-                { ...input("repair-2", "/repair/child-2"), steps: oneStep },
-                admissionOf([], {
+                { ...input("repair-1", "/repair/child-1"), steps: oneStep },
+                admissionOf([rootClaim], {
                   projectId,
                   related: { opId: broken.operation.opId, purpose: "repair" },
                 }),
               )
-              .pipe(Effect.flip),
-            "reason",
-            "target-conflict",
-          );
-          yield* journal.markStepDone(repair.operation.opId, 0);
-          yield* journal.finish(repair.operation.opId, "applied");
-          assert.propertyVal(
-            yield* journal
-              .recordUndo(broken.operation.opId, repair.operation.opId)
               .pipe(Effect.flip),
             "reason",
             "invalid-transition",
@@ -2248,4 +2231,45 @@ it.effect(
         lockDb.close();
       }
     }).pipe(Effect.provide(setup)),
+);
+
+it.effect("keeps the 100-row finished cap when 101 Undo inverses settle as repair-required", () =>
+  Effect.gen(function* () {
+    const { use: open } = yield* fixture();
+    yield* open(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const journal = yield* SkillOperationJournal;
+        const oneStep = [{ preimage: "before", postimage: "after", undo: null }];
+
+        for (let i = 0; i < 101; i++) {
+          yield* TestClock.adjust("1 millis");
+          const rootClaim = claim(`logical:cap-${i}`, `physical:12:${i}`, null);
+          const orig = yield* journal.reserve(
+            { ...input(`cap-orig-${i}`, `/cap/orig/${i}`), kind: "setup", steps: oneStep },
+            admissionOf([rootClaim]),
+          );
+          yield* journal.markStepDone(orig.operation.opId, 0);
+          yield* journal.finish(orig.operation.opId, "applied");
+
+          const inverse = yield* journal.reserve(
+            { ...input(`cap-undo-${i}`, `/cap/undo/${i}`), kind: "setup", steps: oneStep },
+            admissionOf([rootClaim], {
+              related: { opId: orig.operation.opId, purpose: "undo" },
+            }),
+          );
+          yield* journal.finish(inverse.operation.opId, "repair-required");
+        }
+
+        const [counts] = yield* sql<{ finished: number; repair: number }>`
+          SELECT
+            SUM(status IN ('applied', 'conflict', 'partial', 'retired')) AS finished,
+            SUM(status = 'repair-required') AS repair
+          FROM skill_operations
+        `;
+        assert.equal(counts?.finished, 100);
+        assert.equal(counts?.repair, 101);
+      }),
+    );
+  }).pipe(Effect.provide(setup)),
 );

@@ -105,14 +105,6 @@ const preparedFinishDetailsTag: unique symbol = Symbol("PreparedFinishDetails");
 export type PreparedStepReceipt = { readonly [preparedReceiptTag]: string };
 /** @public Consumed by S2-C when the executor lands. */
 export type PreparedFinishDetails = { readonly [preparedFinishDetailsTag]: string };
-const isPreparedReceipt = (
-  value: SkillStepReceipt | PreparedStepReceipt,
-): value is PreparedStepReceipt =>
-  typeof value === "object" && value !== null && preparedReceiptTag in value;
-const isPreparedFinishDetails = (
-  value: SkillFinishDetails | PreparedFinishDetails,
-): value is PreparedFinishDetails =>
-  typeof value === "object" && value !== null && preparedFinishDetailsTag in value;
 
 const StoredPreimage = Schema.fromJsonString(
   Struct({
@@ -223,36 +215,38 @@ type StartClassification =
   | { readonly kind: "continuable"; readonly operation: Operation; readonly visibleSteps: number };
 type Observe = (operation: Operation) => Effect.Effect<ReadonlyArray<string | null> | null>;
 
+type Refused<A> = Effect.Effect<A, SkillOperationJournalRefused>;
 const sha256 = (bytes: Uint8Array) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-const undoError = (cause: PlatformError.PlatformError) =>
-  new SkillOperationJournalRefused({ reason: "undo-unavailable", cause });
-const planError = (cause: Schema.SchemaError) =>
-  new SkillOperationJournalRefused({ reason: "invalid-plan", cause });
+const refuse = (reason: SkillOperationRefusalReason, cause?: unknown) =>
+  new SkillOperationJournalRefused(cause === undefined ? { reason } : { reason, cause });
+const undoError = (cause: PlatformError.PlatformError) => refuse("undo-unavailable", cause);
+const planError = (cause: Schema.SchemaError) => refuse("invalid-plan", cause);
 
 // Pure codec helpers run inside their calling journal operation's span.
 const boundedJsonCodec = <A>(schema: Schema.Codec<A, Schema.Json>, maxBytes: number) => {
   const stored = Schema.fromJsonString(schema);
-  const encodeRaw = Schema.encodeUnknownEffect(stored);
-  const decodeRaw = Schema.decodeUnknownEffect(stored);
-  const checkSize = (json: string): Effect.Effect<string, SkillOperationJournalRefused> =>
+  const checkSize = (json: string): Refused<string> =>
     Buffer.byteLength(json) <= maxBytes
       ? Effect.succeed(json)
-      : Effect.fail(new SkillOperationJournalRefused({ reason: "invalid-plan" }));
+      : Effect.fail(refuse("invalid-plan"));
   return {
-    encode: (value: A): Effect.Effect<string, SkillOperationJournalRefused> =>
-      encodeRaw(value, strictSchema).pipe(Effect.mapError(planError), Effect.flatMap(checkSize)),
-    decode: (json: string): Effect.Effect<A, SkillOperationJournalRefused> =>
-      checkSize(json).pipe(
-        Effect.flatMap((raw) => decodeRaw(raw, strictSchema).pipe(Effect.mapError(planError))),
+    encode: (value: A): Refused<string> =>
+      Schema.encodeUnknownEffect(stored)(value, strictSchema).pipe(
+        Effect.mapError(planError),
+        Effect.flatMap(checkSize),
       ),
+    decodeOrNull: (json: string | null): Refused<A | null> =>
+      json === null
+        ? Effect.succeed(null)
+        : checkSize(json).pipe(
+            Effect.flatMap((raw) =>
+              Schema.decodeEffect(stored)(raw, strictSchema).pipe(Effect.mapError(planError)),
+            ),
+          ),
   };
 };
 const receiptCodec = boundedJsonCodec(SkillStepReceiptSchema, receiptBytesLimit);
 const finishDetailsCodec = boundedJsonCodec(SkillFinishDetailsSchema, finishDetailsBytesLimit);
-const decodeFinish = (
-  json: string | null,
-): Effect.Effect<SkillFinishDetails | null, SkillOperationJournalRefused> =>
-  json === null ? Effect.succeed(null) : finishDetailsCodec.decode(json);
 
 const validImages = (preimage: string, postimage: string) =>
   preimage !== postimage &&
@@ -286,7 +280,6 @@ function validAdmission({ projectId, claims, related }: SkillOperationAdmission)
     if (
       typeof c !== "object" ||
       c === null ||
-      Object.keys(c).length !== 3 ||
       !validRootKey(c.logicalRootKey) ||
       !validRootKey(c.physicalRootKey) ||
       !validLeafKey(c.leafKey)
@@ -300,10 +293,6 @@ function validAdmission({ projectId, claims, related }: SkillOperationAdmission)
   );
 }
 
-const relatedIds = (admission: SkillOperationAdmission | undefined) => ({
-  undoOfOpId: admission?.related?.purpose === "undo" ? admission.related.opId : null,
-  repairsOpId: admission?.related?.purpose === "repair" ? admission.related.opId : null,
-});
 const boundPrecondition = (
   preconditionDigest: string,
   related: SkillOperationAdmission["related"],
@@ -386,13 +375,12 @@ const make = Effect.gen(function* () {
     records: ReadonlyArray<StepRow>,
     decodedFinishDetails?: SkillFinishDetails | null,
   ) {
-    if (row.schemaVersion !== schemaVersion || records.length === 0 || records.length > stepLimit) {
-      return yield* new SkillOperationJournalRefused({ reason: "invalid-plan" });
-    }
+    if (row.schemaVersion !== schemaVersion || records.length === 0 || records.length > stepLimit)
+      return yield* refuse("invalid-plan");
     const finishDetails =
       decodedFinishDetails !== undefined
         ? decodedFinishDetails
-        : yield* decodeFinish(row.finishDetailsJson);
+        : yield* finishDetailsCodec.decodeOrNull(row.finishDetailsJson);
     const steps: JournalStep[] = [];
     for (const { preimageJson, receiptJson, ...step } of records) {
       const { fingerprint, undo } = yield* decodePreimage(preimageJson).pipe(
@@ -402,10 +390,9 @@ const make = Effect.gen(function* () {
         step.ordinal !== steps.length ||
         !validImages(fingerprint, step.postimage) ||
         (step.state === "pending" && receiptJson !== null)
-      ) {
-        return yield* new SkillOperationJournalRefused({ reason: "invalid-plan" });
-      }
-      const receipt = receiptJson === null ? null : yield* receiptCodec.decode(receiptJson);
+      )
+        return yield* refuse("invalid-plan");
+      const receipt = yield* receiptCodec.decodeOrNull(receiptJson);
       steps.push({ ...step, preimage: fingerprint, undo, receipt });
     }
     const { finishDetailsJson: _finishDetailsJson, ...rest } = row;
@@ -420,7 +407,7 @@ const make = Effect.gen(function* () {
   const evictionPlan = Effect.fn("SkillOperationJournal.evictionPlan")(function* (
     now: number,
     incoming?: number,
-    protectedIds?: ReadonlySet<SkillOperationId>,
+    protectedIds?: ReadonlyArray<SkillOperationId>,
   ) {
     const [usage] = yield* sql<{ bytes: number }>`
       SELECT COALESCE(SUM(reserved_bytes), 0) AS bytes FROM skill_operations
@@ -428,11 +415,9 @@ const make = Effect.gen(function* () {
     let total = (usage?.bytes ?? 0) + (incoming ?? 0);
     const pinned = new Set<SkillOperationId>(protectedIds);
     for (const { opId } of yield* sql<{ opId: SkillOperationId }>`
-      SELECT undo_of_op_id AS opId FROM skill_operations WHERE undo_of_op_id IS NOT NULL AND ${activeStatus}
-      UNION SELECT repairs_op_id AS opId FROM skill_operations WHERE repairs_op_id IS NOT NULL AND ${activeStatus}
-    `) {
+      SELECT undo_of_op_id AS opId FROM skill_operations WHERE undo_of_op_id IS NOT NULL AND status = 'pending'
+    `)
       pinned.add(opId);
-    }
     const terminal = yield* sql<{ opId: SkillOperationId; bytes: number; finishedAt: number }>`
       SELECT op_id AS opId, reserved_bytes AS bytes, finished_at AS finishedAt
       FROM skill_operations WHERE ${evictableStatus} ORDER BY finished_at ASC, op_id ASC
@@ -449,9 +434,7 @@ const make = Effect.gen(function* () {
       total -= row.bytes;
       evicted.push(row.opId);
     }
-    if (incoming !== undefined && total > undoBytesTotal) {
-      return yield* new SkillOperationJournalRefused({ reason: "undo-capacity" });
-    }
+    if (incoming !== undefined && total > undoBytesTotal) return yield* refuse("undo-capacity");
     return evicted;
   });
 
@@ -532,9 +515,8 @@ const make = Effect.gen(function* () {
   ) {
     const bytes = operation.steps.reduce((sum, step) => sum + (step.undo?.size ?? 0), 0);
     const reference = operation.steps.some((step) => step.undo !== null) ? operation.opId : null;
-    if (operation.preimageRef !== reference || bytes !== operation.reservedBytes) {
-      return yield* new SkillOperationJournalRefused({ reason: "undo-unavailable" });
-    }
+    if (operation.preimageRef !== reference || bytes !== operation.reservedBytes)
+      return yield* refuse("undo-unavailable");
     const preimages: Array<Uint8Array | null> = [];
     for (const step of operation.steps) {
       if (step.undo === null) {
@@ -543,30 +525,23 @@ const make = Effect.gen(function* () {
       }
       const file = fileFor(operation.opId, step.ordinal);
       const info = yield* fs.stat(file).pipe(Effect.mapError(undoError));
-      if (info.type !== "File" || info.size !== BigInt(step.undo.size)) {
-        return yield* new SkillOperationJournalRefused({ reason: "undo-unavailable" });
-      }
+      if (info.type !== "File" || info.size !== BigInt(step.undo.size))
+        return yield* refuse("undo-unavailable");
       const bytes = yield* fs.readFile(file).pipe(Effect.mapError(undoError));
-      if (bytes.byteLength !== step.undo.size || sha256(bytes) !== step.undo.sha256) {
-        return yield* new SkillOperationJournalRefused({ reason: "undo-unavailable" });
-      }
+      if (bytes.byteLength !== step.undo.size || sha256(bytes) !== step.undo.sha256)
+        return yield* refuse("undo-unavailable");
       preimages.push(bytes);
     }
     return preimages;
   });
 
   const requireStandalone = Effect.fn("SkillOperationJournal.requireStandalone")(function* () {
-    if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) {
-      return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
-    }
+    if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
+      return yield* refuse("invalid-transition");
   });
 
   // Separate indexed equality probes covered by checkReservation's span.
-  const checkClaims = Effect.fnUntraced(function* (
-    claims: ReadonlyArray<SkillOperationClaim>,
-    excludedOpId?: SkillOperationId,
-  ) {
-    const exclude = excludedOpId === undefined ? sql`` : sql`AND op_id <> ${excludedOpId}`;
+  const checkClaims = Effect.fnUntraced(function* (claims: ReadonlyArray<SkillOperationClaim>) {
     for (const { logicalRootKey, physicalRootKey, leafKey } of claims) {
       for (const [col, rootKey] of [
         [sql`logical_root_key`, logicalRootKey],
@@ -574,37 +549,36 @@ const make = Effect.gen(function* () {
       ] as const) {
         const [hit] =
           leafKey === null
-            ? yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} ${exclude} LIMIT 1`
-            : (yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} AND leaf_key IS NULL ${exclude} LIMIT 1`)[0]
+            ? yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} LIMIT 1`
+            : (yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} AND leaf_key IS NULL LIMIT 1`)[0]
               ? [1]
-              : yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} AND leaf_key = ${leafKey} ${exclude} LIMIT 1`;
-        if (hit) return yield* new SkillOperationJournalRefused({ reason: "target-conflict" });
+              : yield* sql`SELECT 1 FROM skill_operation_claims WHERE ${col} = ${rootKey} AND leaf_key = ${leafKey} LIMIT 1`;
+        if (hit) return yield* refuse("target-conflict");
       }
     }
   });
 
-  // Indexed related-row admission check covered by checkReservation's span.
+  // Indexed Undo target admission check covered by checkReservation's span (C4 adds repair admission).
   const checkRelated = Effect.fnUntraced(function* (
     related: NonNullable<SkillOperationAdmission["related"]>,
     projectId: ProjectId | null,
   ) {
+    if (related.purpose !== "undo") return yield* refuse("invalid-transition");
     const [target] = yield* sql<Pick<OperationHistory, "status" | "projectId" | "undoneByOpId">>`
       SELECT status, project_id AS projectId, undone_by_op_id AS undoneByOpId
       FROM skill_operations WHERE op_id = ${related.opId}
     `;
-    const valid =
-      target !== undefined &&
-      target.projectId === projectId &&
-      (related.purpose === "undo"
-        ? (target.status === "applied" || target.status === "partial") &&
-          target.undoneByOpId === null
-        : target.status === "repair-required");
-    if (!valid) return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
-    const col = related.purpose === "undo" ? sql`undo_of_op_id` : sql`repairs_op_id`;
+    if (
+      !target ||
+      target.projectId !== projectId ||
+      (target.status !== "applied" && target.status !== "partial") ||
+      target.undoneByOpId !== null
+    )
+      return yield* refuse("invalid-transition");
     const [active] = yield* sql`
-      SELECT 1 FROM skill_operations WHERE ${col} = ${related.opId} AND ${activeStatus} LIMIT 1
+      SELECT 1 FROM skill_operations WHERE undo_of_op_id = ${related.opId} AND ${activeStatus} LIMIT 1
     `;
-    if (active) return yield* new SkillOperationJournalRefused({ reason: "target-conflict" });
+    if (active) return yield* refuse("target-conflict");
   });
 
   const checkReservation = Effect.fn("SkillOperationJournal.checkReservation")(function* (
@@ -613,7 +587,6 @@ const make = Effect.gen(function* () {
     now: number,
     reservedBytes: number,
   ) {
-    const { repairsOpId } = relatedIds(admission);
     const existing = yield* lookupRequest(input.issuerSessionId, input.requestId);
     if (existing) {
       if (
@@ -622,9 +595,8 @@ const make = Effect.gen(function* () {
         existing.preconditionDigest !==
           boundPrecondition(input.preconditionDigest, admission?.related) ||
         existing.projectId !== (admission?.projectId ?? null)
-      ) {
-        return yield* new SkillOperationJournalRefused({ reason: "request-conflict" });
-      }
+      )
+        return yield* refuse("request-conflict");
       return {
         kind: "existing-raw",
         row: existing,
@@ -634,23 +606,19 @@ const make = Effect.gen(function* () {
     const [active] = yield* sql`
       SELECT 1 FROM skill_operations WHERE target_identity = ${input.targetIdentity} AND ${activeStatus}
     `;
-    if (active) return yield* new SkillOperationJournalRefused({ reason: "target-conflict" });
+    if (active) return yield* refuse("target-conflict");
     if (admission !== undefined) {
       if (admission.related) yield* checkRelated(admission.related, admission.projectId);
-      yield* checkClaims(admission.claims, repairsOpId ?? undefined);
-      if (!(yield* admission.checkLive))
-        return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
+      yield* checkClaims(admission.claims);
+      if (!(yield* admission.checkLive)) return yield* refuse("invalid-transition");
     }
-    const protectedIds = admission?.related ? new Set([admission.related.opId]) : undefined;
-    return {
-      kind: "admit",
-      evictions: yield* evictionPlan(now, reservedBytes, protectedIds),
-    } as const;
+    const pinned = admission?.related?.purpose === "undo" ? [admission.related.opId] : undefined;
+    return { kind: "admit", evictions: yield* evictionPlan(now, reservedBytes, pinned) } as const;
   });
 
-  const decodeExisting = (row: OperationRow, rawSteps: ReadonlyArray<StepRow>) =>
+  const decodeExisting = (found: { row: OperationRow; rawSteps: ReadonlyArray<StepRow> }) =>
     Effect.map(
-      decodeOperation(row, rawSteps),
+      decodeOperation(found.row, found.rawSteps),
       (operation) => ({ kind: "existing", operation }) as const,
     );
 
@@ -669,28 +637,22 @@ const make = Effect.gen(function* () {
           (step.undo !== null && !(step.undo instanceof Uint8Array)),
       ) ||
       (admission !== undefined && !validAdmission(admission))
-    ) {
-      return yield* new SkillOperationJournalRefused({ reason: "invalid-plan" });
-    }
+    )
+      return yield* refuse("invalid-plan");
     const planJson = yield* encodePlan(input.plan).pipe(Effect.mapError(planError));
-    if (Buffer.byteLength(planJson) > planBytesLimit) {
-      return yield* new SkillOperationJournalRefused({ reason: "invalid-plan" });
-    }
+    if (Buffer.byteLength(planJson) > planBytesLimit) return yield* refuse("invalid-plan");
     const reservedBytes = input.steps.reduce(
       (total, step) => total + (step.undo?.byteLength ?? 0),
       0,
     );
-    if (reservedBytes > undoBytesPerOperation) {
-      return yield* new SkillOperationJournalRefused({ reason: "undo-capacity" });
-    }
+    if (reservedBytes > undoBytesPerOperation) return yield* refuse("undo-capacity");
     const now = yield* Clock.currentTimeMillis;
     const precheck = yield* snapshot(checkReservation(input, admission, now, reservedBytes));
-    if (precheck.kind === "existing-raw")
-      return yield* decodeExisting(precheck.row, precheck.rawSteps);
+    if (precheck.kind === "existing-raw") return yield* decodeExisting(precheck);
 
     const opId = SkillOperationId.make(NodeCrypto.randomBytes(16).toString("hex"));
     const projectId = admission?.projectId ?? null;
-    const { undoOfOpId, repairsOpId } = relatedIds(admission);
+    const undoOfOpId = admission?.related?.purpose === "undo" ? admission.related.opId : null;
     const preimages = input.steps.map((s) => (s.undo === null ? null : new Uint8Array(s.undo)));
     const preimageRef = preimages.some((bytes) => bytes !== null) ? opId : null;
     const steps = Arr.map(input.steps, (step, ordinal): JournalStep => {
@@ -720,7 +682,7 @@ const make = Effect.gen(function* () {
       finishedAt: null,
       projectId,
       undoOfOpId,
-      repairsOpId,
+      repairsOpId: null,
       undoneByOpId: null,
       finishDetails: null,
       steps,
@@ -765,7 +727,7 @@ const make = Effect.gen(function* () {
           VALUES (${opId}, ${operation.issuerSessionId}, ${operation.requestId}, ${operation.targetIdentity},
             ${operation.kind}, ${schemaVersion}, 'pending',
             ${boundPrecondition(operation.preconditionDigest, admission?.related)}, ${planJson},
-            ${preimageRef}, ${reservedBytes}, ${now}, ${projectId}, ${undoOfOpId}, ${repairsOpId})
+            ${preimageRef}, ${reservedBytes}, ${now}, ${projectId}, ${undoOfOpId}, ${null})
         `;
         yield* sql`INSERT INTO skill_operation_steps ${sql.insert(records)}`;
         if (claimRecords !== null)
@@ -785,9 +747,7 @@ const make = Effect.gen(function* () {
             return result;
           }),
         );
-    return rawResult.kind === "existing-raw"
-      ? yield* decodeExisting(rawResult.row, rawResult.rawSteps)
-      : rawResult;
+    return rawResult.kind === "existing-raw" ? yield* decodeExisting(rawResult) : rawResult;
   }, reservations.withPermit);
 
   const findByRequest = Effect.fn("SkillOperationJournal.findByRequest")(function* (
@@ -798,11 +758,8 @@ const make = Effect.gen(function* () {
     return found ? yield* decodeOperation(found.row, found.rawSteps) : undefined;
   });
 
-  const toHistory = (
-    row: OperationHistoryRow,
-    includePaths: boolean,
-  ): Effect.Effect<OperationHistory, SkillOperationJournalRefused> =>
-    Effect.map(decodeFinish(row.finishDetailsJson), (finishDetails) => ({
+  const toHistory = (row: OperationHistoryRow, includePaths: boolean): Refused<OperationHistory> =>
+    Effect.map(finishDetailsCodec.decodeOrNull(row.finishDetailsJson), (finishDetails) => ({
       opId: row.opId,
       kind: row.kind,
       status: row.status,
@@ -841,31 +798,29 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const prepareStepReceipt = Effect.fn("SkillOperationJournal.prepareStepReceipt")(function* (
-    receipt: SkillStepReceipt,
-  ): Effect.fn.Return<PreparedStepReceipt, SkillOperationJournalRefused> {
-    yield* requireStandalone();
-    return Object.freeze({ [preparedReceiptTag]: yield* receiptCodec.encode(receipt) });
-  });
-
-  const prepareFinishDetails = Effect.fn("SkillOperationJournal.prepareFinishDetails")(function* (
-    details: SkillFinishDetails,
-  ): Effect.fn.Return<PreparedFinishDetails, SkillOperationJournalRefused> {
-    yield* requireStandalone();
-    return Object.freeze({ [preparedFinishDetailsTag]: yield* finishDetailsCodec.encode(details) });
-  });
+  const preparedField = <A, K extends symbol>(tag: K, encode: (value: A) => Refused<string>) => {
+    const prepare = (value: A): Refused<Readonly<Record<K, string>>> =>
+      requireStandalone().pipe(
+        Effect.andThen(encode(value)),
+        Effect.map((json) => Object.freeze({ [tag]: json }) as Readonly<Record<K, string>>),
+      );
+    const resolve = (value: A | Readonly<Record<K, string>> | undefined): Refused<string | null> =>
+      value === undefined
+        ? Effect.succeed(null)
+        : typeof value === "object" && value !== null && tag in value
+          ? Effect.succeed((value as Record<K, string>)[tag])
+          : Effect.map(prepare(value as A), (prepared) => prepared[tag]);
+    return { prepare, resolve };
+  };
+  const receiptField = preparedField(preparedReceiptTag, receiptCodec.encode);
+  const detailsField = preparedField(preparedFinishDetailsTag, finishDetailsCodec.encode);
 
   const markStepDone = Effect.fn("SkillOperationJournal.markStepDone")(function* (
     opId: SkillOperationId,
     ordinal: number,
     receipt?: SkillStepReceipt | PreparedStepReceipt,
   ) {
-    const receiptJson =
-      receipt === undefined
-        ? null
-        : isPreparedReceipt(receipt)
-          ? receipt[preparedReceiptTag]
-          : (yield* prepareStepReceipt(receipt))[preparedReceiptTag];
+    const receiptJson = yield* receiptField.resolve(receipt);
     yield* durable(
       Effect.gen(function* () {
         const [step] = yield* sql<{
@@ -883,11 +838,10 @@ const make = Effect.gen(function* () {
         `;
         if (step?.state === "done") {
           if (step.receiptJson === receiptJson) return;
-          return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
+          return yield* refuse("invalid-transition");
         }
-        if (step?.status !== "pending" || step.state !== "pending" || step.earlierPending) {
-          return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
-        }
+        if (step?.status !== "pending" || step.state !== "pending" || step.earlierPending)
+          return yield* refuse("invalid-transition");
         yield* sql`
           UPDATE skill_operation_steps SET state = 'done', receipt_json = ${receiptJson}
           WHERE op_id = ${opId} AND ordinal = ${ordinal}
@@ -901,32 +855,25 @@ const make = Effect.gen(function* () {
     status: SkillOperationFinishedStatus | "retired",
     details?: SkillFinishDetails | PreparedFinishDetails,
   ) {
-    const detailsJson =
-      details === undefined
-        ? null
-        : isPreparedFinishDetails(details)
-          ? details[preparedFinishDetailsTag]
-          : (yield* prepareFinishDetails(details))[preparedFinishDetailsTag];
+    const detailsJson = yield* detailsField.resolve(details);
     yield* durable(
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         const [current] = yield* sql<{
           status: SkillOperationStatus;
           undoOfOpId: SkillOperationId | null;
-          repairsOpId: SkillOperationId | null;
           finishDetailsJson: string | null;
           total: number;
           done: number;
         }>`
-          SELECT op.status, op.undo_of_op_id AS undoOfOpId, op.repairs_op_id AS repairsOpId,
-            op.finish_details_json AS finishDetailsJson,
+          SELECT op.status, op.undo_of_op_id AS undoOfOpId, op.finish_details_json AS finishDetailsJson,
             COUNT(step.ordinal) AS total, COALESCE(SUM(step.state = 'done'), 0) AS done
           FROM skill_operations op LEFT JOIN skill_operation_steps step USING (op_id)
           WHERE op.op_id = ${opId} GROUP BY op.op_id
         `;
         if (current?.status !== "pending" && current?.status === status) {
           if (status === "retired" || current.finishDetailsJson === detailsJson) return;
-          return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
+          return yield* refuse("invalid-transition");
         }
         const progress =
           current?.done === 0
@@ -939,9 +886,7 @@ const make = Effect.gen(function* () {
             ? current?.status === "repair-required"
             : current?.status === "pending" &&
               (status === "repair-required" || status === progress);
-        if (!allowed || !current) {
-          return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
-        }
+        if (!allowed || !current) return yield* refuse("invalid-transition");
         yield* sql`
           UPDATE skill_operations SET status = ${status}, finished_at = ${now}
             ${
@@ -954,12 +899,9 @@ const make = Effect.gen(function* () {
         if (status !== "repair-required")
           yield* sql`DELETE FROM skill_operation_claims WHERE op_id = ${opId}`;
         if (status === "retired") yield* sql.afterCommit(removeUndo(opId));
-        const protectedIds = new Set(
-          [opId, current.undoOfOpId, current.repairsOpId].filter(
-            (id): id is SkillOperationId => id !== null,
-          ),
-        );
-        yield* evict(yield* evictionPlan(now, undefined, protectedIds));
+        const pinned =
+          status === "applied" && current.undoOfOpId ? [opId, current.undoOfOpId] : [opId];
+        yield* evict(yield* evictionPlan(now, undefined, pinned));
       }),
     );
   });
@@ -975,9 +917,8 @@ const make = Effect.gen(function* () {
     originalId: SkillOperationId,
     inverseId: SkillOperationId,
   ) {
-    if (!isOpId(originalId) || !isOpId(inverseId) || originalId === inverseId) {
-      return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
-    }
+    if (!isOpId(originalId) || !isOpId(inverseId) || originalId === inverseId)
+      return yield* refuse("invalid-transition");
     type UndoRow = Pick<
       OperationHistory,
       "opId" | "status" | "projectId" | "undoOfOpId" | "repairsOpId" | "undoneByOpId"
@@ -1003,7 +944,7 @@ const make = Effect.gen(function* () {
       inverse.total > 0 &&
       inverse.done === inverse.total &&
       (original.undoneByOpId === null || original.undoneByOpId === inverseId);
-    if (!valid) return yield* new SkillOperationJournalRefused({ reason: "invalid-transition" });
+    if (!valid) return yield* refuse("invalid-transition");
     if (original.undoneByOpId === inverseId) return;
     yield* sql`
       UPDATE skill_operations SET undone_by_op_id = ${inverseId}
@@ -1044,11 +985,10 @@ const make = Effect.gen(function* () {
         WHERE op_id = ${opId} AND ${eligible} AND ${sql.in("operation_kind", kinds)}
       `.pipe(Effect.map((rows) => rows[0])),
     );
-    if (!found) return yield* new SkillOperationJournalRefused({ reason: "undo-unavailable" });
+    if (!found) return yield* refuse("undo-unavailable");
     return yield* decodeOperation(found.row, found.rawSteps).pipe(
       Effect.catchTags({
-        SkillOperationJournalRefused: (cause) =>
-          new SkillOperationJournalRefused({ reason: "undo-unavailable", cause }),
+        SkillOperationJournalRefused: (cause) => refuse("undo-unavailable", cause),
       }),
     );
   });
@@ -1113,8 +1053,8 @@ const make = Effect.gen(function* () {
     findByRequest,
     findById,
     retireRepair,
-    prepareStepReceipt,
-    prepareFinishDetails,
+    prepareStepReceipt: receiptField.prepare,
+    prepareFinishDetails: detailsField.prepare,
     markStepDone,
     finish,
     recordUndo,
