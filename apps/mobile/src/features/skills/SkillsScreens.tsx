@@ -1,14 +1,16 @@
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import type { SkillsLaunchContext } from "@t3tools/client-runtime/skillsManager";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, type ProjectId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { Alert } from "react-native";
 
+import type { AppBarMenu, AppBarMenuItem } from "../../components/ui/AppBar.types";
 import { useEnvironments } from "../../state/environments";
 import { useSettingsEnvironmentMenu } from "../settings/components/SettingsEnvironmentFilterHeader";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { useSettingsEnvironmentFilter } from "../settings/settings-environment-filter";
+import { toggleSettingsEnvironment } from "../settings/settings-environment-filter.logic";
 import { openSettings } from "../settings/settings-navigation";
 import { SkillsManagerView } from "./SkillsManagerView";
 import type { SkillsDirtyDraft } from "./skillsDetailTypes";
@@ -16,16 +18,113 @@ import { useSkillsManager, type SkillsRouteParams } from "./useSkillsManager";
 
 const FALLBACK_ENVIRONMENT_ID = EnvironmentId.make("none");
 
-function sameSelectedIds(
-  a: ReadonlySet<EnvironmentId> | null,
-  b: ReadonlySet<EnvironmentId> | null,
-): boolean {
-  if (a === b) return true;
-  if (a === null || b === null || a.size !== b.size) return false;
-  for (const id of a) {
-    if (!b.has(id)) return false;
-  }
-  return true;
+interface ResolvedSkillsTarget {
+  readonly environmentId: EnvironmentId;
+  readonly draftProjectId: ProjectId | null;
+  readonly groupProjectIds: readonly ProjectId[] | undefined;
+  readonly requestedTab: SkillsLaunchContext["requestedTab"];
+}
+
+function guardMenuForDirtyDraft(options: {
+  readonly menu: AppBarMenu | null | undefined;
+  readonly dirtyDraft: SkillsDirtyDraft | null;
+  readonly latchedEnvId: EnvironmentId;
+  readonly latchedEnvLabel: string;
+  readonly latchedEnvConnected: boolean;
+  readonly availableTargets: readonly { readonly environmentId: EnvironmentId }[];
+  readonly selectedIds: ReadonlySet<EnvironmentId> | null;
+  readonly environments: readonly { readonly environmentId: EnvironmentId }[];
+  readonly selectAll: () => void;
+  readonly keepLabel: string;
+  readonly discardLabel: string;
+}): AppBarMenu | null | undefined {
+  const { menu, dirtyDraft } = options;
+  if (!menu || !dirtyDraft) return menu;
+
+  const confirmBefore = (apply: () => void) => () => {
+    Alert.alert(dirtyDraft.title, dirtyDraft.message, [
+      { text: options.keepLabel, style: "cancel" },
+      {
+        text: options.discardLabel,
+        style: "destructive",
+        onPress: () => {
+          dirtyDraft.discard();
+          apply();
+        },
+      },
+    ]);
+  };
+
+  const guardEnvItem = (item: AppBarMenuItem): AppBarMenuItem => {
+    if ("items" in item) return item;
+    if (!options.latchedEnvConnected) {
+      if (item.id === "all") {
+        return { ...item, selected: false, onPress: confirmBefore(item.onPress) };
+      }
+      if (item.id.startsWith("environment:")) {
+        const clickedId = EnvironmentId.make(item.id.slice("environment:".length));
+        const nextSelected = toggleSettingsEnvironment(
+          options.selectedIds,
+          options.availableTargets,
+          clickedId,
+          options.environments,
+        );
+        const nextTargets = options.availableTargets.filter(
+          (entry) => nextSelected === null || nextSelected.has(entry.environmentId),
+        );
+        const apply = nextTargets.some((entry) => entry.environmentId === clickedId)
+          ? item.onPress
+          : options.selectAll;
+        return { ...item, selected: false, onPress: confirmBefore(apply) };
+      }
+      return item;
+    }
+
+    let nextEnvId: EnvironmentId | null = null;
+    if (item.id === "all") {
+      nextEnvId = options.availableTargets[0]?.environmentId ?? null;
+    } else if (item.id.startsWith("environment:")) {
+      const clickedId = EnvironmentId.make(item.id.slice("environment:".length));
+      const nextSelected = toggleSettingsEnvironment(
+        options.selectedIds,
+        options.availableTargets,
+        clickedId,
+        options.environments,
+      );
+      const nextTargets = options.availableTargets.filter(
+        (entry) => nextSelected === null || nextSelected.has(entry.environmentId),
+      );
+      nextEnvId =
+        nextTargets[0]?.environmentId ?? options.availableTargets[0]?.environmentId ?? null;
+    }
+    if (nextEnvId !== null && nextEnvId !== options.latchedEnvId) {
+      return { ...item, onPress: confirmBefore(item.onPress) };
+    }
+    return item;
+  };
+
+  const guardProjectItem = (item: AppBarMenuItem): AppBarMenuItem => {
+    if ("items" in item || item.selected) return item;
+    return { ...item, onPress: confirmBefore(item.onPress) };
+  };
+
+  return {
+    ...menu,
+    items: menu.items.map((group) => {
+      if (!("items" in group)) return group;
+      if (group.id === "environments") {
+        return {
+          ...group,
+          ...(!options.latchedEnvConnected ? { title: options.latchedEnvLabel } : {}),
+          items: group.items.map(guardEnvItem),
+        };
+      }
+      if (group.id === "projects") {
+        return { ...group, items: group.items.map(guardProjectItem) };
+      }
+      return group;
+    }),
+  };
 }
 
 /** Settings page route (`Settings → Skills` and deep-linked `Settings → Library`). */
@@ -38,119 +137,100 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
     availableTargets,
     selectedTargets,
     selectedIds,
+    selectAll,
     selectedProjectKey,
     selectedProjectMembers,
   } = useSettingsEnvironmentFilter();
   const params = props.route.params;
 
-  const fallbackEnvironmentId =
+  const liveEnvironmentId =
     params?.environmentId ??
     selectedTargets[0]?.environmentId ??
     availableTargets[0]?.environmentId ??
     environments[0]?.environmentId ??
     FALLBACK_ENVIRONMENT_ID;
 
-  // Latch the opened target so a disconnect never silently moves the session to another machine.
-  const [environmentId, setEnvironmentId] = useState<EnvironmentId>(fallbackEnvironmentId);
-  const lastExplicitRef = useRef<{
-    readonly paramEnvId: EnvironmentId | undefined;
-    readonly selectedIds: ReadonlySet<EnvironmentId> | null;
-  }>({ paramEnvId: params?.environmentId, selectedIds });
-
-  const envProjectMembers =
+  const liveEnvProjectMembers =
     selectedProjectKey !== null
-      ? selectedProjectMembers.filter((member) => member.environmentId === environmentId)
+      ? selectedProjectMembers.filter((member) => member.environmentId === liveEnvironmentId)
       : [];
 
-  const draftProjectId =
+  const liveDraftProjectId =
     params?.draftProjectId !== undefined
       ? params.draftProjectId
-      : envProjectMembers.length === 1
-        ? envProjectMembers[0]!.id
+      : liveEnvProjectMembers.length === 1
+        ? liveEnvProjectMembers[0]!.id
         : null;
 
-  const groupProjectIds =
+  const liveGroupProjectIds =
     params?.groupProjectIds !== undefined
       ? params.groupProjectIds
-      : draftProjectId === null && envProjectMembers.length > 1
-        ? envProjectMembers.map((member) => member.id)
+      : liveDraftProjectId === null && liveEnvProjectMembers.length > 1
+        ? liveEnvProjectMembers.map((member) => member.id)
         : undefined;
 
-  const requestedTab =
+  const liveRequestedTab =
     params?.requestedTab ??
-    (draftProjectId !== null || (groupProjectIds && groupProjectIds.length > 1)
+    (liveDraftProjectId !== null || (liveGroupProjectIds && liveGroupProjectIds.length > 1)
       ? "project"
       : "environment");
 
+  const liveTarget: ResolvedSkillsTarget = {
+    environmentId: liveEnvironmentId,
+    draftProjectId: liveDraftProjectId,
+    groupProjectIds: liveGroupProjectIds,
+    requestedTab: liveRequestedTab,
+  };
+
+  // Latch the draft's target ONLY while a file or Create draft is dirty (Ruling 4).
+  const [dirtyDraft, setDirtyDraft] = useState<SkillsDirtyDraft | null>(null);
+  const [latchedTarget, setLatchedTarget] = useState<ResolvedSkillsTarget | null>(null);
+  if (dirtyDraft !== null && latchedTarget === null) setLatchedTarget(liveTarget);
+  else if (dirtyDraft === null && latchedTarget !== null) setLatchedTarget(null);
+
+  const activeTarget = dirtyDraft !== null ? (latchedTarget ?? liveTarget) : liveTarget;
+
   const context: SkillsLaunchContext = {
-    environmentId,
+    environmentId: activeTarget.environmentId,
     savedThreadId: params?.savedThreadId ?? null,
-    draftProjectId,
+    draftProjectId: activeTarget.draftProjectId,
     isScratch: params?.isScratch === true,
-    requestedTab,
+    requestedTab: activeTarget.requestedTab,
     ...(params?.requestedDriver !== undefined ? { requestedDriver: params.requestedDriver } : {}),
     ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
   };
 
-  const [dirtyDraft, setDirtyDraft] = useState<SkillsDirtyDraft | null>(null);
-
   const { adapter } = useSkillsManager({
     context,
     draftInstanceId: params?.draftInstanceId,
-    groupProjectIds,
+    groupProjectIds: activeTarget.groupProjectIds,
     localPackageFilter: params?.localPackageFilter,
     teamScope: params?.teamScope,
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies explicit target changes through discard confirmation when dirty
-  useEffect(() => {
-    const prev = lastExplicitRef.current;
-    const paramChanged = params?.environmentId !== prev.paramEnvId;
-    const filterChanged = !sameSelectedIds(selectedIds, prev.selectedIds);
-    lastExplicitRef.current = { paramEnvId: params?.environmentId, selectedIds };
+  const latchedEnvConnected = availableTargets.some(
+    (entry) => entry.environmentId === activeTarget.environmentId,
+  );
+  const latchedEnvLabel =
+    environments.find((entry) => entry.environmentId === activeTarget.environmentId)?.label ??
+    activeTarget.environmentId;
 
-    let nextTarget: EnvironmentId | null = null;
-    if (paramChanged && params?.environmentId) {
-      nextTarget = params.environmentId;
-    } else if (filterChanged && selectedIds !== null && !selectedIds.has(environmentId)) {
-      nextTarget = selectedTargets[0]?.environmentId ?? [...selectedIds][0] ?? null;
-    } else if (
-      environmentId === FALLBACK_ENVIRONMENT_ID &&
-      fallbackEnvironmentId !== FALLBACK_ENVIRONMENT_ID
-    ) {
-      nextTarget = fallbackEnvironmentId;
-    }
-
-    if (!nextTarget || nextTarget === environmentId) return;
-    if (!dirtyDraft) {
-      setEnvironmentId(nextTarget);
-      return;
-    }
-    const targetToApply = nextTarget;
-    const activeDraft = dirtyDraft;
-    Alert.alert(activeDraft.title, activeDraft.message, [
-      { text: gt("Keep editing"), style: "cancel" },
-      {
-        text: gt("Discard"),
-        style: "destructive",
-        onPress: () => {
-          activeDraft.discard();
-          setEnvironmentId(targetToApply);
-        },
-      },
-    ]);
-  }, [
+  const guardedMenu = guardMenuForDirtyDraft({
+    menu: environmentMenu,
     dirtyDraft,
-    environmentId,
-    fallbackEnvironmentId,
-    gt,
-    params?.environmentId,
+    latchedEnvId: activeTarget.environmentId,
+    latchedEnvLabel,
+    latchedEnvConnected,
+    availableTargets,
     selectedIds,
-    selectedTargets,
-  ]);
+    environments,
+    selectAll,
+    keepLabel: gt("Keep editing"),
+    discardLabel: gt("Discard"),
+  });
 
   return (
-    <SettingsScreen title={gt("Skills")} menus={[environmentMenu]}>
+    <SettingsScreen title={gt("Skills")} menus={guardedMenu ? [guardedMenu] : []}>
       <SkillsManagerView
         adapter={adapter}
         onOpenLabs={() => openSettings(navigation, "SettingsLabs")}
