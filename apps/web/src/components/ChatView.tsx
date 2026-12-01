@@ -2034,21 +2034,25 @@ export default function ChatView(props: ChatViewProps) {
     const { controller } = composerStop;
     if (controller === null) return;
     const snapshot = controller.getSnapshot();
-    if (!snapshot.handlesPress || snapshot.phase === "pending") return;
-    const outcome = await controller.press();
+    if (snapshot.phase === "pending") return;
+    const outcome = snapshot.handlesPress ? await controller.press() : null;
+    const fallbackMessage = () =>
+      source === "background"
+        ? gt("Failed to stop background work.")
+        : gt("Failed to interrupt the current turn.");
+    if (outcome === null || (outcome.kind === "ignored" && outcome.reason === "unavailable")) {
+      if (currentRouteThreadKeyRef.current === routeThreadKey) {
+        setThreadError(routeThreadRef.threadId, fallbackMessage());
+      }
+      return;
+    }
     if (
       outcome.kind === "legacy" &&
       outcome.result._tag === "Failure" &&
       !isAtomCommandInterrupted(outcome.result)
     ) {
       const error = squashAtomCommandFailure(outcome.result);
-      setThreadError(
-        routeThreadRef.threadId,
-        thrownErrorMessage(error, m) ??
-          (source === "background"
-            ? gt("Failed to stop background work.")
-            : gt("Failed to interrupt the current turn.")),
-      );
+      setThreadError(routeThreadRef.threadId, thrownErrorMessage(error, m) ?? fallbackMessage());
     }
   };
   const pressModelStopStable = useStableCallback(pressModelStop);

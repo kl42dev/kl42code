@@ -945,6 +945,9 @@ it.each([
   ["unsupported during a local send", "background", "unsupported", "send"],
   ["local_work dismissed before shortcut", "composer", "local_work", "shortcut"],
   ["local_work dismissed before background Stop", "composer", "local_work", "background"],
+  ["unavailable composer press", "composer", null, "unavailable"],
+  ["unavailable background press", "background", null, "unavailable"],
+  ["ownership lost before press", "composer", null, "unowned"],
 ] as const)(
   "routes remote Stop through the shared controller from %s",
   async (name, source, refusal, followUp) => {
@@ -1143,6 +1146,32 @@ it.each([
         expect(dispatch).not.toHaveBeenCalled();
         expect(feedback).not.toHaveBeenCalled();
       }
+    }
+    if (followUp === "unavailable" || followUp === "unowned") {
+      const button = stop.element() as HTMLButtonElement;
+      const snapshot = controller.getSnapshot();
+      using press = vi.spyOn(controller, "press").mockResolvedValueOnce({
+        kind: "ignored",
+        reason: "unavailable",
+      });
+      using _stale =
+        followUp === "unowned"
+          ? vi.spyOn(controller, "getSnapshot").mockReturnValueOnce({
+              ...snapshot,
+              action: { kind: "none", enabled: false, reason: "disconnected" },
+              handlesPress: false,
+            })
+          : undefined;
+      await act(() => button.click());
+      const error =
+        source === "background"
+          ? "Failed to stop background work."
+          : "Failed to interrupt the current turn.";
+      expect(screen.getByText(error, { exact: true }).query()).toBeVisible();
+      expect(press).toHaveBeenCalledTimes(followUp === "unowned" ? 0 : 1);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(legacyStops()).toEqual([]);
+      return;
     }
     await pressStop();
     await expect.element(screen.getByText("Stopping remote work…")).toBeVisible();
