@@ -1,21 +1,33 @@
 import { RegistryContext } from "@effect/atom-react";
 import type { SkillsLaunchContext } from "@t3tools/client-runtime/skillsManager";
-import type {
-  SkillsFailure,
-  SkillsManagerAdapter,
-  SkillsManagerSnapshot,
-  SkillsUnavailable,
+import {
+  createSkillsShellAdapter,
+  type SkillsFailure,
+  type SkillsManagerAdapter,
+  type SkillsManagerSnapshot,
+  type SkillsUnavailable,
 } from "@t3tools/client-runtime/state/skillsManager";
 import {
   skillsManagerFixture,
   skillsManagerFixtureResults,
 } from "@t3tools/client-runtime/state/skillsManager.fixture";
-import { EnvironmentId, ProviderDriverKind, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  SkillInventoryPage,
+  ThreadId,
+} from "@t3tools/contracts";
 import { LibraryPackageId } from "@t3tools/contracts/library";
-import { AtomRegistry } from "effect/reactivity";
+import * as Effect from "effect/Effect";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Schema from "effect/Schema";
 import { act, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vite-plus/test";
+import inventoryFixture from "../../../../../packages/contracts/src/__fixtures__/skillsS1Inventory.json" with { type: "json" };
 
 const { mocks } = vi.hoisted(() => {
   const backListeners = new Set<() => boolean>();
@@ -27,6 +39,24 @@ const { mocks } = vi.hoisted(() => {
       hasCloudPublicConfig: true,
       backListeners,
       alert: vi.fn(),
+      copyText: vi.fn(),
+      dispatch: vi.fn(),
+      goBack: vi.fn(),
+      preventRemove: {
+        enabled: false,
+        callback: null as null | ((event: { data: { action: unknown } }) => void),
+      },
+      settingsGuardBack: false,
+      settingsFilter: {
+        availableTargets: [] as ReadonlyArray<{ readonly environmentId: EnvironmentId }>,
+        selectedTargets: [] as ReadonlyArray<{ readonly environmentId: EnvironmentId }>,
+        selectedIds: null as ReadonlySet<EnvironmentId> | null,
+        selectedProjectKey: null as string | null,
+        selectedProjectMembers: [] as ReadonlyArray<{
+          readonly id: ProjectId;
+          readonly environmentId: EnvironmentId;
+        }>,
+      },
       createSkillsManager: vi.fn(),
       environments: [] as ReadonlyArray<{
         readonly environmentId: EnvironmentId;
@@ -37,6 +67,8 @@ const { mocks } = vi.hoisted(() => {
       screenScrollViewUsed: false,
       legendListWindowSize: 20,
       lastLegendListData: null as ReadonlyArray<unknown> | null,
+      lastLegendListKeyExtractor: null as ((item: unknown, index: number) => string) | null,
+      lastLegendListScrollComponent: null as unknown,
     },
   };
 });
@@ -78,12 +110,19 @@ vi.mock("react-native", () => ({
     children,
     accessibilityRole,
     className,
+    style,
   }: {
     children?: ReactNode;
     accessibilityRole?: string;
     className?: string;
+    style?: { display?: string };
   }) => (
-    <div role={accessibilityRole} data-class={className}>
+    <div
+      role={accessibilityRole}
+      data-class={className}
+      data-hidden={style?.display === "none" ? "true" : undefined}
+      style={style?.display === "none" ? { display: "none" } : undefined}
+    >
       {children}
     </div>
   ),
@@ -102,13 +141,14 @@ vi.mock("react-native", () => ({
     accessibilityRole?: string;
     accessibilityLabel?: string;
     accessibilityHint?: string;
-    accessibilityState?: { selected?: boolean; disabled?: boolean };
+    accessibilityState?: { selected?: boolean; checked?: boolean; disabled?: boolean };
   }) => (
     <button
       role={accessibilityRole}
       aria-label={accessibilityLabel}
       aria-description={accessibilityHint}
       aria-selected={accessibilityState?.selected}
+      aria-checked={accessibilityState?.checked}
       disabled={Boolean(disabled || accessibilityState?.disabled)}
       onClick={onPress}
     >
@@ -131,6 +171,11 @@ vi.mock("@legendapp/list/react-native", () => ({
     readonly horizontal?: boolean;
   }) => {
     mocks.lastLegendListData = props.data;
+    mocks.lastLegendListKeyExtractor = props.keyExtractor as (
+      item: unknown,
+      index: number,
+    ) => string;
+    mocks.lastLegendListScrollComponent = props.renderScrollComponent ?? null;
     const windowed = props.data.slice(0, mocks.legendListWindowSize);
     const body = (
       <div
@@ -162,6 +207,41 @@ vi.mock("react-native-safe-area-context", () => ({
 }));
 vi.mock("@react-navigation/native", () => ({
   useIsFocused: () => mocks.focused,
+  useNavigation: () => ({ dispatch: mocks.dispatch, goBack: mocks.goBack }),
+  usePreventRemove: (
+    enabled: boolean,
+    callback: (event: { data: { action: unknown } }) => void,
+  ) => {
+    mocks.preventRemove = { enabled, callback };
+  },
+}));
+vi.mock("../../lib/copyTextWithHaptic", () => ({
+  copyTextWithHaptic: (text: string) => {
+    mocks.copyText(text);
+    return Promise.resolve();
+  },
+}));
+vi.mock("../settings/components/SettingsEnvironmentFilterHeader", () => ({
+  useSettingsEnvironmentMenu: () => null,
+}));
+vi.mock("../settings/components/SettingsScreen", () => ({
+  SettingsScreen: ({
+    children,
+    guardBack,
+  }: {
+    readonly children?: ReactNode;
+    readonly guardBack?: boolean;
+  }) => {
+    mocks.settingsGuardBack = Boolean(guardBack);
+    return (
+      <div data-settings-screen data-guard-back={guardBack ? "true" : "false"}>
+        {children}
+      </div>
+    );
+  },
+}));
+vi.mock("../settings/settings-environment-filter", () => ({
+  useSettingsEnvironmentFilter: () => mocks.settingsFilter,
 }));
 vi.mock("@t3tools/client-runtime/state/skillsManager", async (importOriginal) => {
   const actual =
@@ -353,13 +433,50 @@ vi.mock("../settings/components/ConnectRegistrySettings", () => ({
   ),
 }));
 vi.mock("../settings/components/LibraryCheckoutPin", () => ({
-  LibraryCheckoutPin: () => <div data-package-tool="checkout-pin" />,
+  LibraryCheckoutPin: (props: {
+    readonly connected?: boolean;
+    readonly enabled?: boolean | undefined;
+  }) => (
+    <div
+      data-package-tool="checkout-pin"
+      data-connected={props.connected ? "true" : "false"}
+      data-enabled={props.enabled === false ? "false" : "true"}
+    />
+  ),
 }));
 vi.mock("../settings/components/LibraryMcpAuthor", () => ({
-  LibraryMcpAuthor: () => <div data-package-tool="mcp-author" />,
+  LibraryMcpAuthor: (props: {
+    readonly connected?: boolean;
+    readonly enabled?: boolean | undefined;
+  }) => (
+    <div
+      data-package-tool="mcp-author"
+      data-connected={props.connected ? "true" : "false"}
+      data-enabled={props.enabled === false ? "false" : "true"}
+    />
+  ),
 }));
 vi.mock("../settings/components/ProjectLibrary", () => ({
-  ProjectLibrary: () => <div data-package-tool="project-library" />,
+  ProjectLibrary: (props: {
+    readonly connected?: boolean;
+    readonly enabled?: boolean | undefined;
+  }) => {
+    const [sourcePath, setSourcePath] = useState("");
+    return (
+      <div
+        data-package-tool="project-library"
+        data-connected={props.connected ? "true" : "false"}
+        data-enabled={props.enabled === false ? "false" : "true"}
+      >
+        <input
+          aria-label="Local tools source"
+          value={sourcePath}
+          disabled={!props.connected || props.enabled === false}
+          onChange={(event) => setSourcePath(event.target.value)}
+        />
+      </div>
+    );
+  },
 }));
 vi.mock("../threads/ThreadT3Instructions", () => ({
   ThreadT3InstructionDetail: ({
@@ -376,12 +493,15 @@ vi.mock("../threads/ThreadT3Instructions", () => ({
   ),
 }));
 
+import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import {
   NativePrimaryColumnContext,
   NativeWorkspaceInspectorContext,
   NativeWorkspaceTabActivityContext,
 } from "../../native/v5-workspace-context";
+import { androidWorkspaceTabNavigationState } from "../layout/workspace/android-workspace-tabs";
 import { restoreSettingsLinkState, settingsLinkAction } from "../settings/settings-navigation";
+import { SettingsSkillsRouteScreen } from "./SkillsScreens";
 import { SkillsManagerView } from "./SkillsManagerView";
 import { formatSkillsError, unavailableReasonLabel, type GtFn } from "./skillsReasonLabels";
 import {
@@ -476,21 +596,32 @@ function makeStubAdapter(initial: SkillsManagerSnapshot) {
   };
 }
 
-function mountView(snapshot: SkillsManagerSnapshot, onOpenLabs?: () => void) {
+function mountView(
+  snapshot: SkillsManagerSnapshot,
+  onOpenLabs?: () => void,
+  customAdapter?: SkillsManagerAdapter,
+) {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   mocks.focused = true;
   mocks.appActive = true;
   mocks.paneRole = null;
   mocks.backListeners.clear();
   mocks.alert.mockReset();
+  mocks.copyText.mockReset();
+  mocks.dispatch.mockReset();
+  mocks.goBack.mockReset();
+  mocks.preventRemove = { enabled: false, callback: null };
   mocks.horizontalScrollUsed = false;
   mocks.screenScrollViewUsed = false;
   mocks.lastLegendListData = null;
+  mocks.lastLegendListKeyExtractor = null;
+  mocks.lastLegendListScrollComponent = null;
   const stub = makeStubAdapter(snapshot);
+  const activeAdapter = customAdapter ?? stub.adapter;
   const container = document.createElement("div");
   const root = createRoot(container);
   act(() => {
-    root.render(<SkillsManagerView adapter={stub.adapter} onOpenLabs={onOpenLabs} />);
+    root.render(<SkillsManagerView adapter={activeAdapter} onOpenLabs={onOpenLabs} />);
   });
   const button = (label: string) =>
     [...container.querySelectorAll("button")].find(
@@ -672,8 +803,8 @@ describe("SkillsManagerView all-92 fixture and typed-reason coverage", () => {
   );
 });
 
-describe("SkillsManagerView virtualization at 1,000 rows", () => {
-  it("bounds mounted rows via LegendList and preserves unchanged row array identity", () => {
+describe("SkillsManagerView list integration at 1,000 rows", () => {
+  it("passes model rows unchanged to LegendList with row.id keyExtractor and ScreenScrollView", () => {
     const templateRow = skillsManagerFixture.savedWorktree.rows[0]!;
     const rows = Array.from({ length: 1000 }, (_, index) => ({
       ...templateRow,
@@ -685,13 +816,17 @@ describe("SkillsManagerView virtualization at 1,000 rows", () => {
       rows,
     };
     using screen = mountView(thousandSnap);
-    const list = screen.container.querySelector('[data-testid="legend-list"]')!;
-    expect(list.getAttribute("data-total")).toBe("1000");
-    expect(Number(list.getAttribute("data-mounted"))).toBeLessThanOrEqual(20);
-    expect(screen.container.querySelectorAll('[data-testid="legend-list-item"]').length).toBe(20);
     expect(mocks.lastLegendListData).toBe(rows);
+    expect(mocks.lastLegendListData).toHaveLength(1000);
+    expect(mocks.lastLegendListKeyExtractor?.(rows[0], 0)).toBe("row-0");
+    expect(mocks.lastLegendListKeyExtractor?.(rows[500], 500)).toBe("row-500");
+    expect(mocks.lastLegendListKeyExtractor?.(rows[999], 999)).toBe("row-999");
+    expect(mocks.lastLegendListScrollComponent).toBe(ScreenScrollView);
     expect(mocks.screenScrollViewUsed).toBe(true);
     expect(mocks.horizontalScrollUsed).toBe(false);
+    // Unrelated snapshot update preserves exact model rows identity (native mounted-row bound is verified on device in Pass 7).
+    act(() => screen.publish({ ...thousandSnap, suspended: true }));
+    expect(mocks.lastLegendListData).toBe(rows);
   });
 });
 
@@ -992,7 +1127,10 @@ describe("SkillsManagerView model commands, tools return, and native dismissal",
     expect(mocks.alert).toHaveBeenCalledTimes(1);
     expect(editScreen.adapter.closeDetail).not.toHaveBeenCalled();
 
-    // Clean reopen of exact same copy has no stale dirty flag
+    // Choosing Discard clears the draft cleanly so reopening the exact same copy has no stale dirty flag
+    const discardBtn = mocks.alert.mock.calls[0]![2][1].onPress as () => void;
+    act(() => discardBtn());
+    expect(editScreen.adapter.closeDetail).toHaveBeenCalledTimes(1);
     act(() => editScreen.publish({ ...skillsManagerFixture.inventory, detail: null }));
     act(() => editScreen.publish(skillsManagerFixture.inventory));
     expect(
@@ -1001,7 +1139,7 @@ describe("SkillsManagerView model commands, tools return, and native dismissal",
         ?.getAttribute("data-prevent-native-dismiss"),
     ).toBe("false");
     await editScreen.press("Native dismiss Review");
-    expect(editScreen.adapter.closeDetail).toHaveBeenCalledTimes(1);
+    expect(editScreen.adapter.closeDetail).toHaveBeenCalledTimes(2);
 
     // Instructions section Back steps back to list without closing Sheet
     const instrWithSection: SkillsManagerSnapshot = {
@@ -1344,5 +1482,678 @@ describe("useSkillsManager three-state adapter wiring and deep-link routing", ()
       name: "SettingsSkills",
       params: { localPackageFilter: "pkg-a", requestedTab: "library", packageTools: true },
     });
+  });
+});
+
+const rcEnvA = EnvironmentId.make("rc-environment-a");
+const rcEnvB = EnvironmentId.make("rc-environment-b");
+const rcProject = ProjectId.make("rc-project");
+const rcInstance = ProviderInstanceId.make("codex");
+const rcTeam = "team:00000000-0000-4000-8000-000000000001" as const;
+
+function rcContext(
+  environmentId = rcEnvA,
+  requestedTab: SkillsLaunchContext["requestedTab"] = "project",
+): SkillsLaunchContext {
+  return {
+    environmentId,
+    requestedTab,
+    requestedDriver: ProviderDriverKind.make("codex"),
+    savedThreadId: null,
+    draftProjectId: rcProject,
+    isScratch: false,
+  };
+}
+
+const decodeInventoryPage = Schema.decodeUnknownSync(SkillInventoryPage);
+
+function makeRealAdapter(context = rcContext()) {
+  type Inputs = Parameters<typeof createSkillsShellAdapter>[0];
+  type Command = keyof Inputs["commands"];
+  type Environment = ReturnType<Inputs["environment"]> extends Atom.Atom<infer A> ? A : never;
+  type Store = ReturnType<Inputs["connect"]>;
+  type Request = { environmentId: EnvironmentId; input: unknown };
+  const registry = AtomRegistry.make();
+  const calls: { name: Command; request: Request }[] = [];
+  const page = {
+    ...decodeInventoryPage(inventoryFixture.page),
+    nextCursor: null,
+  };
+  const environments = Atom.family((environmentId: EnvironmentId) => {
+    const config = {
+      environment: {
+        environmentId,
+        label: environmentId === rcEnvA ? "Machine A" : "Machine B",
+        capabilities: {
+          activePrompts: true,
+          activePromptsManage: true,
+          activePromptsCatalog: true,
+          skillInventory: true,
+        },
+      },
+      providers: [
+        {
+          instanceId: rcInstance,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          status: "ready",
+        },
+      ],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        activePromptsEnabled: true,
+        defaultActivePromptSkills: ["review"],
+        projectSettingsOverrides: {
+          [rcProject]: { activePromptSkillsByDriver: { codex: ["codex-only"] } },
+        },
+      },
+    } as unknown as NonNullable<Environment["config"]>;
+    return Atom.make({
+      config,
+      authorization: {
+        config,
+        socket: {},
+        route: {},
+        session: {
+          authenticated: true,
+          permissions: [
+            "filesystem:read",
+            "filesystem:write",
+            "settings:write",
+            "orchestration:read",
+          ],
+        },
+      },
+    } as unknown as Environment);
+  });
+  const held = Atom.make({
+    projects: [
+      {
+        environmentId: rcEnvA,
+        projectId: rcProject,
+        title: "Project A",
+        workspaceRoot: "/checkout-a",
+      },
+      {
+        environmentId: rcEnvB,
+        projectId: rcProject,
+        title: "Project B",
+        workspaceRoot: "/checkout-b",
+      },
+    ],
+  });
+  const commands = new Proxy(
+    {},
+    {
+      get: (_, name: Command) => ({
+        label: name,
+        permissionAtom: () => Atom.make(true),
+        run: (_registry: unknown, request: Request) =>
+          Effect.sync(() => {
+            calls.push({ name, request });
+            if (name === "listSkillInventory") return page;
+            if (name === "readSkillInventoryFile") return inventoryFixture.found;
+            if (name === "createActivePromptSkill") {
+              return { name: "machine-bound", discovered: true };
+            }
+            return undefined;
+          }),
+      }),
+    },
+  ) as Inputs["commands"];
+  const store = {
+    subscribe: () => () => undefined,
+    getSnapshot: () => ({ account: null, teamsStatus: "idle", evictionGeneration: 0, spaces: [] }),
+    observeSkillSummaries: () => ({ setDemand: vi.fn(), dispose: vi.fn() }),
+  } as unknown as Store;
+  const adapter = createSkillsShellAdapter({
+    registry,
+    context,
+    held: () => held,
+    environment: environments,
+    commands,
+    hasCloudPublicConfig: false,
+    connect: () => store,
+  });
+  return {
+    registry,
+    adapter,
+    calls,
+    [Symbol.dispose]() {
+      adapter.dispose();
+      registry.dispose();
+    },
+  };
+}
+
+function inputByLabel(screen: { container: HTMLElement }, label: string) {
+  return screen.container.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
+}
+
+describe("SkillsManagerView Round C regressions", () => {
+  it("Round C P1-1: retarget retains file and pin drafts bound to machine A with copy and discard, and Settings stays on opened target when A disconnects", async () => {
+    for (const kind of ["file", "pin"] as const) {
+      using real = makeRealAdapter();
+      using screen = mountView(real.adapter.getSnapshot(), undefined, real.adapter);
+      await act(async () => real.adapter.setVisible(true));
+      const label = kind === "file" ? "Skill file content" : "Add skill pin";
+      if (kind === "file") {
+        const row = real.adapter.getSnapshot().rows.find((entry) => entry.ref.kind === "inventory");
+        await act(async () => real.adapter.openDetail(row!.ref));
+        await screen.press("Edit");
+      } else {
+        await screen.press("Manage pins");
+      }
+      typeValue(inputByLabel(screen, label)!, "draft on A");
+      expect(inputByLabel(screen, label)?.value).toBe("draft on A");
+
+      await act(async () => real.adapter.setContext(rcContext(rcEnvB)));
+      expect(real.adapter.getSnapshot().target.environmentId).toBe(rcEnvB);
+      expect(inputByLabel(screen, label)?.value).toBe("draft on A");
+      expect(screen.container.textContent).toContain("Machine A");
+
+      await screen.press("Copy draft");
+      expect(mocks.copyText).toHaveBeenCalledWith("draft on A");
+      await screen.press("Discard draft");
+      expect(inputByLabel(screen, label)).toBeNull();
+    }
+
+    // SettingsSkillsRouteScreen keeps its opened target A when A drops from connected targets
+    using realRoute = makeRealAdapter();
+    mocks.createSkillsManager.mockReset().mockReturnValue(realRoute.adapter);
+    mocks.environments = [
+      { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+      { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
+    ];
+    mocks.settingsFilter = {
+      availableTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+      selectedTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+      selectedIds: null,
+      selectedProjectKey: null,
+      selectedProjectMembers: [],
+    };
+    const setContextSpy = vi.spyOn(realRoute.adapter, "setContext");
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <RegistryContext.Provider value={realRoute.registry}>
+            <SettingsSkillsRouteScreen route={{ params: undefined }} />
+          </RegistryContext.Provider>,
+        );
+      });
+      // Simulate A disconnecting while All environments (selectedIds=null) is active
+      mocks.environments = [
+        { environmentId: rcEnvA, label: "Machine A", connection: { phase: "disconnected" } },
+        { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
+      ];
+      mocks.settingsFilter = {
+        ...mocks.settingsFilter,
+        availableTargets: [{ environmentId: rcEnvB }],
+        selectedTargets: [{ environmentId: rcEnvB }],
+      };
+      await act(async () => {
+        root.render(
+          <RegistryContext.Provider value={realRoute.registry}>
+            <SettingsSkillsRouteScreen route={{ params: undefined }} />
+          </RegistryContext.Provider>,
+        );
+      });
+      expect(setContextSpy).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+      mocks.environments = [];
+    }
+  });
+
+  it("Round C P1-2: route prevent-remove guards warm link RESET and Android tab reset with Keep editing and Discard", async () => {
+    const stub = makeStubAdapter({ ...skillsManagerFixture.creationOptions, tab: "library" });
+    mocks.createSkillsManager.mockReset().mockReturnValue(stub.adapter);
+    mocks.alert.mockReset();
+    mocks.dispatch.mockReset();
+    mocks.preventRemove = { enabled: false, callback: null };
+    mocks.settingsFilter = {
+      availableTargets: [{ environmentId: rcEnvA }],
+      selectedTargets: [{ environmentId: rcEnvA }],
+      selectedIds: null,
+      selectedProjectKey: null,
+      selectedProjectMembers: [],
+    };
+    const registry = AtomRegistry.make();
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <RegistryContext.Provider value={registry}>
+            <SettingsSkillsRouteScreen route={{ params: { requestedTab: "library" } }} />
+          </RegistryContext.Provider>,
+        );
+      });
+      expect(mocks.preventRemove.enabled).toBe(false);
+      const filterInput = container.querySelector<HTMLInputElement>(
+        'input[aria-label="Filter by package ID"]',
+      )!;
+      typeValue(filterInput, "draft-package");
+      expect(mocks.preventRemove.enabled).toBe(true);
+      expect(mocks.settingsGuardBack).toBe(true);
+
+      // Warm deep link RESET removing dirty SettingsSkills route
+      const warmLinkAction = settingsLinkAction(
+        { routes: [{ name: "SettingsLibrary", params: { tab: "connect", scope: "private" } }] },
+        {
+          key: "qa-root",
+          index: 2,
+          stale: false as const,
+          type: "stack",
+          routeNames: ["Home", "Settings", "SettingsSkills"],
+          routes: [
+            { key: "qa-home", name: "Home" },
+            { key: "qa-settings", name: "Settings" },
+            {
+              key: "qa-skills-with-draft",
+              name: "SettingsSkills",
+              params: { requestedTab: "library" },
+            },
+          ],
+        },
+      )!;
+      act(() => mocks.preventRemove.callback?.({ data: { action: warmLinkAction } }));
+      expect(mocks.alert).toHaveBeenCalledTimes(1);
+      expect(mocks.dispatch).not.toHaveBeenCalled();
+      // Keep editing cancels removal and preserves draft
+      const keepEditing = mocks.alert.mock.calls[0]![2][0].onPress as () => void;
+      act(() => keepEditing());
+      expect(filterInput.value).toBe("draft-package");
+      expect(mocks.dispatch).not.toHaveBeenCalled();
+
+      // Android workspace tab RESET removing dirty SettingsSkills route
+      const androidTabAction = {
+        type: "RESET",
+        payload: androidWorkspaceTabNavigationState(
+          {
+            key: "qa-root",
+            index: 2,
+            stale: false as const,
+            type: "stack",
+            routeNames: ["Home", "Settings", "SettingsSkills"],
+            routes: [
+              { key: "qa-home", name: "Home" },
+              { key: "qa-settings", name: "Settings" },
+              { key: "qa-skills-with-draft", name: "SettingsSkills" },
+            ],
+          },
+          "threads",
+          false,
+          true,
+        ),
+      };
+      act(() => mocks.preventRemove.callback?.({ data: { action: androidTabAction } }));
+      expect(mocks.alert).toHaveBeenCalledTimes(2);
+      const discard = mocks.alert.mock.calls[1]![2][1].onPress as () => void;
+      act(() => discard());
+      expect(mocks.dispatch).toHaveBeenCalledWith(androidTabAction);
+      expect(mocks.preventRemove.enabled).toBe(false);
+    } finally {
+      act(() => root.unmount());
+      registry.dispose();
+    }
+  });
+
+  it("Round C P1-3: pin close, swipe, and Android Back ask before losing typed pin text and clear on Add or Discard", async () => {
+    using screen = mountView(skillsManagerFixture.unlockedDriverPins);
+    typeValue(inputByLabel(screen, "Add skill pin")!, "draft-pin");
+    expect(screen.triggerBack()).toBe(true);
+    expect(screen.adapter.closeDetail).not.toHaveBeenCalled();
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+
+    // Keep editing preserves text
+    act(() => (mocks.alert.mock.calls[0]![2][0].onPress as () => void)());
+    expect(inputByLabel(screen, "Add skill pin")?.value).toBe("draft-pin");
+
+    // Successful Add clears pin draft so next Back closes immediately
+    await screen.press("Pin");
+    expect(screen.adapter.addPin).toHaveBeenCalledWith("draft-pin");
+    expect(inputByLabel(screen, "Add skill pin")?.value).toBe("");
+    expect(screen.triggerBack()).toBe(true);
+    expect(screen.adapter.closeDetail).toHaveBeenCalledTimes(1);
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+  });
+
+  it("Round C P1-4: Registered checkout preserves Local tools source input and Connect history preserves chosen destination on return", async () => {
+    // Local tools source input survives Registered checkout -> Close
+    const registered = skillsManagerFixture.registeredCheckoutTools;
+    const localTools = { ...registered, detail: null };
+    using localScreen = mountView(localTools);
+    const localInput = inputByLabel(localScreen, "Local tools source")!;
+    typeValue(localInput, "/checkout-a/draft-package");
+    await localScreen.press("Registered checkout");
+    act(() => localScreen.publish(registered));
+    await localScreen.press("Close Registered checkout");
+    act(() => localScreen.publish(localTools));
+    expect(inputByLabel(localScreen, "Local tools source")?.value).toBe(
+      "/checkout-a/draft-package",
+    );
+
+    // Connect history chosen destination survives Pull review -> Dismiss
+    const packageFixture = skillsManagerFixture.packageHistoryMore;
+    const emptyHistory = packageFixture.detail;
+    const reviewFixture = skillsManagerFixture.pull.detail;
+    const sourceAction = skillsManagerFixture.coalesced.rows[0]?.connectActions[0];
+    if (emptyHistory?.kind !== "package" || reviewFixture?.kind !== "pull" || !sourceAction) {
+      throw new Error("Missing package fixtures");
+    }
+    const head = reviewFixture.review.summary;
+    const older = {
+      ...head,
+      version: "older",
+      revisionId: `sha256:${"f".repeat(64)}` as typeof head.revisionId,
+    };
+    const revisions = [head, older];
+    const defaultDest = packageFixture.target.environmentId;
+    const alternateDest = EnvironmentId.make("rc-other-destination");
+    const historyFixture: SkillsManagerSnapshot = {
+      ...packageFixture,
+      detail: {
+        ...emptyHistory,
+        revisions,
+        remoteActions: revisions.map(({ revisionId }) => ({
+          ...sourceAction,
+          ref: { ...sourceAction.ref, revisionId },
+          pull: [
+            {
+              environmentId: defaultDest,
+              label: "RC default",
+              capability: { enabled: true as const, reason: null },
+            },
+            {
+              environmentId: alternateDest,
+              label: "RC chosen",
+              capability: { enabled: true as const, reason: null },
+            },
+          ],
+        })),
+      },
+    };
+    using connectScreen = mountView(historyFixture);
+    await connectScreen.press("RC chosen");
+    expect(connectScreen.button("RC chosen")?.getAttribute("aria-selected")).toBe("true");
+    const pullButtons = [
+      ...connectScreen.container.querySelectorAll<HTMLButtonElement>('button[aria-label="Pull"]'),
+    ];
+    await act(async () => pullButtons.at(-1)!.click());
+    expect(connectScreen.adapter.previewPull).toHaveBeenLastCalledWith(
+      expect.objectContaining({ revisionId: older.revisionId }),
+      alternateDest,
+    );
+    act(() =>
+      connectScreen.publish({
+        ...skillsManagerFixture.pull,
+        toolsTarget: packageFixture.toolsTarget,
+      }),
+    );
+    await connectScreen.press("Dismiss");
+    expect(connectScreen.adapter.closeDetail).toHaveBeenCalledTimes(1);
+    act(() => connectScreen.publish(historyFixture));
+    expect(connectScreen.button("RC chosen")?.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("Round C P2-2: target change on background transition withdraws demand before setContext and starts zero requests on B", async () => {
+    using real = makeRealAdapter();
+    mocks.createSkillsManager.mockReset().mockReturnValue(real.adapter);
+    mocks.appActive = mocks.focused = true;
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    function Host({ environmentId }: { readonly environmentId: EnvironmentId }) {
+      useSkillsManager({ context: rcContext(environmentId) });
+      return null;
+    }
+    const renderEnv = async (environmentId: EnvironmentId) => {
+      await act(async () =>
+        root.render(
+          <RegistryContext.Provider value={real.registry}>
+            <Host environmentId={environmentId} />
+          </RegistryContext.Provider>,
+        ),
+      );
+    };
+    try {
+      await renderEnv(rcEnvA);
+      expect(real.calls.some(({ request }) => request.environmentId === rcEnvA)).toBe(true);
+      mocks.appActive = false;
+      await renderEnv(rcEnvB);
+      expect(real.adapter.getSnapshot().suspended).toBe(true);
+      expect(real.calls.filter(({ request }) => request.environmentId === rcEnvB)).toEqual([]);
+    } finally {
+      act(() => root.unmount());
+      mocks.appActive = true;
+    }
+  });
+
+  it("Round C P2-3: SkillsLocalPackageTools passes enabled=false to legacy tools when suspended even while connected", () => {
+    const checkout = skillsManagerFixture.registeredCheckoutTools;
+    const fixture = { ...checkout, detail: null };
+    mocks.environments = [
+      {
+        environmentId: fixture.target.environmentId,
+        label: fixture.target.environmentLabel,
+        connection: { phase: "connected" },
+      },
+    ];
+    try {
+      using screen = mountView(fixture);
+      const projectTools = screen.container.querySelector('[data-package-tool="project-library"]');
+      const checkoutTools = screen.container.querySelector('[data-package-tool="checkout-pin"]');
+      expect(projectTools?.getAttribute("data-enabled")).toBe("true");
+      expect(checkoutTools?.getAttribute("data-enabled")).toBe("true");
+      act(() => screen.publish({ ...fixture, suspended: true }));
+      expect(projectTools?.getAttribute("data-enabled")).toBe("false");
+      expect(checkoutTools?.getAttribute("data-enabled")).toBe("false");
+    } finally {
+      mocks.environments = [];
+    }
+  });
+
+  it("Round C P2-4: Create keeps captured path on drift, freezes implicit folder & pin while suspended, and submits pin intent unchanged", async () => {
+    // 1) Path stays on captured machine A during retarget to B
+    using real = makeRealAdapter();
+    using screen = mountView(real.adapter.getSnapshot(), undefined, real.adapter);
+    await act(async () => real.adapter.setVisible(true));
+    await screen.press("New skill");
+    typeValue(inputByLabel(screen, "Skill name")!, "machine-bound");
+    const sheet = screen.container.querySelector('[data-sheet="true"][aria-label="New skill"]')!;
+    expect(sheet.textContent).toMatch(/\/checkout-a\/.*\/machine-bound\/SKILL\.md/);
+    await act(async () => real.adapter.setContext(rcContext(rcEnvB)));
+    expect(sheet.textContent).toContain("Machine A · Project A");
+    expect(sheet.textContent).not.toMatch(/\/checkout-b\/.*\/machine-bound\/SKILL\.md/);
+
+    // 2) Implicit Project folder & checked Pin survive suspension without flipping
+    using real2 = makeRealAdapter();
+    using screen2 = mountView(real2.adapter.getSnapshot(), undefined, real2.adapter);
+    await act(async () => real2.adapter.setVisible(true));
+    await screen2.press("New skill");
+    typeValue(inputByLabel(screen2, "Skill name")!, "freeze-skill");
+    expect(screen2.button("Project folder")?.getAttribute("aria-selected")).toBe("true");
+    await screen2.press("Pin after creating");
+    expect(screen2.button("Pin after creating")?.getAttribute("aria-checked")).toBe("true");
+    await act(async () => real2.adapter.setSuspended(true));
+    expect(screen2.button("Project folder")?.getAttribute("aria-selected")).toBe("true");
+    expect(screen2.button("Pin after creating")?.getAttribute("aria-checked")).toBe("true");
+
+    // 3) Disabled pin capability preserves user pin intent on submit
+    const fixture = skillsManagerFixture.creationOptions;
+    using screen3 = mountView(fixture);
+    await screen3.press("New skill");
+    typeValue(inputByLabel(screen3, "Skill name")!, "requested-pin");
+    await screen3.press("Pin after creating");
+    act(() =>
+      screen3.publish({
+        ...fixture,
+        creatableInstances: fixture.creatableInstances.map((instance) => ({
+          ...instance,
+          pinAfterCreate: { enabled: false, reason: "policy-locked" },
+        })),
+      }),
+    );
+    await screen3.press("Create skill");
+    expect(screen3.adapter.createSkill).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "requested-pin" }),
+      true,
+      fixture.target.id,
+    );
+  });
+
+  it("Round C P2-8: Inventory source shows per-provider instance statuses and truncated notice", () => {
+    const fixture = skillsManagerFixture.savedWorktree;
+    using screen = mountView({
+      ...fixture,
+      sourceProgress: {
+        ...fixture.sourceProgress,
+        inventory: {
+          mode: "skills",
+          reason: "partial-pending",
+          inventory: {
+            checkout: "worktree",
+            coverage: "partial-pending",
+            instancesTruncated: true,
+            instances: [
+              {
+                instanceId: ProviderInstanceId.make("rc-unsupported-harness"),
+                driver: ProviderDriverKind.make("codex"),
+                status: "unavailable",
+              },
+            ],
+          },
+        },
+      },
+    });
+    expect(screen.container.textContent).toContain("rc-unsupported-harness");
+    expect(screen.container.textContent).toContain("Unavailable");
+    expect(screen.container.textContent).toContain("More provider instances");
+  });
+
+  it("Round C P2-10: disabled Add skill pin carries accessibility hint, radios set aria-checked, and pending submit explains disabled radios", async () => {
+    using locked = mountView(skillsManagerFixture.lockedProjectReset);
+    expect(inputByLabel(locked, "Add skill pin")?.disabled).toBe(true);
+    expect(inputByLabel(locked, "Add skill pin")?.getAttribute("aria-description") ?? "").toContain(
+      "Managed policy locks",
+    );
+
+    using create = mountView(skillsManagerFixture.creationOptions);
+    await create.press("New skill");
+    const option = create.button("Project folder")!;
+    expect(option.getAttribute("role")).toBe("radio");
+    expect(option.getAttribute("aria-checked")).toBe("true");
+
+    typeValue(inputByLabel(create, "Skill name")!, "pending-radio");
+    const pending =
+      Promise.withResolvers<Awaited<ReturnType<SkillsManagerAdapter["createSkill"]>>>();
+    create.adapter.createSkill.mockReturnValueOnce(pending.promise);
+    await create.press("Create skill");
+    expect(create.button("Project folder")?.disabled).toBe(true);
+    expect(create.button("Project folder")?.getAttribute("aria-description")).toContain(
+      "Creating skill",
+    );
+    await act(async () =>
+      pending.resolve({
+        ok: true,
+        value: { name: "pending-radio", discovered: false, pinned: false },
+      }),
+    );
+  });
+
+  it("Round C P3-1: older Connect summary badges and pending named Team space use localized labels without raw scope IDs", () => {
+    const coalesced = skillsManagerFixture.coalesced;
+    const row = coalesced.rows.find((item) => item.chips.length > 0)!;
+    const olderRow = {
+      ...row,
+      badges: ["unknown", "incomplete"],
+      chips: row.chips.map((chip) => ({ ...chip, summaryStatus: "unknown" as const })),
+    };
+    using screen = mountView({ ...coalesced, rows: [olderRow] });
+    const rowText =
+      screen.container.querySelector('[data-testid="legend-list-item"]')?.textContent ?? "";
+    expect(rowText).not.toContain("Owner · unknown");
+    expect(rowText).not.toContain("Member · unknown");
+    expect(rowText).not.toContain("incomplete");
+
+    const pkg = skillsManagerFixture.package;
+    const target = pkg.toolsTarget;
+    if (target?.kind !== "connect" || pkg.detail?.kind !== "package") {
+      throw new Error("Missing connect tools target");
+    }
+    const namedTarget = { ...target, scope: rcTeam };
+    using pkgScreen = mountView({
+      ...pkg,
+      teams: [],
+      toolsTarget: namedTarget,
+      detail: { ...pkg.detail, target: namedTarget },
+    });
+    expect(pkgScreen.container.textContent).not.toContain("team:00000000");
+    expect(pkgScreen.container.textContent).toContain("Team space");
+  });
+
+  it("Round C P2-5/P2-6/P2-7: neutral Write lock label, accurate Apply/Clear filter, row Package tools, and capability-only Retry teams", async () => {
+    // P2-5: Current checkout renders neutral Write lock, never invents Generate lock
+    const checkout = skillsManagerFixture.registeredCheckoutTools;
+    if (checkout.detail?.kind !== "checkout" || !checkout.detail.pin) {
+      throw new Error("Missing checkout fixture");
+    }
+    using checkoutScreen = mountView({
+      ...checkout,
+      detail: { ...checkout.detail, pin: { ...checkout.detail.pin, status: "valid" } },
+      controls: { ...checkout.controls, writeLock: { enabled: false, reason: "lock-current" } },
+    });
+    expect(checkoutScreen.container.textContent).toContain("Lock is current.");
+    expect(checkoutScreen.button("Generate lock")).toBeUndefined();
+    expect(checkoutScreen.button("Write lock")?.disabled).toBe(true);
+
+    // P2-6: Exact filter labels Apply filter when typed text differs and Clear filter clears
+    const libFixture = {
+      ...skillsManagerFixture.creationOptions,
+      tab: "library" as const,
+      localPackageFilter: LibraryPackageId.make("old-package"),
+    };
+    using filterScreen = mountView(libFixture);
+    expect(filterScreen.button("Clear filter")).toBeDefined();
+    typeValue(inputByLabel(filterScreen, "Filter by package ID")!, "new-package");
+    expect(filterScreen.button("Apply filter")).toBeDefined();
+    await filterScreen.press("Clear filter");
+    expect(filterScreen.adapter.setLocalPackageFilter).toHaveBeenCalledExactlyOnceWith(null);
+
+    // P2-7: Row with published tools capability exposes Package tools, and Retry teams uses capability alone
+    const baseRow = skillsManagerFixture.savedWorktree.rows[0]!;
+    using toolsRowScreen = mountView({
+      ...skillsManagerFixture.savedWorktree,
+      rows: [{ ...baseRow, tools: { enabled: true as const, reason: null } }],
+      teamsStatus: "error",
+      controls: {
+        ...skillsManagerFixture.savedWorktree.controls,
+        retryTeams: { enabled: false, reason: "not-applicable" },
+      },
+    });
+    const rowButtons = [
+      ...toolsRowScreen.container.querySelectorAll<HTMLButtonElement>(
+        '[data-testid="legend-list-item"] button',
+      ),
+    ];
+    expect(rowButtons.some((b) => /package tools/i.test(b.textContent ?? ""))).toBe(true);
+    expect(toolsRowScreen.button("Retry teams")).toBeUndefined();
+  });
+
+  it("Round C P3-2: 1,000-row list passes exact model rows, row.id keyExtractor, and ScreenScrollView without cloning", () => {
+    const templateRow = skillsManagerFixture.savedWorktree.rows[0]!;
+    const rows = Array.from({ length: 1000 }, (_, index) => ({
+      ...templateRow,
+      id: `row-${index}`,
+      name: `Skill ${index}`,
+    }));
+    using _screen = mountView({ ...skillsManagerFixture.savedWorktree, rows });
+    expect(mocks.lastLegendListData).toBe(rows);
+    expect(mocks.lastLegendListData).toHaveLength(1000);
+    expect(mocks.lastLegendListKeyExtractor?.(rows[0], 0)).toBe("row-0");
+    expect(mocks.lastLegendListKeyExtractor?.(rows[999], 999)).toBe("row-999");
+    expect(mocks.lastLegendListScrollComponent).toBe(ScreenScrollView);
   });
 });

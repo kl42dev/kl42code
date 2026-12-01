@@ -1,18 +1,18 @@
 import type {
   SkillsDetail,
-  SkillsDraftTarget,
   SkillsManagerAdapter,
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useState } from "react";
-import { Alert, View } from "react-native";
+import { useState, useSyncExternalStore } from "react";
+import { View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
-import type { SkillsDetailLeaveGuard } from "./skillsDetailTypes";
+import type { SkillsDraftStore } from "./skillsDrafts";
+import { confirmSkillsDiscard } from "./skillsLeaveGuard";
 import {
   badgeLabel,
   copyIdentitySummary,
@@ -27,72 +27,47 @@ import { formatSkillsError } from "./skillsReasonLabels";
 
 export function SkillsInventoryDetail(props: {
   readonly adapter: SkillsManagerAdapter;
+  readonly drafts: SkillsDraftStore;
   readonly snapshot: SkillsManagerSnapshot;
   readonly detail: Extract<SkillsDetail, { readonly kind: "inventory" }>;
-  readonly identity: string;
-  readonly onLeaveGuardChange: (guard: SkillsDetailLeaveGuard | null) => void;
-  readonly onCloseAfterDiscard: () => void;
 }) {
-  const { adapter, snapshot, detail, identity, onLeaveGuardChange, onCloseAfterDiscard } = props;
+  const { adapter, drafts, snapshot, detail } = props;
   const gt = useGT();
-  const [editing, setEditing] = useState(false);
-  const [baseContent, setBaseContent] = useState(detail.content ?? "");
-  const [draft, setDraft] = useState(detail.content ?? "");
-  const [draftTarget, setDraftTarget] = useState<SkillsDraftTarget | null>(null);
+  const draftState = useSyncExternalStore(drafts.subscribe, drafts.getSnapshot, drafts.getSnapshot);
   const [submitting, setSubmitting] = useState<"save" | "delete" | "reread" | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const saveCap = snapshot.controls.saveFile;
-  const deleteCap = snapshot.controls.deleteFile;
-  const rereadCap = detail.reread ?? snapshot.controls.rereadFile;
-  const statusBanner = detailStatusBannerText(snapshot.detailStatus, detail.saveError, gt);
-  const targetDrifted = editing && draftTarget !== null && draftTarget.id !== snapshot.target.id;
+  const fileDraft = draftState.file?.copyId === detail.copyIdentity.copyId ? draftState.file : null;
+  const editing = fileDraft !== null;
+  const draft = fileDraft?.text ?? detail.content ?? "";
+  const baseContent = fileDraft?.baseContent ?? detail.content ?? "";
+  const draftTarget = fileDraft?.target ?? null;
+
   const diskDiffersFromBase =
     editing &&
     detail.content !== null &&
     detail.content !== baseContent &&
     detail.content !== draft;
 
-  const clearEditState = () => {
-    setEditing(false);
-    setDraft(detail.content ?? "");
-    setDraftTarget(null);
-    onLeaveGuardChange(null);
-  };
-
-  const updateEditGuard = (nextEditing: boolean, nextDraft: string, nextBase: string) => {
-    if (!nextEditing || nextDraft === nextBase) {
-      onLeaveGuardChange(null);
-      return;
-    }
-    onLeaveGuardChange({
-      kind: "dirty",
-      identity,
-      title: gt("Discard unsaved changes?"),
-      message: gt("Your edits to this skill have not been saved."),
-      onDiscard: () => {
-        clearEditState();
-        onCloseAfterDiscard();
-      },
-    });
-  };
+  const saveCap = snapshot.controls.saveFile;
+  const deleteCap = snapshot.controls.deleteFile;
+  const rereadCap = detail.reread ?? snapshot.controls.rereadFile;
+  const statusBanner = detailStatusBannerText(snapshot.detailStatus, detail.saveError, gt);
+  const targetDrifted = editing && draftTarget !== null && draftTarget.id !== snapshot.target.id;
 
   const handleSave = async () => {
     setError(null);
     setSubmitting("save");
-    onLeaveGuardChange({ kind: "in-flight" });
+    drafts.beginSubmit();
     const res = await adapter.saveFile(draft, draftTarget?.id ?? snapshot.target.id);
+    drafts.endSubmit();
     setSubmitting(null);
     if (!res.ok) {
-      updateEditGuard(true, draft, baseContent);
       setError(formatSkillsError(res.error, gt));
       return;
     }
-    setEditing(false);
-    setBaseContent(draft);
-    setDraftTarget(null);
-    onLeaveGuardChange(null);
+    drafts.clearFileDraft();
   };
 
   const handleReread = async () => {
@@ -105,25 +80,24 @@ export function SkillsInventoryDetail(props: {
 
   const handleCancelEdit = () => {
     if (submitting !== null) return;
-    if (draft === baseContent) return clearEditState();
-    Alert.alert(
-      gt("Discard unsaved changes?"),
-      gt("Your edits to this skill have not been saved."),
-      [
-        { text: gt("Keep editing"), style: "cancel" },
-        { text: gt("Discard"), style: "destructive", onPress: clearEditState },
-      ],
-    );
+    if (draft === baseContent) return drafts.clearFileDraft();
+    confirmSkillsDiscard(drafts, {
+      title: gt("Discard unsaved changes?"),
+      message: gt("Your edits to this skill have not been saved."),
+      keepLabel: gt("Keep editing"),
+      discardLabel: gt("Discard"),
+      onDiscard: () => drafts.clearFileDraft(),
+    });
   };
 
   const handleDelete = async () => {
     setError(null);
     setSubmitting("delete");
-    onLeaveGuardChange({ kind: "in-flight" });
+    drafts.beginSubmit();
     const res = await adapter.deleteFile();
+    drafts.endSubmit();
     setSubmitting(null);
     setConfirmDelete(false);
-    onLeaveGuardChange(null);
     if (!res.ok) setError(formatSkillsError(res.error, gt));
   };
 
@@ -237,11 +211,7 @@ export function SkillsInventoryDetail(props: {
             multiline
             editable={submitting === null}
             value={draft}
-            onChangeText={(next) => {
-              if (!draftTarget) setDraftTarget(snapshot.target);
-              setDraft(next);
-              updateEditGuard(true, next, baseContent);
-            }}
+            onChangeText={(next) => drafts.setFileText(next)}
             autoCapitalize="none"
             autoCorrect={false}
             className="min-h-40 font-mono text-xs"
@@ -251,12 +221,7 @@ export function SkillsInventoryDetail(props: {
               size="compact"
               tone="secondary"
               label={gt("Use reloaded copy")}
-              onPress={() => {
-                const reloaded = detail.content ?? "";
-                setBaseContent(reloaded);
-                setDraft(reloaded);
-                onLeaveGuardChange(null);
-              }}
+              onPress={() => drafts.adoptReloadedFile(detail.content ?? "")}
             />
           ) : null}
           <View className="flex-row flex-wrap gap-2">
@@ -326,14 +291,15 @@ export function SkillsInventoryDetail(props: {
               <SkillsActionButton
                 capability={saveCap}
                 label={gt("Edit")}
-                onPress={() => {
-                  const current = detail.content ?? "";
-                  setBaseContent(current);
-                  setDraft(current);
-                  setDraftTarget(snapshot.target);
-                  setEditing(true);
-                  onLeaveGuardChange(null);
-                }}
+                onPress={() =>
+                  drafts.startFileEdit({
+                    target: snapshot.target,
+                    copyId: detail.copyIdentity.copyId,
+                    copyName: detail.copyIdentity.name,
+                    displayPath: detail.displayPath ?? null,
+                    baseContent: detail.content ?? "",
+                  })
+                }
               />
               <SkillsActionButton
                 capability={deleteCap}

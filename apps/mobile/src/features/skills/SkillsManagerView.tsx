@@ -19,8 +19,10 @@ import {
 } from "./SkillsActionsBar";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { SkillsCreateSheet } from "./SkillsCreateSheet";
+import { SkillsDetachedDrafts } from "./SkillsDetachedDrafts";
 import { SkillsDetailSheet } from "./SkillsDetailSheet";
 import { SkillsRowItem, SkillsSourceStrip } from "./SkillsResultsList";
+import { createSkillsDraftStore, type SkillsDraftStore } from "./skillsDrafts";
 import { emptyReasonLabel, tabLabel } from "./skillsLabels";
 import { unavailableReasonLabel } from "./skillsReasonLabels";
 import { fileReceiptMessage } from "./skillsReceiptLabels";
@@ -29,26 +31,40 @@ const rowKey = (row: SkillsManagerRow) => row.id;
 
 export interface SkillsManagerViewProps {
   readonly adapter: SkillsManagerAdapter;
+  readonly drafts?: SkillsDraftStore | undefined;
   readonly onOpenLabs?: (() => void) | undefined;
-  readonly onCreateSheetOpenChange?: ((open: boolean) => void) | undefined;
 }
 
 export function SkillsManagerView(props: SkillsManagerViewProps) {
-  const { adapter, onOpenLabs, onCreateSheetOpenChange } = props;
+  const { adapter, onOpenLabs } = props;
   const gt = useGT();
   const insets = useSafeAreaInsets();
+  const [fallbackDrafts] = useState(() => createSkillsDraftStore());
+  const drafts = props.drafts ?? fallbackDrafts;
   const snapshot = useSyncExternalStore(
     adapter.subscribe,
     adapter.getSnapshot,
     adapter.getSnapshot,
   );
-  const [createOpen, setCreateOpen] = useState(false);
-  const [packageFilterInput, setPackageFilterInput] = useState<string | null>(null);
-  const packageFilterDraft = packageFilterInput ?? snapshot.localPackageFilter ?? "";
+  const draftState = useSyncExternalStore(drafts.subscribe, drafts.getSnapshot, drafts.getSnapshot);
 
-  const updateCreateOpen = (open: boolean) => {
-    setCreateOpen(open);
-    onCreateSheetOpenChange?.(open);
+  const packageFilterDraft = draftState.packageFilter ?? snapshot.localPackageFilter ?? "";
+  const trimmedFilter = packageFilterDraft.trim();
+  const appliedFilter = snapshot.localPackageFilter ?? "";
+  const filterDiffers = trimmedFilter !== appliedFilter;
+
+  const openCreate = () => {
+    const first =
+      snapshot.creatableInstances.find((item) => item.create.enabled) ??
+      snapshot.creatableInstances[0] ??
+      null;
+    const defaultScope = first?.locations.project.create.enabled ? "project" : "user";
+    drafts.openCreate({
+      target: snapshot.target,
+      instanceId: first?.instanceId,
+      scope: first ? defaultScope : null,
+      locations: first?.locations ?? null,
+    });
   };
 
   const availableTabs = snapshot.tabs.filter((tab) => tab.available);
@@ -120,6 +136,8 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
           </Text>
         </View>
       ) : null}
+
+      <SkillsDetachedDrafts drafts={drafts} snapshot={snapshot} />
 
       <View className="gap-1">
         <View accessibilityRole="tablist" className="flex-row flex-wrap gap-2">
@@ -229,7 +247,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         </View>
 
         {showPackageFilter ? (
-          <View className="flex-row items-start gap-2">
+          <View className="flex-row flex-wrap items-start gap-2">
             <AppTextInput
               accessibilityLabel={gt("Filter by package ID")}
               accessibilityHint={
@@ -238,41 +256,50 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
               placeholder={gt("Exact package ID")}
               editable={filterCap.enabled}
               value={packageFilterDraft}
-              onChangeText={setPackageFilterInput}
+              onChangeText={(text) => drafts.setPackageFilterDraft(text)}
               autoCapitalize="none"
               autoCorrect={false}
               className="min-w-0 flex-1"
             />
-            <SkillsActionButton
-              capability={filterCap}
-              label={snapshot.localPackageFilter ? gt("Reset filter") : gt("Filter")}
-              onPress={() => {
-                const trimmed = packageFilterDraft.trim();
-                setPackageFilterInput(null);
-                if (
-                  snapshot.localPackageFilter &&
-                  (!trimmed || trimmed === snapshot.localPackageFilter)
-                ) {
+            {filterDiffers && trimmedFilter.length > 0 ? (
+              <SkillsActionButton
+                capability={filterCap}
+                label={gt("Apply filter")}
+                onPress={() => {
+                  drafts.clearPackageFilterDraft();
+                  adapter.setLocalPackageFilter(trimmedFilter as LibraryPackageId);
+                }}
+              />
+            ) : null}
+            {snapshot.localPackageFilter !== null ? (
+              <SkillsActionButton
+                capability={filterCap}
+                tone="text"
+                label={gt("Clear filter")}
+                onPress={() => {
+                  drafts.clearPackageFilterDraft();
                   adapter.setLocalPackageFilter(null);
-                } else {
-                  adapter.setLocalPackageFilter(trimmed ? (trimmed as LibraryPackageId) : null);
-                }
-              }}
-            />
+                }}
+              />
+            ) : !filterDiffers ? (
+              <SkillsActionButton
+                capability={filterCap}
+                label={gt("Apply filter")}
+                onPress={() => {
+                  drafts.clearPackageFilterDraft();
+                  adapter.setLocalPackageFilter(
+                    trimmedFilter ? (trimmedFilter as LibraryPackageId) : null,
+                  );
+                }}
+              />
+            ) : null}
           </View>
         ) : null}
       </View>
 
-      <SkillsActionsBar
-        adapter={adapter}
-        snapshot={snapshot}
-        onOpenCreate={() => updateCreateOpen(true)}
-      />
-
+      <SkillsActionsBar adapter={adapter} snapshot={snapshot} onOpenCreate={openCreate} />
       <SkillsGroupPickerSection adapter={adapter} snapshot={snapshot} />
-
       <SkillsTeamSelectorSection adapter={adapter} snapshot={snapshot} />
-
       <SkillsSourceStrip adapter={adapter} snapshot={snapshot} />
 
       {showWindowBanner ? (
@@ -318,13 +345,14 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         renderItem={renderItem}
       />
 
-      <SkillsDetailSheet adapter={adapter} snapshot={snapshot} onOpenLabs={onOpenLabs} />
-      {createOpen ? (
-        <SkillsCreateSheet
-          adapter={adapter}
-          snapshot={snapshot}
-          onClose={() => updateCreateOpen(false)}
-        />
+      <SkillsDetailSheet
+        adapter={adapter}
+        drafts={drafts}
+        snapshot={snapshot}
+        onOpenLabs={onOpenLabs}
+      />
+      {draftState.create.open ? (
+        <SkillsCreateSheet adapter={adapter} drafts={drafts} snapshot={snapshot} />
       ) : null}
     </View>
   );

@@ -1,13 +1,12 @@
 import {
   skillCreationPath,
-  type SkillsDraftTarget,
   type SkillsManagerAdapter,
   type SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
-import type { ActivePromptSkillScope, ProviderInstanceId } from "@t3tools/contracts";
+import type { ActivePromptSkillScope } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
-import { useEffect, useRef, useState } from "react";
-import { Alert, ScrollView, View } from "react-native";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -20,6 +19,8 @@ import {
   SkillsCapabilitySwitch,
   SkillsRadioPill,
 } from "./SkillsControlPrimitives";
+import { isCreateDraftDirty, type SkillsDraftStore } from "./skillsDrafts";
+import { confirmSkillsDiscard } from "./skillsLeaveGuard";
 import {
   creationPathPrecisionLabel,
   formatSkillsError,
@@ -28,66 +29,76 @@ import {
 
 export function SkillsCreateSheet(props: {
   readonly adapter: SkillsManagerAdapter;
+  readonly drafts: SkillsDraftStore;
   readonly snapshot: SkillsManagerSnapshot;
-  readonly onClose: () => void;
 }) {
-  const { adapter, snapshot, onClose } = props;
+  const { adapter, drafts, snapshot } = props;
   const gt = useGT();
   const insets = useSafeAreaInsets();
-  const instances = snapshot.creatableInstances;
-  const defaultInstance =
-    instances.find((item) => item.create.enabled)?.instanceId ?? instances[0]?.instanceId;
-  const [chosenInstanceId, setChosenInstanceId] = useState<ProviderInstanceId | undefined>(
-    defaultInstance,
-  );
-  const activeInstance =
-    instances.find((item) => item.instanceId === chosenInstanceId) ?? instances[0] ?? null;
-  const [chosenScope, setChosenScope] = useState<ActivePromptSkillScope | null>(null);
-  const scope: ActivePromptSkillScope =
-    chosenScope ?? (activeInstance?.locations.project.create.enabled ? "project" : "user");
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [body, setBody] = useState("");
-  const [pinOnCreate, setPinOnCreate] = useState(false);
-  const [draftTarget, setDraftTarget] = useState<SkillsDraftTarget | null>(null);
+  const draft = useSyncExternalStore(
+    drafts.subscribe,
+    drafts.getSnapshot,
+    drafts.getSnapshot,
+  ).create;
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [resultMessage, setResultMessage] = useState<string | null>(null);
-  const [draftVersion, setDraftVersion] = useState(0);
 
-  const hasUnsavedInput =
-    resultMessage === null &&
-    (name.trim().length > 0 || description.trim().length > 0 || body.trim().length > 0);
-  const displayTarget = draftTarget ?? snapshot.target;
-  const targetDrifted = draftTarget !== null && draftTarget.id !== snapshot.target.id;
-  const selectedLocation = activeInstance ? activeInstance.locations[scope] : null;
+  const instances = snapshot.creatableInstances;
+  const activeInstance =
+    instances.find((item) => item.instanceId === draft.instanceId) ?? instances[0] ?? null;
+  const scope: ActivePromptSkillScope =
+    draft.scope ?? (activeInstance?.locations.project.create.enabled ? "project" : "user");
+  const hasUnsavedInput = isCreateDraftDirty(draft);
+  const displayTarget = draft.target ?? snapshot.target;
+  const targetDrifted = draft.target !== null && draft.target.id !== snapshot.target.id;
+
+  const capturedLocation =
+    draft.capturedLocations &&
+    (activeInstance === null || activeInstance.instanceId === draft.capturedInstanceId)
+      ? draft.capturedLocations[scope]
+      : null;
+  const selectedLocation = targetDrifted
+    ? capturedLocation
+    : (activeInstance?.locations[scope] ?? null);
   const submitCapability =
-    selectedLocation?.create ?? activeInstance?.create ?? snapshot.controls.createSkill;
-  const previewPath =
-    activeInstance && selectedLocation
-      ? ((name.trim()
-          ? adapter.createFilePath(activeInstance.instanceId, scope, name.trim())
-          : null) ?? skillCreationPath(selectedLocation, name.trim() || "my-skill"))
+    activeInstance?.locations[scope].create ??
+    activeInstance?.create ??
+    snapshot.controls.createSkill;
+
+  const trimmedName = draft.name.trim();
+  const previewPath = targetDrifted
+    ? capturedLocation
+      ? skillCreationPath(capturedLocation, trimmedName || "my-skill")
+      : null
+    : activeInstance && selectedLocation
+      ? ((trimmedName
+          ? adapter.createFilePath(activeInstance.instanceId, scope, trimmedName)
+          : null) ?? skillCreationPath(selectedLocation, trimmedName || "my-skill"))
       : null;
 
-  const draftVersionRef = useRef(draftVersion);
+  const draftVersionRef = useRef(draft.version);
   const submittingRef = useRef(submitting);
-  const confirmPendingRef = useRef(false);
   const handlingTickRef = useRef(false);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest create draft version and submit state for Alert callbacks
   useEffect(() => {
-    draftVersionRef.current = draftVersion;
+    draftVersionRef.current = draft.version;
     submittingRef.current = submitting;
-  }, [draftVersion, submitting]);
+  }, [draft.version, submitting]);
 
-  const onDraftChange = (setter: (value: string) => void) => (next: string) => {
-    if (!draftTarget) setDraftTarget(snapshot.target);
-    setter(next);
-  };
+  const onClose = () => drafts.closeCreate();
+
+  const onFieldChange = (field: "name" | "description" | "body") => (next: string) =>
+    drafts.setCreateField(
+      field,
+      next,
+      snapshot.target,
+      activeInstance?.instanceId,
+      activeInstance?.locations ?? null,
+    );
 
   const requestClose = () => {
-    if (handlingTickRef.current || confirmPendingRef.current || submitting) return;
+    if (handlingTickRef.current || submitting) return;
     if (!hasUnsavedInput) {
       handlingTickRef.current = true;
       queueMicrotask(() => {
@@ -96,27 +107,16 @@ export function SkillsCreateSheet(props: {
       onClose();
       return;
     }
-    const askedVersion = draftVersion;
-    const clearPending = () => {
-      confirmPendingRef.current = false;
-    };
-    confirmPendingRef.current = true;
-    Alert.alert(
-      gt("Discard new skill?"),
-      gt("Your unsaved text will be lost."),
-      [
-        { text: gt("Keep editing"), style: "cancel", onPress: clearPending },
-        {
-          text: gt("Discard"),
-          style: "destructive",
-          onPress: () => {
-            clearPending();
-            if (!submittingRef.current && draftVersionRef.current === askedVersion) onClose();
-          },
-        },
-      ],
-      { cancelable: true, onDismiss: clearPending },
-    );
+    const askedVersion = draft.version;
+    confirmSkillsDiscard(drafts, {
+      title: gt("Discard new skill?"),
+      message: gt("Your unsaved text will be lost."),
+      keepLabel: gt("Keep editing"),
+      discardLabel: gt("Discard"),
+      onDiscard: () => {
+        if (!submittingRef.current && draftVersionRef.current === askedVersion) onClose();
+      },
+    });
   };
 
   useHardwareBack(true, () => {
@@ -125,42 +125,44 @@ export function SkillsCreateSheet(props: {
   });
 
   const resetForAnother = () => {
-    setName("");
-    setDescription("");
-    setBody("");
-    setPinOnCreate(false);
-    setDraftTarget(null);
     setError(null);
-    setResultMessage(null);
-    setDraftVersion((v) => v + 1);
+    const first = instances.find((item) => item.create.enabled) ?? instances[0] ?? null;
+    drafts.resetCreateForAnother({
+      target: snapshot.target,
+      instanceId: first?.instanceId,
+      scope: first ? (first.locations.project.create.enabled ? "project" : "user") : null,
+      locations: first?.locations ?? null,
+    });
   };
 
   const handleSubmit = async () => {
     if (!activeInstance || submitting) return;
-    if (!name.trim()) {
+    if (!trimmedName) {
       setError(gt("Enter a skill name first."));
       return;
     }
     setError(null);
     setSubmitting(true);
+    drafts.beginSubmit();
     const result = await adapter.createSkill(
       {
         instanceId: activeInstance.instanceId,
         scope,
-        name: name.trim(),
-        ...(description.trim() ? { description: description.trim() } : {}),
-        body,
+        name: trimmedName,
+        ...(draft.description.trim() ? { description: draft.description.trim() } : {}),
+        body: draft.body,
       },
-      activeInstance.pinAfterCreate.enabled && pinOnCreate,
-      draftTarget?.id ?? snapshot.target.id,
+      draft.pinOnCreate,
+      draft.target?.id ?? snapshot.target.id,
     );
+    drafts.endSubmit();
     setSubmitting(false);
     if (!result.ok) {
       setError(formatSkillsError(result.error, gt));
       return;
     }
     if (result.value.pinError) {
-      setResultMessage(
+      drafts.setCreateResult(
         gt("Created {name} on disk, but it was not pinned ({reason}).", {
           name: result.value.name,
           reason: formatSkillsError(result.value.pinError, gt),
@@ -169,7 +171,7 @@ export function SkillsCreateSheet(props: {
       return;
     }
     if (!result.value.discovered) {
-      setResultMessage(
+      drafts.setCreateResult(
         gt("Created {name}, but the provider does not list it yet. Refresh and pin it later.", {
           name: result.value.name,
         }),
@@ -178,6 +180,8 @@ export function SkillsCreateSheet(props: {
     }
     onClose();
   };
+
+  const pendingRadioReason = submitting ? gt("Creating skill…") : undefined;
 
   return (
     <Sheet
@@ -215,10 +219,10 @@ export function SkillsCreateSheet(props: {
             )}
           </Text>
         ) : null}
-        {resultMessage ? (
+        {draft.resultMessage ? (
           <View className="gap-3">
             <Text accessibilityLiveRegion="polite" className="text-sm text-foreground">
-              {resultMessage}
+              {draft.resultMessage}
             </Text>
             <View className="flex-row flex-wrap gap-2">
               <Button size="compact" tone="primary" label={gt("Done")} onPress={onClose} />
@@ -258,7 +262,14 @@ export function SkillsCreateSheet(props: {
                       selected={activeInstance?.instanceId === instance.instanceId}
                       capability={instance.create}
                       disabled={submitting}
-                      onPress={() => setChosenInstanceId(instance.instanceId)}
+                      pendingReason={pendingRadioReason}
+                      onPress={() =>
+                        drafts.setCreateInstance(
+                          instance.instanceId,
+                          instance.locations,
+                          targetDrifted,
+                        )
+                      }
                     />
                   ))}
                 </View>
@@ -283,7 +294,8 @@ export function SkillsCreateSheet(props: {
                       selected={scope === option}
                       capability={activeInstance.locations[option].create}
                       disabled={submitting}
-                      onPress={() => setChosenScope(option)}
+                      pendingReason={pendingRadioReason}
+                      onPress={() => drafts.setCreateScope(option)}
                     />
                   ))}
                 </View>
@@ -305,8 +317,8 @@ export function SkillsCreateSheet(props: {
               accessibilityLabel={gt("Skill name")}
               placeholder={gt("Skill name")}
               editable={!submitting}
-              value={name}
-              onChangeText={onDraftChange(setName)}
+              value={draft.name}
+              onChangeText={onFieldChange("name")}
               autoCapitalize="none"
               autoCorrect={false}
             />
@@ -314,24 +326,24 @@ export function SkillsCreateSheet(props: {
               accessibilityLabel={gt("Description (optional)")}
               placeholder={gt("Description (optional)")}
               editable={!submitting}
-              value={description}
-              onChangeText={onDraftChange(setDescription)}
+              value={draft.description}
+              onChangeText={onFieldChange("description")}
             />
             <AppTextInput
               accessibilityLabel={gt("Skill instructions")}
               placeholder={gt("Skill instructions")}
               multiline
               editable={!submitting}
-              value={body}
-              onChangeText={onDraftChange(setBody)}
+              value={draft.body}
+              onChangeText={onFieldChange("body")}
               className="min-h-32 font-mono text-xs"
             />
             {activeInstance ? (
               <SkillsCapabilitySwitch
                 capability={activeInstance.pinAfterCreate}
                 label={gt("Pin after creating")}
-                value={activeInstance.pinAfterCreate.enabled && pinOnCreate}
-                onValueChange={setPinOnCreate}
+                value={draft.pinOnCreate}
+                onValueChange={(next) => drafts.setCreatePin(next)}
               />
             ) : null}
             <View className="flex-row flex-wrap gap-2">

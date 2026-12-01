@@ -5,8 +5,8 @@ import type {
   SkillsPackageTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useEffect, useRef, useState } from "react";
-import { Alert, ScrollView, View } from "react-native";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -24,6 +24,8 @@ import { SkillsLocalPackageTools } from "./SkillsLocalPackageTools";
 import { SkillsPinsDetail } from "./SkillsPinsDetail";
 import { SkillsPublishReviewDetail, SkillsPullReviewDetail } from "./SkillsReviewDetail";
 import type { SkillsDetailLeaveGuard } from "./skillsDetailTypes";
+import type { SkillsDraftStore } from "./skillsDrafts";
+import { confirmSkillsDiscard, useDetailDraftGuard } from "./skillsLeaveGuard";
 import {
   detailOperationLabel,
   detailStatusBannerText,
@@ -59,16 +61,23 @@ function detailTitle(detail: SkillsDetail, gt: GtFn): string {
   }
 }
 
+function toolsParentKey(
+  toolsTarget: SkillsPackageTarget | null,
+  snapshot: SkillsManagerSnapshot,
+): string | null {
+  if (!toolsTarget) return null;
+  if (toolsTarget.kind === "local") {
+    return `tools:local:${snapshot.target.environmentId}:${snapshot.target.project?.projectId ?? "env"}`;
+  }
+  return `tools:connect:${toolsTarget.scope ?? "account"}:${toolsTarget.packageId ?? ""}`;
+}
+
 function detailIdentityKey(
   detail: SkillsDetail | null,
   toolsTarget: SkillsPackageTarget | null,
+  snapshot: SkillsManagerSnapshot,
 ): string | null {
-  if (detail === null) {
-    if (!toolsTarget) return null;
-    return toolsTarget.kind === "local"
-      ? `tools:local:${toolsTarget.ref?.revisionId ?? ""}`
-      : `tools:connect:${toolsTarget.scope ?? "account"}:${toolsTarget.packageId ?? ""}`;
-  }
+  if (detail === null) return toolsParentKey(toolsTarget, snapshot);
   switch (detail.kind) {
     case "inventory":
       return `inventory:${detail.copyIdentity.copyId}`;
@@ -83,7 +92,7 @@ function detailIdentityKey(
     case "checkout":
       return `checkout:${detail.registered ? "reg" : "wt"}:${detail.path}`;
     case "package":
-      return `package:${detail.target.kind}:${detail.target.kind === "connect" ? `${detail.target.scope ?? "account"}:${detail.target.packageId ?? ""}` : (detail.target.ref?.revisionId ?? "")}`;
+      return toolsParentKey(detail.target, snapshot);
     case "pull":
     case "publish":
       return `${detail.kind}:${detail.review.reviewId}`;
@@ -94,16 +103,19 @@ function detailIdentityKey(
 
 export function SkillsDetailSheet(props: {
   readonly adapter: SkillsManagerAdapter;
+  readonly drafts: SkillsDraftStore;
   readonly snapshot: SkillsManagerSnapshot;
   readonly onOpenLabs?: (() => void) | undefined;
 }) {
-  const { adapter, snapshot, onOpenLabs } = props;
+  const { adapter, drafts, snapshot, onOpenLabs } = props;
+  const draftState = useSyncExternalStore(drafts.subscribe, drafts.getSnapshot, drafts.getSnapshot);
   const detail = snapshot.detail;
-  const open = detail !== null || snapshot.toolsTarget !== null;
+  const resolvedToolsTarget = detail?.kind === "package" ? detail.target : snapshot.toolsTarget;
+  const open = detail !== null || resolvedToolsTarget !== null;
   const gt = useGT();
   const insets = useSafeAreaInsets();
 
-  const rawKey = detailIdentityKey(detail, snapshot.toolsTarget);
+  const rawKey = detailIdentityKey(detail, resolvedToolsTarget, snapshot);
   const [slot, setSlot] = useState<{ readonly key: string | null; readonly seq: number }>({
     key: rawKey,
     seq: 0,
@@ -119,31 +131,39 @@ export function SkillsDetailSheet(props: {
   const childGuard =
     guardEntry !== null && guardEntry.instanceKey === instanceKey ? guardEntry.guard : null;
 
-  const hasUnderlyingPackageTools =
-    snapshot.toolsTarget !== null && detail !== null && detail.kind !== "package";
-  const effectiveGuard: SkillsDetailLeaveGuard | null =
-    childGuard ??
-    (hasUnderlyingPackageTools
-      ? { kind: "step-back", onStepBack: () => adapter.closeDetail() }
-      : null);
-
-  const currentKeyRef = useRef<string | null>(instanceKey);
-  const confirmPendingRef = useRef(false);
-  const handlingTickRef = useRef(false);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest detail identity for async Alert discard callbacks
-  useEffect(() => {
-    currentKeyRef.current = instanceKey;
-    confirmPendingRef.current = false;
-  }, [instanceKey]);
-
   const close = () =>
     detail === null || detail.kind === "package"
       ? adapter.closePackageTools()
       : adapter.closeDetail();
 
+  const draftGuard = useDetailDraftGuard({
+    detail,
+    draftState,
+    drafts,
+    snapshot,
+    instanceKey,
+    close,
+  });
+
+  const showingNestedOverTools =
+    resolvedToolsTarget !== null && detail !== null && detail.kind !== "package";
+  const effectiveGuard: SkillsDetailLeaveGuard | null =
+    draftGuard ??
+    childGuard ??
+    (showingNestedOverTools
+      ? { kind: "step-back", onStepBack: () => adapter.closeDetail() }
+      : null);
+
+  const currentKeyRef = useRef<string | null>(instanceKey);
+  const handlingTickRef = useRef(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest detail identity for async Alert discard callbacks
+  useEffect(() => {
+    currentKeyRef.current = instanceKey;
+  }, [instanceKey]);
+
   const requestClose = () => {
-    if (handlingTickRef.current || confirmPendingRef.current) return;
+    if (handlingTickRef.current) return;
     if (effectiveGuard?.kind === "in-flight") return;
     if (effectiveGuard?.kind === "step-back") {
       handlingTickRef.current = true;
@@ -156,26 +176,15 @@ export function SkillsDetailSheet(props: {
     if (effectiveGuard?.kind === "dirty") {
       const askedIdentity = effectiveGuard.identity;
       const onDiscard = effectiveGuard.onDiscard;
-      const clearPending = () => {
-        confirmPendingRef.current = false;
-      };
-      confirmPendingRef.current = true;
-      Alert.alert(
-        effectiveGuard.title,
-        effectiveGuard.message,
-        [
-          { text: gt("Keep editing"), style: "cancel", onPress: clearPending },
-          {
-            text: gt("Discard"),
-            style: "destructive",
-            onPress: () => {
-              clearPending();
-              if (currentKeyRef.current === askedIdentity) onDiscard();
-            },
-          },
-        ],
-        { cancelable: true, onDismiss: clearPending },
-      );
+      confirmSkillsDiscard(drafts, {
+        title: effectiveGuard.title,
+        message: effectiveGuard.message,
+        keepLabel: gt("Keep editing"),
+        discardLabel: gt("Discard"),
+        onDiscard: () => {
+          if (currentKeyRef.current === askedIdentity) onDiscard();
+        },
+      });
       return;
     }
     handlingTickRef.current = true;
@@ -198,7 +207,7 @@ export function SkillsDetailSheet(props: {
       guard === null ? (prev?.instanceKey === instanceKey ? null : prev) : { instanceKey, guard },
     );
   };
-  const resolvedToolsTarget = detail?.kind === "package" ? detail.target : snapshot.toolsTarget;
+  const activeToolsKey = toolsParentKey(resolvedToolsTarget, snapshot);
   const showLocalTools = resolvedToolsTarget?.kind === "local";
   const nonInventoryStatusBanner =
     detail && detail.kind !== "inventory"
@@ -236,21 +245,31 @@ export function SkillsDetailSheet(props: {
             </Text>
           </View>
         ) : null}
-        {detail === null || detail.kind === "package" ? (
-          showLocalTools ? (
-            <SkillsLocalPackageTools
-              adapter={adapter}
-              snapshot={snapshot}
-              detail={detail?.kind === "package" ? detail : undefined}
-            />
-          ) : (
-            <SkillsConnectPackageTools
-              adapter={adapter}
-              snapshot={snapshot}
-              detail={detail?.kind === "package" ? detail : undefined}
-            />
-          )
-        ) : detail.kind === "loading" ? (
+        {resolvedToolsTarget && activeToolsKey ? (
+          <View
+            key={activeToolsKey}
+            accessibilityElementsHidden={showingNestedOverTools}
+            importantForAccessibility={showingNestedOverTools ? "no-hide-descendants" : "auto"}
+            style={showingNestedOverTools ? { display: "none" } : undefined}
+          >
+            {showLocalTools ? (
+              <SkillsLocalPackageTools
+                adapter={adapter}
+                snapshot={snapshot}
+                detail={detail?.kind === "package" ? detail : undefined}
+                active={!showingNestedOverTools}
+              />
+            ) : (
+              <SkillsConnectPackageTools
+                adapter={adapter}
+                snapshot={snapshot}
+                detail={detail?.kind === "package" ? detail : undefined}
+                active={!showingNestedOverTools}
+              />
+            )}
+          </View>
+        ) : null}
+        {detail === null || detail.kind === "package" ? null : detail.kind === "loading" ? (
           <View className="items-center gap-3 py-8">
             <AppActivityIndicator />
             <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
@@ -282,16 +301,15 @@ export function SkillsDetailSheet(props: {
           <SkillsInventoryDetail
             key={instanceKey}
             adapter={adapter}
+            drafts={drafts}
             snapshot={snapshot}
             detail={detail}
-            identity={instanceKey}
-            onLeaveGuardChange={setChildGuard}
-            onCloseAfterDiscard={close}
           />
         ) : detail.kind === "pins" ? (
           <SkillsPinsDetail
             key={instanceKey}
             adapter={adapter}
+            drafts={drafts}
             snapshot={snapshot}
             detail={detail}
             onOpenLabs={onOpenLabs}

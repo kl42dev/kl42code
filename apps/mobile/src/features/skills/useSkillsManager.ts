@@ -32,6 +32,8 @@ import { environmentProjects } from "../../state/projects";
 import { serverEnvironment } from "../../state/server";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
+import { createSkillsDraftStore, type SkillsDraftStore } from "./skillsDrafts";
+import { useSkillsRouteGuard } from "./skillsLeaveGuard";
 
 export {
   resolveLibraryDeepLinkParams,
@@ -113,9 +115,10 @@ export interface UseSkillsManagerOptions {
 
 export function useSkillsManager(options: UseSkillsManagerOptions): {
   readonly adapter: SkillsManagerAdapter;
+  readonly drafts: SkillsDraftStore;
   readonly snapshot: SkillsManagerSnapshot;
   readonly visibility: SkillsVisibilityState;
-  readonly setCreateSheetOpen: (open: boolean) => void;
+  readonly guardBack: boolean;
 } {
   const registry = useContext(RegistryContext);
   const focused = useIsFocused();
@@ -124,7 +127,6 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   const paneRole = usePaneRole();
   const primaryColumn = useContext(NativePrimaryColumnContext);
   const inspector = useContext(NativeWorkspaceInspectorContext);
-  const [createSheetOpen, setCreateSheetOpen] = useState(false);
   const [hasOpened, setHasOpened] = useState(false);
 
   const [state] = useState(() => {
@@ -174,6 +176,7 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
       });
     return {
       metaAtom,
+      drafts: createSkillsDraftStore(),
       adapter: createSkillsManager({
         runtime: connectionAtomRuntime,
         registry,
@@ -193,7 +196,8 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
     state.adapter.getSnapshot,
     state.adapter.getSnapshot,
   );
-  const detailOpen = snapshot.detail !== null || snapshot.toolsTarget !== null || createSheetOpen;
+  const guardBack = useSkillsRouteGuard(state.drafts, snapshot);
+  const detailOpen = snapshot.detail !== null || snapshot.toolsTarget !== null;
   const visibility = computeSkillsVisibility({
     sheetOpen: options.visible ?? true,
     hasOpened,
@@ -229,50 +233,50 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   const hasBeenVisibleRef = useRef(false);
   const seededRouteKeyRef = useRef<string | null>(null);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- updates external held metadata atom for the mounted adapter
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- withdraws demand before context updates when leaving visible, and applies latest context before opening/resuming
   useEffect(() => {
     const nextMeta: HeldMeta = {
       draftInstanceId: options.draftInstanceId,
       groupProjectIds: options.groupProjectIds,
     };
-    if (!sameHeldMeta(lastMetaRef.current, nextMeta)) {
-      lastMetaRef.current = nextMeta;
-      registry.set(state.metaAtom, nextMeta);
-    }
-  }, [options.draftInstanceId, options.groupProjectIds, registry, state.metaAtom]);
+    const applyContextAndMeta = () => {
+      if (!sameHeldMeta(lastMetaRef.current, nextMeta)) {
+        lastMetaRef.current = nextMeta;
+        registry.set(state.metaAtom, nextMeta);
+      }
+      if (!sameLaunchContext(lastContextRef.current, options.context)) {
+        lastContextRef.current = options.context;
+        state.adapter.setContext(options.context);
+      }
+    };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- forwards explicit launch context changes to the WP5 adapter
-  useEffect(() => {
-    if (!sameLaunchContext(lastContextRef.current, options.context)) {
-      lastContextRef.current = options.context;
-      state.adapter.setContext(options.context);
-    }
-  }, [options.context, state.adapter]);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drives WP5 adapter visibility, suspension, revalidation, and one-time per-route deep-link seeding
-  useEffect(() => {
     const prevVisibility = lastVisibilityRef.current;
     const prevFocused = lastFocusedRef.current;
     lastVisibilityRef.current = visibility;
     lastFocusedRef.current = focused;
 
-    if (prevVisibility !== visibility) {
-      if (visibility === "visible") {
-        const resuming = prevVisibility === "suspended" && hasBeenVisibleRef.current;
-        hasBeenVisibleRef.current = true;
-        state.adapter.setVisible(true);
-        state.adapter.setSuspended(false);
-        if (resuming) state.adapter.revalidate();
-      } else if (visibility === "suspended") {
-        state.adapter.setSuspended(true);
-      } else {
-        state.adapter.setVisible(false);
+    if (visibility !== "visible") {
+      if (prevVisibility !== visibility) {
+        if (visibility === "suspended") state.adapter.setSuspended(true);
+        else state.adapter.setVisible(false);
       }
-    } else if (visibility === "visible" && focused && !prevFocused) {
+      applyContextAndMeta();
+      return;
+    }
+
+    applyContextAndMeta();
+
+    if (prevVisibility !== visibility) {
+      const resuming = prevVisibility === "suspended" && hasBeenVisibleRef.current;
+      hasBeenVisibleRef.current = true;
+      state.adapter.setVisible(true);
+      state.adapter.setSuspended(false);
+      if (resuming) state.adapter.revalidate();
+    } else if (focused && !prevFocused) {
       state.adapter.revalidate();
     }
 
-    if (visibility === "visible" && seededRouteKeyRef.current !== routeSeedKey) {
+    if (seededRouteKeyRef.current !== routeSeedKey) {
       seededRouteKeyRef.current = routeSeedKey;
       if (options.localPackageFilter !== undefined) {
         state.adapter.setLocalPackageFilter(options.localPackageFilter);
@@ -288,15 +292,18 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
     visibility,
     focused,
     routeSeedKey,
+    options.context,
+    options.draftInstanceId,
+    options.groupProjectIds,
     options.localPackageFilter,
     options.teamScope,
-    options.context.packageTools,
-    options.context.requestedTab,
+    registry,
+    state.metaAtom,
     state.adapter,
   ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the WP5 adapter and withdraws demand on unmount
   useEffect(() => () => state.adapter.dispose(), [state.adapter]);
 
-  return { adapter: state.adapter, snapshot, visibility, setCreateSheetOpen };
+  return { adapter: state.adapter, drafts: state.drafts, snapshot, visibility, guardBack };
 }
