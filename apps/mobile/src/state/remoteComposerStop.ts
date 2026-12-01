@@ -107,7 +107,9 @@ export function useMobileComposerStopBinding(
     snapshot,
     announcementTracker,
     press: () => {
-      if (controller === null) return Promise.resolve({ kind: "ignored" } as const);
+      if (controller === null) {
+        return Promise.resolve({ kind: "ignored", reason: "unbound" } as const);
+      }
       const current = controller.getSnapshot();
       if (current.phase !== "pending" && current.action.kind !== "none") {
         announcementTracker?.reset();

@@ -923,7 +923,7 @@ afterEach(() => {
 
 describe("ThreadComposerStopFeedback presentation fixture coverage", () => {
   it("mounts every entry of remoteComposerStop.fixture.json without raw tags and with exact copy, notices, links, and coarse forms", () => {
-    expect(FIXTURE_ENTRIES).toHaveLength(29);
+    expect(FIXTURE_ENTRIES).toHaveLength(28);
 
     for (const [name, snapshot] of FIXTURE_ENTRIES) {
       expect(typeof snapshot.handlesPress, `entry ${name} handlesPress`).toBe("boolean");
@@ -1398,10 +1398,10 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     });
   });
 
-  it("returns Stop to the legacy path after dismissing a local_work notice until the work slice changes", async () => {
-    let work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
+  it("keeps guarded Stop active after dismissing a local_work notice and answers local_work again on unchanged work", async () => {
+    const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
     const socket = { generation: 1 };
-    let notifyFacts: (() => void) | undefined;
+    let seq = 0;
     const guardedPresses: CommandId[] = [];
     const reads: Array<{ readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean }> = [];
     const store = createComposerStopStore(
@@ -1415,14 +1415,10 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
           canOperate: true,
           threadStop: true,
         }),
-        subscribe: (listener) => {
-          notifyFacts = listener;
-          return () => {
-            notifyFacts = undefined;
-          };
-        },
+        subscribe: () => () => {},
         now: () => 0,
-        commandId: async () => CommandId.make("cmd-local-work"),
+        after: () => () => {},
+        commandId: async () => CommandId.make(`cmd-local-work-${++seq}`),
         legacy: async () => ({ _tag: "Success" }),
         guarded: async (_connection, id) => {
           guardedPresses.push(id);
@@ -1455,14 +1451,14 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     await act(async () => {
       composerStop.click();
     });
-    expect(guardedPresses).toEqual([CommandId.make("cmd-local-work")]);
+    expect(guardedPresses).toEqual([CommandId.make("cmd-local-work-1")]);
 
     // Server refuses with local_work -> notice shown and handlesPress stays true for the second press.
     act(() => {
       reads[0]!.emit(
         decodeFeedbackFrame({
           ...wireFixture.local_work,
-          commandId: CommandId.make("cmd-local-work"),
+          commandId: CommandId.make("cmd-local-work-1"),
           threadId: mocks.selectedThreadRef.threadId,
         }),
       );
@@ -1472,7 +1468,7 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       "This thread also has local work. Press Stop again to stop it here.",
     );
 
-    // Dismissing the local_work notice clears feedback and returns handlesPress to false for this work slice.
+    // F-1: Dismissing the local_work notice clears feedback while keeping handlesPress true and guarded_remote.
     const dismissButton = container.querySelector(
       'button[aria-label="Dismiss stop status"]',
     ) as HTMLButtonElement;
@@ -1480,34 +1476,40 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       dismissButton.click();
     });
     expect(store.getSnapshot()).toMatchObject({
-      handlesPress: false,
+      action: { kind: "guarded_remote", enabled: true },
+      handlesPress: true,
       phase: "cleared",
       feedback: null,
       notice: null,
       canDismiss: false,
     });
-    expect(container.querySelector('[data-testid="composer-stop-button"]')).toBeNull();
-
-    // Pressing background Stop now goes directly to the legacy interruptTurn path, not guarded Stop.
-    const bgStop = container.querySelector(
-      '[data-testid="status-line-background"]',
-    ) as HTMLButtonElement;
-    await act(async () => {
-      bgStop.click();
-    });
-    expect(guardedPresses).toHaveLength(1);
-    expect(mocks.interruptTurn).toHaveBeenCalledExactlyOnceWith({
-      environmentId: mocks.selectedThreadRef.environmentId,
-      input: { threadId: mocks.selectedThreadRef.threadId },
-    });
-
-    // Once the work slice changes, handlesPress returns to true and the primary Stop reappears.
-    act(() => {
-      work = { remoteOnly: true, hasWork: true, runId: null };
-      notifyFacts?.();
-    });
-    expect(store.getSnapshot().handlesPress).toBe(true);
     expect(container.querySelector('[data-testid="composer-stop-button"]')).not.toBeNull();
+
+    // A fresh press on the unchanged work slice sends a new guarded Stop and can receive local_work again.
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+    });
+    expect(guardedPresses).toEqual([
+      CommandId.make("cmd-local-work-1"),
+      CommandId.make("cmd-local-work-2"),
+    ]);
+    expect(mocks.interruptTurn).not.toHaveBeenCalled();
+
+    act(() => {
+      reads[1]!.emit(
+        decodeFeedbackFrame({
+          ...wireFixture.local_work,
+          commandId: CommandId.make("cmd-local-work-2"),
+          threadId: mocks.selectedThreadRef.threadId,
+        }),
+      );
+    });
+    expect(store.getSnapshot().notice).toBe("local_work");
+    expect(container.textContent).toContain(
+      "This thread also has local work. Press Stop again to stop it here.",
+    );
   });
 });
 
@@ -1539,6 +1541,7 @@ describe("mobile remote Stop lifetime across remounts and thread navigation", ()
         }),
         subscribe: () => () => {},
         now: () => 0,
+        after: () => () => {},
         commandId: async () => CommandId.make("cmd-lifetime"),
         legacy: async () => ({ _tag: "Success" }),
         guarded: async () => "accepted",
@@ -1654,6 +1657,7 @@ describe("mobile remote Stop lifetime across remounts and thread navigation", ()
         }),
         subscribe: () => () => {},
         now: () => 0,
+        after: () => () => {},
         commandId: async () => CommandId.make("cmd-stack"),
         legacy: async () => ({ _tag: "Success" }),
         guarded: async () => "accepted",
@@ -1795,6 +1799,7 @@ describe("mobile remote Stop lifetime across remounts and thread navigation", ()
         }),
         subscribe: () => () => {},
         now: () => 0,
+        after: () => () => {},
         commandId: async () => CommandId.make(`cmd-ann-${++seq}`),
         legacy: async () => ({ _tag: "Success" }),
         guarded: async () => "accepted",
