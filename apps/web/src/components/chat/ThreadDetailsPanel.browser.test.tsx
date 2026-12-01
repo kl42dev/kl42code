@@ -130,7 +130,15 @@ function setup(input: {
   };
 }
 
-function Panel({ fixture }: { fixture: ReturnType<typeof setup> }) {
+function Panel({
+  fixture,
+  isServerThread = true,
+  onOpenSkills,
+}: {
+  fixture: ReturnType<typeof setup>;
+  isServerThread?: boolean;
+  onOpenSkills?: () => void;
+}) {
   const noop = () => {};
   const scriptResult = async () => ({ ok: true }) as never;
   return (
@@ -155,7 +163,8 @@ function Panel({ fixture }: { fixture: ReturnType<typeof setup> }) {
         projectId={ProjectId.make("project")}
         composerDraftTarget={threadRef}
         worktreePath={state.folder}
-        isServerThread
+        isServerThread={isServerThread}
+        {...(onOpenSkills ? { onOpenSkills } : {})}
         activeProjectName={state.workspaceRoot === SCRATCH_ROOT ? "No project" : "plain"}
         activeProjectScripts={undefined}
         preferredScriptId={null}
@@ -250,3 +259,20 @@ it("opens Project settings on the thread's own checkout, not a same-named projec
     }),
   );
 });
+
+it.each([true, false])(
+  "opens Skills from the panel with saved=%s, without a Labs capability",
+  async (isServerThread) => {
+    using fixture = setup({
+      workspaceRoot: "/work/plain",
+      folder: "/work/plain",
+      configLoaded: false,
+    });
+    const open = vi.fn();
+    await using _screen = await render(
+      <Panel fixture={fixture} isServerThread={isServerThread} onOpenSkills={open} />,
+    );
+    await page.getByRole("button", { name: "Skills", exact: true }).click();
+    expect(open).toHaveBeenCalledOnce();
+  },
+);

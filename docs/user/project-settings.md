@@ -334,22 +334,24 @@ Missing evidence and unsupported inventory are shown separately from a verified 
 
 ## Local Library selections
 
-Select a project in **Settings → Projects → Agent capabilities → Local Library**. From
-**Settings → Connections → Library**, choose **Open project Library** on web or desktop, or
-**Local Library** on mobile. This keeps the selected project and checkout.
+On web and desktop, select a checkout in **Settings → Skills**, then open **Local Library**.
+Select a skill to review the saved project selection, or open **Package tools** to import,
+transfer, or work with complete packages. You can also open Skills from a project's
+**Agent capabilities**. On mobile, select the project in **Settings → Projects → Agent
+capabilities → Local Library**.
 Each checkout shows its destination environment and project. Refresh the Library, inspect an absolute package
 directory on that environment, then confirm its exact revision to import it. The directory must
 contain a valid `t3-package.json`. Re-importing the same revision checks and repairs stored files.
 Imported revisions are stored in that environment's Library, where every project on it can use
 them. The selection belongs to the project; a checkout's `t3.json` pin replaces it in that checkout.
 
-Select an imported package or individual components, preview the dependency lock and conflicts,
-then save the reviewed selection. Imports retain older revisions and never update a project's
-selection automatically. Remove draft entries and select an older revision to revert, or clear
-and save an empty selection to remove it. Codex, Claude and OMP sessions receive the selection
-when they start; other providers receive none. A thread keeps the selection it started with
-until its provider session restarts, so a change reaches threads started afterwards. Native
-capability observations remain separate.
+Select an imported package or individual components. The review shows selection changes, the
+resulting dependency lock, conflicts, and blocked MCP components before you save. Use the removal
+controls to take a component or package out of the draft, then save the reviewed selection. To
+revert, remove the newer revision and select the older one. Imports retain older revisions and
+never update a project's selection automatically. Codex, Claude and OMP sessions receive the
+selection when they start. A thread keeps that selection until its provider session restarts.
+Other providers receive none of this selection. Native capability observations remain separate.
 
 Reading server directories requires `filesystem.read`. Import also requires `settings.write`;
 changing project selections requires `settings.write`. Paths refer to the selected environment,
@@ -402,25 +404,29 @@ gets the same revisions. Add the exact revisions to the checkout's `t3.json` as 
 }
 ```
 
-Then open **Checkout Library pin** next to Local Library, choose **Inspect checkout pin**, and
-choose **Generate lock**. T3 Code writes `t3.library.lock.json` beside `t3.json` and leaves
-`t3.json` untouched. Commit both files. Import the revisions into each environment's Library
-before starting sessions there.
+On web and desktop, open **Package tools** under **Settings → Skills → Local Library**, then choose
+**Inspect registered checkout**. A thread worktree shows its own lock read-only. In the mobile
+project's capabilities, open **Checkout Library pin** and choose **Inspect checkout pin**. If the
+checkout needs a lock, choose **Generate lock**. T3 Code writes `t3.library.lock.json` beside
+`t3.json` and leaves `t3.json` untouched. Commit both files. Import the revisions into each
+environment's Library before starting sessions there.
 
 A declaration with a current lock replaces the saved project selection in that checkout. If the
 lock is missing, stale, unreadable or names a revision this environment lacks, sessions in that
-checkout fail to start instead of using the saved selection. After editing the declaration,
-choose **Regenerate lock**. T3 Code locks only the declaration you inspected: if the lock or
-the declaration changed meanwhile, it shows the current state instead, so review it and retry.
+checkout fail to start instead of using the saved selection. After editing the declaration, choose
+**Regenerate lock** when offered. T3 Code locks the declaration you inspected. If the lock or the
+declaration changes before you write the lock, review the current state and retry.
 Remove the `library` key to use the saved project selection again. Generating a lock requires
 `filesystem.write` and `settings.write`.
 
 ## Connect registry
 
-Open **Settings → Connections → Library** on web, desktop or mobile. Connect registry loads
-automatically when you are signed in to T3 Connect and lists the packages published to your Private
-Library or team Libraries; choose **Refresh** to reload it. The local Library works independently of
-that connection.
+On web and desktop, open **Settings → Skills → WS Connect** to browse the skills published
+to your Personal space and the teams you select. Search covers the results already loaded
+from the listed sources. Use **Load more** for additional pages, and **Back to first results**
+to return to the start. Open **Package tools** for package history, registry projects and
+placements. On mobile, open **Settings → Connections → Library**. The local Library works
+independently of Connect.
 
 **Private Library** belongs to your account and is selected when you sign in. If you belong to
 one or more teams on your Connect relay, choose a team in the Library space picker to browse its
@@ -430,11 +436,12 @@ also manage projects and placements and remove published revisions. If you lose 
 while viewing or writing to it, T3 Code clears that view and returns to Private Library without
 repeating the action.
 
-To publish, inspect an imported revision under **Local Library**, choose the destination Library
-space, choose **Review publish**, and confirm the destination and file list. A revision must stay
-within 8 MiB and 2,048 files. To pull from the selected space, choose **Show revisions** and
-**Review pull**, check the files, then pick the environment Library to import into. The import
-adds the revision for future selection in that environment.
+To publish, inspect an imported revision under **Local Library** and open the review for its
+destination space. Select a team in **WS Connect** before using it as a destination. A revision
+must stay within 8 MiB and 2,048 files. To pull a skill's package on web or desktop, choose its
+Personal or team source and open the review for the destination environment. Check the revision
+and file list before confirming. In **Package tools**, you can also pull an earlier revision.
+The import adds the revision for future selection in that environment.
 
 Under **Local Library**, **Connect registry project** lets you pick the Library space and
 register a checkout as a new logical project or link it to an existing one there. Team project

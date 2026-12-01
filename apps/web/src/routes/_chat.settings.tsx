@@ -107,7 +107,11 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
         <p className="text-sm text-muted-foreground">{scope.message}</p>
       </SettingsPageContainer>
     );
-  if (scope.kind === "environment" && connectedEnvironments.length === 0) {
+  if (
+    pathname !== "/settings/skills" &&
+    scope.kind === "environment" &&
+    connectedEnvironments.length === 0
+  ) {
     return (
       <SettingsPageContainer>
         <p className="text-sm text-muted-foreground">

@@ -1,3 +1,10 @@
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  redirect,
+} from "@tanstack/react-router";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   EnvironmentId,
@@ -7,6 +14,9 @@ import {
 import { UNKNOWN_SOURCE_CONTROL_CLIENT } from "@t3tools/client-runtime/source-control-clients";
 import * as Schema from "effect/Schema";
 import { decodeMsg } from "gt-react";
+
+import { legacyLibraryDestination, validateSkillsRouteSearch } from "../skills/skillsRouteSearch";
+import { retainSettingsScope, validateSettingsRouteSearch } from "./settingsScopeNavigation";
 
 import {
   filterAvailableSettingsSearchItems,
@@ -142,6 +152,10 @@ describe("searchSettings", () => {
       hasThreadAutoSettlement: false,
     };
     const available = filterAvailableSettingsSearchItems(availability);
+    expect(available.find((item) => item.id === "default-active-prompts")).toMatchObject({
+      to: "/settings/threads",
+    });
+
     expect(
       filterAvailableSettingsSearchItems({ ...availability, hasAlternateAppIcons: true }).some(
         (item) => item.id === "app-icon",
@@ -255,12 +269,14 @@ describe("searchSettings", () => {
     }
   });
 
-  it("lists WS Connect and Library as their own Connections pages", () => {
+  it("lists Skills under Agents and WS Connect under Connections", () => {
+    expect(SETTINGS_NAV_GROUPS.find((group) => group.heading === "Agents")?.paths).toContain(
+      "/settings/skills",
+    );
     expect(SETTINGS_NAV_GROUPS.find((group) => group.heading === "Connections")?.paths).toEqual([
       "/settings/connections",
       "/settings/access",
       "/settings/ws-connect",
-      "/settings/library",
     ]);
   });
 
@@ -278,10 +294,10 @@ describe("searchSettings", () => {
     for (const [query, id, to] of [
       ["ws connect", "ws-connect-account", "/settings/ws-connect"],
       ["team hosts", "ws-connect-account", "/settings/ws-connect"],
-      ["team library", "connect-registry", "/settings/library"],
-      ["private library", "connect-registry", "/settings/library"],
-      ["published packages", "connect-registry", "/settings/library"],
-      ["project library", "library-checkouts", "/settings/library"],
+      ["team library", "connect-registry", "/settings/skills"],
+      ["private library", "connect-registry", "/settings/skills"],
+      ["published packages", "connect-registry", "/settings/skills"],
+      ["project library", "library-checkouts", "/settings/skills"],
       ["local library", "project-library", "/settings/projects"],
     ] as const) {
       expect(searchSettings(query, items)[0], query).toMatchObject({ id, to });
@@ -293,7 +309,7 @@ describe("searchSettings", () => {
       searchSettings("library", items)
         .map((item) => item.to)
         .toSorted(),
-    ).toEqual(["/settings/library", "/settings/library", "/settings/projects"]);
+    ).toEqual(["/settings/projects", "/settings/skills", "/settings/skills"]);
   });
 
   it("keeps catalog result ids unique", () => {
@@ -477,9 +493,7 @@ describe("movedSettingsPath", () => {
     expect(movedSettingsPath("/settings/connections", "ws-connect-account")).toBe(
       "/settings/ws-connect",
     );
-    expect(movedSettingsPath("/settings/connections", "connect-registry")).toBe(
-      "/settings/library",
-    );
+    expect(movedSettingsPath("/settings/connections", "connect-registry")).toBe("/settings/skills");
   });
 
   it("leaves current pages alone", () => {
@@ -488,4 +502,68 @@ describe("movedSettingsPath", () => {
     expect(movedSettingsPath("/settings/connections", "remote-environments")).toBeNull();
     expect(movedSettingsPath("/settings/appearance", "theme")).toBeNull();
   });
+});
+
+describe("Skills settings navigation", () => {
+  it.each([
+    ["#connect-registry", "connect"],
+    ["?tab=local#library-checkouts", "library"],
+    ["?tab=project#custom-anchor", "project"],
+  ] as const)(
+    "replaces the old Library history entry and retains scope for %s",
+    async (suffix, tab) => {
+      const root = createRootRoute();
+      const settings = createRoute({
+        getParentRoute: () => root,
+        path: "settings",
+        validateSearch: validateSettingsRouteSearch,
+        search: { middlewares: [retainSettingsScope] },
+      });
+      const library = createRoute({
+        getParentRoute: () => settings,
+        path: "library",
+        validateSearch: validateSkillsRouteSearch,
+        beforeLoad: ({ search, location }) => {
+          throw redirect(legacyLibraryDestination(search, location.hash));
+        },
+      });
+      const skills = createRoute({
+        getParentRoute: () => settings,
+        path: "skills",
+        validateSearch: validateSkillsRouteSearch,
+      });
+      const history = createMemoryHistory({ initialEntries: ["/"] });
+      const router = createRouter({
+        routeTree: root.addChildren([settings.addChildren([library, skills])]),
+        history,
+      });
+      await router.load();
+      const [query, hash] = suffix.split("#");
+      await router.navigate({
+        to: "/settings/library",
+        search: {
+          machine: "remote",
+          project: "logical",
+          checkout: "physical",
+          ...Object.fromEntries(new URLSearchParams(query)),
+        },
+        hash: hash ?? "",
+      });
+      const forwarded = router.state.redirect;
+      expect(forwarded?.options.replace).toBe(true);
+      await router.navigate(forwarded!.options);
+      expect(router.state.location.pathname).toBe("/settings/skills");
+      expect(router.state.location.hash).toBe(hash);
+      expect(router.state.location.search).toMatchObject({
+        machine: "remote",
+        project: "logical",
+        checkout: "physical",
+        tab,
+        packageTools: true,
+      });
+      expect(history.length).toBe(2);
+      history.back();
+      expect(history.location.pathname).toBe("/");
+    },
+  );
 });

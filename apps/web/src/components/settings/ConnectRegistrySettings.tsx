@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
+import type { ConnectRegistryScope } from "@t3tools/contracts/connectRegistry";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import {
   describePlacementObservation,
@@ -29,10 +30,16 @@ import { SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 
 /** Account-wide registry: published packages and registered projects with their placements. */
-export function ConnectRegistrySettings() {
+export function ConnectRegistrySettings({
+  scope = null,
+  enabled = true,
+}: {
+  readonly scope?: ConnectRegistryScope | null;
+  readonly enabled?: boolean;
+} = {}) {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
-  const [workflow, state] = useConnectRegistryWorkflow();
+  const [workflow, state] = useConnectRegistryWorkflow({ scope, enabled });
   const { scopeVersion, pull } = state;
   const spaceText = useRegistrySpaceText()(state.spaceDescriptor);
   const publisherText = useRevisionPublisherText();
@@ -41,6 +48,8 @@ export function ConnectRegistrySettings() {
   const { environments } = useEnvironments();
   const labels = new Map(environments.map((entry) => [entry.environmentId, entry.label]));
   const ready = state.availability.status === "ready";
+  if (scope !== null && state.space !== scope)
+    return enabled ? <p role="status">{gt("Loading…")}</p> : null;
   return (
     <SettingsSection {...searchableSetting("connect-registry")}>
       <div className="min-w-0 space-y-4 px-4 py-4">
@@ -51,16 +60,18 @@ export function ConnectRegistrySettings() {
           state={state}
           onRefresh={() => void workflow.refresh(scopeVersion)}
         />
-        <RegistrySpacePicker
-          space={state.space}
-          teamAvailable={state.teamAvailable}
-          teamScopes={state.teamScopes}
-          teamChoices={state.teamChoices}
-          activeTeamChoice={state.activeTeamChoice}
-          teamsStatus={state.teamsStatus}
-          onSelect={(space) => void workflow.selectSpace(scopeVersion, space)}
-          onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
-        />
+        {scope === null ? (
+          <RegistrySpacePicker
+            space={state.space}
+            teamAvailable={state.teamAvailable}
+            teamScopes={state.teamScopes}
+            teamChoices={state.teamChoices}
+            activeTeamChoice={state.activeTeamChoice}
+            teamsStatus={state.teamsStatus}
+            onSelect={(space) => void workflow.selectSpace(scopeVersion, space)}
+            onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
+          />
+        ) : null}
         <RegistryManagementNotice
           ready={ready}
           canManage={state.canManage}

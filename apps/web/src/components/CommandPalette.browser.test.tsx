@@ -20,6 +20,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../test/render";
+import type { DraftThreadState } from "../composerDraftStore";
 import { openCommandPalette } from "../commandPaletteBus";
 import { useCommandPaletteStore } from "../commandPaletteStore";
 import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
@@ -40,6 +41,7 @@ const entities = vi.hoisted(() => ({
   projects: [] as ReadonlyArray<Project>,
   threads: [] as ReadonlyArray<Thread>,
   activeThread: undefined as Thread | undefined,
+  activeDraftThread: null as DraftThreadState | null,
   routeTarget: null as ThreadRouteTarget | null,
   delegatedUnderParent: new Set<string>() as ReadonlySet<string>,
   tasksEnvironment: null as EnvironmentId | null,
@@ -84,6 +86,7 @@ vi.mock("../hooks/useHandleNewThread", async (original) => {
     useHandleNewThread: () => ({
       ...actual.useHandleNewThread(),
       activeThread: entities.activeThread,
+      activeDraftThread: entities.activeDraftThread,
     }),
   };
 });
@@ -109,6 +112,7 @@ function setup(state: Partial<typeof entities> = {}) {
   entities.projects = state.projects ?? [];
   entities.threads = state.threads ?? [];
   entities.activeThread = state.activeThread;
+  entities.activeDraftThread = state.activeDraftThread ?? null;
   entities.routeTarget = state.routeTarget ?? null;
   entities.tasksEnvironment = state.tasksEnvironment ?? null;
   entities.delegatedUnderParent = state.delegatedUnderParent ?? new Set();
@@ -130,6 +134,44 @@ function makeProject(title: string): Project {
 }
 
 describe("CommandPalette open intents", () => {
+  it.each(["thread", "project"] as const)("opens Skills at the active %s target", async (tab) => {
+    const environmentId = EnvironmentId.make("skills-remote");
+    const id = ThreadId.make("skills-thread");
+    const projectId = ProjectId.make("skills-project");
+    const activeThread = makeThreadFixture({ id, environmentId, projectId });
+    setup(
+      tab === "thread"
+        ? { activeThread }
+        : {
+            activeDraftThread: {
+              threadId: id,
+              projectId,
+              environmentId,
+              logicalProjectKey: "skills-project",
+              createdAt: "2026-03-04T00:00:00.000Z",
+              runtimeMode: activeThread.runtimeMode,
+              interactionMode: activeThread.interactionMode,
+              branch: null,
+              worktreePath: null,
+              envMode: "local",
+              startFromOrigin: false,
+            },
+          },
+    );
+    await using screen = await render(<CommandPalette>{null}</CommandPalette>);
+
+    openCommandPalette({ query: "Open Skills" });
+    await page.getByRole("option", { name: /Open Skills/ }).click();
+    await vi.waitFor(() => {
+      expect(screen.router?.state.location.pathname).toBe("/settings/skills");
+      expect(screen.router?.state.location.search).toMatchObject({
+        machine: environmentId,
+        tab,
+        ...(tab === "thread" ? { thread: id } : { draftProject: projectId }),
+      });
+    });
+  });
+
   it("drags a searched thread into the current composer without navigating", async () => {
     const environmentId = EnvironmentId.make("remote");
     const threadId = ThreadId.make("dragged-thread");
