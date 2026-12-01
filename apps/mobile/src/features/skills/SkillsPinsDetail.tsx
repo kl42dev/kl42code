@@ -34,10 +34,13 @@ export function SkillsPinsDetail(props: {
   const runPinOp = async (run: () => Promise<SkillsResult>, clearInput = false) => {
     setError(null);
     if (clearInput) setSubmitting(true);
-    const res = await run();
-    if (clearInput) setSubmitting(false);
-    if (!res.ok) setError(formatSkillsError(res.error, gt));
-    else if (clearInput) setPinInput("");
+    try {
+      const res = await run();
+      if (!res.ok) setError(formatSkillsError(res.error, gt));
+      else if (clearInput) setPinInput("");
+    } finally {
+      if (clearInput) setSubmitting(false);
+    }
   };
 
   return (

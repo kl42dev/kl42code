@@ -59,12 +59,8 @@ export function SkillsInventoryDetail(props: {
     setAcknowledged({ revision: null, content: null, rereadSeq: 0 });
   }, []);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers sheet leave guard only when primitive dirty or submitting state changes
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers sheet leave guard when the file draft is dirty
   useEffect(() => {
-    if (submitting === "save" || submitting === "delete") {
-      onLeaveGuardChange({ kind: "in-flight" });
-      return;
-    }
     if (isDirty) {
       onLeaveGuardChange({
         kind: "dirty",
@@ -79,7 +75,7 @@ export function SkillsInventoryDetail(props: {
       return;
     }
     onLeaveGuardChange(null);
-  }, [clearEdit, gt, identity, isDirty, onCloseAfterDiscard, onLeaveGuardChange, submitting]);
+  }, [clearEdit, gt, identity, isDirty, onCloseAfterDiscard, onLeaveGuardChange]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases sheet leave guard when the detail unmounts
   useEffect(() => () => onLeaveGuardChange(null), [onLeaveGuardChange]);
@@ -103,29 +99,34 @@ export function SkillsInventoryDetail(props: {
   const handleSave = async () => {
     setError(null);
     setSubmitting("save");
-    const res = await adapter.saveFile(draft, draftTarget?.id ?? snapshot.target.id);
-    setSubmitting(null);
-    if (!res.ok) {
-      setError(formatSkillsError(res.error, gt));
-      return;
+    try {
+      const res = await adapter.saveFile(draft, draftTarget?.id ?? snapshot.target.id);
+      if (!res.ok) {
+        setError(formatSkillsError(res.error, gt));
+        return;
+      }
+      clearEdit();
+    } finally {
+      setSubmitting(null);
     }
-    clearEdit();
   };
 
   const handleReread = async () => {
     setError(null);
     setSubmitting("reread");
-    const res = await adapter.rereadFile();
-    setSubmitting(null);
-    if (!res.ok) {
-      setError(formatSkillsError(res.error, gt));
-      return;
+    try {
+      const res = await adapter.rereadFile();
+      if (!res.ok) {
+        setError(formatSkillsError(res.error, gt));
+        return;
+      }
+      setRereadSeq((seq) => seq + 1);
+    } finally {
+      setSubmitting(null);
     }
-    setRereadSeq((seq) => seq + 1);
   };
 
   const handleCancelEdit = () => {
-    if (submitting !== null) return;
     if (!isDirty) return clearEdit();
     Alert.alert(
       gt("Discard unsaved changes?"),
@@ -140,10 +141,13 @@ export function SkillsInventoryDetail(props: {
   const handleDelete = async () => {
     setError(null);
     setSubmitting("delete");
-    const res = await adapter.deleteFile();
-    setSubmitting(null);
-    setConfirmDelete(false);
-    if (!res.ok) setError(formatSkillsError(res.error, gt));
+    try {
+      const res = await adapter.deleteFile();
+      if (!res.ok) setError(formatSkillsError(res.error, gt));
+    } finally {
+      setSubmitting(null);
+      setConfirmDelete(false);
+    }
   };
 
   const adoptReloaded = (content: string) => {
@@ -314,13 +318,7 @@ export function SkillsInventoryDetail(props: {
               label={submitting === "save" ? gt("Saving…") : gt("Save")}
               onPress={() => void handleSave()}
             />
-            <Button
-              size="compact"
-              tone="text"
-              disabled={submitting !== null}
-              label={gt("Cancel")}
-              onPress={handleCancelEdit}
-            />
+            <Button size="compact" tone="text" label={gt("Cancel")} onPress={handleCancelEdit} />
           </View>
         </View>
       ) : detail.content !== null ? (
@@ -363,7 +361,6 @@ export function SkillsInventoryDetail(props: {
                 <Button
                   size="compact"
                   tone="text"
-                  disabled={submitting !== null}
                   label={gt("Cancel")}
                   onPress={() => setConfirmDelete(false)}
                 />

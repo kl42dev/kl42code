@@ -5,7 +5,6 @@ export interface SkillsDirtyDraft {
 }
 
 export type SkillsDetailLeaveGuard =
-  | { readonly kind: "in-flight" }
   | { readonly kind: "step-back"; readonly onStepBack: () => void }
   | {
       readonly kind: "dirty";

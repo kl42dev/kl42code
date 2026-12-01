@@ -135,14 +135,12 @@ export function SkillsCreateSheet(props: {
         : null;
 
   const draftVersionRef = useRef(version);
-  const submittingRef = useRef(submitting);
   const handlingTickRef = useRef(false);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest create draft version and submit state for Alert callbacks
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest create draft version for Alert callbacks
   useEffect(() => {
     draftVersionRef.current = version;
-    submittingRef.current = submitting;
-  }, [version, submitting]);
+  }, [version]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports dirty Create state to host for Ruling 4 target latch
   useEffect(() => {
@@ -161,7 +159,7 @@ export function SkillsCreateSheet(props: {
   useEffect(() => () => onDirtyChange?.(null), [onDirtyChange]);
 
   const requestClose = () => {
-    if (handlingTickRef.current || submitting) return;
+    if (handlingTickRef.current) return;
     if (!hasUnsavedInput) {
       handlingTickRef.current = true;
       queueMicrotask(() => {
@@ -177,7 +175,7 @@ export function SkillsCreateSheet(props: {
         text: gt("Discard"),
         style: "destructive",
         onPress: () => {
-          if (!submittingRef.current && draftVersionRef.current === askedVersion) onClose();
+          if (draftVersionRef.current === askedVersion) onClose();
         },
       },
     ]);
@@ -217,40 +215,43 @@ export function SkillsCreateSheet(props: {
     }
     setError(null);
     setSubmitting(true);
-    const result = await adapter.createSkill(
-      {
-        instanceId: liveInstance.instanceId,
-        scope,
-        name: trimmedName,
-        ...(description.trim() ? { description: description.trim() } : {}),
-        body,
-      },
-      pinOnCreate,
-      capturedTarget.id,
-    );
-    setSubmitting(false);
-    if (!result.ok) {
-      setError(formatSkillsError(result.error, gt));
-      return;
-    }
-    if (result.value.pinError) {
-      setResultMessage(
-        gt("Created {name} on disk, but it was not pinned ({reason}).", {
-          name: result.value.name,
-          reason: formatSkillsError(result.value.pinError, gt),
-        }),
+    try {
+      const result = await adapter.createSkill(
+        {
+          instanceId: liveInstance.instanceId,
+          scope,
+          name: trimmedName,
+          ...(description.trim() ? { description: description.trim() } : {}),
+          body,
+        },
+        pinOnCreate,
+        capturedTarget.id,
       );
-      return;
+      if (!result.ok) {
+        setError(formatSkillsError(result.error, gt));
+        return;
+      }
+      if (result.value.pinError) {
+        setResultMessage(
+          gt("Created {name} on disk, but it was not pinned ({reason}).", {
+            name: result.value.name,
+            reason: formatSkillsError(result.value.pinError, gt),
+          }),
+        );
+        return;
+      }
+      if (!result.value.discovered) {
+        setResultMessage(
+          gt("Created {name}, but the provider does not list it yet. Refresh and pin it later.", {
+            name: result.value.name,
+          }),
+        );
+        return;
+      }
+      onClose();
+    } finally {
+      setSubmitting(false);
     }
-    if (!result.value.discovered) {
-      setResultMessage(
-        gt("Created {name}, but the provider does not list it yet. Refresh and pin it later.", {
-          name: result.value.name,
-        }),
-      );
-      return;
-    }
-    onClose();
   };
 
   const pendingRadioReason = submitting ? gt("Creating skill…") : undefined;
@@ -258,8 +259,7 @@ export function SkillsCreateSheet(props: {
   return (
     <Sheet
       title={gt("New skill")}
-      dismissDisabled={submitting}
-      onRequestClose={!submitting && hasUnsavedInput ? requestClose : undefined}
+      onRequestClose={hasUnsavedInput ? requestClose : undefined}
       onClose={onClose}
     >
       <ScrollView
@@ -441,13 +441,7 @@ export function SkillsCreateSheet(props: {
                 label={submitting ? gt("Creating…") : gt("Create skill")}
                 onPress={() => void handleSubmit()}
               />
-              <Button
-                size="compact"
-                tone="text"
-                disabled={submitting}
-                label={gt("Cancel")}
-                onPress={requestClose}
-              />
+              <Button size="compact" tone="text" label={gt("Cancel")} onPress={requestClose} />
             </View>
           </>
         )}

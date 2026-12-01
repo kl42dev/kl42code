@@ -174,7 +174,6 @@ export function SkillsDetailSheet(props: {
 
   const requestClose = () => {
     if (handlingTickRef.current) return;
-    if (effectiveGuard?.kind === "in-flight") return;
     if (effectiveGuard?.kind === "step-back") {
       handlingTickRef.current = true;
       queueMicrotask(() => {
@@ -222,10 +221,7 @@ export function SkillsDetailSheet(props: {
   return (
     <Sheet
       title={detail ? detailTitle(detail, gt) : gt("Package tools")}
-      dismissDisabled={effectiveGuard?.kind === "in-flight"}
-      onRequestClose={
-        effectiveGuard && effectiveGuard.kind !== "in-flight" ? requestClose : undefined
-      }
+      onRequestClose={effectiveGuard ? requestClose : undefined}
       onClose={close}
     >
       <ScrollView
