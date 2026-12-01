@@ -774,8 +774,9 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         expect(openDescriptors.size).toBe(0);
         expect(input.args).toContain("core.fsmonitor=false");
         expect(input.args).toContain("core.hooksPath=/dev/null");
-        expect(input.env?.GIT_CONFIG_GLOBAL).toBe("/dev/null");
-        expect(input.env?.GIT_CONFIG_NOSYSTEM).toBe("1");
+        expect(input.args).toContain("core.pager=cat");
+        expect("GIT_CONFIG_GLOBAL" in (input.env ?? {})).toBe(false);
+        expect("GIT_CONFIG_NOSYSTEM" in (input.env ?? {})).toBe(false);
         expect(input.env?.GIT_OPTIONAL_LOCKS).toBe("0");
         expect(input.env?.GIT_NO_LAZY_FETCH).toBe("1");
         expect(input.timeoutMs).toBe(5_000);
@@ -812,6 +813,67 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
       ]);
       expect(openDescriptors.size).toBe(0);
     }),
+  );
+
+  it.effect(
+    "honors global Git configuration when verifying ignore effectiveness on registered and linked checkouts",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* repoFixture();
+
+        // Remove any local core.ignoreCase so Git falls back to the user's global configuration.
+        git(fx.repo, "config", "core.ignoreCase", "false");
+        git(fx.repo, "config", "--unset", "core.ignoreCase");
+
+        const globalConfig = fx.path.join(fx.temp, "global.gitconfig");
+        const xdgConfig = fx.path.join(fx.temp, "xdg");
+        NodeFS.mkdirSync(fx.path.join(xdgConfig, "git"), { recursive: true });
+        NodeFS.writeFileSync(globalConfig, "[core]\n\tignoreCase = true\n");
+
+        const globalEnv = {
+          GIT_CONFIG_GLOBAL: globalConfig,
+          GIT_CONFIG_NOSYSTEM: "1",
+          XDG_CONFIG_HOME: xdgConfig,
+        };
+        const layer = withVcsSpy((input, run) =>
+          run({ ...input, env: { ...globalEnv, ...input.env } }),
+        );
+
+        for (const [cwd, target] of [
+          [fx.repo, fx.registeredTarget()],
+          [fx.worktree, fx.worktreeTarget()],
+        ] as const) {
+          NodeFS.writeFileSync(fx.path.join(cwd, ".gitignore"), `!/${STAGE_SLOT.toUpperCase()}/\n`);
+          NodeFS.mkdirSync(fx.path.join(cwd, STAGE_SLOT), { recursive: true });
+          NodeFS.writeFileSync(fx.path.join(cwd, STAGE_SLOT, "SKILL.md"), "slot payload\n");
+
+          const outcome = yield* Effect.flatMap(Excludes.GitSkillExcludes, (service) =>
+            service.sync({
+              target,
+              environmentId: ENV_A,
+              rules: { managedLinkLeaves: [], slotsInUse: true },
+              verifyPaths: [STAGE_SLOT],
+            }),
+          ).pipe(Effect.provide(layer));
+
+          const status = NodeChildProcess.execFileSync(
+            "git",
+            ["-c", "core.hooksPath=/dev/null", "status", "--porcelain", "--untracked-files=all"],
+            {
+              cwd,
+              encoding: "utf8",
+              env: { ...process.env, ...globalEnv },
+            },
+          );
+          expect(status).toContain(STAGE_SLOT);
+          expect(outcome).toMatchObject({
+            status: "ineffective",
+            name: STAGE_SLOT,
+            obstruction: "negated",
+          });
+        }
+      }),
   );
 
   it.effect(

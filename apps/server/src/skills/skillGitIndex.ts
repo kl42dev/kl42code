@@ -92,18 +92,12 @@ function hardenedSkillGitArgs(git: SkillGitLocation, nullDevice: string): Readon
   ];
 }
 
-function hardenedSkillGitEnv(
-  git: SkillGitLocation,
-  nullDevice: string,
-  indexFile?: string,
-): NodeJS.ProcessEnv {
+function hardenedSkillGitEnv(git: SkillGitLocation, indexFile?: string): NodeJS.ProcessEnv {
   return {
     ...(indexFile === undefined ? {} : { GIT_INDEX_FILE: indexFile }),
     GIT_COMMON_DIR: git.commonDir,
     GIT_OPTIONAL_LOCKS: "0",
     GIT_NO_LAZY_FETCH: "1",
-    GIT_CONFIG_GLOBAL: nullDevice,
-    GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG: undefined,
     GIT_CONFIG_PARAMETERS: undefined,
     GIT_CONFIG_COUNT: undefined,
@@ -146,7 +140,7 @@ export const makeCheckSkillGitIgnore = Effect.gen(function* () {
         ],
         stdin: `${paths.join("\0")}\0`,
         allowNonZeroExit: true,
-        env: hardenedSkillGitEnv(git, nullDevice),
+        env: hardenedSkillGitEnv(git),
         timeoutMs: SKILL_GIT_READ_TIMEOUT_MS,
         maxOutputBytes: SKILL_GIT_READ_MAX_OUTPUT_BYTES,
         outputMode: "error",
@@ -224,7 +218,7 @@ export const makeListSkillGitTrackedPaths = Effect.gen(function* () {
         command: "git",
         cwd: git.repoRoot,
         args: [...hardenedSkillGitArgs(git, nullDevice), "ls-files", "-z", "--", ...specs],
-        env: hardenedSkillGitEnv(git, nullDevice, index),
+        env: hardenedSkillGitEnv(git, index),
         timeoutMs: SKILL_GIT_READ_TIMEOUT_MS,
         maxOutputBytes: SKILL_GIT_READ_MAX_OUTPUT_BYTES,
         outputMode: "error",
