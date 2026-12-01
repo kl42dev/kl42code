@@ -14,7 +14,6 @@ import { type SkillsAuthority } from "./skillsAuthority.ts";
 import { invalidCursor, type SkillsSources } from "./skillsSources.ts";
 import { createSkillsActionRuns, type ActionScope } from "./skillsActionRuns.ts";
 import type {
-  SkillsDetail,
   SkillsManagerAdapter,
   SkillsResult,
   SkillsRowView,
@@ -32,9 +31,12 @@ import {
   transitionSkillsPanel,
   type Detail,
   type ActionPanel,
+  type PanelDetail,
 } from "./skillsActionPanel.ts";
 import { createSkillsRelayReview } from "./skillsRelayReview.ts";
 import { revalidateSkillsDetail } from "./skillsActionRevalidation.ts";
+import { createSkillsToolsLaunch } from "./skillsToolsLaunch.ts";
+import { createSkillsDetailProjection } from "./skillsDetailProjection.ts";
 
 const denied = { ok: false, error: "denied" } as const;
 const stale = { ok: false, error: "stale" } as const;
@@ -54,7 +56,7 @@ export type SkillsPanelOpen = (
   owners: ActionPanel["owners"],
   row: SkillsRowView | undefined,
   operation: SkillsDetailOperation,
-  load: (signal: AbortSignal, panel: ActionPanel) => Promise<SkillsDetail>,
+  load: (signal: AbortSignal, panel: ActionPanel) => Promise<PanelDetail>,
 ) => Promise<SkillsResult>;
 export function createSkillsActions(
   read: () => SkillsView,
@@ -68,7 +70,6 @@ export function createSkillsActions(
   let panel: ActionPanel | null = null;
   const pins = createSkillsPinEdits(read, auth, selectedDriver, () => panel);
   let tools: ActionPanel | null = null;
-  let seedTools = read().context.packageTools === true;
   const toolsTarget = () => (tools?.detail.kind === "package" ? tools.detail.target : null);
   const detail = () => panel?.detail ?? null;
   const canAct = () => read().visible && (!panel || panel.state.kind === "current");
@@ -97,9 +98,10 @@ export function createSkillsActions(
   }
   function begin(
     owners: ActionPanel["owners"],
-    value: SkillsDetail = { kind: "loading" },
+    value: PanelDetail = { kind: "loading" },
     row?: SkillsRowView,
   ) {
+    toolsLaunch.reset();
     close();
     return (panel = createSkillsPanel(owners, read().launch, value, row));
   }
@@ -107,7 +109,7 @@ export function createSkillsActions(
     owners: ActionPanel["owners"],
     row: SkillsRowView | undefined,
     operation: SkillsDetailOperation,
-    load: (signal: AbortSignal, panel: ActionPanel) => Promise<SkillsDetail>,
+    load: (signal: AbortSignal, panel: ActionPanel) => Promise<PanelDetail>,
   ): Promise<SkillsResult> {
     const p = begin(owners, undefined, row);
     const signal = p.controller.signal;
@@ -186,9 +188,11 @@ export function createSkillsActions(
     sources,
     panel: () => panel,
     pins,
+    open,
     close: leaveDetail,
     run,
     blocked,
+    openingReason,
     canAct,
     targetId,
     publishReceipt,
@@ -300,25 +304,13 @@ export function createSkillsActions(
     else settle(result);
   }
   function sourceChanged() {
-    if (seedTools && read().visible) {
-      const connect = read().tab === "connect";
-      const reason = connect ? connectToolsReason() : localToolsReason();
-      if (reason === "no-public-config" || (reason === "denied" && !auth.value().waiting))
-        seedTools = false;
-      if (!reason)
-        openTools(
-          connect
-            ? { kind: "connect", scope: null, source: null, packageId: null, revisionId: null }
-            : { kind: "local", ref: null },
-          undefined,
-          false,
-        );
-    }
+    toolsLaunch.advance();
     advance();
   }
   const {
     localToolsReason,
     connectToolsReason,
+    packageToolsReason,
     pinsReason,
     instructionsReason,
     checkoutReason,
@@ -342,6 +334,14 @@ export function createSkillsActions(
     live,
     actionRow,
   });
+  const toolsLaunch = createSkillsToolsLaunch({
+    read,
+    auth,
+    sources,
+    localReason: localToolsReason,
+    connectReason: connectToolsReason,
+    open: (target) => openTools(target, undefined, false),
+  });
   const checkout = createSkillsCheckoutActions({
     read,
     auth,
@@ -358,8 +358,19 @@ export function createSkillsActions(
   ) =>
     sources.rowReason(ref) ??
     (ref.kind === "connect" ? (source ? connectToolsReason(source) : "needs-choice") : local);
+  const projectDetail = createSkillsDetailProjection({
+    pins,
+    files,
+    checkout,
+    selection,
+    blocked,
+    pinBlocked,
+    packageToolsReason,
+    rowToolsReason,
+    actionRow,
+    spaceLabel: sources.spaceLabel,
+  });
   function openTools(target: SkillsPackageTarget, row?: SkillsRowView, notify = true) {
-    seedTools = false;
     const owners =
       target.kind === "local"
         ? ["local" as const]
@@ -426,6 +437,8 @@ export function createSkillsActions(
     switch (operation.kind) {
       case "row":
         return sources.openRowReason(operation.ref) ?? (actionRow(operation.ref) ? null : "stale");
+      case "created-copy":
+        return files.createdCopyReadReason(operation.ref);
       case "pins":
         return pinsReason("driver", operation.driver);
       case "instructions":
@@ -457,7 +470,16 @@ export function createSkillsActions(
         const owners = row.package
           ? [row.package.source.scope]
           : row.view.chips.map((c) => c.ref.source.scope);
-        begin(owners, { kind: "connect", row: row.view, action: picked?.ref ?? null }, row.view);
+        begin(
+          owners,
+          {
+            kind: "connect",
+            row: row.view,
+            action: picked?.ref ?? null,
+            ...(row.package && { spaceLabel: row.package.spaceLabel }),
+          },
+          row.view,
+        );
         changed();
       } else void openRow(row);
     },
@@ -496,19 +518,11 @@ export function createSkillsActions(
       if (!localToolsReason()) openTools({ kind: "local", ref: null });
     },
     openConnectTools(scope) {
-      if (connectToolsReason()) return;
-      if (scope) sources.setTeamScope(scope, true);
-      const source = scope ? (sources.space(scope)?.ref ?? null) : null;
-      openTools({
-        kind: "connect",
-        scope: scope ?? null,
-        source,
-        packageId: null,
-        revisionId: null,
-      });
+      toolsLaunch.openConnect(scope);
+      changed();
     },
     closePackageTools() {
-      seedTools = false;
+      toolsLaunch.reset();
       tools = null;
       close();
       changed();
@@ -528,6 +542,8 @@ export function createSkillsActions(
           const row = actionRow(operation.ref);
           return row ? openRow(row) : Promise.resolve(stale);
         }
+        case "created-copy":
+          return methods.openCreatedSkill(operation.ref);
         case "pins":
           return methods.openPins("driver", operation.driver);
         case "instructions":
@@ -706,6 +722,7 @@ export function createSkillsActions(
     | "resetPins"
     | "clearPins"
     | "createSkill"
+    | "openCreatedSkill"
     | "saveFile"
     | "deleteFile"
     | "rereadFile"
@@ -733,7 +750,9 @@ export function createSkillsActions(
       return {
         open: (ref: SkillsRowView["ref"]) => opener ?? sources.openRowReason(ref, localRead),
         tools: (ref: SkillsRowView["ref"], source?: Parameters<typeof rowToolsReason>[1]) =>
-          rowToolsReason(ref, source, localTools),
+          ref.kind === "inventory" || (ref.kind === "connect" && ref.actions.length)
+            ? "not-applicable"
+            : rowToolsReason(ref, source, localTools),
       };
     },
     pinAffordance,
@@ -773,10 +792,10 @@ export function createSkillsActions(
       }
     },
     sourceChanged,
-    reset(seed: boolean) {
+    reset(seed: boolean, scope?: Parameters<typeof toolsLaunch.reset>[1]) {
       close();
       tools = null;
-      seedTools = seed;
+      toolsLaunch.reset(seed, scope);
     },
     portable(id: SkillsView["context"]["environmentId"]) {
       const active = runs.detail();
@@ -789,48 +808,28 @@ export function createSkillsActions(
       const current = detail();
       const editing = edited();
       const pinEdits = pins.affordance(current?.kind === "pins" ? editing : null, pinBlocked());
+      const writeLock = skillCapability(lockReason(current));
       const remote = remoteAffordance(true);
       const fileRow = current?.kind === "inventory" ? actionRow(current.row.ref) : undefined;
       const filePins = fileRow ? pinAffordance()(fileRow) : [];
       return {
-        detail:
-          current?.kind === "pins" && read().visible
-            ? pins.describe(editing ?? current, pinBlocked())
-            : current?.kind === "inventory"
-              ? files.describe(current)
-              : current?.kind === "local"
-                ? {
-                    ...selection.describe(current),
-                    tools: skillCapability(blocked() ?? rowToolsReason(current.ref)),
-                  }
-                : current?.kind === "package"
-                  ? { ...current, remoteActions: current.actions.map((ref) => remote(ref)) }
-                  : current?.kind === "connect"
-                    ? {
-                        ...current,
-                        tools: skillCapability(
-                          blocked() ??
-                            rowToolsReason(
-                              current.row.ref,
-                              current.action?.source ?? actionRow(current.row.ref)?.package?.source,
-                            ),
-                        ),
-                        remoteActions: current.row.chips.map(({ ref }) => remote(ref)),
-                      }
-                    : current,
+        detail: projectDetail(current, read().visible, editing, writeLock, remote),
         busy: runs.busy() || p?.kind === "loading",
         detailStatus: panel?.state.kind === "current" ? undefined : panel?.state.kind,
         packageTools: panel !== null && tools !== null,
         toolsTarget: panel ? toolsTarget() : null,
+        connectToolsLaunch: toolsLaunch.snapshot(),
         controls: {
           openLocalTools: skillCapability(localToolsReason()),
           openConnectTools: skillCapability(connectToolsReason()),
-          closePackageTools: skillCapability(seedTools || tools ? null : "needs-detail"),
+          closePackageTools: skillCapability(
+            toolsLaunch.present() || tools ? null : "needs-detail",
+          ),
           closeDetail: skillCapability(panel ? null : "needs-detail"),
           openInstructions: skillCapability(instructionsReason()),
           openCheckout: skillCapability(checkoutReason(false)),
           openRegisteredCheckout: skillCapability(checkoutReason(true)),
-          writeLock: skillCapability(lockReason(current)),
+          writeLock,
           saveFile: skillCapability(fileEditReason(current, "save")),
           deleteFile: skillCapability(fileEditReason(current, "delete")),
           rereadFile:
@@ -869,7 +868,7 @@ export function createSkillsActions(
         actionPermissions: {
           saveFile: !fileEditReason(current, "save"),
           deleteFile: !fileEditReason(current, "delete"),
-          writeLock: !lockReason(current),
+          writeLock: writeLock.enabled,
           confirmPull: p?.kind === "pull" && !confirmReason(p),
           confirmPublish: p?.kind === "publish" && !confirmReason(p),
         },

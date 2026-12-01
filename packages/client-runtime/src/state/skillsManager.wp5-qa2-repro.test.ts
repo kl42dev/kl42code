@@ -612,7 +612,7 @@ describe("Skills manager QA-2 regressions", () => {
       else h.adapter.closeDetail();
       finished.resolve({ name: "skill", filePath: "/u/skill/SKILL.md", discovered: true });
       expect(signal.aborted).toBe(false);
-      await expect(result).resolves.toEqual({
+      await expect(result).resolves.toMatchObject({
         ok: true,
         value: { name: "skill", discovered: true, pinned: false, pinError: "stale" },
       });
@@ -639,7 +639,7 @@ describe("Skills manager QA-2 regressions", () => {
       h.adapter.getSnapshot().target.id,
     );
     h.adapter.setContext(contextB);
-    await expect(result).resolves.toEqual({
+    await expect(result).resolves.toMatchObject({
       ok: true,
       value: { name: "created", discovered: true, pinned: false, pinError: "stale" },
     });
@@ -1208,7 +1208,7 @@ describe("Skills manager QA-2 ordering controls", () => {
       true,
       h.adapter.getSnapshot().target.id,
     );
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       value: { name: "disk-ok", discovered: true, pinned: false, pinError: "io-error" },
     });

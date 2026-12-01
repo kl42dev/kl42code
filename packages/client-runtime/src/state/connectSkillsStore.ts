@@ -555,7 +555,9 @@ export class ConnectSkillsCoordinator {
   }
 
   private get teamsStatus() {
-    return this.capabilities?.teamScopes ? this.authority.snapshot.directory.status : "idle";
+    if (!this.capabilities?.teamScopes) return "idle";
+    const status = this.authority.snapshot.directory.status;
+    return status === "idle" && this.authority.directoryPending ? "loading" : status;
   }
 
   private nowMs(): number {
@@ -750,7 +752,10 @@ export class ConnectSkillsCoordinator {
           const failure = classifySkillsFailure(probeError);
           for (const slot of this.slots.values()) {
             if (slot.first) slot.stale = true;
-            else if (!this.capabilities && slot.status === "idle") {
+            else if (
+              (!this.capabilities || this.hasVisibleDemandFor(slot.scope)) &&
+              slot.status === "idle"
+            ) {
               slot.status = "error";
               slot.error = failure;
             }

@@ -522,12 +522,27 @@ describe("Skills demand and permission matrix", () => {
       ],
       off: ["getSelection", "previewSelection", "import", "transfer", "writeCheckoutLock"],
     },
-  ])("$label", (row) => {
+  ])("$label", async (row) => {
     using h = setup(row);
     h.open();
     const { permissions } = h.adapter.getSnapshot();
     for (const name of row.on) expect(permissions[name as CommandName], name).toBe(true);
     for (const name of row.off) expect(permissions[name as CommandName], name).toBe(false);
+    if (row.profile) {
+      await expect(
+        h.adapter.openCreatedSkill({
+          target: h.adapter.getSnapshot().target.id,
+          input: {
+            instanceId: ProviderInstanceId.make("codex"),
+            cwd: "/worktree",
+            skillName: "fresh",
+          },
+          filePath: "/worktree/.agents/skills/fresh/SKILL.md",
+          scope: "project",
+        }),
+      ).resolves.toEqual({ ok: false, error: "denied" });
+      expect(h.names()).not.toContain("readActivePromptSkill");
+    }
     if (row.old) {
       h.adapter.refresh();
       expect(h.names().every((name) => name === "list")).toBe(true);
@@ -644,7 +659,17 @@ describe("Skills result windows and late replies", () => {
     await h.when(() => h.names().length - 2 + h.loadMore.mock.calls.length === 4);
     expect(h.names().length - 2 + h.loadMore.mock.calls.length).toBe(4);
     expect(h.loadMore).toHaveBeenCalledTimes(1);
-    expect(h.adapter.getSnapshot().sourceProgress.local?.reason).toBe("indexing");
+    h.adapter.setTab("library");
+    const continuing = await h.when(({ sources }) =>
+      sources.some(({ id, continuation }) => id === "local" && continuation.enabled),
+    );
+    expect(continuing.sourceProgress.local?.reason).toBe("indexing");
+    const cursor = "local" + localPage;
+    h.adapter.loadMore("local");
+    expect(h.counts.at(-1)).toMatchObject({
+      name: "listLibrarySkillSummaries",
+      request: { input: { cursor } },
+    });
   });
 
   it("restarts inventory on cursor expiry and never previews the replaced ref", async () => {
@@ -1698,7 +1723,7 @@ describe("Skills shell contracts", () => {
     using h = setup({
       connect: {
         account,
-        spaces: teams.map((id) => space(id)),
+        spaces: [space("private"), ...teams.map((id) => space(id))],
         teamsStatus: "ready",
         evictionGeneration: 0,
       },
@@ -2019,7 +2044,15 @@ it.each([
         true,
         h.adapter.getSnapshot().target.id,
       ),
-    ).resolves.toEqual({ ok: true, value: { name: "created", discovered, pinned } });
+    ).resolves.toMatchObject({
+      ok: true,
+      value: {
+        name: "created",
+        discovered,
+        pinned,
+        createdCopy: { kind: discovered ? "discovered" : "not-discovered-yet" },
+      },
+    });
     const write = h.counts.find(({ name }) => name === "setActivePrompts")?.request;
     expect(write).toEqual(
       pinned
@@ -2132,10 +2165,7 @@ describe("Skills suspension", () => {
       h.adapter.setSuspended(true);
       expect(signal.aborted).toBe(order !== "before suspension");
       expect(h.adapter.getSnapshot()).toMatchObject({ suspended: true, visible: false });
-      expect(h.adapter.getSnapshot().detail).toEqual({
-        ...detail,
-        reread: { enabled: false, reason: "suspended" },
-      });
+      expect(h.adapter.getSnapshot().detail).toEqual(detail);
       if (order === "while suspended") {
         old.resolve({ status: "ready", items: [], nextCursor: null });
         await old.promise;
@@ -2150,10 +2180,7 @@ describe("Skills suspension", () => {
       await expect(h.adapter.saveFile("draft", h.adapter.getSnapshot().target.id)).resolves.toEqual(
         { ok: false, error: "denied" },
       );
-      expect(h.adapter.getSnapshot().detail).toEqual({
-        ...detail,
-        reread: { enabled: false, reason: "suspended" },
-      });
+      expect(h.adapter.getSnapshot().detail).toEqual(detail);
       expect(h.names()).toEqual([
         "listSkillInventory",
         "listLibrarySkillSummaries",
@@ -2569,10 +2596,7 @@ describe("Skills suspension", () => {
       await expect(write).resolves.toEqual(result);
       expect(completed).toHaveBeenCalledExactlyOnceWith(result);
       if (!failed) {
-        expect(h.adapter.getSnapshot().detail).toEqual({
-          ...detail,
-          reread: { enabled: false, reason: "suspended" },
-        });
+        expect(h.adapter.getSnapshot().detail).toEqual(detail);
         expect(h.names()).toEqual([
           "listSkillInventory",
           "listLibrarySkillSummaries",
@@ -2686,6 +2710,7 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("inventory", adapter);
   adapter.setSuspended(true);
   save("suspendedFile", adapter);
+  expect(fixture.suspendedFile?.controls.rereadFile.reason).toBe("not-applicable");
   adapter.setSuspended(false);
   await h.when(({ permissions }) => permissions.saveFile);
   using missing = setup({
@@ -2714,6 +2739,8 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   adapter.setTeamScopes([team]);
   save("coalesced", adapter);
   const row = adapter.getSnapshot().rows[0]!;
+  adapter.openDetail(row.ref);
+  save("coalescedChooseToolsSpace", adapter);
   adapter.openDetail(row.ref, teamSpace.ref);
   save("connect", adapter);
   adapter.setSuspended(true);
@@ -2786,6 +2813,97 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   accountTools.open();
   accountTools.adapter.openConnectTools();
   save("accountTools", accountTools.adapter);
+  using defaultTools = setup({
+    context: { ...context, requestedTab: "connect", packageTools: true },
+  });
+  defaultTools.open();
+  save("defaultConnectToolsWaitingForSignIn", defaultTools.adapter);
+  const namedContext = { ...context, connectScope: team };
+  using unconfiguredTools = setup({ context: namedContext, hasCloudPublicConfig: false });
+  unconfiguredTools.open();
+  save("namedToolsWaitingForAddress", unconfiguredTools.adapter);
+  using coldTools = setup({ context: namedContext });
+  save("namedToolsBeforeObservation", coldTools.adapter);
+  coldTools.open();
+  save("namedToolsWaitingForSession", coldTools.adapter);
+  coldTools.publishConnect({ ...remote([personal]), teamsStatus: "loading" });
+  save("namedToolsWaitingForDirectory", coldTools.adapter);
+  coldTools.publishConnect({ ...remote([personal]), teamsStatus: "error" });
+  save("namedToolsWaitingForKnownTeam", coldTools.adapter);
+  coldTools.publishConnect(remote([personal, teamSpace]));
+  save("namedToolsOpened", coldTools.adapter);
+  coldTools.publishConnect({
+    ...remote([personal, { ...teamSpace, status: "loading" }]),
+    teamsStatus: "loading",
+  });
+  save("scopedPackageToolsDirectoryLoading", coldTools.adapter);
+  coldTools.publishConnect({
+    ...remote([personal, { ...teamSpace, stale: true }]),
+    teamsStatus: "error",
+  });
+  save("failedTeamDirectoryRetry", coldTools.adapter);
+  coldTools.adapter.setSuspended(true);
+  save("suspendedTeamDirectoryRetry", coldTools.adapter);
+  coldTools.adapter.setContext({ ...namedContext, savedThreadId: null, draftProjectId: project });
+  save("suspendedConnectAfterContextChange", coldTools.adapter);
+  using absentTools = setup({ context: namedContext, connect: remote([personal]) });
+  absentTools.open();
+  save("namedToolsSpaceNotFound", absentTools.adapter);
+  absentTools.publishConnect(remote([personal, teamSpace]));
+  save("namedToolsOpenedAfterMissingSpace", absentTools.adapter);
+  const personalContext = { ...context, connectScope: "private" as const };
+  const idlePersonal = {
+    ...personal,
+    mode: "base",
+    status: "idle",
+    first: null,
+    lastVerifiedAt: null,
+  } as const;
+  using hostedPersonal = setup({
+    context: personalContext,
+    connect: {
+      ...remote([{ ...idlePersonal, ref: { ...personal.ref, origin: "" } }]),
+      account: { ...account, origin: "" },
+      teamsStatus: "idle",
+    },
+  });
+  hostedPersonal.open();
+  save("namedPersonalWaitingForOrigin", hostedPersonal.adapter);
+  hostedPersonal.publishConnect({
+    ...remote([
+      {
+        ...idlePersonal,
+        ref: { ...personal.ref, generation: 2 },
+        mode: "skills",
+        status: "loading",
+      },
+    ]),
+    teamsStatus: "idle",
+  });
+  save("namedPersonalOpenedAfterOrigin", hostedPersonal.adapter);
+  const emptyTeam: ConnectSkillsSpace = {
+    ...teamSpace,
+    mode: "base",
+    first: {
+      kind: "packages",
+      packages: [{ packageId, revisionCount: 1, latestPublishedAt: head().publishedAt }],
+      nextCursor: null,
+    },
+  };
+  const emptyPersonal: ConnectSkillsSpace = {
+    ...personal,
+    first: { kind: "packages", packages: [], nextCursor: null },
+  };
+  using emptySpace = setup({ context: namedContext, connect: remote([emptyPersonal, emptyTeam]) });
+  emptySpace.open();
+  save("emptyNamedTeamPackage", emptySpace.adapter);
+  emptySpace.publishConnect(remote([emptyPersonal, { ...emptyTeam, displayName: team }]));
+  save("emptyUnresolvedTeamPackage", emptySpace.adapter);
+  emptySpace.adapter.setQuery("review");
+  await emptySpace.when(({ rows }) => rows.some(({ ref }) => ref.kind === "inventory"));
+  save("rowToolsSearch", emptySpace.adapter);
+  emptySpace.adapter.setSuspended(true);
+  save("suspendedRowTools", emptySpace.adapter);
   using noConfig = setup({ hasCloudPublicConfig: false });
   noConfig.adapter.setTab("connect");
   noConfig.open();
@@ -2806,6 +2924,18 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
     ["lockCurrent", { ...checkoutPin, status: "valid" }],
     ["lockNeedsInspection", { ...checkoutPin, selectionDigest: null }],
     ["lockUnwritable", { ...checkoutPin, checkoutState: "worktree-missing" }],
+    ["lockRegenerate", { ...checkoutPin, status: "stale" }],
+    ["lockInvalid", { ...checkoutPin, status: "invalid" }],
+    ["lockUnreadable", { ...checkoutPin, status: "invalid", lockGeneration: null }],
+    ["lockSelectionConflict", { ...checkoutPin, status: "conflict" }],
+    [
+      "lockBlockedMcp",
+      {
+        ...checkoutPin,
+        status: "conflict",
+        blockedMcp: [{ packageId, revisionId, componentId, reason: "broker-required" }],
+      },
+    ],
   ] as const) {
     lock = pin;
     await nestedTools.adapter.openCheckout(true);
@@ -2825,6 +2955,9 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   d.open();
   await d.when(({ rows }) => rows.length > 0);
   save("draft", d.adapter);
+  d.adapter.setSuspended(true);
+  save("suspendedNoGroupReturn", d.adapter);
+  expect(fixture.suspendedNoGroupReturn?.controls.returnToGroup.reason).toBe("not-applicable");
   const scratchProject = { ...held.projects[0]!, isScratch: true } as const;
   using s = setup({
     context: { ...context, isScratch: true },
@@ -3096,6 +3229,53 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("unrequestedCreatePin", coverage.adapter);
   coverage.adapter.setTab("library");
   save("creationWithoutPinScope", coverage.adapter);
+  coverage.adapter.setTab("environment");
+  save("personalCreationDefault", coverage.adapter);
+  const filePath = "/worktree/.agents/skills/fresh/SKILL.md";
+  using discovered = setup({
+    capabilities: { providers: [creatableProvider("codex")] },
+    replies: {
+      createActivePromptSkill: fake({
+        name: "fresh",
+        filePath,
+        scope: "project",
+        discovered: true,
+      }),
+      readActivePromptSkill: fake({
+        found: true,
+        name: "fresh",
+        filePath,
+        editable: true,
+        deletable: true,
+        rawContent: "Created",
+        body: "Created",
+        truncated: false,
+        fileId: "created-file",
+        revision: "created-revision",
+      }),
+    },
+  });
+  discovered.adapter.setQuery("unmatched");
+  discovered.open();
+  const created = await discovered.adapter.createSkill(
+    {
+      instanceId: ProviderInstanceId.make("codex"),
+      scope: "project",
+      name: "Fresh",
+      body: "Created",
+    },
+    false,
+    discovered.adapter.getSnapshot().target.id,
+  );
+  if (!created.ok || created.value.createdCopy.kind !== "discovered")
+    throw new Error("Expected discovered skill");
+  save("discoveredCreateReceipt", discovered.adapter);
+  await expect(
+    discovered.adapter.openCreatedSkill(created.value.createdCopy.ref),
+  ).resolves.toMatchObject({ ok: true });
+  save("createdCopyDetail", discovered.adapter);
+  discovered.adapter.setTab("library");
+  save("createdCopyOtherTarget", discovered.adapter);
 
   for (const [key, deleted, remaining] of [
     ["deletedKeptCopy", true, "some"],
@@ -3328,6 +3508,13 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
         sourceProgress.inventory?.reason === coverageReason &&
         sourceProgress.local?.reason === localStatus,
     );
+    if (localStatus === "index-too-large") {
+      save("exactPackageFilterOffered", progress.adapter);
+      progress.adapter.setLocalPackageFilter(packageId);
+      save("exactPackageFilterApplied", progress.adapter);
+      progress.adapter.setSuspended(true);
+      save("exactPackageFilterSuspended", progress.adapter);
+    }
   }
   for (const reason of [
     "target-unavailable",

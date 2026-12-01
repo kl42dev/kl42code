@@ -1,6 +1,5 @@
-import type { ActionPanel, Detail } from "./skillsActionPanel.ts";
+import type { ActionPanel, Detail, PanelDetail } from "./skillsActionPanel.ts";
 import { checkoutInput, type SkillsAuthority } from "./skillsAuthority.ts";
-import type { SkillsDetail } from "./skillsManagerTypes.ts";
 import type { SkillsView } from "./skillsManager.ts";
 import type { SkillsSources } from "./skillsSources.ts";
 import type { createSkillsFileActions } from "./skillsFileActions.ts";
@@ -11,16 +10,36 @@ type Result =
   | { readonly kind: "checking" }
   | { readonly kind: "revoked" }
   | { readonly kind: "stale"; readonly cause: "source" | "identity" }
-  | { readonly kind: "current"; readonly detail?: SkillsDetail; readonly row?: ActionPanel["row"] };
+  | { readonly kind: "current"; readonly detail?: PanelDetail; readonly row?: ActionPanel["row"] };
 
 const identityChanged = { kind: "stale", cause: "identity" } as const;
 const sourceFailed = { kind: "stale", cause: "source" } as const;
 const checking = { kind: "checking" } as const;
-const current = (detail?: SkillsDetail, row?: ActionPanel["row"]): Result => ({
+const current = (detail?: PanelDetail, row?: ActionPanel["row"]): Result => ({
   kind: "current",
   ...(detail && { detail }),
   ...(row && { row }),
 });
+
+function verifyInventoryDetail(detail: Detail<"inventory">, latest: Detail<"inventory">): Result {
+  if (
+    detail.status !== latest.status ||
+    detail.content !== latest.content ||
+    detail.truncated !== latest.truncated ||
+    reuseUnchanged(detail.binding, latest.binding) !== detail.binding
+  )
+    return identityChanged;
+  return current(
+    {
+      ...latest,
+      ...(detail.displayPath && {
+        displayPath: detail.displayPath,
+        copyIdentity: { ...latest.copyIdentity, path: detail.displayPath },
+      }),
+    },
+    latest.createdCopyRef ? undefined : latest.row,
+  );
+}
 
 export function revalidateSkillsDetail(
   panel: ActionPanel,
@@ -33,6 +52,15 @@ export function revalidateSkillsDetail(
   const { detail, owners, controller, destination } = panel;
   const launch = read().launch;
   if (panel.consumed) return identityChanged;
+  if (detail.kind === "inventory" && detail.createdCopyRef) {
+    const { waiting, restricted, authorization } = auth.value();
+    if (waiting) return checking;
+    if (restricted || authorization?.session.teamHost) return { kind: "revoked" };
+    if (files.createdCopyReadReason(detail.createdCopyRef)) return sourceFailed;
+    return files
+      .readCreatedInventory(detail.createdCopyRef, controller.signal)
+      .then((latest) => verifyInventoryDetail(detail, latest));
+  }
   if (owners.some((id) => id === "inventory" || id === "local")) {
     if (!launch.inventoryTarget) return sourceFailed;
     const { authorization, restricted } = auth.value();
@@ -83,23 +111,7 @@ export function revalidateSkillsDetail(
   ) {
     return files.readInventory(row, controller.signal).then((latest) => {
       if (detail.kind === "loading") return current(latest, latest.row);
-      if (
-        detail.status !== latest.status ||
-        detail.content !== latest.content ||
-        detail.truncated !== latest.truncated ||
-        reuseUnchanged(detail.binding, latest.binding) !== detail.binding
-      )
-        return identityChanged;
-      return current(
-        {
-          ...latest,
-          ...(detail.displayPath && {
-            displayPath: detail.displayPath,
-            copyIdentity: { ...latest.copyIdentity, path: detail.displayPath },
-          }),
-        },
-        latest.row,
-      );
+      return verifyInventoryDetail(detail, latest);
     });
   }
   switch (detail.kind) {
@@ -117,7 +129,15 @@ export function revalidateSkillsDetail(
         detail.action &&
         row.view.chips.find((chip) => chip.ref.source === detail.action?.source)?.ref;
       if (detail.action && (!action || !sources.exact(action.source))) return sourceFailed;
-      return current({ ...detail, row: row.view, action: action ?? null }, row.view);
+      return current(
+        {
+          ...detail,
+          row: row.view,
+          action: action ?? null,
+          ...(row.package && { spaceLabel: row.package.spaceLabel }),
+        },
+        row.view,
+      );
     }
     case "local":
       return row?.view.ref.kind === "local"
