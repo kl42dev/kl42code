@@ -166,7 +166,7 @@ describe("Skills source generation guards", () => {
       notify();
     };
     sources.open(store);
-    const ref = sources.rows()[0]!.chips[0]!.ref;
+    const ref = sources.rows()[0]!.view.chips[0]!.ref;
     update(present);
     update({ ...present, status: "error", stale: true, error: "offline" });
     update(present);

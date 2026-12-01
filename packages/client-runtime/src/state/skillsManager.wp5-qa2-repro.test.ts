@@ -424,6 +424,7 @@ function makeHarness(
 
   const adapter = createSkillsShellAdapter({
     registry,
+    hasCloudPublicConfig: true,
     context: options.context ?? contextA,
     held: (ctx) =>
       Atom.make(
@@ -503,6 +504,7 @@ describe("Skills manager QA-2 regressions", () => {
     const pending = h.adapter.createSkill(
       { instanceId: codexProvider.instanceId, scope: "user", name: "Skill A", body: "Body" },
       true,
+      h.adapter.getSnapshot().target.id,
     );
     await createStarted.promise;
 
@@ -562,6 +564,7 @@ describe("Skills manager QA-2 regressions", () => {
     const pending = h.adapter.createSkill(
       { instanceId: codexProvider.instanceId, scope: "user", name: "Proj Skill", body: "Body" },
       true,
+      h.adapter.getSnapshot().target.id,
     );
     await createStarted.promise;
 
@@ -584,29 +587,39 @@ describe("Skills manager QA-2 regressions", () => {
     expect(settingsWritesToB).toEqual([]);
   });
 
-  it.each(["close detail", "hide"] as const)("aborts a panel-free creation on %s", async (exit) => {
-    const started = Promise.withResolvers<AbortSignal>();
-    using h = makeHarness({
-      replies: {
-        createActivePromptSkill: () =>
-          Effect.promise((signal) => {
-            started.resolve(signal);
-            return new Promise<never>(() => {});
-          }),
-      },
-    });
-    h.adapter.setVisible(true);
-    const result = h.adapter.createSkill(
-      { instanceId: codexProvider.instanceId, scope: "user", name: "Skill", body: "Body" },
-      true,
-    );
-    const signal = await started.promise;
-    if (exit === "hide") h.adapter.setVisible(false);
-    else h.adapter.closeDetail();
-    expect(signal.aborted).toBe(true);
-    await expect(result).resolves.toEqual({ ok: false, error: "stale" });
-    expect(h.adapter.getSnapshot().busy).toBe(false);
-  });
+  it.each(["close detail", "hide"] as const)(
+    "settles a dispatched panel-free creation after %s without pinning",
+    async (exit) => {
+      const started = Promise.withResolvers<AbortSignal>();
+      const finished = Promise.withResolvers<unknown>();
+      using h = makeHarness({
+        replies: {
+          createActivePromptSkill: () =>
+            Effect.promise((signal) => {
+              started.resolve(signal);
+              return finished.promise;
+            }),
+        },
+      });
+      h.adapter.setVisible(true);
+      const result = h.adapter.createSkill(
+        { instanceId: codexProvider.instanceId, scope: "user", name: "Skill", body: "Body" },
+        true,
+        h.adapter.getSnapshot().target.id,
+      );
+      const signal = await started.promise;
+      if (exit === "hide") h.adapter.setVisible(false);
+      else h.adapter.closeDetail();
+      finished.resolve({ name: "skill", filePath: "/u/skill/SKILL.md", discovered: true });
+      expect(signal.aborted).toBe(false);
+      await expect(result).resolves.toEqual({
+        ok: true,
+        value: { name: "skill", discovered: true, pinned: false, pinError: "stale" },
+      });
+      expect(h.counts.some(({ name }) => name === "setActivePrompts")).toBe(false);
+      expect(h.adapter.getSnapshot().busy).toBe(false);
+    },
+  );
 
   it("preserves a completed disk creation when the context changes before pinning", async () => {
     using h = makeHarness({
@@ -623,6 +636,7 @@ describe("Skills manager QA-2 regressions", () => {
     const result = h.adapter.createSkill(
       { instanceId: codexProvider.instanceId, scope: "user", name: "Created", body: "Body" },
       true,
+      h.adapter.getSnapshot().target.id,
     );
     h.adapter.setContext(contextB);
     await expect(result).resolves.toEqual({
@@ -742,6 +756,7 @@ describe("Skills manager QA-2 regressions", () => {
     const confirmPromise = h.adapter.confirmRelayReview();
 
     h.adapter.setQuery("Review");
+    h.adapter.closeDetail();
     const connectRow = h.adapter.getSnapshot().rows.find(({ ref }) => ref.kind === "connect")!;
     const actionRef = connectRow.chips[0]!.ref;
     h.previewPull.mockResolvedValue({
@@ -783,6 +798,7 @@ describe("Skills manager QA-2 regressions", () => {
     h.confirmPull.mockReturnValue(pullInFlight.promise);
     const pullPromise = h.adapter.confirmRelayReview();
     h.adapter.setQuery("Review Kit");
+    h.adapter.closeDetail();
     expect(h.adapter.getSnapshot().detail).toBeNull();
     expect(h.getPortableAvailable()!(linked)).toBe(true);
     expect(h.getPortableAvailable()!(host)).toBe(false);
@@ -1190,6 +1206,7 @@ describe("Skills manager QA-2 ordering controls", () => {
     const result = await h.adapter.createSkill(
       { instanceId: codexProvider.instanceId, scope: "user", name: "Disk OK", body: "Body" },
       true,
+      h.adapter.getSnapshot().target.id,
     );
     expect(result).toEqual({
       ok: true,

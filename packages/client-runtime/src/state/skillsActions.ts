@@ -1,35 +1,41 @@
+import { activePromptSkillKey, type ProviderDriverKind } from "@t3tools/contracts";
+import { createSkillsFileActions } from "./skillsFileActions.ts";
+import { configuredPins, createSkillsPinEdits, pinTarget } from "./skillsPinEdits.ts";
 import {
-  activePromptSkillCreationRoots,
-  resolveProjectProviderInstanceEnabled,
-  SERVER_OWNED_PROJECT_OVERRIDE_KEYS,
-} from "@t3tools/contracts";
-import * as Struct from "effect/Struct";
-import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
-import {
-  activePromptCopyMatchesFilePath,
-  unpinsAfterActivePromptDelete,
-} from "../providerSkills.ts";
-import { validateSkillsPinEdit } from "../skillsManager.ts";
-import { checkoutInput, type SkillsAuthority } from "./skillsAuthority.ts";
-import { failure, invalidCursor, type SkillsSources } from "./skillsSources.ts";
+  skillCapability,
+  failure,
+  type SkillsPinsView,
+  type SkillsTargetId,
+  type SkillsPackageTarget,
+  type SkillsFileReceipt,
+  type SkillsDetailOperation,
+} from "./skillsManagerTypes.ts";
+import { type SkillsAuthority } from "./skillsAuthority.ts";
+import { invalidCursor, type SkillsSources } from "./skillsSources.ts";
+import { createSkillsActionRuns, type ActionScope } from "./skillsActionRuns.ts";
 import type {
   SkillsDetail,
   SkillsManagerAdapter,
   SkillsResult,
-  SkillsSourceId,
+  SkillsRowView,
+  SkillsOwner,
   SkillsView,
 } from "./skillsManager.ts";
 import type { ConnectSkillsResult } from "./connectRegistry.ts";
-import { checkoutLockAction } from "./libraryCheckout.ts";
-import { canCommitLibrarySelection } from "./libraryWorkflow.ts";
+import { skillActionCapabilities } from "./skillsActionCapabilities.ts";
+import { createSkillsCheckoutActions } from "./skillsCheckoutActions.ts";
+import { createSkillsSelectionActions } from "./skillsSelectionActions.ts";
 
-type Detail<K> = Extract<SkillsDetail, { kind: K }>;
-type Panel = {
-  owners: readonly SkillsSourceId[];
-  controller: AbortController;
-  detail: SkillsDetail;
-  stop?: () => void;
-};
+import {
+  createSkillsPanel,
+  sameSkillsTarget,
+  transitionSkillsPanel,
+  type Detail,
+  type ActionPanel,
+} from "./skillsActionPanel.ts";
+import { createSkillsRelayReview } from "./skillsRelayReview.ts";
+import { revalidateSkillsDetail } from "./skillsActionRevalidation.ts";
+
 const denied = { ok: false, error: "denied" } as const;
 const stale = { ok: false, error: "stale" } as const;
 const done = { ok: true, value: undefined } as const;
@@ -44,42 +50,66 @@ const revisionInput = ({
   packageId: Detail<"local">["ref"]["packageId"];
   revisionId: Detail<"local">["ref"]["revisionId"];
 }) => ({ packageId, revisionId });
-const pinTarget = ({ project, thread }: SkillsView["launch"]) => ({
-  projectId: project?.projectId,
-  threadId: thread?.threadId,
-});
-
+export type SkillsPanelOpen = (
+  owners: ActionPanel["owners"],
+  row: SkillsRowView | undefined,
+  operation: SkillsDetailOperation,
+  load: (signal: AbortSignal, panel: ActionPanel) => Promise<SkillsDetail>,
+) => Promise<SkillsResult>;
 export function createSkillsActions(
   read: () => SkillsView,
   auth: SkillsAuthority,
   sources: SkillsSources,
   changed: () => void,
+  selectedDriver: () => ProviderDriverKind | undefined,
+  targetId: () => SkillsTargetId,
+  publishReceipt: (receipt: SkillsFileReceipt) => void,
 ) {
-  let panel: Panel | null = null;
-  let active: Panel | null = null;
-  let standalone: AbortController | undefined;
-  let busy = false;
-  let packageTools = read().context.packageTools === true;
+  let panel: ActionPanel | null = null;
+  const pins = createSkillsPinEdits(read, auth, selectedDriver, () => panel);
+  let tools: ActionPanel | null = null;
+  let seedTools = read().context.packageTools === true;
+  const toolsTarget = () => (tools?.detail.kind === "package" ? tools.detail.target : null);
   const detail = () => panel?.detail ?? null;
-  function close(id?: SkillsSourceId) {
-    if (id === undefined) standalone?.abort();
+  const canAct = () => read().visible && (!panel || panel.state.kind === "current");
+  const runs = createSkillsActionRuns(
+    () => panel,
+    canAct,
+    changed,
+    () => {
+      advance();
+      changed();
+    },
+  );
+  const run = runs.run;
+  function close() {
+    runs.cancelStandalone();
     const p = panel;
-    if (!p || (id !== undefined && !p.owners.includes(id))) return;
+    if (!p) return;
     panel = null;
-    p.controller.abort();
-    p.stop?.();
-    if (p !== active && (p.detail.kind === "pull" || p.detail.kind === "publish"))
+    transitionSkillsPanel(p, { kind: "close" });
+    const active = runs.detail();
+    if (
+      !(active?.mode === "relay" && active.owner === p) &&
+      (p.detail.kind === "pull" || p.detail.kind === "publish")
+    )
       sources.store?.cancelReview(p.detail.review.reviewId);
   }
-  function begin(owners: Panel["owners"], value: SkillsDetail = { kind: "loading" }) {
+  function begin(
+    owners: ActionPanel["owners"],
+    value: SkillsDetail = { kind: "loading" },
+    row?: SkillsRowView,
+  ) {
     close();
-    return (panel = { owners, controller: new AbortController(), detail: value });
+    return (panel = createSkillsPanel(owners, read().launch, value, row));
   }
   async function open(
-    owners: Panel["owners"],
-    load: (signal: AbortSignal, panel: Panel) => Promise<SkillsDetail>,
+    owners: ActionPanel["owners"],
+    row: SkillsRowView | undefined,
+    operation: SkillsDetailOperation,
+    load: (signal: AbortSignal, panel: ActionPanel) => Promise<SkillsDetail>,
   ): Promise<SkillsResult> {
-    const p = begin(owners);
+    const p = begin(owners, undefined, row);
     const signal = p.controller.signal;
     const reply = load(signal, p).then(
       (value) => {
@@ -90,7 +120,7 @@ export function createSkillsActions(
       },
       (error: unknown) => {
         if (signal.aborted) return stale;
-        p.detail = { kind: "error", reason: failure(error) };
+        p.detail = { kind: "error", reason: failure(error), operation };
         changed();
         return { ok: false, error: failure(error) } as const;
       },
@@ -109,133 +139,95 @@ export function createSkillsActions(
       });
     });
   }
-  async function run<A>(
-    execute: (signal: AbortSignal) => Promise<A>,
-    detached = false,
-  ): Promise<SkillsResult<A>> {
-    if (!read().visible || busy) return denied;
-    const owner = panel;
-    busy = true;
-    active = detached ? owner : null;
-    const signal = detached
-      ? new AbortController().signal
-      : (owner?.controller ?? (standalone = new AbortController())).signal;
-    changed();
-    try {
-      return { ok: true, value: await execute(signal) };
-    } catch (error) {
-      return signal.aborted ? stale : { ok: false, error: failure(error) };
-    } finally {
-      busy = false;
-      active = null;
-      standalone = undefined;
-      changed();
-    }
-  }
-  const scopePins = (scope: Detail<"pins">["scope"]) => {
-    const { launch } = read();
-    const settings = auth.settings();
-    const project = launch.project
-      ? settings?.projectSettingsOverrides[launch.project.projectId]
-      : undefined;
-    const defaults = settings?.defaultActivePromptSkills ?? [];
-    if (scope === "environment") return { stored: defaults, inherited: defaults };
-    if (scope === "project")
-      return { stored: project?.defaultActivePromptSkills ?? null, inherited: defaults };
-    return {
-      stored: scope === "thread" ? (launch.thread?.activePromptSkills ?? null) : null,
-      inherited: project?.defaultActivePromptSkills ?? defaults,
-    };
+  const edited = pins.current;
+  const surfaceReason = () => (read().suspended ? "suspended" : read().visible ? null : "hidden");
+  const taskBlocked = () => surfaceReason() ?? (runs.detail() ? "busy" : null);
+  const blocked = () =>
+    taskBlocked() ?? (panel?.state.kind === "checking" ? "checking" : !canAct() ? "stale" : null);
+  const pinBlocked = () => blocked() ?? (runs.pendingPin() ? "busy" : null);
+  const openingReason = () => {
+    const pending = runs.detail();
+    return (
+      surfaceReason() ??
+      (panel && pending?.owner === panel && pending.mode === "write" ? "busy" : null)
+    );
   };
-  async function writePins(
-    p: Detail<"pins">,
-    names: readonly string[] | null,
-    signal: AbortSignal,
-    { projectId, threadId }: ReturnType<typeof pinTarget>,
-  ) {
-    if (signal.aborted) throw stale;
-    const baseline = scopePins(p.scope);
-    const stored = p.scope === "driver" ? p.stored : baseline.stored;
-    const error = validateSkillsPinEdit(stored ?? baseline.inherited, names, auth.paused());
-    if (error) throw { reason: error };
-    switch (p.scope) {
-      case "thread":
-        if (!threadId) throw denied;
-        await auth.call("setActivePrompts", { threadId, skillNames: names }, signal);
-        return;
-      case "environment":
-        if (auth.locked()) throw { reason: "policy-locked" };
-        await auth.call(
-          "updateSettings",
-          { patch: { defaultActivePromptSkills: names ?? [] } },
-          signal,
-        );
-        return;
-      case "project": {
-        const settings = auth.settings();
-        if (!projectId || !settings) throw denied;
-        if (auth.locked() && names !== null && validateSkillsPinEdit(stored ?? [], names, true))
-          throw { reason: "policy-locked" };
-        const entry =
-          names === null
-            ? clearProjectSettingsOverrides(settings, projectId, ["defaultActivePromptSkills"])
-            : { ...settings.projectSettingsOverrides[projectId], defaultActivePromptSkills: names };
-        await auth.call(
-          "updateSettings",
-          {
-            patch: {
-              projectSettingsOverrides: {
-                [projectId]: entry && Struct.omit(entry, SERVER_OWNED_PROJECT_OVERRIDE_KEYS),
-              },
-            },
-          },
-          signal,
-        );
-        return;
-      }
-      case "driver": {
-        if (!projectId || !p.driver) throw denied;
-        if (names !== null && (p.lockedByPolicy || auth.locked()))
-          throw { reason: "policy-locked" };
-        const result = await auth.call(
-          "setProjectHarnessPins",
-          { projectId, driver: p.driver, skillNames: names, expectedOverride: stored },
-          signal,
-        );
-        if (panel?.detail === p) panel.detail = { ...p, stored: result.configuredOverride };
-      }
-    }
-  }
-  function edited() {
-    const value = detail();
-    if (value?.kind === "pins") return value;
-    const { tab } = read();
-    return tab === "thread" || tab === "project" || tab === "environment"
-      ? ({ kind: "pins", scope: tab, stored: scopePins(tab).stored } as const)
-      : null;
-  }
-  function inspect(launch: SkillsView["launch"], registered: boolean, signal: AbortSignal) {
-    const payload = !signal.aborted && checkoutInput(launch, registered);
-    return payload && auth.allows("inspectCheckout", payload)
-      ? auth.call("inspectCheckout", payload, signal)
-      : null;
-  }
+  const rowOpenReason = (ref: SkillsRowView["ref"]) =>
+    openingReason() ?? sources.openRowReason(ref);
+  const createBlocked = () => surfaceReason() ?? (runs.creating() ? "busy" : null);
+
+  const setPins = (p: SkillsPinsView, names: readonly string[] | null, scope?: ActionScope) => {
+    const target = pinTarget(read().launch);
+    return run(
+      "write",
+      (s, receipt) => pins.write(p, names, s, target, receipt),
+      scope ? () => read().visible : canAct,
+      scope,
+    );
+  };
+  const changePin = (p: SkillsPinsView, key: string, pin: boolean, scope?: ActionScope) => {
+    const names = configuredPins(p);
+    const sameKey = (name: string) => activePromptSkillKey(name) === activePromptSkillKey(key);
+    if (pin === names.some(sameKey)) return Promise.resolve(done);
+    return setPins(p, pin ? [...names, key] : names.filter((name) => !sameKey(name)), scope);
+  };
+  const editPins = (edit: keyof ReturnType<typeof pins.edits> | "remove", key?: string) => {
+    const p = detail()?.kind === "pins" && edited();
+    const affordance = pins.affordance(p || null, pinBlocked());
+    const cap = edit === "remove" ? affordance.remove(key ?? "") : affordance.edits[edit];
+    if (!p || !cap.enabled)
+      return Promise.resolve({ ok: false, error: cap.reason ?? "needs-detail" } as const);
+    if (key !== undefined) return changePin(p, key, edit === "add");
+    return setPins(p, edit === "reset" ? null : []);
+  };
+  const files = createSkillsFileActions({
+    read,
+    auth,
+    sources,
+    panel: () => panel,
+    pins,
+    close: leaveDetail,
+    run,
+    blocked,
+    canAct,
+    targetId,
+    publishReceipt,
+  });
+  const selection = createSkillsSelectionActions({
+    panel: () => panel,
+    read,
+    run,
+    blocked,
+    auth,
+    targetId,
+    changed,
+  });
+  const actionRow = (ref: SkillsRowView["ref"]) => {
+    const retained = panel?.row?.ref === ref && sources.rebound(panel.row);
+    return sources.row(ref) ?? (retained && retained.view.ref === ref ? retained : undefined);
+  };
+  const pinAffordance = () =>
+    pins.rows(
+      detail()?.kind === "pins" ? blocked() : surfaceReason(),
+      sources.rowReason,
+      runs.pendingPin(),
+    );
   async function history(first = false): Promise<SkillsResult> {
     const p = panel;
     const value = p?.detail;
     const store = sources.store;
     if (
+      historyReason(first) ||
       !p ||
       !store ||
       value?.kind !== "package" ||
       value.target.kind !== "connect" ||
       !value.target.packageId ||
-      !sources.exact(value.target.source) ||
-      (!first && !value.nextCursor && !value.error)
+      !value.target.source
     )
       return denied;
     const { source, packageId } = value.target;
-    return run(async (signal) => {
+    return run("read", async (signal) => {
       const result = await store.openPackage(source, packageId, value.nextCursor ?? undefined);
       if (signal.aborted) throw stale;
       if (!result.ok) {
@@ -257,65 +249,206 @@ export function createSkillsActions(
   }
   const live = (ref: Parameters<SkillsManagerAdapter["removeRevision"]>[0]) => {
     const value = detail();
+    const history = value?.kind === "package" ? value : tools?.detail;
     return (
       sources.live(ref) ||
-      (sources.exact(ref.source) && value?.kind === "package" && value.actions.includes(ref))
+      (sources.exact(ref.source) && history?.kind === "package" && history.actions.includes(ref))
     );
   };
-  function review(
-    id: SkillsView["context"]["environmentId"],
-    owners: Panel["owners"],
-    name: "importRevision" | "previewExport",
-    load: () => Promise<Detail<"pull" | "publish">>,
-  ) {
-    if (!read().visible || busy) return Promise.resolve(denied);
-    return open(owners, async (signal, p) => {
-      if (!(await auth.awaitDestination(name, id, signal))) throw denied;
-      const before = auth.value(id).authorization;
-      p.stop = auth.observe(id, ({ authorization }) => {
-        if (
-          panel === p &&
-          (authorization?.socket !== before?.socket || !auth.allows(name, undefined, id))
-        ) {
-          close();
+  const relay = createSkillsRelayReview({
+    read,
+    auth,
+    sources,
+    panel: () => panel,
+    canAct: () => !taskBlocked(),
+    open,
+    onRevoked: () => {
+      leaveDetail();
+      changed();
+    },
+  });
+  function advance() {
+    const p = panel;
+    if (!read().visible || runs.detail() || p?.state.kind !== "checking" || p.verifying) return;
+    const controller = p.controller;
+    transitionSkillsPanel(p, { kind: "verify" });
+    const settle = (result: Awaited<ReturnType<typeof revalidateSkillsDetail>>) => {
+      if (panel !== p || p.controller !== controller || controller.signal.aborted) return;
+      if (result.kind === "revoked") {
+        leaveDetail();
+        return;
+      }
+      transitionSkillsPanel(p, { kind: "result", state: result });
+      if (result.kind === "current") {
+        if (result.detail) p.detail = result.detail;
+        if (result.row) p.row = result.row;
+        relay.watch(p);
+      }
+    };
+    const result = revalidateSkillsDetail(p, read, auth, sources, files, pins);
+    if (result instanceof Promise)
+      void result.then(
+        (value) => {
+          settle(value);
           changed();
-        }
-      });
-      const value = await load();
-      if (signal.aborted) sources.store?.cancelReview(value.review.reviewId);
-      return value;
-    });
-  }
-  async function readDriver(
-    projectId: ReturnType<typeof pinTarget>["projectId"],
-    driver: NonNullable<Detail<"pins">["driver"]>,
-    signal: AbortSignal,
-  ): Promise<Detail<"pins">> {
-    if (!projectId) throw denied;
-    let afterDriver: typeof driver | undefined;
-    for (;;) {
-      const view = await auth.call(
-        "getProjectHarnessPins",
-        { projectId, ...(afterDriver ? { afterDriver } : {}) },
-        signal,
+        },
+        () => {
+          settle({ kind: "stale", cause: "source" });
+          changed();
+        },
       );
-      const entry = view.entries.find((e) => e.driver === driver);
-      if (entry || !view.nextDriver || view.nextDriver >= driver)
-        return {
-          kind: "pins",
-          scope: "driver",
-          driver,
-          stored: entry?.skillNames ?? null,
-          lockedByPolicy: view.lockedByPolicy,
-        };
-      if (afterDriver && afterDriver >= view.nextDriver) throw stale;
-      afterDriver = view.nextDriver;
+    else settle(result);
+  }
+  function sourceChanged() {
+    if (seedTools && read().visible) {
+      const connect = read().tab === "connect";
+      const reason = connect ? connectToolsReason() : localToolsReason();
+      if (reason === "no-public-config" || (reason === "denied" && !auth.value().waiting))
+        seedTools = false;
+      if (!reason)
+        openTools(
+          connect
+            ? { kind: "connect", scope: null, source: null, packageId: null, revisionId: null }
+            : { kind: "local", ref: null },
+          undefined,
+          false,
+        );
+    }
+    advance();
+  }
+  const {
+    localToolsReason,
+    connectToolsReason,
+    pinsReason,
+    instructionsReason,
+    checkoutReason,
+    fileEditReason,
+    lockReason,
+    historyReason,
+    removeReason,
+    publishReason,
+    remoteAffordance,
+    confirmReason,
+  } = skillActionCapabilities({
+    read,
+    auth,
+    sources,
+    blocked,
+    taskBlocked,
+    surfaceReason,
+    openingReason,
+    toolsTarget,
+    detail,
+    live,
+    actionRow,
+  });
+  const checkout = createSkillsCheckoutActions({
+    read,
+    auth,
+    panel: () => panel,
+    open,
+    run,
+    checkoutReason,
+    lockReason,
+  });
+  const rowToolsReason = (
+    ref: SkillsRowView["ref"],
+    source?: NonNullable<Extract<SkillsPackageTarget, { kind: "connect" }>["source"]>,
+    local = localToolsReason(),
+  ) =>
+    sources.rowReason(ref) ??
+    (ref.kind === "connect" ? (source ? connectToolsReason(source) : "needs-choice") : local);
+  function openTools(target: SkillsPackageTarget, row?: SkillsRowView, notify = true) {
+    seedTools = false;
+    const owners =
+      target.kind === "local"
+        ? ["local" as const]
+        : target.scope
+          ? [target.scope]
+          : ["connect-account" as const];
+    tools = begin(
+      owners,
+      { kind: "package", target, revisions: [], actions: [], nextCursor: null, error: null },
+      row,
+    );
+    if (notify) changed();
+    if (target.kind === "connect" && target.packageId) void history(true);
+  }
+  function leaveDetail() {
+    const parent = panel === tools ? null : tools;
+    if (!parent) tools = null;
+    close();
+    if (parent) {
+      transitionSkillsPanel(parent, { kind: "restore" });
+      panel = parent;
+      advance();
+    }
+  }
+  function recheckPanel(event: "invalidate" | "resume") {
+    if (!panel) return;
+    if (panel.detail.kind === "loading" && panel.row?.ref.kind !== "inventory") leaveDetail();
+    else transitionSkillsPanel(panel, { kind: event });
+  }
+  function openRow(row: NonNullable<ReturnType<SkillsSources["row"]>>) {
+    const { ref } = row.view;
+    const operation = { kind: "row", ref } as const;
+    if (ref.kind === "local")
+      return open(["local"], row.view, operation, async (signal) => {
+        const { launch } = read();
+        const revision = await auth.call("readRevision", revisionInput(ref), signal);
+        if (
+          signal.aborted ||
+          revision.summary.revisionId !== ref.revisionId ||
+          revision.summary.packageId !== ref.packageId
+        )
+          throw stale;
+        const projectId = launch.project?.projectId;
+        const selection =
+          projectId && auth.allows("getSelection")
+            ? await auth.call("getSelection", { projectId }, signal)
+            : null;
+        const pin = await Promise.resolve(checkout.inspect(launch, false, signal)).catch(
+          () => null,
+        );
+        return { kind: "local", ref, revision, selection, checkout: pin };
+      });
+    return open(["inventory"], row.view, operation, (signal) =>
+      files.readInventory(row, signal).catch((error: unknown) => {
+        if (!signal.aborted && invalidCursor(failure(error))) sources.retry("inventory");
+        throw error;
+      }),
+    );
+  }
+  function retryReason(operation: SkillsDetailOperation | null) {
+    const reason = blocked();
+    if (reason) return reason;
+    if (!operation) return "needs-detail" as const;
+    switch (operation.kind) {
+      case "row":
+        return sources.openRowReason(operation.ref) ?? (actionRow(operation.ref) ? null : "stale");
+      case "pins":
+        return pinsReason("driver", operation.driver);
+      case "instructions":
+        return instructionsReason();
+      case "checkout":
+        return checkoutReason(operation.registered);
+      case "pull":
+        return (
+          sources.scopeReason(operation.ref.source) ??
+          (!live(operation.ref)
+            ? "stale"
+            : auth.allows("importRevision", undefined, operation.destination)
+              ? null
+              : "denied")
+        );
+      case "publish":
+        return publishReason(operation.ref, operation.destination);
     }
   }
   const methods = {
     openDetail(ref, source) {
-      if (!read().visible) return;
-      const row = sources.row(ref);
+      if (rowOpenReason(ref)) return;
+      const row = sources.openRow(ref);
       if (!row) return;
       if (ref.kind === "connect") {
         const picked = row.view.chips.find(
@@ -324,111 +457,16 @@ export function createSkillsActions(
         const owners = row.package
           ? [row.package.source.scope]
           : row.view.chips.map((c) => c.ref.source.scope);
-        begin(owners, { kind: "connect", row: row.view, action: picked?.ref ?? null });
+        begin(owners, { kind: "connect", row: row.view, action: picked?.ref ?? null }, row.view);
         changed();
-      } else if (ref.kind === "local")
-        void open(["local"], async (signal) => {
-          const { launch } = read();
-          const revision = await auth.call("readRevision", revisionInput(ref), signal);
-          if (
-            signal.aborted ||
-            revision.summary.revisionId !== ref.revisionId ||
-            revision.summary.packageId !== ref.packageId
-          )
-            throw stale;
-          const projectId = launch.project?.projectId;
-          const selection =
-            projectId && auth.allows("getSelection")
-              ? await auth.call("getSelection", { projectId }, signal)
-              : null;
-          const checkout = await Promise.resolve(inspect(launch, false, signal)).catch(() => null);
-          return { kind: "local", ref, revision, selection, checkout };
-        });
-      else
-        void open(["inventory"], async (signal) => {
-          const item = row.inventory;
-          const base = {
-            kind: "inventory",
-            row: row.view,
-            content: null,
-            truncated: false,
-            binding: null,
-            validUtf8: null,
-            observations: item?.observations ?? [],
-          } as const;
-          if (row.legacy && auth.allows("readActivePromptSkill", row.legacy.input)) {
-            const value = await auth.call("readActivePromptSkill", row.legacy.input, signal);
-            const found =
-              value.found &&
-              value.filePath &&
-              activePromptCopyMatchesFilePath(row.legacy.copy, value.filePath);
-            const binding =
-              found &&
-              !value.truncated &&
-              !value.managed &&
-              !row.legacy.copy.managed &&
-              value.fileId &&
-              value.revision
-                ? {
-                    ...row.legacy.input,
-                    fileId: value.fileId,
-                    revision: value.revision,
-                    canEdit: value.editable,
-                    canDelete: value.deletable,
-                  }
-                : null;
-            return {
-              ...base,
-              status: found ? "found" : (value.unavailableReason ?? "missing"),
-              content: found ? value.rawContent : null,
-              truncated: value.truncated,
-              binding,
-            };
-          }
-          if (
-            item?.kind !== "file" ||
-            item.identityMode !== "canonical" ||
-            item.state !== "active" ||
-            !auth.allows("readSkillInventoryFile", ref)
-          )
-            return { ...base, status: item?.kind === "virtual" ? "virtual" : "held" };
-          const { target, snapshotId, copyId } = ref;
-          try {
-            const value = await auth.call(
-              "readSkillInventoryFile",
-              { target, snapshotId, copyId },
-              signal,
-            );
-            if (value.copyId !== copyId) throw stale;
-            if (value.status !== "found") return { ...base, status: value.status };
-            const page = sources.snapshot().sourceProgress.inventory?.inventory;
-            const binding =
-              !item.protected &&
-              page &&
-              page.checkout !== "worktree-missing" &&
-              page.checkout !== "held" &&
-              page.coverage !== "partial-pending" &&
-              page.coverage !== "partial-no-fs-read" &&
-              value.validUtf8 &&
-              !value.truncated
-                ? (value.s0EditContext ?? null)
-                : null;
-            return {
-              ...base,
-              status: "found",
-              content: value.content,
-              truncated: value.truncated,
-              binding,
-              validUtf8: value.validUtf8,
-            };
-          } catch (error) {
-            if (!signal.aborted && invalidCursor(failure(error))) sources.retry("inventory");
-            throw error;
-          }
-        });
+      } else void openRow(row);
     },
     openPackageTools(ref, scope) {
       if (!read().visible) return;
+      if (!ref && !scope && read().tab === "connect") {
+        methods.openConnectTools(undefined);
+        return;
+      }
       const row = ref && sources.row(ref);
       if (ref && !row) return;
       const chip = row?.view.chips.find(
@@ -438,297 +476,190 @@ export function createSkillsActions(
         chip?.ref ??
         row?.package ??
         (scope && !row ? { source: scope, packageId: null } : undefined);
-      if (
-        remote ? !sources.exact(remote.source) : ref?.kind === "connect" || !auth.packageAvailable()
-      )
-        return;
-      packageTools = true;
-      begin([remote?.source.scope ?? "local"], {
-        kind: "package",
-        target: remote
-          ? { kind: "connect", source: remote.source, packageId: remote.packageId }
-          : { kind: "local", ref: ref?.kind === "local" ? ref : null },
-        revisions: [],
-        actions: [],
-        nextCursor: null,
-        error: null,
+      if (remote) {
+        if (connectToolsReason(remote.source)) return;
+        openTools(
+          {
+            kind: "connect",
+            scope: remote.source.scope,
+            source: remote.source,
+            packageId: remote.packageId,
+            revisionId: "revisionId" in remote ? remote.revisionId : null,
+          },
+          row?.view,
+        );
+      } else if (ref?.kind !== "connect" && !localToolsReason()) {
+        openTools({ kind: "local", ref: ref?.kind === "local" ? ref : null }, row?.view);
+      }
+    },
+    openLocalTools() {
+      if (!localToolsReason()) openTools({ kind: "local", ref: null });
+    },
+    openConnectTools(scope) {
+      if (connectToolsReason()) return;
+      if (scope) sources.setTeamScope(scope, true);
+      const source = scope ? (sources.space(scope)?.ref ?? null) : null;
+      openTools({
+        kind: "connect",
+        scope: scope ?? null,
+        source,
+        packageId: null,
+        revisionId: null,
       });
-      changed();
-      if (remote?.packageId) void history(true);
     },
     closePackageTools() {
-      packageTools = false;
+      seedTools = false;
+      tools = null;
       close();
       changed();
     },
     closeDetail() {
-      close();
+      leaveDetail();
       changed();
+    },
+    retryDetail(): Promise<SkillsResult> {
+      const current = detail();
+      const operation = current?.kind === "error" ? current.operation : null;
+      const reason = retryReason(operation);
+      if (!operation || reason)
+        return Promise.resolve({ ok: false, error: reason ?? "needs-detail" } as const);
+      switch (operation.kind) {
+        case "row": {
+          const row = actionRow(operation.ref);
+          return row ? openRow(row) : Promise.resolve(stale);
+        }
+        case "pins":
+          return methods.openPins("driver", operation.driver);
+        case "instructions":
+          return methods.openInstructions();
+        case "checkout":
+          return methods.openCheckout(operation.registered);
+        case "pull":
+          return methods.previewPull(operation.ref, operation.destination);
+        case "publish":
+          return methods.previewPublish(operation.ref, operation.destination);
+      }
     },
     loadPackageHistory: () => history(),
     openPins(scope, driver) {
-      const { launch, visible } = read();
+      const { launch } = read();
       const projectId = launch.project?.projectId;
-      if (
-        !visible ||
-        !launch.inventoryTarget ||
-        (scope === "thread" && !launch.thread) ||
-        (scope === "project" && !launch.project)
-      )
-        return Promise.resolve(denied);
+      const reason = pinsReason(scope, driver);
+      if (reason) return Promise.resolve({ ok: false, error: reason } as const);
       if (scope !== "driver") {
-        begin(["inventory"], { kind: "pins", scope, stored: scopePins(scope).stored });
+        begin(["inventory"], pins.scopePins(scope));
         changed();
         return Promise.resolve(done);
       }
       if (!projectId || !driver) return Promise.resolve(denied);
-      return open(["inventory"], (signal) => readDriver(projectId, driver, signal));
+      return open(["inventory"], undefined, { kind: "pins", driver }, (signal) =>
+        pins.readDriver(projectId, driver, signal),
+      );
     },
     openInstructions() {
       const thread = read().launch.thread;
-      if (!thread || !auth.allows("readThreadInstructions")) return Promise.resolve(denied);
-      return open(["inventory"], async (s) => ({
+      const reason = instructionsReason();
+      if (!thread || reason)
+        return Promise.resolve({ ok: false, error: reason ?? "needs-thread" } as const);
+      return open(["inventory"], undefined, { kind: "instructions" }, async (s) => ({
         kind: "instructions",
         value: await auth.call("readThreadInstructions", { threadId: thread.threadId }, s),
       }));
     },
-    openCheckout(registered = false) {
-      const { launch, visible } = read();
-      if (!visible || !launch.project || (registered && !packageTools))
-        return Promise.resolve(denied);
-      const path = registered
-        ? launch.project.workspaceRoot
-        : (launch.cwd ?? launch.project.workspaceRoot);
-      return open(["local"], async (s) => ({
-        kind: "checkout",
-        registered,
-        path,
-        pin: await inspect(launch, registered, s),
-      }));
-    },
     setPins(names) {
-      const p = detail();
-      const target = pinTarget(read().launch);
-      return p?.kind === "pins"
-        ? run((s) => writePins(p, names, s, target))
-        : Promise.resolve(denied);
+      const p = detail()?.kind === "pins" && edited();
+      return p ? setPins(p, names) : Promise.resolve(denied);
     },
-    async createSkill(input, pinOnCreate = false) {
-      const { launch, tab, context } = read();
-      if (!read().visible) return denied;
-      const provider = auth
-        .value()
-        .config?.providers.find((p) => p.instanceId === input.instanceId);
-      const settings = auth.settings();
-      const cwd = tab === "environment" ? null : launch.cwd;
-      if (
-        !settings ||
-        !provider?.enabled ||
-        !activePromptSkillCreationRoots(provider.driver) ||
-        !resolveProjectProviderInstanceEnabled(
-          settings,
-          launch.project?.projectId ?? null,
-          input.instanceId,
-        ) ||
-        (input.scope === "project" && !cwd)
-      )
-        return denied;
+    addPin: (key) => editPins("add", key),
+    removePin: (key) => editPins("remove", key),
+    turnOffPins: () => editPins("turnOff"),
+    resetPins: () => editPins("reset"),
+    clearPins: () => editPins("clear"),
+    togglePin(ref, key) {
+      const row = actionRow(ref);
       const p = edited();
-      const target = pinTarget(launch);
-      const result = await run(async (s) => {
-        const created = await auth.call("createActivePromptSkill", { ...input, cwd }, s);
-        const value = { name: created.name, discovered: created.discovered, pinned: false };
-        if (!pinOnCreate || !created.discovered || !p || (p.driver && p.driver !== provider.driver))
-          return value;
-        if (read().context !== context || s.aborted) return { ...value, pinError: "stale" };
-        const before = p.stored ?? scopePins(p.scope).inherited;
-        if (auth.paused() || before.includes(created.name)) return value;
-        try {
-          await writePins(p, [...before, created.name], s, target);
-          return { ...value, pinned: true };
-        } catch (error) {
-          return { ...value, pinError: failure(error) };
-        }
-      });
-      if (result.ok && read().visible && read().context === context) sources.retry("inventory");
-      return result;
+      if (!p || !row) return Promise.resolve(denied);
+      const options = pinAffordance()(row);
+      const pin =
+        key === undefined && options.length === 1
+          ? options[0]
+          : options.find((option) => option.key === key);
+      if (!pin) return Promise.resolve({ ok: false, error: "needs-choice" } as const);
+      return pin.toggle.enabled
+        ? changePin(p, pin.key, !pin.pinned, { ref, key: pin.key })
+        : Promise.resolve({ ok: false, error: pin.toggle.reason } as const);
     },
-    async saveFile(content) {
-      const value = detail();
-      if (value?.kind !== "inventory" || !value.binding?.canEdit) return denied;
-      const {
-        instanceId,
-        cwd,
-        skillName,
-        fileId: expectedFileId,
-        revision: expectedRevision,
-      } = value.binding;
-      const result = await run(async (s) => {
-        await auth.call(
-          "writeActivePromptSkill",
-          { instanceId, cwd, skillName, expectedFileId, expectedRevision, content },
-          s,
-        );
-      });
-      if (panel?.detail === value && (result.ok || result.error === "conflict"))
-        sources.retry("inventory");
-      return result;
-    },
-    async deleteFile(driver) {
-      const value = detail();
-      if (value?.kind !== "inventory" || !value.binding?.canDelete) return denied;
-      const {
-        instanceId,
-        cwd,
-        skillName,
-        fileId: expectedFileId,
-        revision: expectedRevision,
-      } = value.binding;
-      const editedPins = edited();
-      const { context, launch } = read();
-      const target = pinTarget(launch);
-      const hasCatalog =
-        auth.value().authorization?.config.environment.capabilities.activePromptsCatalog === true;
-      const result = await run(async (s) => {
-        const removed = await auth.call(
-          "deleteActivePromptSkill",
-          { instanceId, cwd, skillName, expectedFileId, expectedRevision },
-          s,
-        );
-        if (removed.deleted && unpinsAfterActivePromptDelete(hasCatalog, removed)) {
-          if (s.aborted || read().context !== context) return { ...removed, pinError: "stale" };
-          try {
-            const pins = driver ? await readDriver(target.projectId, driver, s) : editedPins;
-            if (pins?.stored?.includes(skillName))
-              await writePins(
-                pins,
-                pins.stored.filter((name) => name !== skillName),
-                s,
-                target,
-              );
-          } catch (error) {
-            return { ...removed, pinError: failure(error) };
-          }
-        }
-        return removed;
-      });
-      if (panel?.detail === value && (result.ok || result.error === "conflict"))
-        sources.retry("inventory");
-      return result;
-    },
-    previewSelection(entries) {
-      const p = panel;
-      const value = p?.detail;
-      if (!p || value?.kind !== "local" || !value.selection) return Promise.resolve(denied);
-      const projectId = value.selection.projectId;
-      return run(async (s) => {
-        const submitted = structuredClone(entries);
-        const preview = await auth.call("previewSelection", { projectId, entries: submitted }, s);
-        if (
-          s.aborted ||
-          preview.projectId !== projectId ||
-          preview.baseGeneration !== value.selection?.generation
-        )
-          throw stale;
-        p.detail = { ...value, review: { entries: submitted, preview } };
-      });
-    },
-    commitSelection() {
-      const p = panel;
-      const value = p?.detail;
-      if (
-        !p ||
-        value?.kind !== "local" ||
-        !value.review ||
-        !canCommitLibrarySelection(value.review.preview)
-      )
-        return Promise.resolve(denied);
-      const { review, ...previous } = value;
-      return run(async (s) => {
-        p.detail = previous;
-        const selection = await auth.call(
-          "commitSelection",
-          {
-            projectId: review.preview.projectId,
-            entries: review.entries,
-            expectedGeneration: review.preview.baseGeneration,
-          },
-          s,
-        );
-        if (!s.aborted) p.detail = { ...previous, selection };
-      });
-    },
-    writeLock() {
-      const p = panel;
-      const value = p?.detail;
-      const projectId = read().launch.project?.projectId;
-      if (
-        !p ||
-        !projectId ||
-        value?.kind !== "checkout" ||
-        !packageTools ||
-        !value.registered ||
-        !checkoutLockAction(value.pin) ||
-        value.pin?.lockGeneration == null ||
-        !value.pin.selectionDigest
-      )
-        return Promise.resolve(denied);
-      const { lockGeneration, selectionDigest } = value.pin;
-      return run(async (s) => {
-        p.detail = {
-          ...value,
-          pin: await auth.call(
-            "writeCheckoutLock",
-            {
-              projectId,
-              expectedGeneration: lockGeneration,
-              expectedSelectionDigest: selectionDigest,
-            },
-            s,
-          ),
-        };
-      });
-    },
+    ...files.methods,
+    ...selection.methods,
+    ...checkout.methods,
     previewPull(ref, destination) {
       const store = sources.store;
-      return store && live(ref)
-        ? review(destination, [ref.source.scope], "importRevision", async () => ({
-            kind: "pull",
-            destination,
-            review: unwrap(await store.previewPull(ref)),
-          }))
-        : Promise.resolve(denied);
+      if (!store || !live(ref) || taskBlocked()) return Promise.resolve(denied);
+      const parent = tools?.detail;
+      if (
+        tools &&
+        parent?.kind === "package" &&
+        parent.target.kind === "connect" &&
+        parent.target.packageId === ref.packageId &&
+        parent.target.source === ref.source
+      )
+        tools.detail = { ...parent, target: { ...parent.target, revisionId: ref.revisionId } };
+      return relay.open(
+        destination,
+        [ref.source.scope],
+        "importRevision",
+        sources.actionRow(ref)?.view,
+        { kind: "pull", ref, destination },
+        async () => ({
+          kind: "pull",
+          destination,
+          destinationLabel: auth.environmentLabel(destination),
+          review: unwrap(await store.previewPull(ref)),
+        }),
+      );
     },
     previewPublish(ref, destination) {
       const store = sources.store;
-      return store && sources.row(ref) && sources.exact(destination)
-        ? review(ref.environmentId, ["local", destination.scope], "previewExport", async () => ({
-            kind: "publish",
-            review: unwrap(
-              await store.previewPublish(
-                destination,
-                ref.environmentId,
-                ref.packageId,
-                ref.revisionId,
+      const row = actionRow(ref);
+      return store && row && !publishReason(ref, destination)
+        ? relay.open(
+            ref.environmentId,
+            ["local", destination.scope],
+            "previewExport",
+            row.view,
+            { kind: "publish", ref, destination },
+            async () => ({
+              kind: "publish",
+              sourceEnvironmentLabel: auth.environmentLabel(ref.environmentId),
+              review: unwrap(
+                await store.previewPublish(
+                  destination,
+                  ref.environmentId,
+                  ref.packageId,
+                  ref.revisionId,
+                ),
               ),
-            ),
-          }))
+            }),
+          )
         : Promise.resolve(denied);
     },
     confirmRelayReview() {
       const owner = panel;
       const p = detail();
       const store = sources.store;
-      if (!store || (p?.kind !== "pull" && p?.kind !== "publish") || !confirmable(p))
+      if (!store || (p?.kind !== "pull" && p?.kind !== "publish") || confirmReason(p))
         return Promise.resolve(denied);
       const context = read().context;
-      return run(async () => {
+      return run("relay", async () => {
         unwrap(
           p.kind === "pull"
             ? await store.confirmPull(p.review, p.destination)
             : await store.confirmPublish(p.review),
         );
-        if (owner === panel) close();
+        if (owner && owner === panel) {
+          if (canAct()) leaveDetail();
+          else transitionSkillsPanel(owner, { kind: "consume" });
+        }
         if (
           p.kind === "pull" &&
           read().visible &&
@@ -736,19 +667,21 @@ export function createSkillsActions(
           context.environmentId === p.destination
         )
           sources.retry("local");
-      }, true);
+      });
     },
     removeRevision(ref) {
-      const role = sources.exact(ref.source)?.role;
-      return live(ref) && (role === "owner" || role === "admin")
-        ? run(async () => unwrap(await sources.store!.removeRevision(ref)), true)
+      return !removeReason(ref)
+        ? run(
+            "relay",
+            async () => unwrap(await sources.store!.removeRevision(ref)),
+            () => read().visible,
+          )
         : Promise.resolve(denied);
     },
     canUsePackageTools(name, input, destination) {
-      const p = detail();
       return (
-        packageTools &&
-        (p?.kind !== "package" || p.target.kind === "local") &&
+        canAct() &&
+        toolsTarget()?.kind === "local" &&
         auth.canUsePackageTools(name, input, destination)
       );
     },
@@ -756,17 +689,30 @@ export function createSkillsActions(
     SkillsManagerAdapter,
     | "openDetail"
     | "openPackageTools"
+    | "openConnectTools"
+    | "openLocalTools"
     | "closePackageTools"
     | "closeDetail"
     | "loadPackageHistory"
+    | "retryDetail"
     | "openPins"
     | "openInstructions"
     | "openCheckout"
     | "setPins"
+    | "addPin"
+    | "removePin"
+    | "togglePin"
+    | "turnOffPins"
+    | "resetPins"
+    | "clearPins"
     | "createSkill"
     | "saveFile"
     | "deleteFile"
+    | "rereadFile"
     | "previewSelection"
+    | "previewSelectionIntent"
+    | "previewRemoveSelection"
+    | "discardSelectionReview"
     | "commitSelection"
     | "writeLock"
     | "previewPull"
@@ -775,54 +721,157 @@ export function createSkillsActions(
     | "removeRevision"
     | "canUsePackageTools"
   >;
-  function confirmable(p: Detail<"pull" | "publish">) {
-    return p.kind === "pull"
-      ? Boolean(
-          sources.exact(p.review.ref.source) &&
-          auth.allows("importRevision", undefined, p.destination),
-        )
-      : !p.review.tooLarge &&
-          Boolean(
-            sources.exact(p.review.destination) &&
-            auth.allows("exportRevision", undefined, p.review.environmentId),
-          );
-  }
   return {
     methods,
-    close,
-    reset(tools: boolean) {
+    blocked,
+    canAct,
+    createBlocked,
+    rowCapabilities() {
+      const opener = openingReason();
+      const localRead = !opener && auth.allows("readRevision");
+      const localTools = localToolsReason();
+      return {
+        open: (ref: SkillsRowView["ref"]) => opener ?? sources.openRowReason(ref, localRead),
+        tools: (ref: SkillsRowView["ref"], source?: Parameters<typeof rowToolsReason>[1]) =>
+          rowToolsReason(ref, source, localTools),
+      };
+    },
+    pinAffordance,
+    remoteAffordance,
+    currentDetail: detail,
+    spaceToolsReason: connectToolsReason,
+    files,
+    selection,
+    edited,
+    evict(id: SkillsOwner) {
+      if (tools?.owners.includes(id)) {
+        if (tools !== panel) transitionSkillsPanel(tools, { kind: "close" });
+        tools = null;
+      }
+      if (panel?.owners.includes(id)) leaveDetail();
+    },
+    invalidate(id: SkillsOwner) {
+      if (!read().visible) return;
+      if (tools && tools !== panel && tools.owners.includes(id))
+        transitionSkillsPanel(tools, { kind: "invalidate" });
+      if (panel?.owners.includes(id)) recheckPanel("invalidate");
+    },
+    suspend() {
+      runs.cancelStandalone();
+      if (tools && tools !== panel) transitionSkillsPanel(tools, { kind: "suspend" });
+      if (panel) transitionSkillsPanel(panel, { kind: "suspend" });
+    },
+    resume() {
+      if (tools && tools !== panel) transitionSkillsPanel(tools, { kind: "resume" });
+      recheckPanel("resume");
+    },
+    launchChanged(before: SkillsView["launch"]) {
+      const { launch } = read();
+      if (launch.inventoryTarget && !sameSkillsTarget(panel?.launch ?? before, launch)) {
+        tools = null;
+        close();
+      }
+    },
+    sourceChanged,
+    reset(seed: boolean) {
       close();
-      packageTools = tools;
+      tools = null;
+      seedTools = seed;
     },
     portable(id: SkillsView["context"]["environmentId"]) {
-      const kind = active?.detail.kind ?? detail()?.kind;
+      const active = runs.detail();
+      const kind =
+        (active?.mode === "relay" ? active.owner?.detail.kind : undefined) ?? detail()?.kind;
       return auth.allows(kind === "pull" ? "importRevision" : "exportRevision", undefined, id);
     },
     snapshot() {
-      const p = detail();
+      const p = canAct() ? detail() : null;
+      const current = detail();
+      const editing = edited();
+      const pinEdits = pins.affordance(current?.kind === "pins" ? editing : null, pinBlocked());
+      const remote = remoteAffordance(true);
+      const fileRow = current?.kind === "inventory" ? actionRow(current.row.ref) : undefined;
+      const filePins = fileRow ? pinAffordance()(fileRow) : [];
       return {
         detail:
-          p?.kind === "pins" && p.scope !== "driver"
-            ? { ...p, stored: scopePins(p.scope).stored }
-            : p,
-        busy: busy || p?.kind === "loading",
-        packageTools,
+          current?.kind === "pins" && read().visible
+            ? pins.describe(editing ?? current, pinBlocked())
+            : current?.kind === "inventory"
+              ? files.describe(current)
+              : current?.kind === "local"
+                ? {
+                    ...selection.describe(current),
+                    tools: skillCapability(blocked() ?? rowToolsReason(current.ref)),
+                  }
+                : current?.kind === "package"
+                  ? { ...current, remoteActions: current.actions.map((ref) => remote(ref)) }
+                  : current?.kind === "connect"
+                    ? {
+                        ...current,
+                        tools: skillCapability(
+                          blocked() ??
+                            rowToolsReason(
+                              current.row.ref,
+                              current.action?.source ?? actionRow(current.row.ref)?.package?.source,
+                            ),
+                        ),
+                        remoteActions: current.row.chips.map(({ ref }) => remote(ref)),
+                      }
+                    : current,
+        busy: runs.busy() || p?.kind === "loading",
+        detailStatus: panel?.state.kind === "current" ? undefined : panel?.state.kind,
+        packageTools: panel !== null && tools !== null,
+        toolsTarget: panel ? toolsTarget() : null,
+        controls: {
+          openLocalTools: skillCapability(localToolsReason()),
+          openConnectTools: skillCapability(connectToolsReason()),
+          closePackageTools: skillCapability(seedTools || tools ? null : "needs-detail"),
+          closeDetail: skillCapability(panel ? null : "needs-detail"),
+          openInstructions: skillCapability(instructionsReason()),
+          openCheckout: skillCapability(checkoutReason(false)),
+          openRegisteredCheckout: skillCapability(checkoutReason(true)),
+          writeLock: skillCapability(lockReason(current)),
+          saveFile: skillCapability(fileEditReason(current, "save")),
+          deleteFile: skillCapability(fileEditReason(current, "delete")),
+          rereadFile:
+            current?.kind === "inventory"
+              ? files.describe(current).reread
+              : skillCapability("needs-detail"),
+          loadPackageHistory: skillCapability(historyReason()),
+          retryDetail: skillCapability(
+            retryReason(current?.kind === "error" ? current.operation : null),
+          ),
+          confirmRelayReview: skillCapability(confirmReason(current)),
+          previewSelection: skillCapability(
+            selection.previewReason(current?.kind === "local" ? current : null),
+          ),
+          setPins: pinEdits.set,
+        },
+        pinEditors: [
+          ...(["thread", "project", "environment"] as const).map((scope) => ({
+            scope,
+            open: skillCapability(pinsReason(scope)),
+          })),
+          ...auth.pinDrivers(read().context.requestedDriver).map((driver) => ({
+            scope: "driver" as const,
+            driver,
+            open: skillCapability(pinsReason("driver", driver)),
+          })),
+        ],
+        pinEdits: pinEdits.edits,
+        removeConfiguredPin: pinEdits.remove,
+        filePins,
+        localSelectionEdits: selection.edits(current?.kind === "local" ? current : null),
+        publishTo: (ref: Parameters<typeof publishReason>[1]) =>
+          skillCapability(
+            current?.kind === "local" ? publishReason(current.ref, ref) : "needs-detail",
+          ),
         actionPermissions: {
-          saveFile:
-            p?.kind === "inventory" &&
-            p.binding?.canEdit === true &&
-            auth.allows("writeActivePromptSkill"),
-          deleteFile:
-            p?.kind === "inventory" &&
-            p.binding?.canDelete === true &&
-            auth.allows("deleteActivePromptSkill"),
-          writeLock:
-            p?.kind === "checkout" &&
-            p.registered &&
-            Boolean(checkoutLockAction(p.pin)) &&
-            auth.allows("writeCheckoutLock"),
-          confirmPull: !busy && p?.kind === "pull" && confirmable(p),
-          confirmPublish: !busy && p?.kind === "publish" && confirmable(p),
+          saveFile: !fileEditReason(current, "save"),
+          deleteFile: !fileEditReason(current, "delete"),
+          writeLock: !lockReason(current),
+          confirmPull: p?.kind === "pull" && !confirmReason(p),
+          confirmPublish: p?.kind === "publish" && !confirmReason(p),
         },
       };
     },
