@@ -39,21 +39,24 @@ export function SkillsInventoryDetail(props: {
   const [draft, setDraft] = useState(detail.content ?? "");
   const [baseContent, setBaseContent] = useState(detail.content ?? "");
   const [draftTarget, setDraftTarget] = useState<SkillsDraftTarget | null>(null);
-  const [hadConflict, setHadConflict] = useState(false);
-  const [conflictReread, setConflictReread] = useState<string | null>(null);
+  const [rereadSeq, setRereadSeq] = useState(0);
+  const [acknowledged, setAcknowledged] = useState<{
+    readonly revision: string | null;
+    readonly content: string | null;
+    readonly rereadSeq: number;
+  }>({ revision: null, content: null, rereadSeq: 0 });
   const [submitting, setSubmitting] = useState<"save" | "delete" | "reread" | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const isConflictState = detail.saveError === "conflict";
-  if (editing && isConflictState && !hadConflict) setHadConflict(true);
   const isDirty = editing && draft !== baseContent;
 
   const clearEdit = useCallback(() => {
     setEditing(false);
     setDraftTarget(null);
-    setHadConflict(false);
-    setConflictReread(null);
+    setRereadSeq(0);
+    setAcknowledged({ revision: null, content: null, rereadSeq: 0 });
   }, []);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers sheet leave guard only when primitive dirty or submitting state changes
@@ -81,20 +84,15 @@ export function SkillsInventoryDetail(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases sheet leave guard when the detail unmounts
   useEffect(() => () => onLeaveGuardChange(null), [onLeaveGuardChange]);
 
-  const unreviewedReload =
-    editing && !isConflictState && snapshot.detailStatus !== "stale"
-      ? (conflictReread ??
-        (hadConflict && detail.content !== null && detail.content !== baseContent
-          ? detail.content
-          : null))
-      : null;
-
-  const diskDiffersFromBase =
-    editing &&
-    unreviewedReload === null &&
-    detail.content !== null &&
-    detail.content !== baseContent &&
-    detail.content !== draft;
+  const currentRevision = detail.binding?.revision ?? null;
+  const currentContent = detail.content;
+  const isAcknowledged =
+    acknowledged.rereadSeq === rereadSeq &&
+    acknowledged.revision === currentRevision &&
+    acknowledged.content === currentContent;
+  const needsReloadReview =
+    editing && !isAcknowledged && !isConflictState && snapshot.detailStatus === undefined;
+  const unreviewedReload = needsReloadReview && currentContent !== null ? currentContent : null;
 
   const saveCap = snapshot.controls.saveFile;
   const deleteCap = snapshot.controls.deleteFile;
@@ -108,7 +106,6 @@ export function SkillsInventoryDetail(props: {
     const res = await adapter.saveFile(draft, draftTarget?.id ?? snapshot.target.id);
     setSubmitting(null);
     if (!res.ok) {
-      if (res.error === "conflict") setHadConflict(true);
       setError(formatSkillsError(res.error, gt));
       return;
     }
@@ -118,18 +115,13 @@ export function SkillsInventoryDetail(props: {
   const handleReread = async () => {
     setError(null);
     setSubmitting("reread");
-    const wasConflict = isConflictState || hadConflict;
     const res = await adapter.rereadFile();
     setSubmitting(null);
     if (!res.ok) {
       setError(formatSkillsError(res.error, gt));
       return;
     }
-    const latest = adapter.getSnapshot().detail;
-    if (wasConflict && latest?.kind === "inventory" && latest.content !== null) {
-      setHadConflict(true);
-      setConflictReread(latest.content);
-    }
+    setRereadSeq((seq) => seq + 1);
   };
 
   const handleCancelEdit = () => {
@@ -157,8 +149,7 @@ export function SkillsInventoryDetail(props: {
   const adoptReloaded = (content: string) => {
     setBaseContent(content);
     setDraft(content);
-    setHadConflict(false);
-    setConflictReread(null);
+    setAcknowledged({ revision: currentRevision, content, rereadSeq });
   };
 
   return (
@@ -281,17 +272,20 @@ export function SkillsInventoryDetail(props: {
                 <Button
                   size="compact"
                   tone="secondary"
-                  label={gt("Use reloaded copy")}
+                  label={gt("Use reloaded copy (replaces draft)")}
                   onPress={() => adoptReloaded(unreviewedReload)}
                 />
                 <Button
                   size="compact"
                   tone="secondary"
                   label={gt("Keep my draft")}
-                  onPress={() => {
-                    setHadConflict(false);
-                    setConflictReread(null);
-                  }}
+                  onPress={() =>
+                    setAcknowledged({
+                      revision: currentRevision,
+                      content: currentContent,
+                      rereadSeq,
+                    })
+                  }
                 />
               </View>
             </View>
@@ -306,21 +300,13 @@ export function SkillsInventoryDetail(props: {
             autoCorrect={false}
             className="min-h-40 font-mono text-xs"
           />
-          {diskDiffersFromBase ? (
-            <Button
-              size="compact"
-              tone="secondary"
-              label={gt("Use reloaded copy")}
-              onPress={() => adoptReloaded(detail.content ?? "")}
-            />
-          ) : null}
           <View className="flex-row flex-wrap gap-2">
             <SkillsActionButton
               capability={saveCap}
               overrideDisabledReason={
-                unreviewedReload !== null
+                needsReloadReview
                   ? gt(
-                      "Review the reloaded file and choose Keep my draft or Use reloaded copy before saving.",
+                      "Review the reloaded file and choose Keep my draft or Use reloaded copy (replaces draft) before saving.",
                     )
                   : undefined
               }
@@ -393,8 +379,12 @@ export function SkillsInventoryDetail(props: {
                   setBaseContent(content);
                   setDraft(content);
                   setDraftTarget(snapshot.target);
-                  setHadConflict(false);
-                  setConflictReread(null);
+                  setRereadSeq(0);
+                  setAcknowledged({
+                    revision: detail.binding?.revision ?? null,
+                    content: detail.content,
+                    rereadSeq: 0,
+                  });
                   setEditing(true);
                 }}
               />
