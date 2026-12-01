@@ -1956,10 +1956,16 @@ describe("Skills published surface", () => {
         root,
         pathPrecision,
       });
+      expect(h.adapter.getSnapshot().creatableInstances[0]?.defaultLocation).toBe("project");
       if (os === "windows")
         expect(h.adapter.createFilePath(id, "user", "Example")).toBe(
           "~\\.claude\\skills\\example\\SKILL.md",
         );
+      h.adapter.setSuspended(true);
+      expect(h.adapter.getSnapshot().creatableInstances[0]?.defaultLocation).toBe("project");
+      h.adapter.setSuspended(false);
+      h.adapter.setTab("environment");
+      expect(h.adapter.getSnapshot().creatableInstances[0]?.defaultLocation).toBe("user");
     },
   );
 

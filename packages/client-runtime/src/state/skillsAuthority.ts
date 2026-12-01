@@ -68,6 +68,7 @@ export interface CreatableSkillInstance {
   readonly instanceId: ProviderInstanceId;
   readonly label: string;
   readonly driver: ProviderDriverKind;
+  readonly defaultLocation: "user" | "project";
   readonly roots: Omit<ActivePromptSkillCreationRoots, "project"> & {
     readonly project: string | null;
   };
@@ -479,6 +480,7 @@ export function createSkillsAuthority(
               instanceId,
               driver,
               label: displayName ?? instanceId,
+              defaultLocation: cwd === null ? ("user" as const) : ("project" as const),
               roots: { ...roots, project: cwd === null ? null : roots.project },
               locations: {
                 project:

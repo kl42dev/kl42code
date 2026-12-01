@@ -3168,6 +3168,8 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("unrequestedCreatePin", coverage.adapter);
   coverage.adapter.setTab("library");
   save("creationWithoutPinScope", coverage.adapter);
+  coverage.adapter.setTab("environment");
+  save("personalCreationDefault", coverage.adapter);
   const filePath = "/worktree/.agents/skills/fresh/SKILL.md";
   using discovered = setup({
     capabilities: { providers: [creatableProvider("codex")] },
