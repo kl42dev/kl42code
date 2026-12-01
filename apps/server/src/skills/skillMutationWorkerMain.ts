@@ -1,5 +1,9 @@
 // oxlint-disable t3code/no-global-process-runtime -- Dedicated child IPC entrypoint outside the server layer.
-import { SkillOperationId, SkillOperationTargetIdentity } from "@t3tools/contracts/skillOperations";
+import { LibraryContentDigest as Digest } from "@t3tools/contracts/library";
+import {
+  SkillOperationId as OpId,
+  SkillOperationTargetIdentity,
+} from "@t3tools/contracts/skillOperations";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -9,11 +13,16 @@ import * as Schema from "effect/Schema";
 import { SKILL_MATERIALIZATION_LIMITS as LIMITS } from "../library/librarySkillMaterializationPlan.ts";
 import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
 import * as Tree from "./SkillMutationTree.ts";
-import { isSkillTreeNativeError, type SkillTreeNativeError } from "./skillTreeNative.ts";
-import { SkillTreeObservationError, type SkillTreeImage } from "./skillTreeObservation.ts";
+import { isSkillTreeNativeError, SkillTreeNativeError } from "./skillTreeNative.ts";
+import { SkillTreeObservationError } from "./skillTreeObservation.ts";
 
 export const SKILL_WORKER_COMMAND = "__skill-mutation-worker";
-export const SKILL_WORKER_MAX_METADATA_BYTES = 256 * 1024;
+const MAX_PATH = 4_096;
+const MAX_PORTABLE_PATH = 1_024;
+const MAX_TREE_ENTRIES = LIMITS.maxFiles * (LIMITS.maxDepth + 1) + 1;
+export const SKILL_WORKER_MAX_METADATA_BYTES =
+  LIMITS.maxFiles * (MAX_PORTABLE_PATH + 128) + 64 * 1024;
+export const SKILL_WORKER_MAX_REPLY_BYTES = MAX_TREE_ENTRIES * (384 + MAX_PORTABLE_PATH) + 4_096;
 export const WORKER_CHILD_ERROR_REASONS = [
   "conflict",
   "repair-required",
@@ -21,198 +30,217 @@ export const WORKER_CHILD_ERROR_REASONS = [
   "io",
   "message-too-large",
   "invalid-job",
+  "result-undeliverable",
 ] as const;
 
 type TreeSvc = Tree.SkillMutationTree["Service"];
 type TreeErr = Effect.Error<ReturnType<TreeSvc["publishCopy"]>>;
-type Absent = Parameters<TreeSvc["publishCopy"]>[1];
-type CopyPlan = Parameters<TreeSvc["publishCopy"]>[3];
-type Preimage = Parameters<TreeSvc["quarantine"]>[1];
-type Slot = Effect.Success<ReturnType<TreeSvc["listLeftovers"]>>[number];
-type AnyProof = WorkerTargetProof | WorkerSetupProof;
-type OpId = SkillOperationId;
-export type WorkerTargetProof = Pick<
-  ProvedTarget,
-  "rootKind" | "boundary" | "parents" | "parent" | "leaf" | "entry" | "sourceDefinition"
->;
-export type WorkerSetupProof = Pick<ProvedSetupParents, "boundary" | "parents">;
 
-export type SkillMutationWorkerJob =
-  | {
-      readonly op: "publishCopy";
-      readonly proof: WorkerTargetProof;
-      readonly expected: Absent;
-      readonly operationId: OpId;
-      readonly plan: CopyPlan;
-    }
-  | { readonly op: "observe"; readonly proof: AnyProof; readonly slot?: Slot }
-  | {
-      readonly op: "quarantine";
-      readonly proof: WorkerTargetProof;
-      readonly expected: Preimage;
-      readonly operationId: OpId;
-    }
-  | {
-      readonly op: "restore";
-      readonly proof: WorkerTargetProof;
-      readonly expected: Absent;
-      readonly operationId: OpId;
-      readonly quarantined: Preimage;
-    }
-  | {
-      readonly op: "discard";
-      readonly proof: AnyProof;
-      readonly expected: Preimage;
-      readonly operationId: OpId;
-    }
-  | { readonly op: "listLeftovers"; readonly proof: AnyProof };
+const { Struct, Union, Literal: Lit, Literals: Lits, optionalKey: opt, Array: Arr } = Schema;
+const { NullOr, String: Str, Int, BigInt: Big, decodeUnknownOption: dec } = Schema;
+const NonNeg = Int.check(Schema.isGreaterThanOrEqualTo(0));
+const Pos = Int.check(Schema.isGreaterThanOrEqualTo(1));
+const IdS = Struct({ dev: Big, ino: Big });
+const DirS = Struct({ path: Str.check(Schema.isPattern(/^\/[^\0]*$/u)), identity: IdS });
+const AbsentS = Struct({ kind: Lit("absent") });
+const RootSlotS = Struct({ operationId: OpId, kind: Lits(["stage", "quarantine"]) });
+const SlotS = Struct({ operationId: OpId, kind: Lits(["stage", "quarantine", "swap"]) });
+const PreS = Struct({ identity: IdS, digest: Digest });
+const RootKinds = Lits([
+  ".agents/skills",
+  ".claude/skills",
+  ".config/opencode/skills",
+  ".gemini/config/skills",
+  ".opencode/skills",
+]);
+const FileTypes = Lits([
+  "File",
+  "Directory",
+  "SymbolicLink",
+  "BlockDevice",
+  "CharacterDevice",
+  "FIFO",
+  "Socket",
+  "Unknown",
+]);
+const EntryS = Union([
+  AbsentS,
+  Struct({ kind: Lit("present"), type: FileTypes, identity: IdS, linkTarget: opt(Str) }),
+]);
+const TargetProofS = Struct({
+  rootKind: RootKinds,
+  boundary: DirS,
+  parents: Arr(DirS),
+  parent: DirS,
+  leaf: Str,
+  entry: EntryS,
+  sourceDefinition: NullOr(Struct({ name: Str, identity: IdS })),
+});
+const SetupProofS = Struct({
+  rootKind: opt(Schema.Never),
+  boundary: DirS,
+  parents: Schema.Tuple([NullOr(DirS), NullOr(DirS)]),
+});
+const AnyProofS = Union([TargetProofS, SetupProofS]);
+const CopyPlanS = Struct({
+  descriptorDigest: Digest,
+  files: Arr(Struct({ path: Str, bytes: Schema.Uint8Array, executable: Schema.Boolean })),
+});
+const TargetOp = { proof: TargetProofS, operationId: OpId };
+const JobS = Union([
+  Struct({ op: Lit("publishCopy"), ...TargetOp, expected: AbsentS, plan: CopyPlanS }),
+  Struct({ op: Lit("observe"), proof: TargetProofS, slot: opt(SlotS) }),
+  Struct({ op: Lit("observe"), proof: SetupProofS, slot: RootSlotS }),
+  Struct({ op: Lit("quarantine"), ...TargetOp, expected: PreS }),
+  Struct({ op: Lit("restore"), ...TargetOp, expected: AbsentS, quarantined: PreS }),
+  Struct({ op: Lit("discard"), proof: AnyProofS, expected: PreS, operationId: OpId }),
+  Struct({ op: Lit("listLeftovers"), proof: AnyProofS }),
+]);
+const EnvelopeS = Struct({ type: Lit("job"), id: Pos, job: Schema.Unknown });
+const SerializedErrorS = Struct({
+  reason: Lits(WORKER_CHILD_ERROR_REASONS),
+  native: opt(Struct({ call: Str, reason: SkillTreeNativeError.fields.reason, code: opt(Str) })),
+  observation: opt(Struct({ reason: SkillTreeObservationError.fields.reason })),
+}).check(Schema.makeFilter((e) => !(e.native !== undefined && e.observation !== undefined)));
+const StatA = { path: Str, dev: Big, ino: Big, mode: Int };
+const StatB = { nlink: Int, size: Big, mtime: Big, ctime: Big };
+const TreeEntryS = Union([
+  Struct({ ...StatA, ...StatB, kind: Lit("directory"), sha256: Schema.Null }),
+  Struct({ ...StatA, ...StatB, kind: Lit("file"), sha256: Digest }),
+]);
+const TreeImageS = Struct({
+  kind: Lit("tree"),
+  identity: IdS,
+  digest: Digest,
+  descriptorDigest: Digest,
+  entries: Arr(TreeEntryS),
+});
+const ObserveResultS = Union([
+  AbsentS,
+  Struct({ kind: Lit("link"), target: Str, identity: IdS }),
+  Struct({ kind: Lits(["file", "directory", "special"]), identity: IdS }),
+  TreeImageS,
+]);
+const ResHead = { type: Lit("result"), id: Pos, copyMaskProbes: NonNeg };
+const WorkerMessageS = Union([
+  Struct({ type: Lit("ready"), copyMaskProbes: NonNeg }),
+  Struct({ type: Lit("started"), id: Pos }),
+  Struct({ ...ResHead, ok: Lit(false), error: SerializedErrorS }),
+  Struct({ ...ResHead, ok: Lit(true), value: Schema.Unknown }),
+]);
 
+type TargetProof = typeof TargetProofS.Type;
+type SetupProof = typeof SetupProofS.Type;
+type Job = typeof JobS.Type;
+type SerErr = typeof SerializedErrorS.Type;
+export type WorkerRootSlot = typeof RootSlotS.Type;
+export type SkillMutationWorkerJob = Job;
+export type SkillMutationWorkerSerializedError = SerErr;
+export type SkillMutationWorkerMessage = typeof WorkerMessageS.Type;
 export type SkillMutationWorkerResult =
-  | SkillTreeImage
-  | Effect.Success<ReturnType<TreeSvc["observe"]>>
-  | Absent
-  | ReadonlyArray<Slot>;
-export type SkillMutationWorkerSerializedError = {
-  readonly reason: (typeof WORKER_CHILD_ERROR_REASONS)[number];
-  readonly native?: Pick<SkillTreeNativeError, "call" | "reason" | "code">;
-  readonly observation?: Pick<SkillTreeObservationError, "reason">;
-};
-export type SkillMutationWorkerMessage =
-  | { readonly type: "ready"; readonly pid: number; readonly copyMaskProbes: number }
-  | { readonly type: "started"; readonly id: number; readonly pid: number }
-  | {
-      readonly type: "result";
-      readonly id: number;
-      readonly copyMaskProbes: number;
-      readonly ok: boolean;
-      readonly value?: SkillMutationWorkerResult;
-      readonly error?: SkillMutationWorkerSerializedError;
-    };
+  | typeof ObserveResultS.Type
+  | ReadonlyArray<typeof SlotS.Type>;
 
-const MAX_PATH = 4_096;
-const MAX_META = SKILL_WORKER_MAX_METADATA_BYTES;
-const MAX_RESP = 4 * 1024 * 1024;
-const OPS = new Set("publishCopy observe quarantine restore discard listLeftovers".split(" "));
-const SLOTS = new Set(["stage", "quarantine", "swap"]);
-const isOpId = Schema.is(SkillOperationId);
+const decodeJobS = dec(JobS);
+const decodeEnvS = dec(EnvelopeS);
+const decodeTree = dec(TreeImageS);
+const RESULT_DECODERS = {
+  publishCopy: decodeTree,
+  quarantine: decodeTree,
+  restore: decodeTree,
+  observe: dec(ObserveResultS),
+  discard: dec(AbsentS),
+  listLeftovers: dec(Arr(SlotS)),
+} as const;
+
 const isObsError = Schema.is(SkillTreeObservationError);
 const PLACEHOLDER = SkillOperationTargetIdentity.make("worker-target");
+const TOO_LARGE = { ok: false, reason: "message-too-large" } as const;
+const BAD_JOB = { ok: false, reason: "invalid-job" } as const;
 const isRec = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
-const copyDir = ({ path, identity: { dev, ino } }: ProvedTarget["boundary"]) => ({
-  path,
-  identity: { dev, ino },
-});
 const tooLong = (s: string) => Buffer.byteLength(s, "utf8") > MAX_PATH;
 const unpool = (b: Uint8Array) =>
   b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : new Uint8Array(b);
-
+const isTarget = (p: TargetProof | SetupProof): p is TargetProof =>
+  "rootKind" in p && p.rootKind !== undefined;
 export const isSupportedWorkerHost = (p: NodeJS.Platform, a: NodeJS.Architecture) =>
   (p === "darwin" || p === "linux") && (a === "arm64" || a === "x64");
 
-function measureBytes(value: unknown, limit: number, stage = -1, depth = 0): number {
-  if (depth > 8) return Number.POSITIVE_INFINITY;
-  if (value == null || typeof value === "boolean") return 8;
-  if (typeof value === "number" || typeof value === "bigint") return 16;
-  if (typeof value === "string") return Buffer.byteLength(value, "utf8") + 8;
-  if (value instanceof Uint8Array) return value.byteLength + 16;
-  if (!isRec(value)) return Number.POSITIVE_INFINITY;
+function measureBytes(v: unknown, limit: number, stage = -1, depth = 0): number {
+  if (depth > 8) return Infinity;
+  if (v == null || typeof v === "boolean") return 8;
+  if (typeof v === "number" || typeof v === "bigint") return 16;
+  if (typeof v === "string") return Buffer.byteLength(v, "utf8") + 8;
+  if (v instanceof Uint8Array) return v.byteLength + 16;
+  if (!isRec(v)) return Infinity;
   let total = 16;
-  for (const [k, v] of Array.isArray(value) ? value.entries() : Object.entries(value)) {
+  for (const [k, val] of Array.isArray(v) ? v.entries() : Object.entries(v)) {
     const next =
       stage === 0 && k === "plan" ? 1 : stage === 1 && k === "files" ? 2 : stage === 2 ? 3 : -1;
-    const keyLen = typeof k === "string" ? Buffer.byteLength(k, "utf8") + 8 : 0;
-    const valLen =
-      stage === 3 && k === "bytes" && v instanceof Uint8Array
+    const len =
+      (typeof k === "string" ? Buffer.byteLength(k, "utf8") + 8 : 0) +
+      (stage === 3 && k === "bytes" && val instanceof Uint8Array
         ? 16
-        : measureBytes(v, limit, next, depth + 1);
-    if ((total += keyLen + valLen) > limit) return total;
+        : measureBytes(val, limit, next, depth + 1));
+    if ((total += len) > limit) return total;
   }
   return total;
 }
 
-export function stripWorkerJob(job: SkillMutationWorkerJob): SkillMutationWorkerJob {
-  const p = job.proof;
-  const proof: AnyProof =
-    "rootKind" in p
-      ? {
-          rootKind: p.rootKind,
-          boundary: copyDir(p.boundary),
-          parents: p.parents.map(copyDir),
-          parent: copyDir(p.parent),
-          leaf: p.leaf,
-          entry: p.entry,
-          sourceDefinition: p.sourceDefinition,
-        }
-      : {
-          boundary: copyDir(p.boundary),
-          parents: [p.parents[0] && copyDir(p.parents[0]), p.parents[1] && copyDir(p.parents[1])],
-        };
-  if (job.op !== "publishCopy") return { ...job, proof } as SkillMutationWorkerJob;
-  return {
-    ...job,
-    proof: proof as WorkerTargetProof,
-    plan: {
-      descriptorDigest: job.plan.descriptorDigest,
-      files: job.plan.files.map((f) => ({
-        path: f.path,
-        bytes: unpool(f.bytes),
-        executable: f.executable,
-      })),
-    },
-  };
-}
-
-export function validateWorkerJob(raw: unknown): "ok" | "message-too-large" | "invalid-job" {
-  if (!isRec(raw) || typeof raw.op !== "string" || !OPS.has(raw.op)) return "invalid-job";
-  const isCopy = raw.op === "publishCopy";
-  if (measureBytes(raw, MAX_META, isCopy ? 0 : -1) > MAX_META) return "message-too-large";
-  if (!isRec(raw.proof) || !isRec(raw.proof.boundary) || !Array.isArray(raw.proof.parents))
-    return "invalid-job";
-  const bPath = raw.proof.boundary.path;
-  if (typeof bPath !== "string" || !bPath.startsWith("/") || bPath.includes("\0"))
-    return "invalid-job";
-  if (tooLong(bPath)) return "message-too-large";
-  const isTarget = "rootKind" in raw.proof;
-  if (isCopy) {
-    if (!isTarget || !isOpId(raw.operationId) || !isRec(raw.plan) || !Array.isArray(raw.plan.files))
-      return "invalid-job";
-    if (raw.plan.files.length > LIMITS.maxFiles) return "message-too-large";
-    let total = 0;
-    for (const f of raw.plan.files) {
-      if (!isRec(f) || typeof f.path !== "string" || !(f.bytes instanceof Uint8Array))
-        return "invalid-job";
-      if (typeof f.executable !== "boolean") return "invalid-job";
-      const n = f.bytes.byteLength;
-      if (tooLong(f.path) || n > LIMITS.maxFileBytes || (total += n) > LIMITS.maxTotalBytes)
-        return "message-too-large";
+function estimateCopyImageBytes(files: ReadonlyArray<{ readonly path: string }>): number {
+  const dirs = new Set([""]);
+  let bytes = 796;
+  for (const { path } of files) {
+    bytes += 355 + Buffer.byteLength(path, "utf8");
+    for (let s = path.indexOf("/"); s !== -1; s = path.indexOf("/", s + 1)) {
+      const p = path.slice(0, s);
+      if (!dirs.has(p) && dirs.add(p)) bytes += 284 + Buffer.byteLength(p, "utf8");
     }
-    return "ok";
   }
-  if (raw.op === "observe") {
-    const s = raw.slot;
-    const valid =
-      s === undefined ||
-      (isRec(s) && typeof s.kind === "string" && SLOTS.has(s.kind) && isOpId(s.operationId));
-    return valid && (isTarget || (isRec(s) && s.kind !== "swap")) ? "ok" : "invalid-job";
-  }
-  if (raw.op === "listLeftovers") return "ok";
-  if (!isOpId(raw.operationId) || !isRec(raw.expected) || (raw.op !== "discard" && !isTarget))
-    return "invalid-job";
-  return raw.op === "restore" && !isRec(raw.quarantined) ? "invalid-job" : "ok";
+  return bytes;
 }
 
-export const validateWorkerResult = (op: SkillMutationWorkerJob["op"], value: unknown): boolean =>
-  measureBytes(value, MAX_RESP) <= MAX_RESP &&
-  (op === "listLeftovers"
-    ? Array.isArray(value)
-    : isRec(value) &&
-      typeof value.kind === "string" &&
-      (op === "discard"
-        ? value.kind === "absent"
-        : op === "observe" || (value.kind === "tree" && Array.isArray(value.entries))));
+export function decodeWorkerJob(
+  raw: unknown,
+  maxReplyBytes = SKILL_WORKER_MAX_REPLY_BYTES,
+): { readonly ok: true; readonly job: SkillMutationWorkerJob } | typeof TOO_LARGE | typeof BAD_JOB {
+  if (!isRec(raw) || typeof raw.op !== "string") return BAD_JOB;
+  const maxMeta = SKILL_WORKER_MAX_METADATA_BYTES;
+  if (measureBytes(raw, maxMeta, raw.op === "publishCopy" ? 0 : -1) > maxMeta) return TOO_LARGE;
+  const decoded = decodeJobS(raw);
+  if (Option.isNone(decoded)) return BAD_JOB;
+  const job = decoded.value;
+  const p = job.proof;
+  if (
+    tooLong(p.boundary.path) ||
+    p.parents.some((d) => d !== null && tooLong(d.path)) ||
+    (isTarget(p) && (tooLong(p.parent.path) || tooLong(p.leaf)))
+  )
+    return TOO_LARGE;
+  if (job.op !== "publishCopy") return { ok: true, job };
+  const { descriptorDigest, files } = job.plan;
+  if (files.length > LIMITS.maxFiles) return TOO_LARGE;
+  let total = 0;
+  for (const f of files) {
+    const n = f.bytes.byteLength;
+    if (tooLong(f.path) || n > LIMITS.maxFileBytes || (total += n) > LIMITS.maxTotalBytes)
+      return TOO_LARGE;
+  }
+  if (estimateCopyImageBytes(files) > maxReplyBytes) return TOO_LARGE;
+  const plan = { descriptorDigest, files: files.map((f) => ({ ...f, bytes: unpool(f.bytes) })) };
+  return { ok: true, job: { ...job, plan } };
+}
 
-const toTarget = (proof: WorkerTargetProof): ProvedTarget => ({
-  ...proof,
+export const decodeWorkerMessage = dec(WorkerMessageS);
+export const decodeWorkerResult = (
+  op: Job["op"],
+  raw: unknown,
+  max = SKILL_WORKER_MAX_REPLY_BYTES,
+): Option.Option<SkillMutationWorkerResult> =>
+  measureBytes(raw, max) <= max ? RESULT_DECODERS[op](raw) : Option.none();
+
+const toT = (p: TargetProof): ProvedTarget => ({
+  ...p,
   projectId: null,
   checkoutKey: null,
   git: { kind: "none", reason: "environment" },
@@ -221,55 +249,46 @@ const toTarget = (proof: WorkerTargetProof): ProvedTarget => ({
   targetIdentity: PLACEHOLDER,
   observedAt: "",
 });
-const toProof = (p: AnyProof): ProvedTarget | ProvedSetupParents =>
-  "rootKind" in p ? toTarget(p) : { ...p, targetIdentity: PLACEHOLDER };
-function serErr(reason: TreeErr["reason"], cause: unknown): SkillMutationWorkerSerializedError {
+const toS = (p: SetupProof): ProvedSetupParents => ({
+  boundary: p.boundary,
+  parents: p.parents,
+  targetIdentity: PLACEHOLDER,
+});
+const toP = (p: TargetProof | SetupProof) => (isTarget(p) ? toT(p) : toS(p));
+const serErr = (reason: TreeErr["reason"], cause: unknown): SerErr => {
   if (isSkillTreeNativeError(cause)) {
     const { call, reason: r, code } = cause;
     return { reason, native: code === undefined ? { call, reason: r } : { call, reason: r, code } };
   }
   return isObsError(cause) ? { reason, observation: { reason: cause.reason } } : { reason };
-}
+};
 const send = (message: SkillMutationWorkerMessage, onSent?: () => void) => {
   if (typeof process.send !== "function") process.exit(1);
-  process.send(message, (error) => {
-    if (error !== null) process.exit(1);
-    onSent?.();
-  });
-};
-
-const runJobInChild = (
-  tree: TreeSvc,
-  job: SkillMutationWorkerJob,
-): Effect.Effect<SkillMutationWorkerResult, TreeErr> => {
-  if (job.op === "publishCopy")
-    return tree.publishCopy(toTarget(job.proof), job.expected, job.operationId, job.plan);
-  if (job.op === "observe")
-    return "rootKind" in job.proof
-      ? job.slot
-        ? tree.observe(toTarget(job.proof), job.slot)
-        : tree.observe(toTarget(job.proof))
-      : tree.observe(
-          { ...job.proof, targetIdentity: PLACEHOLDER },
-          job.slot as Slot & { readonly kind: "stage" | "quarantine" },
-        );
-  if (job.op === "quarantine")
-    return tree.quarantine(toTarget(job.proof), job.expected, job.operationId);
-  if (job.op === "restore")
-    return tree.restore(toTarget(job.proof), job.expected, job.operationId, job.quarantined);
-  if (job.op === "discard") return tree.discard(toProof(job.proof), job.expected, job.operationId);
-  return tree.listLeftovers(toProof(job.proof));
-};
-
-export async function runSkillMutationWorker(): Promise<void> {
-  if (typeof process.send !== "function") {
-    process.exitCode = 1;
-    return;
+  try {
+    process.send(message, (err) => (err !== null ? process.exit(1) : onSent?.()));
+  } catch {
+    process.exit(1);
   }
-  const supported = isSupportedWorkerHost(process.platform, process.arch);
-  let maskError: SkillMutationWorkerSerializedError | undefined;
+};
+const runJobInChild = (t: TreeSvc, j: Job): Effect.Effect<SkillMutationWorkerResult, TreeErr> => {
+  if (j.op === "publishCopy") return t.publishCopy(toT(j.proof), j.expected, j.operationId, j.plan);
+  if (j.op === "quarantine") return t.quarantine(toT(j.proof), j.expected, j.operationId);
+  if (j.op === "restore") return t.restore(toT(j.proof), j.expected, j.operationId, j.quarantined);
+  if (j.op === "discard") return t.discard(toP(j.proof), j.expected, j.operationId);
+  if (j.op === "listLeftovers") return t.listLeftovers(toP(j.proof));
+  return isTarget(j.proof)
+    ? j.slot === undefined
+      ? t.observe(toT(j.proof))
+      : t.observe(toT(j.proof), j.slot)
+    : t.observe(toS(j.proof), j.slot as WorkerRootSlot);
+};
+
+export async function runSkillMutationWorker(options?: { readonly maxReplyBytes?: number }) {
+  if (typeof process.send !== "function") return void (process.exitCode = 1);
+  const maxReplyBytes = options?.maxReplyBytes ?? SKILL_WORKER_MAX_REPLY_BYTES;
+  let maskError: SerErr | undefined;
   let tree: TreeSvc | null = null;
-  if (supported) {
+  if (isSupportedWorkerHost(process.platform, process.arch)) {
     let copyMask: number | undefined;
     try {
       copyMask = Tree.readCopyMask();
@@ -284,35 +303,40 @@ export async function runSkillMutationWorker(): Promise<void> {
     );
   }
   let inFlight = false;
-  const replyErr = (id: number, error: SkillMutationWorkerSerializedError) =>
-    send({ type: "result", id, ok: false, error, copyMaskProbes: Tree.getCopyMaskProbeCount() });
+  const probes = Tree.getCopyMaskProbeCount;
+  const replyErr = (id: number, error: SerErr) =>
+    send({ type: "result", id, ok: false, error, copyMaskProbes: probes() });
   process.once("disconnect", () => process.exit(0));
   process.on("message", (raw: unknown) => {
-    const id = isRec(raw) && typeof raw.id === "number" ? raw.id : -1;
-    if (!isRec(raw) || raw.type !== "job" || !Number.isSafeInteger(id) || id <= 0 || inFlight)
-      return replyErr(id, { reason: "invalid-job" });
-    const status = validateWorkerJob(raw.job);
-    if (status !== "ok") return replyErr(id, { reason: status });
-    if (!supported || !tree) return replyErr(id, { reason: "unsupported" });
-    const job = raw.job as SkillMutationWorkerJob;
-    if (job.op === "publishCopy" && maskError) return replyErr(id, maskError);
-    inFlight = true;
-    send({ type: "started", id, pid: process.pid }, () => {
-      // Flush the started frame before synchronous native FFI work blocks this child's event loop.
-      setImmediate(() => {
-        const exit = Effect.runSyncExit(runJobInChild(tree, job));
-        inFlight = false;
-        const copyMaskProbes = Tree.getCopyMaskProbeCount();
-        if (Exit.isFailure(exit)) {
-          const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-          return replyErr(id, failure ? serErr(failure.reason, failure.cause) : { reason: "io" });
-        }
-        if (measureBytes(exit.value, MAX_RESP) > MAX_RESP)
-          return replyErr(id, { reason: "message-too-large" });
-        send({ type: "result", id, ok: true, value: exit.value, copyMaskProbes });
+    let id = -1;
+    try {
+      if (isRec(raw) && typeof raw.id === "number" && Number.isSafeInteger(raw.id) && raw.id > 0)
+        id = raw.id;
+      const env = decodeEnvS(raw);
+      if (Option.isNone(env) || inFlight) return replyErr(id, { reason: "invalid-job" });
+      const decoded = decodeWorkerJob(env.value.job);
+      if (!decoded.ok) return replyErr(id, { reason: decoded.reason });
+      if (tree === null) return replyErr(id, { reason: "unsupported" });
+      if (decoded.job.op === "publishCopy" && maskError) return replyErr(id, maskError);
+      inFlight = true;
+      send({ type: "started", id }, () => {
+        // Flush the started frame before synchronous native FFI work blocks this child's event loop.
+        setImmediate(() => {
+          const exit = Effect.runSyncExit(runJobInChild(tree, decoded.job));
+          inFlight = false;
+          if (Exit.isFailure(exit)) {
+            const f = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+            return replyErr(id, f ? serErr(f.reason, f.cause) : { reason: "io" });
+          }
+          if (measureBytes(exit.value, maxReplyBytes) > maxReplyBytes)
+            return replyErr(id, { reason: "result-undeliverable" });
+          send({ type: "result", id, ok: true, value: exit.value, copyMaskProbes: probes() });
+        });
       });
-    });
+    } catch {
+      replyErr(id, { reason: "invalid-job" });
+    }
   });
-  send({ type: "ready", pid: process.pid, copyMaskProbes: Tree.getCopyMaskProbeCount() });
+  send({ type: "ready", copyMaskProbes: probes() });
   await new Promise<never>(() => {});
 }

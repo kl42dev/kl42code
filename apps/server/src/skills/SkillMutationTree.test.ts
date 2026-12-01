@@ -934,12 +934,17 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
         if (call.funcName.startsWith("renameat")) beforeRename.push(mode(slot));
         return invoke();
       });
-      const image = yield* onTree((tree) => tree.publishCopy(fx.proof(), absent, opId, copy)).pipe(
-        Effect.provide(Tree.layer),
-        Effect.provideService(Tree.LoadSkillTreeNative, load),
-      );
-      expect(beforeWrites).toEqual([0o700, 0o700]);
-      expect(beforeRename).toEqual([0o777 & ~mask]);
+      const uninjectedProbesBefore = Tree.getCopyMaskProbeCount();
+      const [image, secondUninjected] = yield* onTree((tree) =>
+        Effect.all([
+          tree.publishCopy(fx.proof(), absent, opId, copy),
+          tree.publishCopy({ ...fx.proof(), leaf: "second-skill" }, absent, opId, copy),
+        ]),
+      ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.LoadSkillTreeNative, load));
+      expect(Tree.getCopyMaskProbeCount() - uninjectedProbesBefore).toBe(2);
+      expect(secondUninjected.descriptorDigest).toBe(copy.descriptorDigest);
+      expect(beforeWrites).toEqual([0o700, 0o700, 0o700, 0o700]);
+      expect(beforeRename).toEqual([0o777 & ~mask, 0o777 & ~mask]);
       const expectedModes = [
         ["", 0o777 & ~mask],
         ["SKILL.md", 0o666 & ~mask],

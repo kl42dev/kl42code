@@ -2,12 +2,14 @@
 import * as NodeChildProcess from "node:child_process";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Test fixtures inspect modes and create temp directories synchronously.
 import * as NodeFS from "node:fs";
+import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { SkillOperationId, SkillOperationTargetIdentity } from "@t3tools/contracts/skillOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -15,6 +17,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
+import * as TestClock from "effect/testing/TestClock";
 
 import { sha256Digest } from "../library/libraryRevision.ts";
 import {
@@ -129,6 +132,30 @@ const maxCopyPlan = () => {
   return { files, descriptorDigest: digestSkillFileDescriptors(descriptors) };
 };
 
+const deepPathCopyPlan = () => {
+  const payload = new Uint8Array([0x61]);
+  const digest = sha256Digest(payload);
+  const files: Array<{
+    readonly path: string;
+    readonly bytes: Uint8Array;
+    readonly executable: boolean;
+  }> = [];
+  const descriptors: Array<readonly [string, typeof digest, number, boolean]> = [];
+  const sharedLevels = Array.from(
+    { length: LIMITS.maxDepth - 1 },
+    (_, lvl) => `l${String(lvl + 1).padStart(2, "0")}-${"p".repeat(19)}`,
+  );
+  for (let i = 0; i < LIMITS.maxFiles; i += 1) {
+    const branch = `b${String(i).padStart(3, "0")}-${"d".repeat(18)}`;
+    const leaf = `file-${String(i).padStart(3, "0")}-${"x".repeat(12)}.txt`;
+    const filePath = [branch, ...sharedLevels, leaf].join("/");
+    assert.strictEqual(Buffer.byteLength(filePath, "utf8"), 409);
+    files.push({ path: filePath, bytes: payload, executable: false });
+    descriptors.push([filePath, digest, 1, false]);
+  }
+  return { files, descriptorDigest: digestSkillFileDescriptors(descriptors) };
+};
+
 const withNode = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(Effect.provide(NodeServices.layer));
 
@@ -191,44 +218,91 @@ describe("SkillMutationWorker", () => {
       }),
   );
 
-  it.effect("strips non-worker proof fields and unpools sliced Copy buffers before IPC", () =>
-    withNode(
-      Effect.gen(function* () {
-        const fx = yield* makeFixture();
-        const slab = new TextEncoder().encode("SECRET-PREFIX|payload|SECRET-SUFFIX");
-        const slice = slab.subarray(14, 21);
-        const rawProof = {
-          ...fx.proof("strip-test"),
-          sessionGrant: "never-send",
-        } as ProvedTarget;
-        const stripped = WorkerMain.stripWorkerJob({
-          op: "publishCopy",
-          proof: rawProof,
-          expected: ABSENT,
-          operationId: OP_1,
-          plan: {
-            descriptorDigest: sha256Digest("payload"),
-            files: [{ path: "SKILL.md", bytes: slice, executable: false }],
-          },
-        });
-        assert.strictEqual(stripped.op, "publishCopy");
-        if (stripped.op === "publishCopy") {
-          assert.deepStrictEqual(Object.keys(stripped.proof).toSorted(), [
-            "boundary",
-            "entry",
-            "leaf",
-            "parent",
-            "parents",
-            "rootKind",
-            "sourceDefinition",
-          ]);
-          const sentBytes = stripped.plan.files[0]!.bytes;
-          assert.strictEqual(new TextDecoder().decode(sentBytes), "payload");
-          assert.strictEqual(sentBytes.byteOffset, 0);
-          assert.strictEqual(sentBytes.buffer.byteLength, 7);
-        }
-      }),
-    ),
+  it.effect(
+    "decodes jobs with allowlisted fields, drops unknown markers on envelope and entry, and unpools sliced Copy buffers",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          const fx = yield* makeFixture();
+          const slab = new TextEncoder().encode("SECRET-PREFIX|payload|SECRET-SUFFIX");
+          const slice = slab.subarray(14, 21);
+          const rawProof = {
+            ...fx.proof("strip-test"),
+            entry: { kind: "absent", syntheticEntry: "drop" },
+            sessionGrant: "never-send",
+          } as ProvedTarget;
+          const decoded = WorkerMain.decodeWorkerJob({
+            op: "publishCopy",
+            syntheticEnvelope: "drop",
+            proof: rawProof,
+            expected: { kind: "absent", extraExpected: "drop" },
+            operationId: OP_1,
+            plan: {
+              descriptorDigest: sha256Digest("payload"),
+              files: [{ path: "SKILL.md", bytes: slice, executable: false, extraFile: "drop" }],
+            },
+          });
+          assert.isTrue(decoded.ok);
+          if (decoded.ok && decoded.job.op === "publishCopy") {
+            assert.deepStrictEqual(Object.keys(decoded.job).toSorted(), [
+              "expected",
+              "op",
+              "operationId",
+              "plan",
+              "proof",
+            ]);
+            assert.deepStrictEqual(Object.keys(decoded.job.proof).toSorted(), [
+              "boundary",
+              "entry",
+              "leaf",
+              "parent",
+              "parents",
+              "rootKind",
+              "sourceDefinition",
+            ]);
+            assert.deepStrictEqual(Object.keys(decoded.job.proof.entry), ["kind"]);
+            assert.deepStrictEqual(Object.keys(decoded.job.expected), ["kind"]);
+            assert.deepStrictEqual(Object.keys(decoded.job.plan.files[0]!).toSorted(), [
+              "bytes",
+              "executable",
+              "path",
+            ]);
+            const sentBytes = decoded.job.plan.files[0]!.bytes;
+            assert.strictEqual(new TextDecoder().decode(sentBytes), "payload");
+            assert.strictEqual(sentBytes.byteOffset, 0);
+            assert.strictEqual(sentBytes.buffer.byteLength, 7);
+          }
+
+          // Reply decoders drop unknown fields on envelopes and values and enforce the derived reply budget.
+          const decodedMsg = WorkerMain.decodeWorkerMessage({
+            type: "result",
+            id: 1,
+            copyMaskProbes: 1,
+            ok: true,
+            value: { kind: "absent" },
+            extraReplyField: "drop",
+          });
+          assert.strictEqual(decodedMsg._tag, "Some");
+          if (decodedMsg._tag === "Some") {
+            assert.deepStrictEqual(Object.keys(decodedMsg.value).toSorted(), [
+              "copyMaskProbes",
+              "id",
+              "ok",
+              "type",
+              "value",
+            ]);
+          }
+          const decodedVal = WorkerMain.decodeWorkerResult("observe", {
+            kind: "absent",
+            extraValueField: "drop",
+          });
+          assert.strictEqual(decodedVal._tag, "Some");
+          if (decodedVal._tag === "Some") {
+            assert.deepStrictEqual(Object.keys(decodedVal.value), ["kind"]);
+          }
+          assert.isAbove(WorkerMain.SKILL_WORKER_MAX_REPLY_BYTES, 10 * 1024 * 1024);
+        }),
+      ),
   );
 
   it.effect("refuses unsupported hosts with typed unsupported and zero spawns", () =>
@@ -505,7 +579,7 @@ describe("SkillMutationWorker", () => {
             assert.strictEqual(failure.reason, "worker-lost");
             assert.isAbove(killedPid, 0);
 
-            // The killed job was dispatched exactly once and never resent.
+            // The killed job was dispatched exactly once and never resent (disk state is unknown until observed).
             assert.lengthOf(
               events.filter((e) => e.type === "dispatched"),
               1,
@@ -514,7 +588,6 @@ describe("SkillMutationWorker", () => {
               events.filter((e) => e.type === "spawn"),
               1,
             );
-            assert.isFalse(NodeFS.existsSync(fx.path.join(fx.parent, "killed-copy")));
 
             // Next job starts a fresh child with a different PID and succeeds.
             const recovered = yield* worker.publishCopy(
@@ -543,8 +616,8 @@ describe("SkillMutationWorker", () => {
       ),
   );
 
-  it.live(
-    "settles with worker-lost on lost reply or bad correlation id and bounds in-flight stop on scope close",
+  it.effect(
+    "settles with worker-lost on lost reply or bad correlation id and drives shutdown deadline with the controlled clock",
     () =>
       withNode(
         Effect.gen(function* () {
@@ -573,7 +646,7 @@ describe("SkillMutationWorker", () => {
             Effect.provideService(Worker.SkillMutationWorkerConfig, {
               launch: () =>
                 customChild(
-                  `process.send({type:"ready",pid:process.pid,copyMaskProbes:1});process.on("message",(m)=>{process.send({type:"started",id:m.id,pid:process.pid},()=>process.disconnect());});`,
+                  `process.send({type:"ready",copyMaskProbes:1});process.on("message",(m)=>{process.send({type:"started",id:m.id},()=>process.disconnect());});`,
                 ),
               onEvent: (e) => disconnectEvents.push(e),
             }),
@@ -594,13 +667,13 @@ describe("SkillMutationWorker", () => {
             Effect.provideService(Worker.SkillMutationWorkerConfig, {
               launch: () =>
                 customChild(
-                  `process.send({type:"ready",pid:process.pid,copyMaskProbes:1});process.on("message",()=>{process.send({type:"result",id:999,ok:true,value:{kind:"absent"},copyMaskProbes:1});});`,
+                  `process.send({type:"ready",copyMaskProbes:1});process.on("message",()=>{process.send({type:"result",id:999,ok:true,value:{kind:"absent"},copyMaskProbes:1});});`,
                 ),
               onEvent: (e) => badIdEvents.push(e),
             }),
           );
 
-          // 3. Scope close while a job is stuck in flight settles it as worker-lost and kills the child.
+          // 3. Scope close while a job is stuck in flight is driven by the started barrier and TestClock.
           const hungStarted = yield* Deferred.make<void>();
           const hungEvents: Array<Worker.SkillMutationWorkerEvent> = [];
           const scope = yield* Scope.make();
@@ -608,10 +681,9 @@ describe("SkillMutationWorker", () => {
             Layer.fresh(Worker.layer).pipe(
               Layer.provide(
                 Layer.succeed(Worker.SkillMutationWorkerConfig, {
-                  stopGraceMs: 25,
                   launch: () =>
                     customChild(
-                      `process.send({type:"ready",pid:process.pid,copyMaskProbes:1});process.on("message",(m)=>{process.send({type:"started",id:m.id,pid:process.pid});});`,
+                      `process.send({type:"ready",copyMaskProbes:1});process.on("message",(m)=>{process.send({type:"started",id:m.id});});`,
                     ),
                   onEvent: (e) => {
                     hungEvents.push(e);
@@ -623,9 +695,17 @@ describe("SkillMutationWorker", () => {
             scope,
           );
           const hungWorker = Context.get(hungContext, Worker.SkillMutationWorker);
-          const fiber = yield* Effect.forkChild(Effect.flip(hungWorker.observe(fx.proof("hung"))));
+          const fiber = yield* Effect.forkChild(Effect.flip(hungWorker.observe(fx.proof("hung"))), {
+            startImmediately: true,
+          });
           yield* Deferred.await(hungStarted);
-          yield* Scope.close(scope, Exit.void);
+          const closeFiber = yield* Effect.forkChild(Scope.close(scope, Exit.void), {
+            startImmediately: true,
+          });
+          yield* TestClock.adjust(Duration.millis(4_999));
+          assert.isUndefined(fiber.pollUnsafe());
+          yield* TestClock.adjust(Duration.millis(1));
+          yield* Fiber.join(closeFiber);
           const hungErr = yield* Fiber.join(fiber);
           assert.strictEqual(hungErr.reason, "worker-lost");
           const exitEvent = hungEvents.find((e) => e.type === "exit");
@@ -700,7 +780,10 @@ describe("SkillMutationWorker", () => {
               worker.dispatch({
                 op: "observe",
                 proof: fx.setupProof(),
-                slot: { kind: "swap", operationId: OP_1 },
+                slot: { kind: "swap", operationId: OP_1 } as unknown as {
+                  kind: "stage";
+                  operationId: typeof OP_1;
+                },
               }),
             )).reason,
             "invalid-job",
@@ -750,11 +833,346 @@ describe("SkillMutationWorker", () => {
             }),
         );
         assert.strictEqual(childReply.type, "result");
-        if (childReply.type === "result") {
-          assert.strictEqual(childReply.ok, false);
-          assert.strictEqual(childReply.error?.reason, "message-too-large");
+        if (childReply.type === "result" && !childReply.ok) {
+          assert.strictEqual(childReply.error.reason, "message-too-large");
+        } else {
+          assert.fail("expected message-too-large result");
         }
       }),
     ),
+  );
+
+  it.live(
+    "publishes and observes deep-path 512-file 16-level 409-byte Copy, refuses oversized projected images pre-dispatch, and reports result-undeliverable after completion",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* makeFixture();
+          const plan = deepPathCopyPlan();
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const published = yield* worker.publishCopy(fx.proof("deep-copy"), ABSENT, OP_1, plan);
+            assert.strictEqual(published.descriptorDigest, plan.descriptorDigest);
+            assert.strictEqual(
+              published.entries.length,
+              LIMITS.maxFiles * (LIMITS.maxDepth + 1) + 1,
+            );
+            const observed = yield* worker.observe(fx.proof("deep-copy"));
+            assert.strictEqual(observed.kind, "tree");
+            if (observed.kind === "tree") {
+              assert.strictEqual(observed.descriptorDigest, plan.descriptorDigest);
+              assert.strictEqual(observed.entries.length, published.entries.length);
+            }
+          }).pipe(Effect.provide(Layer.fresh(Worker.layer)));
+
+          // A job whose projected SkillTreeImage exceeds SKILL_WORKER_MAX_REPLY_BYTES (while request metadata fits)
+          // is refused pre-dispatch with message-too-large and zero spawns / dispatches.
+          let preDispatchSpawns = 0;
+          let preDispatchSends = 0;
+          const deepSegments = Array.from(
+            { length: 39 },
+            (_, lvl) => `s${String(lvl).padStart(2, "0")}-${"z".repeat(85)}`,
+          );
+          const oversizedImageFiles = Array.from({ length: 150 }, (_, i) => ({
+            path: [
+              `r${String(i).padStart(3, "0")}-${"z".repeat(84)}`,
+              ...deepSegments,
+              "f.txt",
+            ].join("/"),
+            bytes: new Uint8Array([1]),
+            executable: false,
+          }));
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const refused = yield* Effect.flip(
+              worker.publishCopy(fx.proof("image-too-big"), ABSENT, OP_2, {
+                descriptorDigest: sha256Digest("x"),
+                files: oversizedImageFiles,
+              }),
+            );
+            assert.strictEqual(refused.reason, "message-too-large");
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              onEvent: (e) => {
+                if (e.type === "spawn") preDispatchSpawns += 1;
+                if (e.type === "dispatched") preDispatchSends += 1;
+              },
+            }),
+          );
+          assert.strictEqual(preDispatchSpawns, 0);
+          assert.strictEqual(preDispatchSends, 0);
+
+          // A completed Copy whose reply exceeds the child's delivery budget settles result-undeliverable, not message-too-large.
+          const executable = yield* HostProcess.ExecutablePath;
+          const workerMainUrl = NodeURL.pathToFileURL(
+            NodeURL.fileURLToPath(new URL("./skillMutationWorkerMain.ts", import.meta.url)),
+          ).href;
+          const undeliverableEvents: Array<Worker.SkillMutationWorkerEvent> = [];
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const err = yield* Effect.flip(
+              worker.publishCopy(fx.proof("undeliverable-copy"), ABSENT, OP_3, smallCopyPlan()),
+            );
+            assert.strictEqual(err.reason, "result-undeliverable");
+            assert.notStrictEqual(err.reason, "message-too-large");
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () => ({
+                command: executable,
+                args: [
+                  "--input-type=module",
+                  "-e",
+                  `import { runSkillMutationWorker } from ${JSON.stringify(workerMainUrl)}; await runSkillMutationWorker({ maxReplyBytes: 512 });`,
+                ],
+                cwd: "/",
+                env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+              }),
+              onEvent: (e) => undeliverableEvents.push(e),
+            }),
+          );
+          assert.lengthOf(
+            undeliverableEvents.filter((e) => e.type === "dispatched"),
+            1,
+          );
+          assert.isTrue(
+            NodeFS.existsSync(fx.path.join(fx.parent, "undeliverable-copy", "SKILL.md")),
+          );
+        }),
+      ),
+  );
+
+  it.effect(
+    "retires a timed-out child before launching a replacement, settles worker-lost with zero sends while exit is unconfirmed, and awaits retirement on scope close",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* makeFixture();
+          const executable = yield* HostProcess.ExecutablePath;
+          const script = (stall: boolean) =>
+            stall
+              ? `process.send({type:"ready",copyMaskProbes:1});process.on("message",(m)=>{process.send({type:"started",id:m.id});});`
+              : `process.send({type:"ready",copyMaskProbes:1});process.on("message",(m)=>{process.send({type:"result",id:m.id,ok:true,value:{kind:"absent"},copyMaskProbes:1});});`;
+
+          // Case 1: real SIGKILL retirement strictly precedes launch-2.
+          const timeline: Array<string> = [];
+          const started1 = yield* Deferred.make<void>();
+          let launches = 0;
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const first = yield* Effect.forkChild(
+              Effect.flip(worker.observe(fx.proof("timeout-retire-1"))),
+              { startImmediately: true },
+            );
+            yield* Deferred.await(started1);
+            yield* TestClock.adjust(Duration.millis(30_000));
+            const err = yield* Fiber.join(first);
+            assert.strictEqual(err.reason, "worker-lost");
+            timeline.push("worker-lost");
+            const second = yield* worker.observe(fx.proof("timeout-retire-2"));
+            assert.deepStrictEqual(second, ABSENT);
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () => {
+                launches += 1;
+                timeline.push(`launch-${launches}`);
+                return {
+                  command: executable,
+                  args: ["-e", script(launches === 1)],
+                  cwd: "/",
+                  env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+                };
+              },
+              onEvent: (e) => {
+                if (e.type === "started" && e.id === 1) Deferred.doneUnsafe(started1, Exit.void);
+                if (e.type === "exit") timeline.push(`exit-${e.pid}`);
+              },
+            }),
+          );
+          const exitIdx = timeline.findIndex((entry) => entry.startsWith("exit-"));
+          const secondLaunchIdx = timeline.indexOf("launch-2");
+          assert.isAbove(exitIdx, -1);
+          assert.isAbove(secondLaunchIdx, exitIdx, `timeline: ${timeline.join(" -> ")}`);
+
+          // Case 2: while exit remains unconfirmed, a subsequent dispatch settles worker-lost with zero sends,
+          // and scope close waits for the retired child to exit.
+          const unconfirmedStarted = yield* Deferred.make<void>();
+          let heldChild: NodeChildProcess.ChildProcess | null = null;
+          let unconfirmedLaunches = 0;
+          const unconfirmedEvents: Array<Worker.SkillMutationWorkerEvent> = [];
+          const scope = yield* Scope.make();
+          const ctx = yield* Layer.buildWithScope(
+            Layer.fresh(Worker.layer).pipe(
+              Layer.provide(
+                Layer.succeed(Worker.SkillMutationWorkerConfig, {
+                  launch: () => {
+                    unconfirmedLaunches += 1;
+                    return {
+                      command: executable,
+                      args: ["-e", script(true)],
+                      cwd: "/",
+                      env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+                    };
+                  },
+                  killChild: (child) => {
+                    heldChild = child;
+                  },
+                  onEvent: (e) => {
+                    unconfirmedEvents.push(e);
+                    if (e.type === "started" && e.id === 1)
+                      Deferred.doneUnsafe(unconfirmedStarted, Exit.void);
+                  },
+                }),
+              ),
+            ),
+            scope,
+          );
+          const worker = Context.get(ctx, Worker.SkillMutationWorker);
+          yield* Effect.gen(function* () {
+            const first = yield* Effect.forkChild(
+              Effect.flip(worker.observe(fx.proof("unconfirmed-1"))),
+              { startImmediately: true },
+            );
+            yield* Deferred.await(unconfirmedStarted);
+            yield* TestClock.adjust(Duration.millis(30_000));
+            assert.strictEqual((yield* Fiber.join(first)).reason, "worker-lost");
+            assert.isNotNull(heldChild);
+
+            const second = yield* Effect.forkChild(
+              Effect.flip(worker.observe(fx.proof("unconfirmed-2"))),
+              { startImmediately: true },
+            );
+            yield* TestClock.adjust(Duration.millis(30_000));
+            assert.strictEqual((yield* Fiber.join(second)).reason, "worker-lost");
+            assert.strictEqual(unconfirmedLaunches, 1);
+            assert.lengthOf(
+              unconfirmedEvents.filter((e) => e.type === "dispatched"),
+              1,
+            );
+
+            // Scope close also waits for the retired child rather than returning immediately.
+            const closeFiber = yield* Effect.forkChild(Scope.close(scope, Exit.void), {
+              startImmediately: true,
+            });
+            assert.isUndefined(closeFiber.pollUnsafe());
+            heldChild!.kill("SIGKILL");
+            yield* Fiber.join(closeFiber);
+            assert.lengthOf(
+              unconfirmedEvents.filter((e) => e.type === "exit"),
+              1,
+            );
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (heldChild && heldChild.exitCode === null && heldChild.signalCode === null) {
+                  heldChild.kill("SIGKILL");
+                }
+              }),
+            ),
+          );
+        }),
+      ),
+  );
+
+  it.live(
+    "rejects unknown observation kinds, malformed nested errors, and incomplete proofs without native calls or uncaught errors",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* makeFixture();
+          const executable = yield* HostProcess.ExecutablePath;
+          const customChild = (script: string): Worker.SkillMutationWorkerLaunchSpec => ({
+            command: executable,
+            args: ["-e", script],
+            cwd: "/",
+            env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+          });
+
+          // 1. Unknown observation kind must settle worker-lost, never succeed.
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const err = yield* Effect.flip(worker.observe(fx.proof("bad-obs-kind")));
+            assert.strictEqual(err.reason, "worker-lost");
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () =>
+                customChild(
+                  `process.send({type:"ready",copyMaskProbes:1});process.on("message",(m)=>{process.send({type:"result",id:m.id,ok:true,value:{kind:"mystery",identity:{dev:1n,ino:2n}},copyMaskProbes:1});});`,
+                ),
+            }),
+          );
+
+          // 2. Malformed nested native and observation errors must settle worker-lost without throwing in parent.
+          for (const badError of [
+            `{reason:"io",native:{call:123,reason:"bogus"}}`,
+            `{reason:"conflict",observation:{reason:"bogus"}}`,
+            `{reason:"io",native:{call:"openat",reason:"io"},observation:{reason:"changed"}}`,
+          ]) {
+            yield* Effect.gen(function* () {
+              const worker = yield* Worker.SkillMutationWorker;
+              const err = yield* Effect.flip(worker.observe(fx.proof("bad-nested-err")));
+              assert.strictEqual(err.reason, "worker-lost");
+            }).pipe(
+              Effect.provide(Layer.fresh(Worker.layer)),
+              Effect.provideService(Worker.SkillMutationWorkerConfig, {
+                launch: () =>
+                  customChild(
+                    `process.send({type:"ready",copyMaskProbes:1});process.on("message",(m)=>{process.send({type:"result",id:m.id,ok:false,error:${badError},copyMaskProbes:1});});`,
+                  ),
+              }),
+            );
+          }
+
+          // 3. Proof missing boundary.identity must be refused by real child with invalid-job and no started frame.
+          const isExecutable = yield* HostProcess.IsExecutable;
+          const launch = Worker.resolveSkillMutationWorkerLaunch({ executable, isExecutable });
+          const { sawStarted, reply } = yield* Effect.promise(
+            () =>
+              new Promise<{ sawStarted: boolean; reply: WorkerMain.SkillMutationWorkerMessage }>(
+                (resolve, reject) => {
+                  let sawStarted = false;
+                  const child = NodeChildProcess.spawn(launch.command, [...launch.args], {
+                    cwd: launch.cwd,
+                    env: launch.env,
+                    serialization: "advanced",
+                    stdio: ["ignore", "ignore", "ignore", "ipc"],
+                  });
+                  child.once("error", reject);
+                  child.on("message", (msg: WorkerMain.SkillMutationWorkerMessage) => {
+                    if (msg.type === "ready") {
+                      const p = fx.proof("missing-id");
+                      child.send({
+                        type: "job",
+                        id: 1,
+                        job: {
+                          op: "observe",
+                          proof: { ...p, boundary: { path: p.boundary.path } },
+                        },
+                      });
+                    } else if (msg.type === "started") {
+                      sawStarted = true;
+                    } else if (msg.type === "result") {
+                      child.once("exit", () => resolve({ sawStarted, reply: msg }));
+                      child.disconnect();
+                    }
+                  });
+                },
+              ),
+          );
+          assert.isFalse(sawStarted);
+          assert.strictEqual(reply.type, "result");
+          if (reply.type === "result" && !reply.ok) {
+            assert.strictEqual(reply.error.reason, "invalid-job");
+          } else {
+            assert.fail("expected invalid-job result");
+          }
+        }),
+      ),
   );
 });

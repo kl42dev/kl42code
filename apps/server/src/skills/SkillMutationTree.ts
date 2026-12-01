@@ -449,7 +449,6 @@ const make = Effect.gen(function* () {
   const beforeAction = yield* BeforeSkillTreeAction;
   const load = yield* LoadSkillTreeNative;
   const configuredMask = yield* SkillCopyMask;
-  let sampledMask = configuredMask;
   const platform = yield* HostProcess.Platform;
   const architecture = yield* HostProcess.Architecture;
   const checked = <A>(held: Held, action: () => A) =>
@@ -680,7 +679,7 @@ const make = Effect.gen(function* () {
       const device = proof.boundary.identity.dev;
       if (!sameEntry(readTarget(native, parent, proof), expected)) conflict();
       const copy = prepareCopy(plan);
-      const mask = resolveCopyMask(sampledMask ?? (sampledMask = readCopyMask()));
+      const mask = resolveCopyMask(configuredMask ?? readCopyMask());
       const stage = newDirectory(held, root, staging, device);
       writeCopy(held, stage.fd, copy.root, device, mask);
       const staged = observeSkillTree(native, root, staging, device, undefined, stage.identity);
