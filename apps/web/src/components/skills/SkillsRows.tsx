@@ -105,7 +105,6 @@ export function SkillsPinButton({
     <SkillsAction
       capability={pin.toggle}
       pressed={pin.pinned}
-      size="xs"
       onClick={() => void adapter.togglePin(rowRef, pin.key).then(feedback)}
     >
       {pin.pinned ? gt("Unpin {name}", { name: pin.key }) : gt("Pin {name}", { name: pin.key })}
