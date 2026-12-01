@@ -596,70 +596,70 @@ const make = Effect.gen(function* () {
       return yield* refuse("alternate-parent");
   });
 
-  const proveSourceBinding: SkillMutationTarget["Service"]["proveSourceBinding"] = Effect.fn(
-    "SkillMutationTarget.proveSourceBinding",
-  )(function* (session, binding, intent) {
-    yield* requireSkillMutationAuthority(session);
-    if (intent.kind !== "environment" && binding.logicalTargetKey !== snapshotKey(intent))
-      return yield* refuse("wrong-checkout");
-    const owner = yield* locateOwner(intent, binding);
-    if (
-      intent.kind === "environment" &&
-      !isWithinExactRoot(path, binding.canonicalPath, owner.root.path)
-    )
-      return yield* refuse("wrong-checkout");
-    const lexicalRoot = [path.resolve(owner.namedRoot), owner.root.path].find((p) =>
-      isWithinExactRoot(path, binding.lexicalPath, p),
-    );
-    if (lexicalRoot === undefined) return yield* refuse("alternate-parent");
-    const relative = path.relative(lexicalRoot, binding.lexicalPath).split(path.sep);
-    const file = relative.pop();
-    const leaf = relative.pop();
-    const roots = owner.scope === "environment" ? SOURCE_ROOTS.environment : SOURCE_ROOTS.project;
-    const aliasKind = roots.find((kind) => kind === relative.join("/"));
-    if (file?.toLowerCase() !== "skill.md" || leaf === undefined || aliasKind === undefined)
-      return yield* refuse("alternate-parent");
+  // Untraced: its one caller, the source proof, already opens SkillMutationTarget.proveSource.
+  const proveSourceBinding: SkillMutationTarget["Service"]["proveSourceBinding"] =
+    Effect.fnUntraced(function* (session, binding, intent) {
+      yield* requireSkillMutationAuthority(session);
+      if (intent.kind !== "environment" && binding.logicalTargetKey !== snapshotKey(intent))
+        return yield* refuse("wrong-checkout");
+      const owner = yield* locateOwner(intent, binding);
+      if (
+        intent.kind === "environment" &&
+        !isWithinExactRoot(path, binding.canonicalPath, owner.root.path)
+      )
+        return yield* refuse("wrong-checkout");
+      const lexicalRoot = [path.resolve(owner.namedRoot), owner.root.path].find((p) =>
+        isWithinExactRoot(path, binding.lexicalPath, p),
+      );
+      if (lexicalRoot === undefined) return yield* refuse("alternate-parent");
+      const relative = path.relative(lexicalRoot, binding.lexicalPath).split(path.sep);
+      const file = relative.pop();
+      const leaf = relative.pop();
+      const roots = owner.scope === "environment" ? SOURCE_ROOTS.environment : SOURCE_ROOTS.project;
+      const aliasKind = roots.find((kind) => kind === relative.join("/"));
+      if (file?.toLowerCase() !== "skill.md" || leaf === undefined || aliasKind === undefined)
+        return yield* refuse("alternate-parent");
 
-    yield* rejectPersonalOverlap(owner, aliasKind);
+      yield* rejectPersonalOverlap(owner, aliasKind);
 
-    let claudeAlias = false;
-    if (aliasKind === CLAUDE) {
-      const claude = yield* directory(path.join(owner.root.path, ".claude"));
-      yield* rejectNestedRepository(claude.path);
-      const aliasPath = path.join(claude.path, "skills");
-      if ((yield* lstat(aliasPath))?.type === "SymbolicLink") {
-        yield* proveClaudeAlias(owner, aliasPath);
-        claudeAlias = true;
+      let claudeAlias = false;
+      if (aliasKind === CLAUDE) {
+        const claude = yield* directory(path.join(owner.root.path, ".claude"));
+        yield* rejectNestedRepository(claude.path);
+        const aliasPath = path.join(claude.path, "skills");
+        if ((yield* lstat(aliasPath))?.type === "SymbolicLink") {
+          yield* proveClaudeAlias(owner, aliasPath);
+          claudeAlias = true;
+        }
       }
-    }
-    const rootKind = claudeAlias ? NEUTRAL : aliasKind;
-    const observed = yield* proveEntry(owner, rootKind, leaf);
-    if (observed.entry.kind !== "present" || observed.entry.type !== "Directory")
-      return yield* refuse("changed");
-    const directFile = path.join(observed.parent.path, observed.leaf, file);
-    const stat = yield* lstat(directFile);
-    if (stat?.type !== "File") return yield* refuse("changed");
-    const id = yield* identity(stat);
-    if (!sameIdentity(id, binding.stat)) return yield* refuse("changed");
-    const { resolved, ancestry } = yield* resolveSkillPathAncestry(binding.lexicalPath, {
-      ...owner.root.identity,
-      discoveryAlias: claudeAlias ? path.join(owner.root.path, CLAUDE) : null,
-    }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, path),
-    );
-    if (
-      resolved.status !== "found" ||
-      ancestry !== binding.ancestry ||
-      resolved.canonicalPath !== binding.canonicalPath ||
-      path.dirname(binding.canonicalPath) !== path.dirname(directFile)
-    )
-      return yield* refuse("changed");
-    return seal(session, intent, owner, rootKind, observed, {
-      name: path.basename(resolved.canonicalPath),
-      identity: id,
+      const rootKind = claudeAlias ? NEUTRAL : aliasKind;
+      const observed = yield* proveEntry(owner, rootKind, leaf);
+      if (observed.entry.kind !== "present" || observed.entry.type !== "Directory")
+        return yield* refuse("changed");
+      const directFile = path.join(observed.parent.path, observed.leaf, file);
+      const stat = yield* lstat(directFile);
+      if (stat?.type !== "File") return yield* refuse("changed");
+      const id = yield* identity(stat);
+      if (!sameIdentity(id, binding.stat)) return yield* refuse("changed");
+      const { resolved, ancestry } = yield* resolveSkillPathAncestry(binding.lexicalPath, {
+        ...owner.root.identity,
+        discoveryAlias: claudeAlias ? path.join(owner.root.path, CLAUDE) : null,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
+      if (
+        resolved.status !== "found" ||
+        ancestry !== binding.ancestry ||
+        resolved.canonicalPath !== binding.canonicalPath ||
+        path.dirname(binding.canonicalPath) !== path.dirname(directFile)
+      )
+        return yield* refuse("changed");
+      return seal(session, intent, owner, rootKind, observed, {
+        name: path.basename(resolved.canonicalPath),
+        identity: id,
+      });
     });
-  });
 
   const proveDestination: SkillMutationTarget["Service"]["proveDestination"] = Effect.fn(
     "SkillMutationTarget.proveDestination",

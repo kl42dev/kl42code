@@ -27,7 +27,7 @@ const make = Effect.gen(function* () {
   const target = yield* Target.SkillMutationTarget;
 
   const proveSource: SkillMutationSource["Service"]["proveSource"] = Effect.fn(
-    "SkillMutationSource.proveSource",
+    "SkillMutationTarget.proveSource",
   )(function* (session, ref, checkoutIntent) {
     yield* Target.requireSkillMutationAuthority(session);
     const binding: Target.SkillMutationSourceBinding = yield* Inventory.readSkillMutationBinding(

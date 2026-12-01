@@ -963,13 +963,17 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
         const clean = stripComments(source);
         const found: string[] = [];
         const pattern =
-          /\b(?:import|export)\s+(?:type\s+)?[^;]*?\bfrom\s*["'](\.[^"']+)["']|\bimport\s*["'](\.[^"']+)["']|\b(?:import|require)\s*\(\s*["'](\.[^"']+)["']\s*\)/gu;
+          /\b(?:import|export)\s+(?:type\s+)?[^;]*?\bfrom\s*["'](\.[^"']+)["']|\bimport\s*["'](\.[^"']+)["']|\b(?:import|require)\s*\(\s*["'`](\.[^"'`$]+)["'`]\s*\)/gu;
         for (const match of clean.matchAll(pattern)) {
           const spec = match[1] ?? match[2] ?? match[3];
           if (spec !== undefined) found.push(spec);
         }
         return found;
       };
+      assert.deepStrictEqual(relativeSpecifiers("await import(`./a.ts`); require('./b.ts')"), [
+        "./a.ts",
+        "./b.ts",
+      ]);
 
       const resolveImport = Effect.fn(function* (fromFile: string, spec: string) {
         const base = path.resolve(path.dirname(fromFile), spec);
