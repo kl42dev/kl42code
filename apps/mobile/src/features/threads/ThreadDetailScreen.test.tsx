@@ -74,6 +74,7 @@ const { Slot, mocks } = vi.hoisted(() => ({
       readonly stopPending?: boolean;
       readonly cancellingWorktreeSetup?: boolean;
     } | null,
+    capturedStopFeedback: null as ComposerStopSnapshot | null,
   },
 }));
 
@@ -320,7 +321,12 @@ vi.mock("./ComposerErrorNotice", () => ({ ComposerErrorNotice: () => null }));
 vi.mock("./ManagedRuntimeModeNotice", () => ({ ManagedRuntimeModeNotice: () => null }));
 vi.mock("./FreshSessionNotice", () => ({ FreshSessionNotice: () => null }));
 vi.mock("./ComposerFeedback", () => ({ ComposerFeedback: () => null }));
-vi.mock("./ThreadComposerStopFeedback", () => ({ ThreadComposerStopFeedback: () => null }));
+vi.mock("./ThreadComposerStopFeedback", () => ({
+  ThreadComposerStopFeedback: (props: { readonly snapshot: ComposerStopSnapshot }) => {
+    mocks.capturedStopFeedback = props.snapshot;
+    return <div data-testid="stop-feedback-card" />;
+  },
+}));
 vi.mock("./ComposerUsageLimits", () => ({ ComposerUsageLimits: () => null }));
 vi.mock("./ThreadCreationFailedCard", () => ({ ThreadCreationFailedCard: () => null }));
 vi.mock("./ComposerQueuedEdit", () => ({ ComposerQueuedEditBanner: () => null }));
@@ -540,6 +546,7 @@ beforeEach(() => {
   mocks.visitThread.mockReset();
   mocks.capturedStatusLines = [];
   mocks.capturedFloatingStatus = null;
+  mocks.capturedStopFeedback = null;
 });
 
 afterEach(() => {
@@ -962,21 +969,46 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
     try {
       act(() => renderView("old-remote-task"));
       act(() => statusAction("background").onPress());
+      mocks.capturedStopFeedback = null;
       act(() => renderView("old-remote-task", followUpPendingSnapshot));
       expect(statusAction("background").disabled).toBe(true);
       expect(statusAction("lifecycle").disabled).toBe(false);
       expect(statusAction("lifecycle").accessibilityLabel).toBe("Dismiss");
+      expect(container.querySelector('[data-testid="stop-feedback-card"]')).not.toBeNull();
+      expect(mocks.capturedStopFeedback).toMatchObject({
+        phase: "pending",
+        handlesPress: true,
+        notice: "local_work",
+        canDismiss: true,
+        feedback: {
+          headline: "unverified",
+          entries: [expect.objectContaining({ state: "unverified", reason: "local_work" })],
+        },
+      });
 
       // Dismiss takes the legacy status slot while the model-owned background follow-up is still held.
+      mocks.capturedStopFeedback = null;
       act(() => statusAction("lifecycle").onPress());
       expect(mocks.visitThread).toHaveBeenCalledTimes(1);
       expect(statusAction("lifecycle").disabled).toBe(true);
+      expect(container.querySelector('[data-testid="stop-feedback-card"]')).not.toBeNull();
+      expect(mocks.capturedStopFeedback).toMatchObject({
+        phase: "pending",
+        handlesPress: true,
+        notice: "local_work",
+        canDismiss: true,
+        feedback: {
+          headline: "unverified",
+          entries: [expect.objectContaining({ state: "unverified", reason: "local_work" })],
+        },
+      });
 
       // Background tasks change and the older model-owned Stop resolves with a legacy success.
       await act(async () => {
         renderView("different-remote-task", clearedSnapshot);
         followup.resolve({ kind: "legacy", result: AsyncResult.success({ sequence: 1 }) });
       });
+      expect(container.querySelector('[data-testid="stop-feedback-card"]')).toBeNull();
 
       // The newer in-flight Dismiss request must still hold the slot (disabled=true) so no duplicate visit runs.
       const stillPending = statusAction("lifecycle").disabled;
