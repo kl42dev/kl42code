@@ -3,160 +3,21 @@ import type {
   SkillsSelectionIntent,
   SkillsTargetId,
 } from "@t3tools/client-runtime/state/skillsManager";
-import type {
-  LibraryBlockedMcpComponent,
-  LibraryLockedComponent,
-  LibrarySelectionEntry,
-  LibrarySelectionPreview,
-} from "@t3tools/contracts/library";
-import type { LibraryCheckoutPin as CheckoutPin } from "@t3tools/contracts/libraryRpc";
+import type { LibrarySelectionPreview } from "@t3tools/contracts/library";
 import { msg, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
 import { LibraryMcpAuthor } from "../settings/LibraryMcpAuthor";
 import { ProjectLibrary } from "../settings/ProjectLibrary";
+import { SkillsCheckoutSummary } from "./SkillsCheckoutDetail";
 import {
   SkillsAction,
   SkillsDisabledReason,
   useSkillsFeedback,
   useSkillsReason,
 } from "./SkillsFeedback";
+import { BlockedMcp, LockedComponents, SelectionEntryText } from "./SkillsSelectionEntries";
 import type { SkillsDetailProps, SkillsViewProps } from "./useSkillsManager";
-
-const lockLabels = {
-  absent: msg("No checkout lock"),
-  valid: msg("Lock is current."),
-  missing: msg("Lock missing"),
-  stale: msg("Lock is stale"),
-  invalid: msg("Lock is invalid"),
-  unavailable: msg("Unavailable"),
-  conflict: msg("Selection conflict"),
-  "declaration-invalid": msg("Invalid t3.json declaration"),
-} satisfies Record<CheckoutPin["status"], string>;
-
-function SelectionEntryText({ entry }: { readonly entry: LibrarySelectionEntry }) {
-  const gt = useGT();
-  return (
-    <>
-      {entry.packageId} · {entry.revisionId} ·{" "}
-      {entry.componentIds?.join(", ") ?? gt("Whole package")}
-    </>
-  );
-}
-
-function LockedComponents({
-  components,
-}: {
-  readonly components: readonly LibraryLockedComponent[];
-}) {
-  const gt = useGT();
-  if (!components.length) return null;
-  return (
-    <ul className="space-y-1">
-      {components.map((component) => (
-        <li
-          key={JSON.stringify([component.packageId, component.revisionId, component.componentId])}
-        >
-          {component.exposedName} · {component.packageId}/{component.componentId} ·{" "}
-          {component.revisionId} · {component.digest} ·{" "}
-          {component.via === "dependency" ? gt("Dependency") : gt("Selected")}
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function BlockedMcp({
-  components,
-}: {
-  readonly components: readonly LibraryBlockedMcpComponent[];
-}) {
-  const gt = useGT();
-  const reason = useSkillsReason();
-  if (!components.length) return null;
-  return (
-    <ul className="space-y-1">
-      {components.map((component) => (
-        <li
-          key={JSON.stringify([component.packageId, component.revisionId, component.componentId])}
-        >
-          {gt("Blocked MCP")} · {component.packageId}/{component.componentId} ·{" "}
-          {component.revisionId}
-          {component.reason ? <> · {reason(component.reason)}</> : null}
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function SkillsCheckoutSummary({ pin }: { readonly pin: CheckoutPin | null }) {
-  const gt = useGT();
-  const resolve = useMessages();
-  if (pin?.checkoutState === "worktree-missing") return <p>{gt("Worktree missing")}</p>;
-  if (pin === null) return <p>{gt("Checkout lock status unknown")}</p>;
-  return (
-    <div className="space-y-1 text-sm wrap-anywhere text-muted-foreground">
-      <p>{resolve(lockLabels[pin.status])}</p>
-      <p>
-        {pin.applies === "repository"
-          ? gt("Applies: checkout declaration (t3.json)")
-          : pin.applies === "environment"
-            ? gt("Applies: environment selection")
-            : gt("Applies: nothing selected")}
-      </p>
-      {pin.applies === "repository" && pin.lockGeneration !== null ? (
-        <p>
-          {gt("Lock generation")} · {pin.lockGeneration}
-        </p>
-      ) : null}
-      {pin.lockDigest ? <p>{pin.lockDigest}</p> : null}
-      {pin.selection.length ? (
-        <>
-          <p>{gt("Declared selection")}</p>
-          <ul>
-            {pin.selection.map((entry) => (
-              <li key={JSON.stringify([entry.packageId, entry.revisionId])}>
-                <SelectionEntryText entry={entry} />
-              </li>
-            ))}
-          </ul>
-        </>
-      ) : null}
-      <LockedComponents components={pin.locked} />
-      {pin.blockedMcp ? <BlockedMcp components={pin.blockedMcp} /> : null}
-    </div>
-  );
-}
-
-export function SkillsCheckoutDetail({ detail, adapter, snapshot }: SkillsDetailProps<"checkout">) {
-  const gt = useGT();
-  const reason = useSkillsReason();
-  const feedback = useSkillsFeedback();
-  const worktree = !detail.registered && snapshot.target.checkout?.kind === "worktree";
-  return (
-    <>
-      <h3 className="font-medium">
-        {worktree ? gt("Thread worktree") : gt("Registered checkout")}
-      </h3>
-      <p className="text-sm wrap-anywhere">{detail.path}</p>
-      <SkillsCheckoutSummary pin={detail.pin} />
-      {detail.pinUnavailableReason ? (
-        <p className="text-sm text-muted-foreground">{reason(detail.pinUnavailableReason)}</p>
-      ) : null}
-      {worktree ? (
-        <p className="text-sm text-muted-foreground">{gt("Worktree locks are read-only here.")}</p>
-      ) : null}
-      {detail.registered ? (
-        <SkillsAction
-          capability={snapshot.controls.writeLock}
-          onClick={() => void adapter.writeLock().then(feedback)}
-        >
-          {gt("Write checkout lock")}
-        </SkillsAction>
-      ) : null}
-    </>
-  );
-}
 
 const selectionLabels = {
   component: msg("Select component"),

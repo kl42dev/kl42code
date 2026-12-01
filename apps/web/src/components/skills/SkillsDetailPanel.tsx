@@ -13,6 +13,7 @@ import { msg, useGT, useLocale, useMessages } from "gt-react";
 import { useId } from "react";
 
 import { formatProviderDriverKindLabel } from "../../providerModels";
+import { SkillsCheckoutDetail } from "./SkillsCheckoutDetail";
 import {
   SkillsConnectDetail,
   SkillsConnectPackages,
@@ -20,11 +21,7 @@ import {
 } from "./SkillsConnectDetails";
 import { SkillsAction, useSkillsFeedback, useSkillsReason } from "./SkillsFeedback";
 import { SkillsInventoryDetail } from "./SkillsFiles";
-import {
-  SkillsCheckoutDetail,
-  SkillsLocalDetail,
-  SkillsLocalPackageTools,
-} from "./SkillsLibraryDetails";
+import { SkillsLocalDetail, SkillsLocalPackageTools } from "./SkillsLibraryDetails";
 import { SkillsPins } from "./SkillsPins";
 import type { SkillsDetailProps, SkillsViewProps } from "./useSkillsManager";
 

@@ -502,11 +502,14 @@ it("chooses a published checkout and returns to the group", async () => {
   using _focus = mockSkillsFocus();
   const { adapter, replace } = setup("groupPicker");
   await using screen = await render(<SkillsManager context={fixtures.groupPicker.context} />);
+  const views = screen.getByRole("group", { name: "Skills views" });
   await screen.getByRole("button", { name: "/second", exact: true }).click();
   expect(adapter.selectProject).toHaveBeenCalledWith(
     fixtures.groupPicker.projectChoices[1]!.project.projectId,
   );
   await act(() => replace(fixtures.groupProjectSelected));
+  await views.getByRole("button", { name: "Environment", exact: true }).click();
+  expect(adapter.setTab).toHaveBeenCalledExactlyOnceWith("environment");
   await act(() =>
     replace({
       ...fixtures.groupProjectSelected,
@@ -521,7 +524,6 @@ it("chooses a published checkout and returns to the group", async () => {
   expect(adapter.refresh).toHaveBeenCalledOnce();
 
   await act(() => replace(fixtures.scratch));
-  const views = screen.getByRole("group", { name: "Skills views" });
   expect(views.getByRole("button", { name: "Project" }).elements()).toHaveLength(0);
   expect(screen.getByRole("button", { name: "Inspect checkout pin" }).elements()).toHaveLength(0);
 });
