@@ -49,7 +49,7 @@ const { Struct, Literal, Literals, NullOr, optionalKey } = Schema;
 const pattern = (re: RegExp) => Schema.String.check(Schema.isPattern(re));
 const OpaqueId = pattern(/^[a-f0-9]{32}$/u);
 const Digest = pattern(/^[a-f0-9]{64}$/u);
-const ReceiptDigest = pattern(/^(?:sha256:)?[a-f0-9]{64}$/u);
+const ReceiptDigest = pattern(/^sha256:[a-f0-9]{64}$/u);
 const DecimalId = pattern(/^-?(?:0|[1-9][0-9]{0,20})$/u);
 const SafeToken = pattern(/^[A-Za-z0-9._:-]{1,128}$/u);
 const ReceiptIdentity = Struct({ dev: DecimalId, ino: DecimalId });

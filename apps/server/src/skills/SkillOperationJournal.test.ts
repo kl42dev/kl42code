@@ -1515,14 +1515,41 @@ it.effect(
             [{ state: "pending", receipt_json: null }],
           );
 
-          // Invalid receipts (absolute paths, tree bytes, wrong version, inconsistent git-exclude) fail before write.
+          // Invalid receipts (absolute paths, tree bytes, wrong version, inconsistent git-exclude, bare hex digests) fail at preparation.
+          const bareHex = "c".repeat(64);
           for (const badReceipt of [
             { version: 1, kind: "absent", path: "/etc/passwd" },
             { version: 1, kind: "absent", bytes: new Uint8Array(8) },
             { version: 1, kind: "placement-cas", placementId, marker: "/abs/path" },
             { version: 1, kind: "git-exclude", blockPresent: true, ruleDigest: null },
             { version: 2, kind: "absent" },
+            {
+              version: 1,
+              kind: "link",
+              identity: { dev: "10", ino: "22" },
+              literalDigest: bareHex,
+            },
+            {
+              version: 1,
+              kind: "tree",
+              identity: { dev: "10", ino: "23" },
+              contentModeDigest: bareHex,
+            },
+            {
+              version: 1,
+              kind: "setup",
+              parents: [],
+              alias: { identity: { dev: "10", ino: "21" }, targetDigest: bareHex },
+            },
+            { version: 1, kind: "git-exclude", blockPresent: true, ruleDigest: bareHex },
           ] as ReadonlyArray<unknown>) {
+            assert.propertyVal(
+              yield* journal
+                .prepareStepReceipt(badReceipt as Journal.SkillStepReceipt)
+                .pipe(Effect.flip),
+              "reason",
+              "invalid-plan",
+            );
             assert.propertyVal(
               yield* journal
                 .markStepDone(operation.opId, 0, badReceipt as Journal.SkillStepReceipt)
