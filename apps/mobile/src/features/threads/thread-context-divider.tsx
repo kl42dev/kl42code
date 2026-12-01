@@ -60,6 +60,7 @@ export interface ThreadStatusLineModel {
   readonly action: {
     readonly label: string;
     readonly accessibilityLabel: string;
+    readonly accessibilityHint?: string | undefined;
     readonly disabled: boolean;
     readonly onPress: () => void;
   };
@@ -105,6 +106,7 @@ export function ThreadStatusLine(props: {
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={action.accessibilityLabel}
+        accessibilityHint={action.accessibilityHint}
         accessibilityState={{ disabled: action.disabled }}
         disabled={action.disabled}
         onPress={action.onPress}

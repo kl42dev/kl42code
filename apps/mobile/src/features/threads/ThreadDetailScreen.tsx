@@ -987,6 +987,7 @@ function ThreadDetailBody(
         label: backgroundStopPending ? gt("Stopping...") : stopLabel,
         accessibilityLabel:
           supportsThreadStop || stopHandlesPress ? gt("Stop thread") : gt("Stop background work"),
+        accessibilityHint: stopSnapshot.phase === "pending" ? gt("Stopping...") : undefined,
         disabled: (!props.canOperateThread && !stopHandlesPress) || backgroundStopPending,
         onPress: () => void runStatusAction("stop"),
       },
@@ -2004,6 +2005,7 @@ function ThreadDetailBody(
                     {stopSnapshot.feedback !== null ? (
                       <ThreadComposerStopFeedback
                         snapshot={stopSnapshot}
+                        announcementTracker={props.composerStop?.announcementTracker ?? null}
                         onDismiss={() => props.composerStop?.dismiss()}
                         onOpenChild={handleOpenStopChild}
                       />

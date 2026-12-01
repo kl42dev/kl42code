@@ -155,7 +155,7 @@ import {
 import { useThreadSelection } from "./use-thread-selection";
 import { enqueueThreadOutboxMessage } from "./thread-outbox";
 import { dispatchingQueuedMessageIdsAtom, useThreadOutboxMessages } from "./use-thread-outbox";
-import { useMobileComposerStop, type MobileComposerStopBinding } from "./remoteComposerStop";
+import { useMobileComposerStopBinding, type MobileComposerStopBinding } from "./remoteComposerStop";
 import { threadEnvironment } from "./threads";
 import { useAtomCommand } from "./use-atom-command";
 
@@ -544,18 +544,11 @@ export function useThreadComposerState(input: {
       (run) => run.id === interruptibleRunId && run.managedHostRecovery !== undefined,
     ) === true;
 
-  const { controller: stopController, snapshot: stopSnapshot } = useMobileComposerStop(
+  const composerStop: MobileComposerStopBinding = useMobileComposerStopBinding(
     input.stopActive === false ? null : selectedThreadDetailRef,
     "direct",
   );
-  const composerStop: MobileComposerStopBinding = {
-    snapshot: stopSnapshot,
-    press: () =>
-      stopController === null
-        ? Promise.resolve({ kind: "ignored" } as const)
-        : stopController.press(),
-    dismiss: () => stopController?.dismiss(),
-  };
+  const stopSnapshot = composerStop.snapshot;
   const [stopRequest, setStopRequest] = useState<{
     readonly threadKey: string;
     readonly runId: RunId;

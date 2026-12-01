@@ -6,6 +6,10 @@ import { AccessibilityInfo, Platform, Pressable, ScrollView, View } from "react-
 
 import { AppText as Text } from "../../components/ui/AppText";
 import {
+  createComposerStopAnnouncementTracker,
+  type ComposerStopAnnouncementTracker,
+} from "../../state/remoteComposerStop";
+import {
   composerStopAnnouncement,
   presentComposerStopFeedback,
   type PresentedComposerStopEntry,
@@ -23,21 +27,24 @@ export function ThreadComposerStopFeedback(props: {
   readonly snapshot: ComposerStopSnapshot;
   readonly onDismiss: () => void;
   readonly onOpenChild: (child: ScopedThreadRef, destinationLabel: string | null) => void;
+  readonly announcementTracker?: ComposerStopAnnouncementTracker | null;
 }) {
   const gt = useGT();
   const messages = useMessages();
   const presented = presentComposerStopFeedback(props.snapshot, messages);
   const announcement = composerStopAnnouncement(props.snapshot, messages);
-  const lastAnnouncedRef = useRef<string | null>(null);
+  const fallbackTrackerRef = useRef<ComposerStopAnnouncementTracker | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- announces each remote Stop feedback state once to iOS VoiceOver via AccessibilityInfo
   useEffect(() => {
-    if (announcement === null) {
-      lastAnnouncedRef.current = null;
-      return;
+    let tracker = props.announcementTracker ?? null;
+    if (tracker === null) {
+      if (fallbackTrackerRef.current === null) {
+        fallbackTrackerRef.current = createComposerStopAnnouncementTracker();
+      }
+      tracker = fallbackTrackerRef.current;
     }
-    if (lastAnnouncedRef.current === announcement) return;
-    lastAnnouncedRef.current = announcement;
+    if (!tracker.claim(announcement) || announcement === null) return;
     if (Platform.OS === "ios") {
       if (typeof AccessibilityInfo?.announceForAccessibilityWithOptions === "function") {
         AccessibilityInfo.announceForAccessibilityWithOptions(announcement, { queue: true });
@@ -45,7 +52,7 @@ export function ThreadComposerStopFeedback(props: {
         AccessibilityInfo.announceForAccessibility(announcement);
       }
     }
-  }, [announcement]);
+  }, [announcement, props.announcementTracker]);
 
   if (presented === null) return null;
 

@@ -76,9 +76,8 @@ import wireFixture from "../../../../../packages/contracts/src/__fixtures__/remo
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import {
   EMPTY_COMPOSER_STOP_SNAPSHOT,
-  useMobileComposerStop,
+  useMobileComposerStopBinding,
   useRetainMobileComposerStop,
-  type MobileComposerStopBinding,
 } from "../../state/remoteComposerStop";
 import {
   resolveComposerStopAccessibilityLabel,
@@ -632,19 +631,12 @@ vi.mock("../../state/use-thread-composer-state", () => ({
             threadId: ThreadId.make(route.params.threadId),
           }
         : mocks.selectedThreadRef;
-    const { controller, snapshot } = useMobileComposerStop(
+    const composerStop = useMobileComposerStopBinding(
       mocks.detailRefReady && input?.stopActive !== false ? activeRef : null,
       "direct",
     );
+    const snapshot = composerStop.snapshot;
     const [legacyStopPending, setLegacyStopPending] = useState(false);
-    const composerStop: MobileComposerStopBinding = {
-      snapshot,
-      press: () =>
-        controller === null
-          ? Promise.resolve({ kind: "ignored" } as const)
-          : (controller.press() as ReturnType<MobileComposerStopBinding["press"]>),
-      dismiss: () => controller?.dismiss(),
-    };
     return {
       modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
       runtimeMode: "full-access",
@@ -840,6 +832,7 @@ vi.mock("./ThreadFeed", () => ({
       readonly action: {
         readonly label: string;
         readonly accessibilityLabel?: string;
+        readonly accessibilityHint?: string | undefined;
         readonly disabled: boolean;
         readonly onPress: () => void;
       };
@@ -852,6 +845,7 @@ vi.mock("./ThreadFeed", () => ({
           type="button"
           data-testid={`status-line-${line.key}`}
           aria-label={line.action.accessibilityLabel ?? line.action.label}
+          aria-description={line.action.accessibilityHint}
           disabled={line.action.disabled}
           onClick={line.action.onPress}
         >
@@ -1567,15 +1561,16 @@ describe("mobile remote Stop lifetime across remounts and thread navigation", ()
     mocks.controllers.set(routeKey(threadA, "direct"), storeA);
 
     function ComposerChild(props: { readonly thread: ScopedThreadRef }) {
-      const { controller, snapshot } = useMobileComposerStop(props.thread, "direct");
+      const binding = useMobileComposerStopBinding(props.thread, "direct");
       return (
         <div>
-          <button type="button" data-testid="press-stop" onClick={() => void controller?.press()}>
+          <button type="button" data-testid="press-stop" onClick={() => void binding.press()}>
             Stop
           </button>
           <ThreadComposerStopFeedback
-            snapshot={snapshot}
-            onDismiss={() => controller?.dismiss()}
+            snapshot={binding.snapshot}
+            announcementTracker={binding.announcementTracker ?? null}
+            onDismiss={() => binding.dismiss()}
             onOpenChild={() => {}}
           />
         </div>
@@ -1774,6 +1769,160 @@ describe("mobile remote Stop lifetime across remounts and thread navigation", ()
     expect(storeA.getSnapshot().feedback?.headline).toBe("confirmed");
     renderStack([{ key: "Home-1", name: "Home" }, routeA], false, false);
     expect(storeA.getSnapshot().feedback).toBeNull();
+  });
+
+  it("does not re-announce an unchanged Stop result across card remounts while retained, and resets on Dismiss, a new press, and thread exit", async () => {
+    const threadA: ScopedThreadRef = {
+      environmentId: EnvironmentId.make("env-local"),
+      threadId: ThreadId.make("thread-announce-a"),
+    };
+    const threadB: ScopedThreadRef = {
+      environmentId: EnvironmentId.make("env-local"),
+      threadId: ThreadId.make("thread-announce-b"),
+    };
+    const socket = { generation: 1 };
+    const reads: Array<{ readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean }> = [];
+    let seq = 0;
+    const storeA = createComposerStopStore(
+      threadA,
+      { client: "mobile", access: "direct" },
+      {
+        read: () => ({
+          work: { remoteOnly: true, hasWork: true, runId: null },
+          connection: socket,
+          guarded: true,
+          canOperate: true,
+          threadStop: true,
+        }),
+        subscribe: () => () => {},
+        now: () => 0,
+        commandId: async () => CommandId.make(`cmd-ann-${++seq}`),
+        legacy: async () => ({ _tag: "Success" }),
+        guarded: async () => "accepted",
+        feedback: (_connection, _id, receive, signal) => {
+          const deferred = Promise.withResolvers<void>();
+          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
+          reads.push({
+            emit: (frame) => {
+              const done = receive(frame);
+              if (done) deferred.resolve();
+              return done;
+            },
+          });
+          return deferred.promise;
+        },
+      },
+    );
+    mocks.controllers.set(routeKey(threadA, "direct"), storeA);
+
+    const routeA = {
+      key: "Thread-ann-a",
+      name: "Thread",
+      params: { environmentId: String(threadA.environmentId), threadId: String(threadA.threadId) },
+    };
+    const fullscreenA = {
+      key: "ThreadInspectorFullscreen-ann-a",
+      name: "ThreadInspectorFullscreen",
+      params: { environmentId: String(threadA.environmentId), threadId: String(threadA.threadId) },
+    };
+    const routeB = {
+      key: "Thread-ann-b",
+      name: "Thread",
+      params: { environmentId: String(threadB.environmentId), threadId: String(threadB.threadId) },
+    };
+
+    const renderView = (
+      routes: ReadonlyArray<{
+        readonly key: string;
+        readonly name: string;
+        readonly params?: object;
+      }>,
+      options: { readonly fullscreenKey?: string; readonly showB?: boolean } = {},
+    ) => {
+      mocks.navState = { index: routes.length - 1, routes };
+      act(() => {
+        root.render(
+          <>
+            <TestRouteContext value={routeA}>
+              <ThreadRouteScreen route={{ params: routeA.params }} />
+            </TestRouteContext>
+            {options.fullscreenKey ? (
+              <TestRouteContext key={options.fullscreenKey} value={fullscreenA}>
+                <ThreadRouteScreen route={{ params: fullscreenA.params }} />
+              </TestRouteContext>
+            ) : null}
+            {options.showB ? (
+              <TestRouteContext value={routeB}>
+                <ThreadRouteScreen route={{ params: routeB.params }} />
+              </TestRouteContext>
+            ) : null}
+          </>,
+        );
+      });
+    };
+
+    const announcements = () =>
+      mocks.announceForAccessibilityWithOptions.mock.calls.map(([msg]) => msg as string);
+
+    const pressAndSettle = async (index: number) => {
+      await act(async () => {
+        (
+          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+        ).click();
+      });
+      act(() => {
+        reads[index]!.emit(
+          decodeFeedbackFrame({
+            ...wireFixture.removed,
+            commandId: CommandId.make(`cmd-ann-${index + 1}`),
+            threadId: threadA.threadId,
+          }),
+        );
+      });
+    };
+
+    const settledMsg = "Remote work stopped. Removed from the remote queue before it started.";
+
+    renderView([{ key: "Home-1", name: "Home" }, routeA]);
+    await pressAndSettle(0);
+    expect(announcements()).toEqual(["Stopping remote work…", settledMsg]);
+
+    // Opening same-thread fullscreen (and remounting it) must NOT re-announce the same settled result.
+    renderView([{ key: "Home-1", name: "Home" }, routeA, fullscreenA], { fullscreenKey: "fs-1" });
+    renderView([{ key: "Home-1", name: "Home" }, routeA, fullscreenA], { fullscreenKey: "fs-2" });
+    expect(announcements()).toEqual(["Stopping remote work…", settledMsg]);
+
+    // Returning to Thread A and pressing Dismiss clears announcement identity for the next press.
+    renderView([{ key: "Home-1", name: "Home" }, routeA]);
+    act(() => {
+      (
+        container.querySelector('button[aria-label="Dismiss stop status"]') as HTMLButtonElement
+      ).click();
+    });
+    await pressAndSettle(1);
+    expect(announcements()).toEqual([
+      "Stopping remote work…",
+      settledMsg,
+      "Stopping remote work…",
+      settledMsg,
+    ]);
+
+    // A new press directly from a settled state also announces its new pending and settled results.
+    await pressAndSettle(2);
+    expect(announcements()).toEqual([
+      "Stopping remote work…",
+      settledMsg,
+      "Stopping remote work…",
+      settledMsg,
+      "Stopping remote work…",
+      settledMsg,
+    ]);
+
+    // Leaving Thread A (pushing Thread B) and returning resets announcement identity as well.
+    renderView([{ key: "Home-1", name: "Home" }, routeA, routeB], { showB: true });
+    renderView([{ key: "Home-1", name: "Home" }, routeA]);
+    await pressAndSettle(3);
+    expect(announcements().filter((msg) => msg === settledMsg)).toHaveLength(4);
   });
 });
 

@@ -44,6 +44,8 @@ const { Slot, mocks } = vi.hoisted(() => ({
       readonly onOpen?: () => void;
       readonly action: {
         readonly label: string;
+        readonly accessibilityLabel?: string;
+        readonly accessibilityHint?: string | undefined;
         readonly disabled: boolean;
         readonly onPress: () => void;
       };
@@ -306,6 +308,7 @@ vi.mock("./ComposerErrorNotice", () => ({ ComposerErrorNotice: () => null }));
 vi.mock("./ManagedRuntimeModeNotice", () => ({ ManagedRuntimeModeNotice: () => null }));
 vi.mock("./FreshSessionNotice", () => ({ FreshSessionNotice: () => null }));
 vi.mock("./ComposerFeedback", () => ({ ComposerFeedback: () => null }));
+vi.mock("./ThreadComposerStopFeedback", () => ({ ThreadComposerStopFeedback: () => null }));
 vi.mock("./ComposerUsageLimits", () => ({ ComposerUsageLimits: () => null }));
 vi.mock("./ThreadCreationFailedCard", () => ({ ThreadCreationFailedCard: () => null }));
 vi.mock("./ComposerQueuedEdit", () => ({ ComposerQueuedEditBanner: () => null }));
@@ -800,5 +803,52 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
     expect(mocks.capturedComposer?.cancellingWorktreeSetup).toBe(true);
     const bgLine = mocks.capturedStatusLines.find((entry) => entry.key === "background")!;
     expect(bgLine.action.label).toBe("Stop thread");
+  });
+
+  it("exposes the pending reason in accessibilityHint while model-owned background Stop is pending without changing gate-off labels", () => {
+    act(() =>
+      root.render(
+        <ThreadDetailScreen
+          {...makeProps({
+            pendingBackgroundTasks: [
+              { taskId: "remote-1", kind: "subagent", label: "Remote task" },
+            ],
+          })}
+          composerStop={{
+            snapshot: {
+              action: { kind: "guarded_remote", enabled: true },
+              handlesPress: true,
+              phase: "pending",
+              feedback: { headline: "pending", entries: [] },
+              notice: null,
+              canDismiss: true,
+            },
+            press: async () => ({ kind: "guarded" }),
+            dismiss: () => {},
+          }}
+        />,
+      ),
+    );
+    const pendingLine = mocks.capturedStatusLines.find((entry) => entry.key === "background")!;
+    expect(pendingLine.action.disabled).toBe(true);
+    expect(pendingLine.action.label).toBe("Stopping...");
+    expect(pendingLine.action.accessibilityLabel).toBe("Stop thread");
+    expect(pendingLine.action.accessibilityHint).toBe("Stopping...");
+
+    // Gate off: existing label, accessibilityLabel, and omitted hint stay unchanged.
+    act(() =>
+      root.render(
+        <ThreadDetailScreen
+          {...makeProps({
+            pendingBackgroundTasks: [{ taskId: "bg-1", kind: "command", description: "vitest" }],
+          })}
+        />,
+      ),
+    );
+    const gateOffLine = mocks.capturedStatusLines.find((entry) => entry.key === "background")!;
+    expect(gateOffLine.action.disabled).toBe(false);
+    expect(gateOffLine.action.label).toBe("Stop thread");
+    expect(gateOffLine.action.accessibilityLabel).toBe("Stop thread");
+    expect(gateOffLine.action.accessibilityHint).toBeUndefined();
   });
 });
