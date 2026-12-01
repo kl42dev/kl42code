@@ -1,5 +1,4 @@
 import type {
-  SkillsCheckoutPinUnavailable,
   SkillsCreationPathPrecision,
   SkillsFailure,
   SkillsUnavailable,
@@ -147,18 +146,6 @@ export function formatSkillsError(reason: SkillsFailure, gt: GtFn): string {
       return gt("Existing pins exceed current limits. Remove pins or reset to continue.");
     default:
       return unavailableReasonLabel(reason, gt);
-  }
-}
-
-export function checkoutPinUnavailableLabel(
-  reason: SkillsCheckoutPinUnavailable,
-  gt: GtFn,
-): string {
-  switch (reason) {
-    case "denied":
-      return gt("Filesystem read permission is required to inspect this checkout lock.");
-    case "unsupported":
-      return gt("This server does not support inspecting checkout locks.");
   }
 }
 

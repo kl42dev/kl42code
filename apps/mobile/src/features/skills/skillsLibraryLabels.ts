@@ -1,4 +1,5 @@
 import type {
+  SkillsCheckoutLockDiagnostic,
   SkillsConnectSpaceLabel,
   SkillsManagerSnapshot,
   SkillsSelectedComponents,
@@ -123,8 +124,11 @@ export function checkoutAppliesLabel(applies: LibraryCheckoutPin["applies"], gt:
   return gt("Applies: nothing selected");
 }
 
-export function checkoutStatusLabel(pin: LibraryCheckoutPin, gt: GtFn): string {
-  switch (pin.status) {
+export function checkoutLockDiagnosticLabel(
+  diagnostic: SkillsCheckoutLockDiagnostic,
+  gt: GtFn,
+): string {
+  switch (diagnostic) {
     case "absent":
       return gt("No checkout declaration.");
     case "valid":
@@ -135,21 +139,46 @@ export function checkoutStatusLabel(pin: LibraryCheckoutPin, gt: GtFn): string {
       return gt(
         "Lock is stale: t3.json or local revisions changed. Sessions fail until it is regenerated.",
       );
-    case "invalid":
-      return pin.lockGeneration === null
-        ? gt("Lock is unreadable. Fix or delete t3.library.lock.json, then generate it again.")
-        : gt("Lock is invalid or was edited by hand. Sessions fail until it is regenerated.");
+    case "unreadable-lock":
+      return gt("Lock is unreadable. Fix or delete t3.library.lock.json, then generate it again.");
+    case "invalid-lock":
+      return gt("Lock is invalid or was edited by hand. Sessions fail until it is regenerated.");
     case "unavailable":
       return gt(
         "A declared revision is not in this environment's Library. Import or transfer it; sessions fail until then.",
       );
-    case "conflict":
-      return (pin.blockedMcp?.length ?? 0) > 0
-        ? gt("Remove blocked MCP components before writing the lock.")
-        : gt("Resolve selection conflicts before writing the lock.");
+    case "blocked-mcp":
+      return gt("Remove blocked MCP components before writing the lock.");
+    case "selection-conflict":
+      return gt("Resolve selection conflicts before writing the lock.");
     case "declaration-invalid":
       return gt(
         "t3.json or its library key is invalid. Sessions do not fall back to the saved selection.",
       );
+    case "worktree-missing":
+      return gt("Worktree missing. Showing registered checkout read-only.");
+    case "denied":
+      return gt("Filesystem read permission is required to inspect this checkout lock.");
+    case "unsupported":
+      return gt("This server does not support inspecting checkout locks.");
+    case "unknown":
+      return gt("Checkout lock status is unknown.");
+  }
+}
+
+export function checkoutStatusLabel(pin: LibraryCheckoutPin, gt: GtFn): string {
+  switch (pin.status) {
+    case "invalid":
+      return checkoutLockDiagnosticLabel(
+        pin.lockGeneration === null ? "unreadable-lock" : "invalid-lock",
+        gt,
+      );
+    case "conflict":
+      return checkoutLockDiagnosticLabel(
+        (pin.blockedMcp?.length ?? 0) > 0 ? "blocked-mcp" : "selection-conflict",
+        gt,
+      );
+    default:
+      return checkoutLockDiagnosticLabel(pin.status, gt);
   }
 }

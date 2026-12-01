@@ -14,7 +14,7 @@ import { ConnectRegistrySettings } from "../settings/components/ConnectRegistryS
 import { SkillsPullTargetsPicker } from "./SkillsConnectDetail";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { connectSpaceLabel } from "./skillsLibraryLabels";
-import { formatSkillsError } from "./skillsReasonLabels";
+import { formatSkillsError, unavailableReasonLabel } from "./skillsReasonLabels";
 
 type PackageDetail = Extract<SkillsDetail, { readonly kind: "package" }>;
 
@@ -47,6 +47,7 @@ export function SkillsConnectPackageTools(props: {
       ?.environmentId ??
     firstPullTargets[0]?.environmentId ??
     null;
+  const toolsCap = detail?.tools ?? snapshot.controls.openConnectTools;
   const historyCap = snapshot.controls.loadPackageHistory;
   const showHistoryLoad =
     historyCap.enabled || (historyCap.reason !== "no-more" && historyCap.reason !== "needs-detail");
@@ -185,9 +186,14 @@ export function SkillsConnectPackageTools(props: {
           onPress={() => void adapter.loadPackageHistory()}
         />
       ) : null}
+      {!toolsCap.enabled && toolsCap.reason !== "suspended" ? (
+        <Text className="text-xs text-foreground-muted">
+          {unavailableReasonLabel(toolsCap.reason, gt)}
+        </Text>
+      ) : null}
       <ConnectRegistrySettings
         initialScope={connectTarget?.scope ?? null}
-        enabled={!snapshot.suspended}
+        enabled={toolsCap.enabled}
       />
       <SkillsActionButton
         capability={snapshot.controls.closePackageTools}

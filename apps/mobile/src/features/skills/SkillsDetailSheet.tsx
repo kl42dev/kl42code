@@ -49,7 +49,7 @@ function detailTitle(detail: SkillsDetail, gt: GtFn): string {
     case "local":
       return detail.revision.summary.name ?? detail.ref.packageId;
     case "checkout":
-      return detail.registered ? gt("Registered checkout") : gt("Checkout pin");
+      return detail.checkoutKind === "registered" ? gt("Registered checkout") : gt("Checkout pin");
     case "package":
       return gt("Package tools");
     case "pull":

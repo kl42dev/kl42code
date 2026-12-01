@@ -12,9 +12,11 @@ import { SkillsActionButton } from "./SkillsControlPrimitives";
 import {
   blockedMcpReasonLabel,
   checkoutAppliesLabel,
-  checkoutStatusLabel,
+  checkoutLockDiagnosticLabel,
 } from "./skillsLibraryLabels";
-import { checkoutPinUnavailableLabel, formatSkillsError } from "./skillsReasonLabels";
+import { formatSkillsError } from "./skillsReasonLabels";
+
+const NEUTRAL_DIAGNOSTICS = new Set(["absent", "valid", "denied", "unsupported", "unknown"]);
 
 export function SkillsCheckoutDetail(props: {
   readonly adapter: SkillsManagerAdapter;
@@ -24,12 +26,16 @@ export function SkillsCheckoutDetail(props: {
   const { adapter, snapshot, detail } = props;
   const gt = useGT();
   const [error, setError] = useState<string | null>(null);
+  const neutralDiagnostic = NEUTRAL_DIAGNOSTICS.has(detail.lockDiagnostic);
+  const diagnosticText = checkoutLockDiagnosticLabel(detail.lockDiagnostic, gt);
 
   return (
     <View className="gap-3">
       <View className="gap-1">
         <Text className="text-xs font-t3-semibold text-foreground">
-          {detail.registered ? gt("Registered checkout") : gt("Active checkout (read-only)")}
+          {detail.checkoutKind === "registered"
+            ? gt("Registered checkout")
+            : gt("Worktree checkout")}
         </Text>
         <Text selectable className="text-xs text-foreground-muted">
           {detail.path}
@@ -46,16 +52,12 @@ export function SkillsCheckoutDetail(props: {
             {checkoutAppliesLabel(detail.pin.applies, gt)}
           </Text>
           <Text
-            {...(detail.pin.status === "valid" || detail.pin.status === "absent"
-              ? {}
-              : { accessibilityRole: "alert" as const })}
+            {...(neutralDiagnostic ? {} : { accessibilityRole: "alert" as const })}
             className={
-              detail.pin.status === "valid" || detail.pin.status === "absent"
-                ? "text-xs text-foreground-muted"
-                : "text-xs text-danger-foreground"
+              neutralDiagnostic ? "text-xs text-foreground-muted" : "text-xs text-danger-foreground"
             }
           >
-            {checkoutStatusLabel(detail.pin, gt)}
+            {diagnosticText}
           </Text>
           {(detail.pin.blockedMcp ?? []).map((blocked) => (
             <Text
@@ -75,23 +77,30 @@ export function SkillsCheckoutDetail(props: {
           ) : null}
         </View>
       ) : (
-        <Text className="text-sm text-foreground-muted">
-          {detail.pinUnavailableReason
-            ? checkoutPinUnavailableLabel(detail.pinUnavailableReason, gt)
-            : gt("Checkout lock status is unknown.")}
+        <Text
+          {...(neutralDiagnostic ? {} : { accessibilityRole: "alert" as const })}
+          className={
+            neutralDiagnostic ? "text-sm text-foreground-muted" : "text-sm text-danger-foreground"
+          }
+        >
+          {diagnosticText}
         </Text>
       )}
       <View className="flex-row flex-wrap gap-2">
-        <SkillsActionButton
-          capability={snapshot.controls.writeLock}
-          tone="primary"
-          label={gt("Write lock")}
-          onPress={async () => {
-            setError(null);
-            const res = await adapter.writeLock();
-            if (!res.ok) setError(formatSkillsError(res.error, gt));
-          }}
-        />
+        {detail.lockAction ? (
+          <SkillsActionButton
+            capability={detail.lockAction.capability}
+            tone="primary"
+            label={
+              detail.lockAction.kind === "generate" ? gt("Generate lock") : gt("Regenerate lock")
+            }
+            onPress={async () => {
+              setError(null);
+              const res = await adapter.writeLock();
+              if (!res.ok) setError(formatSkillsError(res.error, gt));
+            }}
+          />
+        ) : null}
         {!detail.registered ? (
           <SkillsActionButton
             capability={snapshot.controls.openLocalTools}

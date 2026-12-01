@@ -7,11 +7,11 @@ import { useGT } from "gt-react-native";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
-import { useEnvironments } from "../../state/environments";
 import { LibraryCheckoutPin } from "../settings/components/LibraryCheckoutPin";
 import { LibraryMcpAuthor } from "../settings/components/LibraryMcpAuthor";
 import { ProjectLibrary } from "../settings/components/ProjectLibrary";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
+import { unavailableReasonLabel } from "./skillsReasonLabels";
 
 type PackageDetail = Extract<SkillsDetail, { readonly kind: "package" }>;
 
@@ -22,11 +22,10 @@ export function SkillsLocalPackageTools(props: {
 }) {
   const { adapter, snapshot, detail } = props;
   const gt = useGT();
-  const { environments } = useEnvironments();
   const envId = snapshot.target.environmentId;
-  const connected =
-    environments.find((e) => e.environmentId === envId)?.connection.phase === "connected";
-  const hostEnabled = !snapshot.suspended;
+  const toolsCap = detail?.tools ?? snapshot.controls.openLocalTools;
+  const hostEnabled = toolsCap.enabled;
+  const connected = toolsCap.enabled || toolsCap.reason !== "unavailable";
   const target = detail?.target.kind === "local" ? detail.target : snapshot.toolsTarget;
   const targetRef = target?.kind === "local" ? target.ref : null;
   const project = snapshot.target.project;
@@ -43,6 +42,11 @@ export function SkillsLocalPackageTools(props: {
             : gt("Import, author, select, publish, and pin exact Library revisions.")}
         </Text>
       </View>
+      {!toolsCap.enabled && toolsCap.reason !== "suspended" ? (
+        <Text className="text-xs text-foreground-muted">
+          {unavailableReasonLabel(toolsCap.reason, gt)}
+        </Text>
+      ) : null}
       {project ? (
         <>
           <SkillsActionButton

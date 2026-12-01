@@ -1036,12 +1036,12 @@ describe("SkillsManagerView model commands, tools return, and native dismissal",
       regTools.container.querySelector('[data-sheet="true"]')?.getAttribute("data-is-open"),
     ).toBe("true");
 
-    // Connect package tools passes toolsTarget.scope as initialScope and pauses demand when suspended
+    // Connect package tools passes toolsTarget.scope as initialScope and reads detail.tools for enabled
     using pkgTools = mountView(skillsManagerFixture.package);
     const registryEl = pkgTools.container.querySelector('[data-package-tool="connect-registry"]');
     expect(registryEl?.getAttribute("data-initial-scope")).toBe("private");
     expect(registryEl?.getAttribute("data-enabled")).toBe("true");
-    act(() => pkgTools.publish({ ...skillsManagerFixture.package, suspended: true }));
+    act(() => pkgTools.publish(skillsManagerFixture.suspendedRowTools));
     expect(
       pkgTools.container
         .querySelector('[data-package-tool="connect-registry"]')
@@ -2174,37 +2174,57 @@ describe("SkillsManagerView Round C & D regressions", () => {
     expect(pkgScreen.container.textContent).toContain("Team space");
   });
 
-  it("Round C P2-5 & P2-7: neutral Write lock label, row Package tools, and capability-only Retry teams", () => {
-    const checkout = skillsManagerFixture.registeredCheckoutTools;
-    if (checkout.detail?.kind !== "checkout" || !checkout.detail.pin) {
-      throw new Error("Missing checkout fixture");
-    }
-    using checkoutScreen = mountView({
-      ...checkout,
-      detail: { ...checkout.detail, pin: { ...checkout.detail.pin, status: "valid" } },
-      controls: { ...checkout.controls, writeLock: { enabled: false, reason: "lock-current" } },
-    });
-    expect(checkoutScreen.container.textContent).toContain("Lock is current.");
-    expect(checkoutScreen.button("Generate lock")).toBeUndefined();
-    expect(checkoutScreen.button("Write lock")?.disabled).toBe(true);
+  it("Round E Item 3: package tools follow detail.tools and checkout renders checkoutKind, lockAction, and lockDiagnostic", async () => {
+    using dirLoading = mountView(skillsManagerFixture.scopedPackageToolsDirectoryLoading);
+    expect(
+      dirLoading.container
+        .querySelector('[data-package-tool="connect-registry"]')
+        ?.getAttribute("data-enabled"),
+    ).toBe("false");
+    expect(dirLoading.container.textContent).toContain("Checking for updates");
 
-    const baseRow = skillsManagerFixture.savedWorktree.rows[0]!;
-    using toolsRowScreen = mountView({
-      ...skillsManagerFixture.savedWorktree,
-      rows: [{ ...baseRow, tools: { enabled: true as const, reason: null } }],
-      teamsStatus: "error",
-      controls: {
-        ...skillsManagerFixture.savedWorktree.controls,
-        retryTeams: { enabled: false, reason: "not-applicable" },
+    // Local tools enabled/connected from detail.tools without environment lookup
+    const localPkgBase = skillsManagerFixture.package;
+    if (localPkgBase.detail?.kind !== "package") throw new Error("Missing package fixture");
+    using localTools = mountView({
+      ...localPkgBase,
+      toolsTarget: { kind: "local", ref: null },
+      detail: {
+        ...localPkgBase.detail,
+        target: { kind: "local", ref: null },
+        tools: { enabled: false, reason: "suspended" },
       },
     });
-    const rowButtons = [
-      ...toolsRowScreen.container.querySelectorAll<HTMLButtonElement>(
-        '[data-testid="legend-list-item"] button',
-      ),
-    ];
-    expect(rowButtons.some((b) => /package tools/i.test(b.textContent ?? ""))).toBe(true);
-    expect(toolsRowScreen.button("Retry teams")).toBeUndefined();
+    const projectLib = localTools.container.querySelector('[data-package-tool="project-library"]');
+    expect(projectLib?.getAttribute("data-enabled")).toBe("false");
+    expect(projectLib?.getAttribute("data-connected")).toBe("true");
+
+    // Checkout: lockCurrent has no write button; registeredCheckoutTools -> Generate lock; lockRegenerate & lockInvalid -> Regenerate lock
+    for (const key of [
+      "lockCurrent",
+      "lockUnreadable",
+      "lockBlockedMcp",
+      "lockSelectionConflict",
+      "checkout",
+      "deniedCheckoutPin",
+      "oldCheckoutPath",
+    ] as const) {
+      using screen = mountView(skillsManagerFixture[key]);
+      expect(screen.button("Generate lock"), `${key} Generate`).toBeUndefined();
+      expect(screen.button("Regenerate lock"), `${key} Regenerate`).toBeUndefined();
+      expect(screen.button("Write lock"), `${key} Write`).toBeUndefined();
+    }
+    using gen = mountView(skillsManagerFixture.registeredCheckoutTools);
+    expect(gen.container.textContent).toContain("Registered checkout");
+    await gen.press("Generate lock");
+    expect(gen.adapter.writeLock).toHaveBeenCalledTimes(1);
+
+    using regen = mountView(skillsManagerFixture.lockRegenerate);
+    expect(regen.button("Regenerate lock")?.disabled).toBe(false);
+    using invalid = mountView(skillsManagerFixture.lockInvalid);
+    expect(invalid.button("Regenerate lock")?.disabled).toBe(false);
+    using wt = mountView(skillsManagerFixture.checkout);
+    expect(wt.container.textContent).toContain("Worktree checkout");
   });
 
   it("Round E Item 2: named Connect launch renders all four banner states with Dismiss, no raw scope, and hook forwards connectScope without preselecting", async () => {
