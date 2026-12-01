@@ -20,18 +20,15 @@ export function useSkillsDirtyTargetLatch() {
     readonly create: SkillsDraftTarget | null;
   }>({ file: null, create: null });
   const onDraftTargetChange = useCallback<SkillsDraftTargetChange>((kind, target) => {
-    setTargets((prev) =>
-      prev[kind]?.id === target?.id && prev[kind] === target
-        ? prev
-        : prev[kind] !== null && target !== null && prev[kind].id === target.id
-          ? prev
-          : { ...prev, [kind]: target },
-    );
+    setTargets((prev) => {
+      const current = prev[kind];
+      if (current === target || (current !== null && target !== null && current.id === target.id)) {
+        return prev;
+      }
+      return { ...prev, [kind]: target };
+    });
   }, []);
-  return {
-    latchedTarget: targets.create ?? targets.file,
-    onDraftTargetChange,
-  };
+  return { latchedTarget: targets.create ?? targets.file, onDraftTargetChange };
 }
 
 export interface SkillsDiscardPromptOptions {
@@ -42,60 +39,52 @@ export interface SkillsDiscardPromptOptions {
   readonly onDiscard: () => void;
 }
 
-/**
- * Owns one active sheet discard prompt at a time (Ruling 8): ignores further close attempts
- * while open, recovers on Android dismissal, and drops answers if the sheet identity changed.
- */
+/** One open sheet discard prompt at a time (Ruling 8); recovers on dismiss and drops stale answers. */
 export function useDiscardPrompt(identity: string | null) {
-  const currentIdentityRef = useRef<string | null>(identity);
-  const pendingAskRef = useRef<{ readonly id: number; readonly identity: string } | null>(null);
-  const nextAskIdRef = useRef(0);
+  const currentIdRef = useRef<string | null>(identity);
+  const pendingRef = useRef<{ readonly id: number; readonly identity: string } | null>(null);
+  const nextIdRef = useRef(0);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks active sheet identity and retires pending Alert callbacks on replacement
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks sheet identity and retires pending prompts on replacement
   useEffect(() => {
-    currentIdentityRef.current = identity;
-    if (pendingAskRef.current && pendingAskRef.current.identity !== identity) {
-      pendingAskRef.current = null;
-    }
+    currentIdRef.current = identity;
+    if (pendingRef.current && pendingRef.current.identity !== identity) pendingRef.current = null;
   }, [identity]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retires pending Alert callbacks when the sheet unmounts
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retires pending prompts on unmount
   useEffect(
     () => () => {
-      currentIdentityRef.current = null;
-      pendingAskRef.current = null;
+      currentIdRef.current = null;
+      pendingRef.current = null;
     },
     [],
   );
 
   return useCallback(
     (options: SkillsDiscardPromptOptions) => {
-      if (!identity || pendingAskRef.current !== null) return;
-      currentIdentityRef.current = identity;
-      const askId = ++nextAskIdRef.current;
-      pendingAskRef.current = { id: askId, identity };
-      const clearIfCurrent = () => {
-        if (pendingAskRef.current?.id === askId) {
-          pendingAskRef.current = null;
-        }
+      if (!identity || pendingRef.current !== null) return;
+      currentIdRef.current = identity;
+      const askId = ++nextIdRef.current;
+      pendingRef.current = { id: askId, identity };
+      const clear = () => {
+        if (pendingRef.current?.id === askId) pendingRef.current = null;
       };
       Alert.alert(
         options.title,
         options.message,
         [
-          { text: options.keepLabel, style: "cancel", onPress: clearIfCurrent },
+          { text: options.keepLabel, style: "cancel", onPress: clear },
           {
             text: options.discardLabel,
             style: "destructive",
             onPress: () => {
-              const stillCurrent =
-                pendingAskRef.current?.id === askId && currentIdentityRef.current === identity;
-              clearIfCurrent();
-              if (stillCurrent) options.onDiscard();
+              const ok = pendingRef.current?.id === askId && currentIdRef.current === identity;
+              clear();
+              if (ok) options.onDiscard();
             },
           },
         ],
-        { cancelable: true, onDismiss: clearIfCurrent },
+        { cancelable: true, onDismiss: clear },
       );
     },
     [identity],

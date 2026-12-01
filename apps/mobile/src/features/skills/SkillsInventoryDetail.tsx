@@ -5,7 +5,7 @@ import type {
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -67,42 +67,30 @@ export function SkillsInventoryDetail(props: {
   const discardTitle = gt("Discard unsaved changes?");
   const discardMessage = gt("Your edits to this skill have not been saved.");
 
-  const clearEdit = useCallback(() => {
+  const clearEdit = () => {
     setEdit(null);
     onDraftTargetChange?.("file", null);
     onLeaveGuardChange(null);
-  }, [onDraftTargetChange, onLeaveGuardChange]);
+  };
 
-  const discardAndClose = useCallback(() => {
-    clearEdit();
-    onCloseAfterDiscard();
-  }, [clearEdit, onCloseAfterDiscard]);
-
-  const syncDirty = useCallback(
-    (nextEdit: FileEditState | null) => {
-      const dirty = nextEdit !== null && nextEdit.draft !== nextEdit.baseContent;
-      onDraftTargetChange?.("file", dirty ? nextEdit.target : null);
-      onLeaveGuardChange(
-        dirty
-          ? {
-              kind: "dirty",
-              identity,
-              title: discardTitle,
-              message: discardMessage,
-              onDiscard: discardAndClose,
-            }
-          : null,
-      );
-    },
-    [
-      discardAndClose,
-      discardMessage,
-      discardTitle,
-      identity,
-      onDraftTargetChange,
-      onLeaveGuardChange,
-    ],
-  );
+  const syncDirty = (nextEdit: FileEditState | null) => {
+    const dirty = nextEdit !== null && nextEdit.draft !== nextEdit.baseContent;
+    onDraftTargetChange?.("file", dirty ? nextEdit.target : null);
+    onLeaveGuardChange(
+      dirty
+        ? {
+            kind: "dirty",
+            identity,
+            title: discardTitle,
+            message: discardMessage,
+            onDiscard: () => {
+              clearEdit();
+              onCloseAfterDiscard();
+            },
+          }
+        : null,
+    );
+  };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases dirty latch and sheet leave guard when the detail unmounts
   useEffect(
@@ -130,35 +118,36 @@ export function SkillsInventoryDetail(props: {
   const statusBanner = detailStatusBannerText(snapshot.detailStatus, detail.saveError, gt);
   const targetDrifted = edit !== null && edit.target.id !== snapshot.target.id;
 
-  const handleSave = () => {
-    if (!edit) return;
+  const runAction = (
+    kind: "save" | "delete" | "reread",
+    work: () => Promise<
+      | { readonly ok: true }
+      | { readonly ok: false; readonly error: Parameters<typeof formatSkillsError>[0] }
+    >,
+    onOk?: () => void,
+    onDone?: () => void,
+  ) => {
     setError(null);
-    setSubmitting("save");
+    setSubmitting(kind);
     return runWithFinally(
       async () => {
-        const res = await adapter.saveFile(edit.draft, edit.target.id);
-        if (!res.ok) {
-          setError(formatSkillsError(res.error, gt));
-          return;
-        }
-        clearEdit();
+        const res = await work();
+        if (!res.ok) setError(formatSkillsError(res.error, gt));
+        else onOk?.();
       },
       () => setError(formatSkillsError("operation-failed", gt)),
-      () => setSubmitting(null),
+      () => {
+        setSubmitting(null);
+        onDone?.();
+      },
     );
   };
 
-  const handleReread = () => {
-    setError(null);
-    setSubmitting("reread");
-    return runWithFinally(
-      async () => {
-        const res = await adapter.rereadFile();
-        if (!res.ok) setError(formatSkillsError(res.error, gt));
-      },
-      () => setError(formatSkillsError("operation-failed", gt)),
-      () => setSubmitting(null),
-    );
+  const updateEdit = (patch: Partial<FileEditState>) => {
+    if (!edit) return;
+    const next = { ...edit, ...patch };
+    setEdit(next);
+    syncDirty(next);
   };
 
   const handleCancelEdit = () => {
@@ -170,22 +159,6 @@ export function SkillsInventoryDetail(props: {
       discardLabel: gt("Discard"),
       onDiscard: clearEdit,
     });
-  };
-
-  const handleDelete = () => {
-    setError(null);
-    setSubmitting("delete");
-    return runWithFinally(
-      async () => {
-        const res = await adapter.deleteFile();
-        if (!res.ok) setError(formatSkillsError(res.error, gt));
-      },
-      () => setError(formatSkillsError("operation-failed", gt)),
-      () => {
-        setSubmitting(null);
-        setConfirmDelete(false);
-      },
-    );
   };
 
   return (
@@ -216,7 +189,7 @@ export function SkillsInventoryDetail(props: {
             hideWhenNotApplicable
             capability={rereadCap}
             label={submitting === "reread" ? gt("Reloading…") : gt("Reload copy")}
-            onPress={() => void handleReread()}
+            onPress={() => void runAction("reread", () => adapter.rereadFile())}
           />
         </View>
       ) : null}
@@ -294,39 +267,26 @@ export function SkillsInventoryDetail(props: {
       {edit ? (
         <SkillsFileEditor
           draft={edit.draft}
-          onChangeDraft={(draft) => {
-            const next = { ...edit, draft };
-            setEdit(next);
-            syncDirty(next);
-          }}
+          onChangeDraft={(draft) => updateEdit({ draft })}
           unreviewedReload={unreviewedReload}
           needsReloadReview={needsReloadReview}
-          onUseReloaded={(content) => {
-            const next = {
-              ...edit,
+          onUseReloaded={(content) =>
+            updateEdit({
               baseContent: content,
               draft: content,
               ackRevision: currentRevision,
               ackContent: content,
-            };
-            setEdit(next);
-            syncDirty(next);
-          }}
+            })
+          }
           onKeepDraft={() =>
-            setEdit((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    ackRevision: currentRevision,
-                    ackContent: currentContent,
-                  }
-                : null,
-            )
+            updateEdit({ ackRevision: currentRevision, ackContent: currentContent })
           }
           saveCapability={saveCap}
           saving={submitting === "save"}
           editable={submitting === null}
-          onSave={() => void handleSave()}
+          onSave={() =>
+            void runAction("save", () => adapter.saveFile(edit.draft, edit.target.id), clearEdit)
+          }
           onCancel={handleCancelEdit}
         />
       ) : detail.content !== null ? (
@@ -348,7 +308,14 @@ export function SkillsInventoryDetail(props: {
               displayPath={detail.displayPath}
               cleanupTarget={detail.cleanupTarget}
               deleteCapability={deleteCap}
-              onConfirm={() => void handleDelete()}
+              onConfirm={() =>
+                void runAction(
+                  "delete",
+                  () => adapter.deleteFile(),
+                  undefined,
+                  () => setConfirmDelete(false),
+                )
+              }
               onCancel={() => setConfirmDelete(false)}
             />
           ) : (
