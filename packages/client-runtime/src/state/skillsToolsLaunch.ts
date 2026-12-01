@@ -36,7 +36,7 @@ export function createSkillsToolsLaunch({
     view: {
       kind: "pending",
       scope,
-      reason: "signed-out",
+      reason: "checking",
       spaceLabel: connectSpaceLabel(scope),
     },
   });
