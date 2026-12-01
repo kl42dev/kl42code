@@ -1,0 +1,801 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Read the inherited umask in an isolated shell.
+import * as NodeChildProcess from "node:child_process";
+import { isPortablePackagePath, type LibraryContentDigest } from "@t3tools/contracts/library";
+import { SkillOperationId } from "@t3tools/contracts/skillOperations";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+
+import {
+  digestSkillFileDescriptors,
+  SKILL_MATERIALIZATION_LIMITS as limits,
+} from "../library/librarySkillMaterializationPlan.ts";
+import { sha256Digest } from "../library/libraryRevision.ts";
+import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
+import {
+  isSkillTreeNativeError,
+  openSkillTreeNative,
+  SkillTreeNativeError,
+  type SkillTreeNative,
+} from "./skillTreeNative.ts";
+import {
+  digestSkillTreeEntries,
+  holdDescriptor,
+  observeSkillTree,
+  sameIdentity,
+  sameStat,
+  SkillTreeObservationError,
+  type SkillTreeIdentity,
+  type SkillTreeImage,
+} from "./skillTreeObservation.ts";
+
+class SkillMutationTreeError extends Schema.TaggedError<
+  SkillMutationTreeError,
+  { readonly brand: unique symbol }
+>()("SkillMutationTreeError", {
+  reason: Schema.Literals(["conflict", "repair-required", "unsupported", "io"]),
+  cause: Schema.optional(Schema.Union([SkillTreeNativeError, SkillTreeObservationError])),
+}) {
+  override get message(): string {
+    return `The skill tree step could not finish (${this.reason}).`;
+  }
+}
+const isObservationError = Schema.is(SkillTreeObservationError);
+const isMutationError = Schema.is(SkillMutationTreeError);
+
+const absent = { kind: "absent" } as const;
+type Absent = typeof absent;
+type Link = {
+  readonly kind: "link";
+  readonly target: string;
+  readonly identity: SkillTreeIdentity;
+};
+type Entry =
+  | Absent
+  | Link
+  | {
+      readonly kind: "file" | "directory" | "special";
+      readonly identity: SkillTreeIdentity;
+    };
+type SetupImage = readonly [SkillTreeIdentity | null, SkillTreeIdentity | null];
+type TreePreimage = Pick<SkillTreeImage, "identity" | "digest">;
+type CopyFile = { readonly path: string; readonly bytes: Uint8Array; readonly executable: boolean };
+type CopyPlan = {
+  readonly files: ReadonlyArray<CopyFile>;
+  readonly descriptorDigest: LibraryContentDigest;
+};
+type Slot = {
+  readonly operationId: SkillOperationId;
+  readonly kind: "stage" | "quarantine" | "swap";
+};
+type RootSlot = Slot & { readonly kind: "stage" | "quarantine" };
+type ObserveArgs = [proof: ProvedTarget, slot?: Slot] | [proof: ProvedSetupParents, slot: RootSlot];
+type Mutation<A> = Effect.Effect<A, SkillMutationTreeError>;
+
+/** @public Consumed by S2-C when the operation handlers land. */
+export class SkillMutationTree extends Context.Service<
+  SkillMutationTree,
+  {
+    readonly createSetupParent: (
+      proof: ProvedSetupParents,
+      expected: SetupImage,
+    ) => Mutation<SetupImage>;
+    readonly placeLink: (
+      proof: ProvedTarget,
+      expected: Absent,
+      materialized: string,
+    ) => Mutation<Link>;
+    readonly replaceLink: (
+      proof: ProvedTarget,
+      expected: Link,
+      materialized: string,
+      operationId: SkillOperationId,
+    ) => Mutation<Link>;
+    readonly removeLink: (proof: ProvedTarget, expected: Link) => Mutation<Absent>;
+    readonly observe: (...args: ObserveArgs) => Mutation<Entry | SkillTreeImage>;
+    readonly publishCopy: (
+      proof: ProvedTarget,
+      expected: Absent,
+      operationId: SkillOperationId,
+      plan: CopyPlan,
+    ) => Mutation<SkillTreeImage>;
+    readonly quarantine: (
+      proof: ProvedTarget,
+      expected: TreePreimage,
+      operationId: SkillOperationId,
+    ) => Mutation<SkillTreeImage>;
+    readonly restore: (
+      proof: ProvedTarget,
+      expected: Absent,
+      operationId: SkillOperationId,
+      quarantined: TreePreimage,
+    ) => Mutation<SkillTreeImage>;
+    readonly discard: (
+      proof: ProvedTarget | ProvedSetupParents,
+      expected: TreePreimage,
+      operationId: SkillOperationId,
+    ) => Mutation<Absent>;
+    readonly listLeftovers: (
+      proof: ProvedTarget | ProvedSetupParents,
+    ) => Mutation<ReadonlyArray<Slot>>;
+  }
+>()("t3/skills/SkillMutationTree") {}
+
+export const BeforeSkillTreeAction = Context.Reference<Effect.Effect<void>>(
+  "t3/skills/BeforeSkillTreeAction",
+  { defaultValue: () => Effect.void },
+);
+export const LoadSkillTreeNative = Context.Reference<typeof openSkillTreeNative>(
+  "t3/skills/LoadSkillTreeNative",
+  { defaultValue: () => openSkillTreeNative },
+);
+
+type Held = { readonly native: SkillTreeNative; readonly scope: DisposableStack; changed: boolean };
+
+function conflict(): never {
+  throw new SkillMutationTreeError({ reason: "conflict" });
+}
+
+function failure(caught: unknown, changed = false): SkillMutationTreeError {
+  const error = caught instanceof SuppressedError ? (caught.error as unknown) : caught;
+  const cause = isSkillTreeNativeError(error) || isObservationError(error) ? error : undefined;
+  if (changed) return new SkillMutationTreeError({ reason: "repair-required", cause });
+  if (isMutationError(error)) return error;
+  const reason =
+    isSkillTreeNativeError(error) && (error.reason === "unsupported" || error.reason === "io")
+      ? error.reason
+      : cause === undefined
+        ? "io"
+        : "conflict";
+  return new SkillMutationTreeError({ reason, cause });
+}
+
+const identity = ({ dev, ino }: SkillTreeIdentity) => ({ dev, ino });
+const setupNames = [".agents", "skills"] as const;
+const slotNamePattern = /^\.t3-skill-(stage|quarantine|swap)-([a-f0-9]{32})$/u;
+const isOperationId = Schema.is(SkillOperationId);
+
+function slotName(kind: Slot["kind"], operationId: SkillOperationId) {
+  if (!isOperationId(operationId)) conflict();
+  return `.t3-skill-${kind}-${operationId}`;
+}
+
+function rejectRepository(native: SkillTreeNative, fd: number) {
+  if (native.statAt(fd, ".git") !== null) conflict();
+}
+
+function holdBoundary(held: Held, boundary: ProvedTarget["boundary"]) {
+  const fd = holdDescriptor(held.native, held.native.openRoot(boundary.path), held.scope);
+  if (!sameIdentity(held.native.stat(fd), boundary.identity)) conflict();
+  return fd;
+}
+
+function holdDirectory(
+  held: Held,
+  parent: number,
+  name: string,
+  expected: SkillTreeIdentity,
+  device: bigint,
+  scope = held.scope,
+) {
+  const fd = holdDescriptor(held.native, held.native.openDirectory(parent, name), scope);
+  const observed = held.native.stat(fd);
+  if (observed.dev !== device) throw new SkillTreeObservationError({ reason: "cross-device" });
+  if (!sameIdentity(observed, expected)) conflict();
+  rejectRepository(held.native, fd);
+  return fd;
+}
+
+function newDirectory(
+  held: Held,
+  parent: number,
+  name: string,
+  device: bigint,
+  scope = held.scope,
+) {
+  const { native } = held;
+  native.mkdir(parent, name);
+  held.changed = true;
+  const observed = native.statAt(parent, name);
+  if (observed?.kind !== "directory" || (observed.mode & ~0o2000) !== 0o700) conflict();
+  const fd = holdDirectory(held, parent, name, observed, device, scope);
+  return { fd, identity: identity(observed) };
+}
+
+function readEntry(native: SkillTreeNative, parent: number, leaf: string): Entry {
+  const stat = native.statAt(parent, leaf);
+  if (stat === null) return absent;
+  if (stat.kind !== "link") return { kind: stat.kind, identity: identity(stat) };
+  if (stat.nlink !== 1) conflict();
+  const target = native.readlink(parent, leaf);
+  if (!sameStat(stat, native.statAt(parent, leaf))) conflict();
+  return { kind: "link", identity: identity(stat), target };
+}
+
+function sameEntry(left: Entry, right: Entry): boolean {
+  if (left.kind === "absent" || right.kind === "absent") return left.kind === right.kind;
+  return (
+    left.kind === right.kind &&
+    sameIdentity(left.identity, right.identity) &&
+    (left.kind !== "link" || (right.kind === "link" && left.target === right.target))
+  );
+}
+
+function readTarget(native: SkillTreeNative, parent: number, proof: ProvedTarget) {
+  const entry = readEntry(native, parent, proof.leaf);
+  const expected = proof.entry;
+  if (expected.kind === "absent") {
+    if (entry.kind !== "absent") conflict();
+  } else {
+    const type =
+      expected.type === "SymbolicLink"
+        ? "link"
+        : expected.type === "Directory"
+          ? "directory"
+          : expected.type === "File"
+            ? "file"
+            : "special";
+    if (
+      entry.kind !== type ||
+      !sameIdentity(entry.identity, expected.identity) ||
+      entry.identity.dev !== proof.boundary.identity.dev ||
+      (entry.kind === "link" && entry.target !== expected.linkTarget)
+    )
+      conflict();
+  }
+  return entry;
+}
+
+function expectAbsent(native: SkillTreeNative, parent: number, name: string) {
+  if (native.statAt(parent, name) !== null) conflict();
+}
+
+function readLink(native: SkillTreeNative, parent: number, name: string, target: string) {
+  const entry = readEntry(native, parent, name);
+  if (
+    entry.kind !== "link" ||
+    entry.target !== target ||
+    entry.identity.dev !== native.stat(parent).dev
+  )
+    conflict();
+  return entry;
+}
+
+function expectTree(image: SkillTreeImage, expected: TreePreimage) {
+  if (!sameIdentity(image.identity, expected.identity) || image.digest !== expected.digest)
+    conflict();
+  return image;
+}
+
+function readTree(native: SkillTreeNative, parent: number, proof: ProvedTarget, sync = false) {
+  const entry = readTarget(native, parent, proof);
+  if (entry.kind !== "directory") conflict();
+  const image = observeSkillTree(
+    native,
+    parent,
+    proof.leaf,
+    entry.identity.dev,
+    sync ? native.sync : undefined,
+  );
+  if (!sameIdentity(image.identity, entry.identity)) conflict();
+  const definition = proof.sourceDefinition;
+  if (
+    definition !== null &&
+    !image.entries.some(
+      (item) =>
+        item.kind === "file" &&
+        item.path === definition.name &&
+        sameIdentity(item, definition.identity),
+    )
+  )
+    conflict();
+  return image;
+}
+
+type CopyDirectory = Map<string, CopyFile | CopyDirectory>;
+
+function prepareCopy(plan: CopyPlan) {
+  if (plan.files.length > limits.maxFiles || plan.files.length === 0) conflict();
+  const root: CopyDirectory = new Map();
+  const spellings = new Map<string, string>();
+  function checkSpelling(path: string) {
+    const key = path.normalize("NFKC").toLowerCase();
+    const previous = spellings.get(key);
+    if (previous !== undefined && previous !== path) conflict();
+    spellings.set(key, path);
+  }
+  let bytes = 0;
+  let count = 1;
+  for (const file of plan.files) {
+    const segments = file.path.split("/");
+    bytes += file.bytes.byteLength;
+    if (
+      !isPortablePackagePath(file.path) ||
+      segments.length - 1 > limits.maxDepth ||
+      segments.some((segment) => segment.toLowerCase() === ".git") ||
+      file.bytes.byteLength > limits.maxFileBytes ||
+      bytes > limits.maxTotalBytes
+    )
+      conflict();
+    const leaf = segments.pop()!;
+    let parent = root;
+    let prefix = "";
+    for (const name of segments) {
+      prefix = prefix === "" ? name : prefix + "/" + name;
+      checkSpelling(prefix);
+      let existing = parent.get(name);
+      if (existing === undefined) {
+        existing = new Map();
+        parent.set(name, existing);
+        count++;
+      }
+      if (!(existing instanceof Map)) conflict();
+      parent = existing;
+    }
+    checkSpelling(file.path);
+    if (parent.has(leaf)) conflict();
+    parent.set(leaf, file);
+    count++;
+  }
+  if (
+    digestSkillFileDescriptors(
+      plan.files.map(({ path, bytes, executable }) => [
+        path,
+        sha256Digest(bytes),
+        bytes.byteLength,
+        executable,
+      ]),
+    ) !== plan.descriptorDigest
+  )
+    conflict();
+  return { root, count };
+}
+
+function readCopyMask() {
+  const mask = NodeChildProcess.execFileSync("/bin/sh", ["-c", "umask"], {
+    encoding: "utf8",
+    env: {},
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  if (!/^[0-7]{3,4}$/u.test(mask)) throw new SkillTreeNativeError({ call: "umask", reason: "io" });
+  return Number.parseInt(mask, 8);
+}
+
+function writeCopy(held: Held, parent: number, copy: CopyDirectory, device: bigint, mask: number) {
+  const { native } = held;
+  for (const [name, entry] of copy) {
+    using scope = new DisposableStack();
+    if (entry instanceof Map) {
+      const child = newDirectory(held, parent, name, device, scope);
+      writeCopy(held, child.fd, entry, device, mask);
+      native.chmod(child.fd, (native.stat(child.fd).mode & 0o2000) | (0o777 & ~mask));
+      native.sync(child.fd);
+    } else {
+      const mode = (entry.executable ? 0o777 : 0o666) & ~mask;
+      const fd = holdDescriptor(native, native.create(parent, name, mode), scope);
+      const opened = native.stat(fd);
+      if (opened.dev !== device || opened.kind !== "file" || opened.nlink !== 1) conflict();
+      native.chmod(fd, mode);
+      const bytes = Buffer.from(entry.bytes);
+      for (let offset = 0; offset < bytes.length;) {
+        const written = native.write(fd, bytes.subarray(offset));
+        if (written === 0) throw new SkillTreeNativeError({ call: "write", reason: "io" });
+        offset += written;
+      }
+      native.sync(fd);
+    }
+  }
+}
+
+function discardTree(held: Held, parent: number, slot: string, image: SkillTreeImage) {
+  const { native } = held;
+  type Item = SkillTreeImage["entries"][number];
+  const children = new Map<string, Array<{ name: string; item: Item }>>();
+  for (const item of image.entries.slice(1)) {
+    const slash = item.path.lastIndexOf("/");
+    const directory = slash < 0 ? "" : item.path.slice(0, slash);
+    const entry = { name: item.path.slice(slash + 1), item };
+    const current = children.get(directory);
+    if (current === undefined) children.set(directory, [entry]);
+    else current.push(entry);
+  }
+  function remove(dir: number, name: string, item: Item) {
+    if (!sameStat(item, native.statAt(dir, name))) conflict();
+    if (item.kind === "directory") {
+      using scope = new DisposableStack();
+      const fd = holdDescriptor(native, native.openDirectory(dir, name), scope);
+      if (!sameStat(item, native.stat(fd))) conflict();
+      if ((item.mode & 0o700) !== 0o700) {
+        native.chmod(fd, item.mode | 0o700);
+        held.changed = true;
+      }
+      for (const child of children.get(item.path) ?? []) remove(fd, child.name, child.item);
+      native.sync(fd);
+      const current = native.statAt(dir, name);
+      if (current?.kind !== "directory" || !sameIdentity(current, item)) conflict();
+      native.unlink(dir, name, "directory");
+      held.changed = true;
+    } else {
+      native.unlink(dir, name, "file");
+      held.changed = true;
+    }
+  }
+  remove(parent, slot, image.entries[0]!);
+  native.sync(parent);
+  expectAbsent(native, parent, slot);
+  return absent;
+}
+
+const make = Effect.gen(function* () {
+  const beforeAction = yield* BeforeSkillTreeAction;
+  const load = yield* LoadSkillTreeNative;
+  const platform = yield* HostProcess.Platform;
+  const architecture = yield* HostProcess.Architecture;
+  const checked = <A>(held: Held, action: () => A) =>
+    Effect.try({ try: action, catch: (error) => failure(error, held.changed) });
+  const run = <A>(prepare: (held: Held) => () => A) =>
+    Effect.acquireUseRelease(
+      Effect.try({
+        try: (): Held => {
+          const scope = new DisposableStack();
+          const { native } = scope.use(load(platform, architecture));
+          return { native, scope, changed: false };
+        },
+        catch: (error) => failure(error),
+      }),
+      (held) =>
+        Effect.gen(function* () {
+          const act = yield* checked(held, () => prepare(held));
+          yield* beforeAction;
+          return yield* checked(held, act);
+        }),
+      (held) => checked(held, () => held.scope.dispose()),
+    );
+  const atBoundary = <A>(
+    proof: ProvedTarget | ProvedSetupParents,
+    act: (held: Held, root: number) => A,
+  ) =>
+    run((held) => {
+      const root = holdBoundary(held, proof.boundary);
+      return () => act(held, root);
+    });
+  const atRoot = <A>(
+    proof: ProvedTarget | ProvedSetupParents,
+    act: (held: Held, root: number, parent: number) => A,
+  ) =>
+    run((held) => {
+      const root = holdBoundary(held, proof.boundary);
+      const device = proof.boundary.identity.dev;
+      const names = "rootKind" in proof ? proof.rootKind.split("/") : setupNames;
+      const opened: number[] = [];
+      let parent = root;
+      if (names.length !== proof.parents.length) conflict();
+      for (const [index, name] of names.entries()) {
+        const expected = proof.parents[index];
+        if (expected == null) break;
+        parent = holdDirectory(held, parent, name, expected.identity, device);
+        opened.push(parent);
+      }
+      if ("rootKind" in proof) {
+        if (
+          proof.leaf.toLowerCase() === ".git" ||
+          slotNamePattern.test(proof.leaf.toLowerCase()) ||
+          opened.length !== names.length ||
+          !sameIdentity(held.native.stat(parent), proof.parent.identity)
+        ) {
+          conflict();
+        }
+      }
+      return () => {
+        for (const fd of opened) rejectRepository(held.native, fd);
+        return act(held, root, parent);
+      };
+    });
+
+  const createSetupParent = Effect.fn("SkillMutationTree.createSetupParent")(function* (
+    proof: ProvedSetupParents,
+    expected: SetupImage,
+  ) {
+    return yield* atRoot(proof, (held, _root, parent) => {
+      const { native } = held;
+      for (const [index, proved] of proof.parents.entries()) {
+        const before = expected[index] ?? null;
+        if (
+          proved === null
+            ? before !== null
+            : before === null || !sameIdentity(proved.identity, before)
+        )
+          conflict();
+      }
+      const index = expected[0] === null ? 0 : 1;
+      if (expected[1] !== null) conflict();
+      const name = setupNames[index];
+      expectAbsent(native, parent, name);
+      const created = newDirectory(held, parent, name, proof.boundary.identity.dev);
+      native.sync(created.fd);
+      native.sync(parent);
+      const after = native.statAt(parent, name);
+      if (after?.kind !== "directory" || !sameIdentity(created.identity, after)) conflict();
+      rejectRepository(native, created.fd);
+      if (index === 0) expectAbsent(native, created.fd, "skills");
+      return index === 0
+        ? ([created.identity, null] as const)
+        : ([expected[0], created.identity] as const);
+    });
+  });
+
+  const placeLink = Effect.fn("SkillMutationTree.placeLink")(function* (
+    proof: ProvedTarget,
+    expected: Absent,
+    materialized: string,
+  ) {
+    return yield* atRoot(proof, (held, _root, parent) => {
+      const { native } = held;
+      if (!sameEntry(readTarget(native, parent, proof), expected) || !materialized.startsWith("/"))
+        conflict();
+      native.symlink(materialized, parent, proof.leaf);
+      held.changed = true;
+      const created = readLink(native, parent, proof.leaf, materialized);
+      native.sync(parent);
+      const after = readLink(native, parent, proof.leaf, materialized);
+      if (!sameEntry(created, after)) conflict();
+      return after;
+    });
+  });
+
+  const replaceLink = Effect.fn("SkillMutationTree.replaceLink")(function* (
+    proof: ProvedTarget,
+    expected: Link,
+    materialized: string,
+    operationId: SkillOperationId,
+  ) {
+    return yield* atRoot(proof, (held, _root, parent) => {
+      const { native } = held;
+      const leaf = proof.leaf;
+      const temporary = slotName("swap", operationId);
+      if (
+        expected.kind !== "link" ||
+        !sameEntry(readTarget(native, parent, proof), expected) ||
+        !materialized.startsWith("/")
+      )
+        conflict();
+      native.symlink(materialized, parent, temporary);
+      held.changed = true;
+      const newLink = readLink(native, parent, temporary, materialized);
+      const clearTemporary = () => {
+        if (!sameEntry(readEntry(native, parent, temporary), newLink)) conflict();
+        native.unlink(parent, temporary, "file");
+        native.sync(parent);
+        expectAbsent(native, parent, temporary);
+      };
+      try {
+        native.rename(parent, temporary, parent, leaf, "exchange");
+      } catch (error) {
+        clearTemporary();
+        held.changed = false;
+        throw error;
+      }
+      if (!sameEntry(readEntry(native, parent, leaf), newLink)) conflict();
+      const displaced = native.statAt(parent, temporary);
+      if (displaced === null) conflict();
+      let matches = false;
+      if (
+        displaced.kind === "link" &&
+        displaced.nlink === 1 &&
+        sameIdentity(displaced, expected.identity)
+      ) {
+        try {
+          matches = native.readlink(parent, temporary) === expected.target;
+        } catch (error) {
+          if (!isSkillTreeNativeError(error) || error.reason !== "invalid-name") throw error;
+        }
+      }
+      if (!sameStat(displaced, native.statAt(parent, temporary))) conflict();
+      if (!matches) {
+        native.rename(parent, temporary, parent, leaf, "exchange");
+        const restored = () => {
+          const stat = native.statAt(parent, leaf);
+          return stat !== null && stat.kind === displaced.kind && sameIdentity(stat, displaced);
+        };
+        if (!restored()) conflict();
+        clearTemporary();
+        if (!restored()) conflict();
+        held.changed = false;
+        conflict();
+      }
+      native.unlink(parent, temporary, "file");
+      native.sync(parent);
+      expectAbsent(native, parent, temporary);
+      const after = readLink(native, parent, leaf, materialized);
+      if (!sameEntry(after, newLink)) conflict();
+      return after;
+    });
+  });
+
+  const removeLink = Effect.fn("SkillMutationTree.removeLink")(function* (
+    proof: ProvedTarget,
+    expected: Link,
+  ) {
+    return yield* atRoot(proof, (held, _root, parent) => {
+      const { native } = held;
+      if (expected.kind !== "link" || !sameEntry(readTarget(native, parent, proof), expected))
+        conflict();
+      native.unlink(parent, proof.leaf, "file");
+      held.changed = true;
+      native.sync(parent);
+      expectAbsent(native, parent, proof.leaf);
+      return absent;
+    });
+  });
+
+  const observe = Effect.fn("SkillMutationTree.observe")(function* (...[proof, slot]: ObserveArgs) {
+    const observeSlot = ({ native }: Held, dir: number, target: Slot) => {
+      const name = slotName(target.kind, target.operationId);
+      const entry = readEntry(native, dir, name);
+      return entry.kind === "directory"
+        ? observeSkillTree(native, dir, name, proof.boundary.identity.dev)
+        : entry;
+    };
+    if (slot !== undefined && slot.kind !== "swap") {
+      return yield* atBoundary(proof, (held, root) => observeSlot(held, root, slot));
+    }
+    if (!("rootKind" in proof)) return yield* new SkillMutationTreeError({ reason: "conflict" });
+    return yield* atRoot(proof, (held, _root, parent) => {
+      if (slot !== undefined) return observeSlot(held, parent, slot);
+      const entry = readTarget(held.native, parent, proof);
+      return entry.kind === "directory" ? readTree(held.native, parent, proof) : entry;
+    });
+  });
+
+  const publishCopy = Effect.fn("SkillMutationTree.publishCopy")(function* (
+    proof: ProvedTarget,
+    expected: Absent,
+    operationId: SkillOperationId,
+    plan: CopyPlan,
+  ) {
+    return yield* atRoot(proof, (held, root, parent) => {
+      const { native } = held;
+      const staging = slotName("stage", operationId);
+      const device = proof.boundary.identity.dev;
+      if (!sameEntry(readTarget(native, parent, proof), expected)) conflict();
+      const copy = prepareCopy(plan);
+      const mask = readCopyMask();
+      const stage = newDirectory(held, root, staging, device);
+      writeCopy(held, stage.fd, copy.root, device, mask);
+      const staged = observeSkillTree(native, root, staging, device, undefined, stage.identity);
+      if (
+        staged.descriptorDigest !== plan.descriptorDigest ||
+        staged.entries.length !== copy.count ||
+        (staged.entries[0]!.mode & ~0o2000) !== 0o700 ||
+        staged.entries
+          .slice(1)
+          .some(
+            (item) =>
+              (item.mode & ~0o2000) !==
+              ((item.kind === "directory" || (item.mode & 0o111) !== 0 ? 0o777 : 0o666) & ~mask),
+          )
+      )
+        conflict();
+      native.sync(root);
+      const finalMode = (staged.entries[0]!.mode & 0o2000) | (0o777 & ~mask);
+      const expectedTree = {
+        identity: staged.identity,
+        digest: digestSkillTreeEntries(staged.entries, finalMode),
+      };
+      native.chmod(stage.fd, finalMode);
+      native.sync(stage.fd);
+      const namedStage = native.statAt(root, staging);
+      if (
+        namedStage?.kind !== "directory" ||
+        !sameIdentity(namedStage, stage.identity) ||
+        namedStage.mode !== finalMode
+      )
+        conflict();
+      native.rename(root, staging, parent, proof.leaf, "exclusive");
+      native.sync(parent);
+      native.sync(root);
+      expectAbsent(native, root, staging);
+      return expectTree(observeSkillTree(native, parent, proof.leaf, device), expectedTree);
+    });
+  });
+
+  const quarantine = Effect.fn("SkillMutationTree.quarantine")(function* (
+    proof: ProvedTarget,
+    expected: TreePreimage,
+    operationId: SkillOperationId,
+  ) {
+    return yield* atRoot(proof, (held, root, parent) => {
+      const { native } = held;
+      const slot = slotName("quarantine", operationId);
+      const device = proof.boundary.identity.dev;
+      expectAbsent(native, root, slot);
+      expectTree(readTree(native, parent, proof, true), expected);
+      native.rename(parent, proof.leaf, root, slot, "exclusive");
+      held.changed = true;
+      native.sync(root);
+      native.sync(parent);
+      expectAbsent(native, parent, proof.leaf);
+      return expectTree(observeSkillTree(native, root, slot, device), expected);
+    });
+  });
+
+  const restore = Effect.fn("SkillMutationTree.restore")(function* (
+    proof: ProvedTarget,
+    expected: Absent,
+    operationId: SkillOperationId,
+    quarantined: TreePreimage,
+  ) {
+    return yield* atRoot(proof, (held, root, parent) => {
+      const { native } = held;
+      const slot = slotName("quarantine", operationId);
+      const device = proof.boundary.identity.dev;
+      if (!sameEntry(readTarget(native, parent, proof), expected)) conflict();
+      expectTree(observeSkillTree(native, root, slot, device, native.sync), quarantined);
+      native.rename(root, slot, parent, proof.leaf, "exclusive");
+      held.changed = true;
+      native.sync(parent);
+      native.sync(root);
+      expectAbsent(native, root, slot);
+      return expectTree(observeSkillTree(native, parent, proof.leaf, device), quarantined);
+    });
+  });
+
+  const discard = Effect.fn("SkillMutationTree.discard")(function* (
+    proof: ProvedTarget | ProvedSetupParents,
+    expected: TreePreimage,
+    operationId: SkillOperationId,
+  ) {
+    return yield* atBoundary(proof, (held, root) => {
+      const slot = slotName("quarantine", operationId);
+      try {
+        const tree = expectTree(
+          observeSkillTree(held.native, root, slot, proof.boundary.identity.dev),
+          expected,
+        );
+        return discardTree(held, root, slot, tree);
+      } catch (error) {
+        throw failure(error, true);
+      }
+    });
+  });
+
+  const listLeftovers = Effect.fn("SkillMutationTree.listLeftovers")(function* (
+    proof: ProvedTarget | ProvedSetupParents,
+  ) {
+    return yield* atRoot(proof, ({ native }, root, parent) => {
+      const slots: Slot[] = [];
+      function collect(fd: number, swap: boolean) {
+        for (const name of native.names(fd, { asciiOnly: true })) {
+          const [, kind, operationId] = slotNamePattern.exec(name) ?? [];
+          if (kind !== "stage" && kind !== "quarantine" && kind !== "swap") continue;
+          if ((kind === "swap") === swap && isOperationId(operationId)) {
+            slots.push({ kind, operationId });
+          }
+        }
+      }
+      collect(root, false);
+      if (parent !== root && proof.parents.at(-1) !== null) collect(parent, true);
+      return slots.toSorted((a, b) =>
+        slotName(a.kind, a.operationId).localeCompare(slotName(b.kind, b.operationId)),
+      );
+    });
+  });
+
+  return SkillMutationTree.of({
+    createSetupParent,
+    placeLink,
+    replaceLink,
+    removeLink,
+    observe,
+    publishCopy,
+    quarantine,
+    restore,
+    discard,
+    listLeftovers,
+  });
+});
+
+/** @public Consumed by S2-C when the operation handlers land. */
+export const layer = Layer.effect(SkillMutationTree, make);

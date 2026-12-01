@@ -278,6 +278,112 @@ const makeSkillInventoryHarness = (input: {
 };
 
 it.layer(NodeServices.layer)("SkillInventory", (it) => {
+  it.effect("exposes write evidence only for an exact live enriched snapshot reference", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-binding-" }),
+      );
+      const home = path.join(root, "home");
+      const { dir, file } = yield* writeSkillFile(
+        path.join(home, ".agents", "skills"),
+        "proof",
+        "proof",
+      );
+      const alternate = path.join(dir, "also-skill.md");
+      yield* fs.writeFileString(alternate, "second copy");
+      const target = { kind: "environment" } as const;
+      let environmentId = ENV_ID;
+
+      yield* Effect.gen(function* () {
+        const inventory = yield* SkillInventory.SkillInventory;
+        const session = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+        const page = yield* inventory.listInventory({ target }, session);
+        const row = page.rows[0]!;
+        const ref = {
+          snapshotId: page.snapshotId,
+          copyId: row.copyId,
+          aliasId: row.aliases[0]!.aliasId,
+        };
+        const binding = yield* SkillInventory.readSkillMutationBinding(session, ref);
+        assert.strictEqual(binding.canonicalPath, file);
+        assert.strictEqual(binding.lexicalPath, file);
+        assert.strictEqual(binding.ancestry.length, 64);
+
+        for (const [context, candidate, reason] of [
+          [{ ...session, sessionId: SESSION_B }, ref, "snapshot-mismatch"],
+          [session, { ...ref, snapshotId: "0".repeat(32) }, "snapshot-expired"],
+          [session, { ...ref, copyId: "0".repeat(32) }, "missing-evidence"],
+          [session, { ...ref, aliasId: "0".repeat(32) }, "missing-evidence"],
+        ] as const) {
+          const refusal = yield* Effect.flip(
+            SkillInventory.readSkillMutationBinding(context, candidate),
+          );
+          assert.strictEqual(refusal.reason, reason);
+        }
+
+        environmentId = OTHER_ENV_ID;
+        const elsewhere = yield* Effect.result(
+          SkillInventory.readSkillMutationBinding(session, ref),
+        );
+        assert.strictEqual(
+          elsewhere._tag === "Failure" ? elsewhere.failure.reason : "accepted",
+          "snapshot-mismatch",
+        );
+        environmentId = ENV_ID;
+
+        const narrow = yield* inventory.listInventory(
+          { target },
+          { ...session, scopes: NARROW_SCOPES },
+        );
+        assert.strictEqual(
+          (yield* Effect.flip(
+            SkillInventory.readSkillMutationBinding(session, {
+              ...ref,
+              snapshotId: narrow.snapshotId,
+            }),
+          )).reason,
+          "lexical-evidence",
+        );
+        yield* TestClock.adjust(Duration.millis(SkillInventory.SKILL_INVENTORY_CACHE_TTL_MS));
+        assert.strictEqual(
+          (yield* Effect.flip(SkillInventory.readSkillMutationBinding(session, ref))).reason,
+          "snapshot-expired",
+        );
+      }).pipe(
+        Effect.provide(
+          makeSkillInventoryHarness({ root, home, path, environmentId: () => environmentId }),
+        ),
+      );
+
+      const alternateProvider = makeProvider({
+        instanceId: "codex",
+        driver: "codex",
+        skills: [{ name: "also-skill", path: alternate, enabled: true, scope: "user" }],
+      });
+      yield* Effect.gen(function* () {
+        const inventory = yield* SkillInventory.SkillInventory;
+        const session = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+        const { snapshotId, rows } = yield* inventory.listInventory({ target }, session);
+        assert.lengthOf(rows, 2);
+        const row = rows.find((row) => row.name === "proof")!;
+        const failure = yield* Effect.flip(
+          SkillInventory.readSkillMutationBinding(session, {
+            snapshotId,
+            copyId: row.copyId,
+            aliasId: row.aliases[0]!.aliasId,
+          }),
+        );
+        assert.strictEqual(failure.reason, "ambiguous-copy");
+      }).pipe(
+        Effect.provide(
+          makeSkillInventoryHarness({ root, home, path, providers: () => [alternateProvider] }),
+        ),
+      );
+    }),
+  );
+
   it.effect(
     "enforces scope gates and runs narrow orchestration:read with zero filesystem I/O and zero probes",
     () =>
@@ -770,6 +876,17 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             SkillInventory.SKILL_INVENTORY_MAX_OBSERVATIONS_PER_ROW,
           );
           assert.isTrue(sharedRow!.observationsTruncated);
+          const bindingRefusal = yield* Effect.flip(
+            SkillInventory.readSkillMutationBinding(
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+              {
+                snapshotId: first.snapshotId,
+                copyId: sharedRow!.copyId,
+                aliasId: sharedRow!.aliases[0]!.aliasId,
+              },
+            ),
+          );
+          assert.strictEqual(bindingRefusal.reason, "truncated-evidence");
         }).pipe(Effect.provide(layer));
 
         // Directory exceeding 4,096 entries discards its pending candidates and sets partial-truncated.
@@ -1565,6 +1682,17 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
             ),
           );
           assert.isDefined(deployProjectRow);
+          const fallbackRefusal = yield* Effect.flip(
+            SkillInventory.readSkillMutationBinding(
+              { sessionId: SESSION_A, scopes: FULL_SCOPES },
+              {
+                snapshotId: missingPage.snapshotId,
+                copyId: deployProjectRow!.copyId,
+                aliasId: deployProjectRow!.aliases[0]!.aliasId,
+              },
+            ),
+          );
+          assert.strictEqual(fallbackRefusal.reason, "checkout-fallback");
           const missingRead = yield* service.readFile(
             {
               target: { kind: "thread", threadId: missingThreadId },

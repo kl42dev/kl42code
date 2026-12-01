@@ -60,6 +60,7 @@ interface ComposerPrimaryActionsProps {
   pendingAction: PendingActionState | null;
   deliveryState?: ComposerDeliveryState;
   canInterrupt: boolean;
+  modelHandlesStop?: boolean;
   stopPhase: StopPhase;
   approvalSubmitLabel?: string | null;
   alternateShortcutLabel?: string | null;
@@ -263,6 +264,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   pendingAction,
   deliveryState,
   canInterrupt,
+  modelHandlesStop = false,
   stopPhase,
   approvalSubmitLabel = null,
   alternateShortcutLabel = null,
@@ -302,13 +304,14 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     primaryAction;
   const isSendDisabled = !canOperateThread || sendDisabledReason !== null;
   const stageBackdropVariant = useSidebarStageBackdropVariant(environmentIdentificationMode);
-  const showStopButton = canInterrupt || stopPhase === "pending" || stopPhase === "timedOut";
+  const showStopButton =
+    canInterrupt || modelHandlesStop || stopPhase === "pending" || stopPhase === "timedOut";
 
   const renderStopGenerationButton = (insidePendingAction: boolean) => (
     <StopGenerationButton
       key="interrupt"
       stopPhase={stopPhase}
-      canOperateThread={canOperateThread}
+      canOperateThread={canOperateThread || modelHandlesStop}
       insidePendingAction={insidePendingAction}
       preserveComposerFocusOnPointerDown={preserveComposerFocusOnPointerDown}
       onInterrupt={onInterrupt}

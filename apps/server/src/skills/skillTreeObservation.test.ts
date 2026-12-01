@@ -1,0 +1,184 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Create a disposable FIFO fixture.
+import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Byte-exact fixture names and sparse file sizes.
+import * as NodeFS from "node:fs";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+
+import { sha256Digest } from "../library/libraryRevision.ts";
+import { SKILL_MATERIALIZATION_LIMITS as limits } from "../library/librarySkillMaterializationPlan.ts";
+import { openSkillTreeNative } from "./skillTreeNative.ts";
+import { observeSkillTree } from "./skillTreeObservation.ts";
+
+it.effect("records exact files and refuses symlinks inside a skill", () =>
+  Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    const architecture = yield* HostProcess.Architecture;
+    if (platform !== "darwin" && platform !== "linux") return;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const skill = path.join(root, "skill");
+    yield* fs.makeDirectory(skill);
+    yield* fs.writeFileString(path.join(skill, "SKILL.md"), "skill", { mode: 0o600 });
+    yield* fs.makeDirectory(path.join(skill, "empty"));
+    using library = openSkillTreeNative(platform, architecture);
+    const native = library.native;
+    const parent = native.openRoot(root);
+    try {
+      const observed = observeSkillTree(native, parent, "skill", native.stat(parent).dev);
+      expect(observed.entries.map(({ path, kind }) => [path, kind])).toEqual([
+        ["", "directory"],
+        ["SKILL.md", "file"],
+        ["empty", "directory"],
+      ]);
+      expect(observed.descriptorDigest).toBe(
+        sha256Digest(JSON.stringify([["SKILL.md", sha256Digest("skill"), 5, false]])),
+      );
+      expect(observed.entries[1]).toMatchObject({
+        mode: 0o600,
+        size: 5n,
+        sha256: sha256Digest("skill"),
+        nlink: 1,
+      });
+      NodeFS.chmodSync(path.join(skill, "SKILL.md"), 0o640);
+      const permissions = observeSkillTree(native, parent, "skill", native.stat(parent).dev);
+      expect(permissions.digest).not.toBe(observed.digest);
+      expect(permissions.descriptorDigest).toBe(observed.descriptorDigest);
+      yield* fs.symlink("missing", path.join(skill, "link"));
+      expect(() => observeSkillTree(native, parent, "skill", native.stat(parent).dev)).toThrow(
+        expect.objectContaining({ reason: "unsupported-entry" }),
+      );
+    } finally {
+      native.close(parent);
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["hardlink", "fifo", "repository", "cross-device", "invalid-utf8"] as const)(
+  "refuses %s without reading another file",
+  (kind) =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      if (platform !== "darwin" && platform !== "linux") return;
+      if (kind === "invalid-utf8" && platform !== "linux") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const skill = path.join(root, "skill");
+      yield* fs.makeDirectory(skill);
+      const original = path.join(root, "original");
+      yield* fs.writeFileString(original, "original");
+      const invalidPath = Buffer.concat([Buffer.from(`${skill}/`), Buffer.from([0xff])]);
+      switch (kind) {
+        case "hardlink":
+          NodeFS.linkSync(original, path.join(skill, "hardlink"));
+          break;
+        case "fifo":
+          NodeChildProcess.execFileSync("mkfifo", [path.join(skill, "fifo")]);
+          break;
+        case "repository":
+          yield* fs.writeFileString(path.join(skill, ".git"), "gitdir: fixture");
+          break;
+        case "invalid-utf8":
+          NodeFS.writeFileSync(invalidPath, "invalid");
+          break;
+        case "cross-device":
+          break;
+      }
+      using library = openSkillTreeNative(platform, architecture);
+      const native = library.native;
+      const parent = native.openRoot(root);
+      try {
+        const actualDevice = native.stat(parent).dev;
+        const expectedDevice = kind === "cross-device" ? actualDevice + 1n : actualDevice;
+        expect(() => observeSkillTree(native, parent, "skill", expectedDevice)).toThrow(
+          expect.objectContaining({
+            reason:
+              kind === "cross-device"
+                ? "cross-device"
+                : kind === "invalid-utf8"
+                  ? "invalid-name"
+                  : "unsupported-entry",
+          }),
+        );
+        expect(yield* fs.readFileString(original)).toBe("original");
+      } finally {
+        native.close(parent);
+        if (kind === "invalid-utf8") NodeFS.unlinkSync(invalidPath);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["depth", "count", "entries", "single-file-bytes", "total-bytes"] as const)(
+  "admits the exact %s limit and refuses the next entry or byte",
+  (bound) =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      if (platform !== "darwin" && platform !== "linux") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const skill = path.join(root, "skill");
+      yield* fs.makeDirectory(skill);
+      const file = (name: string, length: number) => {
+        const pathname = path.join(skill, name);
+        NodeFS.writeFileSync(pathname, "");
+        NodeFS.truncateSync(pathname, length);
+      };
+      let exceed: () => void;
+      switch (bound) {
+        case "depth": {
+          const deepest = path.join(skill, ...Array.from({ length: limits.maxDepth }, () => "dir"));
+          NodeFS.mkdirSync(deepest, { recursive: true });
+          NodeFS.writeFileSync(path.join(deepest, "file"), "deep");
+          exceed = () => {
+            NodeFS.mkdirSync(path.join(deepest, "extra"));
+          };
+          break;
+        }
+        case "count":
+          for (let index = 0; index < limits.maxFiles; index++) file(String(index), 0);
+          exceed = () => file("extra", 0);
+          break;
+        case "entries":
+          for (let index = 0; index < limits.maxFiles * (limits.maxDepth + 1); index++) {
+            NodeFS.mkdirSync(path.join(skill, String(index)));
+          }
+          exceed = () => {
+            NodeFS.mkdirSync(path.join(skill, "extra"));
+          };
+          break;
+        case "single-file-bytes":
+          file("big", limits.maxFileBytes);
+          exceed = () => NodeFS.truncateSync(path.join(skill, "big"), limits.maxFileBytes + 1);
+          break;
+        case "total-bytes":
+          for (let index = 0; index < limits.maxTotalBytes / limits.maxFileBytes; index++) {
+            file(String(index), limits.maxFileBytes);
+          }
+          exceed = () => file("extra", 1);
+          break;
+      }
+      using library = openSkillTreeNative(platform, architecture);
+      const native = library.native;
+      const parent = native.openRoot(root);
+      try {
+        const device = native.stat(parent).dev;
+        const before = observeSkillTree(native, parent, "skill", device);
+        expect(before.entries.length).toBeGreaterThan(1);
+        exceed();
+        expect(() => observeSkillTree(native, parent, "skill", device)).toThrow(
+          expect.objectContaining({ reason: "limit" }),
+        );
+      } finally {
+        native.close(parent);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

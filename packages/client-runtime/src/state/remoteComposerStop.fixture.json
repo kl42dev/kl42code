@@ -327,6 +327,30 @@
     "notice": "local_work",
     "canDismiss": true
   },
+  "local_work_follow_up_pending": {
+    "action": {
+      "kind": "ordinary",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "pending",
+    "feedback": {
+      "headline": "unverified",
+      "entries": [
+        {
+          "state": "unverified",
+          "reason": "local_work",
+          "destinationLabel": null,
+          "reverseAction": {
+            "kind": "none"
+          }
+        }
+      ]
+    },
+    "notice": "local_work",
+    "canDismiss": true
+  },
   "unverified": {
     "action": {
       "kind": "guarded_remote",
@@ -542,6 +566,21 @@
     },
     "handlesPress": true,
     "phase": "settled",
+    "feedback": {
+      "headline": "unverified",
+      "entries": []
+    },
+    "notice": "unsupported",
+    "canDismiss": true
+  },
+  "unsupported_follow_up_pending": {
+    "action": {
+      "kind": "ordinary",
+      "enabled": true,
+      "label": "stop_thread"
+    },
+    "handlesPress": true,
+    "phase": "pending",
     "feedback": {
       "headline": "unverified",
       "entries": []
