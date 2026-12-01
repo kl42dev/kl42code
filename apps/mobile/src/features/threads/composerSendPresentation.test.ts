@@ -8,6 +8,7 @@ import {
 import {
   resolveComposerSendPresentation,
   resolveComposerStopAccessibilityLabel,
+  resolveComposerStopControlState,
   resolveMobileComposerActions,
 } from "./composerSendPresentation";
 
@@ -196,6 +197,64 @@ describe("resolveMobileComposerActions", () => {
       showStopBesideSend: false,
     });
   });
+
+  it("keeps a model-owned Stop beside Send when drafting or editing a queued message, without altering gate-off draft behaviour", () => {
+    const withDraft = resolveMobileComposerActions({
+      hasContent: true,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      guardedStopHandlesPress: true,
+    });
+    expect(withDraft).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: true,
+    });
+
+    const withQueuedEdit = resolveMobileComposerActions({
+      hasContent: false,
+      canStopThread: true,
+      isEditingQueuedMessage: true,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      guardedStopHandlesPress: true,
+    });
+    expect(withQueuedEdit).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: true,
+    });
+
+    const emptyGuarded = resolveMobileComposerActions({
+      hasContent: false,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      guardedStopHandlesPress: true,
+    });
+    expect(emptyGuarded).toMatchObject({
+      showStopAction: true,
+      showStopBesideSend: false,
+    });
+
+    const gateOffDraft = resolveMobileComposerActions({
+      hasContent: true,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      guardedStopHandlesPress: false,
+    });
+    expect(gateOffDraft).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: false,
+    });
+  });
 });
 
 describe("resolveComposerStopAccessibilityLabel", () => {
@@ -227,5 +286,55 @@ describe("resolveComposerStopAccessibilityLabel", () => {
         supportsThreadStop: false,
       }),
     ).toBe("Stop agent");
+  });
+});
+
+describe("resolveComposerStopControlState", () => {
+  it("disables model-owned composer Stop with a pending hint while pending and leaves legacy behavior untouched", () => {
+    // Model-owned pending disables the control and exposes "Stopping..." to accessibility.
+    expect(
+      resolveComposerStopControlState({
+        canOperateThread: true,
+        guardedStopHandlesPress: true,
+        stopPending: true,
+      }),
+    ).toEqual({
+      disabled: true,
+      accessibilityHint: "Stopping...",
+    });
+
+    // Model-owned idle/settled is enabled (even for Team Host trusted operator without legacy operate scope).
+    expect(
+      resolveComposerStopControlState({
+        canOperateThread: false,
+        guardedStopHandlesPress: true,
+        stopPending: false,
+      }),
+    ).toEqual({
+      disabled: false,
+      accessibilityHint: undefined,
+    });
+
+    // Legacy (handlesPress false) stays byte-identical: only !canOperateThread disables it and no hint is added.
+    expect(
+      resolveComposerStopControlState({
+        canOperateThread: true,
+        guardedStopHandlesPress: false,
+        stopPending: true,
+      }),
+    ).toEqual({
+      disabled: false,
+      accessibilityHint: undefined,
+    });
+    expect(
+      resolveComposerStopControlState({
+        canOperateThread: false,
+        guardedStopHandlesPress: false,
+        stopPending: false,
+      }),
+    ).toEqual({
+      disabled: true,
+      accessibilityHint: undefined,
+    });
   });
 });

@@ -39,6 +39,7 @@ import {
 } from "@t3tools/client-runtime/state/pending-user-input";
 import type { PendingUserInput } from "../../lib/threadActivity";
 import { useOpenLoopbackLink } from "../browser/useOpenLoopbackLink";
+import { resolveComposerStopControlState } from "./composerSendPresentation";
 
 export interface PendingUserInputCardProps {
   readonly environmentId: EnvironmentId;
@@ -50,6 +51,8 @@ export interface PendingUserInputCardProps {
   readonly collapsed: boolean;
   readonly onToggleCollapsed: () => void;
   readonly onStopThread?: () => void;
+  readonly guardedStopHandlesPress?: boolean;
+  readonly stopPending?: boolean;
   readonly cardProgress: SharedValue<number>;
   readonly cardCoverage: SharedValue<number>;
   readonly onLayout?: (event: LayoutChangeEvent) => void;
@@ -181,13 +184,22 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
   }));
   const overlayHeightStyle = useAnimatedStyle(() => ({ height: maxHeight.value }));
 
+  const stopControl = resolveComposerStopControlState(
+    {
+      canOperateThread: props.canOperateThread,
+      guardedStopHandlesPress: props.guardedStopHandlesPress === true,
+      stopPending: props.stopPending === true,
+    },
+    resolveMessage,
+  );
   const stopButton = props.onStopThread ? (
     <ControlPill
       accessibilityLabel={gt("Stop", { $context: "verb, stops the thread" })}
+      accessibilityHint={stopControl.accessibilityHint}
       icon="stop.fill"
       variant="danger"
       className="h-9 w-9"
-      disabled={!props.canOperateThread}
+      disabled={stopControl.disabled}
       onPress={props.onStopThread}
     />
   ) : null;

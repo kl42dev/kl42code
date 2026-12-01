@@ -1,3 +1,5 @@
+import type { ComposerStopSnapshot } from "@t3tools/client-runtime/state/remote-composer-stop";
+import presentationFixture from "@t3tools/client-runtime/state/remote-composer-stop.fixture.json";
 import {
   initialThreadTasksState,
   reduceThreadTasksFixture,
@@ -15,9 +17,11 @@ import {
   type ServerConfig,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { AsyncResult } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import type { MobileComposerStopPressResult } from "../../state/remoteComposerStop";
 
 const { Slot, mocks } = vi.hoisted(() => ({
   Slot: ({ children }: { children?: ReactNode }) => children,
@@ -38,12 +42,15 @@ const { Slot, mocks } = vi.hoisted(() => ({
     canForceStopLegacy: true,
     forceStopLegacy: vi.fn(),
     interruptTurn: vi.fn(),
+    visitThread: vi.fn(),
     capturedStatusLines: [] as Array<{
       readonly key: string;
       readonly label: string;
       readonly onOpen?: () => void;
       readonly action: {
         readonly label: string;
+        readonly accessibilityLabel?: string;
+        readonly accessibilityHint?: string | undefined;
         readonly disabled: boolean;
         readonly onPress: () => void;
       };
@@ -63,8 +70,11 @@ const { Slot, mocks } = vi.hoisted(() => ({
     } | null,
     capturedComposer: null as {
       readonly canStopThread: boolean;
+      readonly guardedStopHandlesPress?: boolean;
+      readonly stopPending?: boolean;
       readonly cancellingWorktreeSetup?: boolean;
     } | null,
+    capturedStopFeedback: null as ComposerStopSnapshot | null,
   },
 }));
 
@@ -196,6 +206,7 @@ vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: (cmd: { key?: string }) => {
     if (cmd.key === "forceStopLegacy") return mocks.forceStopLegacy;
     if (cmd.key === "interruptTurn") return mocks.interruptTurn;
+    if (cmd.key === "visit") return mocks.visitThread;
     return vi.fn(async () => ({ _tag: "Success" }));
   },
 }));
@@ -260,10 +271,14 @@ vi.mock("./ThreadComposer", () => ({
   COMPOSER_COLLAPSED_CHROME: 64,
   ThreadComposer: (props: {
     readonly canStopThread: boolean;
+    readonly guardedStopHandlesPress?: boolean;
+    readonly stopPending?: boolean;
     readonly cancellingWorktreeSetup?: boolean;
   }) => {
     mocks.capturedComposer = {
       canStopThread: props.canStopThread,
+      guardedStopHandlesPress: props.guardedStopHandlesPress,
+      stopPending: props.stopPending,
       cancellingWorktreeSetup: props.cancellingWorktreeSetup,
     };
     return null;
@@ -306,6 +321,12 @@ vi.mock("./ComposerErrorNotice", () => ({ ComposerErrorNotice: () => null }));
 vi.mock("./ManagedRuntimeModeNotice", () => ({ ManagedRuntimeModeNotice: () => null }));
 vi.mock("./FreshSessionNotice", () => ({ FreshSessionNotice: () => null }));
 vi.mock("./ComposerFeedback", () => ({ ComposerFeedback: () => null }));
+vi.mock("./ThreadComposerStopFeedback", () => ({
+  ThreadComposerStopFeedback: (props: { readonly snapshot: ComposerStopSnapshot }) => {
+    mocks.capturedStopFeedback = props.snapshot;
+    return <div data-testid="stop-feedback-card" />;
+  },
+}));
 vi.mock("./ComposerUsageLimits", () => ({ ComposerUsageLimits: () => null }));
 vi.mock("./ThreadCreationFailedCard", () => ({ ThreadCreationFailedCard: () => null }));
 vi.mock("./ComposerQueuedEdit", () => ({ ComposerQueuedEditBanner: () => null }));
@@ -522,8 +543,10 @@ beforeEach(() => {
   mocks.canForceStopLegacy = true;
   mocks.forceStopLegacy.mockReset();
   mocks.interruptTurn.mockReset();
+  mocks.visitThread.mockReset();
   mocks.capturedStatusLines = [];
   mocks.capturedFloatingStatus = null;
+  mocks.capturedStopFeedback = null;
 });
 
 afterEach(() => {
@@ -800,5 +823,206 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
     expect(mocks.capturedComposer?.cancellingWorktreeSetup).toBe(true);
     const bgLine = mocks.capturedStatusLines.find((entry) => entry.key === "background")!;
     expect(bgLine.action.label).toBe("Stop thread");
+  });
+
+  it("exposes the pending reason in accessibilityHint while model-owned background Stop is pending without changing gate-off labels", () => {
+    act(() =>
+      root.render(
+        <ThreadDetailScreen
+          {...makeProps({
+            pendingBackgroundTasks: [
+              { taskId: "remote-1", kind: "subagent", description: "Remote task" },
+            ],
+          })}
+          composerStop={{
+            snapshot: {
+              action: { kind: "guarded_remote", enabled: true, label: "stop_thread" },
+              handlesPress: true,
+              phase: "pending",
+              feedback: { headline: "pending", entries: [] },
+              notice: null,
+              canDismiss: true,
+            },
+            press: async () => ({ kind: "guarded" }),
+            dismiss: () => {},
+          }}
+        />,
+      ),
+    );
+    const pendingLine = mocks.capturedStatusLines.find((entry) => entry.key === "background")!;
+    expect(pendingLine.action.disabled).toBe(true);
+    expect(pendingLine.action.label).toBe("Stopping...");
+    expect(pendingLine.action.accessibilityLabel).toBe("Stop thread");
+    expect(pendingLine.action.accessibilityHint).toBe("Stopping...");
+
+    // Gate off: existing label, accessibilityLabel, and omitted hint stay unchanged.
+    act(() =>
+      root.render(
+        <ThreadDetailScreen
+          {...makeProps({
+            pendingBackgroundTasks: [{ taskId: "bg-1", kind: "command", description: "vitest" }],
+          })}
+        />,
+      ),
+    );
+    const gateOffLine = mocks.capturedStatusLines.find((entry) => entry.key === "background")!;
+    expect(gateOffLine.action.disabled).toBe(false);
+    expect(gateOffLine.action.label).toBe("Stop thread");
+    expect(gateOffLine.action.accessibilityLabel).toBe("Stop thread");
+    expect(gateOffLine.action.accessibilityHint).toBeUndefined();
+  });
+
+  it("derives composer stopPending solely from snapshot.phase while handlesPress is true, and keeps legacy stopPending when handlesPress is false", () => {
+    // Model-owned settled snapshot must NOT inherit a stale legacy stopPending=true.
+    act(() =>
+      root.render(
+        <ThreadDetailScreen
+          {...makeProps()}
+          stopPending
+          composerStop={{
+            snapshot: {
+              action: { kind: "guarded_remote", enabled: true, label: "stop_thread" },
+              handlesPress: true,
+              phase: "settled",
+              feedback: { headline: "unverified", entries: [] },
+              notice: null,
+              canDismiss: true,
+            },
+            press: async () => ({ kind: "guarded" }),
+            dismiss: () => {},
+          }}
+        />,
+      ),
+    );
+    expect(mocks.capturedComposer).toMatchObject({
+      canStopThread: true,
+      guardedStopHandlesPress: true,
+      stopPending: false,
+    });
+
+    // Model-owned pending snapshot drives stopPending=true even when legacy stopPending is false.
+    act(() =>
+      root.render(
+        <ThreadDetailScreen
+          {...makeProps()}
+          stopPending={false}
+          composerStop={{
+            snapshot: {
+              action: { kind: "ordinary", enabled: true, label: "stop_thread" },
+              handlesPress: true,
+              phase: "pending",
+              feedback: null,
+              notice: null,
+              canDismiss: false,
+            },
+            press: async () => ({ kind: "ignored", reason: "in_flight" }),
+            dismiss: () => {},
+          }}
+        />,
+      ),
+    );
+    expect(mocks.capturedComposer).toMatchObject({
+      canStopThread: true,
+      guardedStopHandlesPress: true,
+      stopPending: true,
+    });
+
+    // Gate off (handlesPress false): legacy stopPending controls ThreadComposer unchanged.
+    act(() => root.render(<ThreadDetailScreen {...makeProps()} stopPending />));
+    expect(mocks.capturedComposer).toMatchObject({
+      canStopThread: false,
+      guardedStopHandlesPress: false,
+      stopPending: true,
+    });
+  });
+
+  it("retains a newer Dismiss request when an older model-owned background Stop succeeds", async () => {
+    const followup = Promise.withResolvers<MobileComposerStopPressResult>();
+    const visit = Promise.withResolvers<{ readonly _tag: "Success" }>();
+    mocks.visitThread.mockReturnValue(visit.promise);
+    const localWorkSnapshot = presentationFixture.local_work as ComposerStopSnapshot;
+    const followUpPendingSnapshot =
+      presentationFixture.local_work_follow_up_pending as ComposerStopSnapshot;
+    const clearedSnapshot = presentationFixture.cleared as ComposerStopSnapshot;
+    const renderView = (taskId: string, snapshot = localWorkSnapshot) => {
+      const props = makeProps({
+        pendingBackgroundTasks: [{ taskId, kind: "subagent", description: taskId }],
+      });
+      root.render(
+        <ThreadDetailScreen
+          {...props}
+          selectedThread={{
+            ...props.selectedThread,
+            snoozedUntil: "2000-01-01T00:00:00.000Z",
+          }}
+          composerStop={{
+            snapshot,
+            press: () => followup.promise,
+            dismiss: () => {},
+          }}
+        />,
+      );
+    };
+    const statusAction = (key: "background" | "lifecycle") =>
+      mocks.capturedStatusLines.find((line) => line.key === key)!.action;
+
+    try {
+      act(() => renderView("old-remote-task"));
+      act(() => statusAction("background").onPress());
+      mocks.capturedStopFeedback = null;
+      act(() => renderView("old-remote-task", followUpPendingSnapshot));
+      expect(statusAction("background").disabled).toBe(true);
+      expect(statusAction("lifecycle").disabled).toBe(false);
+      expect(statusAction("lifecycle").accessibilityLabel).toBe("Dismiss");
+      expect(container.querySelector('[data-testid="stop-feedback-card"]')).not.toBeNull();
+      expect(mocks.capturedStopFeedback).toMatchObject({
+        phase: "pending",
+        handlesPress: true,
+        notice: "local_work",
+        canDismiss: true,
+        feedback: {
+          headline: "unverified",
+          entries: [expect.objectContaining({ state: "unverified", reason: "local_work" })],
+        },
+      });
+
+      // Dismiss takes the legacy status slot while the model-owned background follow-up is still held.
+      mocks.capturedStopFeedback = null;
+      act(() => statusAction("lifecycle").onPress());
+      expect(mocks.visitThread).toHaveBeenCalledTimes(1);
+      expect(statusAction("lifecycle").disabled).toBe(true);
+      expect(container.querySelector('[data-testid="stop-feedback-card"]')).not.toBeNull();
+      expect(mocks.capturedStopFeedback).toMatchObject({
+        phase: "pending",
+        handlesPress: true,
+        notice: "local_work",
+        canDismiss: true,
+        feedback: {
+          headline: "unverified",
+          entries: [expect.objectContaining({ state: "unverified", reason: "local_work" })],
+        },
+      });
+
+      // Background tasks change and the older model-owned Stop resolves with a legacy success.
+      await act(async () => {
+        renderView("different-remote-task", clearedSnapshot);
+        followup.resolve({ kind: "legacy", result: AsyncResult.success({ sequence: 1 }) });
+      });
+      expect(container.querySelector('[data-testid="stop-feedback-card"]')).toBeNull();
+
+      // The newer in-flight Dismiss request must still hold the slot (disabled=true) so no duplicate visit runs.
+      const stillPending = statusAction("lifecycle").disabled;
+      if (!stillPending) act(() => statusAction("lifecycle").onPress());
+      expect({ stillPending, commands: mocks.visitThread.mock.calls.length }).toEqual({
+        stillPending: true,
+        commands: 1,
+      });
+
+      // Completing the visit releases its own slot via the existing identity check.
+      await act(async () => visit.resolve({ _tag: "Success" }));
+      expect(statusAction("lifecycle").disabled).toBe(false);
+    } finally {
+      await act(async () => visit.resolve({ _tag: "Success" }));
+    }
   });
 });

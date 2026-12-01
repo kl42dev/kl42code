@@ -9,13 +9,23 @@ import { useOpenLinkedThread, useOpenLinkedThreadRead } from "./useOpenLinkedThr
  * Opens a thread that a link or chip in `viaEnvironmentId` points at: in place when this app is
  * connected to its environment, else read-only through `viaEnvironmentId`'s link to it.
  */
-export function useOpenThreadLink(viaEnvironmentId: EnvironmentId | null) {
+export function useOpenThreadLink(
+  viaEnvironmentId: EnvironmentId | null,
+  options?: { readonly readPeerNames?: boolean },
+) {
   const openThread = useOpenLinkedThread();
   const openLinkedRead = useOpenLinkedThreadRead();
-  const linkedEnvironments = useLinkedEnvironments(viaEnvironmentId);
+  const linkedEnvironments = useLinkedEnvironments(
+    options?.readPeerNames === false ? null : viaEnvironmentId,
+  );
   const { presentationById } = useEnvironments();
-  return (thread: ScopedThreadRef, title: string | null = null) => {
-    const label = linkedEnvironments.get(thread.environmentId);
+  return (
+    thread: ScopedThreadRef,
+    title: string | null = null,
+    destinationLabel: string | null = null,
+  ) => {
+    const frameLabel = destinationLabel?.trim() ?? "";
+    const label = frameLabel.length > 0 ? frameLabel : linkedEnvironments.get(thread.environmentId);
     const own = presentationById.get(thread.environmentId);
     if (
       viaEnvironmentId !== null &&
