@@ -2050,6 +2050,67 @@ describe("Skills published surface", () => {
     h.adapter.setLocalPackageFilter(packageId);
     expect(h.adapter.getSnapshot().localPackageFilter).toBeNull();
   });
+
+  it("publishes one exact-filter affordance for overflow, Apply, and Clear", async () => {
+    let overflow = false;
+    using h = setup({
+      replies: {
+        listLibrarySkillSummaries: () =>
+          Effect.succeed({
+            status: overflow ? "index-too-large" : "ready",
+            items: [],
+            nextCursor: null,
+          }),
+      },
+    });
+    h.adapter.setVisible(true);
+    await h.when(({ sourceProgress }) => sourceProgress.local?.reason === "ready");
+    const enabled = { enabled: true, reason: null };
+    expect(h.adapter.getSnapshot().controls.setLocalPackageFilter).toEqual(enabled);
+    expect(h.adapter.getSnapshot().localPackageFilterEdit).toBeNull();
+    overflow = true;
+    h.adapter.retry("local");
+    await h.when(({ sourceProgress }) => sourceProgress.local?.reason === "index-too-large");
+    expect(h.adapter.getSnapshot().localPackageFilterEdit).toEqual({
+      applied: null,
+      apply: enabled,
+      clear: null,
+    });
+
+    h.adapter.setLocalPackageFilter(packageId);
+    expect(h.adapter.getSnapshot().localPackageFilterEdit).toEqual({
+      applied: packageId,
+      apply: enabled,
+      clear: enabled,
+    });
+    expect(
+      h.counts.findLast(({ name }) => name === "listLibrarySkillSummaries")?.request.input,
+    ).toMatchObject({
+      packageId,
+    });
+    h.adapter.setSuspended(true);
+    const suspended = { enabled: false, reason: "suspended" };
+    expect(h.adapter.getSnapshot().localPackageFilterEdit).toEqual({
+      applied: packageId,
+      apply: suspended,
+      clear: suspended,
+    });
+    h.adapter.setSuspended(false);
+
+    overflow = false;
+    h.adapter.setLocalPackageFilter(null);
+    await h.when(({ sourceProgress }) => sourceProgress.local?.reason === "ready");
+    expect(h.adapter.getSnapshot().localPackageFilterEdit).toBeNull();
+    expect(
+      h.counts.findLast(({ name }) => name === "listLibrarySkillSummaries")?.request.input,
+    ).not.toHaveProperty("packageId");
+    h.adapter.setTab("library");
+    expect(h.adapter.getSnapshot().localPackageFilterEdit).toEqual({
+      applied: null,
+      apply: enabled,
+      clear: null,
+    });
+  });
 });
 
 describe("WP5 Point 5: Cost and snapshot identity at 1,000 rows + 4 Connect spaces (counts & Object.is only)", () => {

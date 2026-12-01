@@ -424,6 +424,12 @@ export interface SkillsTabOption {
   readonly select: SkillsCapability;
 }
 
+export interface SkillsLocalPackageFilterEdit {
+  readonly applied: LibraryPackageId | null;
+  readonly apply: SkillsCapability;
+  readonly clear: SkillsCapability | null;
+}
+
 export type SkillsControlName =
   | "changeContext"
   | "show"
@@ -517,6 +523,7 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
   readonly query: string;
   readonly window: number;
   readonly localPackageFilter: LibraryPackageId | null;
+  readonly localPackageFilterEdit: SkillsLocalPackageFilterEdit | null;
   readonly teamScopes: readonly ConnectRegistryScope[];
   readonly teams: readonly (Pick<
     ConnectSkillsSpace,

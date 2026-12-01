@@ -3377,6 +3377,13 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
         sourceProgress.inventory?.reason === coverageReason &&
         sourceProgress.local?.reason === localStatus,
     );
+    if (localStatus === "index-too-large") {
+      save("exactPackageFilterOffered", progress.adapter);
+      progress.adapter.setLocalPackageFilter(packageId);
+      save("exactPackageFilterApplied", progress.adapter);
+      progress.adapter.setSuspended(true);
+      save("exactPackageFilterSuspended", progress.adapter);
+    }
   }
   for (const reason of [
     "target-unavailable",

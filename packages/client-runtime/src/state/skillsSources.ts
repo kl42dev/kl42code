@@ -39,7 +39,12 @@ import {
   type Lane,
   type Row,
 } from "./skillsSourceRows.ts";
-import { skillCapability, failure, type SkillsUnavailable } from "./skillsManagerTypes.ts";
+import {
+  skillCapability,
+  failure,
+  type SkillsLocalPackageFilterEdit,
+  type SkillsUnavailable,
+} from "./skillsManagerTypes.ts";
 
 export const invalidCursor = (tag: string) =>
   ["cursor-invalid", "cursor-expired", "snapshot-changed"].includes(tag);
@@ -672,6 +677,29 @@ export function createSkillsSources(
   const query = () => read().query.trim().toLowerCase();
   const rowReason = (ref: SkillsRowRef): SkillsUnavailable | null =>
     surfaceReason() ?? (ref.kind !== "connect" && lanes.get(ref.kind)?.stale ? "stale" : null);
+  function localFilterReason(): SkillsUnavailable | null {
+    const state = lanes.get("local")?.state;
+    return (
+      surfaceReason() ??
+      (state === "denied"
+        ? "denied"
+        : !read().launch.inventoryTarget
+          ? "needs-project"
+          : state === "unavailable"
+            ? "unsupported"
+            : null)
+    );
+  }
+  function localFilterEdit(): SkillsLocalPackageFilterEdit | null {
+    if (
+      filter === null &&
+      !active("local") &&
+      lanes.get("local")?.progress.reason !== "index-too-large"
+    )
+      return null;
+    const apply = skillCapability(localFilterReason());
+    return { applied: filter, apply, clear: filter === null ? null : apply };
+  }
   return {
     ...laneRows,
     exact,
@@ -687,19 +715,7 @@ export function createSkillsSources(
     more,
     reset,
     rowReason,
-    localFilterReason(): SkillsUnavailable | null {
-      const state = lanes.get("local")?.state;
-      return (
-        surfaceReason() ??
-        (state === "denied"
-          ? "denied"
-          : !read().launch.inventoryTarget
-            ? "needs-project"
-            : state === "unavailable"
-              ? "unsupported"
-              : null)
-      );
-    },
+    localFilterReason,
     openRowReason(ref: SkillsRowRef, localRead?: boolean): SkillsUnavailable | null {
       return (
         rowReason(ref) ??
@@ -915,6 +931,7 @@ export function createSkillsSources(
       return {
         window,
         localPackageFilter: filter,
+        localPackageFilterEdit: localFilterEdit(),
         teamScopes: teams,
         sources,
         sourceProgress: progress,

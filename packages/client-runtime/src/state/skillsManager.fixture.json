@@ -292,6 +292,7 @@
     },
     "window": 0,
     "localPackageFilter": null,
+    "localPackageFilterEdit": null,
     "teamScopes": [],
     "sources": [
       {
@@ -7137,6 +7138,17 @@
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]"
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/teamScopes", ["team:00000000-0000-4000-8000-000000000001"]],
       [
         "/sources",
@@ -7557,6 +7569,17 @@
       [
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]"
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "clear": null
+        }
       ],
       ["/teamScopes", ["team:00000000-0000-4000-8000-000000000001"]],
       [
@@ -9808,6 +9831,17 @@
           }
         ]
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/1/active", true],
       ["/sources/1/continuation/reason", "no-more"],
       ["/sources/2/status", "error"],
@@ -10159,6 +10193,17 @@
             }
           }
         ]
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
       ],
       ["/sources/1/active", true],
       ["/sources/1/continuation/reason", "no-more"],
@@ -10886,6 +10931,17 @@
       [
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]"
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
       ],
       ["/sources/1/active", true],
       ["/sources/1/continuation/reason", "no-more"],
@@ -12857,6 +12913,17 @@
           }
         ]
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/1/active", true],
       ["/sources/1/continuation/reason", "no-more"],
       ["/sources/2/status", "unavailable"],
@@ -14018,6 +14085,17 @@
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/0/id", "local"],
       ["/sources/0/label", "local"],
       ["/sources/1/id", "private"],
@@ -14558,6 +14636,17 @@
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
       ["/sources/1/active", true],
@@ -14783,6 +14872,17 @@
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
       ["/sources/1/active", true],
@@ -15006,6 +15106,17 @@
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
       ["/sources/1/active", true],
@@ -15222,6 +15333,17 @@
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
       ["/sources/1/active", true],
@@ -15329,6 +15451,17 @@
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
       ["/sources/1/active", true],
@@ -15430,6 +15563,17 @@
       [
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
       ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
@@ -15538,6 +15682,17 @@
       [
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
       ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
@@ -15740,6 +15895,17 @@
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
       ["/sources/1/active", true],
@@ -15925,6 +16091,17 @@
       [
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
       ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
@@ -16280,6 +16457,17 @@
       [
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "clear": null
+        }
       ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "suspended"],
@@ -18015,6 +18203,17 @@
           "reason": "signed-out"
         }
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/0/status", "partial"],
       ["/sources/1/status", "truncated"],
       ["/sources/2/status", "unavailable"],
@@ -18031,6 +18230,418 @@
       ["/sourceProgress/local/reason", "index-too-large"],
       ["/teamsStatus", "idle"],
       ["/teams", []]
+    ],
+    "exactPackageFilterOffered": [
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
+      ["/sources/0/status", "partial"],
+      ["/sources/1/status", "truncated"],
+      ["/sources/2/status", "unavailable"],
+      ["/sources/2/label", "private"],
+      [
+        "/sources/2/retry",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/sourceProgress/inventory/reason", "partial-pending"],
+      ["/sourceProgress/inventory/inventory/coverage", "partial-pending"],
+      ["/sourceProgress/local/reason", "index-too-large"],
+      ["/teamsStatus", "idle"],
+      ["/teams", []]
+    ],
+    "exactPackageFilterApplied": [
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/localPackageFilter", "review-kit"],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": "review-kit",
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": {
+            "enabled": true,
+            "reason": null
+          }
+        }
+      ],
+      ["/sources/0/status", "partial"],
+      ["/sources/1/id", "private"],
+      ["/sources/1/status", "unavailable"],
+      ["/sources/1/label", "private"],
+      [
+        "/sources/1/retry",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/sources/2/id", "local"],
+      ["/sources/2/status", "loading"],
+      ["/sources/2/label", "local"],
+      [
+        "/sources/2/retry",
+        {
+          "enabled": false,
+          "reason": "busy"
+        }
+      ],
+      ["/sourceProgress/inventory/reason", "partial-pending"],
+      ["/sourceProgress/inventory/inventory/coverage", "partial-pending"],
+      ["/sourceProgress/local/reason", null],
+      ["/teamsStatus", "idle"],
+      ["/teams", []]
+    ],
+    "exactPackageFilterSuspended": [
+      ["/visible", false],
+      ["/suspended", true],
+      [
+        "/controls",
+        {
+          "openLocalTools": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "openConnectTools": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "closePackageTools": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "closeDetail": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "openInstructions": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "openCheckout": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "openRegisteredCheckout": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "writeLock": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "saveFile": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "deleteFile": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "rereadFile": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "loadPackageHistory": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "retryDetail": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "confirmRelayReview": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "previewSelection": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "setPins": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "createSkill": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "changeContext": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "show": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "hide": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "suspend": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "refresh": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "revalidate": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "search": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "setTeams": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "retryTeams": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "setLocalPackageFilter": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "backToFirstResults": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "returnToGroup": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "dismissFileReceipt": {
+            "enabled": false,
+            "reason": "suspended"
+          }
+        }
+      ],
+      [
+        "/pinEditors/0/open",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/pinEditors/1/open",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/pinEditors/2/open",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/pinEdits/add/reason", "suspended"],
+      ["/pinEdits/turnOff/reason", "suspended"],
+      ["/pinEdits/reset/reason", "suspended"],
+      ["/pinEdits/clear/reason", "suspended"],
+      ["/localSelectionEdits/component/reason", "suspended"],
+      ["/localSelectionEdits/whole/reason", "suspended"],
+      ["/localSelectionEdits/remove-component/reason", "suspended"],
+      ["/localSelectionEdits/remove-package/reason", "suspended"],
+      ["/localSelectionEdits/commit/reason", "suspended"],
+      ["/localSelectionEdits/discard/reason", "suspended"],
+      [
+        "/tabs/0/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/tabs/1/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/tabs/2/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/tabs/3/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/tabs/4/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/localPackageFilter", "review-kit"],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": "review-kit",
+          "apply": {
+            "enabled": false,
+            "reason": "suspended"
+          },
+          "clear": {
+            "enabled": false,
+            "reason": "suspended"
+          }
+        }
+      ],
+      ["/sources/0/status", "partial"],
+      ["/sources/0/continuation/reason", "suspended"],
+      [
+        "/sources/0/retry",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/sources/1/id", "private"],
+      ["/sources/1/status", "unavailable"],
+      ["/sources/1/label", "private"],
+      ["/sources/1/continuation/reason", "suspended"],
+      [
+        "/sources/1/retry",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/sources/2/id", "local"],
+      ["/sources/2/status", "loading"],
+      ["/sources/2/label", "local"],
+      ["/sources/2/continuation/reason", "suspended"],
+      [
+        "/sources/2/retry",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/sourceProgress/inventory/reason", "partial-pending"],
+      ["/sourceProgress/inventory/inventory/coverage", "partial-pending"],
+      ["/sourceProgress/local/reason", null],
+      ["/teamsStatus", "idle"],
+      ["/teams", []],
+      [
+        "/rows/0/open",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/rows/0/pin/toggle",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/permissions",
+        {
+          "listSkillInventory": false,
+          "readSkillInventoryFile": false,
+          "readActivePromptSkill": false,
+          "writeActivePromptSkill": false,
+          "deleteActivePromptSkill": false,
+          "createActivePromptSkill": false,
+          "setActivePrompts": false,
+          "updateSettings": false,
+          "getProjectHarnessPins": false,
+          "setProjectHarnessPins": false,
+          "readThreadInstructions": false,
+          "listLibrarySkillSummaries": false,
+          "list": false,
+          "readRevision": false,
+          "inspect": false,
+          "import": false,
+          "getSelection": false,
+          "previewSelection": false,
+          "commitSelection": false,
+          "previewExport": false,
+          "exportRevision": false,
+          "importRevision": false,
+          "previewTransfer": false,
+          "transfer": false,
+          "inspectSource": false,
+          "importSource": false,
+          "inspectCheckout": false,
+          "writeCheckoutLock": false,
+          "saveFile": false,
+          "deleteFile": false,
+          "writeLock": false,
+          "confirmPull": false,
+          "confirmPublish": false
+        }
+      ]
     ],
     "inventory-partial-truncated": [
       [
@@ -18341,6 +18952,17 @@
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
       ["/sources/1/active", true],
@@ -18443,6 +19065,17 @@
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
       ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
       ["/sources/1/active", true],
@@ -18538,6 +19171,17 @@
       [
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
       ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
@@ -18640,6 +19284,17 @@
       [
         "/target/id",
         "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
       ],
       ["/sources/0/active", false],
       ["/sources/0/continuation/reason", "inactive-lane"],
