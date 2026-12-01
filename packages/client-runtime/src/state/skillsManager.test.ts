@@ -2813,6 +2813,8 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   coldTools.publishConnect({ ...remote([personal]), teamsStatus: "loading" });
   coldTools.registry.set(connectSessionLoading, false);
   save("namedToolsWaitingForDirectory", coldTools.adapter);
+  coldTools.publishConnect({ ...remote([personal, teamSpace]), teamsStatus: "error" });
+  save("namedToolsWaitingForKnownTeam", coldTools.adapter);
   coldTools.publishConnect(remote([personal, teamSpace]));
   save("namedToolsOpened", coldTools.adapter);
   coldTools.publishConnect({ ...remote([personal, teamSpace]), teamsStatus: "loading" });

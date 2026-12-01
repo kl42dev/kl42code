@@ -5,9 +5,11 @@ import type { SkillsOwner, SkillsRowView } from "./skillsManager.ts";
 import type { SkillsDetail } from "./skillsManagerTypes.ts";
 
 export type PanelDetail =
-  | Exclude<SkillsDetail, { kind: "package" | "checkout" }>
+  | Exclude<SkillsDetail, { kind: "package" | "checkout" | "pull" | "publish" }>
   | Omit<Extract<SkillsDetail, { kind: "package" }>, "tools">
-  | Omit<Extract<SkillsDetail, { kind: "checkout" }>, "lockAction" | "lockDiagnostic">;
+  | Omit<Extract<SkillsDetail, { kind: "checkout" }>, "lockAction" | "lockDiagnostic">
+  | Omit<Extract<SkillsDetail, { kind: "pull" }>, "spaceLabel">
+  | Omit<Extract<SkillsDetail, { kind: "publish" }>, "spaceLabel">;
 export type Detail<K> = Extract<PanelDetail, { kind: K }>;
 
 type StaleCause = "source" | "identity" | "conflict";

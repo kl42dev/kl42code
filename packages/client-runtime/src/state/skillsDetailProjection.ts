@@ -85,6 +85,12 @@ export function createSkillsDetailProjection({
           ),
           remoteActions: current.row.chips.map(({ ref }) => remote(ref)),
         };
+      case "pull":
+      case "publish": {
+        const source =
+          current.kind === "pull" ? current.review.ref.source : current.review.destination;
+        return { ...current, spaceLabel: spaceLabel(source.scope, source) };
+      }
       default:
         return current;
     }

@@ -64,11 +64,13 @@ export type SkillsConnectToolsLaunch =
   | {
       readonly kind: "pending";
       readonly scope: ConnectRegistryScope;
+      readonly spaceLabel: SkillsConnectSpaceLabel;
       readonly reason: "connect-loading" | "unavailable";
     }
   | {
       readonly kind: "rejected";
       readonly scope: ConnectRegistryScope;
+      readonly spaceLabel: SkillsConnectSpaceLabel;
       readonly reason: "no-public-config" | "signed-out" | "space-not-found" | "denied" | "stale";
     };
 
@@ -155,11 +157,13 @@ export type SkillsDetail =
       readonly review: ConnectSkillsPullReview;
       readonly destination: EnvironmentId;
       readonly destinationLabel: string;
+      readonly spaceLabel: SkillsConnectSpaceLabel;
     }
   | {
       readonly kind: "publish";
       readonly review: ConnectSkillsPublishReview;
       readonly sourceEnvironmentLabel: string;
+      readonly spaceLabel: SkillsConnectSpaceLabel;
     };
 
 export type SkillsPackageTarget =

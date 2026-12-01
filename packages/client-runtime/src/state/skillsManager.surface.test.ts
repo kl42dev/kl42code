@@ -214,7 +214,7 @@ function teamWithoutHead(displayName: string) {
 
 function setup(
   options: {
-    readonly context?: SkillsLaunchContext;
+    readonly context?: Inputs["context"];
     readonly old?: boolean;
     readonly capabilities?: ConfigOverrides;
     readonly grants?: readonly AuthEnvironmentScope[];
@@ -653,6 +653,46 @@ describe("Skills published surface", () => {
     h.adapter.closePackageTools();
     expect(snapshot().connectToolsLaunch).toBeNull();
     expect(snapshot().controls.closePackageTools.enabled).toBe(false);
+  });
+
+  it("labels the named launch before and after the space becomes known", () => {
+    using h = setup({
+      context: { ...baseContext, requestedTab: "connect", connectScope: team1 },
+      connectSessionLoading: Atom.make(true),
+    });
+    h.adapter.setVisible(true);
+    const launch = () => h.adapter.getSnapshot().connectToolsLaunch;
+    expect(launch()).toMatchObject({
+      kind: "pending",
+      spaceLabel: { kind: "unresolved-team" },
+    });
+
+    const personal = makeSpace("private");
+    const known = makeSpace(team1, { displayName: "Core Team" });
+    const directory = { account, teamsStatus: "error", evictionGeneration: 0 } as const;
+    h.publishConnect({ ...directory, spaces: [personal, known] });
+    expect(launch()).toMatchObject({
+      kind: "pending",
+      reason: "unavailable",
+      spaceLabel: { kind: "team", displayName: "Core Team" },
+    });
+    const renamed = { ...known, displayName: "Product Team" };
+    h.publishConnect({ ...directory, spaces: [personal, renamed] });
+    expect(launch()).toMatchObject({
+      kind: "pending",
+      reason: "unavailable",
+      spaceLabel: { kind: "team", displayName: "Product Team" },
+    });
+    h.publishConnect({
+      ...directory,
+      teamsStatus: "ready",
+      spaces: [personal, { ...renamed, status: "denied", role: null, first: null }],
+    });
+    expect(launch()).toMatchObject({
+      kind: "rejected",
+      reason: "denied",
+      spaceLabel: { kind: "team", displayName: "Product Team" },
+    });
   });
 
   it("publishes late destinations and catalog changes to rows and the open Connect detail", async () => {
@@ -2116,13 +2156,14 @@ describe("Skills published surface", () => {
     },
   );
 
-  it("P3-4 derives registry availability from the origin and labels review environments", async () => {
+  it("P3-4 derives registry availability from the origin and labels review environments and spaces", async () => {
     const personal = makeSpace("private");
+    const team = makeSpace(team1, { displayName: "Core Team" });
     using h = setup({
       context: { ...baseContext, requestedTab: "connect", requestedDriver: codexDriver },
       hasCloudPublicConfig: false,
       capabilities: { environment: { ...makeConfig(host).environment, label: "Workbench" } },
-      connect: { account, teamsStatus: "ready", evictionGeneration: 0, spaces: [personal] },
+      connect: { account, teamsStatus: "ready", evictionGeneration: 0, spaces: [personal, team] },
       replies: {
         listLibrarySkillSummaries: fake({
           status: "ready",
@@ -2148,7 +2189,10 @@ describe("Skills published surface", () => {
     });
     h.registry.set(wsConnectOriginAtom, account.origin);
     expect(h.adapter.getSnapshot().controls.openConnectTools.enabled).toBe(true);
-    const action = h.adapter.getSnapshot().rows[0]!.chips[0]!.ref;
+    h.adapter.setTeamScope(team1, true);
+    const action = h.adapter
+      .getSnapshot()
+      .rows[0]!.chips.find(({ ref }) => ref.source === team.ref)!.ref;
     h.previewPull.mockResolvedValue({
       ok: true,
       value: {
@@ -2172,6 +2216,7 @@ describe("Skills published surface", () => {
     expect(h.adapter.getSnapshot().detail).toMatchObject({
       kind: "pull",
       destinationLabel: "Workbench",
+      spaceLabel: { kind: "team", displayName: "Core Team" },
     });
     h.adapter.setTab("library");
     const local = (await h.when(({ rows }) => rows[0]?.ref.kind === "local")).rows[0]!.ref;
@@ -2195,6 +2240,7 @@ describe("Skills published surface", () => {
     expect(h.adapter.getSnapshot().detail).toMatchObject({
       kind: "publish",
       sourceEnvironmentLabel: "Workbench",
+      spaceLabel: { kind: "personal" },
     });
   });
 

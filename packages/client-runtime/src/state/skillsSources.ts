@@ -677,8 +677,13 @@ export function createSkillsSources(
     ...laneRows,
     exact,
     space,
-    spaceLabel: (scope: ConnectRegistryScope | null) =>
-      connectSpaceLabel(scope, scope === null ? undefined : space(scope)?.displayName),
+    spaceLabel(scope: ConnectRegistryScope | null, ref?: ConnectSkillsScopeRef) {
+      const current = scope === null ? undefined : space(scope);
+      return connectSpaceLabel(
+        scope,
+        !ref || current?.ref === ref ? current?.displayName : undefined,
+      );
+    },
     connectReason,
     connectLaunchReason,
     connectAccount: () => (observation ? (shared?.account ?? null) : undefined),

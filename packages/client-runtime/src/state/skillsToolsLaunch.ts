@@ -7,6 +7,8 @@ import type {
   SkillsUnavailable,
 } from "./skillsManagerTypes.ts";
 import type { SkillsSources } from "./skillsSources.ts";
+import { connectSpaceLabel } from "./skillsSourceRows.ts";
+import { reuseUnchanged } from "./serverConfigProjection.ts";
 
 type NamedIntent = {
   readonly account: NonNullable<ReturnType<SkillsSources["connectAccount"]>> | null;
@@ -31,7 +33,12 @@ export function createSkillsToolsLaunch({
 }) {
   const named = (scope: ConnectRegistryScope): NamedIntent => ({
     account: null,
-    view: { kind: "pending", scope, reason: "connect-loading" },
+    view: {
+      kind: "pending",
+      scope,
+      reason: "connect-loading",
+      spaceLabel: connectSpaceLabel(scope),
+    },
   });
   const seed = (openDefault: boolean, scope?: ConnectRegistryScope): Intent =>
     scope ? named(scope) : openDefault ? "default" : null;
@@ -66,11 +73,23 @@ export function createSkillsToolsLaunch({
           ? "stale"
           : "signed-out"
         : sources.connectLaunchReason(scope);
+    const spaceLabel = reuseUnchanged(
+      intent.view.spaceLabel,
+      observed === undefined && reason === "connect-loading"
+        ? intent.view.spaceLabel
+        : observed && (!intent.account || intent.account === observed)
+          ? sources.spaceLabel(scope)
+          : connectSpaceLabel(scope),
+    );
     if (reason === "connect-loading" || reason === "unavailable") {
-      if (intent.view.reason !== reason || intent.account !== account)
-        intent = { account, view: { kind: "pending", scope, reason } };
+      if (
+        intent.view.reason !== reason ||
+        intent.account !== account ||
+        intent.view.spaceLabel !== spaceLabel
+      )
+        intent = { account, view: { kind: "pending", scope, reason, spaceLabel } };
     } else if (reason) {
-      intent = { account, view: { kind: "rejected", scope, reason } };
+      intent = { account, view: { kind: "rejected", scope, reason, spaceLabel } };
     } else {
       open({ ...accountTools, scope, source: sources.space(scope)?.ref ?? null });
       sources.setTeamScope(scope, true);
