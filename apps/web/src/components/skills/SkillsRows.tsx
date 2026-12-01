@@ -108,12 +108,12 @@ export function SkillsRows({ adapter, snapshot }: SkillsViewProps) {
       data={snapshot.rows}
       keyExtractor={rowKey}
       renderItem={({ item }) => <SkillsRow row={item} adapter={adapter} />}
-      estimatedItemSize={100}
-      drawDistance={240}
+      estimatedItemSize={72}
+      drawDistance={50}
       recycleItems={false}
       role="list"
       aria-label={gt("Skill results")}
-      className="min-w-0 max-h-[min(60vh,32rem)] overflow-x-hidden overscroll-y-contain"
+      className="h-[min(60vh,32rem)] min-h-0 min-w-0 overflow-x-hidden overscroll-y-contain"
     />
   );
 }

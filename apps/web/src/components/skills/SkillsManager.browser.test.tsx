@@ -157,6 +157,15 @@ it("keeps a file draft through stale detail and a rejected target change", async
 
 it("keeps 1,000-row results bounded through scrolling and typing", async () => {
   using _focus = mockSkillsFocus();
+  using warn = vi.spyOn(console, "warn");
+  using error = vi.spyOn(console, "error");
+  using events = new DisposableStack();
+  const observationErrors: string[] = [];
+  const observeError = (event: ErrorEvent) => {
+    observationErrors.push(event.message);
+  };
+  window.addEventListener("error", observeError);
+  events.defer(() => window.removeEventListener("error", observeError));
   const { update } = setup("publish");
   const row = fixtures.local.rows[0]!;
   const rows = Array.from({ length: 1_000 }, (_, i) => ({
@@ -184,7 +193,11 @@ it("keeps 1,000-row results bounded through scrolling and typing", async () => {
   expect(list.getByRole("listitem").elements().length).toBeLessThan(80);
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
   container.style.width = "1080px";
+  await screen.getByRole("searchbox", { name: "Search skills" }).fill("Skill 9");
   expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+  const layoutWarnings = /List height is 0|ResizeObserver loop|No unused container available/;
+  const messages = [...warn.mock.calls.flat(), ...error.mock.calls.flat(), ...observationErrors];
+  expect(messages.map(String).filter((message) => layoutWarnings.test(message))).toEqual([]);
 });
 
 it("keeps the file receipt after details close and the target changes", async () => {
