@@ -72,6 +72,13 @@ it.each(fixtureNames)("renders the published %s snapshot without wire labels", a
   const surface = screen.getByRole("region", { name: "Skills", exact: true });
   await expect.element(surface.getByRole("heading", { name: "Results" })).toBeVisible();
   const text = (surface.element() as HTMLElement).innerText;
+  const names = Array.from(surface.element().querySelectorAll("[aria-label]"), (node) =>
+    node.getAttribute("aria-label"),
+  );
+  expect([text, ...names].filter((value) => /team:[0-9a-f]{8}-/.test(value ?? ""))).toEqual([]);
+  expect(surface.getByRole("button", { name: "Back to first results" }).elements()).toHaveLength(
+    fixtures[key].window > 0 ? 1 : 0,
+  );
   const untranslated = text.split(/\n|\s+·\s+/).filter((line) => rawLabels.has(line.trim()));
   expect(untranslated).toEqual([]);
 });

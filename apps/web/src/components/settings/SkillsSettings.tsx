@@ -64,13 +64,15 @@ export function SkillsSettings() {
                 isScratch: false,
                 requestedTab:
                   search.tab ??
-                  (search.localPackageFilter
-                    ? "library"
-                    : search.thread
-                      ? "thread"
-                      : search.draftProject || projectScope
-                        ? "project"
-                        : "environment"),
+                  (search.connectScope
+                    ? "connect"
+                    : search.localPackageFilter
+                      ? "library"
+                      : search.thread
+                        ? "thread"
+                        : search.draftProject || projectScope
+                          ? "project"
+                          : "environment"),
                 ...(search.driver ? { requestedDriver: search.driver } : {}),
                 ...(search.packageTools ? { packageTools: true } : {}),
                 ...(search.connectScope ? { connectScope: search.connectScope } : {}),

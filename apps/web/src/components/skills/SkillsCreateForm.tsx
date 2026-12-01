@@ -109,6 +109,7 @@ export function SkillsCreateForm({
             return;
           }
           const description = draft.description.trim();
+          setSubmitError(null);
           const result = await adapter.createSkill(
             {
               instanceId,
@@ -175,7 +176,9 @@ export function SkillsCreateForm({
             >
               <SelectTrigger
                 aria-label={gt("Skill location")}
-                aria-describedby={draftProviderReasonId}
+                aria-describedby={
+                  controls.createSkill.enabled ? draftProviderReasonId : createReasonId
+                }
               >
                 <SelectValue>{locationLabel(scope)}</SelectValue>
               </SelectTrigger>

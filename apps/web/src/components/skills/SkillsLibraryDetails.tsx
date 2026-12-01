@@ -10,6 +10,7 @@ import { useState } from "react";
 import { LibraryMcpAuthor } from "../settings/LibraryMcpAuthor";
 import { ProjectLibrary } from "../settings/ProjectLibrary";
 import { SkillsCheckoutSummary } from "./SkillsCheckoutDetail";
+import { useSkillTeamName } from "./SkillsRows";
 import {
   SkillsAction,
   SkillsDisabledReason,
@@ -28,6 +29,7 @@ const selectionLabels = {
 
 export function SkillsLocalDetail({ detail, adapter, snapshot }: SkillsDetailProps<"local">) {
   const gt = useGT();
+  const teamName = useSkillTeamName();
   const resolve = useMessages();
   const reason = useSkillsReason();
   const feedback = useSkillsFeedback();
@@ -161,7 +163,7 @@ export function SkillsLocalDetail({ detail, adapter, snapshot }: SkillsDetailPro
             onClick={() => void adapter.previewPublish(ref, team.ref).then(feedback)}
           >
             {gt("Review publish to {source}", {
-              source: team.ref.scope === "private" ? gt("Personal") : team.displayName,
+              source: teamName(team.ref.scope, team.displayName),
             })}
           </SkillsAction>
         ))}

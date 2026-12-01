@@ -13,6 +13,7 @@ import { Badge } from "../ui/badge";
 import { Checkbox } from "../ui/checkbox";
 import { Input } from "../ui/input";
 import { SkillsAction, SkillsDisabledReason, useSkillsReason } from "./SkillsFeedback";
+import { useSkillTeamName } from "./SkillsRows";
 import type { SkillsViewProps } from "./useSkillsManager";
 
 const sourceStatus = {
@@ -39,6 +40,7 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
   const gt = useGT();
   const resolve = useMessages();
   const reason = useSkillsReason();
+  const teamName = useSkillTeamName();
   const query = snapshot.query.trim();
   const { localPackageFilterEdit, teamDirectoryRetry } = snapshot;
   return (
@@ -51,9 +53,7 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
               ? gt("Provider inventory")
               : source.id === "local"
                 ? gt("Local Library")
-                : source.id === "private"
-                  ? gt("Personal")
-                  : source.label;
+                : teamName(source.id, source.label);
           return (
             <li key={source.id} className="min-w-0 space-y-2 rounded-lg border border-border p-2.5">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm">
@@ -235,6 +235,7 @@ function TeamChoice({
 }) {
   const gt = useGT();
   const reasonId = useId();
+  const name = useSkillTeamName()(team.ref.scope, team.displayName);
   return (
     <div className="space-y-1">
       <label className="flex min-w-0 items-center gap-2 text-sm wrap-anywhere">
@@ -244,14 +245,14 @@ function TeamChoice({
           aria-describedby={team.select.enabled ? undefined : reasonId}
           onCheckedChange={(selected) => adapter.setTeamScope(team.ref.scope, selected)}
         />
-        {team.displayName}
+        {name}
       </label>
       <SkillsDisabledReason id={reasonId} capability={team.select} />
       <SkillsAction
         size="xs"
         opensDetail
         capability={team.tools}
-        label={gt("Package tools for {source}", { source: team.displayName })}
+        label={gt("Package tools for {source}", { source: name })}
         onClick={() => adapter.openPackageTools(undefined, team.ref)}
       >
         {gt("Package tools")}

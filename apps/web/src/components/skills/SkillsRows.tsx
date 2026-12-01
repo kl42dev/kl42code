@@ -56,6 +56,13 @@ export function useSkillChipLabel() {
     chip.ref.source.scope === "private" ? gt("Personal") : chip.displayName;
 }
 
+export function useSkillTeamName() {
+  const gt = useGT();
+  // A space whose name has not resolved carries its scope as its name.
+  return (scope: string, name: string) =>
+    scope === "private" ? gt("Personal") : name === scope ? gt("Team") : name;
+}
+
 export function useSkillSpaceLabel() {
   const gt = useGT();
   return (label: SkillsConnectSpaceLabel) => {

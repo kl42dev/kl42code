@@ -82,7 +82,7 @@ it.each([
       environmentId,
       savedThreadId: thread,
       draftProjectId: project,
-      ...(connectScope ? { connectScope, packageTools: true } : {}),
+      ...(connectScope ? { connectScope, packageTools: true, requestedTab: "connect" } : {}),
     });
   },
 );

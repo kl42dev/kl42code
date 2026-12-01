@@ -144,13 +144,15 @@ export function SkillsManager({
             <h2 id={resultsId} ref={resultsHeading} tabIndex={-1} className="font-semibold">
               {gt("Results")}
             </h2>
-            <SkillsAction
-              size="xs"
-              capability={controls.backToFirstResults}
-              onClick={adapter.backToFirstResults}
-            >
-              {gt("Back to first results")}
-            </SkillsAction>
+            {snapshot.window > 0 ? (
+              <SkillsAction
+                size="xs"
+                capability={controls.backToFirstResults}
+                onClick={adapter.backToFirstResults}
+              >
+                {gt("Back to first results")}
+              </SkillsAction>
+            ) : null}
           </div>
           {detail?.kind !== "pins" ? (
             <SkillsConfiguredPins adapter={adapter} snapshot={snapshot} />
