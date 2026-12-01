@@ -49,7 +49,6 @@ export function createSkillsSources(
   changed: () => void,
   invalidate: (id: SkillsOwner, evicted?: boolean) => void,
   connectConfigured: () => boolean = () => true,
-  connectSessionLoading: () => boolean = () => false,
 ) {
   const lanes = new Map<SkillsSourceId, Lane>();
   const proofs = new Map<
@@ -81,26 +80,20 @@ export function createSkillsSources(
     return lanes.has(ref.scope) && ready(s) && s?.ref === ref && s.role !== null ? s : null;
   };
   const connectReason = () =>
-    !shared?.account && connectSessionLoading()
-      ? "connect-loading"
-      : !connectConfigured()
-        ? "no-public-config"
-        : !shared?.account
-          ? "signed-out"
-          : null;
+    !connectConfigured() ? "no-public-config" : !shared?.account ? "signed-out" : null;
   const connectLaunchReason = (scope: ConnectRegistryScope) => {
     const reason = connectReason();
-    if (reason === "signed-out" && !shared) return "connect-loading";
+    if (reason === "no-public-config") return reason;
+    if (!observation || !shared) return "checking";
     if (reason) return reason;
     const s = space(scope);
     if (scope === "private") return s?.status === "denied" ? "denied" : null;
-    if (shared?.teamsStatus === "loading") return "connect-loading";
-    if (shared?.teamsStatus === "error") return "unavailable";
+    if (shared.teamsStatus === "loading") return "checking";
+    if (shared.teamsStatus === "error") return "unavailable";
     if (s) return s.status === "denied" ? "denied" : null;
-    if (shared?.teamsStatus === "ready") return "space-not-found";
+    if (shared.teamsStatus === "ready") return "space-not-found";
     const personal = space("private");
-    if (!personal || personal.status === "idle" || personal.status === "loading")
-      return "connect-loading";
+    if (!personal || personal.status === "idle" || personal.status === "loading") return "checking";
     return personal.status === "error" ? "unavailable" : "space-not-found";
   };
   const surfaceReason = () => (read().suspended ? "suspended" : !read().visible ? "hidden" : null);
@@ -677,11 +670,16 @@ export function createSkillsSources(
     ...laneRows,
     exact,
     space,
-    spaceLabel: (scope: ConnectRegistryScope | null) =>
-      connectSpaceLabel(scope, scope === null ? undefined : space(scope)?.displayName),
+    spaceLabel(scope: ConnectRegistryScope | null, ref?: ConnectSkillsScopeRef) {
+      const current = scope === null ? undefined : space(scope);
+      return connectSpaceLabel(
+        scope,
+        !ref || current?.ref === ref ? current?.displayName : undefined,
+      );
+    },
     connectReason,
     connectLaunchReason,
-    connectAccount: () => shared?.account ?? null,
+    connectAccount: () => (observation ? (shared?.account ?? null) : undefined),
     scopeReason,
     moreReason,
     retry,
@@ -707,12 +705,7 @@ export function createSkillsSources(
       if (shown.some(({ status }) => status === "loading")) return "loading";
       if (read().tab === "connect" && !query()) {
         const reason = connectReason();
-        if (reason)
-          return reason === "connect-loading"
-            ? "loading"
-            : reason === "signed-out"
-              ? "signed-out"
-              : "unavailable";
+        if (reason) return reason === "signed-out" ? reason : "unavailable";
       }
       if (
         !shown.some(

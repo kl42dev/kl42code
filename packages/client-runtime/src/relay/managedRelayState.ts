@@ -106,8 +106,6 @@ export const hostedManagedRelaySessionAtom = Atom.make((get) => {
   return session?.kind === "clerk" ? session : null;
 }).pipe(Atom.withLabel("managed-relay:hosted-session"));
 
-export const hostedManagedRelaySessionReadyAtom = Atom.make(false).pipe(Atom.keepAlive);
-
 const managedRelaySessionControls = new WeakMap<
   HostedManagedRelaySession,
   ManagedRelaySessionControl
@@ -206,7 +204,6 @@ export function setManagedRelaySession(
     if (current !== null) {
       registry.set(managedRelaySessionAtom, null);
     }
-    registry.set(hostedManagedRelaySessionReadyAtom, true);
     return;
   }
   if (current?.kind === "clerk" && current.accountId === input.accountId) {
@@ -219,7 +216,6 @@ export function setManagedRelaySession(
     }
   }
   registry.set(managedRelaySessionAtom, createManagedRelaySession(input));
-  registry.set(hostedManagedRelaySessionReadyAtom, true);
 }
 
 export function managedRelayAccountChanges(

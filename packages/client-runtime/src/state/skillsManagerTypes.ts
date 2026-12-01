@@ -64,12 +64,14 @@ export type SkillsConnectToolsLaunch =
   | {
       readonly kind: "pending";
       readonly scope: ConnectRegistryScope;
-      readonly reason: "connect-loading" | "unavailable";
+      readonly spaceLabel: SkillsConnectSpaceLabel;
+      readonly reason: "signed-out" | "checking" | "unavailable";
     }
   | {
       readonly kind: "rejected";
       readonly scope: ConnectRegistryScope;
-      readonly reason: "no-public-config" | "signed-out" | "space-not-found" | "denied" | "stale";
+      readonly spaceLabel: SkillsConnectSpaceLabel;
+      readonly reason: "no-public-config" | "space-not-found" | "denied";
     };
 
 export type SkillsDetail =
@@ -155,11 +157,13 @@ export type SkillsDetail =
       readonly review: ConnectSkillsPullReview;
       readonly destination: EnvironmentId;
       readonly destinationLabel: string;
+      readonly spaceLabel: SkillsConnectSpaceLabel;
     }
   | {
       readonly kind: "publish";
       readonly review: ConnectSkillsPublishReview;
       readonly sourceEnvironmentLabel: string;
+      readonly spaceLabel: SkillsConnectSpaceLabel;
     };
 
 export type SkillsPackageTarget =
@@ -233,7 +237,6 @@ export const skillsUnavailableReasons = [
   "inactive-lane",
   "no-more",
   "signed-out",
-  "connect-loading",
   "space-not-found",
   "no-public-config",
   "unselected",

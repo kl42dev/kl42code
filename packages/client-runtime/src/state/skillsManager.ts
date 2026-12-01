@@ -16,8 +16,7 @@ import type {
 import type { WsConnectTeamRole } from "@t3tools/contracts/wsConnectAuth";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
-import { hostedManagedRelaySessionReadyAtom } from "../relay/managedRelayState.ts";
-import { wsConnectOriginAtom, wsConnectSessionLoadingAtom } from "../relay/wsConnectSession.ts";
+import { wsConnectOriginAtom } from "../relay/wsConnectSession.ts";
 import {
   resolveSkillsLaunch,
   resolveSkillsPins,
@@ -158,7 +157,6 @@ interface ShellInputs {
   readonly commands: Commands;
   readonly destinations?: DestinationCatalog;
   readonly hasCloudPublicConfig?: boolean | undefined;
-  readonly connectSessionLoading?: Atom.Atom<boolean>;
   readonly connect: (
     portableAvailable: (environmentId: EnvironmentId) => boolean,
   ) => ConnectSkillsStore;
@@ -189,9 +187,6 @@ export function createSkillsManager<R, E>(options: {
     environment: environmentAtoms(runtime, server, destinations),
     destinations,
     hasCloudPublicConfig: options.hasCloudPublicConfig,
-    connectSessionLoading: options.hasCloudPublicConfig
-      ? Atom.map(hostedManagedRelaySessionReadyAtom, (ready) => !ready)
-      : wsConnectSessionLoadingAtom,
     connect: (portableAvailable) =>
       createConnectSkillsWorkflow({
         ...options.connect,
@@ -248,8 +243,6 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     (get) => input.hasCloudPublicConfig === true || get(wsConnectOriginAtom) !== null,
   );
   const connectConfigured = () => registry.get(connectConfig);
-  const connectSessionLoading = () =>
-    input.connectSessionLoading ? registry.get(input.connectSessionLoading) : false;
   let view: SkillsView = {
     context: input.context,
     launch: resolveSkillsLaunch(input.context, { projects: [] }),
@@ -274,7 +267,6 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     onSourcesChanged,
     (id, evicted) => (evicted ? actions.evict(id) : actions.invalidate(id)),
     connectConfigured,
-    connectSessionLoading,
   );
   const selectedDriver = () => {
     const { launch, context } = view;
@@ -637,7 +629,6 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       environment: get(environment),
       held: get(held),
       configured: get(connectConfig),
-      connectLoading: input.connectSessionLoading ? get(input.connectSessionLoading) : false,
     }));
     let previous: ReturnType<(typeof values)["read"]> | undefined;
     const sync = () => {

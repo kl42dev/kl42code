@@ -106,14 +106,6 @@ export const wsConnectAccountAtom = Atom.make(emptyState).pipe(
   Atom.withLabel("ws-connect:account"),
 );
 
-const wsConnectRestorePendingAtom = Atom.make(false).pipe(Atom.keepAlive);
-export const wsConnectSessionLoadingAtom = Atom.make((get) => {
-  const { pending } = get(wsConnectAccountAtom);
-  return (
-    get(wsConnectRestorePendingAtom) || pending === "signIn" || pending === "completeActivation"
-  );
-});
-
 export const wsConnectInstallationAdminAtom = Atom.map(
   wsConnectAccountAtom,
   ({ account, installationAdminRefused }) => account?.role === "admin" && !installationAdminRefused,
@@ -213,8 +205,6 @@ export function createWsConnectSessionController({
     | undefined;
 
   const state = () => registry.get(wsConnectAccountAtom);
-  const restorePending = (pending = canRestore) =>
-    registry.set(wsConnectRestorePendingAtom, pending);
   const capabilities = () => registry.get(wsConnectSettingsCapabilitiesAtom);
   const usesInvitations = () => capabilities().value?.accountAdminV2 === true;
 
@@ -288,7 +278,6 @@ export function createWsConnectSessionController({
     relayStore.reset(false);
     lastTeamAccessNotice = null;
     registry.set(wsConnectAccountAtom, { ...emptyState, ...next });
-    restorePending();
     if (!storage) return Promise.resolve();
     return enqueueStorage(async () => {
       // Rotation can leave the prior token on disk if secure storage is temporarily locked.
@@ -325,19 +314,16 @@ export function createWsConnectSessionController({
     if (previous && token !== undefined) {
       void previous.client.logout(token).catch(() => undefined);
     }
-    const first = !initialized;
-    if (first) canRestore = next !== null && storage !== undefined;
+    if (!initialized) canRestore = next !== null && storage !== undefined;
     initialized = true;
     binding =
       next === null ? null : { origin: next, client: createWsConnectAuthClient(next, fetch) };
     relayStore.reset(true);
     registry.set(wsConnectOriginAtom, next);
-    if (first) restorePending();
     return cleared;
   };
 
   if (origin !== undefined) void setOrigin(origin);
-  else restorePending(true);
 
   const expire = () => clear({ error: "sessionExpired" });
 
@@ -438,7 +424,6 @@ export function createWsConnectSessionController({
         ? { notice: "accessChanged" as const }
         : {}),
     });
-    restorePending();
     if (previousAccount?.role !== account.role && binding) {
       bindSettingsSession(binding.client);
     }
@@ -662,7 +647,6 @@ export function createWsConnectSessionController({
     if (!current()) return;
     if (token === undefined) {
       canRestore = false;
-      restorePending();
       if (state().restoreStatus !== null) update({ restoreStatus: null });
       return;
     }

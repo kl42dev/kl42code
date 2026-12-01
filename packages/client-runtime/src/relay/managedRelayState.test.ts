@@ -20,7 +20,6 @@ import {
   createManagedRelaySession,
   deregisterManagedRelayEnvironment,
   hostedManagedRelaySessionAtom,
-  hostedManagedRelaySessionReadyAtom,
   ManagedRelaySessionError,
   managedRelaySessionAtom,
   setManagedRelaySession,
@@ -107,13 +106,6 @@ function clerkToken(expiresAtSeconds: number): string {
 
 describe("createManagedRelayQueryManager", () => {
   afterEach(resetRegistry);
-
-  it("distinguishes an unobserved hosted account from a settled sign-out", () => {
-    expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(false);
-    setManagedRelaySession(registry, null);
-    expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(true);
-    expect(registry.get(hostedManagedRelaySessionAtom)).toBeNull();
-  });
 
   it.effect("logs a failed device listing once however many readers mount it", () =>
     Effect.gen(function* () {

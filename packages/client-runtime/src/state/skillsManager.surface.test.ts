@@ -214,7 +214,7 @@ function teamWithoutHead(displayName: string) {
 
 function setup(
   options: {
-    readonly context?: SkillsLaunchContext;
+    readonly context?: Inputs["context"];
     readonly old?: boolean;
     readonly capabilities?: ConfigOverrides;
     readonly grants?: readonly AuthEnvironmentScope[];
@@ -223,7 +223,6 @@ function setup(
     readonly connect?: ConnectSkillsSnapshot;
     readonly hasCloudPublicConfig?: boolean;
     readonly destinations?: Inputs["destinations"];
-    readonly connectSessionLoading?: Atom.Atom<boolean>;
   } = {},
 ) {
   const registry = AtomRegistry.make();
@@ -385,7 +384,6 @@ function setup(
     commands,
     hasCloudPublicConfig: options.hasCloudPublicConfig ?? true,
     ...(options.destinations && { destinations: options.destinations }),
-    ...(options.connectSessionLoading && { connectSessionLoading: options.connectSessionLoading }),
   });
 
   const when = (predicate: (state: SkillsManagerSnapshot) => boolean) => {
@@ -432,27 +430,31 @@ describe("Skills published surface", () => {
   it.each(["command", "launch"] as const)(
     "keeps a named Connect tools %s until the account and team directory are ready",
     (entry) => {
-      const connectSessionLoading = Atom.make(true);
       const context = {
         ...baseContext,
         requestedTab: "connect" as const,
         ...(entry === "launch" && { connectScope: team1, packageTools: true }),
       };
-      using h = setup({ context, connectSessionLoading });
+      using h = setup({ context });
       h.adapter.setVisible(true);
       if (entry === "command") h.adapter.openConnectTools(team1);
       expect(h.adapter.getSnapshot()).toMatchObject({
-        controls: { openConnectTools: { enabled: false, reason: "connect-loading" } },
-        connectToolsLaunch: { kind: "pending", scope: team1, reason: "connect-loading" },
+        emptyReason: "signed-out",
+        controls: { openConnectTools: { enabled: false, reason: "signed-out" } },
+        connectToolsLaunch: {
+          kind: "pending",
+          scope: team1,
+          reason: "signed-out",
+          spaceLabel: { kind: "unresolved-team" },
+        },
         detail: null,
       });
 
       const personal = makeSpace("private");
       const directory = { account, spaces: [personal], evictionGeneration: 0 };
       h.publishConnect({ ...directory, teamsStatus: "loading" });
-      h.registry.set(connectSessionLoading, false);
       expect(h.adapter.getSnapshot()).toMatchObject({
-        connectToolsLaunch: { kind: "pending", scope: team1, reason: "connect-loading" },
+        connectToolsLaunch: { kind: "pending", scope: team1, reason: "checking" },
         detail: null,
       });
       h.publishConnect({ ...directory, teamsStatus: "error" });
@@ -479,10 +481,83 @@ describe("Skills published surface", () => {
     },
   );
 
-  it.each(["signed-out", "no-public-config", "space-not-found"] as const)(
+  it("keeps a named launch through signed-out updates until the person signs in", async () => {
+    using h = setup({ context: { ...baseContext, requestedTab: "connect", connectScope: team1 } });
+    const snapshot = h.adapter.getSnapshot;
+    h.adapter.setVisible(true);
+    await h.when(({ sources }) =>
+      sources.some(({ id, status }) => id === "inventory" && status === "ready"),
+    );
+    const signedOut = {
+      account: null,
+      spaces: [],
+      teamsStatus: "idle",
+      evictionGeneration: 0,
+    } as const;
+    h.publishConnect(signedOut);
+    h.adapter.revalidate();
+    h.publishConnect({ ...signedOut });
+    expect(snapshot()).toMatchObject({
+      connectToolsLaunch: { kind: "pending", reason: "signed-out" },
+      detail: null,
+      teamScopes: [],
+    });
+    const team = makeSpace(team1);
+    const signedIn = {
+      ...signedOut,
+      account,
+      spaces: [makeSpace("private"), team],
+      teamsStatus: "ready",
+    } as const;
+    h.publishConnect(signedIn);
+    expect(snapshot()).toMatchObject({
+      connectToolsLaunch: null,
+      detail: { kind: "package", target: { scope: team1, source: team.ref } },
+    });
+    h.adapter.closePackageTools();
+    h.publishConnect({ ...signedIn });
+    expect(snapshot().detail).toBeNull();
+    expect(h.demand.mock.calls.filter(([{ scopes }]) => scopes.includes(team1))).toHaveLength(1);
+  });
+
+  it("keeps account-free Connect controls and actions denied even with a held scope ref", async () => {
+    using h = setup({ context: { ...baseContext, requestedTab: "connect" } });
+    const source = makeSpace(team1).ref;
+    const ref = { source, packageId, revisionId };
+    h.adapter.setVisible(true);
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      controls: {
+        openConnectTools: { enabled: false, reason: "signed-out" },
+        retryTeams: { enabled: false, reason: "signed-out" },
+        setTeams: { enabled: false, reason: "signed-out" },
+      },
+      sources: expect.arrayContaining([
+        expect.objectContaining({ id: "private", retry: { enabled: false, reason: "signed-out" } }),
+      ]),
+    });
+    h.adapter.openConnectTools();
+    h.adapter.openPackageTools(undefined, source);
+    h.adapter.setTeamScope(team1, true);
+    h.adapter.retryTeams();
+    h.adapter.retry(team1);
+    h.adapter.continueHead(ref);
+    await expect(h.adapter.previewPull(ref, host)).resolves.toEqual({ ok: false, error: "denied" });
+    await expect(h.adapter.removeRevision(ref)).resolves.toEqual({ ok: false, error: "denied" });
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      teamScopes: [],
+      detail: null,
+      connectToolsLaunch: null,
+    });
+    expect(h.store.retryTeams).not.toHaveBeenCalled();
+    expect(h.store.retrySpace).not.toHaveBeenCalled();
+    expect(h.store.loadMore).not.toHaveBeenCalled();
+    expect(h.store.previewPull).not.toHaveBeenCalled();
+    expect(h.store.removeRevision).not.toHaveBeenCalled();
+  });
+
+  it.each(["no-public-config", "space-not-found"] as const)(
     "settles a cold named Connect tools launch with %s and does not replay it",
     (reason) => {
-      const connectSessionLoading = Atom.make(true);
       const personal = makeSpace("private");
       const home = {
         account,
@@ -490,28 +565,23 @@ describe("Skills published surface", () => {
         evictionGeneration: 0,
         teamsStatus: "ready" as const,
       };
-      using h = setup({
-        connectSessionLoading,
-        hasCloudPublicConfig: reason !== "no-public-config",
-      });
+      using h = setup({ hasCloudPublicConfig: reason !== "no-public-config" });
       h.adapter.setVisible(true);
       h.adapter.openConnectTools(team1);
-      expect(h.adapter.getSnapshot().connectToolsLaunch).toMatchObject({ kind: "pending" });
       if (reason === "space-not-found") h.publishConnect(home);
-      h.registry.set(connectSessionLoading, false);
       expect(h.adapter.getSnapshot()).toMatchObject({
         detail: null,
         connectToolsLaunch: { kind: "rejected", scope: team1, reason },
       });
+      if (reason === "no-public-config") h.registry.set(wsConnectOriginAtom, account.origin);
       h.publishConnect({ ...home, spaces: [personal, makeSpace(team1)] });
       expect(h.adapter.getSnapshot().detail).toBeNull();
     },
   );
 
-  it.each(["context", "a carried launch seed", "another detail"] as const)(
+  it.each(["context", "a carried launch seed", "another detail", "Dismiss", "hide"] as const)(
     "cancels a pending named Connect tools link on %s",
     async (cancel) => {
-      const connectSessionLoading = Atom.make(true);
       const context = {
         ...baseContext,
         ...(cancel === "a carried launch seed" && {
@@ -519,12 +589,20 @@ describe("Skills published surface", () => {
           packageTools: true,
         }),
       };
-      using h = setup({ context, connectSessionLoading });
+      using h = setup({ context });
       h.adapter.setVisible(true);
       if (!context.connectScope) h.adapter.openConnectTools(team1);
-      expect(h.adapter.getSnapshot().connectToolsLaunch).toMatchObject({ kind: "pending" });
+      expect(h.adapter.getSnapshot().connectToolsLaunch).toMatchObject({
+        kind: "pending",
+        reason: "signed-out",
+      });
       if (cancel === "another detail") {
         await expect(h.adapter.openPins("project")).resolves.toMatchObject({ ok: true });
+      } else if (cancel === "Dismiss") {
+        expect(h.adapter.getSnapshot().controls.closePackageTools.enabled).toBe(true);
+        h.adapter.closePackageTools();
+      } else if (cancel === "hide") {
+        h.adapter.setVisible(false);
       } else {
         h.adapter.setContext({ ...context, savedThreadId: null, draftProjectId: project });
       }
@@ -534,13 +612,224 @@ describe("Skills published surface", () => {
         teamsStatus: "ready",
         evictionGeneration: 0,
       });
-      h.registry.set(connectSessionLoading, false);
+      if (cancel === "hide") h.adapter.setVisible(true);
       expect(h.adapter.getSnapshot().connectToolsLaunch).toBeNull();
       expect(h.adapter.getSnapshot().detail?.kind ?? null).toBe(
         cancel === "another detail" ? "pins" : null,
       );
     },
   );
+
+  it.each(["sign-out", "account switch"] as const)(
+    "clears a rejected named launch and its team name on %s",
+    (event) => {
+      const denied = makeSpace(team1, {
+        displayName: "First Account Team",
+        role: null,
+        status: "denied",
+        first: null,
+      });
+      const signedIn = {
+        account,
+        teamsStatus: "ready",
+        spaces: [makeSpace("private"), denied],
+        evictionGeneration: 0,
+      } as const;
+      using h = setup({ connect: signedIn });
+      h.adapter.setVisible(true);
+      h.adapter.openConnectTools(team1);
+      const snapshot = h.adapter.getSnapshot;
+      expect(snapshot().connectToolsLaunch).toEqual({
+        kind: "rejected",
+        scope: team1,
+        reason: "denied",
+        spaceLabel: { kind: "team", displayName: denied.displayName },
+      });
+
+      const observed: SkillsManagerSnapshot[] = [];
+      const stop = h.adapter.subscribe(() => observed.push(snapshot()));
+      const next = { ...account, accountId: "acct-2", epoch: 2 };
+      h.publishConnect(
+        event === "sign-out"
+          ? { account: null, teamsStatus: "idle", spaces: [], evictionGeneration: 1 }
+          : {
+              account: next,
+              teamsStatus: "ready",
+              spaces: [
+                makeSpace(team1, { displayName: "Other Team", ref: { ...denied.ref, ...next } }),
+              ],
+              evictionGeneration: 1,
+            },
+      );
+      expect(snapshot()).toMatchObject({ detail: null, connectToolsLaunch: null });
+      h.publishConnect(signedIn);
+      expect(snapshot().connectToolsLaunch).toBeNull();
+      expect(observed.length).toBeGreaterThan(0);
+      expect(observed.filter((entry) => entry.connectToolsLaunch)).toEqual([]);
+      stop();
+    },
+  );
+
+  it.each(["signed out", "a new account", "a new account with a bound launch"] as const)(
+    "settles a launch on resume from the live store when there is %s",
+    (arrival) => {
+      const wasBound = arrival === "a new account with a bound launch";
+      using h = setup({
+        context: {
+          ...baseContext,
+          requestedTab: "connect",
+          ...(wasBound && { connectScope: team1 }),
+        },
+        connect: {
+          account,
+          teamsStatus: wasBound ? "loading" : "ready",
+          spaces: [makeSpace("private"), makeSpace(team1)],
+          evictionGeneration: 0,
+        },
+      });
+      h.adapter.setVisible(true);
+      h.adapter.setSuspended(true);
+
+      const next = { ...account, accountId: "acct-2", epoch: 2 };
+      const personal = makeSpace("private", { ref: { ...next, scope: "private", generation: 1 } });
+      const team = makeSpace(team1, { ref: { ...next, scope: team1, generation: 1 } });
+      h.publishConnect(
+        arrival === "signed out"
+          ? { account: null, teamsStatus: "idle", spaces: [], evictionGeneration: 1 }
+          : {
+              account: next,
+              teamsStatus: "ready",
+              spaces: [personal, team],
+              evictionGeneration: 1,
+            },
+      );
+      if (!wasBound)
+        h.adapter.setContext({ ...h.adapter.getSnapshot().context, connectScope: team1 });
+      const snapshot = h.adapter.getSnapshot;
+      expect(snapshot().connectToolsLaunch).toMatchObject({
+        kind: "pending",
+        scope: team1,
+        spaceLabel: wasBound ? { kind: "team" } : { kind: "unresolved-team" },
+      });
+
+      const observed: SkillsManagerSnapshot[] = [];
+      const stop = h.adapter.subscribe(() => observed.push(snapshot()));
+      h.adapter.setSuspended(false);
+      if (arrival === "a new account") {
+        expect(snapshot()).toMatchObject({
+          detail: { kind: "package", target: { scope: team1, source: team.ref } },
+          connectToolsLaunch: null,
+        });
+      } else if (wasBound) {
+        expect(snapshot()).toMatchObject({ detail: null, connectToolsLaunch: null });
+        expect(observed.filter((entry) => entry.connectToolsLaunch || entry.detail)).toEqual([]);
+        expect(h.demand.mock.calls.filter(([{ scopes }]) => scopes.includes(team1))).toEqual([]);
+      } else {
+        expect(snapshot()).toMatchObject({
+          detail: null,
+          connectToolsLaunch: {
+            kind: "pending",
+            scope: team1,
+            reason: "signed-out",
+            spaceLabel: { kind: "unresolved-team" },
+          },
+        });
+      }
+      stop();
+    },
+  );
+
+  it("offers Close Package tools only for a tools view or a named launch banner", () => {
+    using h = setup({ context: { ...baseContext, requestedTab: "connect", packageTools: true } });
+    h.adapter.setVisible(true);
+    const snapshot = h.adapter.getSnapshot;
+    expect(snapshot()).toMatchObject({
+      detail: null,
+      packageTools: false,
+      toolsTarget: null,
+      connectToolsLaunch: null,
+      controls: { closePackageTools: { enabled: false, reason: "needs-detail" } },
+    });
+
+    h.publishConnect({
+      account,
+      teamsStatus: "ready",
+      spaces: [makeSpace("private")],
+      evictionGeneration: 0,
+    });
+    expect(snapshot()).toMatchObject({
+      detail: { kind: "package" },
+      controls: { closePackageTools: { enabled: true } },
+    });
+    h.adapter.closePackageTools();
+    h.publishConnect({
+      account,
+      teamsStatus: "loading",
+      spaces: [makeSpace("private")],
+      evictionGeneration: 0,
+    });
+    h.adapter.openConnectTools(team1);
+    expect(snapshot()).toMatchObject({
+      connectToolsLaunch: { kind: "pending" },
+      controls: { closePackageTools: { enabled: true } },
+    });
+    h.adapter.closePackageTools();
+    expect(snapshot().connectToolsLaunch).toBeNull();
+    expect(snapshot().controls.closePackageTools.enabled).toBe(false);
+    h.publishConnect({
+      account,
+      teamsStatus: "ready",
+      spaces: [makeSpace("private")],
+      evictionGeneration: 0,
+    });
+    h.adapter.openConnectTools(team1);
+    expect(snapshot()).toMatchObject({
+      connectToolsLaunch: { kind: "rejected" },
+      controls: { closePackageTools: { enabled: true } },
+    });
+    h.adapter.closePackageTools();
+    expect(snapshot().connectToolsLaunch).toBeNull();
+    expect(snapshot().controls.closePackageTools.enabled).toBe(false);
+  });
+
+  it("labels the named launch before and after the space becomes known", () => {
+    using h = setup({
+      context: { ...baseContext, requestedTab: "connect", connectScope: team1 },
+    });
+    h.adapter.setVisible(true);
+    const launch = () => h.adapter.getSnapshot().connectToolsLaunch;
+    expect(launch()).toMatchObject({
+      kind: "pending",
+      spaceLabel: { kind: "unresolved-team" },
+    });
+
+    const personal = makeSpace("private");
+    const known = makeSpace(team1, { displayName: "Core Team" });
+    const directory = { account, teamsStatus: "error", evictionGeneration: 0 } as const;
+    h.publishConnect({ ...directory, spaces: [personal, known] });
+    expect(launch()).toMatchObject({
+      kind: "pending",
+      reason: "unavailable",
+      spaceLabel: { kind: "team", displayName: "Core Team" },
+    });
+    const renamed = { ...known, displayName: "Product Team" };
+    h.publishConnect({ ...directory, spaces: [personal, renamed] });
+    expect(launch()).toMatchObject({
+      kind: "pending",
+      reason: "unavailable",
+      spaceLabel: { kind: "team", displayName: "Product Team" },
+    });
+    h.publishConnect({
+      ...directory,
+      teamsStatus: "ready",
+      spaces: [personal, { ...renamed, status: "denied", role: null, first: null }],
+    });
+    expect(launch()).toMatchObject({
+      kind: "rejected",
+      reason: "denied",
+      spaceLabel: { kind: "team", displayName: "Product Team" },
+    });
+  });
 
   it("publishes late destinations and catalog changes to rows and the open Connect detail", async () => {
     const linked = EnvironmentId.make("linked");
@@ -624,17 +913,17 @@ describe("Skills published surface", () => {
     using h = setup({ connect });
     h.adapter.setVisible(true);
     h.adapter.openConnectTools(team1);
-    const expectTools = (reason: "connect-loading" | null) =>
+    const expectTools = (reason: "checking" | null) =>
       expect(h.adapter.getSnapshot().detail).toMatchObject({
         kind: "package",
         target: { scope: team1 },
         tools: { enabled: reason === null, reason },
       });
-    expectTools("connect-loading");
+    expectTools("checking");
     h.publishConnect({ ...connect, spaces: [personal, team] });
     expectTools(null);
     h.publishConnect({ ...connect, spaces: [personal, team], teamsStatus: "loading" });
-    expectTools("connect-loading");
+    expectTools("checking");
     h.adapter.openConnectTools();
     expect(h.adapter.getSnapshot().detail).toMatchObject({
       kind: "package",
@@ -770,6 +1059,67 @@ describe("Skills published surface", () => {
     expect(h.adapter.getSnapshot().detail).toMatchObject({
       kind: "package",
       spaceLabel: { kind: "unresolved-team" },
+    });
+  });
+
+  it.each([
+    { scope: "private", label: "personal" },
+    { scope: "team", label: "legacy-team" },
+  ] as const)("keeps the chip-less $scope space label separate from badges", ({ scope, label }) => {
+    const empty = makeSpace(scope, { mode: "base", first: teamWithoutHead("Team").first });
+    using h = setup({
+      context: { ...baseContext, requestedTab: "connect" },
+      connect: { account, spaces: [empty], teamsStatus: "ready", evictionGeneration: 0 },
+    });
+    h.adapter.setTeamScopes([scope]);
+    h.adapter.setVisible(true);
+    expect(h.adapter.getSnapshot().rows[0]).toMatchObject({
+      badges: ["package"],
+      chips: [],
+      spaceLabel: { kind: label },
+    });
+  });
+
+  it("uses the current scope for a Team tools control and selects it for a named launch", () => {
+    const team = makeSpace(team1, { status: "idle", first: null });
+    using h = setup({
+      context: { ...baseContext, requestedTab: "connect" },
+      connect: {
+        account,
+        teamsStatus: "ready",
+        spaces: [makeSpace("private"), team],
+        evictionGeneration: 0,
+      },
+    });
+    h.adapter.setVisible(true);
+    expect(h.adapter.getSnapshot().teams.find(({ ref }) => ref === team.ref)?.tools).toEqual({
+      enabled: false,
+      reason: "unselected",
+    });
+    h.adapter.openPackageTools(undefined, team.ref);
+    expect(h.adapter.getSnapshot()).toMatchObject({ teamScopes: [], detail: null });
+
+    h.adapter.openConnectTools(team.ref.scope);
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      teamScopes: [team1],
+      detail: { kind: "package", target: { scope: team1, source: team.ref } },
+    });
+    h.adapter.closePackageTools();
+    h.adapter.openPackageTools(undefined, team.ref);
+    expect(h.adapter.getSnapshot().detail).toBeNull();
+    h.publishConnect({
+      account,
+      teamsStatus: "ready",
+      spaces: [makeSpace("private"), { ...team, status: "ready" }],
+      evictionGeneration: 0,
+    });
+    expect(h.adapter.getSnapshot().teams.find(({ ref }) => ref === team.ref)?.tools.enabled).toBe(
+      true,
+    );
+    h.adapter.openPackageTools(undefined, team.ref);
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "package",
+      target: { scope: team1, source: team.ref },
     });
   });
 
@@ -1079,21 +1429,27 @@ describe("Skills published surface", () => {
       reason: "suspended",
     });
     expect(h.adapter.getSnapshot().rows[0]?.open).toEqual({ enabled: false, reason: "suspended" });
+    h.adapter.setContext({ ...baseContext, environmentId: EnvironmentId.make("linked") });
+    expect(
+      h.adapter.getSnapshot().teams.find(({ ref }) => ref.scope === "private")?.select,
+    ).toEqual(absent);
   });
 
   it("drops a seeded tools request when bootstrap settles without authorization or a catalog", () => {
     using h = setup({ context: { ...baseContext, packageTools: true } });
     const environment = h.envs(host);
-    const waiting = { ...h.registry.get(environment), authorization: null, waiting: true };
+    const authorized = h.registry.get(environment);
+    const waiting = { ...authorized, authorization: null, waiting: true };
     h.registry.set(environment, waiting);
     h.adapter.setVisible(true);
-    expect(h.adapter.getSnapshot().controls.closePackageTools.enabled).toBe(true);
+    expect(h.adapter.getSnapshot().controls.closePackageTools.enabled).toBe(false);
 
     h.registry.set(environment, { ...waiting, waiting: false });
+    h.registry.set(environment, authorized);
     expect(h.adapter.getSnapshot()).toMatchObject({
       toolsTarget: null,
       detail: null,
-      controls: { closePackageTools: { enabled: false, reason: "needs-detail" } },
+      controls: { openLocalTools: { enabled: true } },
     });
   });
 
@@ -2001,13 +2357,14 @@ describe("Skills published surface", () => {
     },
   );
 
-  it("P3-4 derives registry availability from the origin and labels review environments", async () => {
+  it("P3-4 derives registry availability from the origin and labels review environments and spaces", async () => {
     const personal = makeSpace("private");
+    const team = makeSpace(team1, { displayName: "Core Team" });
     using h = setup({
       context: { ...baseContext, requestedTab: "connect", requestedDriver: codexDriver },
       hasCloudPublicConfig: false,
       capabilities: { environment: { ...makeConfig(host).environment, label: "Workbench" } },
-      connect: { account, teamsStatus: "ready", evictionGeneration: 0, spaces: [personal] },
+      connect: { account, teamsStatus: "ready", evictionGeneration: 0, spaces: [personal, team] },
       replies: {
         listLibrarySkillSummaries: fake({
           status: "ready",
@@ -2033,7 +2390,10 @@ describe("Skills published surface", () => {
     });
     h.registry.set(wsConnectOriginAtom, account.origin);
     expect(h.adapter.getSnapshot().controls.openConnectTools.enabled).toBe(true);
-    const action = h.adapter.getSnapshot().rows[0]!.chips[0]!.ref;
+    h.adapter.setTeamScope(team1, true);
+    const action = h.adapter
+      .getSnapshot()
+      .rows[0]!.chips.find(({ ref }) => ref.source === team.ref)!.ref;
     h.previewPull.mockResolvedValue({
       ok: true,
       value: {
@@ -2057,6 +2417,7 @@ describe("Skills published surface", () => {
     expect(h.adapter.getSnapshot().detail).toMatchObject({
       kind: "pull",
       destinationLabel: "Workbench",
+      spaceLabel: { kind: "team", displayName: "Core Team" },
     });
     h.adapter.setTab("library");
     const local = (await h.when(({ rows }) => rows[0]?.ref.kind === "local")).rows[0]!.ref;
@@ -2080,6 +2441,7 @@ describe("Skills published surface", () => {
     expect(h.adapter.getSnapshot().detail).toMatchObject({
       kind: "publish",
       sourceEnvironmentLabel: "Workbench",
+      spaceLabel: { kind: "personal" },
     });
   });
 
@@ -2292,6 +2654,57 @@ describe("Skills published surface", () => {
       });
     },
   );
+
+  it("updates the matching live created receipt when a Create completes during suspension", async () => {
+    const completed = {
+      name: "fresh",
+      filePath: "/worktree/.agents/skills/fresh/SKILL.md",
+      scope: "project",
+      discovered: true,
+    } as const;
+    const reply = Promise.withResolvers<typeof completed>();
+    const dispatched = Promise.withResolvers<void>();
+    const instanceId = ProviderInstanceId.make("codex");
+    using h = setup({
+      capabilities: { providers: [creatableProvider(codexDriver)] },
+      replies: {
+        createActivePromptSkill: () =>
+          Effect.promise(() => {
+            dispatched.resolve();
+            return reply.promise;
+          }),
+      },
+    });
+    h.adapter.setVisible(true);
+    const create = h.adapter.createSkill(
+      { instanceId, scope: "project", name: "Fresh", body: "Created" },
+      false,
+      h.adapter.getSnapshot().target.id,
+    );
+    await dispatched.promise;
+    h.adapter.setSuspended(true);
+    reply.resolve(completed);
+    const result = await create;
+    if (!result.ok || result.value.createdCopy.kind !== "discovered")
+      throw new Error("Expected created copy reference");
+    const { ref, open } = result.value.createdCopy;
+    expect(open).toEqual({ enabled: false, reason: "suspended" });
+    h.adapter.setSuspended(false);
+    expect(h.adapter.getSnapshot().fileReceipt).toMatchObject({
+      kind: "created",
+      createdCopy: { kind: "discovered", ref, open: { enabled: true, reason: null } },
+    });
+    expect(result.value.createdCopy.open).toBe(open);
+    h.adapter.setContext({ ...baseContext, savedThreadId: null, draftProjectId: project });
+    expect(h.adapter.getSnapshot().fileReceipt).toMatchObject({
+      kind: "created",
+      createdCopy: { kind: "discovered", ref, open: { enabled: false, reason: "stale" } },
+    });
+    await expect(h.adapter.openCreatedSkill(ref)).resolves.toEqual({
+      ok: false,
+      error: "target-changed",
+    });
+  });
 
   it("reports an undiscovered creation without an open command", async () => {
     using h = setup({
