@@ -43,7 +43,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import {
   act,
   createContext,
@@ -1157,8 +1157,11 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     readonly prefix?: string;
     readonly legacy?: (
       runId: RunId | undefined,
-    ) => Promise<Exit.Exit<{ readonly sequence: number }, never>>;
-    readonly guarded?: (id: CommandId) => Promise<"accepted">;
+    ) => Promise<
+      | Exit.Exit<{ readonly sequence: number }, unknown>
+      | AsyncResult.AsyncResult<{ readonly sequence: number }, unknown>
+    >;
+    readonly guarded?: (id: CommandId) => Promise<"accepted" | "unsupported">;
   }) {
     let work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
     let socket: { readonly generation: number } | null = { generation: 1 };
@@ -1508,6 +1511,117 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     ]);
     expect(mocks.interruptTurn).not.toHaveBeenCalled();
   });
+
+  it.each([
+    {
+      notice: "local_work" as const,
+      noticeText: "This thread also has local work. Press Stop again to stop it here.",
+    },
+    {
+      notice: "unsupported" as const,
+      noticeText: "Stop could not be sent this way. Press Stop again.",
+    },
+  ])(
+    "keeps the $notice refusal card visible while the follow-up is pending, disables Stop controls, and lets Dismiss end the refusal and abort the follow-up",
+    async ({ notice, noticeText }) => {
+      const legacyReply =
+        Promise.withResolvers<AsyncResult.AsyncResult<{ readonly sequence: number }, unknown>>();
+      const harness = createTestStopStore({
+        prefix: `cmd-followup-card-${notice}`,
+        guarded: async () => (notice === "unsupported" ? "unsupported" : "accepted"),
+        legacy: () => legacyReply.promise,
+      });
+      mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), harness.store);
+      mocks.pendingBackgroundTasks = [
+        { taskId: "remote-1", kind: "subagent", label: "Remote task" },
+      ];
+      renderRoute();
+
+      await act(async () => {
+        (
+          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+        ).click();
+      });
+      if (notice === "local_work") {
+        act(() => {
+          harness.readers[0]!.emit(
+            decodeFeedbackFrame({
+              ...wireFixture.local_work,
+              commandId: CommandId.make(`cmd-followup-card-${notice}-1`),
+              threadId: mocks.selectedThreadRef.threadId,
+            }),
+          );
+        });
+      }
+      expect(container.textContent).toContain("Remote stop could not be verified");
+      expect(container.textContent).toContain(noticeText);
+
+      // Start the ordinary follow-up from the background Stop control and hold its reply.
+      try {
+        await act(async () => {
+          statusLineAction("background")!.click();
+        });
+        expect(harness.legacyCalls).toHaveLength(1);
+        expect(harness.legacySignals[0]?.aborted).toBe(false);
+        expect(harness.store.getSnapshot()).toMatchObject({
+          handlesPress: true,
+          phase: "pending",
+          notice,
+          canDismiss: true,
+        });
+
+        // F-10: real card stays visible with the refusal headline, notice, and Dismiss button while controls disable.
+        expect(container.textContent).toContain("Remote stop could not be verified");
+        expect(container.textContent).toContain(noticeText);
+        const dismissButton = container.querySelector(
+          'button[aria-label="Dismiss stop status"]',
+        ) as HTMLButtonElement | null;
+        expect(dismissButton).not.toBeNull();
+        expect(mocks.capturedComposerProps).toMatchObject({
+          guardedStopHandlesPress: true,
+          stopPending: true,
+        });
+        const pendingBg = statusLineAction("background")!;
+        expect(pendingBg.disabled).toBe(true);
+        expect(pendingBg.textContent).toBe("Stopping...");
+        expect(pendingBg.getAttribute("aria-description")).toBe("Stopping...");
+
+        // Tapping Dismiss ends the refusal, removes the card, aborts the follow-up's wait, and re-enables controls.
+        act(() => {
+          dismissButton!.click();
+        });
+        expect(harness.legacySignals[0]?.aborted).toBe(true);
+        expect(harness.store.getSnapshot()).toMatchObject({
+          action: { kind: "guarded_remote", enabled: true },
+          handlesPress: true,
+          phase: "cleared",
+          feedback: null,
+          notice: null,
+          canDismiss: false,
+        });
+        expect(container.textContent).not.toContain("Remote stop could not be verified");
+        expect(container.textContent).not.toContain(noticeText);
+        expect(container.querySelector('button[aria-label="Dismiss stop status"]')).toBeNull();
+        expect(mocks.capturedComposerProps?.stopPending).toBe(false);
+        const reenabledBg = statusLineAction("background")!;
+        expect(reenabledBg.disabled).toBe(false);
+        expect(reenabledBg.textContent).toBe("Stop thread");
+        expect(reenabledBg.getAttribute("aria-description")).toBeNull();
+      } finally {
+        await act(async () => {
+          legacyReply.resolve(AsyncResult.fromExit(Exit.interrupt()));
+        });
+      }
+
+      // Settling the aborted follow-up with an interrupt failure produces no alert and does not resurrect the refusal.
+      expect(mocks.alert).not.toHaveBeenCalled();
+      expect(harness.store.getSnapshot()).toMatchObject({
+        phase: "cleared",
+        feedback: null,
+        notice: null,
+      });
+    },
+  );
 
   it("keeps composer and real background ThreadStatusLine in sync during a held guarded press and stays silent on duplicate taps", async () => {
     const guardedReply = Promise.withResolvers<"accepted">();
