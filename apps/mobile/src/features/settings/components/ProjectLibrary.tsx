@@ -25,8 +25,11 @@ export function ProjectLibrary(props: {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
   readonly connected: boolean;
+  readonly enabled?: boolean | undefined;
 }) {
   const gt = useGT();
+  const hostEnabled = props.enabled !== false;
+  const activeConnected = props.connected && hostEnabled;
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const supported = supportsLibraryManagement(config);
   const registryConfigured = useHasConnectRegistryPublicConfig();
@@ -50,7 +53,7 @@ export function ProjectLibrary(props: {
   const canInspect = useAtomValue(library.inspect.permissionAtom(props.environmentId));
   const canImport = useAtomValue(library.import.permissionAtom(props.environmentId));
   const canWrite = useAtomValue(library.commitSelection.permissionAtom(props.environmentId));
-  const disabled = !supported || !props.connected || state.busy;
+  const disabled = !supported || !activeConnected || state.busy;
   const blockedMcpReasonLabel = (reason: LibraryBlockedMcpReason | undefined) => {
     switch (reason) {
       case "broker-required":
@@ -167,7 +170,7 @@ export function ProjectLibrary(props: {
               setSourcePath(value);
               workflow.discardInspection();
             }}
-            editable={!state.busy && props.connected}
+            editable={!state.busy && activeConnected}
             autoCapitalize="none"
             autoCorrect={false}
             className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
@@ -186,12 +189,13 @@ export function ProjectLibrary(props: {
       ) : null}
       <LibraryGithubSource
         environmentId={props.environmentId}
-        connected={props.connected}
+        connected={activeConnected}
         onImported={() => void workflow.refresh()}
       />
       <LibraryMcpAuthor
         environmentId={props.environmentId}
         connected={props.connected}
+        enabled={hostEnabled}
         onAuthored={() => void workflow.refresh()}
       />
       {state.inspection ? (
@@ -249,7 +253,7 @@ export function ProjectLibrary(props: {
           />
           <Button
             tone="secondary"
-            disabled={state.busy}
+            disabled={state.busy || !hostEnabled}
             onPress={workflow.discardInspection}
             label={gt("Cancel import")}
           />
@@ -309,14 +313,14 @@ export function ProjectLibrary(props: {
                 key={`${props.environmentId}:${state.revision.summary.packageId}:${state.revision.summary.revisionId}`}
                 environmentId={props.environmentId}
                 revision={state.revision.summary}
-                connected={props.connected}
+                connected={activeConnected}
               />
               {registryConfigured ? (
                 <RegistryPublish
                   key={`registry:${props.environmentId}:${state.revision.summary.revisionId}`}
                   environmentId={props.environmentId}
                   revision={state.revision.summary}
-                  connected={props.connected}
+                  connected={activeConnected}
                 />
               ) : null}
               <Button
@@ -502,7 +506,7 @@ export function ProjectLibrary(props: {
           key={registryAccountId ?? "signed-out"}
           environmentId={props.environmentId}
           projectId={props.projectId}
-          connected={props.connected}
+          connected={activeConnected}
           savedEntries={state.selection?.entries ?? null}
           inspected={state.revision?.summary ?? null}
         />

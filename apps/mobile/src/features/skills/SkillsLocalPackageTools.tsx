@@ -19,13 +19,15 @@ export function SkillsLocalPackageTools(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly detail?: PackageDetail | undefined;
+  readonly active?: boolean | undefined;
 }) {
-  const { adapter, snapshot, detail } = props;
+  const { adapter, snapshot, detail, active = true } = props;
   const gt = useGT();
   const { environments } = useEnvironments();
   const envId = snapshot.target.environmentId;
   const connected =
     environments.find((e) => e.environmentId === envId)?.connection.phase === "connected";
+  const hostEnabled = !snapshot.suspended && active;
   const target = detail?.target.kind === "local" ? detail.target : snapshot.toolsTarget;
   const targetRef = target?.kind === "local" ? target.ref : null;
   const project = snapshot.target.project;
@@ -54,12 +56,14 @@ export function SkillsLocalPackageTools(props: {
             environmentId={envId}
             projectId={project.projectId}
             connected={connected}
+            enabled={hostEnabled}
           />
           <LibraryCheckoutPin
             key={`checkout:${envId}:${project.projectId}`}
             environmentId={envId}
             projectId={project.projectId}
             connected={connected}
+            enabled={hostEnabled}
           />
         </>
       ) : (
@@ -71,6 +75,7 @@ export function SkillsLocalPackageTools(props: {
             key={envId}
             environmentId={envId}
             connected={connected}
+            enabled={hostEnabled}
             onAuthored={() => adapter.retry("local")}
           />
         </>

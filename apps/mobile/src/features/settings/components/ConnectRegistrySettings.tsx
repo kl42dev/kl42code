@@ -51,8 +51,9 @@ export function ConnectRegistrySettings(props: ConnectRegistrySettingsProps = {}
 /** Account-wide registry: published packages and registered projects with their placements. */
 function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) {
   const gt = useGT();
+  const hostEnabled = props.enabled !== false;
   const [workflow, state] = useConnectRegistryWorkflow(
-    props.enabled === undefined ? undefined : { enabled: props.enabled },
+    props.enabled === undefined ? undefined : { enabled: hostEnabled },
   );
   const { scopeVersion, pull } = state;
   const seededScopeRef = useRef<ConnectRegistryScope | null>(null);
@@ -61,9 +62,9 @@ function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) 
     initialScope === "private" ||
     (initialScope !== null && state.teamChoices.some((choice) => choice.scope === initialScope));
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies an explicit tools-target scope once when Connect registry opens
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies an explicit tools-target scope once when Connect registry opens and the host is enabled
   useEffect(() => {
-    if (!initialScope || seededScopeRef.current === initialScope) return;
+    if (!hostEnabled || !initialScope || seededScopeRef.current === initialScope) return;
     if (state.space === initialScope) {
       seededScopeRef.current = initialScope;
       return;
@@ -72,6 +73,7 @@ function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) 
     seededScopeRef.current = initialScope;
     void workflow.selectSpace(scopeVersion, initialScope);
   }, [
+    hostEnabled,
     initialScope,
     scopeVersion,
     state.availability.status,
@@ -84,6 +86,7 @@ function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) 
   const { environments } = useEnvironments();
   const labels = new Map(environments.map((entry) => [entry.environmentId, entry.label]));
   const ready = state.availability.status === "ready";
+  const interactiveBusy = state.busy || !hostEnabled;
   return (
     <SettingsSection title={gt("Connect registry")}>
       <View className="gap-4 p-4">
@@ -92,7 +95,9 @@ function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) 
         </Text>
         <ConnectRegistryStatus
           state={state}
-          onRefresh={() => void workflow.refresh(scopeVersion)}
+          onRefresh={() => {
+            if (hostEnabled) void workflow.refresh(scopeVersion);
+          }}
         />
         <RegistrySpacePicker
           space={state.space}
@@ -101,8 +106,12 @@ function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) 
           teamChoices={state.teamChoices}
           activeTeamChoice={state.activeTeamChoice}
           teamsStatus={state.teamsStatus}
-          onSelect={(space) => void workflow.selectSpace(scopeVersion, space)}
-          onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
+          onSelect={(space) => {
+            if (hostEnabled) void workflow.selectSpace(scopeVersion, space);
+          }}
+          onRetryTeams={() => {
+            if (hostEnabled) void workflow.retryTeams(scopeVersion);
+          }}
         />
         <RegistryManagementNotice
           ready={ready}
@@ -112,7 +121,7 @@ function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) 
         <RegistryRemovalConfirm
           removal={state.removal}
           spaceDescriptor={state.spaceDescriptor}
-          busy={state.busy}
+          busy={interactiveBusy}
           ready={ready}
           canManage={state.canManage}
           scopeVersion={scopeVersion}
@@ -122,7 +131,7 @@ function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) 
           <PublishedPackagesList
             packages={state.packages}
             revisions={state.revisions}
-            busy={state.busy}
+            busy={interactiveBusy}
             canManage={state.canManage}
             scopeVersion={scopeVersion}
             workflow={workflow}
@@ -159,7 +168,7 @@ function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) 
                 workflow={workflow}
                 scopeVersion={scopeVersion}
                 review={pull}
-                disabled={state.busy}
+                disabled={interactiveBusy}
                 environmentId={environment.environmentId}
                 label={environment.label}
                 connected={environment.connection.phase === "connected"}
@@ -167,8 +176,10 @@ function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) 
             ))}
             <Button
               tone="secondary"
-              disabled={state.busy}
-              onPress={() => workflow.cancelPull(scopeVersion)}
+              disabled={interactiveBusy}
+              onPress={() => {
+                if (hostEnabled) workflow.cancelPull(scopeVersion);
+              }}
               label={gt("Cancel pull")}
             />
           </View>
@@ -187,7 +198,7 @@ function TranslatedConnectRegistrySettings(props: ConnectRegistrySettingsProps) 
             packages={state.packages}
             revisions={state.revisions}
             labels={labels}
-            busy={state.busy}
+            busy={interactiveBusy}
             canManage={state.canManage}
             scopeVersion={scopeVersion}
             workflow={workflow}
@@ -225,7 +236,9 @@ function PublishedPackagesList(props: {
           <Button
             tone="secondary"
             disabled={busy}
-            onPress={() => void workflow.openPackage(scopeVersion, pkg.packageId)}
+            onPress={() => {
+              if (!busy) void workflow.openPackage(scopeVersion, pkg.packageId);
+            }}
             label={gt("Show revisions")}
           />
           {revisions?.packageId === pkg.packageId ? (

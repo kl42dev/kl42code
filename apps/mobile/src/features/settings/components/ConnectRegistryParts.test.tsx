@@ -673,4 +673,82 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
     );
     expect(captured.publicationCalls).toBe(0);
   });
+
+  it("Round C P2-3: ConnectRegistrySettings gates seeding and handlers when enabled=false while keeping standalone default", () => {
+    const betaScope = connectRegistryTeamScope(betaTeam.id);
+    const selectSpace = vi.fn();
+    const refresh = vi.fn();
+    const retryTeams = vi.fn();
+    const openPackage = vi.fn();
+    captured.workflow = {
+      selectSpace,
+      refresh,
+      retryTeams,
+      openPackage,
+      loadMorePackages: vi.fn(),
+      loadMoreProjects: vi.fn(),
+      loadMoreRevisions: vi.fn(),
+      previewPull: vi.fn(),
+      confirmPull: vi.fn(),
+      cancelPull: vi.fn(),
+      requestRemoval: vi.fn(),
+      cancelRemoval: vi.fn(),
+      confirmRemoval: vi.fn(),
+    } as unknown as ConnectRegistryWorkflow;
+    captured.workflowState = makeState({
+      space: "private",
+      packages: {
+        items: [
+          {
+            packageId: "review-kit" as LibraryPackageId,
+            revisionCount: 1,
+            latestPublishedAt: "2026-11-22T00:00:00.000Z",
+          },
+        ],
+        nextCursor: null,
+      },
+    });
+
+    // Standalone consumer without enabled/initialScope does not seed a space and stays enabled
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <ConnectRegistrySettings />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(selectSpace).not.toHaveBeenCalled();
+    expect(captured.buttons.get("Show revisions")?.disabled).toBe(false);
+
+    // Suspended host (enabled=false) stops initialScope seeding AND stops handlers/controls
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <ConnectRegistrySettings enabled={false} initialScope={betaScope} />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(selectSpace).not.toHaveBeenCalled();
+    expect(captured.buttons.get("Show revisions")?.disabled).toBe(true);
+    act(() => captured.buttons.get("Refresh")?.onPress());
+    act(() => captured.buttons.get("Show revisions")?.onPress());
+    act(() => captured.menu?.onPressAction({ nativeEvent: { event: betaScope } }));
+    expect(refresh).not.toHaveBeenCalled();
+    expect(openPackage).not.toHaveBeenCalled();
+    expect(selectSpace).not.toHaveBeenCalled();
+
+    // Resuming (enabled=true) seeds the eligible named space exactly once and re-enables controls
+    const renderEnabled = () =>
+      act(() =>
+        root.render(
+          <RegistryContext.Provider value={registry}>
+            <ConnectRegistrySettings enabled initialScope={betaScope} />
+          </RegistryContext.Provider>,
+        ),
+      );
+    renderEnabled();
+    renderEnabled();
+    expect(selectSpace).toHaveBeenCalledExactlyOnceWith(1, betaScope);
+    expect(captured.buttons.get("Show revisions")?.disabled).toBe(false);
+  });
 });

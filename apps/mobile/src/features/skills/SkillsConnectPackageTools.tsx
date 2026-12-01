@@ -22,8 +22,9 @@ export function SkillsConnectPackageTools(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly detail?: PackageDetail | undefined;
+  readonly active?: boolean | undefined;
 }) {
-  const { adapter, snapshot, detail } = props;
+  const { adapter, snapshot, detail, active = true } = props;
   const gt = useGT();
   const [chosenEnvId, setChosenEnvId] = useState<EnvironmentId | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -187,7 +188,7 @@ export function SkillsConnectPackageTools(props: {
       ) : null}
       <ConnectRegistrySettings
         initialScope={connectTarget?.scope ?? null}
-        enabled={!snapshot.suspended}
+        enabled={!snapshot.suspended && active}
       />
       <SkillsActionButton
         capability={snapshot.controls.closePackageTools}
