@@ -1723,7 +1723,7 @@ describe("Skills shell contracts", () => {
     using h = setup({
       connect: {
         account,
-        spaces: teams.map((id) => space(id)),
+        spaces: [space("private"), ...teams.map((id) => space(id))],
         teamsStatus: "ready",
         evictionGeneration: 0,
       },
@@ -2819,18 +2819,28 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   defaultTools.open();
   save("defaultConnectToolsWaitingForSignIn", defaultTools.adapter);
   const namedContext = { ...context, connectScope: team };
+  using unconfiguredTools = setup({ context: namedContext, hasCloudPublicConfig: false });
+  unconfiguredTools.open();
+  save("namedToolsWaitingForAddress", unconfiguredTools.adapter);
   using coldTools = setup({ context: namedContext });
+  save("namedToolsBeforeObservation", coldTools.adapter);
   coldTools.open();
   save("namedToolsWaitingForSession", coldTools.adapter);
   coldTools.publishConnect({ ...remote([personal]), teamsStatus: "loading" });
   save("namedToolsWaitingForDirectory", coldTools.adapter);
-  coldTools.publishConnect({ ...remote([personal, teamSpace]), teamsStatus: "error" });
+  coldTools.publishConnect({ ...remote([personal]), teamsStatus: "error" });
   save("namedToolsWaitingForKnownTeam", coldTools.adapter);
   coldTools.publishConnect(remote([personal, teamSpace]));
   save("namedToolsOpened", coldTools.adapter);
-  coldTools.publishConnect({ ...remote([personal, teamSpace]), teamsStatus: "loading" });
+  coldTools.publishConnect({
+    ...remote([personal, { ...teamSpace, status: "loading" }]),
+    teamsStatus: "loading",
+  });
   save("scopedPackageToolsDirectoryLoading", coldTools.adapter);
-  coldTools.publishConnect({ ...remote([personal, teamSpace]), teamsStatus: "error" });
+  coldTools.publishConnect({
+    ...remote([personal, { ...teamSpace, stale: true }]),
+    teamsStatus: "error",
+  });
   save("failedTeamDirectoryRetry", coldTools.adapter);
   coldTools.adapter.setSuspended(true);
   save("suspendedTeamDirectoryRetry", coldTools.adapter);
@@ -2839,6 +2849,38 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   using absentTools = setup({ context: namedContext, connect: remote([personal]) });
   absentTools.open();
   save("namedToolsSpaceNotFound", absentTools.adapter);
+  absentTools.publishConnect(remote([personal, teamSpace]));
+  save("namedToolsOpenedAfterMissingSpace", absentTools.adapter);
+  const personalContext = { ...context, connectScope: "private" as const };
+  const idlePersonal = {
+    ...personal,
+    mode: "base",
+    status: "idle",
+    first: null,
+    lastVerifiedAt: null,
+  } as const;
+  using hostedPersonal = setup({
+    context: personalContext,
+    connect: {
+      ...remote([{ ...idlePersonal, ref: { ...personal.ref, origin: "" } }]),
+      account: { ...account, origin: "" },
+      teamsStatus: "idle",
+    },
+  });
+  hostedPersonal.open();
+  save("namedPersonalWaitingForOrigin", hostedPersonal.adapter);
+  hostedPersonal.publishConnect({
+    ...remote([
+      {
+        ...idlePersonal,
+        ref: { ...personal.ref, generation: 2 },
+        mode: "skills",
+        status: "loading",
+      },
+    ]),
+    teamsStatus: "idle",
+  });
+  save("namedPersonalOpenedAfterOrigin", hostedPersonal.adapter);
   const emptyTeam: ConnectSkillsSpace = {
     ...teamSpace,
     mode: "base",
@@ -2848,10 +2890,14 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
       nextCursor: null,
     },
   };
-  using emptySpace = setup({ context: namedContext, connect: remote([emptyTeam]) });
+  const emptyPersonal: ConnectSkillsSpace = {
+    ...personal,
+    first: { kind: "packages", packages: [], nextCursor: null },
+  };
+  using emptySpace = setup({ context: namedContext, connect: remote([emptyPersonal, emptyTeam]) });
   emptySpace.open();
   save("emptyNamedTeamPackage", emptySpace.adapter);
-  emptySpace.publishConnect(remote([{ ...emptyTeam, displayName: team }]));
+  emptySpace.publishConnect(remote([emptyPersonal, { ...emptyTeam, displayName: team }]));
   save("emptyUnresolvedTeamPackage", emptySpace.adapter);
   emptySpace.adapter.setQuery("review");
   await emptySpace.when(({ rows }) => rows.some(({ ref }) => ref.kind === "inventory"));

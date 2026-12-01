@@ -555,7 +555,9 @@ export class ConnectSkillsCoordinator {
   }
 
   private get teamsStatus() {
-    return this.capabilities?.teamScopes ? this.authority.snapshot.directory.status : "idle";
+    if (!this.capabilities?.teamScopes) return "idle";
+    const status = this.authority.snapshot.directory.status;
+    return status === "idle" && this.authority.directoryPending ? "loading" : status;
   }
 
   private nowMs(): number {

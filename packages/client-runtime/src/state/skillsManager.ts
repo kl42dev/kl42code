@@ -207,6 +207,8 @@ const defaultTab = (context: SkillsManagerLaunchContext): SkillsTab =>
         ? "project"
         : "environment");
 const tabs = ["thread", "project", "environment", "library", "connect"] as const;
+const wantsDefaultTools = (context: SkillsManagerLaunchContext) =>
+  !context.connectScope && context.packageTools === true;
 function tabReason(tab: SkillsTab, launch: SkillsResolvedLaunch) {
   if (tab === "thread" && !launch.thread) return "needs-thread";
   if (tab === "project" && !launch.project && !launch.choices.length) return "needs-project";
@@ -680,7 +682,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       unwatch = undefined;
       authority.clear();
       if (!suspending) {
-        actions.reset(!view.context.connectScope && view.context.packageTools === true);
+        actions.reset(wantsDefaultTools(view.context) && view.context.requestedTab !== "connect");
         view = { ...view, launch: resolveSkillsLaunch(view.context, { projects: [] }) };
       }
       sources.close(suspending);
@@ -692,15 +694,20 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
   const setVisible = (visible: boolean) => setSurface(visible ? "visible" : "hidden");
   function setContext(context: SkillsManagerLaunchContext) {
     if (disposed || reuseUnchanged(view.context, context) === view.context) return;
+    const previous = view.context;
     const newConnectScope =
-      context.connectScope === view.context.connectScope ? undefined : context.connectScope;
+      context.connectScope === previous.connectScope ? undefined : context.connectScope;
+    const carriedConnectTools =
+      previous.requestedTab === "connect" &&
+      context.requestedTab === "connect" &&
+      wantsDefaultTools(previous);
     view = {
       ...view,
       context,
       tab: defaultTab(context),
       launch: resolveSkillsLaunch(context, { projects: [] }),
     };
-    actions.reset(!context.connectScope && context.packageTools === true, newConnectScope);
+    actions.reset(wantsDefaultTools(context) && !carriedConnectTools, newConnectScope);
     sources.setFilter(null, false);
     if (view.visible) bind();
     update();
