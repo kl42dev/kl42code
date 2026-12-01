@@ -57,6 +57,7 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
       <ScreenContent>
         <SkillsManagerView
           adapter={adapter}
+          activeLaunch={activeLaunch}
           onOpenLabs={() => openSettings(navigation, "SettingsLabs")}
           onDraftTargetChange={onDraftTargetChange}
           onPackageFilterTouch={cancelPendingPackageFilter}

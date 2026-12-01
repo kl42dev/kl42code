@@ -14,6 +14,7 @@ import { View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { SkillsActionButton, SkillsRadioPill } from "./SkillsControlPrimitives";
+import type { SkillsLatchedLaunch } from "./skillsDetailTypes";
 import { creationPathPrecisionLabel, unavailableReasonLabel } from "./skillsReasonLabels";
 
 type SkillsCreatableInstance = SkillsManagerSnapshot["creatableInstances"][number];
@@ -39,12 +40,12 @@ export interface CreateFormState {
   readonly body: string;
   readonly pinOnCreate: boolean;
   readonly createdResult: CreatedResult | null;
-  readonly version: number;
+  readonly capturedLaunch: SkillsLatchedLaunch | null;
 }
 
 export function initialCreateForm(
   snapshot: SkillsManagerSnapshot,
-  version: number,
+  capturedLaunch: SkillsLatchedLaunch | null,
 ): CreateFormState {
   const first =
     snapshot.creatableInstances.find((item) => item.create.enabled) ??
@@ -65,9 +66,18 @@ export function initialCreateForm(
     body: "",
     pinOnCreate: false,
     createdResult: null,
-    version,
+    capturedLaunch,
   };
 }
+
+export const isCreateFormDirty = (form: CreateFormState) =>
+  form.createdResult === null &&
+  (form.name !== "" ||
+    form.description !== "" ||
+    form.body !== "" ||
+    form.instanceId !== form.initialInstanceId ||
+    form.scope !== form.initialScope ||
+    form.pinOnCreate);
 
 /** Provider, save-location, and destination-path fields for SkillsCreateSheet. */
 export function SkillsCreateTargetFields(props: {

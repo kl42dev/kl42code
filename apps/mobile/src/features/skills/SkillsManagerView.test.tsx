@@ -24,7 +24,8 @@ import { LibraryPackageId } from "@t3tools/contracts/library";
 import * as Effect from "effect/Effect";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import * as Schema from "effect/Schema";
-import { act, useState, type ReactNode } from "react";
+import { act, startTransition, useLayoutEffect, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vite-plus/test";
 import inventoryFixture from "../../../../../packages/contracts/src/__fixtures__/skillsS1Inventory.json" with { type: "json" };
@@ -488,6 +489,7 @@ import { restoreSettingsLinkState, settingsLinkAction } from "../settings/settin
 import { SkillsRouteScreen } from "../threads/ThreadActivePromptsSheet";
 import { SettingsSkillsRouteScreen } from "./SkillsScreens";
 import { SkillsManagerView } from "./SkillsManagerView";
+import { useSkillsDirtyTargetLatch } from "./skillsDetailTypes";
 import { formatSkillsError, unavailableReasonLabel, type GtFn } from "./skillsReasonLabels";
 import {
   computeSkillsVisibility,
@@ -3479,6 +3481,110 @@ describe("SkillsManagerView Round C & D regressions", () => {
       act(() => root.unmount());
       registry.dispose();
       mocks.environments = [];
+    }
+  });
+
+  it("Round I Item 1 (P2): blank Create opened on A latches A after fallback to B, and deferred registration keeps its event-time launch", async () => {
+    const envAContext: SkillsLaunchContext = {
+      environmentId: rcEnvA,
+      savedThreadId: null,
+      draftProjectId: null,
+      isScratch: false,
+      requestedTab: "environment",
+    };
+
+    // 1. Blank Create opened on A on both Settings and root hosts still latches A after clean fallback to B
+    for (const host of ["settings", "root"] as const) {
+      using real = makeRealAdapter(envAContext);
+      mocks.createSkillsManager.mockReset().mockReturnValue(real.adapter);
+      mocks.environments = [
+        { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+        { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
+      ];
+      mocks.settingsFilter = {
+        ...mocks.settingsFilter,
+        availableTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+        selectedTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+        selectedProjectKey: null,
+        selectedProjectMembers: [],
+      };
+      const container = document.createElement("div");
+      const root = createRoot(container);
+      const render = () =>
+        root.render(
+          <RegistryContext.Provider value={real.registry}>
+            {host === "settings" ? (
+              <SettingsSkillsRouteScreen route={{ params: undefined }} />
+            ) : (
+              <SkillsRouteScreen route={{ params: undefined }} />
+            )}
+          </RegistryContext.Provider>,
+        );
+      try {
+        await act(async () => render());
+        const btn = (label: string) =>
+          [...container.querySelectorAll("button")].find(
+            (b) => b.getAttribute("aria-label") === label || b.textContent === label,
+          );
+        await act(async () => btn("New skill")!.click());
+        const createSheet = () => container.querySelector('[data-sheet][aria-label="New skill"]');
+        expect(createSheet()?.textContent).toContain("Machine A");
+
+        await act(async () => {
+          mocks.environments = [
+            { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
+          ];
+          mocks.settingsFilter = {
+            ...mocks.settingsFilter,
+            availableTargets: [{ environmentId: rcEnvB }],
+            selectedTargets: [{ environmentId: rcEnvB }],
+          };
+          real.setOffline(rcEnvA, true);
+          render();
+        });
+        expect(real.adapter.getSnapshot().target.environmentId).toBe(rcEnvB);
+        expect(createSheet()?.textContent).toContain("Machine A");
+
+        typeValue(inputByLabel({ container }, "Skill name")!, "created for A");
+        expect(inputByLabel({ container }, "Skill name")?.value).toBe("created for A");
+        expect(real.adapter.getSnapshot().target.environmentId).toBe(rcEnvA);
+        expect(createSheet()?.textContent).not.toContain("active machine or checkout changed");
+      } finally {
+        act(() => root.unmount());
+        mocks.environments = [];
+      }
+    }
+
+    // 2. Deferred dirty/clean/dirty transition rebased over a higher-priority commit keeps event-time launch A
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const launchA = { context: envAContext };
+    const launchB = { context: { ...envAContext, environmentId: rcEnvB } };
+    let register: ReturnType<typeof useSkillsDirtyTargetLatch>["onDraftTargetChange"];
+    const commits: { environmentId: EnvironmentId; dirty: boolean }[] = [];
+    function LatchProbe({ launch }: { readonly launch: typeof launchA }) {
+      const { activeLaunch, isDirty, onDraftTargetChange } = useSkillsDirtyTargetLatch(launch);
+      useLayoutEffect(() => {
+        register = onDraftTargetChange;
+        commits.push({ environmentId: activeLaunch.context.environmentId, dirty: isDirty });
+      }, [activeLaunch, isDirty, onDraftTargetChange]);
+      return null;
+    }
+    try {
+      await act(async () => root.render(<LatchProbe launch={launchA} />));
+      expect(commits.at(-1)).toEqual({ environmentId: rcEnvA, dirty: false });
+      await act(async () => {
+        startTransition(() => {
+          register!("file", launchA);
+          register!("file", null);
+          register!("file", launchA);
+        });
+        flushSync(() => root.render(<LatchProbe launch={launchB} />));
+        expect(commits.at(-1)).toEqual({ environmentId: rcEnvB, dirty: false });
+      });
+      expect(commits.at(-1)).toEqual({ environmentId: rcEnvA, dirty: true });
+    } finally {
+      act(() => root.unmount());
     }
   });
 });

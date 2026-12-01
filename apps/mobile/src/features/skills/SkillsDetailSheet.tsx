@@ -28,6 +28,7 @@ import {
   toolsParentKey,
   type SkillsDetailLeaveGuard,
   type SkillsDraftTargetChange,
+  type SkillsLatchedLaunch,
 } from "./skillsDetailTypes";
 import {
   detailOperationLabel,
@@ -67,10 +68,11 @@ function detailTitle(detail: SkillsDetail, gt: GtFn): string {
 export function SkillsDetailSheet(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
+  readonly activeLaunch?: SkillsLatchedLaunch | undefined;
   readonly onOpenLabs?: (() => void) | undefined;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
 }) {
-  const { adapter, snapshot, onOpenLabs, onDraftTargetChange } = props;
+  const { adapter, snapshot, activeLaunch, onOpenLabs, onDraftTargetChange } = props;
   const detail = snapshot.detail;
   const resolvedToolsTarget = detail?.kind === "package" ? detail.target : snapshot.toolsTarget;
   const open = detail !== null || resolvedToolsTarget !== null;
@@ -267,6 +269,7 @@ export function SkillsDetailSheet(props: {
             adapter={adapter}
             snapshot={snapshot}
             detail={detail}
+            activeLaunch={activeLaunch}
             onLeaveGuardChange={setChildGuard}
             onRequestCancelEdit={requestCancelEdit}
             onDraftTargetChange={onDraftTargetChange}

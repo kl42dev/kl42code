@@ -22,7 +22,7 @@ import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { SkillsCreateSheet } from "./SkillsCreateSheet";
 import { SkillsDetailSheet } from "./SkillsDetailSheet";
 import { SkillsRowItem, SkillsSourceStrip } from "./SkillsResultsList";
-import type { SkillsDraftTargetChange } from "./skillsDetailTypes";
+import type { SkillsDraftTargetChange, SkillsLatchedLaunch } from "./skillsDetailTypes";
 import { emptyReasonLabel, tabLabel } from "./skillsLabels";
 import { unavailableReasonLabel } from "./skillsReasonLabels";
 
@@ -30,13 +30,14 @@ const rowKey = (row: SkillsManagerRow) => row.id;
 
 export interface SkillsManagerViewProps {
   readonly adapter: SkillsManagerAdapter;
+  readonly activeLaunch?: SkillsLatchedLaunch | undefined;
   readonly onOpenLabs?: (() => void) | undefined;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
   readonly onPackageFilterTouch?: (() => void) | undefined;
 }
 
 export function SkillsManagerView(props: SkillsManagerViewProps) {
-  const { adapter, onOpenLabs, onDraftTargetChange, onPackageFilterTouch } = props;
+  const { adapter, activeLaunch, onOpenLabs, onDraftTargetChange, onPackageFilterTouch } = props;
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const snapshot = useSyncExternalStore(
@@ -313,6 +314,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
       <SkillsDetailSheet
         adapter={adapter}
         snapshot={snapshot}
+        activeLaunch={activeLaunch}
         onOpenLabs={onOpenLabs}
         onDraftTargetChange={onDraftTargetChange}
       />
@@ -322,6 +324,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
           sessionId={createSessionId}
           adapter={adapter}
           snapshot={snapshot}
+          activeLaunch={activeLaunch}
           onClose={closeCreate}
           onDraftTargetChange={onDraftTargetChange}
         />

@@ -16,6 +16,7 @@ import {
   runWithFinally,
   type SkillsDetailLeaveGuard,
   type SkillsDraftTargetChange,
+  type SkillsLatchedLaunch,
 } from "./skillsDetailTypes";
 import {
   badgeLabel,
@@ -40,6 +41,7 @@ export function SkillsInventoryDetail(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly detail: Extract<SkillsDetail, { readonly kind: "inventory" }>;
+  readonly activeLaunch?: SkillsLatchedLaunch | undefined;
   readonly onLeaveGuardChange: (guard: SkillsDetailLeaveGuard | null) => void;
   readonly onRequestCancelEdit: () => void;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
@@ -48,20 +50,20 @@ export function SkillsInventoryDetail(props: {
     adapter,
     snapshot,
     detail,
+    activeLaunch,
     onLeaveGuardChange,
     onRequestCancelEdit,
     onDraftTargetChange,
   } = props;
   const gt = useGT();
   const editorRef = useRef<TextInputInstance>(null);
+  const [openedLaunch] = useState<SkillsLatchedLaunch | null>(() => activeLaunch ?? null);
   const [edit, setEdit] = useState<FileEditState | null>(null);
   const [submitting, setSubmitting] = useState<"save" | "delete" | "reread" | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const isDirty = edit !== null && edit.draft !== edit.baseContent;
-  const discardTitle = gt("Discard unsaved changes?");
-  const discardMessage = gt("Your edits to this skill have not been saved.");
 
   const clearEdit = () => {
     setEdit(null);
@@ -71,13 +73,13 @@ export function SkillsInventoryDetail(props: {
 
   const syncDirty = (nextEdit: FileEditState | null) => {
     const dirty = nextEdit !== null && nextEdit.draft !== nextEdit.baseContent;
-    onDraftTargetChange?.("file", dirty ? nextEdit.target : null);
+    onDraftTargetChange?.("file", dirty ? openedLaunch : null);
     onLeaveGuardChange(
       dirty
         ? {
             kind: "dirty",
-            title: discardTitle,
-            message: discardMessage,
+            title: gt("Discard unsaved changes?"),
+            message: gt("Your edits to this skill have not been saved."),
             onKeepEditing: () => editorRef.current?.focus(),
             onDiscardEdit: clearEdit,
             onDiscardAndClose: () => {

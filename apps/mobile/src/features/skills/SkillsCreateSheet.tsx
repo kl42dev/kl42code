@@ -17,34 +17,31 @@ import { SkillsDiscardConfirmBanner } from "./SkillsBanners";
 import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
 import {
   initialCreateForm,
+  isCreateFormDirty,
   SkillsCreateResultCard,
   SkillsCreateTargetFields,
   type CreateFormState,
 } from "./SkillsCreateTargetFields";
-import { runWithFinally, type SkillsDraftTargetChange } from "./skillsDetailTypes";
+import {
+  runWithFinally,
+  type SkillsDraftTargetChange,
+  type SkillsLatchedLaunch,
+} from "./skillsDetailTypes";
 import { formatSkillsError } from "./skillsReasonLabels";
-
-const isCreateFormDirty = (form: CreateFormState) =>
-  form.createdResult === null &&
-  (form.name !== "" ||
-    form.description !== "" ||
-    form.body !== "" ||
-    form.instanceId !== form.initialInstanceId ||
-    form.scope !== form.initialScope ||
-    form.pinOnCreate);
 
 export function SkillsCreateSheet(props: {
   readonly sessionId: number;
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
+  readonly activeLaunch?: SkillsLatchedLaunch | undefined;
   readonly onClose: (sessionId: number) => void;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
 }) {
-  const { sessionId, adapter, snapshot, onClose, onDraftTargetChange } = props;
+  const { sessionId, adapter, snapshot, activeLaunch, onClose, onDraftTargetChange } = props;
   const closeSelf = () => onClose(sessionId);
   const gt = useGT();
   const insets = useSafeAreaInsets();
-  const [form, setForm] = useState(() => initialCreateForm(snapshot, 1));
+  const [form, setForm] = useState(() => initialCreateForm(snapshot, activeLaunch ?? null));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmingLeave, setConfirmingLeave] = useState(false);
@@ -103,7 +100,7 @@ export function SkillsCreateSheet(props: {
     else if (patch.name !== undefined) lastFieldRef.current = "name";
     const next = { ...form, ...patch };
     setForm(next);
-    onDraftTargetChange?.("create", isCreateFormDirty(next) ? next.capturedTarget : null);
+    onDraftTargetChange?.("create", isCreateFormDirty(next) ? next.capturedLaunch : null);
   };
 
   const requestClose = () => (hasUnsavedInput ? setConfirmingLeave(true) : closeSelf());
@@ -247,7 +244,7 @@ export function SkillsCreateSheet(props: {
             onDone={closeSelf}
             onCreateAnother={() => {
               setError(null);
-              setForm((prev) => initialCreateForm(snapshot, prev.version + 1));
+              setForm(initialCreateForm(snapshot, activeLaunch ?? null));
               onDraftTargetChange?.("create", null);
             }}
           />
