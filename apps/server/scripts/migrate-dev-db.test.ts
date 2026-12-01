@@ -142,7 +142,33 @@ const createFixtureSource = Effect.fn("createMigrateDevDbFixtureSource")(functio
         VALUES ('delivery-1', 'task-1', 'key-1', 1900000000000, '{}', '{}', '[]')`;
       yield* sql`INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
         VALUES ('session-1', 'user', '[]', 'pairing', '2026-08-01', '2027-08-01')`;
-      if (toMigrationInclusive === undefined) yield* insertPeerLink(sql);
+      if (toMigrationInclusive === undefined) {
+        yield* insertPeerLink(sql);
+        const pendingOp = "1".repeat(32);
+        const appliedOp = "2".repeat(32);
+        const undoOp = "3".repeat(32);
+        const preimage = JSON.stringify({ fingerprint: "before:0", undo: null });
+        yield* sql`INSERT INTO skill_operations
+          (op_id, issuer_session_id, request_id, target_identity, operation_kind, schema_version,
+            status, precondition_digest, plan_json, reserved_bytes, created_at, finished_at,
+            project_id, undo_of_op_id)
+          VALUES
+            (${pendingOp}, 'session-1', 'req-1', 'target:pending', 'setup', 1, 'pending',
+              ${"a".repeat(64)}, '{}', 0, 100, NULL, 'project-kept', NULL),
+            (${appliedOp}, 'session-1', 'req-2', 'target:applied', 'setup', 1, 'applied',
+              ${"a".repeat(64)}, '{}', 0, 101, 102, 'project-kept', NULL),
+            (${undoOp}, 'session-1', 'req-3', 'target:undo', 'setup', 1, 'applied',
+              ${"a".repeat(64)}, '{}', 0, 103, 104, 'project-kept', ${appliedOp})`;
+        yield* sql`INSERT INTO skill_operation_steps
+          (op_id, ordinal, expected_preimage, expected_postimage, state)
+          VALUES
+            (${pendingOp}, 0, ${preimage}, 'after:0', 'pending'),
+            (${appliedOp}, 0, ${preimage}, 'after:0', 'done'),
+            (${undoOp}, 0, ${preimage}, 'after:0', 'done')`;
+        yield* sql`INSERT INTO skill_operation_claims
+          (op_id, ordinal, logical_root_key, physical_root_key, leaf_key)
+          VALUES (${pendingOp}, 0, 'logical:kept:.agents/skills', 'physical:1:2:.agents/skills', NULL)`;
+      }
     }),
   );
   return databasePath;
@@ -186,6 +212,9 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
             webhooks: number;
             transfers: number;
             links: number;
+            skillOperations: number;
+            skillOperationSteps: number;
+            skillOperationClaims: number;
           }>`
             SELECT
               (SELECT COUNT(*) FROM auth_sessions) AS auth,
@@ -193,7 +222,10 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
               (SELECT COUNT(*) FROM scheduled_task_webhook_replay_keys) +
                 (SELECT COUNT(*) FROM scheduled_task_webhook_pending) AS webhooks,
               (SELECT COUNT(*) FROM orchestration_v2_projection_context_transfers) AS transfers,
-              (SELECT COUNT(*) FROM peer_environment_links) AS links`;
+              (SELECT COUNT(*) FROM peer_environment_links) AS links,
+              (SELECT COUNT(*) FROM skill_operations) AS skillOperations,
+              (SELECT COUNT(*) FROM skill_operation_steps) AS skillOperationSteps,
+              (SELECT COUNT(*) FROM skill_operation_claims) AS skillOperationClaims`;
           return { threads, events, sessions, pullRequest, project, leftovers };
         }),
       );
@@ -240,6 +272,9 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
         webhooks: 0,
         transfers: 0,
         links: 0,
+        skillOperations: 0,
+        skillOperationSteps: 0,
+        skillOperationClaims: 0,
       });
     }),
   );
