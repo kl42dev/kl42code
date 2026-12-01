@@ -35,6 +35,7 @@ import {
 } from "./skillsActionPanel.ts";
 import { createSkillsRelayReview } from "./skillsRelayReview.ts";
 import { revalidateSkillsDetail } from "./skillsActionRevalidation.ts";
+import { createSkillsToolsLaunch } from "./skillsToolsLaunch.ts";
 
 const denied = { ok: false, error: "denied" } as const;
 const stale = { ok: false, error: "stale" } as const;
@@ -68,7 +69,6 @@ export function createSkillsActions(
   let panel: ActionPanel | null = null;
   const pins = createSkillsPinEdits(read, auth, selectedDriver, () => panel);
   let tools: ActionPanel | null = null;
-  let seedTools = read().context.packageTools === true;
   const toolsTarget = () => (tools?.detail.kind === "package" ? tools.detail.target : null);
   const detail = () => panel?.detail ?? null;
   const canAct = () => read().visible && (!panel || panel.state.kind === "current");
@@ -100,6 +100,7 @@ export function createSkillsActions(
     value: SkillsDetail = { kind: "loading" },
     row?: SkillsRowView,
   ) {
+    toolsLaunch.reset();
     close();
     return (panel = createSkillsPanel(owners, read().launch, value, row));
   }
@@ -300,20 +301,7 @@ export function createSkillsActions(
     else settle(result);
   }
   function sourceChanged() {
-    if (seedTools && read().visible) {
-      const connect = read().tab === "connect";
-      const reason = connect ? connectToolsReason() : localToolsReason();
-      if (reason === "no-public-config" || (reason === "denied" && !auth.value().waiting))
-        seedTools = false;
-      if (!reason)
-        openTools(
-          connect
-            ? { kind: "connect", scope: null, source: null, packageId: null, revisionId: null }
-            : { kind: "local", ref: null },
-          undefined,
-          false,
-        );
-    }
+    toolsLaunch.advance();
     advance();
   }
   const {
@@ -342,6 +330,14 @@ export function createSkillsActions(
     live,
     actionRow,
   });
+  const toolsLaunch = createSkillsToolsLaunch({
+    read,
+    auth,
+    sources,
+    localReason: localToolsReason,
+    connectReason: connectToolsReason,
+    open: (target) => openTools(target, undefined, false),
+  });
   const checkout = createSkillsCheckoutActions({
     read,
     auth,
@@ -359,7 +355,6 @@ export function createSkillsActions(
     sources.rowReason(ref) ??
     (ref.kind === "connect" ? (source ? connectToolsReason(source) : "needs-choice") : local);
   function openTools(target: SkillsPackageTarget, row?: SkillsRowView, notify = true) {
-    seedTools = false;
     const owners =
       target.kind === "local"
         ? ["local" as const]
@@ -496,19 +491,11 @@ export function createSkillsActions(
       if (!localToolsReason()) openTools({ kind: "local", ref: null });
     },
     openConnectTools(scope) {
-      if (connectToolsReason()) return;
-      if (scope) sources.setTeamScope(scope, true);
-      const source = scope ? (sources.space(scope)?.ref ?? null) : null;
-      openTools({
-        kind: "connect",
-        scope: scope ?? null,
-        source,
-        packageId: null,
-        revisionId: null,
-      });
+      toolsLaunch.openConnect(scope);
+      changed();
     },
     closePackageTools() {
-      seedTools = false;
+      toolsLaunch.reset();
       tools = null;
       close();
       changed();
@@ -773,10 +760,10 @@ export function createSkillsActions(
       }
     },
     sourceChanged,
-    reset(seed: boolean) {
+    reset(seed: boolean, scope?: Parameters<typeof toolsLaunch.reset>[1]) {
       close();
       tools = null;
-      seedTools = seed;
+      toolsLaunch.reset(seed, scope);
     },
     portable(id: SkillsView["context"]["environmentId"]) {
       const active = runs.detail();
@@ -822,10 +809,13 @@ export function createSkillsActions(
         detailStatus: panel?.state.kind === "current" ? undefined : panel?.state.kind,
         packageTools: panel !== null && tools !== null,
         toolsTarget: panel ? toolsTarget() : null,
+        connectToolsLaunch: toolsLaunch.snapshot(),
         controls: {
           openLocalTools: skillCapability(localToolsReason()),
           openConnectTools: skillCapability(connectToolsReason()),
-          closePackageTools: skillCapability(seedTools || tools ? null : "needs-detail"),
+          closePackageTools: skillCapability(
+            toolsLaunch.present() || tools ? null : "needs-detail",
+          ),
           closeDetail: skillCapability(panel ? null : "needs-detail"),
           openInstructions: skillCapability(instructionsReason()),
           openCheckout: skillCapability(checkoutReason(false)),

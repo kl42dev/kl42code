@@ -55,6 +55,22 @@ import type {
 export type LocalRef = Extract<SkillsRowRef, { kind: "local" }>;
 export type PinScope = "thread" | "project" | "environment" | "driver";
 
+export interface SkillsManagerLaunchContext extends SkillsLaunchContext {
+  readonly connectScope?: ConnectRegistryScope;
+}
+
+export type SkillsConnectToolsLaunch =
+  | {
+      readonly kind: "pending";
+      readonly scope: ConnectRegistryScope;
+      readonly reason: "connect-loading" | "unavailable";
+    }
+  | {
+      readonly kind: "rejected";
+      readonly scope: ConnectRegistryScope;
+      readonly reason: "no-public-config" | "signed-out" | "space-not-found" | "denied" | "stale";
+    };
+
 export type SkillsDetail =
   | { readonly kind: "loading" }
   | {
@@ -193,6 +209,8 @@ export const skillsUnavailableReasons = [
   "inactive-lane",
   "no-more",
   "signed-out",
+  "connect-loading",
+  "space-not-found",
   "no-public-config",
   "unselected",
   "needs-project",
@@ -454,6 +472,8 @@ export type SkillsSelectedComponents =
   | { readonly kind: "components"; readonly ids: readonly LibraryComponentId[] };
 
 export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
+  readonly context: SkillsManagerLaunchContext;
+  readonly connectToolsLaunch: SkillsConnectToolsLaunch | null;
   readonly target: SkillsDraftTarget;
   readonly rows: readonly SkillsManagerRow[];
   readonly sources: readonly SkillsManagerSource[];
@@ -524,6 +544,7 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
   setSuspended(suspended: boolean): void;
   revalidate(): void;
   setContext(context: SkillsLaunchContext): void;
+  setContext(context: SkillsManagerLaunchContext): void;
   selectProject(projectId: ProjectId): void;
   returnToGroup(): void;
   setTeamScope(scope: ConnectSkillsScopeRef["scope"], selected: boolean): void;

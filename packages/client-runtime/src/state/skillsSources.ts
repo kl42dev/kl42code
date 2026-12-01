@@ -49,6 +49,7 @@ export function createSkillsSources(
   changed: () => void,
   invalidate: (id: SkillsOwner, evicted?: boolean) => void,
   connectConfigured: () => boolean = () => true,
+  connectSessionLoading: () => boolean = () => false,
 ) {
   const lanes = new Map<SkillsSourceId, Lane>();
   const proofs = new Map<
@@ -80,7 +81,28 @@ export function createSkillsSources(
     return lanes.has(ref.scope) && ready(s) && s?.ref === ref && s.role !== null ? s : null;
   };
   const connectReason = () =>
-    !connectConfigured() ? "no-public-config" : !shared?.account ? "signed-out" : null;
+    !shared?.account && connectSessionLoading()
+      ? "connect-loading"
+      : !connectConfigured()
+        ? "no-public-config"
+        : !shared?.account
+          ? "signed-out"
+          : null;
+  const connectLaunchReason = (scope: ConnectRegistryScope) => {
+    const reason = connectReason();
+    if (reason === "signed-out" && !shared) return "connect-loading";
+    if (reason) return reason;
+    const s = space(scope);
+    if (scope === "private") return s?.status === "denied" ? "denied" : null;
+    if (shared?.teamsStatus === "loading") return "connect-loading";
+    if (shared?.teamsStatus === "error") return "unavailable";
+    if (s) return s.status === "denied" ? "denied" : null;
+    if (shared?.teamsStatus === "ready") return "space-not-found";
+    const personal = space("private");
+    if (!personal || personal.status === "idle" || personal.status === "loading")
+      return "connect-loading";
+    return personal.status === "error" ? "unavailable" : "space-not-found";
+  };
   const surfaceReason = () => (read().suspended ? "suspended" : !read().visible ? "hidden" : null);
   const scopeReason = (ref: ConnectSkillsScopeRef): SkillsUnavailable | null => {
     const s = space(ref.scope);
@@ -641,6 +663,8 @@ export function createSkillsSources(
     exact,
     space,
     connectReason,
+    connectLaunchReason,
+    connectAccount: () => shared?.account ?? null,
     scopeReason,
     moreReason,
     retry,
@@ -675,8 +699,15 @@ export function createSkillsSources(
     ): NonNullable<SkillsManagerSnapshot["emptyReason"]> {
       const shown = sources.filter(({ id }) => active(id));
       if (shown.some(({ status }) => status === "loading")) return "loading";
-      if (read().tab === "connect" && !query() && connectReason())
-        return connectConfigured() ? "signed-out" : "unavailable";
+      if (read().tab === "connect" && !query()) {
+        const reason = connectReason();
+        if (reason)
+          return reason === "connect-loading"
+            ? "loading"
+            : reason === "signed-out"
+              ? "signed-out"
+              : "unavailable";
+      }
       if (
         !shown.some(
           ({ status }) => status === "ready" || status === "partial" || status === "truncated",

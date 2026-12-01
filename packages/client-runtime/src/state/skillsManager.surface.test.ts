@@ -211,6 +211,7 @@ function setup(
     readonly connect?: ConnectSkillsSnapshot;
     readonly hasCloudPublicConfig?: boolean;
     readonly destinations?: Inputs["destinations"];
+    readonly connectSessionLoading?: Atom.Atom<boolean>;
   } = {},
 ) {
   const registry = AtomRegistry.make();
@@ -367,6 +368,7 @@ function setup(
     commands,
     hasCloudPublicConfig: options.hasCloudPublicConfig ?? true,
     ...(options.destinations && { destinations: options.destinations }),
+    ...(options.connectSessionLoading && { connectSessionLoading: options.connectSessionLoading }),
   });
 
   const when = (predicate: (state: SkillsManagerSnapshot) => boolean) => {
@@ -394,6 +396,7 @@ function setup(
     adapter,
     counts,
     store,
+    demand,
     retrySpace,
     openPackage,
     previewPull,
@@ -409,6 +412,119 @@ function setup(
 }
 
 describe("Skills published surface", () => {
+  it.each(["command", "launch"] as const)(
+    "keeps a named Connect tools %s until the account and team directory are ready",
+    (entry) => {
+      const connectSessionLoading = Atom.make(true);
+      const context = {
+        ...baseContext,
+        requestedTab: "connect" as const,
+        ...(entry === "launch" && { connectScope: team1, packageTools: true }),
+      };
+      using h = setup({ context, connectSessionLoading });
+      h.adapter.setVisible(true);
+      if (entry === "command") h.adapter.openConnectTools(team1);
+      expect(h.adapter.getSnapshot()).toMatchObject({
+        controls: { openConnectTools: { enabled: false, reason: "connect-loading" } },
+        connectToolsLaunch: { kind: "pending", scope: team1, reason: "connect-loading" },
+        detail: null,
+      });
+
+      const personal = makeSpace("private");
+      const directory = { account, spaces: [personal], evictionGeneration: 0 };
+      h.publishConnect({ ...directory, teamsStatus: "loading" });
+      h.registry.set(connectSessionLoading, false);
+      expect(h.adapter.getSnapshot()).toMatchObject({
+        connectToolsLaunch: { kind: "pending", scope: team1, reason: "connect-loading" },
+        detail: null,
+      });
+      h.publishConnect({ ...directory, teamsStatus: "error" });
+      expect(h.adapter.getSnapshot().connectToolsLaunch).toMatchObject({
+        kind: "pending",
+        reason: "unavailable",
+      });
+
+      const team = makeSpace(team1);
+      const ready = { ...directory, spaces: [personal, team], teamsStatus: "ready" as const };
+      h.adapter.setSuspended(true);
+      h.publishConnect(ready);
+      expect(h.adapter.getSnapshot().detail).toBeNull();
+      h.adapter.setSuspended(false);
+      const opened = h.adapter.getSnapshot();
+      expect(opened).toMatchObject({
+        connectToolsLaunch: null,
+        detail: { kind: "package", target: { kind: "connect", scope: team1, source: team.ref } },
+        teamScopes: [team1],
+      });
+      h.publishConnect(ready);
+      expect(h.adapter.getSnapshot().detail).toBe(opened.detail);
+      expect(h.demand.mock.calls.filter(([{ scopes }]) => scopes.includes(team1))).toHaveLength(1);
+    },
+  );
+
+  it.each(["signed-out", "no-public-config", "space-not-found"] as const)(
+    "settles a cold named Connect tools launch with %s and does not replay it",
+    (reason) => {
+      const connectSessionLoading = Atom.make(true);
+      const personal = makeSpace("private");
+      const home = {
+        account,
+        spaces: [personal],
+        evictionGeneration: 0,
+        teamsStatus: "ready" as const,
+      };
+      using h = setup({
+        connectSessionLoading,
+        hasCloudPublicConfig: reason !== "no-public-config",
+      });
+      h.adapter.setVisible(true);
+      h.adapter.openConnectTools(team1);
+      expect(h.adapter.getSnapshot().connectToolsLaunch).toMatchObject({ kind: "pending" });
+      if (reason === "space-not-found") h.publishConnect(home);
+      h.registry.set(connectSessionLoading, false);
+      expect(h.adapter.getSnapshot()).toMatchObject({
+        detail: null,
+        connectToolsLaunch: { kind: "rejected", scope: team1, reason },
+      });
+      h.publishConnect({ ...home, spaces: [personal, makeSpace(team1)] });
+      expect(h.adapter.getSnapshot().detail).toBeNull();
+    },
+  );
+
+  it.each(["context", "a carried launch seed", "another detail"] as const)(
+    "cancels a pending named Connect tools link on %s",
+    async (cancel) => {
+      const connectSessionLoading = Atom.make(true);
+      const context = {
+        ...baseContext,
+        ...(cancel === "a carried launch seed" && {
+          connectScope: team1,
+          packageTools: true,
+        }),
+      };
+      using h = setup({ context, connectSessionLoading });
+      h.adapter.setVisible(true);
+      if (!context.connectScope) h.adapter.openConnectTools(team1);
+      expect(h.adapter.getSnapshot().connectToolsLaunch).toMatchObject({ kind: "pending" });
+      if (cancel === "another detail") {
+        await expect(h.adapter.openPins("project")).resolves.toMatchObject({ ok: true });
+      } else {
+        h.adapter.setContext({ ...context, savedThreadId: null, draftProjectId: project });
+      }
+      h.publishConnect({
+        account,
+        spaces: [makeSpace("private"), makeSpace(team1)],
+        teamsStatus: "ready",
+        evictionGeneration: 0,
+      });
+      h.registry.set(connectSessionLoading, false);
+      expect(h.adapter.getSnapshot().connectToolsLaunch).toBeNull();
+      expect(h.adapter.getSnapshot().detail?.kind ?? null).toBe(
+        cancel === "another detail" ? "pins" : null,
+      );
+    },
+  );
+
   it("publishes late destinations and catalog changes to rows and the open Connect detail", async () => {
     const linked = EnvironmentId.make("linked");
     const third = EnvironmentId.make("third");

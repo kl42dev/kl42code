@@ -151,6 +151,7 @@ function setup(
     readonly connect?: ConnectSkillsSnapshot;
     readonly hasCloudPublicConfig?: boolean;
     readonly destinations?: Inputs["destinations"];
+    readonly connectSessionLoading?: Atom.Atom<boolean>;
   } = {},
 ) {
   const registry = AtomRegistry.make();
@@ -308,6 +309,7 @@ function setup(
     connect: connectFactory,
     commands,
     ...(options.destinations && { destinations: options.destinations }),
+    ...(options.connectSessionLoading && { connectSessionLoading: options.connectSessionLoading }),
     hasCloudPublicConfig: options.hasCloudPublicConfig ?? true,
   });
   const when = (predicate: (state: SkillsManagerSnapshot) => boolean) => {
@@ -2786,6 +2788,19 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   accountTools.open();
   accountTools.adapter.openConnectTools();
   save("accountTools", accountTools.adapter);
+  const connectSessionLoading = Atom.make(true);
+  const namedContext = { ...context, connectScope: team };
+  using coldTools = setup({ context: namedContext, connectSessionLoading });
+  coldTools.open();
+  save("namedToolsWaitingForSession", coldTools.adapter);
+  coldTools.publishConnect({ ...remote([personal]), teamsStatus: "loading" });
+  coldTools.registry.set(connectSessionLoading, false);
+  save("namedToolsWaitingForDirectory", coldTools.adapter);
+  coldTools.publishConnect(remote([personal, teamSpace]));
+  save("namedToolsOpened", coldTools.adapter);
+  using absentTools = setup({ context: namedContext, connect: remote([personal]) });
+  absentTools.open();
+  save("namedToolsSpaceNotFound", absentTools.adapter);
   using noConfig = setup({ hasCloudPublicConfig: false });
   noConfig.adapter.setTab("connect");
   noConfig.open();
