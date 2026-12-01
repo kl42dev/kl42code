@@ -176,6 +176,7 @@ const { Slot, mocks } = vi.hoisted(() => ({
       readonly onResumeQueue: (() => Promise<void>) | null;
       readonly serverConfig: ServerConfig | null;
     } | null,
+    composerRenderCount: 0,
   },
 }));
 
@@ -779,6 +780,7 @@ vi.mock("./ThreadComposer", () => ({
     readonly onResumeQueue: (() => Promise<void>) | null;
     readonly serverConfig: ServerConfig | null;
   }) => {
+    mocks.composerRenderCount += 1;
     mocks.capturedComposerProps = props;
     return (
       <div data-testid="composer-actions">
@@ -913,6 +915,7 @@ beforeEach(() => {
   mocks.detailRefReady = true;
   mocks.navState = undefined;
   mocks.capturedComposerProps = null;
+  mocks.composerRenderCount = 0;
 });
 
 afterEach(() => {
@@ -2734,6 +2737,236 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
           }
         });
       }),
+  );
+
+  it.effect("causes zero extra route or composer renders across gate-off thread updates", () =>
+    Effect.gen(function* () {
+      const threadRef = mocks.selectedThreadRef;
+      const gateOffCapabilities = {
+        repositoryIdentity: false,
+        threadStop: true,
+      } as const;
+      mocks.serverConfig = {
+        environment: { capabilities: gateOffCapabilities },
+        providers: [],
+        usageLimitSources: [],
+      } as unknown as ServerConfig;
+      const mutations: CommandId[] = [];
+      const feedbackStreams: CommandId[] = [];
+      const session: RpcSession = {
+        client: {
+          [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: ({ commandId }) =>
+            Effect.sync(() => {
+              mutations.push(commandId);
+              return { sequence: 1 };
+            }),
+          [ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop]: ({ commandId }) =>
+            Stream.suspend(() => {
+              feedbackStreams.push(commandId);
+              return Stream.empty;
+            }),
+        } as Pick<
+          WsRpcProtocolClient,
+          | typeof ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop
+          | typeof ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop
+        > as WsRpcProtocolClient,
+        initialConfig: Effect.die("unused"),
+        subscribeServerConfig: () => Stream.empty,
+        ready: Effect.void,
+        probe: Effect.void,
+        inboundFrames: Effect.succeed(0),
+        closed: Effect.never,
+      };
+      const origin = "https://environment.example.test";
+      const target = new PrimaryConnectionTarget({
+        environmentId: threadRef.environmentId,
+        label: "Local",
+        httpBaseUrl: origin,
+        wsBaseUrl: "wss://environment.example.test",
+      });
+      const prepared: PreparedConnection = {
+        environmentId: threadRef.environmentId,
+        label: target.label,
+        httpBaseUrl: origin,
+        socketUrl: "wss://environment.example.test/ws",
+        httpAuthorization: null,
+        target,
+      };
+      const supervisor = EnvironmentSupervisor.of({
+        target,
+        state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+          ...AVAILABLE_CONNECTION_STATE,
+          phase: "connected",
+        }),
+        session: yield* SubscriptionRef.make(Option.some(session)),
+        prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      });
+      const authSession: AuthSessionState = {
+        authenticated: true,
+        auth: {
+          policy: "remote-reachable",
+          bootstrapMethods: [],
+          sessionMethods: [],
+          sessionCookieName: "test",
+        },
+        permissions: [AuthOrchestrationOperateScope],
+      };
+      const runtime = Atom.runtime(
+        Layer.mergeAll(
+          Layer.succeed(EnvironmentRegistry, {
+            followStream: (_id, stream) =>
+              Stream.provideService(stream, EnvironmentSupervisor, supervisor),
+            run: (_id, effect) => Effect.provideService(effect, EnvironmentSupervisor, supervisor),
+            runStream: (_id, stream) =>
+              Stream.provideService(stream, EnvironmentSupervisor, supervisor),
+          } as EnvironmentRegistry["Service"]),
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make((request) =>
+              Effect.sync(() => HttpClientResponse.fromWeb(request, Response.json(authSession))),
+            ),
+          ),
+          Layer.succeed(
+            SecureRandom.SecureRandom,
+            SecureRandom.make((size) => new Uint8Array(size)),
+          ),
+        ),
+      );
+
+      const remoteSubagent = {
+        id: NodeId.make("remote-node-gate-off"),
+        threadId: threadRef.threadId,
+        runId: null,
+        parentNodeId: NodeId.make("root"),
+        origin: "app_owned" as const,
+        createdBy: "agent" as const,
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: v2Projection.thread.providerInstanceId,
+        providerThreadId: null,
+        childThreadId: null,
+        remoteChild: {
+          environmentId: EnvironmentId.make("peer"),
+          threadId: ThreadId.make("child"),
+          label: "Peer",
+        },
+        nativeTaskRef: null,
+        prompt: "",
+        title: null,
+        model: null,
+        status: "running" as const,
+        result: null,
+        startedAt: v2Now,
+        completedAt: null,
+        updatedAt: v2Now,
+      };
+      const localSubagent = {
+        ...remoteSubagent,
+        id: NodeId.make("local-node-gate-off"),
+        origin: "provider_native" as const,
+        remoteChild: undefined,
+      };
+
+      const quietAtom = Atom.make({
+        environmentId: threadRef.environmentId,
+        projection: {
+          ...v2Projection,
+          subagents: [] as typeof v2Projection.subagents,
+          messages: [] as typeof v2Projection.messages,
+        },
+      });
+      const capsAtom = Atom.make({
+        session,
+        capabilities: gateOffCapabilities,
+      });
+      const registry = AtomRegistry.make();
+      const bind = createRemoteComposerStop(runtime, {
+        quietThreadAtom: () => quietAtom,
+        server: { composerStopCapabilitiesAtom: () => capsAtom },
+        interruptTurn: { label: "legacy", run: () => Effect.die("unexpected legacy interrupt") },
+      });
+      mocks.bindStopOverride = (ref) => bind(registry, ref, { client: "mobile", access: "direct" });
+
+      const onRouteRender = vi.fn();
+      yield* Effect.promise(async () => {
+        vi.useFakeTimers();
+        try {
+          act(() => {
+            root.render(
+              <Profiler id="thread-route-gate-off" onRender={onRouteRender}>
+                <ThreadRouteScreen
+                  route={{
+                    params: {
+                      environmentId: String(threadRef.environmentId),
+                      threadId: String(threadRef.threadId),
+                    },
+                  }}
+                />
+              </Profiler>,
+            );
+          });
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(0);
+          });
+          expect(mocks.capturedComposerProps?.guardedStopHandlesPress).toBe(false);
+          expect(mutations).toEqual([]);
+          expect(feedbackStreams).toEqual([]);
+
+          const routeRendersAfterSettle = onRouteRender.mock.calls.length;
+          const composerRendersAfterSettle = mocks.composerRenderCount;
+
+          // Stream 100 assistant/output chunks into the quiet thread atom.
+          act(() => {
+            for (let i = 0; i < 100; i += 1) {
+              const current = registry.get(quietAtom);
+              registry.set(quietAtom, {
+                ...current,
+                projection: {
+                  ...current.projection,
+                  messages: [
+                    {
+                      id: `msg-gate-off-${i}`,
+                      role: "assistant",
+                      text: `chunk ${i}`,
+                      createdAt: v2Now,
+                    } as unknown as (typeof current.projection.messages)[number],
+                  ],
+                },
+              });
+            }
+          });
+          expect(onRouteRender.mock.calls.length).toBe(routeRendersAfterSettle);
+          expect(mocks.composerRenderCount).toBe(composerRendersAfterSettle);
+
+          // Transition work states (idle -> remote subagent -> idle -> local subagent -> idle) with gate off.
+          for (const subagents of [[remoteSubagent], [], [localSubagent], []] as const) {
+            act(() => {
+              const current = registry.get(quietAtom);
+              registry.set(quietAtom, {
+                ...current,
+                projection: {
+                  ...current.projection,
+                  subagents: [...subagents],
+                },
+              });
+            });
+          }
+
+          expect(onRouteRender.mock.calls.length).toBe(routeRendersAfterSettle);
+          expect(mocks.composerRenderCount).toBe(composerRendersAfterSettle);
+          expect(mutations).toEqual([]);
+          expect(feedbackStreams).toEqual([]);
+          expect(mocks.interruptTurn).not.toHaveBeenCalled();
+          expect(mocks.announceForAccessibilityWithOptions).not.toHaveBeenCalled();
+        } finally {
+          act(() => root.unmount());
+          registry.dispose();
+          vi.useRealTimers();
+        }
+      });
+    }),
   );
 
   it.effect.each([

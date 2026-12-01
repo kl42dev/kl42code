@@ -61,6 +61,36 @@ const announcementTrackers = new WeakMap<
   ComposerStopAnnouncementTracker
 >();
 const retainerCounts = new WeakMap<MobileComposerStopController, number>();
+const snapshotReaders = new WeakMap<MobileComposerStopController, () => ComposerStopSnapshot>();
+
+/**
+ * Collapses idle, unowned snapshots (which differ only in unused `action` fields) to one stable
+ * reference so gate-off and local-only work transitions do not re-render the route or composer.
+ */
+function selectMobileComposerStopSnapshot(snapshot: ComposerStopSnapshot): ComposerStopSnapshot {
+  if (
+    !snapshot.handlesPress &&
+    snapshot.phase === "cleared" &&
+    snapshot.feedback === null &&
+    snapshot.notice === null &&
+    !snapshot.canDismiss
+  ) {
+    return EMPTY_COMPOSER_STOP_SNAPSHOT;
+  }
+  return snapshot;
+}
+
+function snapshotReaderFor(
+  controller: MobileComposerStopController | null,
+): () => ComposerStopSnapshot {
+  if (controller === null) return GET_EMPTY_SNAPSHOT;
+  let reader = snapshotReaders.get(controller);
+  if (reader === undefined) {
+    reader = () => selectMobileComposerStopSnapshot(controller.getSnapshot());
+    snapshotReaders.set(controller, reader);
+  }
+  return reader;
+}
 
 function announcementTrackerFor(
   controller: MobileComposerStopController | null,
@@ -92,7 +122,7 @@ function useMobileComposerStop(
   const controller = bindController(thread, access);
   const snapshot = useSyncExternalStore(
     controller === null ? NO_OP_SUBSCRIBE : controller.subscribe,
-    controller === null ? GET_EMPTY_SNAPSHOT : controller.getSnapshot,
+    snapshotReaderFor(controller),
   );
   return { controller, snapshot };
 }
