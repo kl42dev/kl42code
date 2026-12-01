@@ -242,7 +242,9 @@ import * as GitSkillExcludes from "./skills/GitSkillExcludes.ts";
 import * as SkillMutationSource from "./skills/SkillMutationSource.ts";
 import * as SkillMutationTarget from "./skills/SkillMutationTarget.ts";
 import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
+import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
 import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
+import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
@@ -447,15 +449,21 @@ const layerPlatformServices = DocumentText.layer.pipe(
 
 const layerPersistence = Layer.empty.pipe(Layer.provideMerge(SqlitePersistence.layerConfig));
 
-// One lower Skills layer built after server ownership and below GitManager, TaskFolders,
-// StorageCleanup, and orchestration.
-export const layerLowerSkills = Layer.mergeAll(
+const layerLowerSkillsCore = Layer.mergeAll(
   SkillOperationJournal.layer,
+  SkillOperationReviews.layer,
   SkillMutationWorker.layer,
   SkillMutationTarget.layer,
   GitSkillExcludes.layer,
 ).pipe(
   Layer.provide(Layer.mergeAll(ProjectStore.layer, ProjectionStoreV2.layer, TaskFolderStore.layer)),
+);
+
+// One lower Skills layer built after server ownership and below GitManager, TaskFolders,
+// StorageCleanup, and orchestration.
+export const layerLowerSkills = SkillOperationExecutor.layerReadiness.pipe(
+  Layer.provideMerge(SkillOperationExecutor.layer),
+  Layer.provideMerge(layerLowerSkillsCore),
 );
 
 const layerVcsDriverRegistry = VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer));

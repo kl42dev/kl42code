@@ -1035,6 +1035,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
       for (const lowerEntry of [
         "SkillMutationTarget.ts",
         "SkillOperationJournal.ts",
+        "SkillOperationExecutor.ts",
         "SkillMutationWorker.ts",
         "GitSkillExcludes.ts",
       ] as const) {
