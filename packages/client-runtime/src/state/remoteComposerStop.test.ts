@@ -250,7 +250,9 @@ it.effect.each([
             ? { kind: "guarded_remote", enabled: true, label: "stop_thread" }
             : { kind: "none", enabled: false, reason: "permission_denied" },
         );
-        expect(await controller.press()).toEqual({ kind: allowed ? "guarded" : "ignored" });
+        expect(await controller.press()).toEqual(
+          allowed ? { kind: "guarded" } : { kind: "ignored", reason: "unavailable" },
+        );
         if (allowed) {
           await settled.promise;
           expect(mutations).toHaveLength(1);
@@ -370,7 +372,10 @@ it.effect(
         expect(h.bind(registry, thread, options)).toBe(background);
         unsubscribeBackground();
         expect(background.getSnapshot().phase).toBe("cleared");
-        expect(yield* Effect.promise(() => composer.press())).toEqual({ kind: "ignored" });
+        expect(yield* Effect.promise(() => composer.press())).toEqual({
+          kind: "ignored",
+          reason: "unbound",
+        });
 
         const replacement = h.bind(registry, thread, options);
         expect(replacement).not.toBe(composer);
@@ -473,9 +478,9 @@ function setup(
     advance: (ms: number) => {
       clock += ms;
     },
-    update: (next: Partial<StopFacts<typeof socket>>) => {
+    update: (next: Partial<StopFacts<typeof socket>>, publish = true) => {
       facts = { ...facts, ...next };
-      changed?.();
+      if (publish) changed?.();
     },
   };
 }
@@ -495,12 +500,12 @@ it("keeps the first guarded press and reader while Stop is pending", async () =>
   const background = view.press();
   const composer = view.press();
   expect(allocate).toHaveBeenCalledOnce();
-  await expect(composer).resolves.toMatchObject({ kind: "ignored" });
+  await expect(composer).resolves.toEqual({ kind: "ignored", reason: "in_flight" });
   expect(view.mutations).toEqual([]);
   commandId.resolve(CommandId.make("guarded-press"));
   await entered.promise;
 
-  expect(await view.press()).toMatchObject({ kind: "ignored" });
+  expect(await view.press()).toEqual({ kind: "ignored", reason: "in_flight" });
   expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
   reply.resolve("accepted");
   await background;
@@ -508,7 +513,7 @@ it("keeps the first guarded press and reader while Stop is pending", async () =>
   const firstReader = view.reads[0]!;
   firstReader.emit(decode(wire.pending));
   const pending = view.getSnapshot();
-  expect(await view.press()).toMatchObject({ kind: "ignored" });
+  expect(await view.press()).toEqual({ kind: "ignored", reason: "in_flight" });
   expect(allocate).toHaveBeenCalledOnce();
   expect(view.reads).toEqual([firstReader]);
   expect(firstReader.signal.aborted).toBe(false);
@@ -520,6 +525,25 @@ it("keeps the first guarded press and reader while Stop is pending", async () =>
   });
   view.unmount();
 });
+
+it.each([
+  ["the socket closes", { connection: null }],
+  ["permission is lost", { canOperate: false }],
+] as const)(
+  "reports a previously available Stop as unavailable when %s",
+  async (_reason, facts) => {
+    const view = setup();
+    const rendered = view.getSnapshot();
+    expect(rendered.handlesPress).toBe(true);
+    view.update(facts, false);
+
+    expect(await view.press()).toEqual({ kind: "ignored", reason: "unavailable" });
+    expect(view.mutations).toEqual([]);
+    expect(view.reads).toEqual([]);
+    expect(view.getSnapshot()).toBe(rendered);
+    view.unmount();
+  },
+);
 
 it("drops late frames from a dismissed guarded press", async () => {
   const view = setup({ facts: { threadStop: false } });
@@ -873,7 +897,7 @@ it.each([
     notice: null,
     canDismiss: false,
   });
-  expect(await view.press()).toMatchObject({ kind: "ignored" });
+  expect(await view.press()).toEqual({ kind: "ignored", reason: "in_flight" });
   expect(view.mutations).toEqual([
     { kind: "guarded", id: "guarded-press" },
     { kind: "legacy", runId: undefined },

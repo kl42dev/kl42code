@@ -21,7 +21,9 @@ export interface ComposerStopController<Legacy = unknown> {
   readonly subscribe: (listener: () => void) => () => void;
   readonly dismiss: () => void;
   readonly press: () => Promise<
-    { readonly kind: "ignored" | "guarded" } | { readonly kind: "legacy"; readonly result: Legacy }
+    | { readonly kind: "ignored"; readonly reason: "in_flight" | "unavailable" | "unbound" }
+    | { readonly kind: "guarded" }
+    | { readonly kind: "legacy"; readonly result: Legacy }
   >;
 }
 
@@ -223,10 +225,13 @@ export function createComposerStopStore<C extends object, Legacy>(
     },
     dismiss: clearPress,
     async press() {
-      if (unwatch === null || snapshot.phase === "pending") return { kind: "ignored" } as const;
+      if (unwatch === null) return { kind: "ignored", reason: "unbound" } as const;
+      if (snapshot.phase === "pending") return { kind: "ignored", reason: "in_flight" } as const;
       const facts = transport.read();
       const action = actionFor(facts);
-      if (!action.enabled || facts.connection === null) return { kind: "ignored" } as const;
+      if (!action.enabled || facts.connection === null) {
+        return { kind: "ignored", reason: "unavailable" } as const;
+      }
       if (action.kind !== "guarded_remote") {
         const ticket = snapshot.handlesPress ? Symbol() : null;
         legacyPending = ticket;
