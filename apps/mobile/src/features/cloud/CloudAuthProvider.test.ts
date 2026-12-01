@@ -1,4 +1,8 @@
-import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import {
+  hostedManagedRelaySessionReadyAtom,
+  managedRelaySessionAtom,
+} from "@t3tools/client-runtime/relay";
+import * as commands from "@t3tools/client-runtime/state/runtime";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -112,15 +116,33 @@ describe("cloudAccountService", () => {
   it("retries an activation whose draft restore failed on the next emission", async () => {
     const { clerk, emit } = fakeClerk();
     using _detach = { [Symbol.dispose]: cloudAccountService.attach(clerk) };
+    appAtomRegistry.set(hostedManagedRelaySessionReadyAtom, false);
     vi.mocked(restoreCloudComposerDrafts).mockRejectedValueOnce(new Error("Storage busy."));
+    const failed = Promise.withResolvers<void>();
+    using _report = vi
+      .spyOn(commands, "reportAtomCommandResult")
+      .mockImplementation((_result, options) => {
+        if (options?.label === "cloud account activation") failed.resolve();
+      });
 
     emit("account-1");
-    await vi.waitFor(() => expect(cloudAccountService.getState()._tag).toBe("Failed"));
+    await failed.promise;
+    expect(cloudAccountService.getState()._tag).toBe("Failed");
     expect(appAtomRegistry.get(managedRelaySessionAtom)).toBeNull();
+    expect(vi.mocked(setAgentAwarenessRelayTokenProvider)).not.toHaveBeenCalled();
+    expect(appAtomRegistry.get(hostedManagedRelaySessionReadyAtom)).toBe(true);
 
+    const activated = Promise.withResolvers<void>();
+    using _observe = {
+      [Symbol.dispose]: appAtomRegistry.subscribe(managedRelaySessionAtom, (session) => {
+        if (session?.accountId === "account-1") activated.resolve();
+      }),
+    };
     emit("account-1");
-    await vi.waitFor(() =>
-      expect(appAtomRegistry.get(managedRelaySessionAtom)?.accountId).toBe("account-1"),
+    await activated.promise;
+    expect(vi.mocked(setAgentAwarenessRelayTokenProvider)).toHaveBeenCalledExactlyOnceWith(
+      expect.any(Function),
+      "account-1",
     );
   });
 });
