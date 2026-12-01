@@ -99,6 +99,21 @@ const SkillFinishDetailsSchema = Struct({
 /** @public Consumed by S2-C when the executor lands. */
 export type SkillFinishDetails = typeof SkillFinishDetailsSchema.Type;
 
+const preparedReceiptTag: unique symbol = Symbol("PreparedStepReceipt");
+const preparedFinishDetailsTag: unique symbol = Symbol("PreparedFinishDetails");
+/** @public Consumed by S2-C when the executor lands. */
+export type PreparedStepReceipt = { readonly [preparedReceiptTag]: string };
+/** @public Consumed by S2-C when the executor lands. */
+export type PreparedFinishDetails = { readonly [preparedFinishDetailsTag]: string };
+const isPreparedReceipt = (
+  value: SkillStepReceipt | PreparedStepReceipt,
+): value is PreparedStepReceipt =>
+  typeof value === "object" && value !== null && preparedReceiptTag in value;
+const isPreparedFinishDetails = (
+  value: SkillFinishDetails | PreparedFinishDetails,
+): value is PreparedFinishDetails =>
+  typeof value === "object" && value !== null && preparedFinishDetailsTag in value;
+
 const StoredPreimage = Schema.fromJsonString(
   Struct({
     fingerprint: Schema.String,
@@ -826,12 +841,31 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const prepareStepReceipt = Effect.fn("SkillOperationJournal.prepareStepReceipt")(function* (
+    receipt: SkillStepReceipt,
+  ): Effect.fn.Return<PreparedStepReceipt, SkillOperationJournalRefused> {
+    yield* requireStandalone();
+    return Object.freeze({ [preparedReceiptTag]: yield* receiptCodec.encode(receipt) });
+  });
+
+  const prepareFinishDetails = Effect.fn("SkillOperationJournal.prepareFinishDetails")(function* (
+    details: SkillFinishDetails,
+  ): Effect.fn.Return<PreparedFinishDetails, SkillOperationJournalRefused> {
+    yield* requireStandalone();
+    return Object.freeze({ [preparedFinishDetailsTag]: yield* finishDetailsCodec.encode(details) });
+  });
+
   const markStepDone = Effect.fn("SkillOperationJournal.markStepDone")(function* (
     opId: SkillOperationId,
     ordinal: number,
-    receipt?: SkillStepReceipt,
+    receipt?: SkillStepReceipt | PreparedStepReceipt,
   ) {
-    const receiptJson = receipt === undefined ? null : yield* receiptCodec.encode(receipt);
+    const receiptJson =
+      receipt === undefined
+        ? null
+        : isPreparedReceipt(receipt)
+          ? receipt[preparedReceiptTag]
+          : (yield* prepareStepReceipt(receipt))[preparedReceiptTag];
     yield* durable(
       Effect.gen(function* () {
         const [step] = yield* sql<{
@@ -865,9 +899,14 @@ const make = Effect.gen(function* () {
   const transition = Effect.fn("SkillOperationJournal.transition")(function* (
     opId: SkillOperationId,
     status: SkillOperationFinishedStatus | "retired",
-    details?: SkillFinishDetails,
+    details?: SkillFinishDetails | PreparedFinishDetails,
   ) {
-    const detailsJson = details === undefined ? null : yield* finishDetailsCodec.encode(details);
+    const detailsJson =
+      details === undefined
+        ? null
+        : isPreparedFinishDetails(details)
+          ? details[preparedFinishDetailsTag]
+          : (yield* prepareFinishDetails(details))[preparedFinishDetailsTag];
     yield* durable(
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
@@ -928,7 +967,7 @@ const make = Effect.gen(function* () {
   const finish = (
     opId: SkillOperationId,
     status: SkillOperationFinishedStatus,
-    details?: SkillFinishDetails,
+    details?: SkillFinishDetails | PreparedFinishDetails,
   ) => transition(opId, status, details);
   const retireRepair = (opId: SkillOperationId) => transition(opId, "retired");
 
@@ -1074,6 +1113,8 @@ const make = Effect.gen(function* () {
     findByRequest,
     findById,
     retireRepair,
+    prepareStepReceipt,
+    prepareFinishDetails,
     markStepDone,
     finish,
     recordUndo,

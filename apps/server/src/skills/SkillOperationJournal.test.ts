@@ -1856,12 +1856,17 @@ it.effect(
           );
           assert.equal(inverse.operation.undoOfOpId, orig.operation.opId);
 
+          const preparedUndoReceipt = yield* journal.prepareStepReceipt({
+            version: 1,
+            kind: "absent",
+          });
+          const preparedUndoDetails = yield* journal.prepareFinishDetails({
+            version: 1,
+            targets: [{ ordinal: 0, status: "applied" }],
+          });
           const settleInverse = Effect.gen(function* () {
-            yield* journal.markStepDone(inverse.operation.opId, 0, { version: 1, kind: "absent" });
-            yield* journal.finish(inverse.operation.opId, "applied", {
-              version: 1,
-              targets: [{ ordinal: 0, status: "applied" }],
-            });
+            yield* journal.markStepDone(inverse.operation.opId, 0, preparedUndoReceipt);
+            yield* journal.finish(inverse.operation.opId, "applied", preparedUndoDetails);
             yield* journal.recordUndo(orig.operation.opId, inverse.operation.opId);
           });
 
@@ -2086,4 +2091,119 @@ it.effect("preserves an Undo request identity after its source operation is evic
       }),
     );
   }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "encodes receipts and finish details outside any SQLite writer, including on the atomic settlement path",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath, use: open } = yield* fixture(false, "FULL", true);
+      const probeDb = new NodeSqlite.DatabaseSync(dbPath);
+      probeDb.exec("PRAGMA busy_timeout = 0;");
+      const isWriterFree = () => {
+        try {
+          probeDb.exec("BEGIN IMMEDIATE; ROLLBACK;");
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      try {
+        yield* open(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const journal = yield* SkillOperationJournal;
+            const durable = NodeSqliteClient.withDurableTransaction(sql);
+            const oneStep = [{ preimage: "before", postimage: "after", undo: null }];
+            const rootClaim = claim("logical:encode-root", "physical:11:1", null);
+            const receipt: Journal.SkillStepReceipt = {
+              version: 1,
+              kind: "link",
+              identity: { dev: "11", ino: "22" },
+              literalDigest: `sha256:${"e".repeat(64)}`,
+            };
+            const finishDetails: Journal.SkillFinishDetails = {
+              version: 1,
+              reason: "settled-cleanly",
+              targets: [{ ordinal: 0, status: "applied" }],
+            };
+
+            const orig = yield* journal.reserve(
+              { ...input("encode-orig", "/encode/orig"), kind: "setup", steps: oneStep },
+              admissionOf([rootClaim]),
+            );
+            const originalStringify = JSON.stringify;
+            const encodeWhileWriterHeld: boolean[] = [];
+            using _stringifySpy = vi
+              .spyOn(JSON, "stringify")
+              .mockImplementation((value, replacer, space) => {
+                encodeWhileWriterHeld.push(!isWriterFree());
+                return originalStringify(value, replacer as never, space);
+              });
+
+            // Standalone calls encode before opening their own writer.
+            yield* journal.markStepDone(orig.operation.opId, 0, receipt);
+            yield* journal.finish(orig.operation.opId, "applied", finishDetails);
+            assert.equal(encodeWhileWriterHeld.length, 2);
+            assert.deepEqual(encodeWhileWriterHeld, [false, false]);
+
+            // Atomic caller-owned durable transaction path: prepare outside any writer,
+            // refuse unprepared/prepare calls inside the writer, and do zero JSON encoding under it.
+            const inverse = yield* journal.reserve(
+              { ...input("encode-undo", "/encode/undo"), kind: "setup", steps: oneStep },
+              admissionOf([rootClaim], {
+                related: { opId: orig.operation.opId, purpose: "undo" },
+              }),
+            );
+            encodeWhileWriterHeld.length = 0;
+            const preparedReceipt = yield* journal.prepareStepReceipt(receipt);
+            const preparedDetails = yield* journal.prepareFinishDetails(finishDetails);
+            assert.deepEqual(encodeWhileWriterHeld, [false, false]);
+
+            encodeWhileWriterHeld.length = 0;
+            yield* durable(
+              Effect.gen(function* () {
+                assert.propertyVal(
+                  yield* journal.prepareStepReceipt(receipt).pipe(Effect.flip),
+                  "reason",
+                  "invalid-transition",
+                );
+                assert.propertyVal(
+                  yield* journal.prepareFinishDetails(finishDetails).pipe(Effect.flip),
+                  "reason",
+                  "invalid-transition",
+                );
+                assert.propertyVal(
+                  yield* journal.markStepDone(inverse.operation.opId, 0, receipt).pipe(Effect.flip),
+                  "reason",
+                  "invalid-transition",
+                );
+                assert.propertyVal(
+                  yield* journal
+                    .finish(inverse.operation.opId, "applied", finishDetails)
+                    .pipe(Effect.flip),
+                  "reason",
+                  "invalid-transition",
+                );
+                yield* journal.markStepDone(inverse.operation.opId, 0, preparedReceipt);
+                yield* journal.finish(inverse.operation.opId, "applied", preparedDetails);
+                yield* journal.recordUndo(orig.operation.opId, inverse.operation.opId);
+              }),
+            );
+            assert.deepEqual(encodeWhileWriterHeld, []);
+
+            const settled = yield* journal.findById(inverse.operation.opId, { includePaths: true });
+            assert.deepEqual(settled?.details?.steps[0]?.receipt, receipt);
+            assert.deepEqual(settled?.finishDetails, finishDetails);
+            assert.equal(
+              (yield* journal.findById(orig.operation.opId, { includePaths: false }))?.undoneByOpId,
+              inverse.operation.opId,
+            );
+          }),
+        );
+      } finally {
+        probeDb.close();
+      }
+    }).pipe(Effect.provide(setup)),
 );
