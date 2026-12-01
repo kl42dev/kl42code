@@ -284,16 +284,22 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   useAndroidWorkspaceBack();
   const connectionsReady = useConnectionsReady();
   const { connectionState } = useRemoteConnectionStatus();
-  const { selectedThread } = useThreadSelection();
+  const { selectedThread, selectedThreadDetailRef } = useThreadSelection();
   const params = props.route.params ?? {};
   const environmentIdRaw = firstRouteParam(params.environmentId);
   const threadIdRaw = firstRouteParam(params.threadId);
   const environmentId = environmentIdRaw ? EnvironmentId.make(environmentIdRaw) : null;
-  const routeThreadRef =
+  const routeThreadKey =
     environmentId !== null && threadIdRaw !== null
-      ? { environmentId, threadId: ThreadId.make(threadIdRaw) }
+      ? scopedThreadKey(environmentId, ThreadId.make(threadIdRaw))
       : null;
-  useRetainMobileComposerStop(routeThreadRef, "direct");
+  const retainedStopRef =
+    selectedThreadDetailRef !== null &&
+    scopedThreadKey(selectedThreadDetailRef.environmentId, selectedThreadDetailRef.threadId) ===
+      routeThreadKey
+      ? selectedThreadDetailRef
+      : null;
+  useRetainMobileComposerStop(retainedStopRef, "direct");
   const routeEnvironmentRuntime = useRemoteEnvironmentRuntime(environmentId);
   const routeEnvironmentShellState = useEnvironmentShellReadiness(environmentId);
   const { onReconnectEnvironment } = useRemoteConnections();
@@ -301,10 +307,6 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   const routeName = useRoute().name;
   const routeConnectionState =
     routeEnvironmentRuntime?.connectionState ?? (environmentId ? "available" : connectionState);
-  const routeThreadKey =
-    environmentId !== null && threadIdRaw !== null
-      ? scopedThreadKey(environmentId, ThreadId.make(threadIdRaw))
-      : null;
   const selectedThreadKey =
     selectedThread === null
       ? null

@@ -12,6 +12,10 @@ import {
   selectThreadTasks,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
+  createEnvironmentThreadDetailAtoms,
+  createEnvironmentThreadStateAtoms,
+} from "@t3tools/client-runtime/state/threads";
+import {
   AuthOrchestrationOperateScope,
   CommandId,
   EnvironmentId,
@@ -52,12 +56,14 @@ import {
 } from "../../../../../packages/client-runtime/src/connection/model.ts";
 import { EnvironmentRegistry } from "../../../../../packages/client-runtime/src/connection/registry.ts";
 import { EnvironmentSupervisor } from "../../../../../packages/client-runtime/src/connection/supervisor.ts";
+import { EnvironmentCacheStore } from "../../../../../packages/client-runtime/src/platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../../../../../packages/client-runtime/src/rpc/protocol.ts";
 import type { RpcSession } from "../../../../../packages/client-runtime/src/rpc/session.ts";
 import {
   v2Now,
   v2Projection,
 } from "../../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
+import { ThreadSnapshotLoader } from "../../../../../packages/client-runtime/src/state/threadSnapshotHttp.ts";
 import wireFixture from "../../../../../packages/contracts/src/__fixtures__/remoteComposerStop.json";
 import {
   EMPTY_COMPOSER_STOP_SNAPSHOT,
@@ -134,6 +140,10 @@ const { Slot, mocks } = vi.hoisted(() => ({
       usageLimitSources: [],
     } as unknown as ServerConfig,
     controllers: new Map<string, ComposerStopController<unknown>>(),
+    bindStopOverride: undefined as
+      | ((thread: ScopedThreadRef) => ComposerStopController<unknown>)
+      | undefined,
+    detailRefReady: true,
     capturedComposerProps: null as {
       readonly canStopThread: boolean;
       readonly guardedStopHandlesPress?: boolean;
@@ -479,6 +489,7 @@ vi.mock("../../state/threads", () => ({
     thread: ScopedThreadRef,
     options: { readonly access: string },
   ) => {
+    if (mocks.bindStopOverride !== undefined) return mocks.bindStopOverride(thread);
     const key = routeKey(thread, options.access);
     let existing = mocks.controllers.get(key);
     if (existing === undefined) {
@@ -567,7 +578,10 @@ vi.mock("../../state/use-terminal-session", () => ({
 }));
 vi.mock("../../state/use-thread-composer-state", () => ({
   useThreadComposerState: () => {
-    const { controller, snapshot } = useMobileComposerStop(mocks.selectedThreadRef, "direct");
+    const { controller, snapshot } = useMobileComposerStop(
+      mocks.detailRefReady ? mocks.selectedThreadRef : null,
+      "direct",
+    );
     const [legacyStopPending, setLegacyStopPending] = useState(false);
     const composerStop: MobileComposerStopBinding = {
       snapshot,
@@ -650,7 +664,7 @@ vi.mock("../../state/use-thread-selection", () => ({
     return {
       selectedThread,
       selectedThreadCreation: null,
-      selectedThreadDetailRef: mocks.selectedThreadRef,
+      selectedThreadDetailRef: mocks.detailRefReady ? mocks.selectedThreadRef : null,
       selectedThreadProject: {
         environmentId: mocks.selectedThreadRef.environmentId,
         id: ProjectId.make("project-1"),
@@ -864,6 +878,8 @@ beforeEach(() => {
     usageLimitSources: [],
   } as unknown as ServerConfig;
   mocks.controllers.clear();
+  mocks.bindStopOverride = undefined;
+  mocks.detailRefReady = true;
   mocks.capturedComposerProps = null;
 });
 
@@ -1710,6 +1726,130 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
             act(() => root.unmount());
             registry.dispose();
             vi.useRealTimers();
+          }
+        });
+      }),
+  );
+
+  it.effect.each([
+    { name: "an older server", capabilities: { repositoryIdentity: false } },
+    {
+      name: "the gate off with ordinary Stop still supported",
+      capabilities: { repositoryIdentity: false, threadStop: true },
+    },
+  ] as const)(
+    "keeps detail loading deferred during local creation with $name",
+    ({ capabilities }) =>
+      Effect.gen(function* () {
+        const thread = mocks.selectedThreadRef;
+        mocks.detailRefReady = false;
+        mocks.serverConfig = {
+          environment: { capabilities },
+          providers: [],
+          usageLimitSources: [],
+        } as unknown as ServerConfig;
+        const collected: ThreadId[] = [];
+        const currentTarget = new PrimaryConnectionTarget({
+          environmentId: thread.environmentId,
+          label: "Fixture",
+          httpBaseUrl: "https://qa.example.test",
+          wsBaseUrl: "wss://qa.example.test",
+        });
+        const prepared: PreparedConnection = {
+          environmentId: thread.environmentId,
+          label: currentTarget.label,
+          httpBaseUrl: currentTarget.httpBaseUrl,
+          socketUrl: currentTarget.wsBaseUrl,
+          httpAuthorization: null,
+          target: currentTarget,
+        };
+        const session: RpcSession = {
+          client: {} as WsRpcProtocolClient,
+          initialConfig: Effect.succeed(mocks.serverConfig),
+          subscribeServerConfig: () => Stream.empty,
+          ready: Effect.void,
+          probe: Effect.void,
+          inboundFrames: Effect.succeed(0),
+          closed: Effect.never,
+        };
+        const supervisor = EnvironmentSupervisor.of({
+          target: currentTarget,
+          state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+            ...AVAILABLE_CONNECTION_STATE,
+            phase: "connected",
+          }),
+          session: yield* SubscriptionRef.make(Option.some(session)),
+          prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const runtime = Atom.runtime(
+          Layer.mergeAll(
+            Layer.succeed(EnvironmentRegistry, {
+              followStream: (_id, stream) =>
+                Stream.provideService(stream, EnvironmentSupervisor, supervisor),
+            } as EnvironmentRegistry["Service"]),
+            Layer.succeed(
+              EnvironmentCacheStore,
+              EnvironmentCacheStore.of({
+                loadShell: () => Effect.succeedNone,
+                saveShell: () => Effect.void,
+                loadThread: () => Effect.succeedNone,
+                saveThread: () => Effect.void,
+                removeThread: () => Effect.void,
+                loadServerConfig: () => Effect.succeedNone,
+                saveServerConfig: () => Effect.void,
+                loadVcsRefs: () => Effect.succeedNone,
+                saveVcsRefs: () => Effect.void,
+                removeVcsRefs: () => Effect.void,
+                clear: () => Effect.void,
+              }),
+            ),
+            Layer.succeed(
+              ThreadSnapshotLoader,
+              ThreadSnapshotLoader.of({
+                load: (_prepared, id) =>
+                  Effect.sync(() => {
+                    collected.push(id);
+                  }).pipe(Effect.andThen(Effect.never)),
+              }),
+            ),
+            Layer.succeed(
+              SecureRandom.SecureRandom,
+              SecureRandom.make((size) => new Uint8Array(size)),
+            ),
+          ),
+        );
+        const raw = createEnvironmentThreadStateAtoms(runtime);
+        const detail = createEnvironmentThreadDetailAtoms(raw.stateAtom);
+        const caps = Atom.make({ session, capabilities });
+        const registry = AtomRegistry.make();
+        const bind = createRemoteComposerStop(runtime, {
+          quietThreadAtom: detail.quietThreadAtom,
+          server: { composerStopCapabilitiesAtom: () => caps },
+          interruptTurn: { label: "legacy", run: () => Effect.die("unexpected mutation") },
+        });
+        mocks.bindStopOverride = (ref) =>
+          bind(registry, ref, { client: "mobile", access: "direct" });
+        yield* Effect.promise(async () => {
+          try {
+            await act(async () => {
+              root.render(
+                <ThreadRouteScreen
+                  route={{
+                    params: {
+                      environmentId: String(thread.environmentId),
+                      threadId: String(thread.threadId),
+                    },
+                  }}
+                />,
+              );
+            });
+            expect(collected).toEqual([]);
+          } finally {
+            act(() => root.unmount());
+            registry.dispose();
           }
         });
       }),
