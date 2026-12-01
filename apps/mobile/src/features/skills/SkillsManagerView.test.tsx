@@ -465,7 +465,6 @@ import {
   NativeWorkspaceInspectorContext,
   NativeWorkspaceTabActivityContext,
 } from "../../native/v5-workspace-context";
-import { toggleSettingsEnvironment } from "../settings/settings-environment-filter.logic";
 import { restoreSettingsLinkState, settingsLinkAction } from "../settings/settings-navigation";
 import { SkillsRouteScreen } from "../threads/ThreadActivePromptsSheet";
 import { SettingsSkillsRouteScreen } from "./SkillsScreens";
@@ -1676,6 +1675,7 @@ async function openReadyInventory(adapter: SkillsManagerAdapter) {
 }
 
 function mountSettingsRoute(real: ReturnType<typeof makeRealAdapter>) {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   mocks.createSkillsManager.mockReset().mockReturnValue(real.adapter);
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -1715,54 +1715,22 @@ describe("SkillsManagerView Round C & D regressions", () => {
     expect(mocks.alert).not.toHaveBeenCalled();
   });
 
-  it("Round D Ruling 4 & P2-1: clean disconnect moves to B, dirty disconnect stays on A with disabled Save, and dirty menu switch applies after answer", async () => {
+  it("Round D Ruling 4: clean disconnect moves immediately to B while dirty disconnect stays latched on A with disabled Save", async () => {
     const availableBoth = [{ environmentId: rcEnvA }, { environmentId: rcEnvB }];
     const connectedEnvs = [
       { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
       { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
     ];
-    let selectedIds: ReadonlySet<EnvironmentId> | null = null;
     let available = availableBoth;
 
-    const syncFilterAndMenu = (rerender: () => void) => {
-      const selectAll = () => {
-        selectedIds = null;
-        syncFilterAndMenu(rerender);
-        rerender();
-      };
-      const toggle = (id: EnvironmentId) => {
-        selectedIds = toggleSettingsEnvironment(selectedIds, available, id, connectedEnvs);
-        syncFilterAndMenu(rerender);
-        rerender();
-      };
+    const syncFilter = () => {
       mocks.settingsFilter = {
         availableTargets: available,
-        selectedTargets: available.filter(
-          (entry) => selectedIds === null || selectedIds.has(entry.environmentId),
-        ),
-        selectedIds,
-        selectAll,
+        selectedTargets: available,
+        selectedIds: null,
+        selectAll: () => undefined,
         selectedProjectKey: null,
         selectedProjectMembers: [],
-      };
-      mocks.settingsMenu = {
-        title: "Filter",
-        icon: "line.3.horizontal.decrease",
-        items: [
-          {
-            id: "environments",
-            title: selectedIds === null ? "All environments" : "1 environment",
-            items: [
-              { id: "all", title: "All", selected: selectedIds === null, onPress: selectAll },
-              ...available.map((entry) => ({
-                id: `environment:${entry.environmentId}`,
-                title: entry.environmentId === rcEnvA ? "Machine A" : "Machine B",
-                selected: selectedIds === null || selectedIds.has(entry.environmentId),
-                onPress: () => toggle(entry.environmentId),
-              })),
-            ],
-          },
-        ],
       };
     };
 
@@ -1771,31 +1739,22 @@ describe("SkillsManagerView Round C & D regressions", () => {
     mocks.environments = connectedEnvs;
     const cleanSpy = vi.spyOn(cleanReal.adapter, "setContext");
     using cleanRoute = mountSettingsRoute(cleanReal);
-    syncFilterAndMenu(cleanRoute.rerender);
+    syncFilter();
     await act(async () => cleanRoute.rerender());
     available = [{ environmentId: rcEnvB }];
-    syncFilterAndMenu(cleanRoute.rerender);
+    syncFilter();
     await act(async () => cleanRoute.rerender());
     expect(cleanSpy).toHaveBeenCalledWith(expect.objectContaining({ environmentId: rcEnvB }));
 
-    // 2. Dirty: A disconnects -> stays on A with draft text & disabled Save; menu pick B asks BEFORE mutating filter
+    // 2. Dirty: A disconnects -> stays latched on A with draft text & disabled Save until sheet closes
     using dirtyReal = makeRealAdapter();
     mocks.alert.mockReset();
     available = availableBoth;
-    selectedIds = null;
     mocks.environments = connectedEnvs;
     const dirtySpy = vi.spyOn(dirtyReal.adapter, "setContext");
     using dirtyRoute = mountSettingsRoute(dirtyReal);
-    const envMenuItems = () => {
-      const group = mocks.renderedSettingsMenus[0]?.items.find((g) => g.id === "environments");
-      return group && "items" in group ? group : null;
-    };
-    const pickB = () =>
-      envMenuItems()?.items.find(
-        (item) => !("items" in item) && item.id === `environment:${rcEnvB}`,
-      );
     try {
-      syncFilterAndMenu(dirtyRoute.rerender);
+      syncFilter();
       await act(async () => dirtyRoute.rerender());
       await openReadyInventory(dirtyReal.adapter);
       const btn = (label: string) =>
@@ -1805,7 +1764,6 @@ describe("SkillsManagerView Round C & D regressions", () => {
       await act(async () => btn("Edit")!.click());
       typeValue(inputByLabel(dirtyRoute, "Skill file content")!, "unsaved draft on A");
 
-      // Disconnect A while dirty -> stays latched on A, Save disabled with model's reason, text preserved
       dirtySpy.mockClear();
       available = [{ environmentId: rcEnvB }];
       mocks.environments = [
@@ -1813,33 +1771,16 @@ describe("SkillsManagerView Round C & D regressions", () => {
         { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
       ];
       act(() => dirtyReal.setOffline(rcEnvA, true));
-      syncFilterAndMenu(dirtyRoute.rerender);
+      syncFilter();
       await act(async () => dirtyRoute.rerender());
       expect(dirtySpy).not.toHaveBeenCalled();
       expect(inputByLabel(dirtyRoute, "Skill file content")?.value).toBe("unsaved draft on A");
       expect(btn("Save")?.disabled).toBe(true);
-      expect(envMenuItems()?.title).toBe("Machine A");
 
-      // Person picks Machine B -> one Alert; Keep editing leaves picker on Machine A & draft intact
-      const bItem = pickB();
-      expect(bItem && !("items" in bItem) && bItem.selected).toBe(false);
-      act(() => {
-        if (bItem && !("items" in bItem)) bItem.onPress();
-      });
+      // Closing the sheet releases the latch and moves to B
+      await act(async () => btn("Close Review")!.click());
       expect(mocks.alert).toHaveBeenCalledTimes(1);
-      expect(dirtySpy).not.toHaveBeenCalled();
-      expect(selectedIds).toBeNull();
-      await alertPress(0, 0);
-      expect(envMenuItems()?.title).toBe("Machine A");
-      expect(dirtySpy).not.toHaveBeenCalled();
-
-      // Picking Machine B again and choosing Discard clears draft, releases latch, and moves to B
-      const bItemAgain = pickB();
-      act(() => {
-        if (bItemAgain && !("items" in bItemAgain)) bItemAgain.onPress();
-      });
-      expect(mocks.alert).toHaveBeenCalledTimes(2);
-      await alertPress(1, 1);
+      await alertPress(0, 1);
       await act(async () => dirtyRoute.rerender());
       expect(dirtySpy).toHaveBeenCalledWith(expect.objectContaining({ environmentId: rcEnvB }));
     } finally {
@@ -2650,6 +2591,95 @@ describe("SkillsManagerView Round C & D regressions", () => {
       expect(createReal.adapter.getSnapshot().target.environmentId).toBe(rcEnvA);
     } finally {
       mocks.environments = [];
+    }
+  });
+
+  it("Round F Item 2 (P2-1 / Ruling 7): dirty draft passes no Settings menu, clean screen passes unguarded menu, and dirty disconnect stays latched", async () => {
+    const rawMenu: AppBarMenu = {
+      title: "Filter",
+      icon: "line.3.horizontal.decrease",
+      items: [
+        {
+          id: "environments",
+          title: "All environments",
+          items: [
+            { id: "all", title: "All", selected: true, onPress: vi.fn() },
+            { id: `environment:${rcEnvA}`, title: "Machine A", selected: true, onPress: vi.fn() },
+            { id: `environment:${rcEnvB}`, title: "Machine B", selected: true, onPress: vi.fn() },
+          ],
+        },
+      ],
+    };
+    using real = makeRealAdapter({
+      ...rcContext(rcEnvA),
+      draftProjectId: null,
+      requestedTab: "environment",
+    });
+    mocks.alert.mockReset();
+    mocks.settingsMenu = rawMenu;
+    mocks.environments = [
+      { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+      { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
+    ];
+    mocks.settingsFilter = {
+      ...mocks.settingsFilter,
+      availableTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+      selectedTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+      selectedIds: null,
+      selectedProjectKey: null,
+      selectedProjectMembers: [],
+    };
+    using route = mountSettingsRoute(real);
+    try {
+      await act(async () => route.rerender());
+      // Clean screen passes the exact unguarded menu reference
+      expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
+      expect(mocks.renderedSettingsMenus[0]).toBe(rawMenu);
+
+      // Opening Edit cleanly keeps the unguarded menu; first dirty edit removes the menu completely
+      await openReadyInventory(real.adapter);
+      const btn = (label: string) =>
+        [...route.container.querySelectorAll("button")].find(
+          (b) => b.getAttribute("aria-label") === label,
+        );
+      await act(async () => btn("Edit")!.click());
+      expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
+      typeValue(inputByLabel(route, "Skill file content")!, "dirty hides menu");
+      expect(mocks.renderedSettingsMenus).toEqual([]);
+
+      // Disconnect A while dirty: stays latched on A with Save disabled and menu still absent
+      mocks.settingsFilter = {
+        ...mocks.settingsFilter,
+        availableTargets: [{ environmentId: rcEnvB }],
+        selectedTargets: [{ environmentId: rcEnvB }],
+      };
+      act(() => real.setOffline(rcEnvA, true));
+      await act(async () => route.rerender());
+      expect(real.adapter.getSnapshot().target.environmentId).toBe(rcEnvA);
+      expect(inputByLabel(route, "Skill file content")?.value).toBe("dirty hides menu");
+      expect(btn("Save")?.disabled).toBe(true);
+      expect(mocks.renderedSettingsMenus).toEqual([]);
+
+      // Closing the dirty sheet via Discard restores the unguarded menu and moves to B
+      await act(async () => btn("Close Review")!.click());
+      expect(mocks.alert).toHaveBeenCalledTimes(1);
+      await alertPress(0, 1);
+      await act(async () => route.rerender());
+      expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
+      expect(mocks.renderedSettingsMenus[0]).toBe(rawMenu);
+      expect(real.adapter.getSnapshot().target.environmentId).toBe(rcEnvB);
+
+      // Same for Create: dirty Create hides menu, clean close restores it
+      await act(async () => btn("New skill")!.click());
+      expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
+      typeValue(inputByLabel(route, "Skill name")!, "dirty-create");
+      expect(mocks.renderedSettingsMenus).toEqual([]);
+      await act(async () => btn("Close New skill")!.click());
+      await alertPress(1, 1);
+      expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
+    } finally {
+      mocks.environments = [];
+      mocks.settingsMenu = null;
     }
   });
 });

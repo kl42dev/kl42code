@@ -15,7 +15,7 @@ import { SkillsDeleteConfirmCard, SkillsFileEditor } from "./SkillsFileEditor";
 import {
   runWithFinally,
   type SkillsDetailLeaveGuard,
-  type SkillsDirtyDraftChange,
+  type SkillsDraftTargetChange,
 } from "./skillsDetailTypes";
 import {
   badgeLabel,
@@ -42,7 +42,7 @@ export function SkillsInventoryDetail(props: {
   readonly detail: Extract<SkillsDetail, { readonly kind: "inventory" }>;
   readonly identity: string;
   readonly onLeaveGuardChange: (guard: SkillsDetailLeaveGuard | null) => void;
-  readonly onDirtyDraftChange?: SkillsDirtyDraftChange | undefined;
+  readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
   readonly onCloseAfterDiscard: () => void;
 }) {
   const {
@@ -51,7 +51,7 @@ export function SkillsInventoryDetail(props: {
     detail,
     identity,
     onLeaveGuardChange,
-    onDirtyDraftChange,
+    onDraftTargetChange,
     onCloseAfterDiscard,
   } = props;
   const gt = useGT();
@@ -66,9 +66,9 @@ export function SkillsInventoryDetail(props: {
 
   const clearEdit = useCallback(() => {
     setEdit(null);
-    onDirtyDraftChange?.("file", null);
+    onDraftTargetChange?.("file", null);
     onLeaveGuardChange(null);
-  }, [onDirtyDraftChange, onLeaveGuardChange]);
+  }, [onDraftTargetChange, onLeaveGuardChange]);
 
   const discardAndClose = useCallback(() => {
     clearEdit();
@@ -78,17 +78,7 @@ export function SkillsInventoryDetail(props: {
   const syncDirty = useCallback(
     (nextEdit: FileEditState | null) => {
       const dirty = nextEdit !== null && nextEdit.draft !== nextEdit.baseContent;
-      onDirtyDraftChange?.(
-        "file",
-        dirty
-          ? {
-              target: nextEdit.target,
-              title: discardTitle,
-              message: discardMessage,
-              discard: discardAndClose,
-            }
-          : null,
-      );
+      onDraftTargetChange?.("file", dirty ? nextEdit.target : null);
       onLeaveGuardChange(
         dirty
           ? {
@@ -106,7 +96,7 @@ export function SkillsInventoryDetail(props: {
       discardMessage,
       discardTitle,
       identity,
-      onDirtyDraftChange,
+      onDraftTargetChange,
       onLeaveGuardChange,
     ],
   );
@@ -114,10 +104,10 @@ export function SkillsInventoryDetail(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases dirty latch and sheet leave guard when the detail unmounts
   useEffect(
     () => () => {
-      onDirtyDraftChange?.("file", null);
+      onDraftTargetChange?.("file", null);
       onLeaveGuardChange(null);
     },
-    [onDirtyDraftChange, onLeaveGuardChange],
+    [onDraftTargetChange, onLeaveGuardChange],
   );
 
   const currentRevision = detail.binding?.revision ?? null;

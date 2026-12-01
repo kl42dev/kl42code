@@ -26,7 +26,7 @@ import {
   detailIdentityKey,
   toolsParentKey,
   type SkillsDetailLeaveGuard,
-  type SkillsDirtyDraftChange,
+  type SkillsDraftTargetChange,
 } from "./skillsDetailTypes";
 import {
   detailOperationLabel,
@@ -67,9 +67,9 @@ export function SkillsDetailSheet(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly onOpenLabs?: (() => void) | undefined;
-  readonly onDirtyDraftChange?: SkillsDirtyDraftChange | undefined;
+  readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
 }) {
-  const { adapter, snapshot, onOpenLabs, onDirtyDraftChange } = props;
+  const { adapter, snapshot, onOpenLabs, onDraftTargetChange } = props;
   const detail = snapshot.detail;
   const resolvedToolsTarget = detail?.kind === "package" ? detail.target : snapshot.toolsTarget;
   const open = detail !== null || resolvedToolsTarget !== null;
@@ -247,7 +247,7 @@ export function SkillsDetailSheet(props: {
             detail={detail}
             identity={instanceKey}
             onLeaveGuardChange={setChildGuard}
-            onDirtyDraftChange={onDirtyDraftChange}
+            onDraftTargetChange={onDraftTargetChange}
             onCloseAfterDiscard={closeInventory}
           />
         ) : detail.kind === "pins" ? (

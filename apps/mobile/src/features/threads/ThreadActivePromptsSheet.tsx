@@ -9,7 +9,7 @@ import { SheetHeader } from "../../components/ui/SheetHeader";
 import { useEnvironments } from "../../state/environments";
 import { openSettings } from "../settings/settings-navigation";
 import { SkillsManagerView } from "../skills/SkillsManagerView";
-import { useSkillsDirtyDraftLatch } from "../skills/skillsDetailTypes";
+import { useSkillsDirtyTargetLatch } from "../skills/skillsDetailTypes";
 import { useSkillsManager, type SkillsRouteParams } from "../skills/useSkillsManager";
 
 const FALLBACK_ENVIRONMENT_ID = EnvironmentId.make("none");
@@ -20,11 +20,11 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
   const navigation = useNavigation();
   const { environments } = useEnvironments();
   const params = props.route.params;
-  const { dirtyDraft, onDirtyDraftChange } = useSkillsDirtyDraftLatch();
+  const { latchedTarget, onDraftTargetChange } = useSkillsDirtyTargetLatch();
   const liveEnvironmentId =
     params?.environmentId ?? environments[0]?.environmentId ?? FALLBACK_ENVIRONMENT_ID;
 
-  const environmentId = dirtyDraft?.target.environmentId ?? liveEnvironmentId;
+  const environmentId = latchedTarget?.environmentId ?? liveEnvironmentId;
 
   const connectScope =
     params?.packageTools && params?.requestedTab === "connect" && params?.teamScope !== undefined
@@ -57,7 +57,7 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
         <SkillsManagerView
           adapter={adapter}
           onOpenLabs={() => openSettings(navigation, "SettingsLabs")}
-          onDirtyDraftChange={onDirtyDraftChange}
+          onDraftTargetChange={onDraftTargetChange}
         />
       </ScreenContent>
     </View>

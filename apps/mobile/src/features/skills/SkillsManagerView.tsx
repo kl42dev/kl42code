@@ -22,7 +22,7 @@ import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { SkillsCreateSheet } from "./SkillsCreateSheet";
 import { SkillsDetailSheet } from "./SkillsDetailSheet";
 import { SkillsRowItem, SkillsSourceStrip } from "./SkillsResultsList";
-import type { SkillsDirtyDraftChange } from "./skillsDetailTypes";
+import type { SkillsDraftTargetChange } from "./skillsDetailTypes";
 import { emptyReasonLabel, tabLabel } from "./skillsLabels";
 import { unavailableReasonLabel } from "./skillsReasonLabels";
 
@@ -31,11 +31,11 @@ const rowKey = (row: SkillsManagerRow) => row.id;
 export interface SkillsManagerViewProps {
   readonly adapter: SkillsManagerAdapter;
   readonly onOpenLabs?: (() => void) | undefined;
-  readonly onDirtyDraftChange?: SkillsDirtyDraftChange | undefined;
+  readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
 }
 
 export function SkillsManagerView(props: SkillsManagerViewProps) {
-  const { adapter, onOpenLabs, onDirtyDraftChange } = props;
+  const { adapter, onOpenLabs, onDraftTargetChange } = props;
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const snapshot = useSyncExternalStore(
@@ -301,14 +301,14 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         adapter={adapter}
         snapshot={snapshot}
         onOpenLabs={onOpenLabs}
-        onDirtyDraftChange={onDirtyDraftChange}
+        onDraftTargetChange={onDraftTargetChange}
       />
       {createOpen ? (
         <SkillsCreateSheet
           adapter={adapter}
           snapshot={snapshot}
           onClose={closeCreate}
-          onDirtyDraftChange={onDirtyDraftChange}
+          onDraftTargetChange={onDraftTargetChange}
         />
       ) : null}
     </View>

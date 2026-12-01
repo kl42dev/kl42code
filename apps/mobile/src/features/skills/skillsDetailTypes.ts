@@ -8,37 +8,28 @@ import { useCallback, useState } from "react";
 
 export type SkillsDraftKind = "file" | "create";
 
-export interface SkillsDirtyDraft {
-  readonly target: SkillsDraftTarget;
-  readonly title: string;
-  readonly message: string;
-  readonly discard: () => void;
-}
-
-export type SkillsDirtyDraftChange = (
+export type SkillsDraftTargetChange = (
   kind: SkillsDraftKind,
-  draft: SkillsDirtyDraft | null,
+  target: SkillsDraftTarget | null,
 ) => void;
 
-export function useSkillsDirtyDraftLatch() {
-  const [drafts, setDrafts] = useState<{
-    readonly file: SkillsDirtyDraft | null;
-    readonly create: SkillsDirtyDraft | null;
+export function useSkillsDirtyTargetLatch() {
+  const [targets, setTargets] = useState<{
+    readonly file: SkillsDraftTarget | null;
+    readonly create: SkillsDraftTarget | null;
   }>({ file: null, create: null });
-  const onDirtyDraftChange = useCallback<SkillsDirtyDraftChange>((kind, draft) => {
-    setDrafts((prev) =>
-      prev[kind] === draft ||
-      (prev[kind] !== null &&
-        draft !== null &&
-        prev[kind].target.id === draft.target.id &&
-        prev[kind].discard === draft.discard)
+  const onDraftTargetChange = useCallback<SkillsDraftTargetChange>((kind, target) => {
+    setTargets((prev) =>
+      prev[kind]?.id === target?.id && prev[kind] === target
         ? prev
-        : { ...prev, [kind]: draft },
+        : prev[kind] !== null && target !== null && prev[kind].id === target.id
+          ? prev
+          : { ...prev, [kind]: target },
     );
   }, []);
   return {
-    dirtyDraft: drafts.create ?? drafts.file,
-    onDirtyDraftChange,
+    latchedTarget: targets.create ?? targets.file,
+    onDraftTargetChange,
   };
 }
 

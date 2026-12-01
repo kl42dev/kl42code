@@ -20,7 +20,7 @@ import {
   SkillsCreateTargetFields,
   type CreateFormState,
 } from "./SkillsCreateTargetFields";
-import { runWithFinally, type SkillsDirtyDraftChange } from "./skillsDetailTypes";
+import { runWithFinally, type SkillsDraftTargetChange } from "./skillsDetailTypes";
 import { formatSkillsError } from "./skillsReasonLabels";
 
 const isCreateFormDirty = (form: CreateFormState) =>
@@ -36,9 +36,9 @@ export function SkillsCreateSheet(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly onClose: () => void;
-  readonly onDirtyDraftChange?: SkillsDirtyDraftChange | undefined;
+  readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
 }) {
-  const { adapter, snapshot, onClose, onDirtyDraftChange } = props;
+  const { adapter, snapshot, onClose, onDraftTargetChange } = props;
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const [form, setForm] = useState(() => initialCreateForm(snapshot, 1));
@@ -95,22 +95,12 @@ export function SkillsCreateSheet(props: {
   }, [form.version]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears dirty registration on unmount
-  useEffect(() => () => onDirtyDraftChange?.("create", null), [onDirtyDraftChange]);
+  useEffect(() => () => onDraftTargetChange?.("create", null), [onDraftTargetChange]);
 
   const patchForm = (patch: Partial<CreateFormState>) => {
     const next = { ...form, ...patch };
     setForm(next);
-    onDirtyDraftChange?.(
-      "create",
-      isCreateFormDirty(next)
-        ? {
-            target: next.capturedTarget,
-            title: discardTitle,
-            message: discardMessage,
-            discard: onClose,
-          }
-        : null,
-    );
+    onDraftTargetChange?.("create", isCreateFormDirty(next) ? next.capturedTarget : null);
   };
 
   const requestClose = () => {
@@ -184,7 +174,7 @@ export function SkillsCreateSheet(props: {
           ...prev,
           createdResult: { message, name, target: form.capturedTarget.id },
         }));
-        onDirtyDraftChange?.("create", null);
+        onDraftTargetChange?.("create", null);
       },
       () => setError(formatSkillsError("operation-failed", gt)),
       () => setSubmitting(false),
@@ -248,7 +238,7 @@ export function SkillsCreateSheet(props: {
             onCreateAnother={() => {
               setError(null);
               setForm((prev) => initialCreateForm(snapshot, prev.version + 1));
-              onDirtyDraftChange?.("create", null);
+              onDraftTargetChange?.("create", null);
             }}
           />
         ) : (
