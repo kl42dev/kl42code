@@ -116,16 +116,19 @@ vi.mock("react-native", () => ({
     accessibilityRole,
     accessibilityLiveRegion,
     className,
+    style,
   }: {
     children?: ReactNode;
     accessibilityRole?: string;
     accessibilityLiveRegion?: "none" | "polite" | "assertive";
     className?: string;
+    style?: Record<string, unknown>;
   }) => (
     <div
       role={accessibilityRole}
       aria-live={accessibilityLiveRegion === "none" ? "off" : accessibilityLiveRegion}
       data-class={className}
+      style={style as React.CSSProperties | undefined}
     >
       {children}
     </div>
@@ -311,6 +314,9 @@ vi.mock("../../components/ui/Button", () => ({
       {label}
     </button>
   ),
+}));
+vi.mock("../../components/ui/useBarInset", () => ({
+  useBarOverlap: () => (process.env.T3_MOBILE_TEST_PLATFORM === "android" ? 0 : 56),
 }));
 vi.mock("../../components/ui/Pane", () => ({
   usePaneRole: () => mocks.paneRole,
@@ -3230,6 +3236,9 @@ describe("SkillsManagerView Round C & D regressions", () => {
       expect(triggerBack()).toBe(true);
       expect(mocks.alert).not.toHaveBeenCalled();
       expect(alerts()).toHaveLength(1);
+      expect((alerts()[0] as HTMLElement).style.marginTop).toBe(
+        process.env.T3_MOBILE_TEST_PLATFORM === "android" ? "12px" : "68px",
+      );
       expect(alerts()[0]!.textContent).toContain("Discard unsaved changes?");
       expect(alerts()[0]!.textContent).toContain("Your edits to this skill have not been saved.");
       if (process.env.T3_MOBILE_TEST_PLATFORM !== "android") {
@@ -3292,6 +3301,9 @@ describe("SkillsManagerView Round C & D regressions", () => {
         '[role="alert"][aria-live="assertive"]',
       );
       expect(createAlerts).toHaveLength(1);
+      expect((createAlerts[0] as HTMLElement).style.marginTop).toBe(
+        process.env.T3_MOBILE_TEST_PLATFORM === "android" ? "12px" : "68px",
+      );
       expect(createAlerts[0]!.textContent).toContain("Discard new skill?");
       expect(createAlerts[0]!.textContent).toContain("Your unsaved text will be lost.");
       expect(mocks.alert).not.toHaveBeenCalled();

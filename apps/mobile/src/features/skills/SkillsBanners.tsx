@@ -9,6 +9,7 @@ import { View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { useAccessibilityAnnouncement } from "../../components/ui/useAccessibilityAnnouncement";
+import { useBarOverlap } from "../../components/ui/useBarInset";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { formatConnectSpaceLabel } from "./skillsLibraryLabels";
 import { unavailableReasonLabel, type GtFn } from "./skillsReasonLabels";
@@ -125,12 +126,14 @@ export function SkillsDiscardConfirmBanner(props: {
   readonly onDiscard: () => void;
 }) {
   const gt = useGT();
+  const topOverlap = useBarOverlap();
   useAccessibilityAnnouncement(`${props.title} ${props.message}`);
   return (
     <View
       accessibilityRole="alert"
       accessibilityLiveRegion="assertive"
-      className="mx-5 mt-3 gap-2 rounded-xl border border-border bg-card p-3"
+      className="mx-5 gap-2 rounded-xl border border-border bg-card p-3"
+      style={{ marginTop: topOverlap + 12 }}
     >
       <Text className="text-sm font-t3-semibold text-warning-foreground">{props.title}</Text>
       <Text className="text-xs text-foreground-muted">{props.message}</Text>
