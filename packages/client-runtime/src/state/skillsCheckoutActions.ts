@@ -1,13 +1,9 @@
-import type { ActionPanel } from "./skillsActionPanel.ts";
+import type { ActionPanel, PanelDetail } from "./skillsActionPanel.ts";
 import type { SkillsPanelOpen } from "./skillsActions.ts";
 import type { SkillsActionRun } from "./skillsActionRuns.ts";
 import { checkoutInput, type SkillsAuthority } from "./skillsAuthority.ts";
 import type { SkillsView } from "./skillsManager.ts";
-import type {
-  SkillsDetail,
-  SkillsManagerAdapter,
-  SkillsUnavailable,
-} from "./skillsManagerTypes.ts";
+import type { SkillsManagerAdapter, SkillsUnavailable } from "./skillsManagerTypes.ts";
 
 const denied = { ok: false, error: "denied" } as const;
 
@@ -26,7 +22,7 @@ export function createSkillsCheckoutActions({
   open: SkillsPanelOpen;
   run: SkillsActionRun;
   checkoutReason: (registered: boolean) => SkillsUnavailable | null;
-  lockReason: (detail: SkillsDetail | null) => SkillsUnavailable | null;
+  lockReason: (detail: PanelDetail | null) => SkillsUnavailable | null;
 }) {
   function inspect(launch: SkillsView["launch"], registered: boolean, signal: AbortSignal) {
     const payload = !signal.aborted && checkoutInput(launch, registered);

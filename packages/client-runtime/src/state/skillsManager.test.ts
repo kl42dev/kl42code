@@ -2798,6 +2798,8 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("namedToolsWaitingForDirectory", coldTools.adapter);
   coldTools.publishConnect(remote([personal, teamSpace]));
   save("namedToolsOpened", coldTools.adapter);
+  coldTools.publishConnect({ ...remote([personal, teamSpace]), teamsStatus: "loading" });
+  save("scopedPackageToolsDirectoryLoading", coldTools.adapter);
   using absentTools = setup({ context: namedContext, connect: remote([personal]) });
   absentTools.open();
   save("namedToolsSpaceNotFound", absentTools.adapter);

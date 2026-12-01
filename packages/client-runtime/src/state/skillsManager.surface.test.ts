@@ -595,6 +595,37 @@ describe("Skills published surface", () => {
     stop();
   });
 
+  it("publishes scoped package tools readiness during directory and space loading", () => {
+    const personal = makeSpace("private");
+    const team = makeSpace(team1);
+    const connect = {
+      account,
+      spaces: [personal, { ...team, status: "loading", first: null }],
+      teamsStatus: "ready",
+      evictionGeneration: 0,
+    } as const;
+    using h = setup({ connect });
+    h.adapter.setVisible(true);
+    h.adapter.openConnectTools(team1);
+    const expectTools = (reason: "connect-loading" | null) =>
+      expect(h.adapter.getSnapshot().detail).toMatchObject({
+        kind: "package",
+        target: { scope: team1 },
+        tools: { enabled: reason === null, reason },
+      });
+    expectTools("connect-loading");
+    h.publishConnect({ ...connect, spaces: [personal, team] });
+    expectTools(null);
+    h.publishConnect({ ...connect, spaces: [personal, team], teamsStatus: "loading" });
+    expectTools("connect-loading");
+    h.adapter.openConnectTools();
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "package",
+      target: { scope: null },
+      tools: { enabled: true, reason: null },
+    });
+  });
+
   it("updates Connect chips and rechecks the open detail when the space changes with the same page", async () => {
     const personal = makeSpace("private");
     const team = makeSpace(team1, { displayName: "Team A", role: "admin" });

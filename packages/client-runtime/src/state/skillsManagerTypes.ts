@@ -140,6 +140,7 @@ export type SkillsDetail =
       readonly nextCursor: string | null;
       readonly error: SkillsFailure | null;
       readonly actions: readonly ConnectSkillsActionRef[];
+      readonly tools: SkillsCapability;
       readonly remoteActions?: readonly SkillsConnectActions[];
     }
   | {

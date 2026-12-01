@@ -1,6 +1,5 @@
-import type { ActionPanel, Detail } from "./skillsActionPanel.ts";
+import type { ActionPanel, Detail, PanelDetail } from "./skillsActionPanel.ts";
 import { checkoutInput, type SkillsAuthority } from "./skillsAuthority.ts";
-import type { SkillsDetail } from "./skillsManagerTypes.ts";
 import type { SkillsView } from "./skillsManager.ts";
 import type { SkillsSources } from "./skillsSources.ts";
 import type { createSkillsFileActions } from "./skillsFileActions.ts";
@@ -11,12 +10,12 @@ type Result =
   | { readonly kind: "checking" }
   | { readonly kind: "revoked" }
   | { readonly kind: "stale"; readonly cause: "source" | "identity" }
-  | { readonly kind: "current"; readonly detail?: SkillsDetail; readonly row?: ActionPanel["row"] };
+  | { readonly kind: "current"; readonly detail?: PanelDetail; readonly row?: ActionPanel["row"] };
 
 const identityChanged = { kind: "stale", cause: "identity" } as const;
 const sourceFailed = { kind: "stale", cause: "source" } as const;
 const checking = { kind: "checking" } as const;
-const current = (detail?: SkillsDetail, row?: ActionPanel["row"]): Result => ({
+const current = (detail?: PanelDetail, row?: ActionPanel["row"]): Result => ({
   kind: "current",
   ...(detail && { detail }),
   ...(row && { row }),

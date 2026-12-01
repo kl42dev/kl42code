@@ -14,7 +14,6 @@ import { type SkillsAuthority } from "./skillsAuthority.ts";
 import { invalidCursor, type SkillsSources } from "./skillsSources.ts";
 import { createSkillsActionRuns, type ActionScope } from "./skillsActionRuns.ts";
 import type {
-  SkillsDetail,
   SkillsManagerAdapter,
   SkillsResult,
   SkillsRowView,
@@ -32,6 +31,7 @@ import {
   transitionSkillsPanel,
   type Detail,
   type ActionPanel,
+  type PanelDetail,
 } from "./skillsActionPanel.ts";
 import { createSkillsRelayReview } from "./skillsRelayReview.ts";
 import { revalidateSkillsDetail } from "./skillsActionRevalidation.ts";
@@ -55,7 +55,7 @@ export type SkillsPanelOpen = (
   owners: ActionPanel["owners"],
   row: SkillsRowView | undefined,
   operation: SkillsDetailOperation,
-  load: (signal: AbortSignal, panel: ActionPanel) => Promise<SkillsDetail>,
+  load: (signal: AbortSignal, panel: ActionPanel) => Promise<PanelDetail>,
 ) => Promise<SkillsResult>;
 export function createSkillsActions(
   read: () => SkillsView,
@@ -97,7 +97,7 @@ export function createSkillsActions(
   }
   function begin(
     owners: ActionPanel["owners"],
-    value: SkillsDetail = { kind: "loading" },
+    value: PanelDetail = { kind: "loading" },
     row?: SkillsRowView,
   ) {
     toolsLaunch.reset();
@@ -108,7 +108,7 @@ export function createSkillsActions(
     owners: ActionPanel["owners"],
     row: SkillsRowView | undefined,
     operation: SkillsDetailOperation,
-    load: (signal: AbortSignal, panel: ActionPanel) => Promise<SkillsDetail>,
+    load: (signal: AbortSignal, panel: ActionPanel) => Promise<PanelDetail>,
   ): Promise<SkillsResult> {
     const p = begin(owners, undefined, row);
     const signal = p.controller.signal;
@@ -307,6 +307,7 @@ export function createSkillsActions(
   const {
     localToolsReason,
     connectToolsReason,
+    packageToolsReason,
     pinsReason,
     instructionsReason,
     checkoutReason,
@@ -791,7 +792,11 @@ export function createSkillsActions(
                     tools: skillCapability(blocked() ?? rowToolsReason(current.ref)),
                   }
                 : current?.kind === "package"
-                  ? { ...current, remoteActions: current.actions.map((ref) => remote(ref)) }
+                  ? {
+                      ...current,
+                      tools: skillCapability(packageToolsReason(current.target)),
+                      remoteActions: current.actions.map((ref) => remote(ref)),
+                    }
                   : current?.kind === "connect"
                     ? {
                         ...current,

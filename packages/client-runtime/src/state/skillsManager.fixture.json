@@ -4384,6 +4384,10 @@
           "actions": [],
           "nextCursor": null,
           "error": null,
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
           "remoteActions": []
         }
       ],
@@ -4629,6 +4633,10 @@
           "actions": [],
           "nextCursor": "history-more",
           "error": null,
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
           "remoteActions": []
         }
       ],
@@ -4922,6 +4930,10 @@
           "actions": [],
           "nextCursor": null,
           "error": null,
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
           "remoteActions": []
         }
       ],
@@ -5353,6 +5365,10 @@
           "actions": [],
           "nextCursor": null,
           "error": null,
+          "tools": {
+            "enabled": true,
+            "reason": null
+          },
           "remoteActions": []
         }
       ],
@@ -5478,6 +5494,337 @@
           "reason": null
         }
       ],
+      ["/teams/1/selected", true],
+      [
+        "/teams/1/tools",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/rows/0",
+        {
+          "id": "[\"connect\",\"review-kit\",\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"skill\"]",
+          "ref": {
+            "kind": "connect",
+            "actions": [
+              {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "private",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "team:00000000-0000-4000-8000-000000000001",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            ],
+            "componentId": "skill"
+          },
+          "name": "Remote Review",
+          "description": null,
+          "badges": [],
+          "chips": [
+            {
+              "ref": {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "private",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "displayName": "Personal",
+              "role": "owner",
+              "publisher": null,
+              "publishedAt": "2026-01-01T00:00:00.000Z",
+              "skillsComplete": true,
+              "skillsNextCursor": null,
+              "summaryStatus": "ok"
+            },
+            {
+              "ref": {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "team:00000000-0000-4000-8000-000000000001",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "displayName": "QA Team",
+              "role": "member",
+              "publisher": null,
+              "publishedAt": "2026-01-01T00:00:00.000Z",
+              "skillsComplete": true,
+              "skillsNextCursor": null,
+              "summaryStatus": "ok"
+            }
+          ],
+          "open": {
+            "enabled": true,
+            "reason": null
+          },
+          "tools": {
+            "enabled": false,
+            "reason": "needs-choice"
+          },
+          "connectActions": [
+            {
+              "ref": {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "private",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "open": {
+                "enabled": true,
+                "reason": null
+              },
+              "tools": {
+                "enabled": true,
+                "reason": null
+              },
+              "continueHead": {
+                "enabled": false,
+                "reason": "no-more"
+              },
+              "remove": {
+                "enabled": true,
+                "reason": null
+              },
+              "pull": [
+                {
+                  "environmentId": "host",
+                  "label": "host",
+                  "capability": {
+                    "enabled": true,
+                    "reason": null
+                  }
+                }
+              ]
+            },
+            {
+              "ref": {
+                "source": {
+                  "origin": "https://relay.example.test",
+                  "accountId": "account",
+                  "epoch": 1,
+                  "scope": "team:00000000-0000-4000-8000-000000000001",
+                  "generation": 1
+                },
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "open": {
+                "enabled": true,
+                "reason": null
+              },
+              "tools": {
+                "enabled": true,
+                "reason": null
+              },
+              "continueHead": {
+                "enabled": false,
+                "reason": "no-more"
+              },
+              "remove": {
+                "enabled": false,
+                "reason": "denied"
+              },
+              "pull": [
+                {
+                  "environmentId": "host",
+                  "label": "host",
+                  "capability": {
+                    "enabled": true,
+                    "reason": null
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      ["/pinTarget", null]
+    ],
+    "scopedPackageToolsDirectoryLoading": [
+      ["/context/connectScope", "team:00000000-0000-4000-8000-000000000001"],
+      ["/tab", "connect"],
+      [
+        "/detail",
+        {
+          "kind": "package",
+          "target": {
+            "kind": "connect",
+            "scope": "team:00000000-0000-4000-8000-000000000001",
+            "source": {
+              "origin": "https://relay.example.test",
+              "accountId": "account",
+              "epoch": 1,
+              "scope": "team:00000000-0000-4000-8000-000000000001",
+              "generation": 1
+            },
+            "packageId": null,
+            "revisionId": null
+          },
+          "revisions": [],
+          "actions": [],
+          "nextCursor": null,
+          "error": null,
+          "tools": {
+            "enabled": false,
+            "reason": "connect-loading"
+          },
+          "remoteActions": []
+        }
+      ],
+      ["/packageTools", true],
+      [
+        "/toolsTarget",
+        {
+          "kind": "connect",
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "source": {
+            "origin": "https://relay.example.test",
+            "accountId": "account",
+            "epoch": 1,
+            "scope": "team:00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "packageId": null,
+          "revisionId": null
+        }
+      ],
+      [
+        "/controls/closePackageTools",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/closeDetail",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      ["/tabs/0/selected", false],
+      ["/tabs/4/selected", true],
+      [
+        "/target/id",
+        "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]"
+      ],
+      ["/teamScopes", ["team:00000000-0000-4000-8000-000000000001"]],
+      [
+        "/sources",
+        [
+          {
+            "id": "inventory",
+            "status": "loading",
+            "label": "inventory",
+            "hasMore": false,
+            "stale": false,
+            "active": false,
+            "continuation": {
+              "enabled": false,
+              "reason": "inactive-lane"
+            },
+            "retry": {
+              "enabled": false,
+              "reason": "busy"
+            }
+          },
+          {
+            "id": "local",
+            "status": "loading",
+            "label": "local",
+            "hasMore": false,
+            "stale": false,
+            "active": false,
+            "continuation": {
+              "enabled": false,
+              "reason": "inactive-lane"
+            },
+            "retry": {
+              "enabled": false,
+              "reason": "busy"
+            }
+          },
+          {
+            "id": "private",
+            "status": "ready",
+            "label": "Personal",
+            "hasMore": false,
+            "stale": false,
+            "active": true,
+            "continuation": {
+              "enabled": false,
+              "reason": "no-more"
+            },
+            "retry": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          {
+            "id": "team:00000000-0000-4000-8000-000000000001",
+            "status": "ready",
+            "label": "QA Team",
+            "hasMore": false,
+            "stale": false,
+            "active": true,
+            "continuation": {
+              "enabled": false,
+              "reason": "no-more"
+            },
+            "retry": {
+              "enabled": true,
+              "reason": null
+            }
+          }
+        ]
+      ],
+      [
+        "/sourceProgress/inventory",
+        {
+          "mode": "skills",
+          "reason": null
+        }
+      ],
+      ["/sourceProgress/local/reason", null],
+      [
+        "/sourceProgress/team:00000000-0000-4000-8000-000000000001",
+        {
+          "mode": "skills",
+          "reason": null
+        }
+      ],
+      ["/teamsStatus", "loading"],
       ["/teams/1/selected", true],
       [
         "/teams/1/tools",
