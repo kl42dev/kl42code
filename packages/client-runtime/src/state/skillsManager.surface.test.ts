@@ -330,6 +330,10 @@ function setup(
     ok: true,
     value: undefined,
   }));
+  const retryTeams = vi.fn<ConnectSkillsStore["retryTeams"]>(async () => ({
+    ok: true,
+    value: undefined,
+  }));
   const openPackage = vi.fn<ConnectSkillsStore["openPackage"]>(async () => ({
     ok: true,
     value: { revisions: [], nextCursor: null },
@@ -356,6 +360,7 @@ function setup(
     confirmPull,
     removeRevision,
     retrySpace,
+    retryTeams,
     refresh: vi.fn(async () => ({ ok: true, value: undefined })),
   } as unknown as ConnectSkillsStore;
 
@@ -2110,6 +2115,36 @@ describe("Skills published surface", () => {
       apply: enabled,
       clear: null,
     });
+  });
+
+  it("offers Retry teams only for a failed team directory read", () => {
+    const connect = {
+      account,
+      spaces: [makeSpace("private")],
+      teamsStatus: "ready",
+      evictionGeneration: 0,
+    } as const;
+    using h = setup({ connect });
+    h.adapter.setVisible(true);
+    expect(h.adapter.getSnapshot().controls.retryTeams.enabled).toBe(true);
+    expect(h.adapter.getSnapshot().teamDirectoryRetry).toBeNull();
+    h.publishConnect({ ...connect, teamsStatus: "loading" });
+    expect(h.adapter.getSnapshot().teamDirectoryRetry).toBeNull();
+    h.publishConnect({ ...connect, teamsStatus: "error" });
+    expect(h.adapter.getSnapshot().teamDirectoryRetry).toEqual({ enabled: true, reason: null });
+    h.adapter.retryTeams();
+    expect(h.store.retryTeams).toHaveBeenCalledExactlyOnceWith(account);
+    h.adapter.setSuspended(true);
+    expect(h.adapter.getSnapshot().teamDirectoryRetry).toEqual({
+      enabled: false,
+      reason: "suspended",
+    });
+    h.adapter.retryTeams();
+    expect(h.store.retryTeams).toHaveBeenCalledTimes(1);
+    h.adapter.setSuspended(false);
+    h.publishConnect(connect);
+    expect(h.adapter.getSnapshot().teamDirectoryRetry).toBeNull();
+    expect(h.adapter.getSnapshot().controls.retryTeams.enabled).toBe(true);
   });
 });
 

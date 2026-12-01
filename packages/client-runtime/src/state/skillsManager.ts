@@ -526,6 +526,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         sourceProgress: frozen.sourceProgress,
         window: frozen.window,
         localPackageFilterEdit: frozen.localPackageFilterEdit,
+        teamDirectoryRetry: frozen.teamDirectoryRetry,
       }),
       teams: reuseUnchanged(
         previous?.teams,

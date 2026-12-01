@@ -10,7 +10,6 @@ import type { SkillsAuthority } from "./skillsAuthority.ts";
 import type {
   SkillsSourceId,
   SkillsRowRef,
-  SkillsSourceProgress,
   SkillsManagerAdapter,
   SkillsManagerSnapshot,
   SkillsOwner,
@@ -32,19 +31,14 @@ import {
   inventoryEvidence,
   isSkillName,
   lane,
-  laneStatus,
   makeRow,
   WINDOW,
   type Head,
   type Lane,
   type Row,
 } from "./skillsSourceRows.ts";
-import {
-  skillCapability,
-  failure,
-  type SkillsLocalPackageFilterEdit,
-  type SkillsUnavailable,
-} from "./skillsManagerTypes.ts";
+import { failure, type SkillsUnavailable } from "./skillsManagerTypes.ts";
+import { localPackageFilterReason, projectSkillsSources } from "./skillsSourceSnapshot.ts";
 
 export const invalidCursor = (tag: string) =>
   ["cursor-invalid", "cursor-expired", "snapshot-changed"].includes(tag);
@@ -677,29 +671,8 @@ export function createSkillsSources(
   const query = () => read().query.trim().toLowerCase();
   const rowReason = (ref: SkillsRowRef): SkillsUnavailable | null =>
     surfaceReason() ?? (ref.kind !== "connect" && lanes.get(ref.kind)?.stale ? "stale" : null);
-  function localFilterReason(): SkillsUnavailable | null {
-    const state = lanes.get("local")?.state;
-    return (
-      surfaceReason() ??
-      (state === "denied"
-        ? "denied"
-        : !read().launch.inventoryTarget
-          ? "needs-project"
-          : state === "unavailable"
-            ? "unsupported"
-            : null)
-    );
-  }
-  function localFilterEdit(): SkillsLocalPackageFilterEdit | null {
-    if (
-      filter === null &&
-      !active("local") &&
-      lanes.get("local")?.progress.reason !== "index-too-large"
-    )
-      return null;
-    const apply = skillCapability(localFilterReason());
-    return { applied: filter, apply, clear: filter === null ? null : apply };
-  }
+  const hasTarget = () => read().launch.inventoryTarget !== null;
+  const retryTeamsReason = () => surfaceReason() ?? connectReason();
   return {
     ...laneRows,
     exact,
@@ -715,14 +688,15 @@ export function createSkillsSources(
     more,
     reset,
     rowReason,
-    localFilterReason,
+    localFilterReason: () =>
+      localPackageFilterReason(lanes.get("local")?.state, hasTarget(), surfaceReason()),
     openRowReason(ref: SkillsRowRef, localRead?: boolean): SkillsUnavailable | null {
       return (
         rowReason(ref) ??
         (ref.kind === "local" && !(localRead ?? auth.allows("readRevision")) ? "denied" : null)
       );
     },
-    retryTeamsReason: () => surfaceReason() ?? connectReason(),
+    retryTeamsReason,
     inventoryEvidence: () => inventoryEvidence(lanes.get("inventory")),
     fileRecovery: (ref: Extract<SkillsRowRef, { kind: "inventory" }>) =>
       fileRecovery(lanes.get("inventory"), auth, ref),
@@ -896,67 +870,20 @@ export function createSkillsSources(
         ? "removed"
         : "unknown";
     },
-    snapshot() {
-      const progress: Partial<Record<SkillsSourceId, SkillsSourceProgress>> = {};
-      let window = viewport()?.index ?? 0;
-      const sources = [...lanes].map(([id, l]) => {
-        if (active(id)) window = Math.max(window, l.shifted);
-        const s = space(id);
-        progress[id] = s?.error ? { ...l.progress, reason: s.error } : l.progress;
-        const status = laneStatus(id, l, s, Boolean(shared?.account));
-        return {
-          id,
-          status,
-          label: s?.displayName ?? id,
-          hasMore: moreReason(id) === null,
-          stale: l.stale === true || s?.stale === true,
-          active: active(id),
-          continuation: skillCapability(moreReason(id)),
-          retry: skillCapability(
-            surfaceReason() ??
-              (l.job
-                ? "busy"
-                : id === "local" || id === "inventory"
-                  ? status === "unavailable"
-                    ? read().launch.inventoryTarget
-                      ? "unavailable"
-                      : "needs-project"
-                    : status === "denied"
-                      ? "denied"
-                      : null
-                  : (connectReason() ?? (s ? null : "unavailable"))),
-          ),
-        } as const;
-      });
-      return {
-        window,
-        localPackageFilter: filter,
-        localPackageFilterEdit: localFilterEdit(),
-        teamScopes: teams,
-        sources,
-        sourceProgress: progress,
-        teams: (shared?.spaces ?? []).map((s): SkillsManagerSnapshot["teams"][number] => {
-          const { ref, displayName, role, status, stale } = s;
-          const selected = ref.scope === "private" || teams.includes(ref.scope);
-          return {
-            ref,
-            displayName,
-            role,
-            status,
-            stale,
-            selected,
-            select: skillCapability(
-              surfaceReason() ??
-                connectReason() ??
-                (ref.scope === "private" ? "not-applicable" : null),
-            ),
-            tools: skillCapability(surfaceReason() ?? scopeReason(ref)),
-            publish: skillCapability("needs-detail"),
-          };
-        }),
-        teamsStatus: shared?.teamsStatus ?? ("idle" as const),
-      };
-    },
+    snapshot: () =>
+      projectSkillsSources({
+        lanes,
+        shared,
+        teams,
+        filter,
+        initialWindow: viewport()?.index ?? 0,
+        hasTarget: hasTarget(),
+        active,
+        continuationReason: moreReason,
+        surfaceReason: surfaceReason(),
+        connectReason,
+        scopeReason,
+      }),
   };
 }
 export type SkillsSources = ReturnType<typeof createSkillsSources>;

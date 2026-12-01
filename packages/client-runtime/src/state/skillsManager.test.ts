@@ -646,7 +646,17 @@ describe("Skills result windows and late replies", () => {
     await h.when(() => h.names().length - 2 + h.loadMore.mock.calls.length === 4);
     expect(h.names().length - 2 + h.loadMore.mock.calls.length).toBe(4);
     expect(h.loadMore).toHaveBeenCalledTimes(1);
-    expect(h.adapter.getSnapshot().sourceProgress.local?.reason).toBe("indexing");
+    h.adapter.setTab("library");
+    const continuing = await h.when(({ sources }) =>
+      sources.some(({ id, continuation }) => id === "local" && continuation.enabled),
+    );
+    expect(continuing.sourceProgress.local?.reason).toBe("indexing");
+    const cursor = "local" + localPage;
+    h.adapter.loadMore("local");
+    expect(h.counts.at(-1)).toMatchObject({
+      name: "listLibrarySkillSummaries",
+      request: { input: { cursor } },
+    });
   });
 
   it("restarts inventory on cursor expiry and never previews the replaced ref", async () => {
@@ -2802,6 +2812,10 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("namedToolsOpened", coldTools.adapter);
   coldTools.publishConnect({ ...remote([personal, teamSpace]), teamsStatus: "loading" });
   save("scopedPackageToolsDirectoryLoading", coldTools.adapter);
+  coldTools.publishConnect({ ...remote([personal, teamSpace]), teamsStatus: "error" });
+  save("failedTeamDirectoryRetry", coldTools.adapter);
+  coldTools.adapter.setSuspended(true);
+  save("suspendedTeamDirectoryRetry", coldTools.adapter);
   using absentTools = setup({ context: namedContext, connect: remote([personal]) });
   absentTools.open();
   save("namedToolsSpaceNotFound", absentTools.adapter);

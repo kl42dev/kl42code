@@ -535,6 +535,7 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
     readonly publish: SkillsCapability;
   })[];
   readonly teamsStatus: ReturnType<ConnectSkillsStore["getSnapshot"]>["teamsStatus"];
+  readonly teamDirectoryRetry: SkillsCapability | null;
   readonly sourceProgress: Readonly<Partial<Record<SkillsSourceId, SkillsSourceProgress>>>;
   readonly pins: ReturnType<typeof resolveSkillsPins>;
   readonly pinTarget: SkillsPinTarget | null;
