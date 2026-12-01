@@ -602,6 +602,7 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
   const instanceRegistry = yield* Effect.serviceOption(ProviderInstanceRegistry);
   const activePrompts = yield* ActivePrompts.ActivePrompts;
+  const clock = yield* Clock.Clock;
   const serviceScope = yield* Effect.scope;
 
   const ignoreMissingPathCase = platform === "darwin" || platform === "win32";
@@ -2395,6 +2396,20 @@ const make = Effect.gen(function* () {
       (verifiedCheckout !== null && verifiedCheckout.registration === undefined)
     )
       return yield* refuse("missing-evidence");
+    const generationId = generation.generationId;
+    const expiresAt = generation.expiresAt;
+    const sessionId = handle.sessionId;
+    const snapshotId = ref.snapshotId;
+    let alive = true;
+    const isCurrent = () => {
+      if (!alive) return false;
+      alive =
+        generations.get(generationId) === generation &&
+        generation.sessions.has(sessionId) &&
+        sessionHandles.get(snapshotId) === handle &&
+        clock.currentTimeMillisUnsafe() < expiresAt;
+      return alive;
+    };
     return {
       ...alias,
       ancestry: alias.ancestry,
@@ -2403,6 +2418,9 @@ const make = Effect.gen(function* () {
       logicalTargetKey: handle.logicalTargetKey,
       verifiedCheckout,
       provenance: row.provenance,
+      generationId,
+      expiresAt,
+      isCurrent,
     };
   });
 
