@@ -1,0 +1,760 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Test fixtures spawn real worker children and inspect local disk state.
+import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Test fixtures inspect modes and create temp directories synchronously.
+import * as NodeFS from "node:fs";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import { SkillOperationId, SkillOperationTargetIdentity } from "@t3tools/contracts/skillOperations";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Scope from "effect/Scope";
+
+import { sha256Digest } from "../library/libraryRevision.ts";
+import {
+  digestSkillFileDescriptors,
+  SKILL_MATERIALIZATION_LIMITS as LIMITS,
+} from "../library/librarySkillMaterializationPlan.ts";
+import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
+import * as Tree from "./SkillMutationTree.ts";
+import * as Worker from "./SkillMutationWorker.ts";
+import * as WorkerMain from "./skillMutationWorkerMain.ts";
+
+const ABSENT = { kind: "absent" } as const;
+const OP_1 = SkillOperationId.make("a".repeat(32));
+const OP_2 = SkillOperationId.make("b".repeat(32));
+const OP_3 = SkillOperationId.make("c".repeat(32));
+const OP_4 = SkillOperationId.make("d".repeat(32));
+
+const isPosixHost = Effect.all([HostProcess.Platform, HostProcess.Architecture]).pipe(
+  Effect.map(([p, a]) => WorkerMain.isSupportedWorkerHost(p, a)),
+);
+
+const makeFixture = Effect.fn("SkillMutationWorker.testFixture")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const temp = yield* fs.realPath(
+    yield* fs.makeTempDirectoryScoped({ prefix: "t3-skill-worker-" }),
+  );
+  const root = path.join(temp, "checkout");
+  const agents = path.join(root, ".agents");
+  const parent = path.join(agents, "skills");
+  NodeFS.mkdirSync(parent, { recursive: true });
+  const dir = (pathname: string) => {
+    const stat = NodeFS.lstatSync(pathname, { bigint: true });
+    return { path: pathname, identity: { dev: stat.dev, ino: stat.ino } };
+  };
+  const proof = (leaf = "demo-skill"): ProvedTarget => {
+    const location = path.join(parent, leaf);
+    const stat = NodeFS.lstatSync(location, { bigint: true, throwIfNoEntry: false });
+    return {
+      rootKind: ".agents/skills",
+      boundary: dir(root),
+      parents: [dir(agents), dir(parent)],
+      parent: dir(parent),
+      leaf,
+      entry:
+        stat === undefined
+          ? ABSENT
+          : {
+              kind: "present",
+              type: stat.isSymbolicLink()
+                ? "SymbolicLink"
+                : stat.isDirectory()
+                  ? "Directory"
+                  : "File",
+              identity: { dev: stat.dev, ino: stat.ino },
+              ...(stat.isSymbolicLink() ? { linkTarget: NodeFS.readlinkSync(location) } : {}),
+            },
+      sourceDefinition: null,
+      projectId: null,
+      checkoutKey: null,
+      git: { kind: "none", reason: "environment" },
+      projectWideLink: "unavailable",
+      operationClasses: ["filesystem"],
+      targetIdentity: SkillOperationTargetIdentity.make(`target:${leaf}`),
+      observedAt: "2026-01-01T00:00:00.000Z",
+    };
+  };
+  const setupProof = (): ProvedSetupParents => ({
+    boundary: dir(root),
+    parents: [dir(agents), dir(parent)],
+    targetIdentity: SkillOperationTargetIdentity.make("setup-target"),
+  });
+  return { root, parent, path, proof, setupProof };
+});
+
+const smallCopyPlan = () => {
+  const skillBytes = Buffer.from("skill-body");
+  const toolBytes = Buffer.from("#!/bin/sh\necho ok\n");
+  return {
+    files: [
+      { path: "SKILL.md", bytes: new Uint8Array(skillBytes), executable: false },
+      { path: "bin/run", bytes: new Uint8Array(toolBytes), executable: true },
+    ],
+    descriptorDigest: digestSkillFileDescriptors([
+      ["SKILL.md", sha256Digest(skillBytes), skillBytes.byteLength, false],
+      ["bin/run", sha256Digest(toolBytes), toolBytes.byteLength, true],
+    ]),
+  };
+};
+
+const maxCopyPlan = () => {
+  const fileSize = LIMITS.maxTotalBytes / LIMITS.maxFiles;
+  assert.strictEqual(fileSize, 65_536);
+  const payload = new Uint8Array(fileSize);
+  payload.fill(0x61);
+  const digest = sha256Digest(payload);
+  const files: Array<{
+    readonly path: string;
+    readonly bytes: Uint8Array;
+    readonly executable: boolean;
+  }> = [{ path: "SKILL.md", bytes: payload, executable: false }];
+  const descriptors: Array<readonly [string, typeof digest, number, boolean]> = [
+    ["SKILL.md", digest, fileSize, false],
+  ];
+  for (let i = 1; i < LIMITS.maxFiles; i += 1) {
+    const filePath = `assets/file-${String(i).padStart(3, "0")}.txt`;
+    files.push({ path: filePath, bytes: payload, executable: false });
+    descriptors.push([filePath, digest, fileSize, false]);
+  }
+  assert.strictEqual(files.length, LIMITS.maxFiles);
+  assert.strictEqual(files.length * fileSize, LIMITS.maxTotalBytes);
+  return { files, descriptorDigest: digestSkillFileDescriptors(descriptors) };
+};
+
+const withNode = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(Effect.provide(NodeServices.layer));
+
+describe("SkillMutationWorker", () => {
+  it.effect(
+    "resolves source, bundled, Electron-as-Node, and SEA launch shapes with minimal env",
+    () =>
+      Effect.sync(() => {
+        const source = Worker.resolveSkillMutationWorkerLaunch({
+          executable: "/opt/node/bin/node",
+          isExecutable: false,
+          moduleUrl: "file:///workspace/apps/server/src/skills/SkillMutationWorker.ts",
+        });
+        assert.deepStrictEqual(source, {
+          command: "/opt/node/bin/node",
+          args: ["/workspace/apps/server/src/bin.ts", "__skill-mutation-worker"],
+          cwd: "/",
+          env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+        });
+
+        const bundled = Worker.resolveSkillMutationWorkerLaunch({
+          executable: "/opt/node/bin/node",
+          isExecutable: false,
+          moduleUrl: "file:///opt/t3/dist/bin.mjs",
+        });
+        assert.deepStrictEqual(bundled, {
+          command: "/opt/node/bin/node",
+          args: ["/opt/t3/dist/bin.mjs", "__skill-mutation-worker"],
+          cwd: "/",
+          env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+        });
+
+        const electronAsNode = Worker.resolveSkillMutationWorkerLaunch({
+          executable: "/Applications/T3.app/Contents/MacOS/T3",
+          isExecutable: false,
+          moduleUrl: "file:///Applications/T3.app/Contents/Resources/app/dist/bin.mjs",
+        });
+        assert.strictEqual(electronAsNode.command, "/Applications/T3.app/Contents/MacOS/T3");
+        assert.deepStrictEqual(electronAsNode.args, [
+          "/Applications/T3.app/Contents/Resources/app/dist/bin.mjs",
+          "__skill-mutation-worker",
+        ]);
+        assert.strictEqual(electronAsNode.cwd, "/");
+        assert.deepStrictEqual(electronAsNode.env, {
+          ELECTRON_RUN_AS_NODE: "1",
+          PATH: "/usr/bin:/bin",
+        });
+
+        const sea = Worker.resolveSkillMutationWorkerLaunch({
+          executable: "/usr/local/bin/t3",
+          isExecutable: true,
+          moduleUrl: "file:///ignored/in/sea",
+        });
+        assert.deepStrictEqual(sea, {
+          command: "/usr/local/bin/t3",
+          args: ["__skill-mutation-worker"],
+          cwd: "/",
+          env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+        });
+      }),
+  );
+
+  it.effect("strips non-worker proof fields and unpools sliced Copy buffers before IPC", () =>
+    withNode(
+      Effect.gen(function* () {
+        const fx = yield* makeFixture();
+        const slab = new TextEncoder().encode("SECRET-PREFIX|payload|SECRET-SUFFIX");
+        const slice = slab.subarray(14, 21);
+        const rawProof = {
+          ...fx.proof("strip-test"),
+          sessionGrant: "never-send",
+        } as ProvedTarget;
+        const stripped = WorkerMain.stripWorkerJob({
+          op: "publishCopy",
+          proof: rawProof,
+          expected: ABSENT,
+          operationId: OP_1,
+          plan: {
+            descriptorDigest: sha256Digest("payload"),
+            files: [{ path: "SKILL.md", bytes: slice, executable: false }],
+          },
+        });
+        assert.strictEqual(stripped.op, "publishCopy");
+        if (stripped.op === "publishCopy") {
+          assert.deepStrictEqual(Object.keys(stripped.proof).toSorted(), [
+            "boundary",
+            "entry",
+            "leaf",
+            "parent",
+            "parents",
+            "rootKind",
+            "sourceDefinition",
+          ]);
+          const sentBytes = stripped.plan.files[0]!.bytes;
+          assert.strictEqual(new TextDecoder().decode(sentBytes), "payload");
+          assert.strictEqual(sentBytes.byteOffset, 0);
+          assert.strictEqual(sentBytes.buffer.byteLength, 7);
+        }
+      }),
+    ),
+  );
+
+  it.effect("refuses unsupported hosts with typed unsupported and zero spawns", () =>
+    withNode(
+      Effect.gen(function* () {
+        const fx = yield* makeFixture();
+        let spawns = 0;
+        const checkUnsupported = (platform: NodeJS.Platform, arch: NodeJS.Architecture) =>
+          Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const copyErr = yield* Effect.flip(
+              worker.publishCopy(fx.proof("win-copy"), ABSENT, OP_1, smallCopyPlan()),
+            );
+            const obsErr = yield* Effect.flip(worker.observe(fx.proof("win-copy")));
+            const listErr = yield* Effect.flip(
+              worker.dispatch({ op: "listLeftovers", proof: fx.proof("win-copy") }),
+            );
+            assert.strictEqual(copyErr.reason, "unsupported");
+            assert.strictEqual(obsErr.reason, "unsupported");
+            assert.strictEqual(listErr.reason, "unsupported");
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(HostProcess.Platform, platform),
+            Effect.provideService(HostProcess.Architecture, arch),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              onEvent: (e) => {
+                if (e.type === "spawn") spawns += 1;
+              },
+            }),
+          );
+
+        yield* checkUnsupported("win32", "x64");
+        yield* checkUnsupported("linux", "ia32");
+        assert.strictEqual(spawns, 0);
+        assert.isFalse(NodeFS.existsSync(fx.path.join(fx.parent, "win-copy")));
+      }),
+    ),
+  );
+
+  it.live(
+    "publishes max 512-file / 32 MiB Copy off-loop with main-loop progress, reuses child and single umask sample, and observes all job shapes",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fxWorker = yield* makeFixture();
+          const fxControl = yield* makeFixture();
+          const events: Array<Worker.SkillMutationWorkerEvent> = [];
+          const plan = maxCopyPlan();
+          const small = smallCopyPlan();
+          const expectedMask = Number.parseInt(
+            NodeChildProcess.execFileSync("/bin/sh", ["-c", "umask"], { encoding: "utf8" }).trim(),
+            8,
+          );
+
+          let workerTurns = 0;
+          let loopHandle: ReturnType<typeof setImmediate> | null = null;
+          const pumpLoop = () => {
+            workerTurns += 1;
+            loopHandle = setImmediate(pumpLoop);
+          };
+          const stopLoop = () => {
+            if (loopHandle !== null) {
+              clearImmediate(loopHandle);
+              loopHandle = null;
+            }
+          };
+
+          const workerScope = yield* Scope.make();
+          const workerContext = yield* Layer.buildWithScope(
+            Layer.fresh(Worker.layer).pipe(
+              Layer.provide(
+                Layer.succeed(Worker.SkillMutationWorkerConfig, {
+                  onEvent: (event) => {
+                    events.push(event);
+                    if (event.type === "started" && event.id === 1) {
+                      loopHandle = setImmediate(pumpLoop);
+                    } else if (event.type === "settled" && event.id === 1) {
+                      stopLoop();
+                    }
+                  },
+                }),
+              ),
+            ),
+            workerScope,
+          );
+          const worker = Context.get(workerContext, Worker.SkillMutationWorker);
+
+          // Lazy spawn: constructing the worker layer spawns nothing until the first job.
+          assert.lengthOf(events, 0);
+          const parentProbesBefore = Tree.getCopyMaskProbeCount();
+
+          // Job 1: max-size 512-file / 32 MiB Copy on real child.
+          const maxImage = yield* worker
+            .publishCopy(fxWorker.proof("max-copy"), ABSENT, OP_1, plan)
+            .pipe(Effect.ensuring(Effect.sync(stopLoop)));
+          assert.strictEqual(maxImage.descriptorDigest, plan.descriptorDigest);
+          assert.strictEqual(
+            maxImage.entries.filter((entry) => entry.kind === "file").length,
+            LIMITS.maxFiles,
+          );
+          assert.isAbove(workerTurns, 0);
+          assert.strictEqual(Tree.getCopyMaskProbeCount(), parentProbesBefore);
+
+          const spawnEvents = events.filter((e) => e.type === "spawn");
+          assert.lengthOf(spawnEvents, 1);
+          const firstPid = spawnEvents[0]!.pid;
+          assert.strictEqual(spawnEvents[0]!.copyMaskProbes, 1);
+          assert.strictEqual(spawnEvents[0]!.launch?.cwd, "/");
+          assert.deepStrictEqual(spawnEvents[0]!.launch?.env, {
+            ELECTRON_RUN_AS_NODE: "1",
+            PATH: "/usr/bin:/bin",
+          });
+
+          // In-parent control: exact same 512-file / 32 MiB Copy directly via SkillMutationTree yields 0 turns.
+          let controlTurns = 0;
+          let controlScheduled = false;
+          let controlHandle: ReturnType<typeof setImmediate> | null = null;
+          const controlImage = yield* Effect.flatMap(Tree.SkillMutationTree, (tree) =>
+            tree.publishCopy(fxControl.proof("max-copy"), ABSENT, OP_1, plan),
+          ).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (controlHandle !== null) {
+                  clearImmediate(controlHandle);
+                  controlHandle = null;
+                }
+              }),
+            ),
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (controlHandle !== null) {
+                  clearImmediate(controlHandle);
+                  controlHandle = null;
+                }
+              }),
+            ),
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.SkillCopyMask, expectedMask),
+            Effect.provideService(
+              Tree.BeforeSkillTreeAction,
+              Effect.sync(() => {
+                if (!controlScheduled) {
+                  controlScheduled = true;
+                  controlHandle = setImmediate(() => {
+                    controlTurns += 1;
+                  });
+                }
+              }),
+            ),
+          );
+          assert.strictEqual(controlImage.descriptorDigest, plan.descriptorDigest);
+          assert.strictEqual(controlTurns, 0);
+
+          // Job 2: observe the published max Copy on the same child.
+          const observed = yield* worker.observe(fxWorker.proof("max-copy"));
+          assert.strictEqual(observed.kind, "tree");
+          if (observed.kind === "tree") {
+            assert.strictEqual(observed.descriptorDigest, plan.descriptorDigest);
+          }
+
+          // Job 3: second publishCopy reuses the same child PID and exact same single umask sample.
+          const secondImage = yield* worker.publishCopy(
+            fxWorker.proof("second-copy"),
+            ABSENT,
+            OP_2,
+            small,
+          );
+          assert.strictEqual(secondImage.descriptorDigest, small.descriptorDigest);
+          assert.deepStrictEqual(
+            secondImage.entries.map(({ path, mode }) => [path, mode & 0o777]),
+            [
+              ["", 0o777 & ~expectedMask],
+              ["SKILL.md", 0o666 & ~expectedMask],
+              ["bin", 0o777 & ~expectedMask],
+              ["bin/run", 0o777 & ~expectedMask],
+            ],
+          );
+
+          // Exercise remaining typed job shapes (listLeftovers, quarantine, restore, discard) on the same child.
+          const leftovers = yield* worker.dispatch({
+            op: "listLeftovers",
+            proof: fxWorker.setupProof(),
+          });
+          assert.deepStrictEqual(leftovers, []);
+
+          const secondPreimage = {
+            identity: secondImage.identity,
+            digest: secondImage.digest,
+          };
+          const quarantined = yield* worker.dispatch({
+            op: "quarantine",
+            proof: fxWorker.proof("second-copy"),
+            expected: secondPreimage,
+            operationId: OP_3,
+          });
+          assert.strictEqual((quarantined as { kind: string }).kind, "tree");
+          const slotsAfterQuarantine = yield* worker.dispatch({
+            op: "listLeftovers",
+            proof: fxWorker.setupProof(),
+          });
+          assert.deepStrictEqual(slotsAfterQuarantine, [{ kind: "quarantine", operationId: OP_3 }]);
+
+          const restored = yield* worker.dispatch({
+            op: "restore",
+            proof: fxWorker.proof("second-copy"),
+            expected: ABSENT,
+            operationId: OP_3,
+            quarantined: {
+              identity: (quarantined as { identity: typeof secondImage.identity }).identity,
+              digest: (quarantined as { digest: typeof secondImage.digest }).digest,
+            },
+          });
+          assert.strictEqual((restored as { kind: string }).kind, "tree");
+
+          const reQuarantined = yield* worker.dispatch({
+            op: "quarantine",
+            proof: fxWorker.proof("second-copy"),
+            expected: {
+              identity: (restored as { identity: typeof secondImage.identity }).identity,
+              digest: (restored as { digest: typeof secondImage.digest }).digest,
+            },
+            operationId: OP_4,
+          });
+          const discarded = yield* worker.dispatch({
+            op: "discard",
+            proof: fxWorker.setupProof(),
+            expected: {
+              identity: (reQuarantined as { identity: typeof secondImage.identity }).identity,
+              digest: (reQuarantined as { digest: typeof secondImage.digest }).digest,
+            },
+            operationId: OP_4,
+          });
+          assert.deepStrictEqual(discarded, ABSENT);
+
+          // Still one single spawned process and one single umask probe across every job.
+          assert.lengthOf(
+            events.filter((e) => e.type === "spawn"),
+            1,
+          );
+          const settledEvents = events.filter((e) => e.type === "settled");
+          assert.isAbove(settledEvents.length, 3);
+          for (const ev of settledEvents) {
+            assert.strictEqual(ev.pid, firstPid);
+            assert.strictEqual(ev.copyMaskProbes, 1);
+          }
+          assert.strictEqual(Tree.getCopyMaskProbeCount(), parentProbesBefore);
+
+          // Closing the server scope disconnects and exits the spawned child cleanly.
+          yield* Scope.close(workerScope, Exit.void);
+          const exitEvents = events.filter((e) => e.type === "exit");
+          assert.lengthOf(exitEvents, 1);
+          assert.strictEqual(exitEvents[0]!.pid, firstPid);
+          assert.strictEqual(exitEvents[0]!.code, 0);
+        }),
+      ),
+  );
+
+  it.live(
+    "settles with worker-lost without resending when the child is killed mid-job, then spawns fresh for the next job",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* makeFixture();
+          const events: Array<Worker.SkillMutationWorkerEvent> = [];
+          let killedPid = -1;
+
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const failure = yield* Effect.flip(
+              worker.publishCopy(fx.proof("killed-copy"), ABSENT, OP_1, maxCopyPlan()),
+            );
+            assert.strictEqual(failure.reason, "worker-lost");
+            assert.isAbove(killedPid, 0);
+
+            // The killed job was dispatched exactly once and never resent.
+            assert.lengthOf(
+              events.filter((e) => e.type === "dispatched"),
+              1,
+            );
+            assert.lengthOf(
+              events.filter((e) => e.type === "spawn"),
+              1,
+            );
+            assert.isFalse(NodeFS.existsSync(fx.path.join(fx.parent, "killed-copy")));
+
+            // Next job starts a fresh child with a different PID and succeeds.
+            const recovered = yield* worker.publishCopy(
+              fx.proof("after-kill"),
+              ABSENT,
+              OP_2,
+              smallCopyPlan(),
+            );
+            assert.strictEqual(recovered.kind, "tree");
+            const spawns = events.filter((e) => e.type === "spawn");
+            assert.lengthOf(spawns, 2);
+            assert.notStrictEqual(spawns[1]!.pid, killedPid);
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              onEvent: (event) => {
+                events.push(event);
+                if (event.type === "started" && killedPid < 0) {
+                  killedPid = event.pid;
+                  process.kill(killedPid, "SIGKILL");
+                }
+              },
+            }),
+          );
+        }),
+      ),
+  );
+
+  it.live(
+    "settles with worker-lost on lost reply or bad correlation id and bounds in-flight stop on scope close",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* makeFixture();
+          const executable = yield* HostProcess.ExecutablePath;
+          const customChild = (script: string): Worker.SkillMutationWorkerLaunchSpec => ({
+            command: executable,
+            args: ["-e", script],
+            cwd: "/",
+            env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+          });
+
+          // 1. Child disconnects after started without sending a result.
+          const disconnectEvents: Array<Worker.SkillMutationWorkerEvent> = [];
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const err = yield* Effect.flip(worker.observe(fx.proof("disconnect-case")));
+            assert.strictEqual(err.reason, "worker-lost");
+            assert.lengthOf(
+              disconnectEvents.filter((e) => e.type === "dispatched"),
+              1,
+            );
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () =>
+                customChild(
+                  `process.send({type:"ready",pid:process.pid,copyMaskProbes:1});process.on("message",(m)=>{process.send({type:"started",id:m.id,pid:process.pid},()=>process.disconnect());});`,
+                ),
+              onEvent: (e) => disconnectEvents.push(e),
+            }),
+          );
+
+          // 2. Child replies with mismatched correlation id -> worker-lost and never resent.
+          const badIdEvents: Array<Worker.SkillMutationWorkerEvent> = [];
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const err = yield* Effect.flip(worker.observe(fx.proof("bad-id-case")));
+            assert.strictEqual(err.reason, "worker-lost");
+            assert.lengthOf(
+              badIdEvents.filter((e) => e.type === "dispatched"),
+              1,
+            );
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () =>
+                customChild(
+                  `process.send({type:"ready",pid:process.pid,copyMaskProbes:1});process.on("message",()=>{process.send({type:"result",id:999,ok:true,value:{kind:"absent"},copyMaskProbes:1});});`,
+                ),
+              onEvent: (e) => badIdEvents.push(e),
+            }),
+          );
+
+          // 3. Scope close while a job is stuck in flight settles it as worker-lost and kills the child.
+          const hungStarted = yield* Deferred.make<void>();
+          const hungEvents: Array<Worker.SkillMutationWorkerEvent> = [];
+          const scope = yield* Scope.make();
+          const hungContext = yield* Layer.buildWithScope(
+            Layer.fresh(Worker.layer).pipe(
+              Layer.provide(
+                Layer.succeed(Worker.SkillMutationWorkerConfig, {
+                  stopGraceMs: 25,
+                  launch: () =>
+                    customChild(
+                      `process.send({type:"ready",pid:process.pid,copyMaskProbes:1});process.on("message",(m)=>{process.send({type:"started",id:m.id,pid:process.pid});});`,
+                    ),
+                  onEvent: (e) => {
+                    hungEvents.push(e);
+                    if (e.type === "started") Deferred.doneUnsafe(hungStarted, Exit.void);
+                  },
+                }),
+              ),
+            ),
+            scope,
+          );
+          const hungWorker = Context.get(hungContext, Worker.SkillMutationWorker);
+          const fiber = yield* Effect.forkChild(Effect.flip(hungWorker.observe(fx.proof("hung"))));
+          yield* Deferred.await(hungStarted);
+          yield* Scope.close(scope, Exit.void);
+          const hungErr = yield* Fiber.join(fiber);
+          assert.strictEqual(hungErr.reason, "worker-lost");
+          const exitEvent = hungEvents.find((e) => e.type === "exit");
+          assert.isDefined(exitEvent);
+          assert.strictEqual(exitEvent?.signal, "SIGKILL");
+        }),
+      ),
+  );
+
+  it.live("refuses oversized jobs in the parent before spawn and in the real child over IPC", () =>
+    withNode(
+      Effect.gen(function* () {
+        if (!(yield* isPosixHost)) return;
+        const fx = yield* makeFixture();
+        let spawns = 0;
+
+        // Parent-side checks refuse before spawning any child.
+        yield* Effect.gen(function* () {
+          const worker = yield* Worker.SkillMutationWorker;
+          const tooManyFiles = Array.from({ length: LIMITS.maxFiles + 1 }, (_, i) => ({
+            path: `f-${i}.txt`,
+            bytes: new Uint8Array([1]),
+            executable: false,
+          }));
+          assert.strictEqual(
+            (yield* Effect.flip(
+              worker.publishCopy(fx.proof("too-many"), ABSENT, OP_1, {
+                descriptorDigest: sha256Digest("x"),
+                files: tooManyFiles,
+              }),
+            )).reason,
+            "message-too-large",
+          );
+          assert.strictEqual(
+            (yield* Effect.flip(
+              worker.publishCopy(fx.proof("too-big-file"), ABSENT, OP_1, {
+                descriptorDigest: sha256Digest("x"),
+                files: [
+                  {
+                    path: "SKILL.md",
+                    bytes: new Uint8Array(LIMITS.maxFileBytes + 1),
+                    executable: false,
+                  },
+                ],
+              }),
+            )).reason,
+            "message-too-large",
+          );
+          assert.strictEqual(
+            (yield* Effect.flip(
+              worker.publishCopy(fx.proof("too-big-total"), ABSENT, OP_1, {
+                descriptorDigest: sha256Digest("x"),
+                files: Array.from({ length: 5 }, (_, i) => ({
+                  path: `chunk-${i}.bin`,
+                  bytes: new Uint8Array(LIMITS.maxFileBytes),
+                  executable: false,
+                })),
+              }),
+            )).reason,
+            "message-too-large",
+          );
+          const hugeMetaProof = {
+            ...fx.proof("huge-meta"),
+            extraBlob: "x".repeat(WorkerMain.SKILL_WORKER_MAX_METADATA_BYTES + 1),
+          } as ProvedTarget;
+          assert.strictEqual(
+            (yield* Effect.flip(worker.observe(hugeMetaProof))).reason,
+            "message-too-large",
+          );
+          assert.strictEqual(
+            (yield* Effect.flip(
+              worker.dispatch({
+                op: "observe",
+                proof: fx.setupProof(),
+                slot: { kind: "swap", operationId: OP_1 },
+              }),
+            )).reason,
+            "invalid-job",
+          );
+        }).pipe(
+          Effect.provide(Layer.fresh(Worker.layer)),
+          Effect.provideService(Worker.SkillMutationWorkerConfig, {
+            onEvent: (e) => {
+              if (e.type === "spawn") spawns += 1;
+            },
+          }),
+        );
+        assert.strictEqual(spawns, 0);
+
+        // Direct IPC check against the real child proves the child enforces bounds independently.
+        const executable = yield* HostProcess.ExecutablePath;
+        const isExecutable = yield* HostProcess.IsExecutable;
+        const launch = Worker.resolveSkillMutationWorkerLaunch({ executable, isExecutable });
+        const childReply = yield* Effect.promise(
+          () =>
+            new Promise<WorkerMain.SkillMutationWorkerMessage>((resolve, reject) => {
+              const child = NodeChildProcess.spawn(launch.command, [...launch.args], {
+                cwd: launch.cwd,
+                env: launch.env,
+                serialization: "advanced",
+                stdio: ["ignore", "ignore", "ignore", "ipc"],
+              });
+              child.once("error", reject);
+              child.on("message", (msg: WorkerMain.SkillMutationWorkerMessage) => {
+                if (msg.type === "ready") {
+                  child.send({
+                    type: "job",
+                    id: 1,
+                    job: {
+                      op: "observe",
+                      proof: {
+                        ...fx.proof("direct-ipc-huge"),
+                        extra: "z".repeat(WorkerMain.SKILL_WORKER_MAX_METADATA_BYTES + 1),
+                      },
+                    },
+                  });
+                } else if (msg.type === "result") {
+                  child.once("exit", () => resolve(msg));
+                  child.disconnect();
+                }
+              });
+            }),
+        );
+        assert.strictEqual(childReply.type, "result");
+        if (childReply.type === "result") {
+          assert.strictEqual(childReply.ok, false);
+          assert.strictEqual(childReply.error?.reason, "message-too-large");
+        }
+      }),
+    ),
+  );
+});
