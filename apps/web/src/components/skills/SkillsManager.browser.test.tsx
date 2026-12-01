@@ -97,7 +97,6 @@ it("localizes every typed reason", async () => {
     expect(reason.textContent?.trim()).toBeTruthy();
     expect(reason.textContent).not.toBe(reason.getAttribute("data-reason"));
   }
-  expect(screen.getByText("Connect is still loading.", { exact: true }).elements()).toHaveLength(1);
   expect(
     screen
       .getByText("This Connect space is not available in your account.", { exact: true })
@@ -630,14 +629,14 @@ it("keeps a named Connect launch pending through account and directory startup",
   const pending = screen.getByRole("status", { name: "Package tools" });
   const tools = screen.getByRole("region", { name: "Package tools" });
   expect(pending.elements()).toHaveLength(1);
-  expect(pending.element()).toHaveTextContent("Connect is still loading.");
+  expect(pending.element()).toHaveTextContent("Sign in to browse Connect skills.");
   expect(tools.elements()).toHaveLength(0);
   expect(
     screen.getByRole("button", { name: "Close Package tools", exact: true }).elements(),
   ).toHaveLength(1);
 
   await act(() => replace(fixtures.namedToolsWaitingForDirectory));
-  expect(pending.element()).toHaveTextContent("Connect is still loading.");
+  expect(pending.element()).toHaveTextContent("Checking that these details are still current…");
   expect(tools.elements()).toHaveLength(0);
 
   await act(() => replace(fixtures.namedToolsOpened));
@@ -677,7 +676,9 @@ it("keeps package widgets wired to the open detail's tools capability", async ()
 
   const tools = screen.getByRole("region", { name: "Package tools" });
   const widget = tools.getByTestId("connect-tools-widget");
-  expect(tools.getByText("Connect is still loading.", { exact: true }).elements()).toHaveLength(1);
+  expect(
+    tools.getByText("Checking that these details are still current…", { exact: true }).elements(),
+  ).toHaveLength(1);
   expect(widget.element()).toHaveAttribute("data-enabled", "false");
   expect(widget.element().parentElement).toHaveAttribute("inert");
 
