@@ -2,11 +2,7 @@ import type {
   SkillsCreationOption,
   SkillsDraftTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
-import type {
-  ActivePromptSkillScope,
-  ProviderDriverKind,
-  ProviderInstanceId,
-} from "@t3tools/contracts";
+import type { ActivePromptSkillScope, ProviderInstanceId } from "@t3tools/contracts";
 
 export interface SkillsFileDraft {
   readonly target: SkillsDraftTarget;
@@ -47,19 +43,9 @@ export interface SkillsCreateDraft {
   readonly version: number;
 }
 
-export interface SkillsPinDraft {
-  readonly target: SkillsDraftTarget;
-  readonly scope: "thread" | "project" | "environment" | "driver";
-  readonly driver?: ProviderDriverKind | undefined;
-  readonly text: string;
-}
-
 export interface SkillsDraftsSnapshot {
   readonly file: SkillsFileDraft | null;
   readonly create: SkillsCreateDraft;
-  readonly pin: SkillsPinDraft | null;
-  readonly packageFilter: string | null;
-  readonly submittingCount: number;
 }
 
 const EMPTY_CREATE: SkillsCreateDraft = {
@@ -91,24 +77,8 @@ export function isCreateDraftDirty(create: SkillsCreateDraft): boolean {
   );
 }
 
-export function isPinDraftDirty(pin: SkillsPinDraft | null): boolean {
-  return pin !== null && pin.text.trim().length > 0;
-}
-
-export function isPackageFilterDraftDirty(draft: string | null, applied: string | null): boolean {
-  return draft !== null && draft.trim() !== (applied ?? "");
-}
-
-export function isAnySkillsDraftDirty(
-  state: SkillsDraftsSnapshot,
-  appliedFilter: string | null,
-): boolean {
-  return (
-    isFileDraftDirty(state.file) ||
-    isCreateDraftDirty(state.create) ||
-    isPinDraftDirty(state.pin) ||
-    isPackageFilterDraftDirty(state.packageFilter, appliedFilter)
-  );
+export function isAnySkillsDraftDirty(state: SkillsDraftsSnapshot): boolean {
+  return isFileDraftDirty(state.file) || isCreateDraftDirty(state.create);
 }
 
 export interface SkillsDraftStore {
@@ -145,28 +115,15 @@ export interface SkillsDraftStore {
   readonly setCreatePin: (pinOnCreate: boolean) => void;
   readonly setCreateResult: (message: string | null) => void;
   readonly resetCreateForAnother: (defaults: SkillsCreateDefaults) => void;
-  readonly clearCreateDraft: () => void;
-  readonly setPinText: (input: SkillsPinDraft) => void;
-  readonly clearPinDraft: () => void;
-  readonly setPackageFilterDraft: (text: string | null) => void;
-  readonly clearPackageFilterDraft: () => void;
-  readonly beginSubmit: () => void;
-  readonly endSubmit: () => void;
   readonly discardAll: () => void;
-  readonly tryBeginConfirm: () => boolean;
-  readonly endConfirm: () => void;
 }
 
-/** Single session-level draft owner living alongside the Skills adapter. Decides nothing about the model. */
+/** Session-level owner for file and Create drafts. Decides nothing about the model. */
 export function createSkillsDraftStore(): SkillsDraftStore {
   const listeners = new Set<() => void>();
-  let confirmPending = false;
   let state: SkillsDraftsSnapshot = {
     file: null,
     create: EMPTY_CREATE,
-    pin: null,
-    packageFilter: null,
-    submittingCount: 0,
   };
 
   const set = (next: SkillsDraftsSnapshot) => {
@@ -321,50 +278,11 @@ export function createSkillsDraftStore(): SkillsDraftStore {
         },
       });
     },
-    clearCreateDraft() {
-      set({ ...state, create: { ...EMPTY_CREATE, version: state.create.version + 1 } });
-    },
-    setPinText(input) {
-      if (input.text.length === 0) {
-        if (state.pin !== null) set({ ...state, pin: null });
-        return;
-      }
-      set({ ...state, pin: input });
-    },
-    clearPinDraft() {
-      if (state.pin === null) return;
-      set({ ...state, pin: null });
-    },
-    setPackageFilterDraft(packageFilter) {
-      if (state.packageFilter === packageFilter) return;
-      set({ ...state, packageFilter });
-    },
-    clearPackageFilterDraft() {
-      if (state.packageFilter === null) return;
-      set({ ...state, packageFilter: null });
-    },
-    beginSubmit() {
-      set({ ...state, submittingCount: state.submittingCount + 1 });
-    },
-    endSubmit() {
-      set({ ...state, submittingCount: Math.max(0, state.submittingCount - 1) });
-    },
     discardAll() {
       set({
         file: null,
         create: { ...EMPTY_CREATE, version: state.create.version + 1 },
-        pin: null,
-        packageFilter: null,
-        submittingCount: state.submittingCount,
       });
-    },
-    tryBeginConfirm() {
-      if (confirmPending) return false;
-      confirmPending = true;
-      return true;
-    },
-    endConfirm() {
-      confirmPending = false;
     },
   };
 }

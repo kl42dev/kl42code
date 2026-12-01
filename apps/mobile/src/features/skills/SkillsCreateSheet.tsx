@@ -108,7 +108,7 @@ export function SkillsCreateSheet(props: {
       return;
     }
     const askedVersion = draft.version;
-    confirmSkillsDiscard(drafts, {
+    confirmSkillsDiscard({
       title: gt("Discard new skill?"),
       message: gt("Your unsaved text will be lost."),
       keepLabel: gt("Keep editing"),
@@ -143,7 +143,6 @@ export function SkillsCreateSheet(props: {
     }
     setError(null);
     setSubmitting(true);
-    drafts.beginSubmit();
     const result = await adapter.createSkill(
       {
         instanceId: activeInstance.instanceId,
@@ -155,7 +154,6 @@ export function SkillsCreateSheet(props: {
       draft.pinOnCreate,
       draft.target?.id ?? snapshot.target.id,
     );
-    drafts.endSubmit();
     setSubmitting(false);
     if (!result.ok) {
       setError(formatSkillsError(result.error, gt));

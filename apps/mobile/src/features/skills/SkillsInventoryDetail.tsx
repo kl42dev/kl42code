@@ -77,9 +77,7 @@ export function SkillsInventoryDetail(props: {
   const handleSave = async () => {
     setError(null);
     setSubmitting("save");
-    drafts.beginSubmit();
     const res = await adapter.saveFile(draft, draftTarget?.id ?? snapshot.target.id);
-    drafts.endSubmit();
     setSubmitting(null);
     if (!res.ok) {
       if (res.error === "conflict") drafts.markFileConflict();
@@ -108,7 +106,7 @@ export function SkillsInventoryDetail(props: {
   const handleCancelEdit = () => {
     if (submitting !== null) return;
     if (draft === baseContent) return drafts.clearFileDraft();
-    confirmSkillsDiscard(drafts, {
+    confirmSkillsDiscard({
       title: gt("Discard unsaved changes?"),
       message: gt("Your edits to this skill have not been saved."),
       keepLabel: gt("Keep editing"),
@@ -120,9 +118,7 @@ export function SkillsInventoryDetail(props: {
   const handleDelete = async () => {
     setError(null);
     setSubmitting("delete");
-    drafts.beginSubmit();
     const res = await adapter.deleteFile();
-    drafts.endSubmit();
     setSubmitting(null);
     setConfirmDelete(false);
     if (!res.ok) setError(formatSkillsError(res.error, gt));

@@ -5,37 +5,27 @@ import type {
   SkillsResult,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useState, useSyncExternalStore } from "react";
+import { useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
-import type { SkillsDraftStore } from "./skillsDrafts";
 import { configuredPinStatusLabel, pinSourceLabel } from "./skillsLabels";
 import { formatSkillsError, unavailableReasonLabel } from "./skillsReasonLabels";
 
 export function SkillsPinsDetail(props: {
   readonly adapter: SkillsManagerAdapter;
-  readonly drafts: SkillsDraftStore;
   readonly snapshot: SkillsManagerSnapshot;
   readonly detail: Extract<SkillsDetail, { readonly kind: "pins" }>;
   readonly onOpenLabs?: (() => void) | undefined;
 }) {
-  const { adapter, drafts, snapshot, detail, onOpenLabs } = props;
+  const { adapter, snapshot, detail, onOpenLabs } = props;
   const gt = useGT();
-  const draftState = useSyncExternalStore(drafts.subscribe, drafts.getSnapshot, drafts.getSnapshot);
+  const [pinInput, setPinInput] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const activePin =
-    draftState.pin &&
-    draftState.pin.scope === detail.scope &&
-    draftState.pin.driver === detail.driver &&
-    draftState.pin.target.id === snapshot.target.id
-      ? draftState.pin
-      : null;
-  const pinInput = activePin?.text ?? "";
   const edits = detail.edits ?? snapshot.pinEdits;
   const addDisabledReason = edits.add.enabled
     ? undefined
@@ -43,17 +33,11 @@ export function SkillsPinsDetail(props: {
 
   const runPinOp = async (run: () => Promise<SkillsResult>, clearInput = false) => {
     setError(null);
-    if (clearInput) {
-      setSubmitting(true);
-      drafts.beginSubmit();
-    }
+    if (clearInput) setSubmitting(true);
     const res = await run();
-    if (clearInput) {
-      drafts.endSubmit();
-      setSubmitting(false);
-    }
+    if (clearInput) setSubmitting(false);
     if (!res.ok) setError(formatSkillsError(res.error, gt));
-    else if (clearInput) drafts.clearPinDraft();
+    else if (clearInput) setPinInput("");
   };
 
   return (
@@ -138,14 +122,7 @@ export function SkillsPinsDetail(props: {
           accessibilityHint={addDisabledReason}
           placeholder={gt("Skill name")}
           value={pinInput}
-          onChangeText={(text) =>
-            drafts.setPinText({
-              target: snapshot.target,
-              scope: detail.scope,
-              driver: detail.driver,
-              text,
-            })
-          }
+          onChangeText={setPinInput}
           editable={edits.add.enabled && !submitting}
           autoCapitalize="none"
           autoCorrect={false}

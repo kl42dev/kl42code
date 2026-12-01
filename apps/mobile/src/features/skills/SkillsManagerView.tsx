@@ -19,7 +19,6 @@ import {
 } from "./SkillsActionsBar";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { SkillsCreateSheet } from "./SkillsCreateSheet";
-import { SkillsDetachedDrafts } from "./SkillsDetachedDrafts";
 import { SkillsDetailSheet } from "./SkillsDetailSheet";
 import { SkillsRowItem, SkillsSourceStrip } from "./SkillsResultsList";
 import { createSkillsDraftStore, type SkillsDraftStore } from "./skillsDrafts";
@@ -48,8 +47,13 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
   );
   const draftState = useSyncExternalStore(drafts.subscribe, drafts.getSnapshot, drafts.getSnapshot);
 
-  const packageFilterDraft = draftState.packageFilter ?? snapshot.localPackageFilter ?? "";
-  const trimmedFilter = packageFilterDraft.trim();
+  const [filterText, setFilterText] = useState(snapshot.localPackageFilter ?? "");
+  const [syncedAppliedFilter, setSyncedAppliedFilter] = useState(snapshot.localPackageFilter);
+  if (snapshot.localPackageFilter !== syncedAppliedFilter) {
+    setSyncedAppliedFilter(snapshot.localPackageFilter);
+    setFilterText(snapshot.localPackageFilter ?? "");
+  }
+  const trimmedFilter = filterText.trim();
   const appliedFilter = snapshot.localPackageFilter ?? "";
   const filterDiffers = trimmedFilter !== appliedFilter;
 
@@ -136,8 +140,6 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
           </Text>
         </View>
       ) : null}
-
-      <SkillsDetachedDrafts drafts={drafts} snapshot={snapshot} />
 
       <View className="gap-1">
         <View accessibilityRole="tablist" className="flex-row flex-wrap gap-2">
@@ -255,8 +257,8 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
               }
               placeholder={gt("Exact package ID")}
               editable={filterCap.enabled}
-              value={packageFilterDraft}
-              onChangeText={(text) => drafts.setPackageFilterDraft(text)}
+              value={filterText}
+              onChangeText={setFilterText}
               autoCapitalize="none"
               autoCorrect={false}
               className="min-w-0 flex-1"
@@ -266,7 +268,6 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
                 capability={filterCap}
                 label={gt("Apply filter")}
                 onPress={() => {
-                  drafts.clearPackageFilterDraft();
                   adapter.setLocalPackageFilter(trimmedFilter as LibraryPackageId);
                 }}
               />
@@ -277,7 +278,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
                 tone="text"
                 label={gt("Clear filter")}
                 onPress={() => {
-                  drafts.clearPackageFilterDraft();
+                  setFilterText("");
                   adapter.setLocalPackageFilter(null);
                 }}
               />
@@ -286,7 +287,6 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
                 capability={filterCap}
                 label={gt("Apply filter")}
                 onPress={() => {
-                  drafts.clearPackageFilterDraft();
                   adapter.setLocalPackageFilter(
                     trimmedFilter ? (trimmedFilter as LibraryPackageId) : null,
                   );

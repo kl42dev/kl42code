@@ -140,7 +140,6 @@ export function SkillsDetailSheet(props: {
     detail,
     draftState,
     drafts,
-    snapshot,
     instanceKey,
     close,
   });
@@ -176,7 +175,7 @@ export function SkillsDetailSheet(props: {
     if (effectiveGuard?.kind === "dirty") {
       const askedIdentity = effectiveGuard.identity;
       const onDiscard = effectiveGuard.onDiscard;
-      confirmSkillsDiscard(drafts, {
+      confirmSkillsDiscard({
         title: effectiveGuard.title,
         message: effectiveGuard.message,
         keepLabel: gt("Keep editing"),
@@ -309,7 +308,6 @@ export function SkillsDetailSheet(props: {
           <SkillsPinsDetail
             key={instanceKey}
             adapter={adapter}
-            drafts={drafts}
             snapshot={snapshot}
             detail={detail}
             onOpenLabs={onOpenLabs}

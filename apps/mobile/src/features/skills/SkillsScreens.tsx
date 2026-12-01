@@ -92,7 +92,7 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
     ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
   };
 
-  const { adapter, drafts, snapshot, guardBack } = useSkillsManager({
+  const { adapter, drafts } = useSkillsManager({
     context,
     draftInstanceId: params?.draftInstanceId,
     groupProjectIds,
@@ -100,7 +100,7 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
     teamScope: params?.teamScope,
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies only explicit user/route target changes, through the shared discard guard when dirty
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies only explicit user/route target changes, through the discard guard when dirty
   useEffect(() => {
     const prev = lastExplicitRef.current;
     const paramChanged = params?.environmentId !== prev.paramEnvId;
@@ -121,12 +121,12 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
 
     if (!nextTarget || nextTarget === environmentId) return;
     const latestDrafts = drafts.getSnapshot();
-    if (!isAnySkillsDraftDirty(latestDrafts, snapshot.localPackageFilter)) {
+    if (!isAnySkillsDraftDirty(latestDrafts)) {
       setEnvironmentId(nextTarget);
       return;
     }
     const targetToApply = nextTarget;
-    confirmSkillsDiscard(drafts, {
+    confirmSkillsDiscard({
       title: gt("Discard unsaved changes?"),
       message: gt("Your unsaved input will be lost."),
       keepLabel: gt("Keep editing"),
@@ -144,11 +144,10 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
     params?.environmentId,
     selectedIds,
     selectedTargets,
-    snapshot.localPackageFilter,
   ]);
 
   return (
-    <SettingsScreen title={gt("Skills")} menus={[environmentMenu]} guardBack={guardBack}>
+    <SettingsScreen title={gt("Skills")} menus={[environmentMenu]}>
       <SkillsManagerView
         adapter={adapter}
         drafts={drafts}

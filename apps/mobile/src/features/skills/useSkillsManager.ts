@@ -33,7 +33,6 @@ import { serverEnvironment } from "../../state/server";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
 import { createSkillsDraftStore, type SkillsDraftStore } from "./skillsDrafts";
-import { useSkillsRouteGuard } from "./skillsLeaveGuard";
 
 export {
   resolveLibraryDeepLinkParams,
@@ -118,7 +117,6 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   readonly drafts: SkillsDraftStore;
   readonly snapshot: SkillsManagerSnapshot;
   readonly visibility: SkillsVisibilityState;
-  readonly guardBack: boolean;
 } {
   const registry = useContext(RegistryContext);
   const focused = useIsFocused();
@@ -196,7 +194,6 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
     state.adapter.getSnapshot,
     state.adapter.getSnapshot,
   );
-  const guardBack = useSkillsRouteGuard(state.drafts, snapshot);
   const detailOpen = snapshot.detail !== null || snapshot.toolsTarget !== null;
   const visibility = computeSkillsVisibility({
     sheetOpen: options.visible ?? true,
@@ -305,5 +302,5 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the WP5 adapter and withdraws demand on unmount
   useEffect(() => () => state.adapter.dispose(), [state.adapter]);
 
-  return { adapter: state.adapter, drafts: state.drafts, snapshot, visibility, guardBack };
+  return { adapter: state.adapter, drafts: state.drafts, snapshot, visibility };
 }
