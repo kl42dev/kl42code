@@ -53,15 +53,28 @@ export function SkillsCreateSheet(props: {
     return {
       target: snapshot.target,
       instanceId: first?.instanceId,
+      instanceLabel: first?.label ?? null,
       scope: (first?.locations.project.create.enabled
         ? "project"
         : "user") as ActivePromptSkillScope,
       locations: first?.locations ?? null,
     };
   });
+  const [initialChoices, setInitialChoices] = useState<{
+    readonly instanceId: ProviderInstanceId | undefined;
+    readonly scope: ActivePromptSkillScope;
+    readonly pinOnCreate: boolean;
+  }>({
+    instanceId: initial.instanceId,
+    scope: initial.scope,
+    pinOnCreate: false,
+  });
   const [capturedTarget, setCapturedTarget] = useState<SkillsDraftTarget>(initial.target);
   const [capturedInstanceId, setCapturedInstanceId] = useState<ProviderInstanceId | undefined>(
     initial.instanceId,
+  );
+  const [capturedInstanceLabel, setCapturedInstanceLabel] = useState<string | null>(
+    initial.instanceLabel,
   );
   const [capturedLocations, setCapturedLocations] = useState<CreateLocations | null>(
     initial.locations,
@@ -78,36 +91,48 @@ export function SkillsCreateSheet(props: {
   const [error, setError] = useState<string | null>(null);
 
   const instances = snapshot.creatableInstances;
-  const activeInstance =
-    instances.find((item) => item.instanceId === instanceId) ?? instances[0] ?? null;
+  const liveInstance =
+    instanceId !== undefined
+      ? (instances.find((item) => item.instanceId === instanceId) ?? null)
+      : null;
+  const selectedProviderMissing = instanceId !== undefined && liveInstance === null;
+  const missingProviderCapability = snapshot.controls.createSkill.enabled
+    ? ({ enabled: false, reason: "unavailable" } as const)
+    : snapshot.controls.createSkill;
+
   const hasUnsavedInput =
     resultMessage === null &&
-    (name.trim().length > 0 || description.trim().length > 0 || body.trim().length > 0);
+    (name.trim().length > 0 ||
+      description.trim().length > 0 ||
+      body.trim().length > 0 ||
+      instanceId !== initialChoices.instanceId ||
+      scope !== initialChoices.scope ||
+      pinOnCreate !== initialChoices.pinOnCreate);
   const targetDrifted = capturedTarget.id !== snapshot.target.id;
 
   const capturedLocation =
-    capturedLocations &&
-    (activeInstance === null || activeInstance.instanceId === capturedInstanceId)
-      ? capturedLocations[scope]
-      : null;
-  const selectedLocation = targetDrifted
-    ? capturedLocation
-    : (activeInstance?.locations[scope] ?? null);
-  const submitCapability =
-    activeInstance?.locations[scope].create ??
-    activeInstance?.create ??
-    snapshot.controls.createSkill;
+    capturedLocations && instanceId === capturedInstanceId ? capturedLocations[scope] : null;
+  const selectedLocation =
+    targetDrifted || selectedProviderMissing
+      ? capturedLocation
+      : (liveInstance?.locations[scope] ?? null);
+  const submitCapability = selectedProviderMissing
+    ? missingProviderCapability
+    : (liveInstance?.locations[scope].create ??
+      liveInstance?.create ??
+      snapshot.controls.createSkill);
 
   const trimmedName = name.trim();
-  const previewPath = targetDrifted
-    ? capturedLocation
-      ? skillCreationPath(capturedLocation, trimmedName || "my-skill")
-      : null
-    : activeInstance && selectedLocation
-      ? ((trimmedName
-          ? adapter.createFilePath(activeInstance.instanceId, scope, trimmedName)
-          : null) ?? skillCreationPath(selectedLocation, trimmedName || "my-skill"))
-      : null;
+  const previewPath =
+    targetDrifted || selectedProviderMissing
+      ? capturedLocation
+        ? skillCreationPath(capturedLocation, trimmedName || "my-skill")
+        : null
+      : liveInstance && selectedLocation
+        ? ((trimmedName
+            ? adapter.createFilePath(liveInstance.instanceId, scope, trimmedName)
+            : null) ?? skillCreationPath(selectedLocation, trimmedName || "my-skill"))
+        : null;
 
   const draftVersionRef = useRef(version);
   const submittingRef = useRef(submitting);
@@ -166,11 +191,16 @@ export function SkillsCreateSheet(props: {
   const resetForAnother = () => {
     setError(null);
     const first = pickInitialInstance(snapshot);
+    const nextScope: ActivePromptSkillScope = first?.locations.project.create.enabled
+      ? "project"
+      : "user";
+    setInitialChoices({ instanceId: first?.instanceId, scope: nextScope, pinOnCreate: false });
     setCapturedTarget(snapshot.target);
     setCapturedInstanceId(first?.instanceId);
+    setCapturedInstanceLabel(first?.label ?? null);
     setCapturedLocations(first?.locations ?? null);
     setInstanceId(first?.instanceId);
-    setScope(first?.locations.project.create.enabled ? "project" : "user");
+    setScope(nextScope);
     setName("");
     setDescription("");
     setBody("");
@@ -180,7 +210,7 @@ export function SkillsCreateSheet(props: {
   };
 
   const handleSubmit = async () => {
-    if (!activeInstance || submitting) return;
+    if (!liveInstance || submitting) return;
     if (!trimmedName) {
       setError(gt("Enter a skill name first."));
       return;
@@ -189,7 +219,7 @@ export function SkillsCreateSheet(props: {
     setSubmitting(true);
     const result = await adapter.createSkill(
       {
-        instanceId: activeInstance.instanceId,
+        instanceId: liveInstance.instanceId,
         scope,
         name: trimmedName,
         ...(description.trim() ? { description: description.trim() } : {}),
@@ -291,22 +321,34 @@ export function SkillsCreateSheet(props: {
                 {error}
               </Text>
             ) : null}
-            {instances.length > 0 ? (
+            {instances.length > 0 || selectedProviderMissing ? (
               <View className="gap-1.5">
                 <Text className="text-xs font-t3-medium text-foreground-muted">
                   {gt("Provider")}
                 </Text>
                 <View accessibilityRole="radiogroup" className="flex-row flex-wrap gap-2">
+                  {selectedProviderMissing ? (
+                    <SkillsRadioPill
+                      key={instanceId}
+                      label={capturedInstanceLabel ?? instanceId}
+                      selected
+                      capability={missingProviderCapability}
+                      disabled={submitting}
+                      pendingReason={pendingRadioReason}
+                      onPress={() => undefined}
+                    />
+                  ) : null}
                   {instances.map((instance) => (
                     <SkillsRadioPill
                       key={instance.instanceId}
                       label={instance.label}
-                      selected={activeInstance?.instanceId === instance.instanceId}
+                      selected={instanceId === instance.instanceId}
                       capability={instance.create}
                       disabled={submitting}
                       pendingReason={pendingRadioReason}
                       onPress={() => {
                         setInstanceId(instance.instanceId);
+                        setCapturedInstanceLabel(instance.label);
                         if (!targetDrifted) {
                           setCapturedInstanceId(instance.instanceId);
                           setCapturedLocations(instance.locations);
@@ -323,7 +365,7 @@ export function SkillsCreateSheet(props: {
                   : gt("No enabled provider here supports creating skill files.")}
               </Text>
             )}
-            {activeInstance ? (
+            {liveInstance || selectedProviderMissing ? (
               <View className="gap-1.5">
                 <Text className="text-xs font-t3-medium text-foreground-muted">
                   {gt("Save location")}
@@ -334,7 +376,11 @@ export function SkillsCreateSheet(props: {
                       key={option}
                       label={option === "project" ? gt("Project folder") : gt("User folder")}
                       selected={scope === option}
-                      capability={activeInstance.locations[option].create}
+                      capability={
+                        liveInstance
+                          ? liveInstance.locations[option].create
+                          : missingProviderCapability
+                      }
                       disabled={submitting}
                       pendingReason={pendingRadioReason}
                       onPress={() => setScope(option)}
@@ -380,9 +426,9 @@ export function SkillsCreateSheet(props: {
               onChangeText={setBody}
               className="min-h-32 font-mono text-xs"
             />
-            {activeInstance ? (
+            {liveInstance || selectedProviderMissing ? (
               <SkillsCapabilitySwitch
-                capability={activeInstance.pinAfterCreate}
+                capability={liveInstance ? liveInstance.pinAfterCreate : missingProviderCapability}
                 label={gt("Pin after creating")}
                 value={pinOnCreate}
                 onValueChange={setPinOnCreate}
