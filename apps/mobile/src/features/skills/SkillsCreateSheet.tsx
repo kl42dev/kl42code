@@ -16,26 +16,54 @@ import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
 import { useHardwareBack } from "../../lib/backHandler";
-import {
-  SkillsActionButton,
-  SkillsCapabilitySwitch,
-  SkillsRadioPill,
-} from "./SkillsControlPrimitives";
+import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
+import { SkillsCreateTargetFields } from "./SkillsCreateTargetFields";
 import type { SkillsDirtyDraft } from "./skillsDetailTypes";
-import {
-  creationPathPrecisionLabel,
-  formatSkillsError,
-  unavailableReasonLabel,
-} from "./skillsReasonLabels";
+import { formatSkillsError } from "./skillsReasonLabels";
 
 type CreateLocations = Readonly<Record<ActivePromptSkillScope, SkillsCreationOption>>;
 
-function pickInitialInstance(snapshot: SkillsManagerSnapshot) {
-  return (
+interface CreateFormState {
+  readonly initialInstanceId: ProviderInstanceId | undefined;
+  readonly initialScope: ActivePromptSkillScope;
+  readonly capturedTarget: SkillsDraftTarget;
+  readonly capturedInstanceId: ProviderInstanceId | undefined;
+  readonly capturedInstanceLabel: string | null;
+  readonly capturedLocations: CreateLocations | null;
+  readonly instanceId: ProviderInstanceId | undefined;
+  readonly scope: ActivePromptSkillScope;
+  readonly name: string;
+  readonly description: string;
+  readonly body: string;
+  readonly pinOnCreate: boolean;
+  readonly resultMessage: string | null;
+  readonly version: number;
+}
+
+function initialCreateForm(snapshot: SkillsManagerSnapshot, version: number): CreateFormState {
+  const first =
     snapshot.creatableInstances.find((item) => item.create.enabled) ??
     snapshot.creatableInstances[0] ??
-    null
-  );
+    null;
+  const scope: ActivePromptSkillScope = first?.locations.project.create.enabled
+    ? "project"
+    : "user";
+  return {
+    initialInstanceId: first?.instanceId,
+    initialScope: scope,
+    capturedTarget: snapshot.target,
+    capturedInstanceId: first?.instanceId,
+    capturedInstanceLabel: first?.label ?? null,
+    capturedLocations: first?.locations ?? null,
+    instanceId: first?.instanceId,
+    scope,
+    name: "",
+    description: "",
+    body: "",
+    pinOnCreate: false,
+    resultMessage: null,
+    version,
+  };
 }
 
 export function SkillsCreateSheet(props: {
@@ -47,82 +75,45 @@ export function SkillsCreateSheet(props: {
   const { adapter, snapshot, onClose, onDirtyChange } = props;
   const gt = useGT();
   const insets = useSafeAreaInsets();
-
-  const [initial] = useState(() => {
-    const first = pickInitialInstance(snapshot);
-    return {
-      target: snapshot.target,
-      instanceId: first?.instanceId,
-      instanceLabel: first?.label ?? null,
-      scope: (first?.locations.project.create.enabled
-        ? "project"
-        : "user") as ActivePromptSkillScope,
-      locations: first?.locations ?? null,
-    };
-  });
-  const [initialChoices, setInitialChoices] = useState<{
-    readonly instanceId: ProviderInstanceId | undefined;
-    readonly scope: ActivePromptSkillScope;
-    readonly pinOnCreate: boolean;
-  }>({
-    instanceId: initial.instanceId,
-    scope: initial.scope,
-    pinOnCreate: false,
-  });
-  const [capturedTarget, setCapturedTarget] = useState<SkillsDraftTarget>(initial.target);
-  const [capturedInstanceId, setCapturedInstanceId] = useState<ProviderInstanceId | undefined>(
-    initial.instanceId,
-  );
-  const [capturedInstanceLabel, setCapturedInstanceLabel] = useState<string | null>(
-    initial.instanceLabel,
-  );
-  const [capturedLocations, setCapturedLocations] = useState<CreateLocations | null>(
-    initial.locations,
-  );
-  const [instanceId, setInstanceId] = useState<ProviderInstanceId | undefined>(initial.instanceId);
-  const [scope, setScope] = useState<ActivePromptSkillScope>(initial.scope);
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [body, setBody] = useState("");
-  const [pinOnCreate, setPinOnCreate] = useState(false);
-  const [resultMessage, setResultMessage] = useState<string | null>(null);
-  const [version, setVersion] = useState(1);
+  const [form, setForm] = useState(() => initialCreateForm(snapshot, 1));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const instances = snapshot.creatableInstances;
   const liveInstance =
-    instanceId !== undefined
-      ? (instances.find((item) => item.instanceId === instanceId) ?? null)
+    form.instanceId !== undefined
+      ? (instances.find((item) => item.instanceId === form.instanceId) ?? null)
       : null;
-  const selectedProviderMissing = instanceId !== undefined && liveInstance === null;
-  const missingProviderCapability = snapshot.controls.createSkill.enabled
+  const selectedProviderMissing = form.instanceId !== undefined && liveInstance === null;
+  const missingProviderCap = snapshot.controls.createSkill.enabled
     ? ({ enabled: false, reason: "unavailable" } as const)
     : snapshot.controls.createSkill;
 
   const hasUnsavedInput =
-    resultMessage === null &&
-    (name.trim().length > 0 ||
-      description.trim().length > 0 ||
-      body.trim().length > 0 ||
-      instanceId !== initialChoices.instanceId ||
-      scope !== initialChoices.scope ||
-      pinOnCreate !== initialChoices.pinOnCreate);
-  const targetDrifted = capturedTarget.id !== snapshot.target.id;
+    form.resultMessage === null &&
+    (form.name.trim().length > 0 ||
+      form.description.trim().length > 0 ||
+      form.body.trim().length > 0 ||
+      form.instanceId !== form.initialInstanceId ||
+      form.scope !== form.initialScope ||
+      form.pinOnCreate);
+  const targetDrifted = form.capturedTarget.id !== snapshot.target.id;
 
   const capturedLocation =
-    capturedLocations && instanceId === capturedInstanceId ? capturedLocations[scope] : null;
+    form.capturedLocations && form.instanceId === form.capturedInstanceId
+      ? form.capturedLocations[form.scope]
+      : null;
   const selectedLocation =
     targetDrifted || selectedProviderMissing
       ? capturedLocation
-      : (liveInstance?.locations[scope] ?? null);
+      : (liveInstance?.locations[form.scope] ?? null);
   const submitCapability = selectedProviderMissing
-    ? missingProviderCapability
-    : (liveInstance?.locations[scope].create ??
+    ? missingProviderCap
+    : (liveInstance?.locations[form.scope].create ??
       liveInstance?.create ??
       snapshot.controls.createSkill);
 
-  const trimmedName = name.trim();
+  const trimmedName = form.name.trim();
   const previewPath =
     targetDrifted || selectedProviderMissing
       ? capturedLocation
@@ -130,29 +121,29 @@ export function SkillsCreateSheet(props: {
         : null
       : liveInstance && selectedLocation
         ? ((trimmedName
-            ? adapter.createFilePath(liveInstance.instanceId, scope, trimmedName)
+            ? adapter.createFilePath(liveInstance.instanceId, form.scope, trimmedName)
             : null) ?? skillCreationPath(selectedLocation, trimmedName || "my-skill"))
         : null;
 
-  const draftVersionRef = useRef(version);
+  const draftVersionRef = useRef(form.version);
   const handlingTickRef = useRef(false);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest create draft version for Alert callbacks
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest draft version for Alert discard callbacks
   useEffect(() => {
-    draftVersionRef.current = version;
-  }, [version]);
+    draftVersionRef.current = form.version;
+  }, [form.version]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports dirty Create state to host for Ruling 4 target latch
   useEffect(() => {
-    if (!hasUnsavedInput) {
-      onDirtyChange?.(null);
-      return;
-    }
-    onDirtyChange?.({
-      title: gt("Discard new skill?"),
-      message: gt("Your unsaved text will be lost."),
-      discard: onClose,
-    });
+    onDirtyChange?.(
+      hasUnsavedInput
+        ? {
+            title: gt("Discard new skill?"),
+            message: gt("Your unsaved text will be lost."),
+            discard: onClose,
+          }
+        : null,
+    );
   }, [gt, hasUnsavedInput, onClose, onDirtyChange]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears dirty registration on unmount
@@ -160,15 +151,15 @@ export function SkillsCreateSheet(props: {
 
   const requestClose = () => {
     if (handlingTickRef.current) return;
+    handlingTickRef.current = true;
+    queueMicrotask(() => {
+      handlingTickRef.current = false;
+    });
     if (!hasUnsavedInput) {
-      handlingTickRef.current = true;
-      queueMicrotask(() => {
-        handlingTickRef.current = false;
-      });
       onClose();
       return;
     }
-    const askedVersion = version;
+    const askedVersion = form.version;
     Alert.alert(gt("Discard new skill?"), gt("Your unsaved text will be lost."), [
       { text: gt("Keep editing"), style: "cancel" },
       {
@@ -186,27 +177,6 @@ export function SkillsCreateSheet(props: {
     return true;
   });
 
-  const resetForAnother = () => {
-    setError(null);
-    const first = pickInitialInstance(snapshot);
-    const nextScope: ActivePromptSkillScope = first?.locations.project.create.enabled
-      ? "project"
-      : "user";
-    setInitialChoices({ instanceId: first?.instanceId, scope: nextScope, pinOnCreate: false });
-    setCapturedTarget(snapshot.target);
-    setCapturedInstanceId(first?.instanceId);
-    setCapturedInstanceLabel(first?.label ?? null);
-    setCapturedLocations(first?.locations ?? null);
-    setInstanceId(first?.instanceId);
-    setScope(nextScope);
-    setName("");
-    setDescription("");
-    setBody("");
-    setPinOnCreate(false);
-    setResultMessage(null);
-    setVersion((v) => v + 1);
-  };
-
   const handleSubmit = async () => {
     if (!liveInstance || submitting) return;
     if (!trimmedName) {
@@ -219,33 +189,36 @@ export function SkillsCreateSheet(props: {
       const result = await adapter.createSkill(
         {
           instanceId: liveInstance.instanceId,
-          scope,
+          scope: form.scope,
           name: trimmedName,
-          ...(description.trim() ? { description: description.trim() } : {}),
-          body,
+          ...(form.description.trim() ? { description: form.description.trim() } : {}),
+          body: form.body,
         },
-        pinOnCreate,
-        capturedTarget.id,
+        form.pinOnCreate,
+        form.capturedTarget.id,
       );
       if (!result.ok) {
         setError(formatSkillsError(result.error, gt));
         return;
       }
       if (result.value.pinError) {
-        setResultMessage(
-          gt("Created {name} on disk, but it was not pinned ({reason}).", {
+        setForm((prev) => ({
+          ...prev,
+          resultMessage: gt("Created {name} on disk, but it was not pinned ({reason}).", {
             name: result.value.name,
-            reason: formatSkillsError(result.value.pinError, gt),
+            reason: formatSkillsError(result.value.pinError!, gt),
           }),
-        );
+        }));
         return;
       }
       if (!result.value.discovered) {
-        setResultMessage(
-          gt("Created {name}, but the provider does not list it yet. Refresh and pin it later.", {
-            name: result.value.name,
-          }),
-        );
+        setForm((prev) => ({
+          ...prev,
+          resultMessage: gt(
+            "Created {name}, but the provider does not list it yet. Refresh and pin it later.",
+            { name: result.value.name },
+          ),
+        }));
         return;
       }
       onClose();
@@ -272,14 +245,14 @@ export function SkillsCreateSheet(props: {
       >
         <View className="gap-0.5 rounded-xl border border-border bg-card px-3 py-2">
           <Text className="text-xs font-t3-medium text-foreground">
-            {capturedTarget.environmentLabel}
-            {capturedTarget.project
-              ? ` · ${capturedTarget.project.title ?? capturedTarget.project.workspaceRoot}`
+            {form.capturedTarget.environmentLabel}
+            {form.capturedTarget.project
+              ? ` · ${form.capturedTarget.project.title ?? form.capturedTarget.project.workspaceRoot}`
               : ""}
           </Text>
-          {capturedTarget.checkout ? (
+          {form.capturedTarget.checkout ? (
             <Text selectable className="font-mono text-xs text-foreground-muted">
-              {capturedTarget.checkout.path}
+              {form.capturedTarget.checkout.path}
             </Text>
           ) : null}
         </View>
@@ -287,14 +260,14 @@ export function SkillsCreateSheet(props: {
           <Text accessibilityRole="alert" className="text-xs text-warning-foreground">
             {gt(
               "The active machine or checkout changed while drafting. This draft remains bound to {origin}.",
-              { origin: capturedTarget.environmentLabel },
+              { origin: form.capturedTarget.environmentLabel },
             )}
           </Text>
         ) : null}
-        {resultMessage ? (
+        {form.resultMessage ? (
           <View className="gap-3">
             <Text accessibilityLiveRegion="polite" className="text-sm text-foreground">
-              {resultMessage}
+              {form.resultMessage}
             </Text>
             <View className="flex-row flex-wrap gap-2">
               <Button size="compact" tone="primary" label={gt("Done")} onPress={onClose} />
@@ -302,7 +275,10 @@ export function SkillsCreateSheet(props: {
                 size="compact"
                 tone="secondary"
                 label={gt("Create another")}
-                onPress={resetForAnother}
+                onPress={() => {
+                  setError(null);
+                  setForm((prev) => initialCreateForm(snapshot, prev.version + 1));
+                }}
               />
             </View>
           </View>
@@ -321,92 +297,40 @@ export function SkillsCreateSheet(props: {
                 {error}
               </Text>
             ) : null}
-            {instances.length > 0 || selectedProviderMissing ? (
-              <View className="gap-1.5">
-                <Text className="text-xs font-t3-medium text-foreground-muted">
-                  {gt("Provider")}
-                </Text>
-                <View accessibilityRole="radiogroup" className="flex-row flex-wrap gap-2">
-                  {selectedProviderMissing ? (
-                    <SkillsRadioPill
-                      key={instanceId}
-                      label={capturedInstanceLabel ?? instanceId}
-                      selected
-                      capability={missingProviderCapability}
-                      disabled={submitting}
-                      pendingReason={pendingRadioReason}
-                      onPress={() => undefined}
-                    />
-                  ) : null}
-                  {instances.map((instance) => (
-                    <SkillsRadioPill
-                      key={instance.instanceId}
-                      label={instance.label}
-                      selected={instanceId === instance.instanceId}
-                      capability={instance.create}
-                      disabled={submitting}
-                      pendingReason={pendingRadioReason}
-                      onPress={() => {
-                        setInstanceId(instance.instanceId);
-                        setCapturedInstanceLabel(instance.label);
-                        if (!targetDrifted) {
-                          setCapturedInstanceId(instance.instanceId);
-                          setCapturedLocations(instance.locations);
-                        }
-                      }}
-                    />
-                  ))}
-                </View>
-              </View>
-            ) : (
-              <Text className="text-xs text-foreground-muted">
-                {!snapshot.controls.createSkill.enabled
-                  ? unavailableReasonLabel(snapshot.controls.createSkill.reason, gt)
-                  : gt("No enabled provider here supports creating skill files.")}
-              </Text>
-            )}
-            {liveInstance || selectedProviderMissing ? (
-              <View className="gap-1.5">
-                <Text className="text-xs font-t3-medium text-foreground-muted">
-                  {gt("Save location")}
-                </Text>
-                <View accessibilityRole="radiogroup" className="flex-row flex-wrap gap-2">
-                  {(["project", "user"] as const).map((option) => (
-                    <SkillsRadioPill
-                      key={option}
-                      label={option === "project" ? gt("Project folder") : gt("User folder")}
-                      selected={scope === option}
-                      capability={
-                        liveInstance
-                          ? liveInstance.locations[option].create
-                          : missingProviderCapability
-                      }
-                      disabled={submitting}
-                      pendingReason={pendingRadioReason}
-                      onPress={() => setScope(option)}
-                    />
-                  ))}
-                </View>
-                {previewPath ? (
-                  <View className="gap-0.5 rounded-xl border border-border bg-card px-3 py-2">
-                    <Text selectable className="font-mono text-xs text-foreground">
-                      {previewPath}
-                    </Text>
-                    {selectedLocation?.pathPrecision ? (
-                      <Text className="text-xs text-foreground-muted">
-                        {creationPathPrecisionLabel(selectedLocation.pathPrecision, gt)}
-                      </Text>
-                    ) : null}
-                  </View>
-                ) : null}
-              </View>
-            ) : null}
+            <SkillsCreateTargetFields
+              instances={instances}
+              selectedInstanceId={form.instanceId}
+              capturedInstanceLabel={form.capturedInstanceLabel}
+              liveInstance={liveInstance}
+              selectedProviderMissing={selectedProviderMissing}
+              missingProviderCap={missingProviderCap}
+              createSkillCap={snapshot.controls.createSkill}
+              scope={form.scope}
+              selectedLocation={selectedLocation}
+              previewPath={previewPath}
+              submitting={submitting}
+              pendingRadioReason={pendingRadioReason}
+              onSelectInstance={(instance) =>
+                setForm((prev) => ({
+                  ...prev,
+                  instanceId: instance.instanceId,
+                  capturedInstanceLabel: instance.label,
+                  ...(targetDrifted
+                    ? {}
+                    : {
+                        capturedInstanceId: instance.instanceId,
+                        capturedLocations: instance.locations,
+                      }),
+                }))
+              }
+              onSelectScope={(scope) => setForm((prev) => ({ ...prev, scope }))}
+            />
             <AppTextInput
               accessibilityLabel={gt("Skill name")}
               placeholder={gt("Skill name")}
               editable={!submitting}
-              value={name}
-              onChangeText={setName}
+              value={form.name}
+              onChangeText={(name) => setForm((prev) => ({ ...prev, name }))}
               autoCapitalize="none"
               autoCorrect={false}
             />
@@ -414,24 +338,24 @@ export function SkillsCreateSheet(props: {
               accessibilityLabel={gt("Description (optional)")}
               placeholder={gt("Description (optional)")}
               editable={!submitting}
-              value={description}
-              onChangeText={setDescription}
+              value={form.description}
+              onChangeText={(description) => setForm((prev) => ({ ...prev, description }))}
             />
             <AppTextInput
               accessibilityLabel={gt("Skill instructions")}
               placeholder={gt("Skill instructions")}
               multiline
               editable={!submitting}
-              value={body}
-              onChangeText={setBody}
+              value={form.body}
+              onChangeText={(body) => setForm((prev) => ({ ...prev, body }))}
               className="min-h-32 font-mono text-xs"
             />
             {liveInstance || selectedProviderMissing ? (
               <SkillsCapabilitySwitch
-                capability={liveInstance ? liveInstance.pinAfterCreate : missingProviderCapability}
+                capability={liveInstance ? liveInstance.pinAfterCreate : missingProviderCap}
                 label={gt("Pin after creating")}
-                value={pinOnCreate}
-                onValueChange={setPinOnCreate}
+                value={form.pinOnCreate}
+                onValueChange={(pinOnCreate) => setForm((prev) => ({ ...prev, pinOnCreate }))}
               />
             ) : null}
             <View className="flex-row flex-wrap gap-2">

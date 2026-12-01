@@ -174,11 +174,11 @@ export function SkillsDetailSheet(props: {
 
   const requestClose = () => {
     if (handlingTickRef.current) return;
+    handlingTickRef.current = true;
+    queueMicrotask(() => {
+      handlingTickRef.current = false;
+    });
     if (effectiveGuard?.kind === "step-back") {
-      handlingTickRef.current = true;
-      queueMicrotask(() => {
-        handlingTickRef.current = false;
-      });
       effectiveGuard.onStepBack();
       return;
     }
@@ -197,10 +197,6 @@ export function SkillsDetailSheet(props: {
       ]);
       return;
     }
-    handlingTickRef.current = true;
-    queueMicrotask(() => {
-      handlingTickRef.current = false;
-    });
     close();
   };
 

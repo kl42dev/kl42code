@@ -9,9 +9,10 @@ import { useCallback, useEffect, useState } from "react";
 import { Alert, View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
-import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
+import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
+import { SkillsFileEditor } from "./SkillsFileEditor";
 import type { SkillsDetailLeaveGuard } from "./skillsDetailTypes";
 import {
   badgeLabel,
@@ -25,6 +26,16 @@ import {
 } from "./skillsLabels";
 import { formatSkillsError } from "./skillsReasonLabels";
 
+interface FileEditState {
+  readonly draft: string;
+  readonly baseContent: string;
+  readonly target: SkillsDraftTarget;
+  readonly rereadSeq: number;
+  readonly ackRevision: string | null;
+  readonly ackContent: string | null;
+  readonly ackRereadSeq: number;
+}
+
 export function SkillsInventoryDetail(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
@@ -35,46 +46,30 @@ export function SkillsInventoryDetail(props: {
 }) {
   const { adapter, snapshot, detail, identity, onLeaveGuardChange, onCloseAfterDiscard } = props;
   const gt = useGT();
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(detail.content ?? "");
-  const [baseContent, setBaseContent] = useState(detail.content ?? "");
-  const [draftTarget, setDraftTarget] = useState<SkillsDraftTarget | null>(null);
-  const [rereadSeq, setRereadSeq] = useState(0);
-  const [acknowledged, setAcknowledged] = useState<{
-    readonly revision: string | null;
-    readonly content: string | null;
-    readonly rereadSeq: number;
-  }>({ revision: null, content: null, rereadSeq: 0 });
+  const [edit, setEdit] = useState<FileEditState | null>(null);
   const [submitting, setSubmitting] = useState<"save" | "delete" | "reread" | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const isConflictState = detail.saveError === "conflict";
-  const isDirty = editing && draft !== baseContent;
-
-  const clearEdit = useCallback(() => {
-    setEditing(false);
-    setDraftTarget(null);
-    setRereadSeq(0);
-    setAcknowledged({ revision: null, content: null, rereadSeq: 0 });
-  }, []);
+  const isDirty = edit !== null && edit.draft !== edit.baseContent;
+  const clearEdit = useCallback(() => setEdit(null), []);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers sheet leave guard when the file draft is dirty
   useEffect(() => {
-    if (isDirty) {
-      onLeaveGuardChange({
-        kind: "dirty",
-        identity,
-        title: gt("Discard unsaved changes?"),
-        message: gt("Your edits to this skill have not been saved."),
-        onDiscard: () => {
-          clearEdit();
-          onCloseAfterDiscard();
-        },
-      });
-      return;
-    }
-    onLeaveGuardChange(null);
+    onLeaveGuardChange(
+      isDirty
+        ? {
+            kind: "dirty",
+            identity,
+            title: gt("Discard unsaved changes?"),
+            message: gt("Your edits to this skill have not been saved."),
+            onDiscard: () => {
+              clearEdit();
+              onCloseAfterDiscard();
+            },
+          }
+        : null,
+    );
   }, [clearEdit, gt, identity, isDirty, onCloseAfterDiscard, onLeaveGuardChange]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases sheet leave guard when the detail unmounts
@@ -83,24 +78,29 @@ export function SkillsInventoryDetail(props: {
   const currentRevision = detail.binding?.revision ?? null;
   const currentContent = detail.content;
   const isAcknowledged =
-    acknowledged.rereadSeq === rereadSeq &&
-    acknowledged.revision === currentRevision &&
-    acknowledged.content === currentContent;
+    edit !== null &&
+    edit.ackRereadSeq === edit.rereadSeq &&
+    edit.ackRevision === currentRevision &&
+    edit.ackContent === currentContent;
   const needsReloadReview =
-    editing && !isAcknowledged && !isConflictState && snapshot.detailStatus === undefined;
+    edit !== null &&
+    !isAcknowledged &&
+    detail.saveError !== "conflict" &&
+    snapshot.detailStatus === undefined;
   const unreviewedReload = needsReloadReview && currentContent !== null ? currentContent : null;
 
   const saveCap = snapshot.controls.saveFile;
   const deleteCap = snapshot.controls.deleteFile;
   const rereadCap = detail.reread ?? snapshot.controls.rereadFile;
   const statusBanner = detailStatusBannerText(snapshot.detailStatus, detail.saveError, gt);
-  const targetDrifted = editing && draftTarget !== null && draftTarget.id !== snapshot.target.id;
+  const targetDrifted = edit !== null && edit.target.id !== snapshot.target.id;
 
   const handleSave = async () => {
+    if (!edit) return;
     setError(null);
     setSubmitting("save");
     try {
-      const res = await adapter.saveFile(draft, draftTarget?.id ?? snapshot.target.id);
+      const res = await adapter.saveFile(edit.draft, edit.target.id);
       if (!res.ok) {
         setError(formatSkillsError(res.error, gt));
         return;
@@ -120,7 +120,7 @@ export function SkillsInventoryDetail(props: {
         setError(formatSkillsError(res.error, gt));
         return;
       }
-      setRereadSeq((seq) => seq + 1);
+      setEdit((prev) => (prev ? { ...prev, rereadSeq: prev.rereadSeq + 1 } : null));
     } finally {
       setSubmitting(null);
     }
@@ -148,12 +148,6 @@ export function SkillsInventoryDetail(props: {
       setSubmitting(null);
       setConfirmDelete(false);
     }
-  };
-
-  const adoptReloaded = (content: string) => {
-    setBaseContent(content);
-    setDraft(content);
-    setAcknowledged({ revision: currentRevision, content, rereadSeq });
   };
 
   return (
@@ -191,7 +185,7 @@ export function SkillsInventoryDetail(props: {
       {targetDrifted ? (
         <Text accessibilityRole="alert" className="text-xs text-warning-foreground">
           {gt("Active target moved from {origin}. Saving keeps your draft bound to it.", {
-            origin: draftTarget.environmentLabel,
+            origin: edit.target.environmentLabel,
           })}
         </Text>
       ) : null}
@@ -259,68 +253,44 @@ export function SkillsInventoryDetail(props: {
           ))}
         </View>
       ) : null}
-      {editing ? (
-        <View className="gap-3">
-          {unreviewedReload !== null ? (
-            <View className="gap-2 rounded-xl border border-border bg-card p-3">
-              <Text
-                accessibilityRole="alert"
-                className="text-xs font-t3-semibold text-warning-foreground"
-              >
-                {gt("Reloaded file from disk")}
-              </Text>
-              <Text selectable className="font-mono text-xs text-foreground">
-                {unreviewedReload}
-              </Text>
-              <View className="flex-row flex-wrap gap-2">
-                <Button
-                  size="compact"
-                  tone="secondary"
-                  label={gt("Use reloaded copy (replaces draft)")}
-                  onPress={() => adoptReloaded(unreviewedReload)}
-                />
-                <Button
-                  size="compact"
-                  tone="secondary"
-                  label={gt("Keep my draft")}
-                  onPress={() =>
-                    setAcknowledged({
-                      revision: currentRevision,
-                      content: currentContent,
-                      rereadSeq,
-                    })
+      {edit ? (
+        <SkillsFileEditor
+          draft={edit.draft}
+          onChangeDraft={(draft) => setEdit((prev) => (prev ? { ...prev, draft } : null))}
+          unreviewedReload={unreviewedReload}
+          needsReloadReview={needsReloadReview}
+          onUseReloaded={(content) =>
+            setEdit((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    baseContent: content,
+                    draft: content,
+                    ackRevision: currentRevision,
+                    ackContent: content,
+                    ackRereadSeq: prev.rereadSeq,
                   }
-                />
-              </View>
-            </View>
-          ) : null}
-          <AppTextInput
-            accessibilityLabel={gt("Skill file content")}
-            multiline
-            editable={submitting === null}
-            value={draft}
-            onChangeText={setDraft}
-            autoCapitalize="none"
-            autoCorrect={false}
-            className="min-h-40 font-mono text-xs"
-          />
-          <View className="flex-row flex-wrap gap-2">
-            <SkillsActionButton
-              capability={saveCap}
-              overrideDisabledReason={
-                needsReloadReview
-                  ? gt(
-                      "Review the reloaded file and choose Keep my draft or Use reloaded copy (replaces draft) before saving.",
-                    )
-                  : undefined
-              }
-              tone="primary"
-              label={submitting === "save" ? gt("Saving…") : gt("Save")}
-              onPress={() => void handleSave()}
-            />
-            <Button size="compact" tone="text" label={gt("Cancel")} onPress={handleCancelEdit} />
-          </View>
-        </View>
+                : null,
+            )
+          }
+          onKeepDraft={() =>
+            setEdit((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    ackRevision: currentRevision,
+                    ackContent: currentContent,
+                    ackRereadSeq: prev.rereadSeq,
+                  }
+                : null,
+            )
+          }
+          saveCapability={saveCap}
+          saving={submitting === "save"}
+          editable={submitting === null}
+          onSave={() => void handleSave()}
+          onCancel={handleCancelEdit}
+        />
       ) : detail.content !== null ? (
         <View className="rounded-xl border border-border bg-card p-3">
           <Text selectable className="font-mono text-xs text-foreground">
@@ -332,7 +302,7 @@ export function SkillsInventoryDetail(props: {
           {fileReadStatusLabel(detail.status, gt)}
         </Text>
       )}
-      {!editing ? (
+      {!edit ? (
         <View className="gap-2">
           {confirmDelete ? (
             <View className="gap-2 rounded-xl border border-border bg-card p-3">
@@ -373,16 +343,15 @@ export function SkillsInventoryDetail(props: {
                 label={gt("Edit")}
                 onPress={() => {
                   const content = detail.content ?? "";
-                  setBaseContent(content);
-                  setDraft(content);
-                  setDraftTarget(snapshot.target);
-                  setRereadSeq(0);
-                  setAcknowledged({
-                    revision: detail.binding?.revision ?? null,
-                    content: detail.content,
+                  setEdit({
+                    draft: content,
+                    baseContent: content,
+                    target: snapshot.target,
                     rereadSeq: 0,
+                    ackRevision: currentRevision,
+                    ackContent: currentContent,
+                    ackRereadSeq: 0,
                   });
-                  setEditing(true);
                 }}
               />
               <SkillsActionButton
