@@ -395,6 +395,7 @@ function setup(
     facts?: Partial<StopFacts<typeof socket>>;
     options?: Parameters<typeof createComposerStopStore>[1];
     guarded?: (id: CommandId) => Promise<"accepted" | "unsupported" | "unverified">;
+    legacy?: () => Promise<void>;
   } = {},
 ) {
   let facts: StopFacts<typeof socket> = {
@@ -436,6 +437,7 @@ function setup(
         CommandId.make(allocated++ === 0 ? "guarded-press" : `press-${allocated}`),
       legacy: async (runId) => {
         mutations.push({ kind: "legacy", runId });
+        return input.legacy?.();
       },
       guarded: async (_connection, id) => {
         mutations.push({ kind: "guarded", id });
@@ -779,6 +781,58 @@ it("offers legacy Stop on a later press when guarded dispatch is unsupported", a
     notice: null,
     canDismiss: false,
   });
+  view.unmount();
+});
+
+it.each([
+  ["local_work", "settles"],
+  ["unsupported", "settles"],
+  ["local_work", "rejects"],
+  ["local_work", "changes socket"],
+  ["unsupported", "unsubscribes"],
+] as const)("holds the ordinary follow-up for %s until it %s", async (refusal, until) => {
+  const reply = Promise.withResolvers<void>();
+  const view = setup({
+    guarded: async () => (refusal === "unsupported" ? "unsupported" : "accepted"),
+    legacy: () => reply.promise,
+  });
+  await view.press();
+  if (refusal === "local_work") view.reads[0]!.emit(decode(wire.local_work));
+  expect(view.getSnapshot().notice).toBe(refusal);
+
+  const ordinary = view.press();
+  expect(view.getSnapshot()).toMatchObject({
+    handlesPress: true,
+    phase: "pending",
+    feedback: null,
+    notice: null,
+    canDismiss: false,
+  });
+  expect(await view.press()).toMatchObject({ kind: "ignored" });
+  expect(view.mutations).toEqual([
+    { kind: "guarded", id: "guarded-press" },
+    { kind: "legacy", runId: undefined },
+  ]);
+
+  if (until === "changes socket" || until === "unsubscribes") {
+    if (until === "changes socket") view.update({ connection: { generation: 2 } });
+    else view.unmount();
+    expect(view.getSnapshot().phase).toBe("cleared");
+  }
+
+  if (until === "rejects") {
+    const rejected = expect(ordinary).rejects.toThrow("Stop was rejected");
+    reply.reject(new Error("Stop was rejected"));
+    await rejected;
+    expect(view.getSnapshot()).toMatchObject({
+      action: { kind: "guarded_remote", enabled: true },
+      handlesPress: true,
+    });
+  } else {
+    reply.resolve();
+    await expect(ordinary).resolves.toEqual({ kind: "legacy", result: undefined });
+  }
+  expect(view.getSnapshot().phase).toBe("cleared");
   view.unmount();
 });
 

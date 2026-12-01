@@ -52,6 +52,7 @@ export function createComposerStopStore<C extends object, Legacy>(
   onUnused?: () => void,
 ): ComposerStopController<Legacy> {
   let press: Press<C> | null = null;
+  let legacyPending: symbol | null = null;
   let localWork: ComposerStopWork | null = null;
   let unsupported: C | null = null;
   let connection: C | null = null;
@@ -94,13 +95,15 @@ export function createComposerStopStore<C extends object, Legacy>(
     }
     return {
       action,
-      handlesPress: composerStopHandlesPress({
-        action,
-        guarded: facts.guarded,
-        notice,
-      }),
+      handlesPress:
+        legacyPending !== null ||
+        composerStopHandlesPress({ action, guarded: facts.guarded, notice }),
       phase:
-        feedback === null ? "cleared" : feedback.headline === "pending" ? "pending" : "settled",
+        legacyPending !== null || feedback?.headline === "pending"
+          ? "pending"
+          : feedback === null
+            ? "cleared"
+            : "settled",
       feedback,
       notice,
       canDismiss: press !== null,
@@ -164,7 +167,10 @@ export function createComposerStopStore<C extends object, Legacy>(
     const facts = transport.read();
     const moved = connection !== facts.connection;
     connection = facts.connection;
-    if (moved) unsupported = null;
+    if (moved) {
+      unsupported = null;
+      legacyPending = null;
+    }
     const lost = moved || !facts.guarded || !facts.canOperate;
     if (lost || localWork !== facts.work) localWork = null;
     if (press !== null && (lost || facts.work === null)) {
@@ -209,24 +215,34 @@ export function createComposerStopStore<C extends object, Legacy>(
         if (!listeners.delete(entry) || listeners.size !== 0) return;
         unwatch?.();
         unwatch = null;
+        legacyPending = null;
         clearPress();
         onUnused?.();
       };
     },
     dismiss: clearPress,
     async press() {
-      if (unwatch === null) return { kind: "ignored" } as const;
+      if (unwatch === null || legacyPending !== null) return { kind: "ignored" } as const;
       const facts = transport.read();
       const action = actionFor(facts);
       if (!action.enabled || facts.connection === null) return { kind: "ignored" } as const;
       if (action.kind !== "guarded_remote") {
+        const ticket = snapshot.handlesPress ? Symbol() : null;
+        legacyPending = ticket;
         clearPress();
-        return {
-          kind: "legacy" as const,
-          result: await transport.legacy(
-            action.kind === "interrupt_run" ? action.runId : undefined,
-          ),
-        };
+        try {
+          return {
+            kind: "legacy" as const,
+            result: await transport.legacy(
+              action.kind === "interrupt_run" ? action.runId : undefined,
+            ),
+          };
+        } finally {
+          if (ticket !== null && legacyPending === ticket) {
+            legacyPending = null;
+            notify();
+          }
+        }
       }
 
       stopReading();
