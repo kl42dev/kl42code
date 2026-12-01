@@ -553,11 +553,13 @@ export function useThreadComposerState(input: {
     readonly threadKey: string;
     readonly runId: RunId;
   } | null>(null);
-  const stopPending =
-    stopSnapshot.phase === "pending" ||
-    (stopRequest !== null &&
-      stopRequest.threadKey === selectedThreadKey &&
-      stopRequest.runId === interruptibleRunId);
+  const legacyStopPending =
+    stopRequest !== null &&
+    stopRequest.threadKey === selectedThreadKey &&
+    stopRequest.runId === interruptibleRunId;
+  const stopPending = stopSnapshot.handlesPress
+    ? stopSnapshot.phase === "pending"
+    : legacyStopPending;
   const setStopPending = (runId: RunId, pending: boolean) => {
     const threadKey = selectedThreadKey;
     if (threadKey === null) return;

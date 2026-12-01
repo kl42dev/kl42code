@@ -987,7 +987,8 @@ function ThreadDetailBody(
         label: backgroundStopPending ? gt("Stopping...") : stopLabel,
         accessibilityLabel:
           supportsThreadStop || stopHandlesPress ? gt("Stop thread") : gt("Stop background work"),
-        accessibilityHint: stopSnapshot.phase === "pending" ? gt("Stopping...") : undefined,
+        accessibilityHint:
+          stopHandlesPress && stopSnapshot.phase === "pending" ? gt("Stopping...") : undefined,
         disabled: (!props.canOperateThread && !stopHandlesPress) || backgroundStopPending,
         onPress: () => void runStatusAction("stop"),
       },
@@ -1511,7 +1512,9 @@ function ThreadDetailBody(
           ?.approvals.map((approval) => approval.requestId) ?? []);
   const showApprovalChanged = () =>
     setThreadComposerError(selectedThreadKey, messages(APPROVAL_CHANGED_DRAFT_NOTICE));
-  const composerStopPending = props.stopPending === true || stopSnapshot.phase === "pending";
+  const composerStopPending = stopHandlesPress
+    ? stopSnapshot.phase === "pending"
+    : props.stopPending === true;
   const handleSendMessage = async (
     submission: ComposerDeliverySubmission,
     stillSendable: () => boolean,

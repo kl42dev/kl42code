@@ -1511,6 +1511,217 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       "This thread also has local work. Press Stop again to stop it here.",
     );
   });
+
+  it("sends one guarded command and keeps the first reader when background then composer Stop is pressed during pending", async () => {
+    const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
+    const socket = { generation: 1 };
+    let seq = 0;
+    const guardedCalls: CommandId[] = [];
+    const guardedReply = Promise.withResolvers<"accepted">();
+    const readers: Array<{
+      readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean;
+      readonly signal: AbortSignal;
+    }> = [];
+    const store = createComposerStopStore(
+      mocks.selectedThreadRef,
+      { client: "mobile", access: "direct" },
+      {
+        read: () => ({
+          work,
+          connection: socket,
+          guarded: true,
+          canOperate: true,
+          threadStop: true,
+        }),
+        subscribe: () => () => {},
+        now: () => 0,
+        after: () => () => {},
+        commandId: async () => CommandId.make(`cmd-in-flight-${++seq}`),
+        legacy: async () => Exit.succeed({ sequence: 1 }),
+        guarded: async (_connection, id) => {
+          guardedCalls.push(id);
+          return guardedReply.promise;
+        },
+        feedback: (_connection, _id, receive, signal) => {
+          const deferred = Promise.withResolvers<void>();
+          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
+          readers.push({
+            signal,
+            emit: (frame) => {
+              const done = receive(frame);
+              if (done) deferred.resolve();
+              return done;
+            },
+          });
+          return deferred.promise;
+        },
+      },
+    );
+    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
+    mocks.pendingBackgroundTasks = [{ taskId: "remote-1", kind: "subagent", label: "Remote task" }];
+    renderRoute();
+
+    try {
+      const bgStop = container.querySelector(
+        '[data-testid="status-line-background"]',
+      ) as HTMLButtonElement;
+      await act(async () => {
+        bgStop.click();
+      });
+      expect(store.getSnapshot().phase).toBe("pending");
+      expect(mocks.capturedComposerProps).toMatchObject({
+        guardedStopHandlesPress: true,
+        stopPending: true,
+      });
+      const pendingBg = container.querySelector(
+        '[data-testid="status-line-background"]',
+      ) as HTMLButtonElement;
+      expect(pendingBg.disabled).toBe(true);
+      expect(pendingBg.getAttribute("aria-description")).toBe("Stopping...");
+
+      // A second tap reaching composer Stop during pending gets in_flight silently and sends nothing.
+      await act(async () => {
+        (
+          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+        ).click();
+      });
+      expect(guardedCalls).toEqual([CommandId.make("cmd-in-flight-1")]);
+      expect(mocks.alert).not.toHaveBeenCalled();
+      expect(mocks.reportAtomCommandResult).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => {
+        guardedReply.resolve("accepted");
+      });
+    }
+
+    // First reader starts and stays active; another tap while awaiting feedback still sends nothing.
+    expect(readers).toHaveLength(1);
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+    });
+    expect(guardedCalls).toEqual([CommandId.make("cmd-in-flight-1")]);
+    expect(readers[0]!.signal.aborted).toBe(false);
+    act(() => {
+      readers[0]!.emit(
+        decodeFeedbackFrame({
+          ...wireFixture.removed,
+          commandId: CommandId.make("cmd-in-flight-1"),
+          threadId: mocks.selectedThreadRef.threadId,
+        }),
+      );
+    });
+    expect(container.textContent).toContain("Remote work stopped");
+    expect(mocks.capturedComposerProps?.stopPending).toBe(false);
+  });
+
+  it("keeps one ordinary follow-up in flight across composer and background Stop after local_work", async () => {
+    const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
+    const socket = { generation: 1 };
+    let seq = 0;
+    const guardedCalls: CommandId[] = [];
+    const ordinaryReply = Promise.withResolvers<Exit.Exit<{ readonly sequence: number }, never>>();
+    const legacyCalls: Array<RunId | undefined> = [];
+    const readers: Array<{ readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean }> = [];
+    const store = createComposerStopStore(
+      mocks.selectedThreadRef,
+      { client: "mobile", access: "direct" },
+      {
+        read: () => ({
+          work,
+          connection: socket,
+          guarded: true,
+          canOperate: true,
+          threadStop: true,
+        }),
+        subscribe: () => () => {},
+        now: () => 0,
+        after: () => () => {},
+        commandId: async () => CommandId.make(`cmd-followup-${++seq}`),
+        legacy: (runId) => {
+          legacyCalls.push(runId);
+          return ordinaryReply.promise;
+        },
+        guarded: async (_connection, id) => {
+          guardedCalls.push(id);
+          return "accepted";
+        },
+        feedback: (_connection, _id, receive, signal) => {
+          const deferred = Promise.withResolvers<void>();
+          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
+          readers.push({
+            emit: (frame) => {
+              const done = receive(frame);
+              if (done) deferred.resolve();
+              return done;
+            },
+          });
+          return deferred.promise;
+        },
+      },
+    );
+    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
+    mocks.pendingBackgroundTasks = [{ taskId: "remote-1", kind: "subagent", label: "Remote task" }];
+    renderRoute();
+
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+    });
+    act(() => {
+      readers[0]!.emit(
+        decodeFeedbackFrame({
+          ...wireFixture.local_work,
+          commandId: CommandId.make("cmd-followup-1"),
+          threadId: mocks.selectedThreadRef.threadId,
+        }),
+      );
+    });
+    expect(container.textContent).toContain("Press Stop again to stop it here.");
+
+    try {
+      // Deliberate second press starts the model-owned ordinary follow-up and holds pending.
+      await act(async () => {
+        (
+          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+        ).click();
+      });
+      expect(legacyCalls).toHaveLength(1);
+      expect(store.getSnapshot().phase).toBe("pending");
+      expect(mocks.capturedComposerProps).toMatchObject({
+        guardedStopHandlesPress: true,
+        stopPending: true,
+      });
+      const pendingBg = container.querySelector(
+        '[data-testid="status-line-background"]',
+      ) as HTMLButtonElement;
+      expect(pendingBg.disabled).toBe(true);
+      expect(pendingBg.getAttribute("aria-description")).toBe("Stopping...");
+
+      // Another tap on composer Stop (or background Stop) while held sends nothing and stays silent.
+      await act(async () => {
+        (
+          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+        ).click();
+      });
+      expect(legacyCalls).toHaveLength(1);
+      expect(guardedCalls).toHaveLength(1);
+      expect(mocks.alert).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => {
+        ordinaryReply.resolve(Exit.succeed({ sequence: 1 }));
+      });
+    }
+
+    expect(store.getSnapshot().phase).toBe("cleared");
+    expect(mocks.capturedComposerProps?.stopPending).toBe(false);
+    expect(
+      (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+  });
 });
 
 describe("mobile remote Stop lifetime across remounts and thread navigation", () => {

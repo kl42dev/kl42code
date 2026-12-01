@@ -65,6 +65,8 @@ const { Slot, mocks } = vi.hoisted(() => ({
     } | null,
     capturedComposer: null as {
       readonly canStopThread: boolean;
+      readonly guardedStopHandlesPress?: boolean;
+      readonly stopPending?: boolean;
       readonly cancellingWorktreeSetup?: boolean;
     } | null,
   },
@@ -262,10 +264,14 @@ vi.mock("./ThreadComposer", () => ({
   COMPOSER_COLLAPSED_CHROME: 64,
   ThreadComposer: (props: {
     readonly canStopThread: boolean;
+    readonly guardedStopHandlesPress?: boolean;
+    readonly stopPending?: boolean;
     readonly cancellingWorktreeSetup?: boolean;
   }) => {
     mocks.capturedComposer = {
       canStopThread: props.canStopThread,
+      guardedStopHandlesPress: props.guardedStopHandlesPress,
+      stopPending: props.stopPending,
       cancellingWorktreeSetup: props.cancellingWorktreeSetup,
     };
     return null;
@@ -850,5 +856,69 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
     expect(gateOffLine.action.label).toBe("Stop thread");
     expect(gateOffLine.action.accessibilityLabel).toBe("Stop thread");
     expect(gateOffLine.action.accessibilityHint).toBeUndefined();
+  });
+
+  it("derives composer stopPending solely from snapshot.phase while handlesPress is true, and keeps legacy stopPending when handlesPress is false", () => {
+    // Model-owned settled snapshot must NOT inherit a stale legacy stopPending=true.
+    act(() =>
+      root.render(
+        <ThreadDetailScreen
+          {...makeProps()}
+          stopPending
+          composerStop={{
+            snapshot: {
+              action: { kind: "guarded_remote", enabled: true, label: "stop_thread" },
+              handlesPress: true,
+              phase: "settled",
+              feedback: { headline: "unverified", entries: [] },
+              notice: null,
+              canDismiss: true,
+            },
+            press: async () => ({ kind: "guarded" }),
+            dismiss: () => {},
+          }}
+        />,
+      ),
+    );
+    expect(mocks.capturedComposer).toMatchObject({
+      canStopThread: true,
+      guardedStopHandlesPress: true,
+      stopPending: false,
+    });
+
+    // Model-owned pending snapshot drives stopPending=true even when legacy stopPending is false.
+    act(() =>
+      root.render(
+        <ThreadDetailScreen
+          {...makeProps()}
+          stopPending={false}
+          composerStop={{
+            snapshot: {
+              action: { kind: "ordinary", enabled: true, label: "stop_thread" },
+              handlesPress: true,
+              phase: "pending",
+              feedback: null,
+              notice: null,
+              canDismiss: false,
+            },
+            press: async () => ({ kind: "ignored", reason: "in_flight" }),
+            dismiss: () => {},
+          }}
+        />,
+      ),
+    );
+    expect(mocks.capturedComposer).toMatchObject({
+      canStopThread: true,
+      guardedStopHandlesPress: true,
+      stopPending: true,
+    });
+
+    // Gate off (handlesPress false): legacy stopPending controls ThreadComposer unchanged.
+    act(() => root.render(<ThreadDetailScreen {...makeProps()} stopPending />));
+    expect(mocks.capturedComposer).toMatchObject({
+      canStopThread: false,
+      guardedStopHandlesPress: false,
+      stopPending: true,
+    });
   });
 });

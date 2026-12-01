@@ -8,6 +8,7 @@ import {
 import {
   resolveComposerSendPresentation,
   resolveComposerStopAccessibilityLabel,
+  resolveComposerStopControlState,
   resolveMobileComposerActions,
 } from "./composerSendPresentation";
 
@@ -285,5 +286,55 @@ describe("resolveComposerStopAccessibilityLabel", () => {
         supportsThreadStop: false,
       }),
     ).toBe("Stop agent");
+  });
+});
+
+describe("resolveComposerStopControlState", () => {
+  it("disables model-owned composer Stop with a pending hint while pending and leaves legacy behavior untouched", () => {
+    // Model-owned pending disables the control and exposes "Stopping..." to accessibility.
+    expect(
+      resolveComposerStopControlState({
+        canOperateThread: true,
+        guardedStopHandlesPress: true,
+        stopPending: true,
+      }),
+    ).toEqual({
+      disabled: true,
+      accessibilityHint: "Stopping...",
+    });
+
+    // Model-owned idle/settled is enabled (even for Team Host trusted operator without legacy operate scope).
+    expect(
+      resolveComposerStopControlState({
+        canOperateThread: false,
+        guardedStopHandlesPress: true,
+        stopPending: false,
+      }),
+    ).toEqual({
+      disabled: false,
+      accessibilityHint: undefined,
+    });
+
+    // Legacy (handlesPress false) stays byte-identical: only !canOperateThread disables it and no hint is added.
+    expect(
+      resolveComposerStopControlState({
+        canOperateThread: true,
+        guardedStopHandlesPress: false,
+        stopPending: true,
+      }),
+    ).toEqual({
+      disabled: false,
+      accessibilityHint: undefined,
+    });
+    expect(
+      resolveComposerStopControlState({
+        canOperateThread: false,
+        guardedStopHandlesPress: false,
+        stopPending: false,
+      }),
+    ).toEqual({
+      disabled: true,
+      accessibilityHint: undefined,
+    });
   });
 });

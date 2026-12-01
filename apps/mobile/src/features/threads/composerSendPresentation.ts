@@ -133,3 +133,28 @@ export function resolveComposerStopAccessibilityLabel(
   }
   return input.supportsThreadStop ? resolve(msg("Stop thread")) : resolve(msg("Stop agent"));
 }
+
+export interface ComposerStopControlState {
+  readonly disabled: boolean;
+  readonly accessibilityHint: string | undefined;
+}
+
+export function resolveComposerStopControlState(
+  input: {
+    readonly canOperateThread: boolean;
+    readonly guardedStopHandlesPress: boolean;
+    readonly stopPending: boolean;
+  },
+  resolve: MessageResolver = m,
+): ComposerStopControlState {
+  if (!input.guardedStopHandlesPress) {
+    return {
+      disabled: !input.canOperateThread,
+      accessibilityHint: undefined,
+    };
+  }
+  return {
+    disabled: input.stopPending,
+    accessibilityHint: input.stopPending ? resolve(msg("Stopping...")) : undefined,
+  };
+}
