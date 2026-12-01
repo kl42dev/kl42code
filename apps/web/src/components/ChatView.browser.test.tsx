@@ -1227,12 +1227,13 @@ it.each([
         ]),
       );
       try {
-        await expect.element(notice).not.toBeInTheDocument();
         expect(controller.getSnapshot()).toMatchObject({
           phase: "pending",
           handlesPress: true,
-          feedback: null,
+          feedback: { headline: "unverified" },
+          notice: refusal,
         });
+        await expect.element(notice).toBeVisible();
         if (source !== "shortcut") {
           await expect.element(pendingStop).toBeDisabled();
           await act(() => (pendingStop.element() as HTMLButtonElement).click());
@@ -1242,6 +1243,7 @@ it.each([
         await act(() => rejectPendingCommand("Stop was rejected"));
       }
       await expect.element(screen.getByText("Stop was rejected", { exact: true })).toBeVisible();
+      await expect.element(notice).toBeVisible();
       if (source !== "shortcut") await expect.element(stop).toBeEnabled();
       expect(legacyStops()).toHaveLength(1);
       expect(dispatch).toHaveBeenCalledOnce();
