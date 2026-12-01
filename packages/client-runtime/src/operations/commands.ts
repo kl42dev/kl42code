@@ -1078,9 +1078,10 @@ export type ComposerStopDispatchOutcome = "accepted" | "uncertain" | "unsupporte
 
 export type ComposerStopRpc<C, Legacy> = {
   readonly now: () => number;
+  readonly after: (ms: number, callback: () => void) => () => void;
   readonly commandId: () => Promise<CommandId>;
   readonly guarded: (session: C, id: CommandId) => Promise<ComposerStopDispatchOutcome>;
-  readonly legacy: (runId: RunId | undefined) => Promise<Legacy>;
+  readonly legacy: (runId: RunId | undefined, signal?: AbortSignal) => Promise<Legacy>;
   readonly feedback: (
     session: C,
     id: CommandId,
@@ -1113,6 +1114,8 @@ export function createComposerStopCommands<R, E, Legacy, LegacyError>(
       const authorize = provideSessionRpcPermissionGuard(registry, sessionAtoms.sessionStateAtom);
       return {
         now: () => Number(Effect.runSync(Clock.monotonicTimeNanos) / 1_000_000n),
+        after: (ms: number, callback: () => void) =>
+          Effect.runCallback(Effect.sleep(ms).pipe(Effect.andThen(Effect.sync(callback)))),
         commandId: () =>
           Effect.runPromise(
             provide(
@@ -1121,7 +1124,7 @@ export function createComposerStopCommands<R, E, Legacy, LegacyError>(
               ),
             ),
           ),
-        legacy: (runId: RunId | undefined) =>
+        legacy: (runId: RunId | undefined, signal?: AbortSignal) =>
           runAtomCommand(
             registry,
             interruptTurn,
@@ -1129,7 +1132,7 @@ export function createComposerStopCommands<R, E, Legacy, LegacyError>(
               environmentId,
               input: { threadId, ...(runId === undefined ? {} : { runId }) },
             },
-            { reportFailure: false },
+            { reportFailure: false, signal },
           ),
         guarded: async (
           session: RpcSession,

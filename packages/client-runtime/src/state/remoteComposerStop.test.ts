@@ -401,7 +401,7 @@ function setup(
     options?: Parameters<typeof createComposerStopStore>[1];
     commandId?: () => Promise<CommandId>;
     guarded?: (id: CommandId) => Promise<"accepted" | "unsupported" | "unverified">;
-    legacy?: () => Promise<void>;
+    legacy?: (signal?: AbortSignal) => Promise<void>;
   } = {},
 ) {
   let facts: StopFacts<typeof socket> = {
@@ -413,6 +413,7 @@ function setup(
     ...input.facts,
   };
   let clock = 0;
+  const timers = new Set<{ at: number; callback: () => void }>();
   let changed: (() => void) | undefined;
   let allocated = 0;
   const mutations: (
@@ -439,16 +440,23 @@ function setup(
         };
       },
       now: () => clock,
+      after: (ms: number, callback: () => void) => {
+        const timer = { at: clock + ms, callback };
+        timers.add(timer);
+        return () => {
+          timers.delete(timer);
+        };
+      },
       commandId:
         input.commandId ??
         (async () => CommandId.make(allocated++ === 0 ? "guarded-press" : `press-${allocated}`)),
-      legacy: async (runId) => {
+      legacy: (runId, signal?: AbortSignal) => {
         mutations.push({ kind: "legacy", runId });
-        return input.legacy?.();
+        return input.legacy?.(signal) ?? Promise.resolve();
       },
-      guarded: async (_connection, id) => {
+      guarded: (_connection, id) => {
         mutations.push({ kind: "guarded", id });
-        return input.guarded?.(id) ?? "accepted";
+        return input.guarded?.(id) ?? Promise.resolve("accepted" as const);
       },
       feedback: (connection, id, receive, signal) => {
         const result = Promise.withResolvers<void>();
@@ -475,8 +483,14 @@ function setup(
     reads,
     mutations,
     unmount,
+    activeTimers: () => timers.size,
     advance: (ms: number) => {
       clock += ms;
+      for (const timer of timers) {
+        if (timer.at > clock) continue;
+        timers.delete(timer);
+        timer.callback();
+      }
     },
     update: (next: Partial<StopFacts<typeof socket>>, publish = true) => {
       facts = { ...facts, ...next };
@@ -507,6 +521,7 @@ it("keeps the first guarded press and reader while Stop is pending", async () =>
 
   expect(await view.press()).toEqual({ kind: "ignored", reason: "in_flight" });
   expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
+  view.advance(9_999);
   reply.resolve("accepted");
   await background;
 
@@ -518,6 +533,11 @@ it("keeps the first guarded press and reader while Stop is pending", async () =>
   expect(view.reads).toEqual([firstReader]);
   expect(firstReader.signal.aborted).toBe(false);
   expect(view.getSnapshot()).toBe(pending);
+  view.advance(1);
+  expect(view.getSnapshot()).toMatchObject({ phase: "settled", handlesPress: true });
+  expect(view.getSnapshot().feedback).toBe(pending.feedback);
+  firstReader.emit(decode(wire.pending));
+  expect(view.getSnapshot().phase).toBe("settled");
   firstReader.emit(decode(wire.removed));
   expect(view.getSnapshot()).toMatchObject({
     phase: "settled",
@@ -545,58 +565,80 @@ it.each([
   },
 );
 
-it("drops late frames from a dismissed guarded press", async () => {
-  const view = setup({ facts: { threadStop: false } });
-  expect(view.getSnapshot().action).toEqual({
-    kind: "guarded_remote",
-    enabled: true,
-    label: "stop_thread",
-  });
-  expect(view.getSnapshot().handlesPress).toBe(true);
-  expect(view.mutations).toEqual([]);
-  expect(view.reads).toEqual([]);
-  await view.press();
-  const old = view.reads[0]!;
-  old.emit(decode(wire.pending));
-  expect(view.getSnapshot().feedback?.entries[0]?.destinationLabel).toBe("Remote environment");
+it.each(["dismiss", "deadline"] as const)(
+  "drops late frames after %s and a newer guarded press",
+  async (end) => {
+    const view = setup({ facts: { threadStop: false } });
+    expect(view.getSnapshot().action).toEqual({
+      kind: "guarded_remote",
+      enabled: true,
+      label: "stop_thread",
+    });
+    expect(view.getSnapshot().handlesPress).toBe(true);
+    expect(view.mutations).toEqual([]);
+    expect(view.reads).toEqual([]);
+    await view.press();
+    const old = view.reads[0]!;
+    old.emit(decode(wire.pending));
+    expect(view.getSnapshot().feedback?.entries[0]?.destinationLabel).toBe("Remote environment");
 
-  view.dismiss();
-  const second = view.press();
-  expect(view.getSnapshot()).toMatchObject({ phase: "pending", feedback: { entries: [] } });
-  expect(old.signal.aborted).toBe(true);
-  old.emit(decode(wire.removed));
-  await second;
-  const current = view.reads[1]!;
-  expect(old.id).not.toBe(current.id);
-  current.emit(decode(wire.removed));
-  expect(view.getSnapshot().phase).toBe("pending");
-  current.emit(decode({ ...wire.removed, commandId: current.id }));
-  expect(view.getSnapshot()).toMatchObject({
-    phase: "settled",
-    feedback: { headline: "confirmed" },
-  });
-  view.unmount();
-});
+    if (end === "dismiss") view.dismiss();
+    else view.advance(10_000);
+    const second = view.press();
+    expect(view.getSnapshot()).toMatchObject({ phase: "pending", feedback: { entries: [] } });
+    expect(old.signal.aborted).toBe(true);
+    old.emit(decode(wire.removed));
+    await second;
+    const current = view.reads[1]!;
+    expect(old.id).not.toBe(current.id);
+    current.emit(decode(wire.removed));
+    expect(view.getSnapshot().phase).toBe("pending");
+    current.emit(decode({ ...wire.removed, commandId: current.id }));
+    expect(view.getSnapshot()).toMatchObject({
+      phase: "settled",
+      feedback: { headline: "confirmed" },
+    });
+    expect(view.activeTimers()).toBe(0);
+    view.unmount();
+  },
+);
 
-it("ignores an accepted reply from a superseded dispatch", async () => {
-  const entered = Promise.withResolvers<void>();
-  const firstReply = Promise.withResolvers<"accepted">();
-  const view = setup({
-    guarded: async (id) => {
-      if (id !== "guarded-press") return "accepted";
-      entered.resolve();
-      return firstReply.promise;
-    },
-  });
-  const first = view.press();
-  await entered.promise;
-  view.dismiss();
-  await view.press();
-  firstReply.resolve("accepted");
-  await first;
-  expect(view.reads.map((read) => read.id)).toEqual(["press-2"]);
-  view.unmount();
-});
+it.each(["dismiss", "deadline"] as const)(
+  "ignores a superseded guarded dispatch reply after %s",
+  async (end) => {
+    const entered = Promise.withResolvers<void>();
+    const firstReply = Promise.withResolvers<"accepted">();
+    const view = setup({
+      guarded: (id) => {
+        if (id !== "guarded-press") return Promise.resolve("accepted");
+        entered.resolve();
+        return firstReply.promise;
+      },
+    });
+    const first = view.press();
+    await entered.promise;
+    if (end === "dismiss") view.dismiss();
+    else {
+      view.advance(9_999);
+      expect(view.getSnapshot().phase).toBe("pending");
+      expect(await view.press()).toEqual({ kind: "ignored", reason: "in_flight" });
+      view.advance(1);
+      expect(view.getSnapshot()).toMatchObject({ phase: "settled", handlesPress: true });
+      await expect(first).resolves.toEqual({ kind: "timed_out" });
+      expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
+    }
+    await view.press();
+    view.reads[0]!.emit(decode({ ...wire.removed, commandId: "press-2" }));
+    const confirmed = view.getSnapshot();
+    expect(confirmed.feedback?.headline).toBe("confirmed");
+    firstReply.resolve("accepted");
+    await firstReply.promise;
+    await first;
+    expect(view.reads.map((read) => read.id)).toEqual(["press-2"]);
+    expect(view.getSnapshot()).toBe(confirmed);
+    view.unmount();
+  },
+);
 
 it("strips destination data on disconnect and rereads the same command on reconnect", async () => {
   const view = setup();
@@ -738,6 +780,7 @@ it.each(["dismiss", "unmount"] as const)(
       feedback: null,
       canDismiss: false,
     });
+    expect(view.activeTimers()).toBe(0);
     view.unmount();
   },
 );
@@ -879,11 +922,18 @@ it.each([
   ["local_work", "rejects"],
   ["local_work", "changes socket"],
   ["unsupported", "unsubscribes"],
+  ["local_work", "times out and retries"],
+  ["unsupported", "times out and retries"],
 ] as const)("holds the ordinary follow-up for %s until it %s", async (refusal, until) => {
   const reply = Promise.withResolvers<void>();
+  const retry = Promise.withResolvers<void>();
+  const legacy = vi
+    .fn<(signal?: AbortSignal) => Promise<void>>()
+    .mockReturnValueOnce(reply.promise)
+    .mockReturnValue(retry.promise);
   const view = setup({
     guarded: async () => (refusal === "unsupported" ? "unsupported" : "accepted"),
-    legacy: () => reply.promise,
+    legacy,
   });
   await view.press();
   if (refusal === "local_work") view.reads[0]!.emit(decode(wire.local_work));
@@ -917,11 +967,40 @@ it.each([
       action: { kind: "guarded_remote", enabled: true },
       handlesPress: true,
     });
+  } else if (until === "times out and retries") {
+    view.advance(9_999);
+    expect(view.getSnapshot().phase).toBe("pending");
+    view.advance(1);
+    expect(view.getSnapshot()).toMatchObject({
+      action: { kind: "ordinary", enabled: true },
+      handlesPress: true,
+      phase: "cleared",
+      feedback: null,
+      notice: null,
+    });
+    await expect(ordinary).resolves.toEqual({ kind: "timed_out" });
+    expect(legacy.mock.calls[0]?.[0]?.aborted).toBe(true);
+    expect(legacy).toHaveBeenCalledOnce();
+
+    const second = view.press();
+    const pending = view.getSnapshot();
+    expect(pending.phase).toBe("pending");
+    expect(view.mutations).toEqual([
+      { kind: "guarded", id: "guarded-press" },
+      { kind: "legacy", runId: undefined },
+      { kind: "legacy", runId: undefined },
+    ]);
+    reply.reject(new Error("Late failure from the first ordinary Stop"));
+    await reply.promise.catch(() => undefined);
+    expect(view.getSnapshot()).toBe(pending);
+    retry.resolve();
+    await expect(second).resolves.toEqual({ kind: "legacy", result: undefined });
   } else {
     reply.resolve();
     await expect(ordinary).resolves.toEqual({ kind: "legacy", result: undefined });
   }
   expect(view.getSnapshot().phase).toBe("cleared");
+  expect(view.activeTimers()).toBe(0);
   view.unmount();
 });
 
