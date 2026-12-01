@@ -3587,4 +3587,140 @@ describe("SkillsManagerView Round C & D regressions", () => {
       act(() => root.unmount());
     }
   });
+
+  it("Round I Item 2 (P2): leave confirmation clears on every transition to clean (restore text, Save, Create, Create another)", async () => {
+    // 1. Clean/dirty/dirty on both File and Create does not revive the dismissed question
+    for (const kind of ["file", "create"] as const) {
+      const file = kind === "file";
+      const inventory = skillsManagerFixture.inventory;
+      if (inventory.detail?.kind !== "inventory") throw new Error("Missing file fixture");
+      using screen = mountView(
+        file
+          ? { ...inventory, detail: { ...inventory.detail, content: "unchanged" } }
+          : skillsManagerFixture.creationOptions,
+      );
+      await screen.press(file ? "Edit" : "New skill");
+      const label = file ? "Skill file content" : "Skill name";
+      const title = file ? "Discard unsaved changes?" : "Discard new skill?";
+      const original = inputByLabel(screen, label)!.value;
+      typeValue(inputByLabel(screen, label)!, "new draft");
+      await screen.press(file ? "Close Review" : "Close New skill");
+      expect(screen.container.textContent).toContain(title);
+
+      typeValue(inputByLabel(screen, label)!, original);
+      expect(screen.container.textContent).not.toContain(title);
+
+      typeValue(inputByLabel(screen, label)!, "next draft");
+      expect(inputByLabel(screen, label)?.value).toBe("next draft");
+      expect(screen.container.textContent).not.toContain(title);
+    }
+
+    const rawMenu: AppBarMenu = { title: "Filter", icon: "line.3.horizontal.decrease", items: [] };
+    const envAContext: SkillsLaunchContext = {
+      environmentId: rcEnvA,
+      savedThreadId: null,
+      draftProjectId: null,
+      isScratch: false,
+      requestedTab: "environment",
+    };
+
+    // 2. Successful Save retires the question before another edit of the same file
+    {
+      const save = Promise.withResolvers<{ filePath: string; revision: string }>();
+      using real = makeRealAdapter(envAContext, (name) =>
+        name === "writeActivePromptSkill" ? Effect.promise(() => save.promise) : undefined,
+      );
+      using saveFile = vi.spyOn(real.adapter, "saveFile");
+      mocks.settingsMenu = rawMenu;
+      mocks.environments = [
+        { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+      ];
+      mocks.settingsFilter = {
+        ...mocks.settingsFilter,
+        availableTargets: [{ environmentId: rcEnvA }],
+        selectedTargets: [{ environmentId: rcEnvA }],
+        selectedProjectKey: null,
+        selectedProjectMembers: [],
+      };
+      using route = mountSettingsRoute(real);
+      try {
+        await act(async () => route.rerender());
+        await openReadyInventory(real.adapter);
+        const btn = (label: string) =>
+          [...route.container.querySelectorAll("button")].find(
+            (b) => b.getAttribute("aria-label") === label || b.textContent === label,
+          );
+        await act(async () => btn("Edit")!.click());
+        typeValue(inputByLabel(route, "Skill file content")!, "saved edit");
+        await act(async () => btn("Save")!.click());
+        await act(async () => btn("Close Review")!.click());
+        expect(route.container.textContent).toContain("Discard unsaved changes?");
+
+        await act(async () => {
+          save.resolve({ filePath: "/checkout-a/SKILL.md", revision: "saved-ri-2" });
+          expect((await saveFile.mock.results[0]!.value).ok).toBe(true);
+        });
+        expect(inputByLabel(route, "Skill file content")).toBeNull();
+        expect(route.container.textContent).not.toContain("Discard unsaved changes?");
+        expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
+
+        await act(async () => btn("Edit")!.click());
+        typeValue(inputByLabel(route, "Skill file content")!, "second edit");
+        expect(mocks.renderedSettingsMenus).toEqual([]);
+        expect(route.container.textContent).not.toContain("Discard unsaved changes?");
+      } finally {
+        mocks.environments = [];
+        mocks.settingsMenu = null;
+      }
+    }
+
+    // 3. Successful Create retires the question before Create another
+    {
+      const create = Promise.withResolvers<{ name: string; discovered: boolean }>();
+      using real = makeRealAdapter(envAContext, (name) =>
+        name === "createActivePromptSkill" ? Effect.promise(() => create.promise) : undefined,
+      );
+      using createSkill = vi.spyOn(real.adapter, "createSkill");
+      mocks.settingsMenu = rawMenu;
+      mocks.environments = [
+        { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+      ];
+      mocks.settingsFilter = {
+        ...mocks.settingsFilter,
+        availableTargets: [{ environmentId: rcEnvA }],
+        selectedTargets: [{ environmentId: rcEnvA }],
+        selectedProjectKey: null,
+        selectedProjectMembers: [],
+      };
+      using route = mountSettingsRoute(real);
+      try {
+        await act(async () => route.rerender());
+        const btn = (label: string) =>
+          [...route.container.querySelectorAll("button")].find(
+            (b) => b.getAttribute("aria-label") === label || b.textContent === label,
+          );
+        await act(async () => btn("New skill")!.click());
+        typeValue(inputByLabel(route, "Skill name")!, "created-ri-2");
+        await act(async () => btn("Create skill")!.click());
+        await act(async () => btn("Close New skill")!.click());
+        expect(route.container.textContent).toContain("Discard new skill?");
+
+        await act(async () => {
+          create.resolve({ name: "created-ri-2", discovered: false });
+          expect((await createSkill.mock.results[0]!.value).ok).toBe(true);
+        });
+        expect(inputByLabel(route, "Skill name")).toBeNull();
+        expect(route.container.textContent).not.toContain("Discard new skill?");
+        expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
+
+        await act(async () => btn("Create another")!.click());
+        typeValue(inputByLabel(route, "Skill name")!, "new creation");
+        expect(mocks.renderedSettingsMenus).toEqual([]);
+        expect(route.container.textContent).not.toContain("Discard new skill?");
+      } finally {
+        mocks.environments = [];
+        mocks.settingsMenu = null;
+      }
+    }
+  });
 });

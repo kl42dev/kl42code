@@ -4,7 +4,7 @@ import type {
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -84,16 +84,17 @@ export function SkillsDetailSheet(props: {
     key: rawKey,
     seq: 0,
   });
-  const activeSlot = slot.key === rawKey ? slot : { key: rawKey, seq: slot.seq + 1 };
-  if (activeSlot !== slot) setSlot(activeSlot);
+  const [guardEntry, setGuardEntry] = useState<SkillsDetailLeaveGuard | null>(null);
+  const [leaveMode, setLeaveMode] = useState<"close-sheet" | "cancel-edit" | null>(null);
+  const slotChanged = slot.key !== rawKey;
+  const activeSlot = slotChanged ? { key: rawKey, seq: slot.seq + 1 } : slot;
+  if (slotChanged) {
+    setSlot(activeSlot);
+    setGuardEntry(null);
+    setLeaveMode(null);
+  }
   const instanceKey = rawKey === null ? null : `${rawKey}#${activeSlot.seq}`;
-
-  const [guardEntry, setGuardEntry] = useState<{
-    readonly instanceKey: string;
-    readonly guard: SkillsDetailLeaveGuard;
-  } | null>(null);
-  const childGuard =
-    guardEntry !== null && guardEntry.instanceKey === instanceKey ? guardEntry.guard : null;
+  const childGuard = slotChanged ? null : guardEntry;
 
   const close = () =>
     detail === null || detail.kind === "package"
@@ -108,38 +109,20 @@ export function SkillsDetailSheet(props: {
       ? { kind: "step-back", onStepBack: () => adapter.closeDetail() }
       : null);
 
-  const [leavePrompt, setLeavePrompt] = useState<{
-    readonly instanceKey: string;
-    readonly mode: "close-sheet" | "cancel-edit";
-  } | null>(null);
-
-  const currentKeyRef = useRef<string | null>(instanceKey);
   const handlingTickRef = useRef(false);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest detail identity for child leave guards
-  useEffect(() => {
-    currentKeyRef.current = instanceKey;
-  }, [instanceKey]);
-
   const setChildGuard = useCallback((guard: SkillsDetailLeaveGuard | null) => {
-    const key = currentKeyRef.current;
-    if (!key) return;
-    setGuardEntry((prev) =>
-      guard === null ? (prev?.instanceKey === key ? null : prev) : { instanceKey: key, guard },
-    );
+    setGuardEntry(guard);
+    if (guard === null || guard.kind !== "dirty") setLeaveMode(null);
   }, []);
 
   const requestCancelEdit = useCallback(() => {
-    const key = currentKeyRef.current;
-    if (!key) return;
-    setLeavePrompt((prev) =>
-      prev !== null && prev.instanceKey === key ? prev : { instanceKey: key, mode: "cancel-edit" },
-    );
+    setLeaveMode((prev) => prev ?? "cancel-edit");
   }, []);
 
   const requestClose = () => {
     if (effectiveGuard?.kind === "dirty") {
-      if (instanceKey !== null) setLeavePrompt({ instanceKey, mode: "close-sheet" });
+      setLeaveMode("close-sheet");
       return;
     }
     if (handlingTickRef.current) return;
@@ -169,10 +152,7 @@ export function SkillsDetailSheet(props: {
       : null;
   const dirtyGuard =
     effectiveGuard !== null && effectiveGuard.kind === "dirty" ? effectiveGuard : null;
-  const activeLeaveMode =
-    leavePrompt !== null && leavePrompt.instanceKey === instanceKey && dirtyGuard !== null
-      ? leavePrompt.mode
-      : null;
+  const activeLeaveMode = !slotChanged && dirtyGuard !== null ? leaveMode : null;
 
   return (
     <Sheet
@@ -185,11 +165,11 @@ export function SkillsDetailSheet(props: {
           title={dirtyGuard.title}
           message={dirtyGuard.message}
           onKeepEditing={() => {
-            setLeavePrompt(null);
+            setLeaveMode(null);
             dirtyGuard.onKeepEditing();
           }}
           onDiscard={() => {
-            setLeavePrompt(null);
+            setLeaveMode(null);
             if (activeLeaveMode === "cancel-edit") dirtyGuard.onDiscardEdit();
             else dirtyGuard.onDiscardAndClose();
           }}

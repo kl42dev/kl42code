@@ -5,7 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import { useGT } from "gt-react-native";
-import { useCallback, useRef, useState, useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -45,12 +45,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
     adapter.getSnapshot,
     adapter.getSnapshot,
   );
-  const nextCreateIdRef = useRef(1);
-  const [createSessionId, setCreateSessionId] = useState<number | null>(null);
-  const closeCreate = useCallback(
-    (sessionId: number) => setCreateSessionId((prev) => (prev === sessionId ? null : prev)),
-    [],
-  );
+  const [createOpen, setCreateOpen] = useState(false);
 
   const filterEdit = snapshot.localPackageFilterEdit;
   const appliedFilterId = filterEdit?.applied ?? null;
@@ -61,11 +56,6 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
     setFilterText(appliedFilterId ?? "");
   }
   const trimmedFilter = filterText.trim();
-
-  const openCreate = () => {
-    const id = nextCreateIdRef.current++;
-    setCreateSessionId(id);
-  };
 
   const availableTabs = snapshot.tabs.filter((tab) => tab.available);
   const disabledTabReasons = [
@@ -263,7 +253,11 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         ) : null}
       </View>
 
-      <SkillsActionsBar adapter={adapter} snapshot={snapshot} onOpenCreate={openCreate} />
+      <SkillsActionsBar
+        adapter={adapter}
+        snapshot={snapshot}
+        onOpenCreate={() => setCreateOpen(true)}
+      />
       <SkillsGroupPickerSection adapter={adapter} snapshot={snapshot} />
       <SkillsTeamSelectorSection adapter={adapter} snapshot={snapshot} />
       <SkillsSourceStrip adapter={adapter} snapshot={snapshot} />
@@ -318,14 +312,12 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         onOpenLabs={onOpenLabs}
         onDraftTargetChange={onDraftTargetChange}
       />
-      {createSessionId !== null ? (
+      {createOpen ? (
         <SkillsCreateSheet
-          key={createSessionId}
-          sessionId={createSessionId}
           adapter={adapter}
           snapshot={snapshot}
           activeLaunch={activeLaunch}
-          onClose={closeCreate}
+          onClose={() => setCreateOpen(false)}
           onDraftTargetChange={onDraftTargetChange}
         />
       ) : null}

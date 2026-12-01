@@ -30,15 +30,13 @@ import {
 import { formatSkillsError } from "./skillsReasonLabels";
 
 export function SkillsCreateSheet(props: {
-  readonly sessionId: number;
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly activeLaunch?: SkillsLatchedLaunch | undefined;
-  readonly onClose: (sessionId: number) => void;
+  readonly onClose: () => void;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
 }) {
-  const { sessionId, adapter, snapshot, activeLaunch, onClose, onDraftTargetChange } = props;
-  const closeSelf = () => onClose(sessionId);
+  const { adapter, snapshot, activeLaunch, onClose, onDraftTargetChange } = props;
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const [form, setForm] = useState(() => initialCreateForm(snapshot, activeLaunch ?? null));
@@ -99,11 +97,13 @@ export function SkillsCreateSheet(props: {
     else if (patch.description !== undefined) lastFieldRef.current = "description";
     else if (patch.name !== undefined) lastFieldRef.current = "name";
     const next = { ...form, ...patch };
+    const dirty = isCreateFormDirty(next);
     setForm(next);
-    onDraftTargetChange?.("create", isCreateFormDirty(next) ? next.capturedLaunch : null);
+    if (!dirty) setConfirmingLeave(false);
+    onDraftTargetChange?.("create", dirty ? next.capturedLaunch : null);
   };
 
-  const requestClose = () => (hasUnsavedInput ? setConfirmingLeave(true) : closeSelf());
+  const requestClose = () => (hasUnsavedInput ? setConfirmingLeave(true) : onClose());
 
   const keepEditing = () => {
     setConfirmingLeave(false);
@@ -113,7 +113,7 @@ export function SkillsCreateSheet(props: {
   const confirmDiscard = () => {
     setConfirmingLeave(false);
     onDraftTargetChange?.("create", null);
-    closeSelf();
+    onClose();
   };
 
   const bindField = (field: "name" | "description" | "body") => ({
@@ -173,6 +173,7 @@ export function SkillsCreateSheet(props: {
           ...prev,
           createdResult: { message, name, target: form.capturedTarget.id },
         }));
+        setConfirmingLeave(false);
         onDraftTargetChange?.("create", null);
       },
       () => setError(formatSkillsError("operation-failed", gt)),
@@ -194,7 +195,7 @@ export function SkillsCreateSheet(props: {
     <Sheet
       title={gt("New skill")}
       onRequestClose={hasUnsavedInput ? requestClose : undefined}
-      onClose={closeSelf}
+      onClose={onClose}
     >
       {showLeaveConfirm ? (
         <SkillsDiscardConfirmBanner
@@ -239,11 +240,12 @@ export function SkillsCreateSheet(props: {
             liveCreatedCopy={liveCreatedCopy}
             onOpen={(ref) => {
               void adapter.openCreatedSkill(ref);
-              closeSelf();
+              onClose();
             }}
-            onDone={closeSelf}
+            onDone={onClose}
             onCreateAnother={() => {
               setError(null);
+              setConfirmingLeave(false);
               setForm(initialCreateForm(snapshot, activeLaunch ?? null));
               onDraftTargetChange?.("create", null);
             }}
