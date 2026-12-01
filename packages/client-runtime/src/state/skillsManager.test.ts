@@ -2031,7 +2031,15 @@ it.each([
         true,
         h.adapter.getSnapshot().target.id,
       ),
-    ).resolves.toEqual({ ok: true, value: { name: "created", discovered, pinned } });
+    ).resolves.toMatchObject({
+      ok: true,
+      value: {
+        name: "created",
+        discovered,
+        pinned,
+        createdCopy: { kind: discovered ? "discovered" : "not-discovered-yet" },
+      },
+    });
     const write = h.counts.find(({ name }) => name === "setActivePrompts")?.request;
     expect(write).toEqual(
       pinned
@@ -2821,9 +2829,10 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("namedToolsSpaceNotFound", absentTools.adapter);
   const emptyTeam: ConnectSkillsSpace = {
     ...teamSpace,
+    mode: "base",
     first: {
       kind: "packages",
-      packages: [{ packageId, revisionCount: 0, latestPublishedAt: null, head: null }],
+      packages: [{ packageId, revisionCount: 1, latestPublishedAt: head().publishedAt }],
       nextCursor: null,
     },
   };
@@ -3159,6 +3168,51 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("unrequestedCreatePin", coverage.adapter);
   coverage.adapter.setTab("library");
   save("creationWithoutPinScope", coverage.adapter);
+  const filePath = "/worktree/.agents/skills/fresh/SKILL.md";
+  using discovered = setup({
+    capabilities: { providers: [creatableProvider("codex")] },
+    replies: {
+      createActivePromptSkill: fake({
+        name: "fresh",
+        filePath,
+        scope: "project",
+        discovered: true,
+      }),
+      readActivePromptSkill: fake({
+        found: true,
+        name: "fresh",
+        filePath,
+        editable: true,
+        deletable: true,
+        rawContent: "Created",
+        body: "Created",
+        truncated: false,
+        fileId: "created-file",
+        revision: "created-revision",
+      }),
+    },
+  });
+  discovered.adapter.setQuery("unmatched");
+  discovered.open();
+  const created = await discovered.adapter.createSkill(
+    {
+      instanceId: ProviderInstanceId.make("codex"),
+      scope: "project",
+      name: "Fresh",
+      body: "Created",
+    },
+    false,
+    discovered.adapter.getSnapshot().target.id,
+  );
+  if (!created.ok || created.value.createdCopy.kind !== "discovered")
+    throw new Error("Expected discovered skill");
+  save("discoveredCreateReceipt", discovered.adapter);
+  await expect(
+    discovered.adapter.openCreatedSkill(created.value.createdCopy.ref),
+  ).resolves.toMatchObject({ ok: true });
+  save("createdCopyDetail", discovered.adapter);
+  discovered.adapter.setTab("library");
+  save("createdCopyOtherTarget", discovered.adapter);
 
   for (const [key, deleted, remaining] of [
     ["deletedKeptCopy", true, "some"],

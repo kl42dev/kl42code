@@ -187,9 +187,11 @@ export function createSkillsActions(
     sources,
     panel: () => panel,
     pins,
+    open,
     close: leaveDetail,
     run,
     blocked,
+    openingReason,
     canAct,
     targetId,
     publishReceipt,
@@ -422,6 +424,8 @@ export function createSkillsActions(
     switch (operation.kind) {
       case "row":
         return sources.openRowReason(operation.ref) ?? (actionRow(operation.ref) ? null : "stale");
+      case "created-copy":
+        return files.createdCopyReadReason(operation.ref);
       case "pins":
         return pinsReason("driver", operation.driver);
       case "instructions":
@@ -525,6 +529,8 @@ export function createSkillsActions(
           const row = actionRow(operation.ref);
           return row ? openRow(row) : Promise.resolve(stale);
         }
+        case "created-copy":
+          return methods.openCreatedSkill(operation.ref);
         case "pins":
           return methods.openPins("driver", operation.driver);
         case "instructions":
@@ -703,6 +709,7 @@ export function createSkillsActions(
     | "resetPins"
     | "clearPins"
     | "createSkill"
+    | "openCreatedSkill"
     | "saveFile"
     | "deleteFile"
     | "rereadFile"

@@ -141,12 +141,15 @@ function allowsCommand(
   authority: Authorization | null,
   input: unknown,
   grantedByCommand: () => boolean,
+  createdCopy = false,
 ) {
   if (
     !authority ||
     !authority.session.authenticated ||
     authority.session.teamHost ||
-    !capabilityFor[name](authority.config)
+    !(createdCopy && name === "readActivePromptSkill"
+      ? authority.config.environment.capabilities.activePromptsCatalog === true
+      : capabilityFor[name](authority.config))
   )
     return false;
   const { config, session } = authority;
@@ -298,12 +301,27 @@ export function createSkillsAuthority(
         }),
       );
   };
-  const allows = (name: CommandName, payload?: unknown, destination?: EnvironmentId) => {
+  const allows = (
+    name: CommandName,
+    payload?: unknown,
+    destination?: EnvironmentId,
+    createdCopy = false,
+  ) => {
     const { id, launch, visible } = read();
     const target = destination ?? id;
     if (
       !visible ||
-      (!destination && !launch.inventoryTarget && name !== "createActivePromptSkill") ||
+      (!destination &&
+        !launch.inventoryTarget &&
+        name !== "createActivePromptSkill" &&
+        !(
+          createdCopy &&
+          name === "readActivePromptSkill" &&
+          payload &&
+          typeof payload === "object" &&
+          "cwd" in payload &&
+          payload.cwd === null
+        )) ||
       disabled(target)
     )
       return false;
@@ -319,8 +337,30 @@ export function createSkillsAuthority(
       value(target).authorization,
       payload,
       () => !("permissionAtom" in command) || registry.get(command.permissionAtom(target, payload)),
+      createdCopy,
     );
   };
+  async function call<K extends CommandName>(
+    name: K,
+    input: CommandInput<K>,
+    signal: AbortSignal,
+    createdCopy = false,
+  ) {
+    if (signal.aborted || !allows(name, input, undefined, createdCopy)) throw { reason: "denied" };
+    const command = commands[name] as AtomCommand<
+      { environmentId: EnvironmentId; input: CommandInput<K> },
+      Effect.Success<ReturnType<Commands[K]["run"]>>,
+      unknown
+    >;
+    const result = await runAtomCommand(
+      registry,
+      command,
+      { environmentId: read().id, input },
+      { signal, reportFailure: false },
+    );
+    if (result._tag !== "Success") throw squashAtomCommandFailure(result);
+    return result.value;
+  }
   const settings = () => value().config?.settings;
   const paused = () => settings()?.activePromptsEnabled === false;
   const defaultPinsLocked = () =>
@@ -538,22 +578,11 @@ export function createSkillsAuthority(
       );
       return allows(name, undefined, id);
     },
-    async call<K extends CommandName>(name: K, input: CommandInput<K>, signal: AbortSignal) {
-      if (signal.aborted || !allows(name, input)) throw { reason: "denied" };
-      const command = commands[name] as AtomCommand<
-        { environmentId: EnvironmentId; input: CommandInput<K> },
-        Effect.Success<ReturnType<Commands[K]["run"]>>,
-        unknown
-      >;
-      const result = await runAtomCommand(
-        registry,
-        command,
-        { environmentId: read().id, input },
-        { signal, reportFailure: false },
-      );
-      if (result._tag !== "Success") throw squashAtomCommandFailure(result);
-      return result.value;
-    },
+    allowsCreatedCopyRead: (input: CommandInput<"readActivePromptSkill">) =>
+      allows("readActivePromptSkill", input, undefined, true),
+    readCreatedCopy: (input: CommandInput<"readActivePromptSkill">, signal: AbortSignal) =>
+      call("readActivePromptSkill", input, signal, true),
+    call,
   };
 }
 

@@ -1,6 +1,7 @@
 import type {
   ActivePromptCreateSkillInput,
   ActivePromptDeleteSkillResult,
+  ActivePromptReadSkillInput,
   EnvironmentId,
   ProjectHarnessPinsView,
   ProjectId,
@@ -82,6 +83,7 @@ export type SkillsDetail =
       readonly kind: "inventory";
       readonly row: SkillsRowView;
       readonly copyIdentity: SkillsCopyIdentity;
+      readonly createdCopyRef?: SkillsCreatedCopyRef;
       readonly content: string | null;
       readonly status: SkillReadFileResult["status"] | "held";
       readonly truncated: boolean;
@@ -189,6 +191,7 @@ export type SkillsCheckoutLockDiagnostic =
 
 export type SkillsDetailOperation =
   | { readonly kind: "row"; readonly ref: SkillsRowRef }
+  | { readonly kind: "created-copy"; readonly ref: SkillsCreatedCopyRef }
   | { readonly kind: "pins"; readonly driver: ProviderDriverKind }
   | { readonly kind: "instructions" }
   | { readonly kind: "checkout"; readonly registered: boolean }
@@ -470,6 +473,20 @@ export type SkillsCreatedPin =
   | { readonly kind: "pinned" }
   | { readonly kind: "failed"; readonly reason: SkillsFailure }
   | { readonly kind: "not-attempted"; readonly reason: SkillsCreationPinSkipReason };
+export interface SkillsCreatedCopyRef {
+  readonly target: SkillsTargetId;
+  readonly input: ActivePromptReadSkillInput;
+  readonly filePath: string;
+  readonly scope: ActivePromptCreateSkillInput["scope"];
+}
+export type SkillsCreatedCopy =
+  | {
+      readonly kind: "discovered";
+      readonly ref: SkillsCreatedCopyRef;
+      readonly open: SkillsCapability;
+    }
+  | { readonly kind: "not-discovered-yet" };
+
 export type SkillsFileReceipt = (
   | { readonly kind: "saved" }
   | { readonly kind: "conflict"; readonly operation: "save" | "delete" }
@@ -483,6 +500,7 @@ export type SkillsFileReceipt = (
       readonly kind: "created";
       readonly discovered: boolean;
       readonly pin: SkillsCreatedPin;
+      readonly createdCopy: SkillsCreatedCopy;
     }
 ) & { readonly target: SkillsTargetId; readonly name: string; readonly targetLabel: string };
 
@@ -613,8 +631,10 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
       readonly discovered: boolean;
       readonly pinned: boolean;
       readonly pinError?: SkillsFailure;
+      readonly createdCopy: SkillsCreatedCopy;
     }>
   >;
+  openCreatedSkill(ref: SkillsCreatedCopyRef): Promise<SkillsResult>;
   saveFile(content: string, target: SkillsTargetId): Promise<SkillsResult>;
   deleteFile(): Promise<
     SkillsResult<ActivePromptDeleteSkillResult & { readonly pinError?: SkillsFailure }>

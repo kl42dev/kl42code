@@ -200,6 +200,18 @@ function makeSpace(
   };
 }
 
+function teamWithoutHead(displayName: string) {
+  return makeSpace(team1, {
+    displayName,
+    mode: "base",
+    first: {
+      kind: "packages",
+      nextCursor: null,
+      packages: [{ packageId, revisionCount: 1, latestPublishedAt: "2026-01-01T00:00:00.000Z" }],
+    },
+  });
+}
+
 function setup(
   options: {
     readonly context?: SkillsLaunchContext;
@@ -724,13 +736,7 @@ describe("Skills published surface", () => {
   });
 
   it("labels chip-less Connect results and tools without exposing a team scope badge", () => {
-    const team = makeSpace(team1, { displayName: "Core Team" });
-    const first = team.first;
-    if (first?.kind !== "packages") throw new Error("Expected package results");
-    const empty = {
-      ...team,
-      first: { ...first, packages: [{ ...first.packages[0]!, head: null }] },
-    };
+    const empty = teamWithoutHead("Core Team");
     const connect = {
       account,
       spaces: [empty],
@@ -768,16 +774,10 @@ describe("Skills published surface", () => {
   });
 
   it("uses row.tools alone to distinguish row-level Package tools from chip actions", async () => {
-    const team = makeSpace(team1);
-    if (!team.first) throw new Error("Expected package results");
-    const empty = {
-      ...team,
-      first: { ...team.first, packages: [{ ...team.first.packages[0]!, head: null }] },
-    };
     using h = setup({
       connect: {
         account,
-        spaces: [makeSpace("private"), empty],
+        spaces: [makeSpace("private"), teamWithoutHead("Core Team")],
         teamsStatus: "ready",
         evictionGeneration: 0,
       },
@@ -915,7 +915,7 @@ describe("Skills published surface", () => {
       true,
       afterClose.target.id,
     );
-    expect(created).toEqual({
+    expect(created).toMatchObject({
       ok: true,
       value: { name: "claude-skill", discovered: true, pinned: true },
     });
@@ -2145,6 +2145,180 @@ describe("Skills published surface", () => {
     h.publishConnect(connect);
     expect(h.adapter.getSnapshot().teamDirectoryRetry).toBeNull();
     expect(h.adapter.getSnapshot().controls.retryTeams.enabled).toBe(true);
+  });
+
+  it.each([false, true])(
+    "opens the exact created copy outside the row window (older server %s)",
+    async (old) => {
+      const filePath = "/worktree/.agents/skills/fresh/SKILL.md";
+      const instanceId = ProviderInstanceId.make("codex");
+      let resolvedPath = "/other/.agents/skills/fresh/SKILL.md";
+      using h = setup({
+        old,
+        capabilities: { providers: [creatableProvider(codexDriver)] },
+        replies: {
+          createActivePromptSkill: fake({
+            name: "fresh",
+            filePath,
+            scope: "project",
+            discovered: true,
+          }),
+          readActivePromptSkill: () =>
+            Effect.succeed({
+              found: true,
+              name: "fresh",
+              filePath: resolvedPath,
+              editable: true,
+              deletable: true,
+              rawContent: "Created",
+              body: "Created",
+              truncated: false,
+              fileId: "created-file",
+              revision: "created-revision",
+            }),
+        },
+      });
+      h.adapter.setQuery("unrelated");
+      h.adapter.setVisible(true);
+      const target = h.adapter.getSnapshot().target.id;
+      const created = await h.adapter.createSkill(
+        { instanceId, scope: "project", name: "Fresh", body: "Created" },
+        false,
+        target,
+      );
+      expect(created).toMatchObject({
+        ok: true,
+        value: {
+          discovered: true,
+          createdCopy: {
+            kind: "discovered",
+            open: { enabled: true, reason: null },
+          },
+        },
+      });
+      if (!created.ok || created.value.createdCopy.kind !== "discovered")
+        throw new Error("Expected created copy reference");
+      const { ref } = created.value.createdCopy;
+      expect(h.adapter.getSnapshot()).toMatchObject({
+        rows: [],
+        fileReceipt: { kind: "created", createdCopy: created.value.createdCopy },
+      });
+      expect(h.counts.some(({ name }) => name === "readActivePromptSkill")).toBe(false);
+      await expect(h.adapter.openCreatedSkill(ref)).resolves.toEqual({
+        ok: false,
+        error: "missing-copy",
+      });
+      expect(h.adapter.getSnapshot().detail).toMatchObject({
+        kind: "error",
+        reason: "missing-copy",
+      });
+
+      resolvedPath = filePath;
+      await expect(h.adapter.retryDetail()).resolves.toMatchObject({ ok: true });
+      expect(h.adapter.getSnapshot().detail).toMatchObject({
+        kind: "inventory",
+        content: "Created",
+        copyIdentity: { name: "fresh", path: filePath },
+        binding: { fileId: "created-file", revision: "created-revision" },
+      });
+      expect(
+        h.counts
+          .filter(({ name }) => name === "readActivePromptSkill")
+          .map(({ request }) => request),
+      ).toEqual(
+        Array.from({ length: 2 }, () => ({
+          environmentId: host,
+          input: { instanceId, cwd: "/worktree", skillName: "fresh" },
+        })),
+      );
+
+      h.adapter.setSuspended(true);
+      await expect(h.adapter.openCreatedSkill(ref)).resolves.toMatchObject({
+        ok: false,
+        error: "suspended",
+      });
+      h.adapter.setSuspended(false);
+      await h.when(({ detailStatus }) => detailStatus === undefined);
+      expect(h.adapter.getSnapshot().detail).toMatchObject({
+        kind: "inventory",
+        content: "Created",
+      });
+      h.adapter.setContext({ ...baseContext, savedThreadId: null, draftProjectId: project });
+      await expect(h.adapter.openCreatedSkill(ref)).resolves.toEqual({
+        ok: false,
+        error: "target-changed",
+      });
+      expect(h.adapter.getSnapshot().fileReceipt).toMatchObject({
+        kind: "created",
+        createdCopy: { kind: "discovered", ref, open: { enabled: false, reason: "stale" } },
+      });
+    },
+  );
+
+  it("reports an undiscovered creation without an open command", async () => {
+    using h = setup({
+      capabilities: { providers: [creatableProvider(codexDriver)] },
+      replies: {
+        createActivePromptSkill: fake({
+          name: "fresh",
+          filePath: "/worktree/.agents/skills/fresh/SKILL.md",
+          scope: "project",
+          discovered: false,
+        }),
+      },
+    });
+    h.adapter.setVisible(true);
+    const result = await h.adapter.createSkill(
+      {
+        instanceId: ProviderInstanceId.make("codex"),
+        scope: "project",
+        name: "Fresh",
+        body: "Created",
+      },
+      false,
+      h.adapter.getSnapshot().target.id,
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      value: { discovered: false, createdCopy: { kind: "not-discovered-yet" } },
+    });
+    expect(h.adapter.getSnapshot().fileReceipt).toMatchObject({
+      kind: "created",
+      createdCopy: { kind: "not-discovered-yet" },
+    });
+    expect(h.counts.some(({ name }) => name === "readActivePromptSkill")).toBe(false);
+  });
+
+  it("does not grant a created-copy read to a write-only session", async () => {
+    using h = setup({
+      grants: [AuthFilesystemWriteScope],
+      capabilities: { providers: [creatableProvider(codexDriver)] },
+      replies: {
+        createActivePromptSkill: fake({
+          name: "fresh",
+          filePath: "/worktree/.agents/skills/fresh/SKILL.md",
+          scope: "project",
+          discovered: true,
+        }),
+      },
+    });
+    h.adapter.setVisible(true);
+    const result = await h.adapter.createSkill(
+      {
+        instanceId: ProviderInstanceId.make("codex"),
+        scope: "project",
+        name: "Fresh",
+        body: "Created",
+      },
+      false,
+      h.adapter.getSnapshot().target.id,
+    );
+    if (!result.ok || result.value.createdCopy.kind !== "discovered")
+      throw new Error("Expected created copy reference");
+    const { ref, open } = result.value.createdCopy;
+    expect(open).toEqual({ enabled: false, reason: "denied" });
+    await expect(h.adapter.openCreatedSkill(ref)).resolves.toEqual({ ok: false, error: "denied" });
+    expect(h.counts.some(({ name }) => name === "readActivePromptSkill")).toBe(false);
   });
 });
 

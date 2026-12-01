@@ -21,6 +21,26 @@ const current = (detail?: PanelDetail, row?: ActionPanel["row"]): Result => ({
   ...(row && { row }),
 });
 
+function verifyInventoryDetail(detail: Detail<"inventory">, latest: Detail<"inventory">): Result {
+  if (
+    detail.status !== latest.status ||
+    detail.content !== latest.content ||
+    detail.truncated !== latest.truncated ||
+    reuseUnchanged(detail.binding, latest.binding) !== detail.binding
+  )
+    return identityChanged;
+  return current(
+    {
+      ...latest,
+      ...(detail.displayPath && {
+        displayPath: detail.displayPath,
+        copyIdentity: { ...latest.copyIdentity, path: detail.displayPath },
+      }),
+    },
+    latest.createdCopyRef ? undefined : latest.row,
+  );
+}
+
 export function revalidateSkillsDetail(
   panel: ActionPanel,
   read: () => SkillsView,
@@ -32,6 +52,15 @@ export function revalidateSkillsDetail(
   const { detail, owners, controller, destination } = panel;
   const launch = read().launch;
   if (panel.consumed) return identityChanged;
+  if (detail.kind === "inventory" && detail.createdCopyRef) {
+    const { waiting, restricted, authorization } = auth.value();
+    if (waiting) return checking;
+    if (restricted || authorization?.session.teamHost) return { kind: "revoked" };
+    if (files.createdCopyReadReason(detail.createdCopyRef)) return sourceFailed;
+    return files
+      .readCreatedInventory(detail.createdCopyRef, controller.signal)
+      .then((latest) => verifyInventoryDetail(detail, latest));
+  }
   if (owners.some((id) => id === "inventory" || id === "local")) {
     if (!launch.inventoryTarget) return sourceFailed;
     const { authorization, restricted } = auth.value();
@@ -82,23 +111,7 @@ export function revalidateSkillsDetail(
   ) {
     return files.readInventory(row, controller.signal).then((latest) => {
       if (detail.kind === "loading") return current(latest, latest.row);
-      if (
-        detail.status !== latest.status ||
-        detail.content !== latest.content ||
-        detail.truncated !== latest.truncated ||
-        reuseUnchanged(detail.binding, latest.binding) !== detail.binding
-      )
-        return identityChanged;
-      return current(
-        {
-          ...latest,
-          ...(detail.displayPath && {
-            displayPath: detail.displayPath,
-            copyIdentity: { ...latest.copyIdentity, path: detail.displayPath },
-          }),
-        },
-        latest.row,
-      );
+      return verifyInventoryDetail(detail, latest);
     });
   }
   switch (detail.kind) {

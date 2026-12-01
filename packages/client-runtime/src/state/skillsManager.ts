@@ -456,6 +456,16 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
           tab === "thread" ? launch.thread?.activePromptSkills : undefined,
         )
       : resolveSkillsPins(undefined, null, undefined);
+    let receipt = fileReceipt;
+    if (receipt?.kind === "created" && receipt.createdCopy.kind === "discovered") {
+      const { createdCopy } = receipt;
+      const open = skillCapability(actions.files.createdCopyReadReason(createdCopy.ref));
+      if (open !== createdCopy.open)
+        receipt = reuseUnchanged(previous?.fileReceipt, {
+          ...receipt,
+          createdCopy: { ...createdCopy, open },
+        });
+    }
     const projected: SkillsManagerSnapshot = {
       ...view,
       ...(detailStatus && { detailStatus }),
@@ -464,7 +474,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
           ? (frozen?.detail ?? projectedDetail)
           : projectedDetail,
       busy,
-      fileReceipt,
+      fileReceipt: receipt,
       packageTools,
       toolsTarget,
       connectToolsLaunch: frozen

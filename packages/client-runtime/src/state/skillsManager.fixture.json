@@ -7700,7 +7700,7 @@
       [
         "/sourceProgress/team:00000000-0000-4000-8000-000000000001",
         {
-          "mode": "skills",
+          "mode": "packages",
           "reason": null
         }
       ],
@@ -7916,7 +7916,7 @@
       [
         "/sourceProgress/team:00000000-0000-4000-8000-000000000001",
         {
-          "mode": "skills",
+          "mode": "packages",
           "reason": null
         }
       ],
@@ -8135,7 +8135,7 @@
       [
         "/sourceProgress/team:00000000-0000-4000-8000-000000000001",
         {
-          "mode": "skills",
+          "mode": "packages",
           "reason": null
         }
       ],
@@ -8567,7 +8567,7 @@
       [
         "/sourceProgress/team:00000000-0000-4000-8000-000000000001",
         {
-          "mode": "skills",
+          "mode": "packages",
           "reason": null
         }
       ],
@@ -14521,6 +14521,9 @@
           "pin": {
             "kind": "not-attempted",
             "reason": "not-discovered"
+          },
+          "createdCopy": {
+            "kind": "not-discovered-yet"
           }
         }
       ],
@@ -14727,6 +14730,9 @@
           "pin": {
             "kind": "not-attempted",
             "reason": "not-requested"
+          },
+          "createdCopy": {
+            "kind": "not-discovered-yet"
           }
         }
       ],
@@ -14934,6 +14940,9 @@
           "pin": {
             "kind": "not-attempted",
             "reason": "not-requested"
+          },
+          "createdCopy": {
+            "kind": "not-discovered-yet"
           }
         }
       ],
@@ -15060,6 +15069,665 @@
           "effective": ["review", "missing"]
         }
       ],
+      [
+        "/creatableInstances",
+        [
+          {
+            "instanceId": "codex",
+            "driver": "codex",
+            "label": "codex label",
+            "roots": {
+              "project": ".agents/skills",
+              "user": ".agents/skills",
+              "claudeConfig": false
+            },
+            "locations": {
+              "user": {
+                "root": "~/.agents/skills",
+                "pathPrecision": "home-relative",
+                "create": {
+                  "enabled": true,
+                  "reason": null
+                }
+              },
+              "project": {
+                "root": "/worktree/.agents/skills",
+                "pathPrecision": "exact",
+                "create": {
+                  "enabled": true,
+                  "reason": null
+                }
+              }
+            },
+            "create": {
+              "enabled": true,
+              "reason": null
+            },
+            "pinAfterCreate": {
+              "enabled": false,
+              "reason": "needs-pin-scope"
+            }
+          }
+        ]
+      ]
+    ],
+    "discoveredCreateReceipt": [
+      ["/query", "unmatched"],
+      [
+        "/fileReceipt",
+        {
+          "kind": "created",
+          "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
+          "name": "fresh",
+          "targetLabel": "host · /worktree",
+          "discovered": true,
+          "pin": {
+            "kind": "not-attempted",
+            "reason": "not-requested"
+          },
+          "createdCopy": {
+            "kind": "discovered",
+            "ref": {
+              "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
+              "input": {
+                "instanceId": "codex",
+                "cwd": "/worktree",
+                "skillName": "fresh"
+              },
+              "filePath": "/worktree/.agents/skills/fresh/SKILL.md",
+              "scope": "project"
+            },
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          }
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/createSkill",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/dismissFileReceipt",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/pinEditors",
+        [
+          {
+            "scope": "thread",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          {
+            "scope": "project",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          {
+            "scope": "environment",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          {
+            "scope": "driver",
+            "driver": "codex",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          }
+        ]
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
+      ["/sources/0/id", "local"],
+      ["/sources/0/label", "local"],
+      [
+        "/sources/1",
+        {
+          "id": "private",
+          "status": "unavailable",
+          "label": "private",
+          "hasMore": false,
+          "stale": false,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "no-more"
+          },
+          "retry": {
+            "enabled": false,
+            "reason": "signed-out"
+          }
+        }
+      ],
+      [
+        "/sources/2",
+        {
+          "id": "inventory",
+          "status": "loading",
+          "label": "inventory",
+          "hasMore": false,
+          "stale": true,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "no-more"
+          },
+          "retry": {
+            "enabled": false,
+            "reason": "busy"
+          }
+        }
+      ],
+      ["/sourceProgress/inventory/reason", null],
+      ["/teamsStatus", "idle"],
+      ["/teams", []],
+      ["/rows", []],
+      ["/emptyReason", "loading"],
+      [
+        "/creatableInstances",
+        [
+          {
+            "instanceId": "codex",
+            "driver": "codex",
+            "label": "codex label",
+            "roots": {
+              "project": ".agents/skills",
+              "user": ".agents/skills",
+              "claudeConfig": false
+            },
+            "locations": {
+              "user": {
+                "root": "~/.agents/skills",
+                "pathPrecision": "home-relative",
+                "create": {
+                  "enabled": true,
+                  "reason": null
+                }
+              },
+              "project": {
+                "root": "/worktree/.agents/skills",
+                "pathPrecision": "exact",
+                "create": {
+                  "enabled": true,
+                  "reason": null
+                }
+              }
+            },
+            "create": {
+              "enabled": true,
+              "reason": null
+            },
+            "pinAfterCreate": {
+              "enabled": true,
+              "reason": null
+            }
+          }
+        ]
+      ]
+    ],
+    "createdCopyDetail": [
+      ["/query", "unmatched"],
+      [
+        "/detail",
+        {
+          "kind": "inventory",
+          "row": {
+            "id": "[\"inventory\",\"file:/worktree/.agents/skills/fresh/SKILL.md\"]",
+            "ref": {
+              "kind": "inventory",
+              "environmentId": "host",
+              "target": {
+                "kind": "thread",
+                "threadId": "thread"
+              },
+              "snapshotId": "created",
+              "copyId": "file:/worktree/.agents/skills/fresh/SKILL.md"
+            },
+            "name": "fresh",
+            "description": null,
+            "badges": ["workspace"],
+            "chips": []
+          },
+          "createdCopyRef": {
+            "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
+            "input": {
+              "instanceId": "codex",
+              "cwd": "/worktree",
+              "skillName": "fresh"
+            },
+            "filePath": "/worktree/.agents/skills/fresh/SKILL.md",
+            "scope": "project"
+          },
+          "copyIdentity": {
+            "name": "fresh",
+            "provenance": "workspace",
+            "copyId": "file:/worktree/.agents/skills/fresh/SKILL.md",
+            "path": "/worktree/.agents/skills/fresh/SKILL.md"
+          },
+          "status": "found",
+          "content": "Created",
+          "displayPath": "/worktree/.agents/skills/fresh/SKILL.md",
+          "truncated": false,
+          "binding": {
+            "instanceId": "codex",
+            "cwd": "/worktree",
+            "skillName": "fresh",
+            "fileId": "created-file",
+            "revision": "created-revision",
+            "canEdit": true,
+            "canDelete": true
+          },
+          "cleanupTarget": {
+            "scope": "thread"
+          },
+          "reread": {
+            "enabled": false,
+            "reason": "not-applicable"
+          }
+        }
+      ],
+      [
+        "/fileReceipt",
+        {
+          "kind": "created",
+          "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
+          "name": "fresh",
+          "targetLabel": "host · /worktree",
+          "discovered": true,
+          "pin": {
+            "kind": "not-attempted",
+            "reason": "not-requested"
+          },
+          "createdCopy": {
+            "kind": "discovered",
+            "ref": {
+              "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
+              "input": {
+                "instanceId": "codex",
+                "cwd": "/worktree",
+                "skillName": "fresh"
+              },
+              "filePath": "/worktree/.agents/skills/fresh/SKILL.md",
+              "scope": "project"
+            },
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          }
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/closeDetail",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/saveFile",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/deleteFile",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      ["/controls/rereadFile/reason", "not-applicable"],
+      [
+        "/controls/createSkill",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/dismissFileReceipt",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/pinEditors",
+        [
+          {
+            "scope": "thread",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          {
+            "scope": "project",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          {
+            "scope": "environment",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          {
+            "scope": "driver",
+            "driver": "codex",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          }
+        ]
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
+      ["/sources/0/id", "local"],
+      ["/sources/0/label", "local"],
+      [
+        "/sources/1",
+        {
+          "id": "private",
+          "status": "unavailable",
+          "label": "private",
+          "hasMore": false,
+          "stale": false,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "no-more"
+          },
+          "retry": {
+            "enabled": false,
+            "reason": "signed-out"
+          }
+        }
+      ],
+      ["/sources/2/id", "inventory"],
+      ["/sources/2/label", "inventory"],
+      ["/sources/2/active", true],
+      ["/sources/2/continuation/reason", "no-more"],
+      ["/teamsStatus", "idle"],
+      ["/teams", []],
+      ["/rows", []],
+      ["/emptyReason", "no-match"],
+      [
+        "/creatableInstances",
+        [
+          {
+            "instanceId": "codex",
+            "driver": "codex",
+            "label": "codex label",
+            "roots": {
+              "project": ".agents/skills",
+              "user": ".agents/skills",
+              "claudeConfig": false
+            },
+            "locations": {
+              "user": {
+                "root": "~/.agents/skills",
+                "pathPrecision": "home-relative",
+                "create": {
+                  "enabled": true,
+                  "reason": null
+                }
+              },
+              "project": {
+                "root": "/worktree/.agents/skills",
+                "pathPrecision": "exact",
+                "create": {
+                  "enabled": true,
+                  "reason": null
+                }
+              }
+            },
+            "create": {
+              "enabled": true,
+              "reason": null
+            },
+            "pinAfterCreate": {
+              "enabled": true,
+              "reason": null
+            }
+          }
+        ]
+      ],
+      ["/permissions/saveFile", true],
+      ["/permissions/deleteFile", true]
+    ],
+    "createdCopyOtherTarget": [
+      ["/tab", "library"],
+      ["/query", "unmatched"],
+      [
+        "/fileReceipt",
+        {
+          "kind": "created",
+          "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
+          "name": "fresh",
+          "targetLabel": "host · /worktree",
+          "discovered": true,
+          "pin": {
+            "kind": "not-attempted",
+            "reason": "not-requested"
+          },
+          "createdCopy": {
+            "kind": "discovered",
+            "ref": {
+              "target": "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"thread\",null]",
+              "input": {
+                "instanceId": "codex",
+                "cwd": "/worktree",
+                "skillName": "fresh"
+              },
+              "filePath": "/worktree/.agents/skills/fresh/SKILL.md",
+              "scope": "project"
+            },
+            "open": {
+              "enabled": false,
+              "reason": "stale"
+            }
+          }
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/createSkill",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/dismissFileReceipt",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/pinEditors",
+        [
+          {
+            "scope": "thread",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          {
+            "scope": "project",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          {
+            "scope": "environment",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          },
+          {
+            "scope": "driver",
+            "driver": "codex",
+            "open": {
+              "enabled": true,
+              "reason": null
+            }
+          }
+        ]
+      ],
+      ["/tabs/0/selected", false],
+      ["/tabs/3/selected", true],
+      [
+        "/target/id",
+        "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"library\",null]"
+      ],
+      [
+        "/localPackageFilterEdit",
+        {
+          "applied": null,
+          "apply": {
+            "enabled": true,
+            "reason": null
+          },
+          "clear": null
+        }
+      ],
+      ["/sources/0/id", "local"],
+      ["/sources/0/label", "local"],
+      [
+        "/sources/1",
+        {
+          "id": "private",
+          "status": "unavailable",
+          "label": "private",
+          "hasMore": false,
+          "stale": false,
+          "active": true,
+          "continuation": {
+            "enabled": false,
+            "reason": "no-more"
+          },
+          "retry": {
+            "enabled": false,
+            "reason": "signed-out"
+          }
+        }
+      ],
+      ["/sources/2/id", "inventory"],
+      ["/sources/2/label", "inventory"],
+      ["/sources/2/active", true],
+      ["/sources/2/continuation/reason", "no-more"],
+      ["/teamsStatus", "idle"],
+      ["/teams", []],
+      ["/rows", []],
+      ["/emptyReason", "no-match"],
+      ["/pinTarget", null],
       [
         "/creatableInstances",
         [
