@@ -19,8 +19,16 @@ vi.mock(import("@t3tools/client-runtime/state/skillsManager"), async (original) 
   ...(await original()),
   createSkillsManager: create,
 }));
-vi.mock(import("../settings/LibrarySettings"), () => ({ LibrarySettings: () => null }));
-vi.mock(import("../settings/ProjectLibrary"), () => ({ ProjectLibrary: () => <></> }));
+vi.mock(import("../settings/LibrarySettings"), () => ({
+  LibrarySettings: ({ scope, enabled } = {}) => (
+    <div data-testid="connect-tools-widget" data-scope={scope} data-enabled={enabled} />
+  ),
+}));
+vi.mock(import("../settings/ProjectLibrary"), () => ({
+  ProjectLibrary: ({ connected }) => (
+    <div data-testid="local-tools-widget" data-connected={connected} />
+  ),
+}));
 vi.mock(import("../settings/LibraryMcpAuthor"), () => ({ LibraryMcpAuthor: () => null }));
 
 function setup(key: keyof typeof fixtures) {
@@ -512,6 +520,54 @@ it("shows the model's rejected Connect link without opening account tools", asyn
   await close.click();
   expect(adapter.closePackageTools).toHaveBeenCalledOnce();
   expect(rejected.elements()).toHaveLength(0);
+});
+
+it("keeps package widgets wired to the open detail's tools capability", async () => {
+  using _focus = mockSkillsFocus();
+  const { replace } = setup("scopedPackageToolsDirectoryLoading");
+  const loading = fixtures.scopedPackageToolsDirectoryLoading;
+  replace({ ...loading, teams: fixtures.namedToolsWaitingForDirectory.teams });
+  await using screen = await render(<SkillsManager context={loading.context} />);
+
+  const tools = screen.getByRole("region", { name: "Package tools" });
+  const widget = tools.getByTestId("connect-tools-widget");
+  expect(tools.getByText("Connect is still loading.", { exact: true }).elements()).toHaveLength(1);
+  expect(widget.element()).toHaveAttribute("data-enabled", "false");
+  expect(widget.element().parentElement).toHaveAttribute("inert");
+
+  await act(() => replace(fixtures.namedToolsOpened));
+  expect(widget.element()).toHaveAttribute("data-scope", loading.context.connectScope!);
+  expect(widget.element()).toHaveAttribute("data-enabled", "true");
+  expect(widget.element().parentElement).not.toHaveAttribute("inert");
+
+  const local = fixtures.registeredCheckoutTools;
+  const target = local.toolsTarget;
+  if (target?.kind !== "local") throw new Error("Missing Local tools target");
+  await act(() =>
+    replace({
+      ...local,
+      detail: {
+        kind: "package",
+        target,
+        revisions: [],
+        nextCursor: null,
+        error: null,
+        actions: [],
+        tools: { enabled: false, reason: "denied" },
+      },
+    }),
+  );
+  expect(tools.getByTestId("local-tools-widget").element()).toHaveAttribute(
+    "data-connected",
+    "false",
+  );
+  expect(
+    tools
+      .getByText("This action is unavailable for the current connection or target.", {
+        exact: true,
+      })
+      .elements(),
+  ).toHaveLength(1);
 });
 
 it("restores keyboard focus to a result, or the Results heading if it has gone", async () => {

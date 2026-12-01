@@ -217,23 +217,13 @@ export function SkillsConnectPackages({
   const publisher = useRevisionPublisherText();
   const feedback = useSkillsFeedback();
   if (target.packageId === null) {
-    const capability =
-      target.scope === null
-        ? snapshot.controls.openConnectTools
-        : snapshot.teams.find((team) => team.ref.scope === target.scope)?.tools;
     return (
       <>
         {target.scope === null ? null : <h3 className="font-medium">{label(target.scope)}</h3>}
-        {capability ? (
-          <>
-            <SkillsDisabledReason capability={capability} />
-            <div inert={!capability.enabled}>
-              <LibrarySettings scope={target.scope} enabled={capability.enabled} />
-            </div>
-          </>
-        ) : (
-          <p>{gt("This Connect space is unavailable.")}</p>
-        )}
+        <SkillsDisabledReason capability={detail.tools} />
+        <div inert={!detail.tools.enabled}>
+          <LibrarySettings scope={target.scope} enabled={detail.tools.enabled} />
+        </div>
       </>
     );
   }

@@ -17,7 +17,7 @@ import {
   useSkillsReason,
 } from "./SkillsFeedback";
 import { BlockedMcp, LockedComponents, SelectionEntryText } from "./SkillsSelectionEntries";
-import type { SkillsDetailProps, SkillsViewProps } from "./useSkillsManager";
+import type { SkillsDetailProps } from "./useSkillsManager";
 
 const selectionLabels = {
   component: msg("Select component"),
@@ -230,9 +230,10 @@ function SelectionPreview({ preview }: { readonly preview: LibrarySelectionPrevi
 
 export function SkillsLocalPackageTools({
   target,
+  detail,
   adapter,
   snapshot,
-}: SkillsViewProps & {
+}: SkillsDetailProps<"package"> & {
   readonly target: Extract<SkillsPackageTarget, { kind: "local" }>;
 }) {
   const gt = useGT();
@@ -252,12 +253,12 @@ export function SkillsLocalPackageTools({
           >
             {gt("Inspect registered checkout")}
           </SkillsAction>
-          <SkillsDisabledReason capability={controls.openLocalTools} />
+          <SkillsDisabledReason capability={detail.tools} />
           <ProjectLibrary
             key={project.projectId}
             environmentId={environmentId}
             projectId={project.projectId}
-            connected={controls.openLocalTools.enabled}
+            connected={detail.tools.enabled}
           />
         </>
       ) : (
@@ -265,11 +266,11 @@ export function SkillsLocalPackageTools({
           <p className="text-sm text-muted-foreground">
             {gt("Choose a project checkout for saved Library selections.")}
           </p>
-          <SkillsDisabledReason capability={controls.openLocalTools} />
+          <SkillsDisabledReason capability={detail.tools} />
           <LibraryMcpAuthor
             key={environmentId}
             environmentId={environmentId}
-            connected={controls.openLocalTools.enabled}
+            connected={detail.tools.enabled}
             onAuthored={adapter.refresh}
           />
         </>

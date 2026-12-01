@@ -62,9 +62,9 @@ export function SkillsDetailPanel({ adapter, snapshot, onOpenFile }: DetailProps
   const gt = useGT();
   const reason = useSkillsReason();
   const titleId = useId();
-  const { controls, detail, detailStatus, toolsTarget } = snapshot;
+  const { controls, detail, detailStatus } = snapshot;
   if (!detail) return null;
-  const tools = detail.kind === "package" ? toolsTarget : null;
+  const tools = detail.kind === "package";
   return (
     <section
       key={detailKey(detail)}
@@ -148,13 +148,17 @@ function Detail({
     case "checkout":
       return <SkillsCheckoutDetail detail={detail} adapter={adapter} snapshot={snapshot} />;
     case "package": {
-      const tools = snapshot.toolsTarget;
-      if (!tools) return null;
-      return tools.kind === "local" ? (
-        <SkillsLocalPackageTools target={tools} adapter={adapter} snapshot={snapshot} />
+      const { target } = detail;
+      return target.kind === "local" ? (
+        <SkillsLocalPackageTools
+          target={target}
+          detail={detail}
+          adapter={adapter}
+          snapshot={snapshot}
+        />
       ) : (
         <SkillsConnectPackages
-          target={tools}
+          target={target}
           detail={detail}
           adapter={adapter}
           snapshot={snapshot}
