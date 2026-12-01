@@ -3,6 +3,7 @@ import type { SkillsLaunchContext } from "@t3tools/client-runtime/skillsManager"
 import { EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
+import { Alert } from "react-native";
 
 import { useEnvironments } from "../../state/environments";
 import { useSettingsEnvironmentMenu } from "../settings/components/SettingsEnvironmentFilterHeader";
@@ -10,8 +11,7 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { useSettingsEnvironmentFilter } from "../settings/settings-environment-filter";
 import { openSettings } from "../settings/settings-navigation";
 import { SkillsManagerView } from "./SkillsManagerView";
-import { isAnySkillsDraftDirty } from "./skillsDrafts";
-import { confirmSkillsDiscard } from "./skillsLeaveGuard";
+import type { SkillsDirtyDraft } from "./skillsDetailTypes";
 import { useSkillsManager, type SkillsRouteParams } from "./useSkillsManager";
 
 const FALLBACK_ENVIRONMENT_ID = EnvironmentId.make("none");
@@ -92,7 +92,9 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
     ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
   };
 
-  const { adapter, drafts } = useSkillsManager({
+  const [dirtyDraft, setDirtyDraft] = useState<SkillsDirtyDraft | null>(null);
+
+  const { adapter } = useSkillsManager({
     context,
     draftInstanceId: params?.draftInstanceId,
     groupProjectIds,
@@ -100,7 +102,7 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
     teamScope: params?.teamScope,
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies only explicit user/route target changes, through the discard guard when dirty
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies explicit target changes through discard confirmation when dirty
   useEffect(() => {
     const prev = lastExplicitRef.current;
     const paramChanged = params?.environmentId !== prev.paramEnvId;
@@ -120,24 +122,25 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
     }
 
     if (!nextTarget || nextTarget === environmentId) return;
-    const latestDrafts = drafts.getSnapshot();
-    if (!isAnySkillsDraftDirty(latestDrafts)) {
+    if (!dirtyDraft) {
       setEnvironmentId(nextTarget);
       return;
     }
     const targetToApply = nextTarget;
-    confirmSkillsDiscard({
-      title: gt("Discard unsaved changes?"),
-      message: gt("Your unsaved input will be lost."),
-      keepLabel: gt("Keep editing"),
-      discardLabel: gt("Discard"),
-      onDiscard: () => {
-        drafts.discardAll();
-        setEnvironmentId(targetToApply);
+    const activeDraft = dirtyDraft;
+    Alert.alert(activeDraft.title, activeDraft.message, [
+      { text: gt("Keep editing"), style: "cancel" },
+      {
+        text: gt("Discard"),
+        style: "destructive",
+        onPress: () => {
+          activeDraft.discard();
+          setEnvironmentId(targetToApply);
+        },
       },
-    });
+    ]);
   }, [
-    drafts,
+    dirtyDraft,
     environmentId,
     fallbackEnvironmentId,
     gt,
@@ -150,8 +153,8 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
     <SettingsScreen title={gt("Skills")} menus={[environmentMenu]}>
       <SkillsManagerView
         adapter={adapter}
-        drafts={drafts}
         onOpenLabs={() => openSettings(navigation, "SettingsLabs")}
+        onDirtyDraftChange={setDirtyDraft}
       />
     </SettingsScreen>
   );

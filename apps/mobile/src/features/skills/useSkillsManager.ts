@@ -32,7 +32,6 @@ import { environmentProjects } from "../../state/projects";
 import { serverEnvironment } from "../../state/server";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
-import { createSkillsDraftStore, type SkillsDraftStore } from "./skillsDrafts";
 
 export {
   resolveLibraryDeepLinkParams,
@@ -114,7 +113,6 @@ export interface UseSkillsManagerOptions {
 
 export function useSkillsManager(options: UseSkillsManagerOptions): {
   readonly adapter: SkillsManagerAdapter;
-  readonly drafts: SkillsDraftStore;
   readonly snapshot: SkillsManagerSnapshot;
   readonly visibility: SkillsVisibilityState;
 } {
@@ -174,7 +172,6 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
       });
     return {
       metaAtom,
-      drafts: createSkillsDraftStore(),
       adapter: createSkillsManager({
         runtime: connectionAtomRuntime,
         registry,
@@ -302,5 +299,5 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the WP5 adapter and withdraws demand on unmount
   useEffect(() => () => state.adapter.dispose(), [state.adapter]);
 
-  return { adapter: state.adapter, drafts: state.drafts, snapshot, visibility };
+  return { adapter: state.adapter, snapshot, visibility };
 }

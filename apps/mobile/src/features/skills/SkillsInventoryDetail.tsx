@@ -1,18 +1,18 @@
 import type {
   SkillsDetail,
+  SkillsDraftTarget,
   SkillsManagerAdapter,
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useEffect, useState, useSyncExternalStore } from "react";
-import { View } from "react-native";
+import { useCallback, useEffect, useState } from "react";
+import { Alert, View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
-import type { SkillsDraftStore } from "./skillsDrafts";
-import { confirmSkillsDiscard } from "./skillsLeaveGuard";
+import type { SkillsDetailLeaveGuard } from "./skillsDetailTypes";
 import {
   badgeLabel,
   copyIdentitySummary,
@@ -27,36 +27,64 @@ import { formatSkillsError } from "./skillsReasonLabels";
 
 export function SkillsInventoryDetail(props: {
   readonly adapter: SkillsManagerAdapter;
-  readonly drafts: SkillsDraftStore;
   readonly snapshot: SkillsManagerSnapshot;
   readonly detail: Extract<SkillsDetail, { readonly kind: "inventory" }>;
+  readonly identity: string;
+  readonly onLeaveGuardChange: (guard: SkillsDetailLeaveGuard | null) => void;
+  readonly onCloseAfterDiscard: () => void;
 }) {
-  const { adapter, drafts, snapshot, detail } = props;
+  const { adapter, snapshot, detail, identity, onLeaveGuardChange, onCloseAfterDiscard } = props;
   const gt = useGT();
-  const draftState = useSyncExternalStore(drafts.subscribe, drafts.getSnapshot, drafts.getSnapshot);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(detail.content ?? "");
+  const [baseContent, setBaseContent] = useState(detail.content ?? "");
+  const [draftTarget, setDraftTarget] = useState<SkillsDraftTarget | null>(null);
+  const [hadConflict, setHadConflict] = useState(false);
+  const [conflictReread, setConflictReread] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState<"save" | "delete" | "reread" | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const fileDraft = draftState.file?.copyId === detail.copyIdentity.copyId ? draftState.file : null;
-  const editing = fileDraft !== null;
-  const draft = fileDraft?.text ?? detail.content ?? "";
-  const baseContent = fileDraft?.baseContent ?? detail.content ?? "";
-  const draftTarget = fileDraft?.target ?? null;
-
   const isConflictState = detail.saveError === "conflict";
+  if (editing && isConflictState && !hadConflict) setHadConflict(true);
+  const isDirty = editing && draft !== baseContent;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records conflict state on the session draft so post-conflict reread requires explicit comparison
+  const clearEdit = useCallback(() => {
+    setEditing(false);
+    setDraftTarget(null);
+    setHadConflict(false);
+    setConflictReread(null);
+  }, []);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers sheet leave guard only when primitive dirty or submitting state changes
   useEffect(() => {
-    if (fileDraft && isConflictState && !fileDraft.hadConflict) {
-      drafts.markFileConflict();
+    if (submitting === "save" || submitting === "delete") {
+      onLeaveGuardChange({ kind: "in-flight" });
+      return;
     }
-  }, [drafts, fileDraft, isConflictState]);
+    if (isDirty) {
+      onLeaveGuardChange({
+        kind: "dirty",
+        identity,
+        title: gt("Discard unsaved changes?"),
+        message: gt("Your edits to this skill have not been saved."),
+        onDiscard: () => {
+          clearEdit();
+          onCloseAfterDiscard();
+        },
+      });
+      return;
+    }
+    onLeaveGuardChange(null);
+  }, [clearEdit, gt, identity, isDirty, onCloseAfterDiscard, onLeaveGuardChange, submitting]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases sheet leave guard when the detail unmounts
+  useEffect(() => () => onLeaveGuardChange(null), [onLeaveGuardChange]);
 
   const unreviewedReload =
-    fileDraft && !isConflictState && snapshot.detailStatus !== "stale"
-      ? (fileDraft.conflictReread?.content ??
-        (fileDraft.hadConflict && detail.content !== null && detail.content !== baseContent
+    editing && !isConflictState && snapshot.detailStatus !== "stale"
+      ? (conflictReread ??
+        (hadConflict && detail.content !== null && detail.content !== baseContent
           ? detail.content
           : null))
       : null;
@@ -80,17 +108,17 @@ export function SkillsInventoryDetail(props: {
     const res = await adapter.saveFile(draft, draftTarget?.id ?? snapshot.target.id);
     setSubmitting(null);
     if (!res.ok) {
-      if (res.error === "conflict") drafts.markFileConflict();
+      if (res.error === "conflict") setHadConflict(true);
       setError(formatSkillsError(res.error, gt));
       return;
     }
-    drafts.clearFileDraft();
+    clearEdit();
   };
 
   const handleReread = async () => {
     setError(null);
     setSubmitting("reread");
-    const wasConflict = isConflictState || Boolean(fileDraft?.hadConflict);
+    const wasConflict = isConflictState || hadConflict;
     const res = await adapter.rereadFile();
     setSubmitting(null);
     if (!res.ok) {
@@ -99,20 +127,22 @@ export function SkillsInventoryDetail(props: {
     }
     const latest = adapter.getSnapshot().detail;
     if (wasConflict && latest?.kind === "inventory" && latest.content !== null) {
-      drafts.recordConflictReread(latest.binding?.revision ?? null, latest.content);
+      setHadConflict(true);
+      setConflictReread(latest.content);
     }
   };
 
   const handleCancelEdit = () => {
     if (submitting !== null) return;
-    if (draft === baseContent) return drafts.clearFileDraft();
-    confirmSkillsDiscard({
-      title: gt("Discard unsaved changes?"),
-      message: gt("Your edits to this skill have not been saved."),
-      keepLabel: gt("Keep editing"),
-      discardLabel: gt("Discard"),
-      onDiscard: () => drafts.clearFileDraft(),
-    });
+    if (!isDirty) return clearEdit();
+    Alert.alert(
+      gt("Discard unsaved changes?"),
+      gt("Your edits to this skill have not been saved."),
+      [
+        { text: gt("Keep editing"), style: "cancel" },
+        { text: gt("Discard"), style: "destructive", onPress: clearEdit },
+      ],
+    );
   };
 
   const handleDelete = async () => {
@@ -122,6 +152,13 @@ export function SkillsInventoryDetail(props: {
     setSubmitting(null);
     setConfirmDelete(false);
     if (!res.ok) setError(formatSkillsError(res.error, gt));
+  };
+
+  const adoptReloaded = (content: string) => {
+    setBaseContent(content);
+    setDraft(content);
+    setHadConflict(false);
+    setConflictReread(null);
   };
 
   return (
@@ -245,13 +282,16 @@ export function SkillsInventoryDetail(props: {
                   size="compact"
                   tone="secondary"
                   label={gt("Use reloaded copy")}
-                  onPress={() => drafts.adoptReloadedFile(unreviewedReload)}
+                  onPress={() => adoptReloaded(unreviewedReload)}
                 />
                 <Button
                   size="compact"
                   tone="secondary"
                   label={gt("Keep my draft")}
-                  onPress={() => drafts.keepFileDraftOverReload()}
+                  onPress={() => {
+                    setHadConflict(false);
+                    setConflictReread(null);
+                  }}
                 />
               </View>
             </View>
@@ -261,7 +301,7 @@ export function SkillsInventoryDetail(props: {
             multiline
             editable={submitting === null}
             value={draft}
-            onChangeText={(next) => drafts.setFileText(next)}
+            onChangeText={setDraft}
             autoCapitalize="none"
             autoCorrect={false}
             className="min-h-40 font-mono text-xs"
@@ -271,7 +311,7 @@ export function SkillsInventoryDetail(props: {
               size="compact"
               tone="secondary"
               label={gt("Use reloaded copy")}
-              onPress={() => drafts.adoptReloadedFile(detail.content ?? "")}
+              onPress={() => adoptReloaded(detail.content ?? "")}
             />
           ) : null}
           <View className="flex-row flex-wrap gap-2">
@@ -348,15 +388,15 @@ export function SkillsInventoryDetail(props: {
               <SkillsActionButton
                 capability={saveCap}
                 label={gt("Edit")}
-                onPress={() =>
-                  drafts.startFileEdit({
-                    target: snapshot.target,
-                    copyId: detail.copyIdentity.copyId,
-                    copyName: detail.copyIdentity.name,
-                    displayPath: detail.displayPath ?? null,
-                    baseContent: detail.content ?? "",
-                  })
-                }
+                onPress={() => {
+                  const content = detail.content ?? "";
+                  setBaseContent(content);
+                  setDraft(content);
+                  setDraftTarget(snapshot.target);
+                  setHadConflict(false);
+                  setConflictReread(null);
+                  setEditing(true);
+                }}
               />
               <SkillsActionButton
                 capability={deleteCap}

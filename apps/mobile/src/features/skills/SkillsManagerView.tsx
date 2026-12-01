@@ -5,7 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import { useGT } from "gt-react-native";
-import { useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -21,7 +21,7 @@ import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { SkillsCreateSheet } from "./SkillsCreateSheet";
 import { SkillsDetailSheet } from "./SkillsDetailSheet";
 import { SkillsRowItem, SkillsSourceStrip } from "./SkillsResultsList";
-import { createSkillsDraftStore, type SkillsDraftStore } from "./skillsDrafts";
+import type { SkillsDirtyDraft } from "./skillsDetailTypes";
 import { emptyReasonLabel, tabLabel } from "./skillsLabels";
 import { unavailableReasonLabel } from "./skillsReasonLabels";
 import { fileReceiptMessage } from "./skillsReceiptLabels";
@@ -30,22 +30,29 @@ const rowKey = (row: SkillsManagerRow) => row.id;
 
 export interface SkillsManagerViewProps {
   readonly adapter: SkillsManagerAdapter;
-  readonly drafts?: SkillsDraftStore | undefined;
   readonly onOpenLabs?: (() => void) | undefined;
+  readonly onDirtyDraftChange?: ((draft: SkillsDirtyDraft | null) => void) | undefined;
 }
 
 export function SkillsManagerView(props: SkillsManagerViewProps) {
-  const { adapter, onOpenLabs } = props;
+  const { adapter, onOpenLabs, onDirtyDraftChange } = props;
   const gt = useGT();
   const insets = useSafeAreaInsets();
-  const [fallbackDrafts] = useState(() => createSkillsDraftStore());
-  const drafts = props.drafts ?? fallbackDrafts;
   const snapshot = useSyncExternalStore(
     adapter.subscribe,
     adapter.getSnapshot,
     adapter.getSnapshot,
   );
-  const draftState = useSyncExternalStore(drafts.subscribe, drafts.getSnapshot, drafts.getSnapshot);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [fileDirty, setFileDirty] = useState<SkillsDirtyDraft | null>(null);
+  const [createDirty, setCreateDirty] = useState<SkillsDirtyDraft | null>(null);
+  const closeCreate = useCallback(() => setCreateOpen(false), []);
+
+  const activeDirtyDraft = createDirty ?? fileDirty;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies route host of the active dirty file or Create draft
+  useEffect(() => {
+    onDirtyDraftChange?.(activeDirtyDraft);
+  }, [activeDirtyDraft, onDirtyDraftChange]);
 
   const [filterText, setFilterText] = useState(snapshot.localPackageFilter ?? "");
   const [syncedAppliedFilter, setSyncedAppliedFilter] = useState(snapshot.localPackageFilter);
@@ -57,19 +64,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
   const appliedFilter = snapshot.localPackageFilter ?? "";
   const filterDiffers = trimmedFilter !== appliedFilter;
 
-  const openCreate = () => {
-    const first =
-      snapshot.creatableInstances.find((item) => item.create.enabled) ??
-      snapshot.creatableInstances[0] ??
-      null;
-    const defaultScope = first?.locations.project.create.enabled ? "project" : "user";
-    drafts.openCreate({
-      target: snapshot.target,
-      instanceId: first?.instanceId,
-      scope: first ? defaultScope : null,
-      locations: first?.locations ?? null,
-    });
-  };
+  const openCreate = () => setCreateOpen(true);
 
   const availableTabs = snapshot.tabs.filter((tab) => tab.available);
   const disabledTabReasons = [
@@ -347,12 +342,17 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
 
       <SkillsDetailSheet
         adapter={adapter}
-        drafts={drafts}
         snapshot={snapshot}
         onOpenLabs={onOpenLabs}
+        onDirtyChange={setFileDirty}
       />
-      {draftState.create.open ? (
-        <SkillsCreateSheet adapter={adapter} drafts={drafts} snapshot={snapshot} />
+      {createOpen ? (
+        <SkillsCreateSheet
+          adapter={adapter}
+          snapshot={snapshot}
+          onClose={closeCreate}
+          onDirtyChange={setCreateDirty}
+        />
       ) : null}
     </View>
   );

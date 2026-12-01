@@ -5,8 +5,8 @@ import type {
   SkillsPackageTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ScrollView, View } from "react-native";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Alert, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -23,9 +23,7 @@ import { SkillsLocalDetail } from "./SkillsLocalDetail";
 import { SkillsLocalPackageTools } from "./SkillsLocalPackageTools";
 import { SkillsPinsDetail } from "./SkillsPinsDetail";
 import { SkillsPublishReviewDetail, SkillsPullReviewDetail } from "./SkillsReviewDetail";
-import type { SkillsDetailLeaveGuard } from "./skillsDetailTypes";
-import type { SkillsDraftStore } from "./skillsDrafts";
-import { confirmSkillsDiscard, useDetailDraftGuard } from "./skillsLeaveGuard";
+import type { SkillsDetailLeaveGuard, SkillsDirtyDraft } from "./skillsDetailTypes";
 import {
   detailOperationLabel,
   detailStatusBannerText,
@@ -103,12 +101,11 @@ function detailIdentityKey(
 
 export function SkillsDetailSheet(props: {
   readonly adapter: SkillsManagerAdapter;
-  readonly drafts: SkillsDraftStore;
   readonly snapshot: SkillsManagerSnapshot;
   readonly onOpenLabs?: (() => void) | undefined;
+  readonly onDirtyChange?: ((draft: SkillsDirtyDraft | null) => void) | undefined;
 }) {
-  const { adapter, drafts, snapshot, onOpenLabs } = props;
-  const draftState = useSyncExternalStore(drafts.subscribe, drafts.getSnapshot, drafts.getSnapshot);
+  const { adapter, snapshot, onOpenLabs, onDirtyChange } = props;
   const detail = snapshot.detail;
   const resolvedToolsTarget = detail?.kind === "package" ? detail.target : snapshot.toolsTarget;
   const open = detail !== null || resolvedToolsTarget !== null;
@@ -136,22 +133,15 @@ export function SkillsDetailSheet(props: {
       ? adapter.closePackageTools()
       : adapter.closeDetail();
 
-  const draftGuard = useDetailDraftGuard({
-    detail,
-    draftState,
-    drafts,
-    instanceKey,
-    close,
-  });
-
   const showingNestedOverTools =
     resolvedToolsTarget !== null && detail !== null && detail.kind !== "package";
   const effectiveGuard: SkillsDetailLeaveGuard | null =
-    draftGuard ??
     childGuard ??
     (showingNestedOverTools
       ? { kind: "step-back", onStepBack: () => adapter.closeDetail() }
       : null);
+
+  const closeInventory = useCallback(() => adapter.closeDetail(), [adapter]);
 
   const currentKeyRef = useRef<string | null>(instanceKey);
   const handlingTickRef = useRef(false);
@@ -160,6 +150,27 @@ export function SkillsDetailSheet(props: {
   useEffect(() => {
     currentKeyRef.current = instanceKey;
   }, [instanceKey]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports dirty file draft to host for Ruling 4 target latch
+  useEffect(() => {
+    if (childGuard?.kind === "dirty") {
+      onDirtyChange?.({
+        title: childGuard.title,
+        message: childGuard.message,
+        discard: childGuard.onDiscard,
+      });
+    } else {
+      onDirtyChange?.(null);
+    }
+  }, [childGuard, onDirtyChange]);
+
+  const setChildGuard = useCallback((guard: SkillsDetailLeaveGuard | null) => {
+    const key = currentKeyRef.current;
+    if (!key) return;
+    setGuardEntry((prev) =>
+      guard === null ? (prev?.instanceKey === key ? null : prev) : { instanceKey: key, guard },
+    );
+  }, []);
 
   const requestClose = () => {
     if (handlingTickRef.current) return;
@@ -175,15 +186,16 @@ export function SkillsDetailSheet(props: {
     if (effectiveGuard?.kind === "dirty") {
       const askedIdentity = effectiveGuard.identity;
       const onDiscard = effectiveGuard.onDiscard;
-      confirmSkillsDiscard({
-        title: effectiveGuard.title,
-        message: effectiveGuard.message,
-        keepLabel: gt("Keep editing"),
-        discardLabel: gt("Discard"),
-        onDiscard: () => {
-          if (currentKeyRef.current === askedIdentity) onDiscard();
+      Alert.alert(effectiveGuard.title, effectiveGuard.message, [
+        { text: gt("Keep editing"), style: "cancel" },
+        {
+          text: gt("Discard"),
+          style: "destructive",
+          onPress: () => {
+            if (currentKeyRef.current === askedIdentity) onDiscard();
+          },
         },
-      });
+      ]);
       return;
     }
     handlingTickRef.current = true;
@@ -200,12 +212,6 @@ export function SkillsDetailSheet(props: {
 
   if (!open || instanceKey === null) return null;
 
-  const setChildGuard = (guard: SkillsDetailLeaveGuard | null) => {
-    if (currentKeyRef.current !== instanceKey) return;
-    setGuardEntry((prev) =>
-      guard === null ? (prev?.instanceKey === instanceKey ? null : prev) : { instanceKey, guard },
-    );
-  };
   const activeToolsKey = toolsParentKey(resolvedToolsTarget, snapshot);
   const showLocalTools = resolvedToolsTarget?.kind === "local";
   const nonInventoryStatusBanner =
@@ -294,9 +300,11 @@ export function SkillsDetailSheet(props: {
           <SkillsInventoryDetail
             key={instanceKey}
             adapter={adapter}
-            drafts={drafts}
             snapshot={snapshot}
             detail={detail}
+            identity={instanceKey}
+            onLeaveGuardChange={setChildGuard}
+            onCloseAfterDiscard={closeInventory}
           />
         ) : detail.kind === "pins" ? (
           <SkillsPinsDetail

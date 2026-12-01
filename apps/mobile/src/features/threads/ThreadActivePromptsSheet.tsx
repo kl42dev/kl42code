@@ -32,7 +32,7 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
     ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
   };
 
-  const { adapter, drafts } = useSkillsManager({
+  const { adapter } = useSkillsManager({
     context,
     draftInstanceId: params?.draftInstanceId,
     groupProjectIds: params?.groupProjectIds,
@@ -46,7 +46,6 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
       <ScreenContent>
         <SkillsManagerView
           adapter={adapter}
-          drafts={drafts}
           onOpenLabs={() => openSettings(navigation, "SettingsLabs")}
         />
       </ScreenContent>
