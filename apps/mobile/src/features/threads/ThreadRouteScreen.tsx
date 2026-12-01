@@ -458,7 +458,9 @@ function ThreadRouteContent({
     detailBehind: composer.selectedThreadDetailBehindShell,
   });
   const interruptThreadTurn = useAtomCommand(threadEnvironment.interruptTurn, "thread interrupt");
-  const openThreadLink = useOpenThreadLink(selectedThread?.environmentId ?? null);
+  const openThreadLink = useOpenThreadLink(selectedThread?.environmentId ?? null, {
+    readPeerNames: false,
+  });
   const resumeThreadQueue = useAtomCommand(threadEnvironment.resumeThreadQueue, {
     label: "resume queue",
     reportFailure: false,
@@ -1131,7 +1133,9 @@ function ThreadRouteContent({
             composer.composerStop.snapshot.handlesPress
           }
           composerStop={composer.composerStop}
-          onOpenStopChild={(child) => openThreadLink(child)}
+          onOpenStopChild={(child, destinationLabel) =>
+            openThreadLink(child, null, destinationLabel ?? String(child.environmentId))
+          }
           hasInterruptibleRecovery={
             !awaitingBootstrapTurn && composer.hasInterruptibleManagedHostRecovery
           }
