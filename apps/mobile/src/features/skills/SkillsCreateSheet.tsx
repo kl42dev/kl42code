@@ -29,9 +29,9 @@ import { formatSkillsError } from "./skillsReasonLabels";
 
 const isCreateFormDirty = (form: CreateFormState) =>
   form.createdResult === null &&
-  (form.name.trim().length > 0 ||
-    form.description.trim().length > 0 ||
-    form.body.trim().length > 0 ||
+  (form.name !== "" ||
+    form.description !== "" ||
+    form.body !== "" ||
     form.instanceId !== form.initialInstanceId ||
     form.scope !== form.initialScope ||
     form.pinOnCreate);

@@ -2919,4 +2919,20 @@ describe("SkillsManagerView Round C & D regressions", () => {
       registry.dispose();
     }
   });
+
+  it("Round F Item 7 (P3-2): whitespace-only input in Create counts as dirty on close and clearing back to empty is clean", async () => {
+    using screen = mountView(skillsManagerFixture.creationOptions);
+    await screen.press("New skill");
+    typeValue(inputByLabel(screen, "Skill instructions")!, "  ");
+    await screen.press("Close New skill");
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    expect(inputByLabel(screen, "Skill instructions")?.value).toBe("  ");
+    await alertPress(0, 0);
+
+    // Clearing back to the initial empty string makes the form clean again
+    typeValue(inputByLabel(screen, "Skill instructions")!, "");
+    await screen.press("Close New skill");
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    expect(inputByLabel(screen, "Skill instructions")).toBeNull();
+  });
 });
