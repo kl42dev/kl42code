@@ -19,15 +19,14 @@ export function SkillsLocalPackageTools(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly detail?: PackageDetail | undefined;
-  readonly active?: boolean | undefined;
 }) {
-  const { adapter, snapshot, detail, active = true } = props;
+  const { adapter, snapshot, detail } = props;
   const gt = useGT();
   const { environments } = useEnvironments();
   const envId = snapshot.target.environmentId;
   const connected =
     environments.find((e) => e.environmentId === envId)?.connection.phase === "connected";
-  const hostEnabled = !snapshot.suspended && active;
+  const hostEnabled = !snapshot.suspended;
   const target = detail?.target.kind === "local" ? detail.target : snapshot.toolsTarget;
   const targetRef = target?.kind === "local" ? target.ref : null;
   const project = snapshot.target.project;

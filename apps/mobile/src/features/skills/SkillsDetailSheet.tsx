@@ -244,31 +244,25 @@ export function SkillsDetailSheet(props: {
             </Text>
           </View>
         ) : null}
-        {resolvedToolsTarget && activeToolsKey ? (
-          <View
-            key={activeToolsKey}
-            accessibilityElementsHidden={showingNestedOverTools}
-            importantForAccessibility={showingNestedOverTools ? "no-hide-descendants" : "auto"}
-            style={showingNestedOverTools ? { display: "none" } : undefined}
-          >
-            {showLocalTools ? (
+        {detail === null || detail.kind === "package" ? (
+          resolvedToolsTarget && activeToolsKey ? (
+            showLocalTools ? (
               <SkillsLocalPackageTools
+                key={activeToolsKey}
                 adapter={adapter}
                 snapshot={snapshot}
                 detail={detail?.kind === "package" ? detail : undefined}
-                active={!showingNestedOverTools}
               />
             ) : (
               <SkillsConnectPackageTools
+                key={activeToolsKey}
                 adapter={adapter}
                 snapshot={snapshot}
                 detail={detail?.kind === "package" ? detail : undefined}
-                active={!showingNestedOverTools}
               />
-            )}
-          </View>
-        ) : null}
-        {detail === null || detail.kind === "package" ? null : detail.kind === "loading" ? (
+            )
+          ) : null
+        ) : detail.kind === "loading" ? (
           <View className="items-center gap-3 py-8">
             <AppActivityIndicator />
             <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
