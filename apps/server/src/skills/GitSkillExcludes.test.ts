@@ -580,6 +580,28 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
           name: ".agents/skills/review/SKILL.md",
           obstruction: "tracked",
         });
+
+        // A HEAD-tracked path whose deletion is staged still obstructs (R-34).
+        git(fx.repo, "rm", "--cached", "-q", ".agents/skills/review/SKILL.md");
+        const headTracked = `${STAGE_SLOT}/SKILL.md`;
+        NodeFS.mkdirSync(fx.path.join(fx.repo, STAGE_SLOT), { recursive: true });
+        NodeFS.writeFileSync(fx.path.join(fx.repo, headTracked), "HEAD tracked content\n");
+        git(fx.repo, "add", "-f", headTracked);
+        git(fx.repo, "commit", "-q", "-m", "track stage slot in HEAD");
+        git(fx.repo, "rm", "--cached", "-q", headTracked);
+        NodeFS.writeFileSync(fx.path.join(fx.repo, headTracked), "local replacement\n");
+        expect(
+          yield* excludes.sync({
+            target: fx.registeredTarget(),
+            environmentId: ENV_A,
+            rules: { managedLinkLeaves: ["review"], slotsInUse: true },
+            verifyPaths: [STAGE_SLOT],
+          }),
+        ).toMatchObject({
+          status: "ineffective",
+          name: headTracked,
+          obstruction: "tracked",
+        });
       }).pipe(Effect.provide(serviceLayer)),
   );
 
@@ -598,18 +620,37 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
       expect(NodeFS.existsSync(path.join(dotGit, "index"))).toBe(false);
 
       const excludes = yield* Excludes.GitSkillExcludes;
+      const target: Excludes.GitSkillExcludeTarget = {
+        boundary: dirRecord(emptyRepo),
+        git: { kind: "owned", commonDir: dirRecord(dotGit), gitDir: dirRecord(dotGit) },
+      };
       expect(
         yield* excludes.sync({
-          target: {
-            boundary: dirRecord(emptyRepo),
-            git: { kind: "owned", commonDir: dirRecord(dotGit), gitDir: dirRecord(dotGit) },
-          },
+          target,
           environmentId: ENV_A,
           rules: { managedLinkLeaves: ["review"], slotsInUse: true },
           verifyPaths: [STAGE_SLOT],
         }),
       ).toMatchObject({ status: "effective", changed: true, blockPresent: true });
       expect(NodeFS.existsSync(path.join(dotGit, "index"))).toBe(false);
+
+      // Staging a reserved slot in an unborn repository still reports a tracked obstruction.
+      const stagedSlot = `${STAGE_SLOT}/SKILL.md`;
+      NodeFS.mkdirSync(path.join(emptyRepo, STAGE_SLOT), { recursive: true });
+      NodeFS.writeFileSync(path.join(emptyRepo, stagedSlot), "staged in unborn repo\n");
+      git(emptyRepo, "add", "-f", stagedSlot);
+      expect(
+        yield* excludes.sync({
+          target,
+          environmentId: ENV_A,
+          rules: { managedLinkLeaves: ["review"], slotsInUse: true },
+          verifyPaths: [STAGE_SLOT],
+        }),
+      ).toMatchObject({
+        status: "ineffective",
+        name: stagedSlot,
+        obstruction: "tracked",
+      });
     }).pipe(Effect.provide(serviceLayer)),
   );
 
