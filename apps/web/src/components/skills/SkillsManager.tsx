@@ -158,12 +158,12 @@ export function SkillsManager({
 
 function SkillsProjectChoices({ adapter, snapshot }: SkillsViewProps) {
   const gt = useGT();
-  if (snapshot.projectChoices.length === 0) return null;
-  return snapshot.target.project ? (
-    <SkillsAction capability={snapshot.controls.returnToGroup} onClick={adapter.returnToGroup}>
+  const { returnToGroup } = snapshot.controls;
+  return returnToGroup.reason !== "not-applicable" ? (
+    <SkillsAction capability={returnToGroup} onClick={adapter.returnToGroup}>
       {gt("Choose another checkout")}
     </SkillsAction>
-  ) : (
+  ) : snapshot.projectChoices.length > 0 ? (
     <fieldset className="min-w-0 space-y-2">
       <legend className="text-sm font-medium">{gt("Choose project checkout")}</legend>
       <div className="flex flex-wrap items-start gap-2">
@@ -178,5 +178,5 @@ function SkillsProjectChoices({ adapter, snapshot }: SkillsViewProps) {
         ))}
       </div>
     </fieldset>
-  );
+  ) : null;
 }

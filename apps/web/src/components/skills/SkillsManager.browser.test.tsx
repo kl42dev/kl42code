@@ -374,6 +374,14 @@ it("chooses a published checkout and returns to the group", async () => {
     fixtures.groupPicker.projectChoices[1]!.project.projectId,
   );
   await act(() => replace(fixtures.groupProjectSelected));
+  await act(() =>
+    replace({
+      ...fixtures.groupProjectSelected,
+      tab: "environment",
+      target: { ...fixtures.groupProjectSelected.target, project: null, checkout: null },
+    }),
+  );
+  expect(screen.getByText("Choose project checkout", { exact: true }).elements()).toHaveLength(0);
   await screen.getByRole("button", { name: "Choose another checkout" }).click();
   expect(adapter.returnToGroup).toHaveBeenCalledOnce();
   await screen.getByRole("button", { name: "Refresh", exact: true }).click();
