@@ -22,7 +22,8 @@ const MAX_PORTABLE_PATH = 1_024;
 const MAX_TREE_ENTRIES = LIMITS.maxFiles * (LIMITS.maxDepth + 1) + 1;
 export const SKILL_WORKER_MAX_METADATA_BYTES =
   LIMITS.maxFiles * (MAX_PORTABLE_PATH + 128) + 64 * 1024;
-export const SKILL_WORKER_MAX_REPLY_BYTES = MAX_TREE_ENTRIES * (384 + MAX_PORTABLE_PATH) + 4_096;
+const MAX_REPLY = MAX_TREE_ENTRIES * (384 + MAX_PORTABLE_PATH) + 4_096;
+export const SKILL_WORKER_MAX_REPLY_BYTES = MAX_REPLY;
 export const WORKER_CHILD_ERROR_REASONS = [
   "conflict",
   "repair-required",
@@ -75,7 +76,7 @@ const TargetProofS = Struct({
   leaf: Str,
   entry: EntryS,
   sourceDefinition: NullOr(Struct({ name: Str, identity: IdS })),
-});
+}).check(Schema.makeFilter((p) => p.parents.length === p.rootKind.split("/").length));
 const SetupProofS = Struct({
   rootKind: opt(Schema.Never),
   boundary: DirS,
@@ -202,7 +203,6 @@ function estimateCopyImageBytes(files: ReadonlyArray<{ readonly path: string }>)
 
 export function decodeWorkerJob(
   raw: unknown,
-  maxReplyBytes = SKILL_WORKER_MAX_REPLY_BYTES,
 ): { readonly ok: true; readonly job: SkillMutationWorkerJob } | typeof TOO_LARGE | typeof BAD_JOB {
   if (!isRec(raw) || typeof raw.op !== "string") return BAD_JOB;
   const maxMeta = SKILL_WORKER_MAX_METADATA_BYTES;
@@ -226,7 +226,7 @@ export function decodeWorkerJob(
     if (tooLong(f.path) || n > LIMITS.maxFileBytes || (total += n) > LIMITS.maxTotalBytes)
       return TOO_LARGE;
   }
-  if (estimateCopyImageBytes(files) > maxReplyBytes) return TOO_LARGE;
+  if (estimateCopyImageBytes(files) > MAX_REPLY) return TOO_LARGE;
   const plan = { descriptorDigest, files: files.map((f) => ({ ...f, bytes: unpool(f.bytes) })) };
   return { ok: true, job: { ...job, plan } };
 }
@@ -235,9 +235,8 @@ export const decodeWorkerMessage = dec(WorkerMessageS);
 export const decodeWorkerResult = (
   op: Job["op"],
   raw: unknown,
-  max = SKILL_WORKER_MAX_REPLY_BYTES,
 ): Option.Option<SkillMutationWorkerResult> =>
-  measureBytes(raw, max) <= max ? RESULT_DECODERS[op](raw) : Option.none();
+  measureBytes(raw, MAX_REPLY) <= MAX_REPLY ? RESULT_DECODERS[op](raw) : Option.none();
 
 const toT = (p: TargetProof): ProvedTarget => ({
   ...p,

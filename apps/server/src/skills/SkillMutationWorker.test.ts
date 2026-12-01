@@ -1173,49 +1173,72 @@ describe("SkillMutationWorker", () => {
             );
           }
 
-          // 3. Proof missing boundary.identity must be refused by real child with invalid-job and no started frame.
+          // 3. Proofs with missing boundary.identity or wrong parents.length must be refused with invalid-job and no started frame.
           const isExecutable = yield* HostProcess.IsExecutable;
           const launch = Worker.resolveSkillMutationWorkerLaunch({ executable, isExecutable });
-          const { sawStarted, reply } = yield* Effect.promise(
-            () =>
-              new Promise<{ sawStarted: boolean; reply: WorkerMain.SkillMutationWorkerMessage }>(
-                (resolve, reject) => {
-                  let sawStarted = false;
-                  const child = NodeChildProcess.spawn(launch.command, [...launch.args], {
-                    cwd: launch.cwd,
-                    env: launch.env,
-                    serialization: "advanced",
-                    stdio: ["ignore", "ignore", "ignore", "ipc"],
-                  });
-                  child.once("error", reject);
-                  child.on("message", (msg: WorkerMain.SkillMutationWorkerMessage) => {
-                    if (msg.type === "ready") {
-                      const p = fx.proof("missing-id");
-                      child.send({
-                        type: "job",
-                        id: 1,
-                        job: {
-                          op: "observe",
-                          proof: { ...p, boundary: { path: p.boundary.path } },
-                        },
-                      });
-                    } else if (msg.type === "started") {
-                      sawStarted = true;
-                    } else if (msg.type === "result") {
-                      child.once("exit", () => resolve({ sawStarted, reply: msg }));
-                      child.disconnect();
-                    }
-                  });
-                },
-              ),
-          );
-          assert.isFalse(sawStarted);
-          assert.strictEqual(reply.type, "result");
-          if (reply.type === "result" && !reply.ok) {
-            assert.strictEqual(reply.error.reason, "invalid-job");
-          } else {
-            assert.fail("expected invalid-job result");
+          const badProofs = [
+            (() => {
+              const p = fx.proof("missing-id");
+              return { ...p, boundary: { path: p.boundary.path } };
+            })(),
+            { ...fx.proof("empty-parents"), parents: [] },
+          ];
+          for (const badProof of badProofs) {
+            const { sawStarted, reply } = yield* Effect.promise(
+              () =>
+                new Promise<{ sawStarted: boolean; reply: WorkerMain.SkillMutationWorkerMessage }>(
+                  (resolve, reject) => {
+                    let sawStarted = false;
+                    const child = NodeChildProcess.spawn(launch.command, [...launch.args], {
+                      cwd: launch.cwd,
+                      env: launch.env,
+                      serialization: "advanced",
+                      stdio: ["ignore", "ignore", "ignore", "ipc"],
+                    });
+                    child.once("error", reject);
+                    child.on("message", (msg: WorkerMain.SkillMutationWorkerMessage) => {
+                      if (msg.type === "ready") {
+                        child.send({
+                          type: "job",
+                          id: 1,
+                          job: { op: "observe", proof: badProof },
+                        });
+                      } else if (msg.type === "started") {
+                        sawStarted = true;
+                      } else if (msg.type === "result") {
+                        child.once("exit", () => resolve({ sawStarted, reply: msg }));
+                        child.disconnect();
+                      }
+                    });
+                  },
+                ),
+            );
+            assert.isFalse(sawStarted);
+            assert.strictEqual(reply.type, "result");
+            if (reply.type === "result" && !reply.ok) {
+              assert.strictEqual(reply.error.reason, "invalid-job");
+            } else {
+              assert.fail("expected invalid-job result");
+            }
           }
+
+          // 4. Parent preflight rejects wrong parents.length before spawning any child.
+          let badParentSpawns = 0;
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const err = yield* Effect.flip(
+              worker.observe({ ...fx.proof("empty-parents"), parents: [] }),
+            );
+            assert.strictEqual(err.reason, "invalid-job");
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              onEvent: (e) => {
+                if (e.type === "spawn") badParentSpawns += 1;
+              },
+            }),
+          );
+          assert.strictEqual(badParentSpawns, 0);
         }),
       ),
   );
