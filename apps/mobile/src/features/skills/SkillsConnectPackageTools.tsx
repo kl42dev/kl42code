@@ -12,7 +12,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { ConnectRegistrySettings } from "../settings/components/ConnectRegistrySettings";
 import { SkillsPullTargetsPicker } from "./SkillsConnectDetail";
-import { SkillsActionButton } from "./SkillsControlPrimitives";
+import { SkillsActionButton, SkillsDisabledToolBoundary } from "./SkillsControlPrimitives";
 import { formatConnectSpaceLabel } from "./skillsLibraryLabels";
 import { formatSkillsError, unavailableReasonLabel } from "./skillsReasonLabels";
 
@@ -191,10 +191,12 @@ export function SkillsConnectPackageTools(props: {
           {unavailableReasonLabel(toolsCap.reason, gt)}
         </Text>
       ) : null}
-      <ConnectRegistrySettings
-        initialScope={connectTarget?.scope ?? null}
-        enabled={toolsCap.enabled}
-      />
+      <SkillsDisabledToolBoundary disabled={!toolsCap.enabled}>
+        <ConnectRegistrySettings
+          initialScope={connectTarget?.scope ?? null}
+          enabled={toolsCap.enabled}
+        />
+      </SkillsDisabledToolBoundary>
       <SkillsActionButton
         capability={snapshot.controls.closePackageTools}
         tone="text"

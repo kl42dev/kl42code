@@ -1,5 +1,6 @@
 import type { SkillsCapability } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
+import type { ReactNode } from "react";
 import { Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -129,6 +130,24 @@ export function SkillsRadioPill(props: {
         </Text>
       </Pressable>
       {reasonText ? <Text className="text-xs text-foreground-muted">{reasonText}</Text> : null}
+    </View>
+  );
+}
+
+/** Native equivalent of web's `inert` wrapper for reused legacy Package tools widgets. */
+export function SkillsDisabledToolBoundary(props: {
+  readonly disabled: boolean;
+  readonly children: ReactNode;
+}) {
+  const { disabled, children } = props;
+  return (
+    <View
+      pointerEvents={disabled ? "none" : "auto"}
+      accessibilityElementsHidden={disabled}
+      importantForAccessibility={disabled ? "no-hide-descendants" : "auto"}
+      className={disabled ? "gap-3.5 opacity-50" : "gap-3.5"}
+    >
+      {children}
     </View>
   );
 }

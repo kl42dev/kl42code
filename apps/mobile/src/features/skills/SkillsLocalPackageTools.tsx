@@ -10,7 +10,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { LibraryCheckoutPin } from "../settings/components/LibraryCheckoutPin";
 import { LibraryMcpAuthor } from "../settings/components/LibraryMcpAuthor";
 import { ProjectLibrary } from "../settings/components/ProjectLibrary";
-import { SkillsActionButton } from "./SkillsControlPrimitives";
+import { SkillsActionButton, SkillsDisabledToolBoundary } from "./SkillsControlPrimitives";
 import { unavailableReasonLabel } from "./skillsReasonLabels";
 
 type PackageDetail = Extract<SkillsDetail, { readonly kind: "package" }>;
@@ -54,33 +54,37 @@ export function SkillsLocalPackageTools(props: {
             label={gt("Registered checkout")}
             onPress={() => void adapter.openCheckout(true)}
           />
-          <ProjectLibrary
-            key={`library:${envId}:${project.projectId}`}
-            environmentId={envId}
-            projectId={project.projectId}
-            connected={connected}
-            enabled={hostEnabled}
-          />
-          <LibraryCheckoutPin
-            key={`checkout:${envId}:${project.projectId}`}
-            environmentId={envId}
-            projectId={project.projectId}
-            connected={connected}
-            enabled={hostEnabled}
-          />
+          <SkillsDisabledToolBoundary disabled={!hostEnabled}>
+            <ProjectLibrary
+              key={`library:${envId}:${project.projectId}`}
+              environmentId={envId}
+              projectId={project.projectId}
+              connected={connected}
+              enabled={hostEnabled}
+            />
+            <LibraryCheckoutPin
+              key={`checkout:${envId}:${project.projectId}`}
+              environmentId={envId}
+              projectId={project.projectId}
+              connected={connected}
+              enabled={hostEnabled}
+            />
+          </SkillsDisabledToolBoundary>
         </>
       ) : (
         <>
           <Text className="text-xs text-foreground-muted">
             {gt("Select a project to manage saved Library selections and checkout locks.")}
           </Text>
-          <LibraryMcpAuthor
-            key={envId}
-            environmentId={envId}
-            connected={connected}
-            enabled={hostEnabled}
-            onAuthored={() => adapter.retry("local")}
-          />
+          <SkillsDisabledToolBoundary disabled={!hostEnabled}>
+            <LibraryMcpAuthor
+              key={envId}
+              environmentId={envId}
+              connected={connected}
+              enabled={hostEnabled}
+              onAuthored={() => adapter.retry("local")}
+            />
+          </SkillsDisabledToolBoundary>
         </>
       )}
       <SkillsActionButton
