@@ -299,6 +299,7 @@
         "id": "inventory",
         "status": "ready",
         "label": "inventory",
+        "spaceLabel": null,
         "hasMore": false,
         "stale": false,
         "active": true,
@@ -315,6 +316,7 @@
         "id": "local",
         "status": "ready",
         "label": "local",
+        "spaceLabel": null,
         "hasMore": false,
         "stale": false,
         "active": false,
@@ -331,6 +333,9 @@
         "id": "private",
         "status": "ready",
         "label": "Personal",
+        "spaceLabel": {
+          "kind": "personal"
+        },
         "hasMore": false,
         "stale": false,
         "active": false,
@@ -382,6 +387,9 @@
           "generation": 1
         },
         "displayName": "Personal",
+        "spaceLabel": {
+          "kind": "personal"
+        },
         "role": "owner",
         "status": "ready",
         "stale": false,
@@ -408,6 +416,10 @@
           "generation": 1
         },
         "displayName": "QA Team",
+        "spaceLabel": {
+          "kind": "team",
+          "displayName": "QA Team"
+        },
         "role": "member",
         "status": "ready",
         "stale": false,
@@ -1631,6 +1643,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -1647,6 +1660,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -1663,6 +1677,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -1679,6 +1696,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -2067,6 +2088,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -2083,6 +2105,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -2099,6 +2122,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -2115,6 +2141,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -2513,6 +2543,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -2529,6 +2560,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -2545,6 +2577,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -2561,6 +2596,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -3126,6 +3165,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -3142,6 +3182,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -3158,6 +3199,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -3174,6 +3218,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -3436,6 +3484,7 @@
             "id": "inventory",
             "status": "loading",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -3452,6 +3501,7 @@
             "id": "local",
             "status": "loading",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -3468,6 +3518,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -3484,6 +3537,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "denied",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -3669,6 +3726,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -3685,6 +3743,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -3701,6 +3760,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -3717,6 +3779,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "denied",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -3894,6 +3960,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -3910,6 +3977,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -3926,6 +3994,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -3942,6 +4013,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "denied",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -4119,6 +4194,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -4135,6 +4211,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -4151,6 +4228,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -4167,6 +4247,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "denied",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -4344,6 +4428,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -4360,6 +4445,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -4376,6 +4462,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -4392,6 +4481,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "denied",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -4584,6 +4677,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -4600,6 +4694,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -4616,6 +4711,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -4632,6 +4730,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "denied",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -4837,6 +4939,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -4853,6 +4956,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -4869,6 +4973,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -4885,6 +4992,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "denied",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -5095,6 +5206,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -5111,6 +5223,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -5127,6 +5240,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -5143,6 +5259,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "denied",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -5605,6 +5725,7 @@
             "id": "inventory",
             "status": "loading",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -5621,6 +5742,7 @@
             "id": "local",
             "status": "loading",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -5653,6 +5775,258 @@
       ["/rows", []],
       ["/emptyReason", "unavailable"],
       ["/pinTarget", null]
+    ],
+    "namedToolsBeforeObservation": [
+      ["/context/connectScope", "team:00000000-0000-4000-8000-000000000001"],
+      [
+        "/launch",
+        {
+          "thread": null,
+          "project": null,
+          "choices": [],
+          "inventoryTarget": null,
+          "cwd": null,
+          "checkout": null,
+          "kind": "unresolved"
+        }
+      ],
+      ["/tab", "connect"],
+      ["/visible", false],
+      [
+        "/connectToolsLaunch",
+        {
+          "kind": "pending",
+          "scope": "team:00000000-0000-4000-8000-000000000001",
+          "reason": "checking",
+          "spaceLabel": {
+            "kind": "unresolved-team"
+          }
+        }
+      ],
+      [
+        "/controls/openLocalTools",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/controls/closePackageTools",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      ["/controls/openRegisteredCheckout/reason", "hidden"],
+      ["/controls/writeLock/reason", "hidden"],
+      ["/controls/saveFile/reason", "hidden"],
+      ["/controls/deleteFile/reason", "hidden"],
+      ["/controls/loadPackageHistory/reason", "hidden"],
+      ["/controls/retryDetail/reason", "hidden"],
+      ["/controls/confirmRelayReview/reason", "hidden"],
+      ["/controls/previewSelection/reason", "hidden"],
+      ["/controls/setPins/reason", "hidden"],
+      ["/controls/createSkill/reason", "hidden"],
+      [
+        "/controls/show",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "hidden"],
+      ["/controls/returnToGroup/reason", "hidden"],
+      [
+        "/pinEditors/0/open",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/pinEditors/1/open",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/pinEditors/2/open",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      ["/pinEdits/add/reason", "hidden"],
+      ["/pinEdits/turnOff/reason", "hidden"],
+      ["/pinEdits/reset/reason", "hidden"],
+      ["/pinEdits/clear/reason", "hidden"],
+      ["/localSelectionEdits/component/reason", "hidden"],
+      ["/localSelectionEdits/whole/reason", "hidden"],
+      ["/localSelectionEdits/remove-component/reason", "hidden"],
+      ["/localSelectionEdits/remove-package/reason", "hidden"],
+      ["/localSelectionEdits/commit/reason", "hidden"],
+      ["/localSelectionEdits/discard/reason", "hidden"],
+      [
+        "/tabs/0",
+        {
+          "id": "thread",
+          "selected": false,
+          "available": false,
+          "select": {
+            "enabled": false,
+            "reason": "hidden"
+          }
+        }
+      ],
+      ["/tabs/1/available", false],
+      [
+        "/tabs/1/select",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/tabs/2/select",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      [
+        "/tabs/3/select",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      ["/tabs/4/selected", true],
+      [
+        "/tabs/4/select",
+        {
+          "enabled": false,
+          "reason": "hidden"
+        }
+      ],
+      ["/target/id", "[\"host\",\"unresolved\",null,null,null,null,null,null,\"connect\",null]"],
+      ["/target/project", null],
+      ["/target/checkout", null],
+      ["/sources", []],
+      ["/sourceProgress", {}],
+      ["/teamsStatus", "idle"],
+      ["/teams", []],
+      ["/rows", []],
+      ["/emptyReason", "signed-out"],
+      ["/pinTarget", null],
+      [
+        "/permissions",
+        {
+          "listSkillInventory": false,
+          "readSkillInventoryFile": false,
+          "readActivePromptSkill": false,
+          "writeActivePromptSkill": false,
+          "deleteActivePromptSkill": false,
+          "createActivePromptSkill": false,
+          "setActivePrompts": false,
+          "updateSettings": false,
+          "getProjectHarnessPins": false,
+          "setProjectHarnessPins": false,
+          "readThreadInstructions": false,
+          "listLibrarySkillSummaries": false,
+          "list": false,
+          "readRevision": false,
+          "inspect": false,
+          "import": false,
+          "getSelection": false,
+          "previewSelection": false,
+          "commitSelection": false,
+          "previewExport": false,
+          "exportRevision": false,
+          "importRevision": false,
+          "previewTransfer": false,
+          "transfer": false,
+          "inspectSource": false,
+          "importSource": false,
+          "inspectCheckout": false,
+          "writeCheckoutLock": false,
+          "saveFile": false,
+          "deleteFile": false,
+          "writeLock": false,
+          "confirmPull": false,
+          "confirmPublish": false
+        }
+      ]
     ],
     "namedToolsWaitingForSession": [
       ["/context/connectScope", "team:00000000-0000-4000-8000-000000000001"],
@@ -5813,6 +6187,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -6006,6 +6383,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -6204,6 +6584,7 @@
             "id": "inventory",
             "status": "loading",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -6220,6 +6601,7 @@
             "id": "local",
             "status": "loading",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -6236,6 +6618,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -6252,6 +6637,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -6556,6 +6945,7 @@
             "id": "inventory",
             "status": "loading",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -6572,6 +6962,7 @@
             "id": "local",
             "status": "loading",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -6588,6 +6979,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -6604,6 +6998,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "loading",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -6942,6 +7340,7 @@
             "id": "inventory",
             "status": "loading",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -6958,6 +7357,7 @@
             "id": "local",
             "status": "loading",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -6974,6 +7374,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -6990,6 +7393,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": true,
             "active": true,
@@ -7478,6 +7885,7 @@
             "id": "inventory",
             "status": "loading",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -7494,6 +7902,7 @@
             "id": "local",
             "status": "loading",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -7510,6 +7919,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -7526,6 +7938,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": true,
             "active": true,
@@ -8130,6 +8546,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -8328,6 +8747,7 @@
             "id": "inventory",
             "status": "loading",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -8344,6 +8764,7 @@
             "id": "local",
             "status": "loading",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -8360,6 +8781,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -8376,6 +8800,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -8651,6 +9079,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "idle",
             "stale": false,
@@ -8787,6 +9218,9 @@
               "generation": 2
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "loading",
             "stale": false,
@@ -8890,6 +9324,7 @@
             "id": "inventory",
             "status": "loading",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -8906,6 +9341,7 @@
             "id": "local",
             "status": "loading",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -8922,6 +9358,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -8938,6 +9377,10 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "QA Team",
+            "spaceLabel": {
+              "kind": "team",
+              "displayName": "QA Team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9083,6 +9526,7 @@
             "id": "inventory",
             "status": "loading",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -9099,6 +9543,7 @@
             "id": "local",
             "status": "loading",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -9115,6 +9560,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9131,6 +9579,9 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "team:00000000-0000-4000-8000-000000000001",
+            "spaceLabel": {
+              "kind": "unresolved-team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9161,6 +9612,12 @@
         }
       ],
       ["/teams/1/displayName", "team:00000000-0000-4000-8000-000000000001"],
+      [
+        "/teams/1/spaceLabel",
+        {
+          "kind": "unresolved-team"
+        }
+      ],
       ["/teams/1/selected", true],
       [
         "/teams/1/tools",
@@ -9288,6 +9745,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9304,6 +9762,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9320,6 +9779,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9336,6 +9798,9 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "team:00000000-0000-4000-8000-000000000001",
+            "spaceLabel": {
+              "kind": "unresolved-team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9358,6 +9823,12 @@
         }
       ],
       ["/teams/1/displayName", "team:00000000-0000-4000-8000-000000000001"],
+      [
+        "/teams/1/spaceLabel",
+        {
+          "kind": "unresolved-team"
+        }
+      ],
       ["/teams/1/selected", true],
       [
         "/teams/1/tools",
@@ -9679,6 +10150,7 @@
             "id": "inventory",
             "status": "ready",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9695,6 +10167,7 @@
             "id": "local",
             "status": "ready",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9711,6 +10184,9 @@
             "id": "private",
             "status": "ready",
             "label": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9727,6 +10203,9 @@
             "id": "team:00000000-0000-4000-8000-000000000001",
             "status": "ready",
             "label": "team:00000000-0000-4000-8000-000000000001",
+            "spaceLabel": {
+              "kind": "unresolved-team"
+            },
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9757,6 +10236,12 @@
       ],
       ["/teams/0/publish/reason", "suspended"],
       ["/teams/1/displayName", "team:00000000-0000-4000-8000-000000000001"],
+      [
+        "/teams/1/spaceLabel",
+        {
+          "kind": "unresolved-team"
+        }
+      ],
       ["/teams/1/selected", true],
       [
         "/teams/1/select",
@@ -9903,6 +10388,7 @@
             "id": "inventory",
             "status": "loading",
             "label": "inventory",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -9919,6 +10405,7 @@
             "id": "local",
             "status": "loading",
             "label": "local",
+            "spaceLabel": null,
             "hasMore": false,
             "stale": false,
             "active": false,
@@ -12112,6 +12599,9 @@
           "id": "private",
           "status": "unavailable",
           "label": "private",
+          "spaceLabel": {
+            "kind": "personal"
+          },
           "hasMore": false,
           "stale": false,
           "active": false,
@@ -12131,6 +12621,7 @@
       ["/sources/1/continuation/reason", "no-more"],
       ["/sources/2/id", "local"],
       ["/sources/2/label", "local"],
+      ["/sources/2/spaceLabel", null],
       ["/teamsStatus", "idle"],
       ["/teams", []],
       [
@@ -12241,6 +12732,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "error",
             "stale": true,
@@ -12612,6 +13106,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "error",
             "stale": true,
@@ -12852,6 +13349,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -13116,6 +13616,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -13251,8 +13754,15 @@
       ["/sources/1/id", "private"],
       ["/sources/1/status", "error"],
       ["/sources/1/label", "Personal"],
+      [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
       ["/sources/2/id", "inventory"],
       ["/sources/2/label", "inventory"],
+      ["/sources/2/spaceLabel", null],
       ["/sources/2/active", true],
       ["/sources/2/continuation/reason", "no-more"],
       ["/sourceProgress/private/reason", "operation-failed"],
@@ -13268,6 +13778,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -13339,6 +13852,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -13497,6 +14013,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -13769,6 +14288,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -14110,6 +14632,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -15798,6 +16323,12 @@
       ["/sources/1/status", "unavailable"],
       ["/sources/1/label", "private"],
       [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
+      [
         "/sources/1/retry",
         {
           "enabled": false,
@@ -15806,6 +16337,7 @@
       ],
       ["/sources/2/id", "inventory"],
       ["/sources/2/label", "inventory"],
+      ["/sources/2/spaceLabel", null],
       ["/sources/2/active", true],
       ["/sources/2/continuation/reason", "no-more"],
       ["/teamsStatus", "idle"],
@@ -16016,6 +16548,12 @@
       ["/sources/1/status", "unavailable"],
       ["/sources/1/label", "private"],
       [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
+      [
         "/sources/1/retry",
         {
           "enabled": false,
@@ -16028,6 +16566,7 @@
           "id": "inventory",
           "status": "loading",
           "label": "inventory",
+          "spaceLabel": null,
           "hasMore": false,
           "stale": true,
           "active": true,
@@ -16226,6 +16765,12 @@
       ["/sources/1/status", "unavailable"],
       ["/sources/1/label", "private"],
       [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
+      [
         "/sources/1/retry",
         {
           "enabled": false,
@@ -16238,6 +16783,7 @@
           "id": "inventory",
           "status": "loading",
           "label": "inventory",
+          "spaceLabel": null,
           "hasMore": false,
           "stale": true,
           "active": true,
@@ -16452,6 +16998,12 @@
       ["/sources/1/status", "unavailable"],
       ["/sources/1/label", "private"],
       [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
+      [
         "/sources/1/retry",
         {
           "enabled": false,
@@ -16461,6 +17013,7 @@
       ["/sources/2/id", "inventory"],
       ["/sources/2/status", "loading"],
       ["/sources/2/label", "inventory"],
+      ["/sources/2/spaceLabel", null],
       ["/sources/2/stale", true],
       [
         "/sources/2/retry",
@@ -16630,6 +17183,12 @@
       ["/sources/1/status", "unavailable"],
       ["/sources/1/label", "private"],
       [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
+      [
         "/sources/1/retry",
         {
           "enabled": false,
@@ -16642,6 +17201,7 @@
           "id": "inventory",
           "status": "loading",
           "label": "inventory",
+          "spaceLabel": null,
           "hasMore": false,
           "stale": false,
           "active": true,
@@ -16860,6 +17420,9 @@
           "id": "private",
           "status": "unavailable",
           "label": "private",
+          "spaceLabel": {
+            "kind": "personal"
+          },
           "hasMore": false,
           "stale": false,
           "active": true,
@@ -16879,6 +17442,7 @@
           "id": "inventory",
           "status": "loading",
           "label": "inventory",
+          "spaceLabel": null,
           "hasMore": false,
           "stale": true,
           "active": true,
@@ -17142,6 +17706,9 @@
           "id": "private",
           "status": "unavailable",
           "label": "private",
+          "spaceLabel": {
+            "kind": "personal"
+          },
           "hasMore": false,
           "stale": false,
           "active": true,
@@ -17157,6 +17724,7 @@
       ],
       ["/sources/2/id", "inventory"],
       ["/sources/2/label", "inventory"],
+      ["/sources/2/spaceLabel", null],
       ["/sources/2/active", true],
       ["/sources/2/continuation/reason", "no-more"],
       ["/teamsStatus", "idle"],
@@ -17336,6 +17904,9 @@
           "id": "private",
           "status": "unavailable",
           "label": "private",
+          "spaceLabel": {
+            "kind": "personal"
+          },
           "hasMore": false,
           "stale": false,
           "active": true,
@@ -17351,6 +17922,7 @@
       ],
       ["/sources/2/id", "inventory"],
       ["/sources/2/label", "inventory"],
+      ["/sources/2/spaceLabel", null],
       ["/sources/2/active", true],
       ["/sources/2/continuation/reason", "no-more"],
       ["/teamsStatus", "idle"],
@@ -17451,6 +18023,12 @@
       ["/sources/1/status", "unavailable"],
       ["/sources/1/label", "private"],
       [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
+      [
         "/sources/1/retry",
         {
           "enabled": false,
@@ -17459,6 +18037,7 @@
       ],
       ["/sources/2/id", "inventory"],
       ["/sources/2/label", "inventory"],
+      ["/sources/2/spaceLabel", null],
       ["/sources/2/active", true],
       ["/sources/2/continuation/reason", "no-more"],
       ["/teamsStatus", "idle"],
@@ -17536,6 +18115,12 @@
       ["/sources/1/status", "unavailable"],
       ["/sources/1/label", "private"],
       [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
+      [
         "/sources/1/retry",
         {
           "enabled": false,
@@ -17544,6 +18129,7 @@
       ],
       ["/sources/2/id", "inventory"],
       ["/sources/2/label", "inventory"],
+      ["/sources/2/spaceLabel", null],
       ["/sources/2/active", true],
       ["/sources/2/continuation/reason", "no-more"],
       ["/teamsStatus", "idle"],
@@ -17889,6 +18475,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -18125,6 +18714,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -18359,6 +18951,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -18586,6 +19181,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -18707,6 +19305,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -18823,6 +19424,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -18942,6 +19546,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -19154,6 +19761,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -19351,6 +19961,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -19720,6 +20333,9 @@
               "generation": 1
             },
             "displayName": "Personal",
+            "spaceLabel": {
+              "kind": "personal"
+            },
             "role": "owner",
             "status": "ready",
             "stale": false,
@@ -21051,6 +21667,12 @@
       ["/sources/1/status", "unavailable"],
       ["/sources/1/label", "private"],
       [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
+      [
         "/sources/1/retry",
         {
           "enabled": false,
@@ -21063,6 +21685,7 @@
           "id": "inventory",
           "status": "loading",
           "label": "inventory",
+          "spaceLabel": null,
           "hasMore": false,
           "stale": true,
           "active": true,
@@ -21268,6 +21891,12 @@
       ["/sources/1/status", "unavailable"],
       ["/sources/1/label", "private"],
       [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
+      [
         "/sources/1/retry",
         {
           "enabled": false,
@@ -21277,6 +21906,7 @@
       ["/sources/2/id", "inventory"],
       ["/sources/2/status", "error"],
       ["/sources/2/label", "inventory"],
+      ["/sources/2/spaceLabel", null],
       ["/sources/2/stale", true],
       ["/sources/2/active", true],
       ["/sources/2/continuation/reason", "no-more"],
@@ -21517,6 +22147,12 @@
       ["/sources/1/status", "unavailable"],
       ["/sources/1/label", "private"],
       [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
+      [
         "/sources/1/retry",
         {
           "enabled": false,
@@ -21526,6 +22162,7 @@
       ["/sources/2/id", "local"],
       ["/sources/2/status", "loading"],
       ["/sources/2/label", "local"],
+      ["/sources/2/spaceLabel", null],
       [
         "/sources/2/retry",
         {
@@ -21741,6 +22378,12 @@
       ["/sources/1/id", "private"],
       ["/sources/1/status", "unavailable"],
       ["/sources/1/label", "private"],
+      [
+        "/sources/1/spaceLabel",
+        {
+          "kind": "personal"
+        }
+      ],
       ["/sources/1/continuation/reason", "suspended"],
       [
         "/sources/1/retry",
@@ -21752,6 +22395,7 @@
       ["/sources/2/id", "local"],
       ["/sources/2/status", "loading"],
       ["/sources/2/label", "local"],
+      ["/sources/2/spaceLabel", null],
       ["/sources/2/continuation/reason", "suspended"],
       [
         "/sources/2/retry",

@@ -2823,6 +2823,7 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   unconfiguredTools.open();
   save("namedToolsWaitingForAddress", unconfiguredTools.adapter);
   using coldTools = setup({ context: namedContext });
+  save("namedToolsBeforeObservation", coldTools.adapter);
   coldTools.open();
   save("namedToolsWaitingForSession", coldTools.adapter);
   coldTools.publishConnect({ ...remote([personal]), teamsStatus: "loading" });

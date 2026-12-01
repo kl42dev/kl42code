@@ -1127,7 +1127,28 @@ describe("Skills published surface", () => {
     h.adapter.setTab("connect");
     h.adapter.setTeamScopes([team1]);
     h.adapter.setVisible(true);
-    const row = h.adapter.getSnapshot().rows[0]!;
+    const snapshot = h.adapter.getSnapshot;
+    const expectTeamLabel = (
+      displayName: string,
+      spaceLabel: SkillsManagerSnapshot["teams"][number]["spaceLabel"],
+    ) => {
+      expect(snapshot().sources.find(({ id }) => id === team1)).toMatchObject({
+        label: displayName,
+        spaceLabel,
+      });
+      expect(snapshot().teams.find(({ ref }) => ref.scope === team1)).toMatchObject({
+        displayName,
+        spaceLabel,
+      });
+    };
+    expectTeamLabel("Core Team", { kind: "team", displayName: "Core Team" });
+    expect(snapshot().sources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "inventory", spaceLabel: null }),
+        expect.objectContaining({ id: "local", spaceLabel: null }),
+      ]),
+    );
+    const row = snapshot().rows[0]!;
     expect(row).toMatchObject({
       badges: ["package"],
       chips: [],
@@ -1140,6 +1161,7 @@ describe("Skills published surface", () => {
     });
 
     h.publishConnect({ ...connect, spaces: [personal, { ...empty, displayName: team1 }] });
+    expectTeamLabel(team1, { kind: "unresolved-team" });
     expect(h.adapter.getSnapshot().rows[0]).toMatchObject({
       spaceLabel: { kind: "unresolved-team" },
     });
@@ -1164,7 +1186,12 @@ describe("Skills published surface", () => {
     });
     h.adapter.setTeamScopes([scope]);
     h.adapter.setVisible(true);
-    expect(h.adapter.getSnapshot().rows[0]).toMatchObject({
+    const { rows, sources, teams } = h.adapter.getSnapshot();
+    expect(sources.find(({ id }) => id === scope)).toMatchObject({ spaceLabel: { kind: label } });
+    expect(teams.find(({ ref }) => ref.scope === scope)).toMatchObject({
+      spaceLabel: { kind: label },
+    });
+    expect(rows[0]).toMatchObject({
       badges: ["package"],
       chips: [],
       spaceLabel: { kind: label },

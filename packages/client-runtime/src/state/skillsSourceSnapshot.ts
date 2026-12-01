@@ -7,7 +7,7 @@ import {
   type SkillsManagerSnapshot,
   type SkillsUnavailable,
 } from "./skillsManagerTypes.ts";
-import { laneStatus, type Lane } from "./skillsSourceRows.ts";
+import { connectSpaceLabel, laneStatus, type Lane } from "./skillsSourceRows.ts";
 
 type Reason = SkillsUnavailable | null;
 
@@ -66,6 +66,8 @@ export function projectSkillsSources({
       id,
       status,
       label: space?.displayName ?? id,
+      spaceLabel:
+        id === "inventory" || id === "local" ? null : connectSpaceLabel(id, space?.displayName),
       hasMore: continuation.enabled,
       stale: lane.stale === true || space?.stale === true,
       active: shown,
@@ -102,6 +104,7 @@ export function projectSkillsSources({
       ({ ref, displayName, role, status, stale }): SkillsManagerSnapshot["teams"][number] => ({
         ref,
         displayName,
+        spaceLabel: connectSpaceLabel(ref.scope, displayName),
         role,
         status,
         stale,
