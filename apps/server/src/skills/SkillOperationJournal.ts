@@ -289,6 +289,12 @@ const relatedIds = (admission: SkillOperationAdmission | undefined) => ({
   undoOfOpId: admission?.related?.purpose === "undo" ? admission.related.opId : null,
   repairsOpId: admission?.related?.purpose === "repair" ? admission.related.opId : null,
 });
+const boundPrecondition = (
+  preconditionDigest: string,
+  related: SkillOperationAdmission["related"],
+) => (related ? `${related.purpose}:${related.opId}:${preconditionDigest}` : preconditionDigest);
+const rawPrecondition = (stored: string) =>
+  /^(?:undo|repair):[a-f0-9]{32}:([a-f0-9]{64})$/u.exec(stored)?.[1] ?? stored;
 
 function visiblePrefix(operation: Operation, observed: ReadonlyArray<string | null>) {
   if (observed.length !== operation.steps.length) return undefined;
@@ -388,7 +394,12 @@ const make = Effect.gen(function* () {
       steps.push({ ...step, preimage: fingerprint, undo, receipt });
     }
     const { finishDetailsJson: _finishDetailsJson, ...rest } = row;
-    return { ...rest, finishDetails, steps } satisfies Operation;
+    return {
+      ...rest,
+      preconditionDigest: rawPrecondition(rest.preconditionDigest),
+      finishDetails,
+      steps,
+    } satisfies Operation;
   });
 
   const evictionPlan = Effect.fn("SkillOperationJournal.evictionPlan")(function* (
@@ -587,16 +598,15 @@ const make = Effect.gen(function* () {
     now: number,
     reservedBytes: number,
   ) {
-    const { undoOfOpId, repairsOpId } = relatedIds(admission);
+    const { repairsOpId } = relatedIds(admission);
     const existing = yield* lookupRequest(input.issuerSessionId, input.requestId);
     if (existing) {
       if (
         existing.kind !== input.kind ||
         existing.targetIdentity !== input.targetIdentity ||
-        existing.preconditionDigest !== input.preconditionDigest ||
-        existing.projectId !== (admission?.projectId ?? null) ||
-        existing.undoOfOpId !== undoOfOpId ||
-        existing.repairsOpId !== repairsOpId
+        existing.preconditionDigest !==
+          boundPrecondition(input.preconditionDigest, admission?.related) ||
+        existing.projectId !== (admission?.projectId ?? null)
       ) {
         return yield* new SkillOperationJournalRefused({ reason: "request-conflict" });
       }
@@ -738,7 +748,8 @@ const make = Effect.gen(function* () {
             operation_kind, schema_version, status, precondition_digest, plan_json, preimage_ref,
             reserved_bytes, created_at, project_id, undo_of_op_id, repairs_op_id)
           VALUES (${opId}, ${operation.issuerSessionId}, ${operation.requestId}, ${operation.targetIdentity},
-            ${operation.kind}, ${schemaVersion}, 'pending', ${operation.preconditionDigest}, ${planJson},
+            ${operation.kind}, ${schemaVersion}, 'pending',
+            ${boundPrecondition(operation.preconditionDigest, admission?.related)}, ${planJson},
             ${preimageRef}, ${reservedBytes}, ${now}, ${projectId}, ${undoOfOpId}, ${repairsOpId})
         `;
         yield* sql`INSERT INTO skill_operation_steps ${sql.insert(records)}`;

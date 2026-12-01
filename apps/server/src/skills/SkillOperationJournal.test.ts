@@ -2003,3 +2003,87 @@ it.effect(
       );
     }).pipe(Effect.provide(setup)),
 );
+
+it.effect("preserves an Undo request identity after its source operation is evicted", () =>
+  Effect.gen(function* () {
+    const { use: open } = yield* fixture();
+    yield* open(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const journal = yield* SkillOperationJournal;
+        const durable = NodeSqliteClient.withDurableTransaction(sql);
+        const oneStep = [{ preimage: "before", postimage: "after", undo: null }];
+        const rootClaim = claim("logical:env-setup", "physical:9:1", null);
+
+        yield* TestClock.adjust("1000 millis");
+        const orig = yield* journal.reserve(
+          { ...input("setup-orig", "/setup/env-orig"), kind: "setup", steps: oneStep },
+          admissionOf([rootClaim]),
+        );
+        yield* journal.markStepDone(orig.operation.opId, 0);
+        yield* journal.finish(orig.operation.opId, "applied");
+
+        yield* TestClock.adjust("1000 millis");
+        const undoReq = {
+          ...input("setup-undo", "/setup/env-undo"),
+          kind: "setup" as const,
+          steps: oneStep,
+        };
+        const undoAdmission = admissionOf([rootClaim], {
+          related: { opId: orig.operation.opId, purpose: "undo" },
+        });
+        const inverse = yield* journal.reserve(undoReq, undoAdmission);
+        yield* durable(
+          Effect.gen(function* () {
+            yield* journal.markStepDone(inverse.operation.opId, 0);
+            yield* journal.finish(inverse.operation.opId, "applied");
+            yield* journal.recordUndo(orig.operation.opId, inverse.operation.opId);
+          }),
+        );
+
+        const beforeEviction = yield* journal.reserve(undoReq, undoAdmission);
+        assert.equal(beforeEviction.kind, "existing");
+        assert.equal(beforeEviction.operation.opId, inverse.operation.opId);
+
+        // Advance to the original's 30-day cutoff while the inverse is still 1s inside retention.
+        yield* TestClock.adjust(`${30 * 24 * 60 * 60 * 1000 - 1000} millis`);
+        yield* journal.reserve(input("evict-trigger", "/setup/evict-trigger"));
+
+        assert.isUndefined(yield* journal.findById(orig.operation.opId, { includePaths: false }));
+        const retained = yield* journal.findByRequest(undoReq.issuerSessionId, undoReq.requestId);
+        assert.isDefined(retained);
+        assert.equal(retained?.opId, inverse.operation.opId);
+        assert.equal(retained?.undoOfOpId, null);
+        assert.equal(retained?.preconditionDigest, undoReq.preconditionDigest);
+
+        // Exact retry still replays existing; dropping or changing the relation refuses request-conflict.
+        const exactRetry = yield* journal.reserve(undoReq, undoAdmission);
+        assert.equal(exactRetry.kind, "existing");
+        assert.equal(exactRetry.operation.opId, inverse.operation.opId);
+        assert.equal(exactRetry.operation.preconditionDigest, undoReq.preconditionDigest);
+        assert.propertyVal(
+          yield* journal.reserve(undoReq, admissionOf([rootClaim])).pipe(Effect.flip),
+          "reason",
+          "request-conflict",
+        );
+        assert.propertyVal(
+          yield* journal.reserve(undoReq).pipe(Effect.flip),
+          "reason",
+          "request-conflict",
+        );
+        assert.propertyVal(
+          yield* journal
+            .reserve(
+              undoReq,
+              admissionOf([rootClaim], {
+                related: { opId: SkillOperationId.make("f".repeat(32)), purpose: "undo" },
+              }),
+            )
+            .pipe(Effect.flip),
+          "reason",
+          "request-conflict",
+        );
+      }),
+    );
+  }).pipe(Effect.provide(setup)),
+);
