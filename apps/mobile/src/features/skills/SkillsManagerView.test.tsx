@@ -2732,4 +2732,56 @@ describe("SkillsManagerView Round C & D regressions", () => {
     expect(fileScreen.adapter.closeDetail).not.toHaveBeenCalled();
     expect(inputByLabel(fileScreen, "Skill file content")?.value).toBe("file-two");
   });
+
+  it("Round F Item 5 (P2-2): chip-less Connect detail places Open Package tools from detail.tools without choose-source prompt", async () => {
+    const sample = skillsManagerFixture.emptyNamedTeamPackage;
+    const row = sample.rows.find((entry) => entry.ref.kind === "connect")!;
+    expect(row.chips).toHaveLength(0);
+    expect(row.tools.enabled).toBe(true);
+
+    using chipless = mountView({
+      ...sample,
+      toolsTarget: null,
+      detail: {
+        kind: "connect",
+        row,
+        action: null,
+        tools: row.tools,
+        remoteActions: [],
+        spaceLabel: row.spaceLabel!,
+      },
+    });
+    const sheet = chipless.container.querySelector('[data-sheet="true"]')!;
+    expect(sheet.textContent).toContain("QA Team");
+    expect(sheet.textContent).not.toContain("Select a source space above");
+    expect(sheet.textContent).not.toContain("Source space");
+    expect(chipless.button("Pull revision")).toBeUndefined();
+    expect(chipless.button("Remove revision")).toBeUndefined();
+    const toolsBtn = sheet.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open Package tools"]',
+    );
+    expect(toolsBtn?.disabled).toBe(false);
+    await act(async () => toolsBtn!.click());
+    expect(chipless.adapter.openPackageTools).toHaveBeenCalledExactlyOnceWith(row.ref);
+
+    // Multi-chip detail with no selection still shows choose-source guidance and hides not-applicable tools
+    const coalesced = skillsManagerFixture.coalesced;
+    const multiRow = coalesced.rows.find((entry) => entry.chips.length > 1)!;
+    using multiUnselected = mountView({
+      ...coalesced,
+      detail: {
+        kind: "connect",
+        row: multiRow,
+        action: null,
+        tools: { enabled: false, reason: "not-applicable" },
+        remoteActions: multiRow.connectActions,
+      },
+    });
+    const multiSheet = multiUnselected.container.querySelector('[data-sheet="true"]')!;
+    expect(multiSheet.textContent).toContain("Choose a source space");
+    expect(multiSheet.textContent).toContain(
+      "Select a source space above before pulling or opening Package tools.",
+    );
+    expect(multiUnselected.button("Open Package tools")).toBeUndefined();
+  });
 });

@@ -89,94 +89,105 @@ export function SkillsConnectDetail(props: {
           {feedback}
         </Text>
       ) : null}
-      <View className="gap-2">
-        <Text className="text-xs font-t3-semibold text-foreground">
-          {detail.row.chips.length > 1 ? gt("Choose a source space") : gt("Source space")}
-        </Text>
-        {detail.row.chips.map((chip, index) => {
-          const action =
-            remoteActions.find((item) => item.ref === chip.ref) ?? remoteActions[index];
-          const selected = detail.action?.source.scope === chip.ref.source.scope;
-          const headStatus =
-            componentId !== null ? adapter.compareHead(chip.ref, componentId) : null;
-          const openCap = action?.open;
-          const openDisabled = openCap ? !openCap.enabled : false;
-          const openReason =
-            openCap && !openCap.enabled ? unavailableReasonLabel(openCap.reason, gt) : undefined;
-          const continueCap = action?.continueHead;
-          const showContinue =
-            continueCap !== undefined &&
-            (continueCap.enabled ||
-              (continueCap.reason !== "no-more" && continueCap.reason !== "not-applicable"));
-          return (
-            <View
-              key={`${chip.ref.source.scope}:${chip.ref.revisionId}`}
-              className={`gap-1.5 rounded-xl border p-3 ${selected ? "border-foreground bg-card" : "border-border bg-card-alt"}`}
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityHint={openReason}
-                accessibilityState={{ selected, disabled: openDisabled }}
-                disabled={openDisabled}
-                onPress={() => adapter.openDetail(detail.row.ref, chip.ref.source)}
-                className="gap-1 active:opacity-70"
+      {detail.row.chips.length > 0 ? (
+        <View className="gap-2">
+          <Text className="text-xs font-t3-semibold text-foreground">
+            {detail.row.chips.length > 1 ? gt("Choose a source space") : gt("Source space")}
+          </Text>
+          {detail.row.chips.map((chip, index) => {
+            const action =
+              remoteActions.find((item) => item.ref === chip.ref) ?? remoteActions[index];
+            const selected = detail.action?.source.scope === chip.ref.source.scope;
+            const headStatus =
+              componentId !== null ? adapter.compareHead(chip.ref, componentId) : null;
+            const openCap = action?.open;
+            const openDisabled = openCap ? !openCap.enabled : false;
+            const openReason =
+              openCap && !openCap.enabled ? unavailableReasonLabel(openCap.reason, gt) : undefined;
+            const continueCap = action?.continueHead;
+            const showContinue =
+              continueCap !== undefined &&
+              (continueCap.enabled ||
+                (continueCap.reason !== "no-more" && continueCap.reason !== "not-applicable"));
+            return (
+              <View
+                key={`${chip.ref.source.scope}:${chip.ref.revisionId}`}
+                className={`gap-1.5 rounded-xl border p-3 ${selected ? "border-foreground bg-card" : "border-border bg-card-alt"}`}
               >
-                <Text className="text-sm font-t3-medium text-foreground">
-                  {chip.displayName}
-                  {chip.role ? ` · ${connectRoleLabel(chip.role, gt)}` : ""}
-                  {chip.summaryStatus !== "ok" ? ` · ${badgeLabel(chip.summaryStatus, gt)}` : ""}
-                </Text>
-                <Text selectable className="text-xs text-foreground-muted">
-                  {chip.ref.packageId} · {chip.ref.revisionId}
-                </Text>
-                <Text className="text-xs text-foreground-muted">
-                  {chip.publisher?.displayName ||
-                    chip.publisher?.username ||
-                    gt("Unknown publisher")}
-                  {chip.publishedAt ? ` · ${chip.publishedAt}` : ""}
-                </Text>
-                {headStatus ? (
-                  <Text className="text-xs text-foreground-muted">
-                    {compareHeadLabel(headStatus, gt)}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityHint={openReason}
+                  accessibilityState={{ selected, disabled: openDisabled }}
+                  disabled={openDisabled}
+                  onPress={() => adapter.openDetail(detail.row.ref, chip.ref.source)}
+                  className="gap-1 active:opacity-70"
+                >
+                  <Text className="text-sm font-t3-medium text-foreground">
+                    {chip.displayName}
+                    {chip.role ? ` · ${connectRoleLabel(chip.role, gt)}` : ""}
+                    {chip.summaryStatus !== "ok" ? ` · ${badgeLabel(chip.summaryStatus, gt)}` : ""}
                   </Text>
+                  <Text selectable className="text-xs text-foreground-muted">
+                    {chip.ref.packageId} · {chip.ref.revisionId}
+                  </Text>
+                  <Text className="text-xs text-foreground-muted">
+                    {chip.publisher?.displayName ||
+                      chip.publisher?.username ||
+                      gt("Unknown publisher")}
+                    {chip.publishedAt ? ` · ${chip.publishedAt}` : ""}
+                  </Text>
+                  {headStatus ? (
+                    <Text className="text-xs text-foreground-muted">
+                      {compareHeadLabel(headStatus, gt)}
+                    </Text>
+                  ) : null}
+                  {openReason ? (
+                    <Text className="text-xs text-foreground-muted">{openReason}</Text>
+                  ) : null}
+                </Pressable>
+                {showContinue && continueCap ? (
+                  <SkillsActionButton
+                    capability={continueCap}
+                    label={gt("Continue head")}
+                    onPress={() => adapter.continueHead(chip.ref)}
+                  />
                 ) : null}
-                {openReason ? (
-                  <Text className="text-xs text-foreground-muted">{openReason}</Text>
-                ) : null}
-              </Pressable>
-              {showContinue && continueCap ? (
-                <SkillsActionButton
-                  capability={continueCap}
-                  label={gt("Continue head")}
-                  onPress={() => adapter.continueHead(chip.ref)}
-                />
-              ) : null}
-            </View>
-          );
-        })}
-      </View>
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
       {selectedAction ? (
-        <View className="gap-3">
-          <SkillsPullTargetsPicker
-            pull={pullTargets}
-            selectedEnvironmentId={activeDest?.environmentId ?? null}
-            onSelect={setChosenEnvId}
-          />
-          <View className="flex-row flex-wrap gap-2">
-            {activeDest ? (
-              <SkillsActionButton
-                capability={activeDest.capability}
-                tone="primary"
-                label={gt("Pull revision")}
-                onPress={() => void handlePull()}
-              />
-            ) : null}
+        <SkillsPullTargetsPicker
+          pull={pullTargets}
+          selectedEnvironmentId={activeDest?.environmentId ?? null}
+          onSelect={setChosenEnvId}
+        />
+      ) : null}
+      {selectedAction || detail.tools ? (
+        <View className="flex-row flex-wrap gap-2">
+          {selectedAction && activeDest ? (
             <SkillsActionButton
-              capability={detail.tools ?? selectedAction.tools}
-              label={gt("Open Package tools")}
-              onPress={() => adapter.openPackageTools(detail.row.ref, selectedAction.ref.source)}
+              capability={activeDest.capability}
+              tone="primary"
+              label={gt("Pull revision")}
+              onPress={() => void handlePull()}
             />
-            {confirmRemove ? (
+          ) : null}
+          {detail.tools ? (
+            <SkillsActionButton
+              hideWhenNotApplicable
+              capability={detail.tools}
+              label={gt("Open Package tools")}
+              onPress={() =>
+                selectedAction
+                  ? adapter.openPackageTools(detail.row.ref, selectedAction.ref.source)
+                  : adapter.openPackageTools(detail.row.ref)
+              }
+            />
+          ) : null}
+          {selectedAction ? (
+            confirmRemove ? (
               <>
                 <SkillsActionButton
                   capability={selectedAction.remove}
@@ -204,14 +215,15 @@ export function SkillsConnectDetail(props: {
                 label={gt("Remove revision")}
                 onPress={() => setConfirmRemove(true)}
               />
-            )}
-          </View>
+            )
+          ) : null}
         </View>
-      ) : (
+      ) : null}
+      {!selectedAction && detail.row.chips.length > 0 ? (
         <Text className="text-xs text-foreground-muted">
           {gt("Select a source space above before pulling or opening Package tools.")}
         </Text>
-      )}
+      ) : null}
     </View>
   );
 }
