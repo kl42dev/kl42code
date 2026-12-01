@@ -64,20 +64,21 @@ const retainerCounts = new WeakMap<MobileComposerStopController, number>();
 const snapshotReaders = new WeakMap<MobileComposerStopController, () => ComposerStopSnapshot>();
 
 /**
- * Collapses idle, unowned snapshots (which differ only in unused `action` fields) to one stable
- * reference so gate-off and local-only work transitions do not re-render the route or composer.
+ * Reuses the previous unowned snapshot when only unused `action` fields changed, so gate-off,
+ * local-only, and retained capability-loss work transitions do not re-render the route or composer.
  */
-function selectMobileComposerStopSnapshot(snapshot: ComposerStopSnapshot): ComposerStopSnapshot {
-  if (
-    !snapshot.handlesPress &&
-    snapshot.phase === "cleared" &&
-    snapshot.feedback === null &&
-    snapshot.notice === null &&
-    !snapshot.canDismiss
-  ) {
-    return EMPTY_COMPOSER_STOP_SNAPSHOT;
-  }
-  return snapshot;
+function sameUnownedMobileStopSnapshot(
+  previous: ComposerStopSnapshot,
+  next: ComposerStopSnapshot,
+): boolean {
+  return (
+    !previous.handlesPress &&
+    !next.handlesPress &&
+    previous.phase === next.phase &&
+    previous.feedback === next.feedback &&
+    previous.notice === next.notice &&
+    previous.canDismiss === next.canDismiss
+  );
 }
 
 function snapshotReaderFor(
@@ -86,7 +87,17 @@ function snapshotReaderFor(
   if (controller === null) return GET_EMPTY_SNAPSHOT;
   let reader = snapshotReaders.get(controller);
   if (reader === undefined) {
-    reader = () => selectMobileComposerStopSnapshot(controller.getSnapshot());
+    let last: ComposerStopSnapshot = EMPTY_COMPOSER_STOP_SNAPSHOT;
+    reader = () => {
+      const next = controller.getSnapshot();
+      if (sameUnownedMobileStopSnapshot(last, next)) {
+        return last;
+      }
+      last = sameUnownedMobileStopSnapshot(EMPTY_COMPOSER_STOP_SNAPSHOT, next)
+        ? EMPTY_COMPOSER_STOP_SNAPSHOT
+        : next;
+      return last;
+    };
     snapshotReaders.set(controller, reader);
   }
   return reader;

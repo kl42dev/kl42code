@@ -3045,6 +3045,127 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
     }),
   );
 
+  it("causes zero extra route or composer renders across work changes while a capability-loss Stop card remains dismissible", async () => {
+    const threadRef = mocks.selectedThreadRef;
+    let guarded = true;
+    let work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
+    const socket = { generation: 1 };
+    let notifyFacts: (() => void) | undefined;
+    let seq = 0;
+    const guardedCalls: CommandId[] = [];
+    const readers: Array<{ readonly signal: AbortSignal }> = [];
+    const store = createComposerStopStore(
+      threadRef,
+      { client: "mobile", access: "direct" },
+      {
+        read: () => ({
+          work,
+          connection: socket,
+          guarded,
+          canOperate: true,
+          threadStop: true,
+        }),
+        subscribe: (listener) => {
+          notifyFacts = listener;
+          return () => {
+            notifyFacts = undefined;
+          };
+        },
+        now: () => 0,
+        after: () => () => {},
+        commandId: async () => CommandId.make(`cmd-cap-loss-${++seq}`),
+        legacy: () => Promise.resolve(Exit.succeed({ sequence: 1 })),
+        guarded: async (_connection, id) => {
+          guardedCalls.push(id);
+          return "accepted";
+        },
+        feedback: (_connection, _id, _receive, signal) => {
+          const deferred = Promise.withResolvers<void>();
+          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
+          readers.push({ signal });
+          return deferred.promise;
+        },
+      },
+    );
+    mocks.controllers.set(routeKey(threadRef, "direct"), store);
+
+    const onRouteRender = vi.fn();
+    act(() => {
+      root.render(
+        <Profiler id="thread-route-cap-loss" onRender={onRouteRender}>
+          <ThreadRouteScreen
+            route={{
+              params: {
+                environmentId: String(threadRef.environmentId),
+                threadId: String(threadRef.threadId),
+              },
+            }}
+          />
+        </Profiler>,
+      );
+    });
+
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+    });
+    expect(guardedCalls).toEqual([CommandId.make("cmd-cap-loss-1")]);
+    expect(readers).toHaveLength(1);
+    expect(readers[0]!.signal.aborted).toBe(false);
+    expect(container.textContent).toContain("Stopping remote work…");
+
+    // Lose the guarded capability while the reader is open; the unverified card stays dismissible.
+    act(() => {
+      guarded = false;
+      notifyFacts?.();
+    });
+    expect(readers[0]!.signal.aborted).toBe(true);
+    expect(mocks.capturedComposerProps?.guardedStopHandlesPress).toBe(false);
+    expect(container.textContent).toContain("Remote stop could not be verified");
+    const dismissButton = () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss stop status"]');
+    expect(dismissButton()).not.toBeNull();
+    const settledAfterLoss = store.getSnapshot();
+    expect(settledAfterLoss).toMatchObject({
+      handlesPress: false,
+      phase: "settled",
+      notice: null,
+      canDismiss: true,
+    });
+
+    const routeCommitsAfterLoss = onRouteRender.mock.calls.length;
+    const composerRendersAfterLoss = mocks.composerRenderCount;
+
+    // Three work changes flip only snapshot.action (ordinary <-> none) while the card stays on screen.
+    for (const nextWork of [
+      { remoteOnly: false, hasWork: false, runId: null },
+      { remoteOnly: true, hasWork: true, runId: null },
+      { remoteOnly: false, hasWork: false, runId: null },
+    ] as const) {
+      act(() => {
+        work = nextWork;
+        notifyFacts?.();
+      });
+    }
+
+    expect(store.getSnapshot().action.kind).toBe("none");
+    expect(store.getSnapshot().feedback).toBe(settledAfterLoss.feedback);
+    expect(onRouteRender.mock.calls.length).toBe(routeCommitsAfterLoss);
+    expect(mocks.composerRenderCount).toBe(composerRendersAfterLoss);
+    expect(container.textContent).toContain("Remote stop could not be verified");
+    expect(dismissButton()).not.toBeNull();
+
+    // Tapping Dismiss still re-renders and removes the retained card.
+    act(() => {
+      dismissButton()!.click();
+    });
+    expect(onRouteRender.mock.calls.length).toBeGreaterThan(routeCommitsAfterLoss);
+    expect(mocks.composerRenderCount).toBeGreaterThan(composerRendersAfterLoss);
+    expect(dismissButton()).toBeNull();
+    expect(container.textContent).not.toContain("Remote stop could not be verified");
+  });
+
   it.effect.each([
     { name: "an older server", capabilities: { repositoryIdentity: false } },
     {
