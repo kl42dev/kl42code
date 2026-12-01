@@ -1,5 +1,6 @@
 import {
   skillCreationPath,
+  type SkillsFailure,
   type SkillsTargetId,
 } from "@t3tools/client-runtime/state/skillsManager";
 import {
@@ -46,19 +47,25 @@ export function SkillsCreateForm({
   const reason = useSkillsReason();
   const feedback = useSkillsFeedback("file");
   const createReasonId = useId();
+  const missingInstanceReasonId = useId();
   const pinReasonId = useId();
   const [draft, setDraft] = useState<CreateDraft | null>(null);
   const [instanceChoice, setInstanceChoice] = useState<ProviderInstanceId | null>(null);
   const [locationChoice, setLocationChoice] = useState<ActivePromptSkillScope | null>(null);
   const [pin, setPin] = useState(false);
-  const [targetChanged, setTargetChanged] = useState(false);
+  const [submitError, setSubmitError] = useState<SkillsFailure | null>(null);
   const { creatableInstances, controls, target } = snapshot;
   const instance =
     creatableInstances.find(
       ({ instanceId }) => instanceId === (instanceChoice ?? preferredInstance),
     ) ?? (instanceChoice === null ? creatableInstances[0] : undefined);
-  const scope = locationChoice ?? (instance?.locations.project.pathPrecision ? "project" : "user");
+  const instanceId = instance?.instanceId ?? instanceChoice;
+  const missingInstance = instanceChoice !== null && instance === undefined;
+  const draftProviderReasonId = missingInstance ? missingInstanceReasonId : undefined;
+  const scope = locationChoice ?? (instance?.locations.project.root ? "project" : "user");
   const location = instance?.locations[scope];
+  const create = location?.create ?? controls.createSkill;
+  const pinCapability = instance?.pinAfterCreate;
   const name = draft?.name ?? "";
   const path = skillCreationPath(location ?? null, name);
   const locationLabel = (value: ActivePromptSkillScope) =>
@@ -78,7 +85,7 @@ export function SkillsCreateForm({
     setInstanceChoice(null);
     setLocationChoice(null);
     setPin(false);
-    setTargetChanged(false);
+    setSubmitError(null);
   }
 
   return (
@@ -90,7 +97,7 @@ export function SkillsCreateForm({
         className="mt-2 space-y-2"
         onSubmit={async (event) => {
           event.preventDefault();
-          if (!draft || !instance || !location?.create.enabled) return;
+          if (!draft || !instanceId || !create.enabled) return;
           if (!isSkillName(draft.name)) {
             const input = event.currentTarget.elements.namedItem("name");
             if (input instanceof HTMLInputElement) {
@@ -102,7 +109,7 @@ export function SkillsCreateForm({
           const description = draft.description.trim();
           const result = await adapter.createSkill(
             {
-              instanceId: instance.instanceId,
+              instanceId,
               scope,
               name: draft.name,
               ...(description ? { description } : {}),
@@ -111,23 +118,35 @@ export function SkillsCreateForm({
             pin,
             draft.target,
           );
-          if (result.ok) discard();
-          else if (result.error === "target-changed") setTargetChanged(true);
-          else feedback(result);
+          if (result.ok) {
+            discard();
+          } else if (
+            result.error === "target-changed" ||
+            (missingInstance && result.error !== "cancelled")
+          ) {
+            setSubmitError(result.error);
+          } else {
+            feedback(result);
+          }
         }}
       >
         <div className="grid min-w-0 gap-2 @min-[42rem]:grid-cols-2">
           <Select
-            value={instance?.instanceId ?? null}
-            onValueChange={setInstanceChoice}
+            value={instanceId}
+            onValueChange={(value) => {
+              setInstanceChoice(value);
+              setSubmitError(null);
+            }}
             disabled={!controls.createSkill.enabled}
           >
             <SelectTrigger
               aria-label={gt("Provider instance")}
-              aria-describedby={controls.createSkill.enabled ? undefined : createReasonId}
+              aria-describedby={
+                controls.createSkill.enabled ? draftProviderReasonId : createReasonId
+              }
             >
               <SelectValue placeholder={gt("Choose a provider instance")}>
-                {instance?.label}
+                {instance?.label ?? (missingInstance ? reason("unavailable") : undefined)}
               </SelectValue>
             </SelectTrigger>
             <SelectPopup>
@@ -145,33 +164,42 @@ export function SkillsCreateForm({
               ))}
             </SelectPopup>
           </Select>
-          {instance ? (
+          {instanceId ? (
             <Select
               value={scope}
               onValueChange={setLocationChoice}
-              disabled={!instance.create.enabled}
+              disabled={!instance?.create.enabled}
             >
-              <SelectTrigger aria-label={gt("Skill location")}>
+              <SelectTrigger
+                aria-label={gt("Skill location")}
+                aria-describedby={draftProviderReasonId}
+              >
                 <SelectValue>{locationLabel(scope)}</SelectValue>
               </SelectTrigger>
               <SelectPopup>
-                {scopes.map((value) => (
-                  <SelectItem
-                    key={value}
-                    value={value}
-                    disabled={!instance.locations[value].create.enabled}
-                  >
-                    <span>
-                      {locationLabel(value)}
-                      <SkillsDisabledReason capability={instance.locations[value].create} />
-                    </span>
-                  </SelectItem>
-                ))}
+                {instance &&
+                  scopes.map((value) => (
+                    <SelectItem
+                      key={value}
+                      value={value}
+                      disabled={!instance.locations[value].create.enabled}
+                    >
+                      <span>
+                        {locationLabel(value)}
+                        <SkillsDisabledReason capability={instance.locations[value].create} />
+                      </span>
+                    </SelectItem>
+                  ))}
               </SelectPopup>
             </Select>
           ) : null}
         </div>
         <SkillsDisabledReason id={createReasonId} capability={controls.createSkill} />
+        {missingInstance ? (
+          <p id={missingInstanceReasonId} className="text-xs wrap-anywhere text-muted-foreground">
+            {gt("The draft's provider is unavailable on this target.")}
+          </p>
+        ) : null}
         <Input
           name="name"
           size="sm"
@@ -210,31 +238,33 @@ export function SkillsCreateForm({
           value={draft?.body ?? ""}
           onChange={(event) => setField("body", event.currentTarget.value)}
         />
-        {instance ? (
+        {instanceId ? (
           <>
             <label className="flex items-center gap-2 text-sm">
               <Checkbox
                 checked={pin}
-                disabled={!instance.pinAfterCreate.enabled}
-                aria-describedby={instance.pinAfterCreate.enabled ? undefined : pinReasonId}
+                disabled={!pinCapability?.enabled}
+                aria-describedby={
+                  pinCapability?.enabled === false ? pinReasonId : draftProviderReasonId
+                }
                 onCheckedChange={setPin}
               />
               {gt("Pin if the provider discovers this skill")}
             </label>
-            <SkillsDisabledReason id={pinReasonId} capability={instance.pinAfterCreate} />
+            {pinCapability ? (
+              <SkillsDisabledReason id={pinReasonId} capability={pinCapability} />
+            ) : null}
           </>
         ) : null}
-        {targetChanged ? (
+        {submitError ? (
           <p role="alert" className="text-sm">
-            {reason("target-changed")}
+            {reason(submitError, "file")}
           </p>
         ) : null}
         <div className="flex flex-wrap items-start gap-2">
-          {location || creatableInstances.length === 0 ? (
-            <SkillsAction type="submit" capability={location?.create ?? controls.createSkill}>
-              {gt("Create prompt")}
-            </SkillsAction>
-          ) : null}
+          <SkillsAction type="submit" capability={create}>
+            {gt("Create prompt")}
+          </SkillsAction>
           {draft ? (
             <Button size="sm" variant="outline" onClick={discard}>
               {gt("Discard")}

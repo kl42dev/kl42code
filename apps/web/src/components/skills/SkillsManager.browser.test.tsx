@@ -3,6 +3,7 @@ import {
   skillsManagerFixture as fixtures,
   skillsManagerFixtureResults as results,
 } from "@t3tools/client-runtime/state/skillsManager.fixture";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
 import { StrictMode } from "react";
 import { expect, it, vi } from "vite-plus/test";
@@ -270,6 +271,72 @@ it("keeps create input and sends the target captured at the first keystroke", as
   expect(body.element()).toHaveValue("Keep these instructions.");
   await expect.element(screen.getByText("The target changed. Your draft was kept.")).toBeVisible();
 });
+
+it.each([
+  [fixtures.draft.target, "target-changed", "The target changed. Your draft was kept."],
+  [
+    fixtures.creationOptions.target,
+    "no-providers",
+    "No provider instance is available for skill creation.",
+  ],
+] as const)(
+  "keeps a create draft whose provider is missing (%s)",
+  async (target, error, message) => {
+    using _focus = mockSkillsFocus();
+    const { adapter, replace } = setup("creationOptions");
+    const { context, creatableInstances } = fixtures.creationOptions;
+    const original = creatableInstances[0]!;
+    adapter.createSkill.mockResolvedValueOnce({ ok: false, error });
+    await using screen = await render(<SkillsManager context={context} />);
+    await screen.getByText("Create new prompt skill", { exact: true }).click();
+    const name = screen.getByRole("textbox", { name: "Skill name" });
+    const description = screen.getByRole("textbox", { name: "Description" });
+    const body = screen.getByRole("textbox", { name: "Skill instructions" });
+    const location = screen.getByRole("combobox", { name: "Skill location" });
+    const pin = screen.getByRole("checkbox", { name: "Pin if the provider discovers this skill" });
+    const submit = screen.getByRole("button", { name: "Create prompt" });
+    await name.fill("my-draft");
+    await description.fill("A draft description");
+    await body.fill("Keep these instructions.");
+    await pin.click();
+    await act(() =>
+      replace({
+        ...fixtures.creationOptions,
+        target,
+        creatableInstances: [
+          {
+            ...original,
+            instanceId: ProviderInstanceId.make("claude-other"),
+            driver: ProviderDriverKind.make("claudeAgent"),
+            label: "Claude Other",
+          },
+        ],
+      }),
+    );
+    expect(submit.elements()).toHaveLength(1);
+    expect(location.element()).toHaveTextContent("Project");
+    expect(pin.element()).toBeChecked();
+    expect(
+      screen.getByText("The draft's provider is unavailable on this target.").element(),
+    ).toBeVisible();
+    await submit.click();
+    expect(adapter.createSkill).toHaveBeenCalledWith(
+      {
+        instanceId: original.instanceId,
+        scope: "project",
+        name: "my-draft",
+        description: "A draft description",
+        body: "Keep these instructions.",
+      },
+      true,
+      fixtures.creationOptions.target.id,
+    );
+    await expect.element(screen.getByRole("alert").getByText(message)).toBeVisible();
+    expect(name.element()).toHaveValue("my-draft");
+    expect(description.element()).toHaveValue("A draft description");
+    expect(body.element()).toHaveValue("Keep these instructions.");
+  },
+);
 
 it("reviews model selection intents and keeps the review on a rejected target change", async () => {
   using _focus = mockSkillsFocus();
