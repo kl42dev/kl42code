@@ -140,7 +140,7 @@ function Detail({
     case "pins":
       return <SkillsPins detail={detail} adapter={adapter} snapshot={snapshot} />;
     case "connect":
-      return <SkillsConnectDetail detail={detail} adapter={adapter} snapshot={snapshot} />;
+      return <SkillsConnectDetail detail={detail} adapter={adapter} />;
     case "instructions":
       return <SkillsInstructionsDetail detail={detail} adapter={adapter} snapshot={snapshot} />;
     case "local":

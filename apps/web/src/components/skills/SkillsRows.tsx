@@ -1,5 +1,6 @@
 import { LegendList } from "@legendapp/list/react";
 import type {
+  SkillsConnectSpaceLabel,
   SkillsCopyIdentity,
   SkillsInventoryPin,
   SkillsManagerAdapter,
@@ -53,6 +54,23 @@ export function useSkillChipLabel() {
   const gt = useGT();
   return (chip: SkillsRemoteChip) =>
     chip.ref.source.scope === "private" ? gt("Personal") : chip.displayName;
+}
+
+export function useSkillSpaceLabel() {
+  const gt = useGT();
+  return (label: SkillsConnectSpaceLabel) => {
+    switch (label.kind) {
+      case "account":
+        return gt("WS Connect");
+      case "personal":
+        return gt("Personal");
+      case "legacy-team":
+      case "unresolved-team":
+        return gt("Team");
+      case "team":
+        return label.displayName;
+    }
+  };
 }
 
 export function SkillsCopyLabel({ identity }: { readonly identity: SkillsCopyIdentity }) {
@@ -128,6 +146,7 @@ function SkillsRow({
   const gt = useGT();
   const label = useSkillBadgeLabel();
   const chipLabel = useSkillChipLabel();
+  const spaceLabel = useSkillSpaceLabel();
   return (
     <div role="listitem" className="min-w-0 space-y-1.5 border-b border-border p-2.5">
       <div className="flex flex-wrap items-start gap-2">
@@ -160,16 +179,17 @@ function SkillsRow({
       {row.copyIdentity ? <SkillsCopyLabel identity={row.copyIdentity} /> : null}
       <div className="flex flex-wrap items-start gap-1.5">
         {row.badges
-          .filter(
-            (badge) =>
-              badge !== row.copyIdentity?.provenance &&
-              !row.chips.some((chip) => chip.ref.source.scope === badge),
-          )
+          .filter((badge) => badge !== row.copyIdentity?.provenance)
           .map((badge) => (
             <Badge key={badge} size="sm" variant="secondary">
               {label(badge)}
             </Badge>
           ))}
+        {row.spaceLabel ? (
+          <Badge size="sm" variant="secondary">
+            {spaceLabel(row.spaceLabel)}
+          </Badge>
+        ) : null}
         {row.connectActions.map((action) => {
           const chip = row.chips.find(
             (entry) => entry.ref.source.scope === action.ref.source.scope,

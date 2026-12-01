@@ -623,6 +623,40 @@ it("chooses a published checkout and returns to the group", async () => {
   expect(screen.getByRole("button", { name: "Inspect checkout pin" }).elements()).toHaveLength(0);
 });
 
+it("labels a Team package without revisions from its published space", async () => {
+  using _focus = mockSkillsFocus();
+  const { replace } = setup("emptyNamedTeamPackage");
+  const named = fixtures.emptyNamedTeamPackage;
+  const teamRow = named.rows[0]!;
+  await using screen = await render(<SkillsManager context={named.context} />);
+
+  const row = screen.getByRole("list", { name: "Skill results" }).getByRole("listitem");
+  expect.soft(row.getByText("QA Team", { exact: true }).elements()).toHaveLength(1);
+  expect(row.getByText("Unknown source", { exact: true }).elements()).toHaveLength(0);
+  await act(() => replace({ ...named, teams: [] }));
+  const tools = screen.getByRole("region", { name: "Package tools" });
+  expect.soft(tools.getByRole("heading", { name: "QA Team" }).elements()).toHaveLength(1);
+
+  await act(() => replace(fixtures.emptyUnresolvedTeamPackage));
+  expect.soft(row.getByText("Team", { exact: true }).elements()).toHaveLength(1);
+  expect.soft(tools.getByRole("heading", { name: "Team", exact: true }).elements()).toHaveLength(1);
+  expect(tools.element().textContent).not.toContain(named.context.connectScope);
+
+  await act(() =>
+    replace({
+      ...named,
+      teams: [],
+      detail: { kind: "connect", row: teamRow, action: null, spaceLabel: teamRow.spaceLabel! },
+    }),
+  );
+  expect(
+    screen
+      .getByRole("region", { name: "Skill details" })
+      .getByText("QA Team", { exact: true })
+      .elements(),
+  ).toHaveLength(1);
+});
+
 it("uses the chosen Connect chip, review destination and removal reference", async () => {
   using _focus = mockSkillsFocus();
   const { adapter, replace } = setup("coalesced");

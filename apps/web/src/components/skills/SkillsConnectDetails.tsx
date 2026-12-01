@@ -1,10 +1,9 @@
-import type { ConnectSkillsScopeRef } from "@t3tools/client-runtime/state/connectRegistry";
 import type {
   SkillsConnectActions,
   SkillsManagerAdapter,
-  SkillsManagerSnapshot,
   SkillsPackageTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
+import type { ConnectRegistryScope } from "@t3tools/contracts/connectRegistry";
 import { useGT } from "gt-react";
 import { useState } from "react";
 
@@ -17,22 +16,17 @@ import {
   useSkillsFeedback,
   useSkillsReason,
 } from "./SkillsFeedback";
-import { useSkillChipLabel } from "./SkillsRows";
+import { useSkillChipLabel, useSkillSpaceLabel } from "./SkillsRows";
 import type { SkillsDetailProps } from "./useSkillsManager";
 
-function useConnectScopeLabel(snapshot: SkillsManagerSnapshot) {
-  const gt = useGT();
-  return (scope: ConnectSkillsScopeRef["scope"] | null) =>
-    scope === "private"
-      ? gt("Personal")
-      : (snapshot.teams.find((team) => team.ref.scope === scope)?.displayName ?? gt("WS Connect"));
-}
-
-export function SkillsConnectDetail({ detail, adapter, snapshot }: SkillsDetailProps<"connect">) {
+export function SkillsConnectDetail({
+  detail,
+  adapter,
+}: Pick<SkillsDetailProps<"connect">, "detail" | "adapter">) {
   const gt = useGT();
   const chipLabel = useSkillChipLabel();
+  const spaceLabel = useSkillSpaceLabel();
   const publisher = useRevisionPublisherText();
-  const scopeLabel = useConnectScopeLabel(snapshot);
   const { action, row } = detail;
   const chip = row.chips.find((entry) => entry.ref.source.scope === action?.source.scope);
   const selected = detail.remoteActions?.find(
@@ -44,6 +38,11 @@ export function SkillsConnectDetail({ detail, adapter, snapshot }: SkillsDetailP
     <>
       <h3 className="font-medium wrap-anywhere">{row.name}</h3>
       {row.description ? <p className="text-sm wrap-anywhere">{row.description}</p> : null}
+      {detail.spaceLabel ? (
+        <p className="text-sm wrap-anywhere text-muted-foreground">
+          {spaceLabel(detail.spaceLabel)}
+        </p>
+      ) : null}
       {chip && action ? (
         <div className="space-y-1 text-sm wrap-anywhere text-muted-foreground">
           <p>
@@ -76,15 +75,20 @@ export function SkillsConnectDetail({ detail, adapter, snapshot }: SkillsDetailP
           </SkillsAction>
         ) : null}
         {!selected || row.chips.length > 1
-          ? detail.remoteActions?.map((entry) => (
-              <SkillsAction
-                key={entry.ref.source.scope}
-                capability={entry.open}
-                onClick={() => adapter.openDetail(row.ref, entry.ref.source)}
-              >
-                {scopeLabel(entry.ref.source.scope)}
-              </SkillsAction>
-            ))
+          ? detail.remoteActions?.map((entry) => {
+              const source = row.chips.find(
+                (chip) => chip.ref.source.scope === entry.ref.source.scope,
+              );
+              return (
+                <SkillsAction
+                  key={entry.ref.source.scope}
+                  capability={entry.open}
+                  onClick={() => adapter.openDetail(row.ref, entry.ref.source)}
+                >
+                  {source ? chipLabel(source) : gt("WS Connect")}
+                </SkillsAction>
+              );
+            })
           : null}
       </div>
     </>
@@ -154,7 +158,10 @@ export function SkillsRelayReview({
 }: SkillsDetailProps<"pull" | "publish">) {
   const gt = useGT();
   const feedback = useSkillsFeedback();
-  const label = useConnectScopeLabel(snapshot);
+  const label = (scope: ConnectRegistryScope) =>
+    scope === "private"
+      ? gt("Personal")
+      : (snapshot.teams.find((team) => team.ref.scope === scope)?.displayName ?? gt("WS Connect"));
   const { review } = detail;
   const coordinates = detail.kind === "pull" ? detail.review.ref : detail.review;
   const source =
@@ -212,14 +219,17 @@ export function SkillsConnectPackages({
   readonly target: Extract<SkillsPackageTarget, { kind: "connect" }>;
 }) {
   const gt = useGT();
-  const label = useConnectScopeLabel(snapshot);
+  const label = useSkillSpaceLabel();
   const reason = useSkillsReason();
   const publisher = useRevisionPublisherText();
   const feedback = useSkillsFeedback();
+  const { spaceLabel } = detail;
   if (target.packageId === null) {
     return (
       <>
-        {target.scope === null ? null : <h3 className="font-medium">{label(target.scope)}</h3>}
+        {spaceLabel && spaceLabel.kind !== "account" ? (
+          <h3 className="font-medium wrap-anywhere">{label(spaceLabel)}</h3>
+        ) : null}
         <SkillsDisabledReason capability={detail.tools} />
         <div inert={!detail.tools.enabled}>
           <LibrarySettings scope={target.scope} enabled={detail.tools.enabled} />
@@ -230,7 +240,8 @@ export function SkillsConnectPackages({
   return (
     <>
       <h3 className="font-medium wrap-anywhere">
-        {label(target.scope)} · {target.packageId}
+        {spaceLabel ? `${label(spaceLabel)} · ` : null}
+        {target.packageId}
       </h3>
       {detail.error ? (
         <p role="alert" className="wrap-anywhere">
