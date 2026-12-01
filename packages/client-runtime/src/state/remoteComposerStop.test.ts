@@ -39,6 +39,7 @@ import {
 } from "../connection/model.ts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import type { ComposerStopDispatchOutcome } from "../operations/commands.ts";
 import type { StopFacts } from "../remoteComposerStop.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -50,6 +51,11 @@ const thread = { environmentId: EnvironmentId.make("here"), threadId: ThreadId.m
 const work = { remoteOnly: true, hasWork: true, runId: null };
 const socket = { generation: 1 };
 const guardedRpc = ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop;
+const localRun = { remoteOnly: false, hasWork: true, runId: RunId.make("local-run") };
+const idleWork = { remoteOnly: false, hasWork: false, runId: null };
+const secondSocket = { generation: 2 };
+const ordinaryFailure = { _tag: "Failure" } as const;
+type LegacyReply = void | typeof ordinaryFailure;
 
 const bindController = Effect.fn("TestComposerStop.bindController")(function* (
   access: "ordinary" | "trusted-operator" | "expired" | "viewer",
@@ -399,9 +405,10 @@ function setup(
   input: {
     facts?: Partial<StopFacts<typeof socket>>;
     options?: Parameters<typeof createComposerStopStore>[1];
+    skipSubscribe?: boolean;
     commandId?: () => Promise<CommandId>;
-    guarded?: (id: CommandId) => Promise<"accepted" | "unsupported" | "unverified">;
-    legacy?: (signal?: AbortSignal) => Promise<void>;
+    guarded?: (id: CommandId) => Promise<ComposerStopDispatchOutcome>;
+    legacy?: (signal?: AbortSignal) => Promise<LegacyReply>;
   } = {},
 ) {
   let facts: StopFacts<typeof socket> = {
@@ -425,7 +432,7 @@ function setup(
     connection: typeof socket;
     signal: AbortSignal;
     emit: (frame: RemoteComposerStopFeedbackV1) => boolean;
-    end: () => void;
+    end: () => Promise<void>;
     fail: (cause: unknown) => void;
   }[] = [];
   const model = createComposerStopStore(
@@ -470,22 +477,26 @@ function setup(
             if (ended) result.resolve();
             return ended;
           },
-          end: result.resolve,
+          end: () => {
+            result.resolve();
+            return result.promise;
+          },
           fail: result.reject,
         });
         return result.promise;
       },
     },
   );
-  const unmount = model.subscribe(() => {});
+  const unmount = input.skipSubscribe ? () => {} : model.subscribe(() => {});
   return {
     ...model,
     reads,
     mutations,
     unmount,
     activeTimers: () => timers.size,
-    advance: (ms: number) => {
+    advance: (ms: number, fire = true) => {
       clock += ms;
+      if (!fire) return;
       for (const timer of timers) {
         if (timer.at > clock) continue;
         timers.delete(timer);
@@ -521,12 +532,14 @@ it("keeps the first guarded press and reader while Stop is pending", async () =>
 
   expect(await view.press()).toEqual({ kind: "ignored", reason: "in_flight" });
   expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
-  view.advance(9_999);
+  view.advance(20_000);
+  expect(view.getSnapshot().phase).toBe("pending");
   reply.resolve("accepted");
   await background;
 
   const firstReader = view.reads[0]!;
   firstReader.emit(decode(wire.pending));
+  view.advance(4_999);
   const pending = view.getSnapshot();
   expect(await view.press()).toEqual({ kind: "ignored", reason: "in_flight" });
   expect(allocate).toHaveBeenCalledOnce();
@@ -546,13 +559,42 @@ it("keeps the first guarded press and reader while Stop is pending", async () =>
   view.unmount();
 });
 
+it("offers guarded Stop before subscribing but rejects a press as unbound", async () => {
+  const view = setup({ skipSubscribe: true });
+  expect(view.getSnapshot()).toEqual(presentation.cleared);
+  expect(await view.press()).toEqual({ kind: "ignored", reason: "unbound" });
+  expect(view.mutations).toEqual([]);
+  expect(view.activeTimers()).toBe(0);
+});
+
+it("hands Stop back to the shell when local work starts or all work ends during a guarded read", async () => {
+  const view = setup();
+  await view.press();
+  view.update({ work: localRun });
+  expect(view.getSnapshot()).toMatchObject({
+    action: { kind: "ordinary" },
+    handlesPress: false,
+    phase: "pending",
+  });
+  view.update({ work: idleWork });
+  expect(view.getSnapshot()).toMatchObject({
+    action: { kind: "none", reason: "no_work" },
+    handlesPress: false,
+    phase: "pending",
+  });
+  expect(view.reads[0]!.signal.aborted).toBe(false);
+  view.unmount();
+});
+
 it.each([
   ["the socket closes", { connection: null }],
   ["permission is lost", { canOperate: false }],
+  ["the advertised capability is lost", { guarded: false }],
+  ["a live local run starts", { work: localRun }],
 ] as const)(
   "reports a previously available Stop as unavailable when %s",
   async (_reason, facts) => {
-    const view = setup();
+    const view = setup({ options: { client: "mobile", access: "direct" } });
     const rendered = view.getSnapshot();
     expect(rendered.handlesPress).toBe(true);
     view.update(facts, false);
@@ -560,6 +602,7 @@ it.each([
     expect(await view.press()).toEqual({ kind: "ignored", reason: "unavailable" });
     expect(view.mutations).toEqual([]);
     expect(view.reads).toEqual([]);
+    expect(view.activeTimers()).toBe(0);
     expect(view.getSnapshot()).toBe(rendered);
     view.unmount();
   },
@@ -583,7 +626,7 @@ it.each(["dismiss", "deadline"] as const)(
     expect(view.getSnapshot().feedback?.entries[0]?.destinationLabel).toBe("Remote environment");
 
     if (end === "dismiss") view.dismiss();
-    else view.advance(10_000);
+    else view.advance(25_000);
     const second = view.press();
     expect(view.getSnapshot()).toMatchObject({ phase: "pending", feedback: { entries: [] } });
     expect(old.signal.aborted).toBe(true);
@@ -603,42 +646,57 @@ it.each(["dismiss", "deadline"] as const)(
   },
 );
 
-it.each(["dismiss", "deadline"] as const)(
-  "ignores a superseded guarded dispatch reply after %s",
-  async (end) => {
-    const entered = Promise.withResolvers<void>();
-    const firstReply = Promise.withResolvers<"accepted">();
-    const view = setup({
-      guarded: (id) => {
-        if (id !== "guarded-press") return Promise.resolve("accepted");
+it.each([
+  ["dismiss", "accepted"],
+  ["deadline", "accepted"],
+  ["dismiss", "unsupported"],
+  ["dismiss", "unverified"],
+  ["dismiss", "throws"],
+] as const)("ignores a superseded guarded dispatch reply after %s (%s)", async (end, outcome) => {
+  const entered = Promise.withResolvers<void>();
+  const secondEntered = Promise.withResolvers<void>();
+  const firstReply = Promise.withResolvers<ComposerStopDispatchOutcome>();
+  const secondReply = Promise.withResolvers<"accepted">();
+  const view = setup({
+    guarded: (id) => {
+      if (id === "guarded-press") {
         entered.resolve();
         return firstReply.promise;
-      },
-    });
-    const first = view.press();
-    await entered.promise;
-    if (end === "dismiss") view.dismiss();
-    else {
-      view.advance(9_999);
-      expect(view.getSnapshot().phase).toBe("pending");
-      expect(await view.press()).toEqual({ kind: "ignored", reason: "in_flight" });
-      view.advance(1);
-      expect(view.getSnapshot()).toMatchObject({ phase: "settled", handlesPress: true });
-      await expect(first).resolves.toEqual({ kind: "timed_out" });
-      expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
-    }
-    await view.press();
-    view.reads[0]!.emit(decode({ ...wire.removed, commandId: "press-2" }));
-    const confirmed = view.getSnapshot();
-    expect(confirmed.feedback?.headline).toBe("confirmed");
-    firstReply.resolve("accepted");
-    await firstReply.promise;
-    await first;
-    expect(view.reads.map((read) => read.id)).toEqual(["press-2"]);
-    expect(view.getSnapshot()).toBe(confirmed);
-    view.unmount();
-  },
-);
+      }
+      secondEntered.resolve();
+      return secondReply.promise;
+    },
+  });
+  const first = view.press();
+  await entered.promise;
+  if (end === "dismiss") view.dismiss();
+  else {
+    view.advance(24_999);
+    expect(view.getSnapshot().phase).toBe("pending");
+    expect(await view.press()).toEqual({ kind: "ignored", reason: "in_flight" });
+    view.advance(1);
+    expect(view.getSnapshot()).toMatchObject({ phase: "settled", handlesPress: true });
+    await expect(first).resolves.toEqual({ kind: "timed_out" });
+    expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
+  }
+  const second = view.press();
+  await secondEntered.promise;
+  const pending = view.getSnapshot();
+  expect(pending).toMatchObject({ phase: "pending", notice: null, handlesPress: true });
+  if (outcome === "throws") firstReply.reject(new Error("Late dispatch rejection"));
+  else firstReply.resolve(outcome);
+  await firstReply.promise.catch(() => undefined);
+  await first;
+  expect(view.getSnapshot()).toBe(pending);
+  expect(view.activeTimers()).toBe(1);
+  expect(view.reads).toEqual([]);
+  secondReply.resolve("accepted");
+  await second;
+  expect(view.reads.map((read) => read.id)).toEqual(["press-2"]);
+  view.reads[0]!.emit(decode({ ...wire.removed, commandId: "press-2" }));
+  expect(view.getSnapshot().feedback?.headline).toBe("confirmed");
+  view.unmount();
+});
 
 it("strips destination data on disconnect and rereads the same command on reconnect", async () => {
   const view = setup();
@@ -697,6 +755,30 @@ it("does not reopen feedback after the seven-day horizon", async () => {
   view.advance(7 * 24 * 60 * 60_000);
   view.update({ connection: { generation: 2 } });
   expect(view.reads).toHaveLength(1);
+  view.unmount();
+});
+
+it("settles an accepted reply past the replay horizon before the timer callback fires", async () => {
+  const entered = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<"accepted">();
+  const view = setup({
+    guarded: () => {
+      entered.resolve();
+      return reply.promise;
+    },
+  });
+  const press = view.press();
+  await entered.promise;
+  view.advance(7 * 24 * 60 * 60_000, false);
+  reply.resolve("accepted");
+  await press;
+  expect(view.reads).toEqual([]);
+  expect(view.activeTimers()).toBe(0);
+  expect(view.getSnapshot()).toMatchObject({
+    phase: "settled",
+    feedback: { headline: "unverified", entries: [] },
+    canDismiss: true,
+  });
   view.unmount();
 });
 
@@ -785,55 +867,52 @@ it.each(["dismiss", "unmount"] as const)(
   },
 );
 
-it.each(["work changes", "dismissed", "an ordinary Stop is pressed"] as const)(
-  "offers ordinary Stop after local_work until %s",
-  async (reset) => {
-    const view = setup();
-    await view.press();
-    view.reads[0]!.emit(decode(wire.local_work));
-    view.update({ work });
-    expect(view.getSnapshot()).toMatchObject({
-      action: { kind: "ordinary", enabled: true },
-      handlesPress: true,
-      notice: "local_work",
-    });
-    expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
+it.each([
+  ["local_work", "work changes"],
+  ["local_work", "dismissed"],
+  ["local_work", "the follow-up succeeds"],
+  ["unsupported", "work changes"],
+  ["unsupported", "dismissed"],
+  ["unsupported", "the follow-up succeeds"],
+] as const)("offers ordinary Stop after %s until %s", async (refusal, reset) => {
+  const view = setup({ guarded: async () => (refusal === "unsupported" ? refusal : "accepted") });
+  await view.press();
+  if (refusal === "local_work") view.reads[0]!.emit(decode(wire.local_work));
+  view.update({ work });
+  expect(view.getSnapshot()).toMatchObject({
+    action: { kind: "ordinary", enabled: true },
+    handlesPress: true,
+    notice: refusal,
+  });
+  expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
 
-    if (reset === "work changes") view.update({ work: { ...work } });
-    else if (reset === "dismissed") view.dismiss();
-    else {
-      await view.press();
-      expect(view.mutations[1]).toEqual({ kind: "legacy", runId: undefined });
-      expect(view.getSnapshot()).toMatchObject({
-        phase: "cleared",
-        feedback: null,
-        notice: null,
-        canDismiss: false,
-        action: { kind: "guarded_remote" },
-      });
-      await view.press();
-      expect(view.mutations[2]).toEqual({ kind: "guarded", id: "press-2" });
-      view.dismiss();
-    }
-    expect(view.getSnapshot()).toMatchObject({
-      action: { kind: "guarded_remote", enabled: true },
-      handlesPress: true,
-      notice: null,
-    });
-    if (reset === "dismissed") {
-      expect(view.getSnapshot().feedback).toBeNull();
-      await view.press();
-      expect(view.mutations[1]).toEqual({ kind: "guarded", id: "press-2" });
+  if (reset === "work changes") view.update({ work: { ...work } });
+  else if (reset === "dismissed") view.dismiss();
+  else {
+    await view.press();
+    expect(view.mutations[1]).toEqual({ kind: "legacy", runId: undefined });
+  }
+  expect(view.getSnapshot()).toMatchObject({
+    action: { kind: "guarded_remote", enabled: true },
+    handlesPress: true,
+    phase: "cleared",
+    feedback: null,
+    notice: null,
+    canDismiss: false,
+  });
+  if (reset === "dismissed") {
+    await view.press();
+    expect(view.mutations[1]).toEqual({ kind: "guarded", id: "press-2" });
+    if (refusal === "local_work")
       view.reads[1]!.emit(decode({ ...wire.local_work, commandId: "press-2" }));
-      expect(view.getSnapshot()).toMatchObject({
-        phase: "settled",
-        handlesPress: true,
-        notice: "local_work",
-      });
-    }
-    view.unmount();
-  },
-);
+    expect(view.getSnapshot()).toMatchObject({
+      phase: "settled",
+      handlesPress: true,
+      notice: refusal,
+    });
+  }
+  view.unmount();
+});
 
 it("keeps the guarded hint if local_work arrives for an older work slice", async () => {
   const view = setup();
@@ -852,8 +931,6 @@ it("keeps the guarded hint if local_work arrives for an older work slice", async
 it("keeps the guarded hint when reconnect replays historical local_work", async () => {
   const view = setup();
   await view.press();
-  view.reads[0]!.emit(decode(wire.local_work));
-  expect(view.getSnapshot().action.kind).toBe("ordinary");
   view.update({ connection: null });
   view.advance(60 * 60_000);
   view.update({ connection: { generation: 2 }, work });
@@ -869,8 +946,16 @@ it("keeps the guarded hint when reconnect replays historical local_work", async 
   view.unmount();
 });
 
-it("offers legacy Stop on a later press when guarded dispatch is unsupported", async () => {
-  const view = setup({ guarded: async () => "unsupported" });
+it("starts a guarded press when capability recovers before the snapshot is published", async () => {
+  const entered = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<"accepted">();
+  const view = setup({
+    guarded: (id) => {
+      if (id === "guarded-press") return Promise.resolve("unsupported");
+      entered.resolve();
+      return reply.promise;
+    },
+  });
   await view.press();
   expect(view.getSnapshot()).toMatchObject({
     action: { kind: "ordinary" },
@@ -883,16 +968,22 @@ it("offers legacy Stop on a later press when guarded dispatch is unsupported", a
   expect(view.reads).toEqual([]);
   view.update({ guarded: false });
   expect(view.getSnapshot().handlesPress).toBe(false);
-  view.update({ guarded: true });
-  expect(view.getSnapshot().handlesPress).toBe(true);
-  await view.press();
-  expect(view.mutations[1]).toEqual({ kind: "legacy", runId: undefined });
+  view.update({ guarded: true }, false);
+  const press = view.press();
   expect(view.getSnapshot()).toMatchObject({
-    handlesPress: false,
-    feedback: null,
+    action: { kind: "guarded_remote" },
+    handlesPress: true,
     notice: null,
-    canDismiss: false,
+    phase: "pending",
   });
+  await entered.promise;
+  expect(await view.press()).toEqual({ kind: "ignored", reason: "in_flight" });
+  expect(view.mutations).toEqual([
+    { kind: "guarded", id: "guarded-press" },
+    { kind: "guarded", id: "press-2" },
+  ]);
+  reply.resolve("accepted");
+  await press;
   view.unmount();
 });
 
@@ -905,10 +996,11 @@ it.each(["web", "mobile"] as const)(
     });
     await view.press();
     expect(view.getSnapshot()).toMatchObject({ handlesPress: true, notice: "unsupported" });
-    view.update({ work: { remoteOnly: false, hasWork: true, runId: RunId.make("local-run") } });
+    view.update({ work: localRun });
     expect(view.getSnapshot()).toMatchObject({
       action: { kind: client === "web" ? "ordinary" : "interrupt_run" },
       handlesPress: false,
+      feedback: null,
       notice: null,
     });
     expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
@@ -920,15 +1012,17 @@ it.each([
   ["local_work", "settles"],
   ["unsupported", "settles"],
   ["local_work", "rejects"],
+  ["unsupported", "rejects"],
+  ["unsupported", "returns a failure"],
   ["local_work", "changes socket"],
   ["unsupported", "unsubscribes"],
   ["local_work", "times out and retries"],
   ["unsupported", "times out and retries"],
 ] as const)("holds the ordinary follow-up for %s until it %s", async (refusal, until) => {
-  const reply = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<LegacyReply>();
   const retry = Promise.withResolvers<void>();
   const legacy = vi
-    .fn<(signal?: AbortSignal) => Promise<void>>()
+    .fn<(signal?: AbortSignal) => Promise<LegacyReply>>()
     .mockReturnValueOnce(reply.promise)
     .mockReturnValue(retry.promise);
   const view = setup({
@@ -938,15 +1032,10 @@ it.each([
   await view.press();
   if (refusal === "local_work") view.reads[0]!.emit(decode(wire.local_work));
   expect(view.getSnapshot().notice).toBe(refusal);
+  const refused = view.getSnapshot();
 
   const ordinary = view.press();
-  expect(view.getSnapshot()).toMatchObject({
-    handlesPress: true,
-    phase: "pending",
-    feedback: null,
-    notice: null,
-    canDismiss: false,
-  });
+  const whileFollowing = view.getSnapshot();
   expect(await view.press()).toEqual({ kind: "ignored", reason: "in_flight" });
   expect(view.mutations).toEqual([
     { kind: "guarded", id: "guarded-press" },
@@ -957,27 +1046,23 @@ it.each([
     if (until === "changes socket") view.update({ connection: { generation: 2 } });
     else view.unmount();
     expect(view.getSnapshot().phase).toBe("cleared");
+    expect(legacy.mock.calls[0]?.[0]?.aborted).toBe(true);
   }
 
   if (until === "rejects") {
     const rejected = expect(ordinary).rejects.toThrow("Stop was rejected");
     reply.reject(new Error("Stop was rejected"));
     await rejected;
-    expect(view.getSnapshot()).toMatchObject({
-      action: { kind: "guarded_remote", enabled: true },
-      handlesPress: true,
-    });
+    expect(view.getSnapshot()).toEqual(refused);
+  } else if (until === "returns a failure") {
+    reply.resolve(ordinaryFailure);
+    await expect(ordinary).resolves.toEqual({ kind: "legacy", result: ordinaryFailure });
+    expect(view.getSnapshot()).toEqual(refused);
   } else if (until === "times out and retries") {
     view.advance(9_999);
     expect(view.getSnapshot().phase).toBe("pending");
     view.advance(1);
-    expect(view.getSnapshot()).toMatchObject({
-      action: { kind: "ordinary", enabled: true },
-      handlesPress: true,
-      phase: "cleared",
-      feedback: null,
-      notice: null,
-    });
+    expect(view.getSnapshot()).toEqual(refused);
     await expect(ordinary).resolves.toEqual({ kind: "timed_out" });
     expect(legacy.mock.calls[0]?.[0]?.aborted).toBe(true);
     expect(legacy).toHaveBeenCalledOnce();
@@ -999,48 +1084,367 @@ it.each([
     reply.resolve();
     await expect(ordinary).resolves.toEqual({ kind: "legacy", result: undefined });
   }
-  expect(view.getSnapshot().phase).toBe("cleared");
+  expect(view.getSnapshot().phase).toBe(
+    until === "rejects" || until === "returns a failure" ? "settled" : "cleared",
+  );
+  expect(whileFollowing).toEqual({ ...refused, phase: "pending" });
   expect(view.activeTimers()).toBe(0);
   view.unmount();
 });
 
 it.each([
-  ["gate off", { guarded: false }, { client: "web", access: "direct" }, "ordinary", undefined],
+  ["operate authority is lost", { canOperate: false }, "none", false],
+  ["the capability is lost", { guarded: false }, "ordinary", false],
+  ["the projection disappears", { work: null }, "none", false],
+  ["work ends", { work: idleWork }, "none", false],
+  ["a live local run starts", { work: localRun }, "ordinary", false],
+  ["another remote-only slice starts", { work: { ...work } }, "guarded_remote", true],
+] as const)(
+  "discards the refusal and aborts its follow-up when %s",
+  async (_name, facts, kind, owned) => {
+    const reply = Promise.withResolvers<void>();
+    const legacy = vi.fn<(signal?: AbortSignal) => Promise<void>>(() => reply.promise);
+    const view = setup({ legacy });
+    await view.press();
+    view.reads[0]!.emit(decode(wire.local_work));
+    const press = view.press();
+    expect(view.getSnapshot().phase).toBe("pending");
+    view.update(facts);
+    expect(view.getSnapshot()).toMatchObject({
+      action: { kind },
+      handlesPress: owned,
+      phase: "cleared",
+      notice: null,
+      feedback: null,
+      canDismiss: false,
+    });
+    expect(view.activeTimers()).toBe(0);
+    expect(legacy.mock.calls[0]?.[0]?.aborted).toBe(true);
+    if (!owned) expect(await view.press()).toEqual({ kind: "ignored", reason: "unavailable" });
+    reply.resolve();
+    await press;
+    expect(view.getSnapshot().phase).toBe("cleared");
+    view.unmount();
+  },
+);
+
+it.each(["canOperate", "guarded"] as const)(
+  "does not revive a timed-out refusal when %s recovers",
+  async (field) => {
+    const reply = Promise.withResolvers<void>();
+    const view = setup({ legacy: () => reply.promise });
+    await view.press();
+    view.reads[0]!.emit(decode(wire.local_work));
+    const press = view.press();
+    view.advance(10_000);
+    await expect(press).resolves.toEqual({ kind: "timed_out" });
+    view.update({ [field]: false });
+    expect(view.getSnapshot().handlesPress).toBe(false);
+    view.update({ [field]: true });
+    expect(view.getSnapshot()).toEqual(presentation.cleared);
+    await view.press();
+    expect(view.mutations.at(-1)).toEqual({ kind: "guarded", id: "press-2" });
+    reply.resolve();
+    view.unmount();
+  },
+);
+
+it("accepts a new ordinary follow-up in the abort listener of a timed-out one", async () => {
+  const held = Promise.withResolvers<void>();
+  const retried = Promise.withResolvers<ReturnType<ReturnType<typeof setup>["press"]>>();
+  const legacy = vi.fn<(signal?: AbortSignal) => Promise<void>>();
+  const view = setup({ legacy });
+  legacy
+    .mockImplementationOnce((signal) => {
+      signal?.addEventListener("abort", () => retried.resolve(view.press()), { once: true });
+      return held.promise;
+    })
+    .mockResolvedValueOnce(undefined);
+  await view.press();
+  view.reads[0]!.emit(decode(wire.local_work));
+  const first = view.press();
+  view.advance(10_000);
+  await expect(first).resolves.toEqual({ kind: "timed_out" });
+  await expect(retried.promise).resolves.toEqual({ kind: "legacy", result: undefined });
+  expect(legacy).toHaveBeenCalledTimes(2);
+  expect(view.getSnapshot()).toEqual(presentation.cleared);
+  held.resolve();
+  view.unmount();
+});
+
+it.each([
+  ["remote-only work", {}, { client: "web", access: "direct" }, "guarded_remote"],
+  ["gate off", { guarded: false }, { client: "web", access: "direct" }, "ordinary"],
   [
     "older server",
     { guarded: false, threadStop: false },
     { client: "web", access: "direct" },
     "ordinary",
-    undefined,
   ],
   [
     "visible local work",
     { work: { ...work, remoteOnly: false } },
     { client: "web", access: "direct" },
     "ordinary",
-    undefined,
   ],
   [
     "known mobile run",
     { work: { ...work, runId: RunId.make("live") } },
     { client: "mobile", access: "direct" },
     "interrupt_run",
-    "live",
   ],
-  ["viewer", { canOperate: false }, { client: "web", access: "direct" }, "none", undefined],
-  ["linked view", {}, { client: "mobile", access: "linked" }, "none", undefined],
-  ["guest view", {}, { client: "web", access: "guest" }, "none", undefined],
-  ["disconnected", { connection: null }, { client: "web", access: "direct" }, "none", undefined],
-  ["idle", { work: null }, { client: "web", access: "direct" }, "none", undefined],
+  ["viewer", { canOperate: false }, { client: "web", access: "direct" }, "none"],
+  ["linked view", {}, { client: "mobile", access: "linked" }, "none"],
+  ["guest view", {}, { client: "web", access: "guest" }, "none"],
+  ["disconnected", { connection: null }, { client: "web", access: "direct" }, "none"],
+  ["no projection", { work: null }, { client: "web", access: "direct" }, "none"],
+  ["no work", { work: idleWork }, { client: "web", access: "direct" }, "none"],
 ] as const)(
-  "publishes and executes the same action for %s",
-  async (_name, facts, options, kind, runId) => {
+  "publishes the action and model ownership for %s",
+  async (_name, facts, options, kind) => {
     const view = setup({ facts, options });
-    expect(view.getSnapshot()).toMatchObject({ action: { kind }, handlesPress: false });
-    await view.press();
-    expect(view.mutations).toEqual(kind === "none" ? [] : [{ kind: "legacy", runId }]);
-    expect(view.reads).toEqual([]);
+    const owned = kind === "guarded_remote";
+    expect(view.getSnapshot()).toMatchObject({ action: { kind }, handlesPress: owned });
+    if (!owned) {
+      expect(await view.press()).toEqual({ kind: "ignored", reason: "unavailable" });
+      expect(view.mutations).toEqual([]);
+      expect(view.reads).toEqual([]);
+      expect(view.activeTimers()).toBe(0);
+    }
     view.unmount();
+  },
+);
+
+const ready = presentation.cleared;
+const awaitingGuard = presentation.optimistic_pending;
+const refusedLocal = presentation.local_work;
+const following = presentation.local_work_follow_up_pending;
+const guardedUnknown = {
+  ...ready,
+  phase: "settled",
+  feedback: { headline: "unverified", entries: [] },
+  canDismiss: true,
+};
+const forShell = { ...ready, action: refusedLocal.action, handlesPress: false };
+const disconnectedIdle = {
+  ...ready,
+  action: presentation.disconnected.action,
+  handlesPress: false,
+};
+const guardedWithoutCapability = {
+  ...guardedUnknown,
+  action: forShell.action,
+  handlesPress: false,
+};
+const guardedWithoutAuthority = {
+  ...guardedUnknown,
+  action: presentation.permission_denied.action,
+  handlesPress: false,
+};
+const awaitingWithLocalWork = { ...awaitingGuard, action: forShell.action, handlesPress: false };
+const awaitingWithNoWork = {
+  ...awaitingGuard,
+  action: presentation.no_work.action,
+  handlesPress: false,
+};
+const guardedAfterBound = { ...awaitingGuard, phase: "settled" };
+const origins = ["idle", "dispatching", "reading", "refused", "follow-up"] as const;
+
+const transitions = [
+  // Idle, dispatching, reading, refused, follow-up.
+  ["press", awaitingGuard, awaitingGuard, awaitingGuard, following, following],
+  ["dismiss", ready, ready, ready, ready, ready],
+  ["accepted reply", ready, awaitingGuard, awaitingGuard, refusedLocal, following],
+  ["uncertain reply", ready, guardedUnknown, awaitingGuard, refusedLocal, following],
+  ["unverified reply", ready, guardedUnknown, awaitingGuard, refusedLocal, following],
+  [
+    "unsupported reply",
+    ready,
+    presentation.unsupported_dispatch,
+    awaitingGuard,
+    refusedLocal,
+    following,
+  ],
+  ["frame", ready, awaitingGuard, presentation.pending, refusedLocal, following],
+  ["settled frame", ready, awaitingGuard, presentation.removed, refusedLocal, following],
+  ["refusal frame", ready, awaitingGuard, refusedLocal, refusedLocal, following],
+  ["stream end", ready, awaitingGuard, guardedUnknown, refusedLocal, following],
+  ["bound", ready, guardedAfterBound, guardedAfterBound, refusedLocal, refusedLocal],
+  ["connection change", ready, guardedUnknown, guardedUnknown, ready, ready],
+  [
+    "disconnect",
+    disconnectedIdle,
+    presentation.disconnected,
+    presentation.disconnected,
+    disconnectedIdle,
+    disconnectedIdle,
+  ],
+  [
+    "capability loss",
+    forShell,
+    guardedWithoutCapability,
+    guardedWithoutCapability,
+    forShell,
+    forShell,
+  ],
+  [
+    "authority loss",
+    presentation.permission_denied,
+    guardedWithoutAuthority,
+    guardedWithoutAuthority,
+    presentation.permission_denied,
+    presentation.permission_denied,
+  ],
+  ["new remote slice", ready, awaitingGuard, awaitingGuard, ready, ready],
+  ["local work starts", forShell, awaitingWithLocalWork, awaitingWithLocalWork, forShell, forShell],
+  [
+    "all work ends",
+    presentation.no_work,
+    awaitingWithNoWork,
+    awaitingWithNoWork,
+    presentation.no_work,
+    presentation.no_work,
+  ],
+  [
+    "projection disappears",
+    presentation.no_work,
+    presentation.no_work,
+    presentation.no_work,
+    presentation.no_work,
+    presentation.no_work,
+  ],
+  ["follow-up succeeds", ready, awaitingGuard, awaitingGuard, refusedLocal, ready],
+  ["follow-up fails", ready, awaitingGuard, awaitingGuard, refusedLocal, refusedLocal],
+  ["last unsubscribe", ready, ready, ready, ready, ready],
+] as const;
+
+it.each(transitions)(
+  "publishes the next snapshot after %s from every state",
+  async (event, ...expected) => {
+    for (const [index, origin] of origins.entries()) {
+      const retiredReply = Promise.withResolvers<ComposerStopDispatchOutcome>();
+      const activeReply = Promise.withResolvers<ComposerStopDispatchOutcome>();
+      const retiredEntered = Promise.withResolvers<void>();
+      const activeEntered = Promise.withResolvers<void>();
+      const followUpReply = Promise.withResolvers<LegacyReply>();
+      const delays = new Map([
+        ["guarded-press", { reply: retiredReply, entered: retiredEntered }],
+        ...(origin === "dispatching"
+          ? ([["press-3", { reply: activeReply, entered: activeEntered }]] as const)
+          : []),
+      ]);
+      const view = setup({
+        guarded: (id) => {
+          const delay = delays.get(id);
+          delay?.entered.resolve();
+          return delay?.reply.promise ?? Promise.resolve("accepted");
+        },
+        legacy: () => followUpReply.promise,
+      });
+      const retiredPress = view.press();
+      await retiredEntered.promise;
+      view.dismiss();
+      await view.press();
+      const retiredReader = view.reads[0]!;
+      view.dismiss();
+
+      const activePress = origin === "dispatching" ? view.press() : undefined;
+      if (activePress) await activeEntered.promise;
+      else if (origin !== "idle") {
+        await view.press();
+        if (origin === "refused" || origin === "follow-up")
+          view.reads[1]!.emit(decode({ ...wire.local_work, commandId: "press-3" }));
+      }
+      const followUp = origin === "follow-up" ? view.press() : undefined;
+      const reader = origin === "reading" ? view.reads[1]! : retiredReader;
+      const emit = (frame: (typeof wire)[keyof typeof wire]) =>
+        reader.emit(decode({ ...frame, commandId: reader.id }));
+      const reply = async (result: ComposerStopDispatchOutcome) => {
+        (activePress ? activeReply : retiredReply).resolve(result);
+        await (activePress ?? retiredPress);
+      };
+
+      try {
+        switch (event) {
+          case "press":
+            void view.press();
+            break;
+          case "dismiss":
+            view.dismiss();
+            break;
+          case "accepted reply":
+            await reply("accepted");
+            break;
+          case "uncertain reply":
+            await reply("uncertain");
+            break;
+          case "unverified reply":
+            await reply("unverified");
+            break;
+          case "unsupported reply":
+            await reply("unsupported");
+            break;
+          case "frame":
+            emit(wire.pending);
+            break;
+          case "settled frame":
+            emit(wire.removed);
+            break;
+          case "refusal frame":
+            emit(wire.local_work);
+            break;
+          case "stream end":
+            await reader.end();
+            break;
+          case "bound":
+            view.advance(25_000);
+            break;
+          case "connection change":
+            view.update({ connection: secondSocket });
+            break;
+          case "disconnect":
+            view.update({ connection: null });
+            break;
+          case "capability loss":
+            view.update({ guarded: false });
+            break;
+          case "authority loss":
+            view.update({ canOperate: false });
+            break;
+          case "new remote slice":
+            view.update({ work: { ...work } });
+            break;
+          case "local work starts":
+            view.update({ work: localRun });
+            break;
+          case "all work ends":
+            view.update({ work: idleWork });
+            break;
+          case "projection disappears":
+            view.update({ work: null });
+            break;
+          case "follow-up succeeds":
+            followUpReply.resolve();
+            await followUp;
+            break;
+          case "follow-up fails":
+            followUpReply.resolve(ordinaryFailure);
+            await followUp;
+            break;
+          case "last unsubscribe":
+            view.unmount();
+            break;
+        }
+        const next = expected[index]!;
+        expect(view.getSnapshot(), origin).toEqual(next);
+        expect(view.activeTimers(), origin).toBe(next.phase === "pending" ? 1 : 0);
+      } finally {
+        view.unmount();
+        retiredReply.resolve("accepted");
+        activeReply.resolve("accepted");
+        followUpReply.resolve();
+      }
+    }
   },
 );
 
@@ -1053,6 +1457,23 @@ it("pins the complete composer presentation fixture", async () => {
       const value = view.getSnapshot();
       view.unmount();
       return [name, value] as const;
+    }),
+  );
+  const followUps = await Promise.all(
+    (["local_work", "unsupported"] as const).map(async (reason) => {
+      const reply = Promise.withResolvers<void>();
+      const view = setup({
+        guarded: async () => (reason === "unsupported" ? reason : "accepted"),
+        legacy: () => reply.promise,
+      });
+      await view.press();
+      if (reason === "local_work") view.reads[0]!.emit(decode(wire.local_work));
+      const sent = view.press();
+      const value = view.getSnapshot();
+      reply.resolve();
+      await sent;
+      view.unmount();
+      return [reason + "_follow_up_pending", value] as const;
     }),
   );
   const pending = setup();
@@ -1077,6 +1498,7 @@ it("pins the complete composer presentation fixture", async () => {
   });
   const actual = {
     ...Object.fromEntries(frames),
+    ...Object.fromEntries(followUps),
     optimistic_pending: optimisticPending,
     disconnected,
     cleared,

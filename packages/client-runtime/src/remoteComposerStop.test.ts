@@ -252,8 +252,6 @@ it("offers no Stop once the queue is held, and keeps held mixed work out of guar
         threadStop: true,
       },
       { client: "mobile", access: "direct" },
-      null,
-      false,
     );
   expect(action(localQueue).kind).toBe("ordinary");
   expect(action({ ...localQueue, runs: heldRuns })).toEqual({

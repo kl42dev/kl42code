@@ -238,8 +238,7 @@ function selectComposerStopCommand(input: {
 export function presentComposerStopAction<C>(
   facts: StopFacts<C>,
   options: RouteOptions,
-  localWork: ComposerStopWork | null,
-  unsupported: boolean,
+  refused = false,
 ): ComposerStopAction {
   const disabled = (reason: StopUnavailable): ComposerStopAction => ({
     kind: "none",
@@ -253,8 +252,8 @@ export function presentComposerStopAction<C>(
   if (!facts.work?.hasWork) return disabled("no_work");
   const command = selectComposerStopCommand({
     runId: options.client === "mobile" ? facts.work.runId : null,
-    remoteComposerStopReadV1: facts.guarded && !unsupported,
-    remoteOnly: facts.work.remoteOnly && localWork !== facts.work,
+    remoteComposerStopReadV1: facts.guarded,
+    remoteOnly: facts.work.remoteOnly && !refused,
   });
   return {
     ...command,
