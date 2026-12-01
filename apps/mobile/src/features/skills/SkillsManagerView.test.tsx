@@ -3013,4 +3013,142 @@ describe("SkillsManagerView Round C & D regressions", () => {
     await noConfig.press("Dismiss");
     expect(noConfig.adapter.closePackageTools).toHaveBeenCalledTimes(1);
   });
+
+  it("Round H Item 1 (P1): dirty latch holds full launch inputs across shared Settings scope changes and new sibling checkouts", async () => {
+    const rawMenu: AppBarMenu = {
+      title: "Filter",
+      icon: "line.3.horizontal.decrease",
+      items: [],
+    };
+    const alternate = ProjectId.make("rh-other-project");
+    const sibling = ProjectId.make("rh-sibling-project");
+
+    // 1. Shared Settings scope change while editing File or Create keeps the draft on rcProject
+    for (const kind of ["file", "create"] as const) {
+      using real = makeRealAdapter({ ...rcContext(rcEnvA), requestedDriver: undefined });
+      real.setProjects([
+        ...real.getProjects(),
+        {
+          environmentId: rcEnvA,
+          projectId: alternate,
+          title: "Other",
+          workspaceRoot: "/other-checkout",
+        },
+      ]);
+      mocks.alert.mockReset();
+      mocks.settingsMenu = rawMenu;
+      mocks.environments = [
+        { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+      ];
+      mocks.settingsFilter = {
+        ...mocks.settingsFilter,
+        availableTargets: [{ environmentId: rcEnvA }],
+        selectedTargets: [{ environmentId: rcEnvA }],
+        selectedProjectKey: "first",
+        selectedProjectMembers: [{ environmentId: rcEnvA, id: rcProject }],
+      };
+      using route = mountSettingsRoute(real);
+      try {
+        await act(async () => route.rerender());
+        expect(real.adapter.getSnapshot().target.project?.projectId).toBe(rcProject);
+        const btn = (label: string) =>
+          [...route.container.querySelectorAll("button")].find(
+            (b) => b.getAttribute("aria-label") === label || b.textContent === label,
+          );
+        if (kind === "file") await openReadyInventory(real.adapter);
+        await act(async () => btn(kind === "file" ? "Edit" : "New skill")!.click());
+        const inputLabel = kind === "file" ? "Skill file content" : "Skill name";
+        typeValue(inputByLabel(route, inputLabel)!, "draft on first project");
+        expect(mocks.renderedSettingsMenus).toEqual([]);
+
+        mocks.settingsFilter = {
+          ...mocks.settingsFilter,
+          selectedProjectKey: "other",
+          selectedProjectMembers: [{ environmentId: rcEnvA, id: alternate }],
+        };
+        await act(async () => route.rerender());
+        expect(inputByLabel(route, inputLabel)?.value).toBe("draft on first project");
+        expect(real.adapter.getSnapshot().target.project?.projectId).toBe(rcProject);
+        expect(mocks.renderedSettingsMenus).toEqual([]);
+
+        // Releasing the draft applies the latest Settings scope and restores the menu
+        await act(async () => btn(kind === "file" ? "Close Review" : "Close New skill")!.click());
+        await alertPress(0, 1);
+        await act(async () => route.rerender());
+        expect(real.adapter.getSnapshot().target.project?.projectId).toBe(alternate);
+        expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
+      } finally {
+        mocks.environments = [];
+        mocks.settingsMenu = null;
+        mocks.settingsFilter = {
+          ...mocks.settingsFilter,
+          selectedProjectKey: null,
+          selectedProjectMembers: [],
+        };
+      }
+    }
+
+    // 2. Registering a sibling checkout in the same Settings group keeps the dirty File open on rcProject
+    using real = makeRealAdapter({ ...rcContext(rcEnvA), requestedDriver: undefined });
+    const existing = { environmentId: rcEnvA, id: rcProject };
+    mocks.alert.mockReset();
+    mocks.settingsMenu = rawMenu;
+    mocks.environments = [
+      { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+    ];
+    mocks.settingsFilter = {
+      ...mocks.settingsFilter,
+      availableTargets: [{ environmentId: rcEnvA }],
+      selectedTargets: [{ environmentId: rcEnvA }],
+      selectedProjectKey: "same-repository",
+      selectedProjectMembers: [existing],
+    };
+    using route = mountSettingsRoute(real);
+    try {
+      await act(async () => route.rerender());
+      await openReadyInventory(real.adapter);
+      const btn = (label: string) =>
+        [...route.container.querySelectorAll("button")].find(
+          (b) => b.getAttribute("aria-label") === label || b.textContent === label,
+        );
+      await act(async () => btn("Edit")!.click());
+      typeValue(inputByLabel(route, "Skill file content")!, "draft while a checkout is registered");
+
+      await act(async () => {
+        real.setProjects([
+          ...real.getProjects(),
+          {
+            environmentId: rcEnvA,
+            projectId: sibling,
+            title: "Sibling",
+            workspaceRoot: "/sibling-checkout",
+          },
+        ]);
+        mocks.settingsFilter = {
+          ...mocks.settingsFilter,
+          selectedProjectMembers: [existing, { environmentId: rcEnvA, id: sibling }],
+        };
+        route.rerender();
+      });
+      expect(real.adapter.getSnapshot().target.project?.projectId).toBe(rcProject);
+      expect(inputByLabel(route, "Skill file content")?.value).toBe(
+        "draft while a checkout is registered",
+      );
+
+      // Releasing the draft lets the 2-member group launch context apply
+      await act(async () => btn("Close Review")!.click());
+      await alertPress(0, 1);
+      await act(async () => route.rerender());
+      expect(real.adapter.getSnapshot().target.project).toBeNull();
+      expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
+    } finally {
+      mocks.environments = [];
+      mocks.settingsMenu = null;
+      mocks.settingsFilter = {
+        ...mocks.settingsFilter,
+        selectedProjectKey: null,
+        selectedProjectMembers: [],
+      };
+    }
+  });
 });

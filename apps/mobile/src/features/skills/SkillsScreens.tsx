@@ -1,5 +1,4 @@
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import type { SkillsManagerLaunchContext } from "@t3tools/client-runtime/state/skillsManager";
 import { EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 
@@ -9,7 +8,7 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { useSettingsEnvironmentFilter } from "../settings/settings-environment-filter";
 import { openSettings } from "../settings/settings-navigation";
 import { SkillsManagerView } from "./SkillsManagerView";
-import { useSkillsDirtyTargetLatch } from "./skillsDetailTypes";
+import { useSkillsDirtyTargetLatch, type SkillsLatchedLaunch } from "./skillsDetailTypes";
 import { useSkillsManager, type SkillsRouteParams } from "./useSkillsManager";
 
 const FALLBACK_ENVIRONMENT_ID = EnvironmentId.make("none");
@@ -23,7 +22,6 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
   const { availableTargets, selectedTargets, selectedProjectKey, selectedProjectMembers } =
     useSettingsEnvironmentFilter();
   const params = props.route.params;
-  const { latchedTarget, onDraftTargetChange } = useSkillsDirtyTargetLatch();
 
   const liveEnvironmentId =
     params?.environmentId ??
@@ -32,61 +30,62 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
     environments[0]?.environmentId ??
     FALLBACK_ENVIRONMENT_ID;
 
-  const activeEnvironmentId = latchedTarget?.environmentId ?? liveEnvironmentId;
-
   const envProjectMembers =
     selectedProjectKey !== null
-      ? selectedProjectMembers.filter((member) => member.environmentId === activeEnvironmentId)
+      ? selectedProjectMembers.filter((member) => member.environmentId === liveEnvironmentId)
       : [];
 
-  const activeDraftProjectId =
+  const liveDraftProjectId =
     params?.draftProjectId !== undefined
       ? params.draftProjectId
       : envProjectMembers.length === 1
         ? envProjectMembers[0]!.id
-        : envProjectMembers.length === 0 && selectedProjectKey !== null && latchedTarget?.project
-          ? latchedTarget.project.projectId
-          : null;
+        : null;
 
-  const activeGroupProjectIds =
+  const liveGroupProjectIds =
     params?.groupProjectIds !== undefined
       ? params.groupProjectIds
-      : activeDraftProjectId === null && envProjectMembers.length > 1
+      : liveDraftProjectId === null && envProjectMembers.length > 1
         ? envProjectMembers.map((member) => member.id)
         : undefined;
 
-  const activeRequestedTab =
+  const liveRequestedTab =
     params?.requestedTab ??
-    (activeDraftProjectId !== null || (activeGroupProjectIds && activeGroupProjectIds.length > 1)
+    (liveDraftProjectId !== null || (liveGroupProjectIds && liveGroupProjectIds.length > 1)
       ? "project"
       : "environment");
 
   const connectScope =
-    params?.packageTools && activeRequestedTab === "connect" && params?.teamScope !== undefined
+    params?.packageTools && liveRequestedTab === "connect" && params?.teamScope !== undefined
       ? params.teamScope
       : undefined;
 
-  const context: SkillsManagerLaunchContext = {
-    environmentId: activeEnvironmentId,
-    savedThreadId: params?.savedThreadId ?? null,
-    draftProjectId: activeDraftProjectId,
-    isScratch: params?.isScratch === true,
-    requestedTab: activeRequestedTab,
-    ...(params?.requestedDriver !== undefined ? { requestedDriver: params.requestedDriver } : {}),
-    ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
-    ...(connectScope !== undefined ? { connectScope } : {}),
+  const liveLaunch: SkillsLatchedLaunch = {
+    context: {
+      environmentId: liveEnvironmentId,
+      savedThreadId: params?.savedThreadId ?? null,
+      draftProjectId: liveDraftProjectId,
+      isScratch: params?.isScratch === true,
+      requestedTab: liveRequestedTab,
+      ...(params?.requestedDriver !== undefined ? { requestedDriver: params.requestedDriver } : {}),
+      ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
+      ...(connectScope !== undefined ? { connectScope } : {}),
+    },
+    groupProjectIds: liveGroupProjectIds,
   };
 
+  const { activeLaunch, isDirty, onDraftTargetChange } = useSkillsDirtyTargetLatch(liveLaunch);
+
   const { adapter, cancelPendingPackageFilter } = useSkillsManager({
-    context,
+    context: activeLaunch.context,
     draftInstanceId: params?.draftInstanceId,
-    groupProjectIds: activeGroupProjectIds,
+    groupProjectIds: activeLaunch.groupProjectIds,
     localPackageFilter: params?.localPackageFilter,
     teamScope: params?.teamScope,
   });
 
   // Ruling 7: no environment/project menu while a file or Create draft is dirty.
-  const menus = latchedTarget === null && environmentMenu ? [environmentMenu] : [];
+  const menus = !isDirty && environmentMenu ? [environmentMenu] : [];
 
   return (
     <SettingsScreen title={gt("Skills")} menus={menus}>

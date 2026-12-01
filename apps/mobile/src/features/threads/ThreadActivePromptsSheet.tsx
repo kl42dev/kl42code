@@ -1,5 +1,4 @@
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import type { SkillsManagerLaunchContext } from "@t3tools/client-runtime/state/skillsManager";
 import { EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { View } from "react-native";
@@ -9,7 +8,7 @@ import { SheetHeader } from "../../components/ui/SheetHeader";
 import { useEnvironments } from "../../state/environments";
 import { openSettings } from "../settings/settings-navigation";
 import { SkillsManagerView } from "../skills/SkillsManagerView";
-import { useSkillsDirtyTargetLatch } from "../skills/skillsDetailTypes";
+import { useSkillsDirtyTargetLatch, type SkillsLatchedLaunch } from "../skills/skillsDetailTypes";
 import { useSkillsManager, type SkillsRouteParams } from "../skills/useSkillsManager";
 
 const FALLBACK_ENVIRONMENT_ID = EnvironmentId.make("none");
@@ -20,32 +19,34 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
   const navigation = useNavigation();
   const { environments } = useEnvironments();
   const params = props.route.params;
-  const { latchedTarget, onDraftTargetChange } = useSkillsDirtyTargetLatch();
   const liveEnvironmentId =
     params?.environmentId ?? environments[0]?.environmentId ?? FALLBACK_ENVIRONMENT_ID;
-
-  const environmentId = latchedTarget?.environmentId ?? liveEnvironmentId;
 
   const connectScope =
     params?.packageTools && params?.requestedTab === "connect" && params?.teamScope !== undefined
       ? params.teamScope
       : undefined;
 
-  const context: SkillsManagerLaunchContext = {
-    environmentId,
-    savedThreadId: params?.savedThreadId ?? null,
-    draftProjectId: params?.draftProjectId ?? null,
-    isScratch: params?.isScratch === true,
-    ...(params?.requestedTab !== undefined ? { requestedTab: params.requestedTab } : {}),
-    ...(params?.requestedDriver !== undefined ? { requestedDriver: params.requestedDriver } : {}),
-    ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
-    ...(connectScope !== undefined ? { connectScope } : {}),
+  const liveLaunch: SkillsLatchedLaunch = {
+    context: {
+      environmentId: liveEnvironmentId,
+      savedThreadId: params?.savedThreadId ?? null,
+      draftProjectId: params?.draftProjectId ?? null,
+      isScratch: params?.isScratch === true,
+      ...(params?.requestedTab !== undefined ? { requestedTab: params.requestedTab } : {}),
+      ...(params?.requestedDriver !== undefined ? { requestedDriver: params.requestedDriver } : {}),
+      ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
+      ...(connectScope !== undefined ? { connectScope } : {}),
+    },
+    groupProjectIds: params?.groupProjectIds,
   };
 
+  const { activeLaunch, onDraftTargetChange } = useSkillsDirtyTargetLatch(liveLaunch);
+
   const { adapter, cancelPendingPackageFilter } = useSkillsManager({
-    context,
+    context: activeLaunch.context,
     draftInstanceId: params?.draftInstanceId,
-    groupProjectIds: params?.groupProjectIds,
+    groupProjectIds: activeLaunch.groupProjectIds,
     localPackageFilter: params?.localPackageFilter,
     teamScope: params?.teamScope,
   });

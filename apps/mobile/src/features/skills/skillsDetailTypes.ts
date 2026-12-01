@@ -1,10 +1,12 @@
 import type {
   SkillsDetail,
   SkillsDraftTarget,
+  SkillsManagerLaunchContext,
   SkillsManagerSnapshot,
   SkillsPackageTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
-import { useCallback, useEffect, useRef, useState } from "react";
+import type { ProjectId } from "@t3tools/contracts";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Alert } from "react-native";
 
 export type SkillsDraftKind = "file" | "create";
@@ -14,21 +16,44 @@ export type SkillsDraftTargetChange = (
   target: SkillsDraftTarget | null,
 ) => void;
 
-export function useSkillsDirtyTargetLatch() {
-  const [targets, setTargets] = useState<{
-    readonly file: SkillsDraftTarget | null;
-    readonly create: SkillsDraftTarget | null;
+export interface SkillsLatchedLaunch {
+  readonly context: SkillsManagerLaunchContext;
+  readonly groupProjectIds?: readonly ProjectId[] | undefined;
+}
+
+interface LatchedLaunchEntry {
+  readonly targetId: string;
+  readonly launch: SkillsLatchedLaunch;
+}
+
+export function useSkillsDirtyTargetLatch(liveLaunch: SkillsLatchedLaunch) {
+  const [entries, setEntries] = useState<{
+    readonly file: LatchedLaunchEntry | null;
+    readonly create: LatchedLaunchEntry | null;
   }>({ file: null, create: null });
+  const activeEntry = entries.create ?? entries.file;
+  const activeLaunch = activeEntry !== null ? activeEntry.launch : liveLaunch;
+  const activeLaunchRef = useRef(activeLaunch);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps stable onDraftTargetChange callback reading committed launch inputs without re-triggering child unmount cleanup
+  useLayoutEffect(() => {
+    activeLaunchRef.current = activeLaunch;
+  }, [activeLaunch]);
+
   const onDraftTargetChange = useCallback<SkillsDraftTargetChange>((kind, target) => {
-    setTargets((prev) => {
+    setEntries((prev) => {
       const current = prev[kind];
-      if (current === target || (current !== null && target !== null && current.id === target.id)) {
+      if (target === null) {
+        return current === null ? prev : { ...prev, [kind]: null };
+      }
+      if (current !== null && current.targetId === target.id) {
         return prev;
       }
-      return { ...prev, [kind]: target };
+      return { ...prev, [kind]: { targetId: target.id, launch: activeLaunchRef.current } };
     });
   }, []);
-  return { latchedTarget: targets.create ?? targets.file, onDraftTargetChange };
+
+  return { activeLaunch, isDirty: activeEntry !== null, onDraftTargetChange };
 }
 
 export interface SkillsDiscardPromptOptions {
