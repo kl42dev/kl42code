@@ -57,15 +57,15 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears route host dirty draft on unmount
   useEffect(() => () => onDirtyDraftChange?.(null), [onDirtyDraftChange]);
 
-  const [filterText, setFilterText] = useState(snapshot.localPackageFilter ?? "");
-  const [syncedAppliedFilter, setSyncedAppliedFilter] = useState(snapshot.localPackageFilter);
-  if (snapshot.localPackageFilter !== syncedAppliedFilter) {
-    setSyncedAppliedFilter(snapshot.localPackageFilter);
-    setFilterText(snapshot.localPackageFilter ?? "");
+  const filterEdit = snapshot.localPackageFilterEdit;
+  const appliedFilterId = filterEdit?.applied ?? null;
+  const [filterText, setFilterText] = useState(appliedFilterId ?? "");
+  const [syncedAppliedFilter, setSyncedAppliedFilter] = useState(appliedFilterId);
+  if (appliedFilterId !== syncedAppliedFilter) {
+    setSyncedAppliedFilter(appliedFilterId);
+    setFilterText(appliedFilterId ?? "");
   }
   const trimmedFilter = filterText.trim();
-  const appliedFilter = snapshot.localPackageFilter ?? "";
-  const filterDiffers = trimmedFilter !== appliedFilter;
 
   const openCreate = () => setCreateOpen(true);
 
@@ -98,12 +98,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
   const searchDisabledReason = searchCap.enabled
     ? undefined
     : unavailableReasonLabel(searchCap.reason, gt);
-  const filterCap = snapshot.controls.setLocalPackageFilter;
-  const showPackageFilter =
-    snapshot.tab === "library" ||
-    snapshot.localPackageFilter !== null ||
-    snapshot.sourceProgress.local?.reason === "index-too-large";
-  const showWindowBanner = snapshot.window > 0 || snapshot.controls.backToFirstResults.enabled;
+  const showWindowBanner = snapshot.window > 0;
 
   const renderItem = ({ item }: { readonly item: SkillsManagerRow }) => (
     <View className="px-5 pb-2.5">
@@ -224,48 +219,40 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
           ) : null}
         </View>
 
-        {showPackageFilter ? (
+        {filterEdit ? (
           <View className="flex-row flex-wrap items-start gap-2">
             <AppTextInput
               accessibilityLabel={gt("Filter by package ID")}
               accessibilityHint={
-                filterCap.enabled ? undefined : unavailableReasonLabel(filterCap.reason, gt)
+                filterEdit.apply.enabled
+                  ? undefined
+                  : unavailableReasonLabel(filterEdit.apply.reason, gt)
               }
               placeholder={gt("Exact package ID")}
-              editable={filterCap.enabled}
+              editable={filterEdit.apply.enabled}
               value={filterText}
               onChangeText={setFilterText}
               autoCapitalize="none"
               autoCorrect={false}
               className="min-w-0 flex-1"
             />
-            {filterDiffers && trimmedFilter.length > 0 ? (
+            <SkillsActionButton
+              capability={filterEdit.apply}
+              label={gt("Apply filter")}
+              onPress={() => {
+                adapter.setLocalPackageFilter(
+                  trimmedFilter ? (trimmedFilter as LibraryPackageId) : null,
+                );
+              }}
+            />
+            {filterEdit.clear ? (
               <SkillsActionButton
-                capability={filterCap}
-                label={gt("Apply filter")}
-                onPress={() => {
-                  adapter.setLocalPackageFilter(trimmedFilter as LibraryPackageId);
-                }}
-              />
-            ) : null}
-            {snapshot.localPackageFilter !== null ? (
-              <SkillsActionButton
-                capability={filterCap}
+                capability={filterEdit.clear}
                 tone="text"
                 label={gt("Clear filter")}
                 onPress={() => {
                   setFilterText("");
                   adapter.setLocalPackageFilter(null);
-                }}
-              />
-            ) : !filterDiffers ? (
-              <SkillsActionButton
-                capability={filterCap}
-                label={gt("Apply filter")}
-                onPress={() => {
-                  adapter.setLocalPackageFilter(
-                    trimmedFilter ? (trimmedFilter as LibraryPackageId) : null,
-                  );
                 }}
               />
             ) : null}

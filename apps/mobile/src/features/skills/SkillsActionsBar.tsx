@@ -169,19 +169,19 @@ export function SkillsTeamSelectorSection(props: {
           (team) => team.tools.enabled || team.tools.reason !== "not-applicable",
         )
       : [];
-  const showRetryTeams =
-    snapshot.controls.retryTeams.enabled ||
-    snapshot.controls.retryTeams.reason !== "not-applicable";
+  const retryTeamsCap = snapshot.teamDirectoryRetry;
 
-  if (selectableTeams.length === 0 && toolsSpaces.length === 0 && !showRetryTeams) return null;
+  if (selectableTeams.length === 0 && toolsSpaces.length === 0 && retryTeamsCap === null) {
+    return null;
+  }
 
   return (
     <View className="gap-2">
       <View className="flex-row flex-wrap items-center justify-between gap-2">
         <Text className="text-xs font-t3-medium text-foreground-muted">{gt("Team spaces")}</Text>
-        {showRetryTeams ? (
+        {retryTeamsCap ? (
           <SkillsActionButton
-            capability={snapshot.controls.retryTeams}
+            capability={retryTeamsCap}
             label={gt("Retry teams")}
             onPress={() => adapter.retryTeams()}
           />

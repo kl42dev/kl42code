@@ -1668,12 +1668,7 @@ function mountSettingsRoute(real: ReturnType<typeof makeRealAdapter>) {
 
 describe("SkillsManagerView Round C & D regressions", () => {
   it("Round D P1-6 & Ruling 1: unaccepted Apply keeps typed filter, Clear clears both, and pin closes without Alert", async () => {
-    const libFixture = {
-      ...skillsManagerFixture.creationOptions,
-      tab: "library" as const,
-      localPackageFilter: LibraryPackageId.make("old-package"),
-    };
-    using screen = mountView(libFixture);
+    using screen = mountView(skillsManagerFixture.exactPackageFilterApplied);
     expect(screen.button("Clear filter")).toBeDefined();
     typeValue(inputByLabel(screen, "Filter by package ID")!, "not-applied");
     await screen.press("Apply filter");
@@ -2292,5 +2287,101 @@ describe("SkillsManagerView Round C & D regressions", () => {
       act(() => root.unmount());
       registry.dispose();
     }
+  });
+
+  it("Round E Item 5: row.tools, localPackageFilterEdit, teamDirectoryRetry, continuation label, and window > 0 drive placement", async () => {
+    // Row tools: inventory row omits Package tools even when suspended; chip-less Connect row shows it; coalesced uses per-chip tools
+    using searchRows = mountView(skillsManagerFixture.rowToolsSearch);
+    const searchItems = [
+      ...searchRows.container.querySelectorAll('[data-testid="legend-list-item"]'),
+    ];
+    expect(searchItems[0]?.textContent).not.toContain("Package tools");
+    expect(searchItems[1]?.textContent).toContain("Package tools");
+    const rowToolsBtn = searchItems[1]?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Package tools"]',
+    );
+    await act(async () => rowToolsBtn!.click());
+    expect(searchRows.adapter.openPackageTools).toHaveBeenCalledWith(
+      skillsManagerFixture.rowToolsSearch.rows[1]!.ref,
+    );
+
+    using suspendedRows = mountView(skillsManagerFixture.suspendedRowTools);
+    const suspItems = [
+      ...suspendedRows.container.querySelectorAll('[data-testid="legend-list-item"]'),
+    ];
+    expect(suspItems[0]?.textContent).not.toContain("Package tools");
+    expect(
+      suspItems[1]?.querySelector<HTMLButtonElement>('button[aria-label="Package tools"]')
+        ?.disabled,
+    ).toBe(true);
+
+    using coalescedTools = mountView(skillsManagerFixture.coalescedChooseToolsSpace);
+    const chipToolsButtons = [
+      ...coalescedTools.container.querySelectorAll<HTMLButtonElement>(
+        '[data-testid="legend-list-item"] button[aria-label^="Package tools for "]',
+      ),
+    ];
+    expect(chipToolsButtons).toHaveLength(2);
+    expect(
+      coalescedTools.container.querySelector(
+        '[data-testid="legend-list-item"] button[aria-label="Package tools"]',
+      ),
+    ).toBeNull();
+
+    // Filter placement from localPackageFilterEdit
+    using offered = mountView(skillsManagerFixture.exactPackageFilterOffered);
+    expect(inputByLabel(offered, "Filter by package ID")).not.toBeNull();
+    expect(offered.button("Apply filter")?.disabled).toBe(false);
+    expect(offered.button("Clear filter")).toBeUndefined();
+
+    using suspendedFilter = mountView(skillsManagerFixture.exactPackageFilterSuspended);
+    expect(suspendedFilter.button("Apply filter")?.disabled).toBe(true);
+    expect(suspendedFilter.button("Clear filter")?.disabled).toBe(true);
+
+    using noFilter = mountView(skillsManagerFixture.savedWorktree);
+    expect(inputByLabel(noFilter, "Filter by package ID")).toBeNull();
+
+    // Retry teams from teamDirectoryRetry (null omits even if controls.retryTeams is enabled)
+    using failedTeams = mountView(skillsManagerFixture.failedTeamDirectoryRetry);
+    await failedTeams.press("Retry teams");
+    expect(failedTeams.adapter.retryTeams).toHaveBeenCalledTimes(1);
+
+    using suspendedTeams = mountView(skillsManagerFixture.suspendedTeamDirectoryRetry);
+    expect(suspendedTeams.button("Retry teams")?.disabled).toBe(true);
+
+    using healthyTeams = mountView({
+      ...skillsManagerFixture.coalesced,
+      teamDirectoryRetry: null,
+      controls: {
+        ...skillsManagerFixture.coalesced.controls,
+        retryTeams: { enabled: true, reason: null },
+      },
+    });
+    expect(healthyTeams.button("Retry teams")).toBeUndefined();
+
+    // Continuation label from single progress reason regardless of source.id
+    const baseSrc = skillsManagerFixture.savedWorktree.sources[0]!;
+    using indexingAny = mountView({
+      ...skillsManagerFixture.savedWorktree,
+      sources: [{ ...baseSrc, continuation: { enabled: true, reason: null } }],
+      sourceProgress: {
+        [baseSrc.id]: { mode: "skills" as const, reason: "indexing" as const },
+      },
+    });
+    expect(indexingAny.button("Continue search")).toBeDefined();
+
+    // Pagination banner from snapshot.window > 0 only
+    using suspWin = mountView(skillsManagerFixture.suspendedWindow);
+    expect(suspWin.button("Back to first results")?.disabled).toBe(true);
+
+    using pageOne = mountView({
+      ...skillsManagerFixture.savedWorktree,
+      window: 0,
+      controls: {
+        ...skillsManagerFixture.savedWorktree.controls,
+        backToFirstResults: { enabled: true, reason: null },
+      },
+    });
+    expect(pageOne.button("Back to first results")).toBeUndefined();
   });
 });

@@ -33,7 +33,7 @@ export function SkillsSourceStrip(props: {
       {snapshot.sources.map((source) => {
         const progress = snapshot.sourceProgress[source.id];
         const detailText = sourceProgressSummary(source, progress, gt);
-        const isIndexing = source.id === "local" && progress?.reason === "indexing";
+        const isIndexing = progress?.reason === "indexing";
         const label = sourceDisplayLabel(source, gt);
         const showContinuation =
           source.continuation.enabled ||
@@ -227,13 +227,26 @@ export function SkillsRowItem(props: {
                     <Text className="text-xs text-foreground-muted">{chipReason}</Text>
                   ) : null}
                 </Pressable>
-                {showContinue && continueCap ? (
-                  <SkillsActionButton
-                    capability={continueCap}
-                    label={gt("Continue head")}
-                    onPress={() => adapter.continueHead(chip.ref)}
-                  />
-                ) : null}
+                <View className="flex-row flex-wrap items-start gap-2">
+                  {action ? (
+                    <SkillsActionButton
+                      hideWhenNotApplicable
+                      capability={action.tools}
+                      accessibilityLabel={gt("Package tools for {space}", {
+                        space: chip.displayName,
+                      })}
+                      label={gt("Package tools")}
+                      onPress={() => adapter.openPackageTools(row.ref, chip.ref.source)}
+                    />
+                  ) : null}
+                  {showContinue && continueCap ? (
+                    <SkillsActionButton
+                      capability={continueCap}
+                      label={gt("Continue head")}
+                      onPress={() => adapter.continueHead(chip.ref)}
+                    />
+                  ) : null}
+                </View>
               </View>
             );
           })}
