@@ -18,7 +18,7 @@ import { Sheet } from "../../components/ui/Sheet";
 import { useHardwareBack } from "../../lib/backHandler";
 import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
 import { SkillsCreateTargetFields } from "./SkillsCreateTargetFields";
-import type { SkillsDirtyDraft } from "./skillsDetailTypes";
+import { runWithFinally, type SkillsDirtyDraft } from "./skillsDetailTypes";
 import { formatSkillsError } from "./skillsReasonLabels";
 
 type CreateLocations = Readonly<Record<ActivePromptSkillScope, SkillsCreationOption>>;
@@ -179,7 +179,7 @@ export function SkillsCreateSheet(props: {
     return true;
   });
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!liveInstance || submitting) return;
     if (!trimmedName) {
       setError(gt("Enter a skill name first."));
@@ -187,48 +187,48 @@ export function SkillsCreateSheet(props: {
     }
     setError(null);
     setSubmitting(true);
-    try {
-      const result = await adapter.createSkill(
-        {
-          instanceId: liveInstance.instanceId,
-          scope: form.scope,
-          name: trimmedName,
-          ...(form.description.trim() ? { description: form.description.trim() } : {}),
-          body: form.body,
-        },
-        form.pinOnCreate,
-        form.capturedTarget.id,
-      );
-      if (!result.ok) {
-        setError(formatSkillsError(result.error, gt));
-        return;
-      }
-      if (result.value.pinError) {
-        setForm((prev) => ({
-          ...prev,
-          resultMessage: gt("Created {name} on disk, but it was not pinned ({reason}).", {
-            name: result.value.name,
-            reason: formatSkillsError(result.value.pinError!, gt),
-          }),
-        }));
-        return;
-      }
-      if (!result.value.discovered) {
-        setForm((prev) => ({
-          ...prev,
-          resultMessage: gt(
-            "Created {name}, but the provider does not list it yet. Refresh and pin it later.",
-            { name: result.value.name },
-          ),
-        }));
-        return;
-      }
-      onClose();
-    } catch {
-      setError(formatSkillsError("operation-failed", gt));
-    } finally {
-      setSubmitting(false);
-    }
+    return runWithFinally(
+      async () => {
+        const result = await adapter.createSkill(
+          {
+            instanceId: liveInstance.instanceId,
+            scope: form.scope,
+            name: trimmedName,
+            ...(form.description.trim() ? { description: form.description.trim() } : {}),
+            body: form.body,
+          },
+          form.pinOnCreate,
+          form.capturedTarget.id,
+        );
+        if (!result.ok) {
+          setError(formatSkillsError(result.error, gt));
+          return;
+        }
+        if (result.value.pinError) {
+          setForm((prev) => ({
+            ...prev,
+            resultMessage: gt("Created {name} on disk, but it was not pinned ({reason}).", {
+              name: result.value.name,
+              reason: formatSkillsError(result.value.pinError!, gt),
+            }),
+          }));
+          return;
+        }
+        if (!result.value.discovered) {
+          setForm((prev) => ({
+            ...prev,
+            resultMessage: gt(
+              "Created {name}, but the provider does not list it yet. Refresh and pin it later.",
+              { name: result.value.name },
+            ),
+          }));
+          return;
+        }
+        onClose();
+      },
+      () => setError(formatSkillsError("operation-failed", gt)),
+      () => setSubmitting(false),
+    );
   };
 
   const pendingRadioReason = submitting ? gt("Creating skill…") : undefined;

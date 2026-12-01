@@ -13,7 +13,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
 import { SkillsFileEditor } from "./SkillsFileEditor";
-import type { SkillsDetailLeaveGuard } from "./skillsDetailTypes";
+import { runWithFinally, type SkillsDetailLeaveGuard } from "./skillsDetailTypes";
 import {
   badgeLabel,
   copyIdentitySummary,
@@ -105,39 +105,39 @@ export function SkillsInventoryDetail(props: {
   const statusBanner = detailStatusBannerText(snapshot.detailStatus, detail.saveError, gt);
   const targetDrifted = edit !== null && edit.target.id !== snapshot.target.id;
 
-  const handleSave = async () => {
+  const handleSave = () => {
     if (!edit) return;
     setError(null);
     setSubmitting("save");
-    try {
-      const res = await adapter.saveFile(edit.draft, edit.target.id);
-      if (!res.ok) {
-        setError(formatSkillsError(res.error, gt));
-        return;
-      }
-      clearEdit();
-    } catch {
-      setError(formatSkillsError("operation-failed", gt));
-    } finally {
-      setSubmitting(null);
-    }
+    return runWithFinally(
+      async () => {
+        const res = await adapter.saveFile(edit.draft, edit.target.id);
+        if (!res.ok) {
+          setError(formatSkillsError(res.error, gt));
+          return;
+        }
+        clearEdit();
+      },
+      () => setError(formatSkillsError("operation-failed", gt)),
+      () => setSubmitting(null),
+    );
   };
 
-  const handleReread = async () => {
+  const handleReread = () => {
     setError(null);
     setSubmitting("reread");
-    try {
-      const res = await adapter.rereadFile();
-      if (!res.ok) {
-        setError(formatSkillsError(res.error, gt));
-        return;
-      }
-      setEdit((prev) => (prev ? { ...prev, rereadSeq: prev.rereadSeq + 1 } : null));
-    } catch {
-      setError(formatSkillsError("operation-failed", gt));
-    } finally {
-      setSubmitting(null);
-    }
+    return runWithFinally(
+      async () => {
+        const res = await adapter.rereadFile();
+        if (!res.ok) {
+          setError(formatSkillsError(res.error, gt));
+          return;
+        }
+        setEdit((prev) => (prev ? { ...prev, rereadSeq: prev.rereadSeq + 1 } : null));
+      },
+      () => setError(formatSkillsError("operation-failed", gt)),
+      () => setSubmitting(null),
+    );
   };
 
   const handleCancelEdit = () => {
@@ -148,18 +148,20 @@ export function SkillsInventoryDetail(props: {
     ]);
   };
 
-  const handleDelete = async () => {
+  const handleDelete = () => {
     setError(null);
     setSubmitting("delete");
-    try {
-      const res = await adapter.deleteFile();
-      if (!res.ok) setError(formatSkillsError(res.error, gt));
-    } catch {
-      setError(formatSkillsError("operation-failed", gt));
-    } finally {
-      setSubmitting(null);
-      setConfirmDelete(false);
-    }
+    return runWithFinally(
+      async () => {
+        const res = await adapter.deleteFile();
+        if (!res.ok) setError(formatSkillsError(res.error, gt));
+      },
+      () => setError(formatSkillsError("operation-failed", gt)),
+      () => {
+        setSubmitting(null);
+        setConfirmDelete(false);
+      },
+    );
   };
 
   return (

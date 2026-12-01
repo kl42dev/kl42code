@@ -11,6 +11,7 @@ import { View } from "react-native";
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
+import { runWithFinally } from "./skillsDetailTypes";
 import { configuredPinStatusLabel, pinSourceLabel } from "./skillsLabels";
 import { formatSkillsError, unavailableReasonLabel } from "./skillsReasonLabels";
 
@@ -31,18 +32,20 @@ export function SkillsPinsDetail(props: {
     ? undefined
     : unavailableReasonLabel(edits.add.reason, gt);
 
-  const runPinOp = async (run: () => Promise<SkillsResult>, clearInput = false) => {
+  const runPinOp = (run: () => Promise<SkillsResult>, clearInput = false) => {
     setError(null);
     if (clearInput) setSubmitting(true);
-    try {
-      const res = await run();
-      if (!res.ok) setError(formatSkillsError(res.error, gt));
-      else if (clearInput) setPinInput("");
-    } catch {
-      setError(formatSkillsError("operation-failed", gt));
-    } finally {
-      if (clearInput) setSubmitting(false);
-    }
+    return runWithFinally(
+      async () => {
+        const res = await run();
+        if (!res.ok) setError(formatSkillsError(res.error, gt));
+        else if (clearInput) setPinInput("");
+      },
+      () => setError(formatSkillsError("operation-failed", gt)),
+      () => {
+        if (clearInput) setSubmitting(false);
+      },
+    );
   };
 
   return (
