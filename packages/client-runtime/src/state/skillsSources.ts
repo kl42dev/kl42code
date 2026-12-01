@@ -89,8 +89,8 @@ export function createSkillsSources(
           ? "signed-out"
           : null;
   const connectLaunchReason = (scope: ConnectRegistryScope) => {
+    if ((!observation || !shared) && connectConfigured()) return "connect-loading";
     const reason = connectReason();
-    if (reason === "signed-out" && !shared) return "connect-loading";
     if (reason) return reason;
     const s = space(scope);
     if (scope === "private") return s?.status === "denied" ? "denied" : null;
@@ -681,7 +681,7 @@ export function createSkillsSources(
       connectSpaceLabel(scope, scope === null ? undefined : space(scope)?.displayName),
     connectReason,
     connectLaunchReason,
-    connectAccount: () => shared?.account ?? null,
+    connectAccount: () => (observation ? (shared?.account ?? null) : undefined),
     scopeReason,
     moreReason,
     retry,

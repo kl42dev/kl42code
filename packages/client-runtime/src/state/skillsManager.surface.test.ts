@@ -542,6 +542,66 @@ describe("Skills published surface", () => {
     },
   );
 
+  it.each(["signed out", "a new account", "a new account with a bound launch"] as const)(
+    "settles a launch on resume from the live store when there is %s",
+    (arrival) => {
+      const wasBound = arrival === "a new account with a bound launch";
+      using h = setup({
+        context: {
+          ...baseContext,
+          requestedTab: "connect",
+          ...(wasBound && { connectScope: team1 }),
+        },
+        connect: {
+          account,
+          teamsStatus: wasBound ? "loading" : "ready",
+          spaces: [makeSpace("private"), makeSpace(team1)],
+          evictionGeneration: 0,
+        },
+      });
+      h.adapter.setVisible(true);
+      h.adapter.setSuspended(true);
+
+      const next = { ...account, accountId: "acct-2", epoch: 2 };
+      const personal = makeSpace("private", { ref: { ...next, scope: "private", generation: 1 } });
+      const team = makeSpace(team1, { ref: { ...next, scope: team1, generation: 1 } });
+      h.publishConnect(
+        arrival === "signed out"
+          ? { account: null, teamsStatus: "idle", spaces: [], evictionGeneration: 1 }
+          : {
+              account: next,
+              teamsStatus: "ready",
+              spaces: [personal, team],
+              evictionGeneration: 1,
+            },
+      );
+      if (!wasBound)
+        h.adapter.setContext({ ...h.adapter.getSnapshot().context, connectScope: team1 });
+      expect(h.adapter.getSnapshot().connectToolsLaunch).toMatchObject({
+        kind: "pending",
+        scope: team1,
+        reason: "connect-loading",
+      });
+
+      h.adapter.setSuspended(false);
+      if (arrival === "a new account") {
+        expect(h.adapter.getSnapshot()).toMatchObject({
+          detail: { kind: "package", target: { scope: team1, source: team.ref } },
+          connectToolsLaunch: null,
+        });
+      } else {
+        expect(h.adapter.getSnapshot()).toMatchObject({
+          detail: null,
+          connectToolsLaunch: {
+            kind: "rejected",
+            scope: team1,
+            reason: wasBound ? "stale" : "signed-out",
+          },
+        });
+      }
+    },
+  );
+
   it("publishes late destinations and catalog changes to rows and the open Connect detail", async () => {
     const linked = EnvironmentId.make("linked");
     const third = EnvironmentId.make("third");

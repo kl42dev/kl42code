@@ -9,7 +9,7 @@ import type {
 import type { SkillsSources } from "./skillsSources.ts";
 
 type NamedIntent = {
-  readonly account: ReturnType<SkillsSources["connectAccount"]>;
+  readonly account: NonNullable<ReturnType<SkillsSources["connectAccount"]>> | null;
   readonly view: SkillsConnectToolsLaunch;
 };
 type Intent = "default" | NamedIntent | null;
@@ -58,7 +58,8 @@ export function createSkillsToolsLaunch({
 
     if (intent.view.kind === "rejected") return;
     const { scope } = intent.view;
-    const account = sources.connectAccount();
+    const observed = sources.connectAccount();
+    const account = observed === undefined ? intent.account : observed;
     const reason =
       intent.account && intent.account !== account
         ? account
