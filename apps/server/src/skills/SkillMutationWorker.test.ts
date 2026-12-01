@@ -940,6 +940,50 @@ describe("SkillMutationWorker", () => {
           assert.isTrue(
             NodeFS.existsSync(fx.path.join(fx.parent, "undeliverable-copy", "SKILL.md")),
           );
+
+          // A correlated child-side message-too-large after IPC dispatch must be classified worker-lost and retire the child.
+          const postDispatchTooLargeEvents: Array<Worker.SkillMutationWorkerEvent> = [];
+          yield* Effect.gen(function* () {
+            const worker = yield* Worker.SkillMutationWorker;
+            const err = yield* Effect.flip(
+              worker.publishCopy(
+                fx.proof("post-dispatch-too-large"),
+                ABSENT,
+                OP_4,
+                smallCopyPlan(),
+              ),
+            );
+            assert.strictEqual(err.reason, "worker-lost");
+          }).pipe(
+            Effect.provide(Layer.fresh(Worker.layer)),
+            Effect.provideService(Worker.SkillMutationWorkerConfig, {
+              launch: () => ({
+                command: executable,
+                args: [
+                  "--input-type=module",
+                  "-e",
+                  `import { runSkillMutationWorker } from ${JSON.stringify(workerMainUrl)}; const rawSend = process.send.bind(process); process.send = (m, ...rest) => rawSend(m && m.type === "result" && m.ok ? { type: "result", id: m.id, ok: false, error: { reason: "message-too-large" }, copyMaskProbes: m.copyMaskProbes } : m, ...rest); await runSkillMutationWorker();`,
+                ],
+                cwd: "/",
+                env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+              }),
+              onEvent: (e) => postDispatchTooLargeEvents.push(e),
+            }),
+          );
+          assert.lengthOf(
+            postDispatchTooLargeEvents.filter((e) => e.type === "dispatched"),
+            1,
+          );
+          assert.lengthOf(
+            postDispatchTooLargeEvents.filter((e) => e.type === "started"),
+            1,
+          );
+          const postDispatchExits = postDispatchTooLargeEvents.filter((e) => e.type === "exit");
+          assert.lengthOf(postDispatchExits, 1);
+          assert.strictEqual(postDispatchExits[0]!.signal, "SIGKILL");
+          assert.isTrue(
+            NodeFS.existsSync(fx.path.join(fx.parent, "post-dispatch-too-large", "SKILL.md")),
+          );
         }),
       ),
   );

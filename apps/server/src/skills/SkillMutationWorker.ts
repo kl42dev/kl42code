@@ -186,7 +186,10 @@ const make = Effect.gen(function* () {
       if (msg.type === "started")
         return p?.id === msg.id ? emit?.({ type: "started", id: p.id, pid: s.pid }) : loseChild(s);
       if (p?.id !== msg.id) return loseChild(s);
-      if (!msg.ok) return settle(s, p, Exit.fail(toError(msg.error)), msg.copyMaskProbes);
+      if (!msg.ok)
+        return msg.error.reason === "message-too-large"
+          ? loseChild(s)
+          : settle(s, p, Exit.fail(toError(msg.error)), msg.copyMaskProbes);
       const val = WorkerMain.decodeWorkerResult(p.op, msg.value);
       return Option.isSome(val)
         ? settle(s, p, Exit.succeed(val.value), msg.copyMaskProbes)
