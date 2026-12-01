@@ -199,6 +199,7 @@ export type ComposerStopAction =
 /** @public */
 export interface ComposerStopSnapshot {
   readonly action: ComposerStopAction;
+  readonly handlesPress: boolean;
   readonly phase: "pending" | "settled" | "cleared";
   readonly feedback: ComposerStopPresentation | null;
   readonly notice: "local_work" | "unsupported" | "disconnected" | null;
@@ -237,8 +238,7 @@ function selectComposerStopCommand(input: {
 export function presentComposerStopAction<C>(
   facts: StopFacts<C>,
   options: RouteOptions,
-  localWork: ComposerStopWork | null,
-  unsupported: boolean,
+  refused = false,
 ): ComposerStopAction {
   const disabled = (reason: StopUnavailable): ComposerStopAction => ({
     kind: "none",
@@ -252,8 +252,8 @@ export function presentComposerStopAction<C>(
   if (!facts.work?.hasWork) return disabled("no_work");
   const command = selectComposerStopCommand({
     runId: options.client === "mobile" ? facts.work.runId : null,
-    remoteComposerStopReadV1: facts.guarded && !unsupported,
-    remoteOnly: facts.work.remoteOnly && localWork !== facts.work,
+    remoteComposerStopReadV1: facts.guarded,
+    remoteOnly: facts.work.remoteOnly && !refused,
   });
   return {
     ...command,
@@ -263,4 +263,17 @@ export function presentComposerStopAction<C>(
         ? "stop_thread"
         : "stop_agent",
   };
+}
+
+export function composerStopHandlesPress(input: {
+  readonly action: ComposerStopAction;
+  readonly guarded: boolean;
+  readonly notice: ComposerStopSnapshot["notice"];
+}): boolean {
+  if (!input.guarded) return false;
+  if (input.action.kind === "guarded_remote") return true;
+  return (
+    input.action.kind === "ordinary" &&
+    (input.notice === "local_work" || input.notice === "unsupported")
+  );
 }

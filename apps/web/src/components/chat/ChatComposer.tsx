@@ -226,6 +226,7 @@ import {
   ComposerRestingImagePreviews,
 } from "./ComposerAttachmentStrip";
 import { ComposerPrimaryActions, useStopPhase } from "./ComposerPrimaryActions";
+import type { ModelStopControl } from "../../state/composerStop";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
 import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
 import { buildPullRequestReferenceContext } from "../pullRequest/pullRequestDetail.logic";
@@ -440,6 +441,7 @@ export interface ChatComposerProps {
 
   phase: SessionPhase;
   canInterrupt: boolean;
+  modelStop?: ModelStopControl | null;
   isSendBusy: boolean;
   canResume: boolean;
   resumeBlockedReason?: string | null;
@@ -579,6 +581,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     projectSelectionRequired,
     phase,
     canInterrupt,
+    modelStop = null,
     isSendBusy,
     canResume,
     resumeBlockedReason = null,
@@ -2028,13 +2031,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // After /clear the next message starts a fresh session that cannot see what the suggestion refers to.
   const freshSessionArmed = useFreshSessionArmed(scopedThreadKey(routeThreadRef));
   const running = (phase === "running" || phase === "connecting") && !draftRunsLocally;
-  const [stopPhase, requestStop] = useStopPhase({
+  const [legacyStopPhase, requestLegacyStop] = useStopPhase({
     threadKey: composerDraftTargetKey,
     runId: activeThread?.runtime?.activeRunId ?? null,
     canInterrupt,
     canOperateThread,
     onInterrupt,
   });
+  const stopPhase = modelStop === null ? legacyStopPhase : modelStop.pending ? "pending" : null;
   const pendingApproval =
     pendingApprovals.length === 0 ? undefined : hasVisiblePendingApproval ? "redirect" : "held";
   const { deliveryState, resolveDelivery } = useComposerDelivery(
@@ -3211,7 +3215,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     window.addEventListener("dragend", onWindowDragEnd);
     return () => window.removeEventListener("dragend", onWindowDragEnd);
   }, [isDragOverComposer]);
-  const handleInterruptPrimaryActionStable = useStableCallback(requestStop);
+  const handleInterruptPrimaryActionStable = useStableCallback(() => {
+    if (modelStop !== null) void modelStop.press("composer");
+    else requestLegacyStop();
+  });
   const scheduleComposerCollapseCheck = () => {
     if (!isMobileViewport || mobileComposerExpandInFlightRef.current) {
       return;
@@ -3662,6 +3669,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     canOperateThread,
     deliveryState,
     canInterrupt,
+    modelHandlesStop: modelStop !== null,
     stopPhase,
     approvalSubmitLabel,
     deliveryShortcutLabel: shortcutLabelForCommand(keybindings, "composer.delivery", {

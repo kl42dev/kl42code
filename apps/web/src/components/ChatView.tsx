@@ -406,6 +406,7 @@ import { useComposerHandleContext } from "../composerHandleContext";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { assetEnvironment } from "../state/assets";
+import { useComposerStop, type ModelStopControl } from "../state/composerStop";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -419,6 +420,7 @@ import {
   branchMismatchBannerItem,
   extensionStatusBannerItem,
   managedHostRecoveryBannerItem,
+  remoteComposerStopBannerItem,
 } from "./chat/ThreadActivityBanners";
 import { ThreadNow } from "./chat/ThreadNow";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
@@ -549,6 +551,10 @@ export default function ChatView(props: ChatViewProps) {
   });
   const serverThreadProjection = useQuietThreadProjection(routeThreadDetailRef);
   const serverProjection = serverThreadProjection?.projection ?? null;
+  const composerStop = useComposerStop(
+    routeKind === "server" ? routeThreadDetailRef : null,
+    "direct",
+  );
   // Only the shell-less fallback needs these; with a shell, the shell carries them.
   const fallbackDetailRef = serverThreadShell === null ? routeThreadDetailRef : null;
   const fallbackUpdatedAt = useThreadUpdatedAt(fallbackDetailRef);
@@ -2019,12 +2025,47 @@ export default function ChatView(props: ChatViewProps) {
     useComposerFocus(composerRef);
   const canInterruptRunningThread =
     canOperateThread && deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime);
+  const clearStopFeedback = () => {
+    const { controller } = composerStop;
+    if (controller?.getSnapshot().feedback) controller.dismiss();
+  };
+  const clearStopFeedbackStable = useStableCallback(clearStopFeedback);
+  const pressModelStop = async (source: "composer" | "background") => {
+    const { controller } = composerStop;
+    if (controller === null) return;
+    const snapshot = controller.getSnapshot();
+    if (snapshot.phase === "pending") return;
+    const outcome = snapshot.handlesPress ? await controller.press() : null;
+    const fallbackMessage = () =>
+      source === "background"
+        ? gt("Failed to stop background work.")
+        : gt("Failed to interrupt the current turn.");
+    if (outcome === null || (outcome.kind === "ignored" && outcome.reason === "unavailable")) {
+      if (currentRouteThreadKeyRef.current === routeThreadKey) {
+        setThreadError(routeThreadRef.threadId, fallbackMessage());
+      }
+      return;
+    }
+    if (
+      outcome.kind === "legacy" &&
+      outcome.result._tag === "Failure" &&
+      !isAtomCommandInterrupted(outcome.result)
+    ) {
+      const error = squashAtomCommandFailure(outcome.result);
+      setThreadError(routeThreadRef.threadId, thrownErrorMessage(error, m) ?? fallbackMessage());
+    }
+  };
+  const pressModelStopStable = useStableCallback(pressModelStop);
+  const modelStop: ModelStopControl | null = composerStop.snapshot?.handlesPress
+    ? { pending: composerStop.snapshot.phase === "pending", press: pressModelStopStable }
+    : null;
   const onInterrupt = async () => {
     if (
       !activeThread ||
       !readEnvironmentScope(activeThread.environmentId, AuthOrchestrationOperateScope)
     )
       return false;
+    clearStopFeedback();
     const result = await interruptThreadTurn({
       environmentId,
       input: { threadId: activeThread.id },
@@ -2638,6 +2679,8 @@ export default function ChatView(props: ChatViewProps) {
     isWorking,
     // A waiting run is checkpoint drain; Stop there reaches its background work.
     runIsLive: (isWorking && activeRuntime?.status !== "waiting") || phase === "connecting",
+    modelStop,
+    clearStopFeedback: clearStopFeedbackStable,
     pendingBackgroundTasks,
     turnItems: serverProjection?.turnItems ?? EMPTY_TURN_ITEMS,
     activePendingApproval,
@@ -2815,6 +2858,17 @@ export default function ChatView(props: ChatViewProps) {
       : null,
     messages,
   );
+  const remoteStopBanner =
+    composerStop.controller === null
+      ? null
+      : remoteComposerStopBannerItem(
+          composerStop.snapshot,
+          environmentId,
+          composerStop.controller.dismiss,
+          messages,
+        );
+  const remoteStopBannerItems =
+    remoteStopBanner === null ? EMPTY_COMPOSER_BANNER_ITEMS : [remoteStopBanner];
   const composerBannerItems = (() => {
     const fallbackSelection = draftFallback?.selection;
     const defaultSelection =
@@ -2884,6 +2938,7 @@ export default function ChatView(props: ChatViewProps) {
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
         ...feedbackBannerItems,
+        ...remoteStopBannerItems,
         ...fallbackItems,
         ...limitRecoveryItems,
         ...extensionStatusItems,
@@ -2896,6 +2951,7 @@ export default function ChatView(props: ChatViewProps) {
     }
     return [
       ...feedbackBannerItems,
+      ...remoteStopBannerItems,
       ...fallbackItems,
       ...limitRecoveryItems,
       ...extensionStatusItems,
@@ -3013,9 +3069,10 @@ export default function ChatView(props: ChatViewProps) {
         composerRef.current?.isCaretAtStart() === true &&
         queuedRunsControlRef.current?.editLatest(event.repeat) === true,
       "thread.stop": ({ event }) => {
-        if (!canInterruptRunningThread) return false;
+        if (!canInterruptRunningThread && modelStop === null) return false;
         if (event.repeat) return;
-        if (composerRef.current) composerRef.current.requestStop();
+        if (modelStop !== null) void modelStop.press("composer");
+        else if (composerRef.current) composerRef.current.requestStop();
         else void onInterruptStable();
       },
     },
@@ -4058,7 +4115,11 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
-                            {!composerMounted ? null : (
+                            {!composerMounted ? (
+                              remoteStopBanner === null ? null : (
+                                <ComposerBannerStack items={remoteStopBannerItems} detached />
+                              )
+                            ) : (
                               <ChatComposer
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
@@ -4093,6 +4154,7 @@ export default function ChatView(props: ChatViewProps) {
                                 canSteer={!compactionBlocksSteer}
                                 deliveryRun={composerDeliveryRun}
                                 canInterrupt={canInterruptRunningThread}
+                                modelStop={modelStop}
                                 isSendBusy={
                                   (isSendBusy && !sendQueuesBehindSetup) ||
                                   (setupQueueSendThreadKey !== null &&
