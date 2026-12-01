@@ -13,6 +13,7 @@ export function SkillsActionButton(props: {
   readonly tone?: ButtonProps["tone"];
   readonly accessibilityLabel?: string | undefined;
   readonly hideWhenNotApplicable?: boolean | undefined;
+  readonly overrideDisabledReason?: string | undefined;
   readonly onPress: () => void;
 }) {
   const {
@@ -21,12 +22,20 @@ export function SkillsActionButton(props: {
     tone = "secondary",
     accessibilityLabel,
     hideWhenNotApplicable,
+    overrideDisabledReason,
   } = props;
   const gt = useGT();
-  if (hideWhenNotApplicable && !capability.enabled && capability.reason === "not-applicable") {
+  if (
+    hideWhenNotApplicable &&
+    !overrideDisabledReason &&
+    !capability.enabled &&
+    capability.reason === "not-applicable"
+  ) {
     return null;
   }
-  const reasonText = capability.enabled ? undefined : unavailableReasonLabel(capability.reason, gt);
+  const reasonText =
+    overrideDisabledReason ??
+    (capability.enabled ? undefined : unavailableReasonLabel(capability.reason, gt));
 
   if (!reasonText) {
     return (
@@ -89,6 +98,7 @@ export function SkillsRadioPill(props: {
   readonly selected: boolean;
   readonly capability?: SkillsCapability | undefined;
   readonly disabled?: boolean | undefined;
+  readonly pendingReason?: string | undefined;
   readonly onPress: () => void;
 }) {
   const gt = useGT();
@@ -97,7 +107,9 @@ export function SkillsRadioPill(props: {
   const reasonText =
     props.capability && !props.capability.enabled
       ? unavailableReasonLabel(props.capability.reason, gt)
-      : undefined;
+      : props.disabled
+        ? props.pendingReason
+        : undefined;
 
   return (
     <View className="max-w-full gap-0.5">
@@ -105,7 +117,7 @@ export function SkillsRadioPill(props: {
         accessibilityRole="radio"
         accessibilityLabel={props.label}
         accessibilityHint={reasonText}
-        accessibilityState={{ selected: props.selected, disabled }}
+        accessibilityState={{ selected: props.selected, checked: props.selected, disabled }}
         disabled={disabled}
         onPress={props.onPress}
         className={`min-h-10 justify-center rounded-full px-3.5 py-2 ${props.selected ? "bg-foreground" : disabled ? "bg-subtle-strong" : "bg-secondary"}`}

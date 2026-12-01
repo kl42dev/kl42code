@@ -1,4 +1,3 @@
-import { checkoutLockAction } from "@t3tools/client-runtime/state/libraryCheckout";
 import type {
   SkillsDetail,
   SkillsManagerAdapter,
@@ -25,7 +24,6 @@ export function SkillsCheckoutDetail(props: {
   const { adapter, snapshot, detail } = props;
   const gt = useGT();
   const [error, setError] = useState<string | null>(null);
-  const action = checkoutLockAction(detail.pin);
 
   return (
     <View className="gap-3">
@@ -87,7 +85,7 @@ export function SkillsCheckoutDetail(props: {
         <SkillsActionButton
           capability={snapshot.controls.writeLock}
           tone="primary"
-          label={action === "regenerate" ? gt("Regenerate lock") : gt("Generate lock")}
+          label={gt("Write lock")}
           onPress={async () => {
             setError(null);
             const res = await adapter.writeLock();

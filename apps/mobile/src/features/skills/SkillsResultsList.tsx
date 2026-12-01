@@ -11,6 +11,7 @@ import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimi
 import {
   badgeLabel,
   copyIdentitySummary,
+  inventoryInstanceStatusLabel,
   sourceDisplayLabel,
   sourceProgressSummary,
   sourceStatusLabel,
@@ -56,6 +57,21 @@ export function SkillsSourceStrip(props: {
             </View>
             {detailText ? (
               <Text className="text-xs text-foreground-muted">{detailText}</Text>
+            ) : null}
+            {source.id === "inventory" && progress?.inventory?.instances.length ? (
+              <View className="gap-0.5">
+                {progress.inventory.instances.map((instance) => (
+                  <Text key={instance.instanceId} className="text-xs text-foreground-muted">
+                    {instance.instanceId} ({instance.driver}) ·{" "}
+                    {inventoryInstanceStatusLabel(instance.status, gt)}
+                  </Text>
+                ))}
+                {progress.inventory.instancesTruncated ? (
+                  <Text className="text-xs text-foreground-muted">
+                    {gt("More provider instances not shown.")}
+                  </Text>
+                ) : null}
+              </View>
             ) : null}
             <View className="flex-row flex-wrap items-start gap-2 pt-0.5">
               <SkillsActionButton
@@ -126,6 +142,16 @@ export function SkillsRowItem(props: {
               <Text className="text-xs text-secondary-foreground">{badgeLabel(badge, gt)}</Text>
             </View>
           ))}
+        </View>
+      ) : null}
+      {row.tools.enabled || row.tools.reason !== "not-applicable" ? (
+        <View className="flex-row flex-wrap gap-2">
+          <SkillsActionButton
+            hideWhenNotApplicable
+            capability={row.tools}
+            label={gt("Package tools")}
+            onPress={() => adapter.openPackageTools(row.ref)}
+          />
         </View>
       ) : null}
       {pins.length > 0 ? (

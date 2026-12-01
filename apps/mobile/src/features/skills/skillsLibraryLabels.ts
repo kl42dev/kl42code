@@ -41,7 +41,9 @@ export function connectSpaceLabel(
   gt: GtFn,
 ): string {
   if (scope === "private") return gt("Personal");
-  return teams.find((team) => team.ref.scope === scope)?.displayName ?? fallbackTag(scope);
+  const known = teams.find((team) => team.ref.scope === scope)?.displayName;
+  if (known) return known;
+  return scope.startsWith("team:") ? gt("Team space") : gt("Connect space");
 }
 
 export function componentKindLabel(kind: LibraryComponentKind, gt: GtFn): string {

@@ -8,6 +8,7 @@ import type {
   SkillsSourceStatus,
   SkillsSourceView,
 } from "@t3tools/client-runtime/state/skillsManager";
+import type { SkillInventoryInstanceStatus } from "@t3tools/contracts";
 
 import { formatSkillsError, type GtFn } from "./skillsReasonLabels";
 
@@ -203,8 +204,32 @@ export function badgeLabel(badge: string, gt: GtFn): string {
       return gt("Manifest invalid");
     case "too-large":
       return gt("Too large for summary");
+    case "incomplete":
+      return gt("Incomplete summary");
+    case "unknown":
+      return gt("Summary unknown");
+    case "ok":
+      return gt("Ready");
     default:
       return fallbackTag(badge);
+  }
+}
+
+export function inventoryInstanceStatusLabel(
+  status: SkillInventoryInstanceStatus["status"],
+  gt: GtFn,
+): string {
+  switch (status) {
+    case "held":
+      return gt("Held metadata");
+    case "stale":
+      return gt("Out of date");
+    case "disabled":
+      return gt("Disabled");
+    case "unsupported":
+      return gt("Unsupported");
+    case "unavailable":
+      return gt("Unavailable");
   }
 }
 

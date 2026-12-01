@@ -169,7 +169,9 @@ export function SkillsTeamSelectorSection(props: {
           (team) => team.tools.enabled || team.tools.reason !== "not-applicable",
         )
       : [];
-  const showRetryTeams = snapshot.teamsStatus === "error" || snapshot.controls.retryTeams.enabled;
+  const showRetryTeams =
+    snapshot.controls.retryTeams.enabled ||
+    snapshot.controls.retryTeams.reason !== "not-applicable";
 
   if (selectableTeams.length === 0 && toolsSpaces.length === 0 && !showRetryTeams) return null;
 
