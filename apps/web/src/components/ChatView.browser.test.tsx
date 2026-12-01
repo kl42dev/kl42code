@@ -17,6 +17,7 @@ import {
   ProviderSessionId,
   RunId,
   ThreadId,
+  ThreadTasksError,
   TurnItemId,
   WS_METHODS,
   type DispatchGuardedRemoteComposerStopInput,
@@ -934,12 +935,24 @@ it.each(["button", "shortcut"] as const)(
   },
 );
 
-it.each(["composer", "shortcut without composer", "background", "local_work"] as const)(
+it.each([
+  ["composer", "composer", null, null],
+  ["shortcut without composer", "shortcut", null, null],
+  ["background", "background", null, null],
+  ["held local_work", "composer", "local_work", "hold"],
+  ["held local_work without composer", "shortcut", "local_work", "hold"],
+  ["held unsupported", "background", "unsupported", "hold"],
+  ["unsupported during a local send", "background", "unsupported", "send"],
+  ["local_work dismissed before shortcut", "composer", "local_work", "shortcut"],
+  ["local_work dismissed before background Stop", "composer", "local_work", "background"],
+] as const)(
   "routes remote Stop through the shared controller from %s",
-  async (source) => {
-    const name = `remote-stop-${source.replaceAll(" ", "-")}`;
-    const thread = threadWithHistory(name, 1);
-    const other = threadWithHistory(`${name}-other`, 1);
+  async (name, source, refusal, followUp) => {
+    const threadName = `remote-stop-${name.replaceAll(" ", "-")}`;
+    const hasBackground = source === "background" || followUp === "background";
+    const hasShortcut = source === "shortcut" || followUp === "shortcut" || followUp === "hold";
+    const thread = threadWithHistory(threadName, 1);
+    const other = threadWithHistory(`${threadName}-other`, 1);
     const run = thread.runs[0]!;
     const chunk = assistantItem(thread.id, run.id, "remote-stop-chunks", 3, "Chunk 0", true);
     const taskId = NodeId.make("remote-stop-child");
@@ -978,8 +991,8 @@ it.each(["composer", "shortcut without composer", "background", "local_work"] as
       [
         {
           ...thread,
-          ...(source === "shortcut without composer" ? { providerSubagentOf: other.id } : {}),
-          items: [...thread.items, chunk, ...(source === "background" ? [backgroundItem] : [])],
+          ...(source === "shortcut" ? { providerSubagentOf: other.id } : {}),
+          items: [...thread.items, chunk, ...(hasBackground ? [backgroundItem] : [])],
           subagents: [
             {
               id: taskId,
@@ -1009,11 +1022,14 @@ it.each(["composer", "shortcut without composer", "background", "local_work"] as
       ],
       {
         acceptCommands: true,
+        holdCommand: (command) =>
+          (followUp === "hold" && command.type === "thread.stop") ||
+          (followUp === "send" && command.type === "message.dispatch"),
         capabilities: {
           remoteComposerStopReadV1: true,
-          threadStop: source === "background" || source === "local_work",
+          threadStop: hasBackground || refusal !== null,
         },
-        ...(source === "shortcut without composer"
+        ...(hasShortcut
           ? {
               keybindings: mergeWithDefaultKeybindings(
                 compileResolvedKeybindingsConfig([{ key: "f8", command: "thread.stop" }]),
@@ -1024,14 +1040,17 @@ it.each(["composer", "shortcut without composer", "background", "local_work"] as
     );
     const reply = Promise.withResolvers<void>();
     const dispatch = vi.fn((_input: DispatchGuardedRemoteComposerStopInput) =>
-      Effect.as(
-        Effect.promise(() => reply.promise),
-        { sequence: 1 },
+      Effect.promise(() => reply.promise).pipe(
+        Effect.andThen(
+          refusal === "unsupported"
+            ? Effect.fail(new ThreadTasksError({ reason: "unsupported" }))
+            : Effect.succeed({ sequence: 1 }),
+        ),
       ),
     );
     const feedback = vi.fn((input: SubscribeRemoteComposerStopInput) => {
       const outcome =
-        source === "local_work"
+        refusal === "local_work"
           ? ({ presentationState: "unverified", reason: "local_work" } as const)
           : ({ presentationState: "confirmed", reason: "removed" } as const);
       return Stream.make({
@@ -1071,6 +1090,13 @@ it.each(["composer", "shortcut without composer", "background", "local_work"] as
       ),
     );
     await vi.waitFor(() => expect(controller.getSnapshot().handlesPress).toBe(true));
+    if (hasShortcut) {
+      await vi.waitFor(() =>
+        expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
+          expect.objectContaining({ command: "thread.stop" }),
+        ),
+      );
+    }
     expect(dispatch).not.toHaveBeenCalled();
     expect(feedback).not.toHaveBeenCalled();
     const legacyStops = () =>
@@ -1082,17 +1108,17 @@ it.each(["composer", "shortcut without composer", "background", "local_work"] as
       name: source === "background" ? "Stop thread" : "Stop generation",
       exact: true,
     });
-    if (source === "shortcut without composer") {
+    const pendingStop = screen.getByRole("button", {
+      name: source === "background" ? "Stopping..." : "Stopping",
+      exact: true,
+    });
+    const pressStop = () =>
+      source === "shortcut" ? userEvent.keyboard("{F8}") : userEvent.click(stop);
+    if (source === "shortcut") {
       expect(screen.getByTestId("composer-editor").query()).toBeNull();
-      await vi.waitFor(() =>
-        expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
-          expect.objectContaining({ command: "thread.stop" }),
-        ),
-      );
-      await userEvent.keyboard("{F8}");
     } else {
       await expect.element(stop).toBeEnabled();
-      if (source === "composer") {
+      if (name === "composer") {
         await act(() =>
           emitThreadEvent(thread.id, {
             type: "turn-item.updated",
@@ -1117,36 +1143,80 @@ it.each(["composer", "shortcut without composer", "background", "local_work"] as
         expect(dispatch).not.toHaveBeenCalled();
         expect(feedback).not.toHaveBeenCalled();
       }
-      await userEvent.click(stop);
     }
+    await pressStop();
     await expect.element(screen.getByText("Stopping remote work…")).toBeVisible();
-    if (source !== "shortcut without composer") {
-      await expect
-        .element(
-          screen.getByRole("button", {
-            name: source === "background" ? "Stopping..." : "Stopping",
-            exact: true,
-          }),
-        )
-        .toBeDisabled();
-    }
+    if (source !== "shortcut") await expect.element(pendingStop).toBeDisabled();
     expect(legacyStops()).toEqual([]);
     await act(() => reply.resolve());
-    if (source === "local_work") {
+    if (refusal !== null) {
       const notice = screen.getByText(
-        "This thread also has local work. Press Stop again to stop it here.",
+        refusal === "local_work"
+          ? "This thread also has local work. Press Stop again to stop it here."
+          : "Stop could not be sent this way. Press Stop again.",
       );
       await expect.element(notice).toBeVisible();
       expect(legacyStops()).toEqual([]);
-      await userEvent.click(stop);
+      if (followUp === "send") {
+        await userEvent.click(screen.getByTestId("composer-editor"));
+        await insertText("Start local work");
+        await userEvent.click(screen.getByRole("button", { name: "Submit message", exact: true }));
+        await vi.waitFor(() =>
+          expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(
+            true,
+          ),
+        );
+        try {
+          expect(controller.getSnapshot()).toMatchObject({
+            phase: "settled",
+            notice: "unsupported",
+            handlesPress: true,
+          });
+          expect(stop.element()).toBeDisabled();
+        } finally {
+          await act(() => rejectPendingCommand("Send was rejected"));
+        }
+        return;
+      }
+      if (followUp !== "hold") {
+        await userEvent.click(screen.getByRole("button", { name: "Dismiss Stop result" }));
+        await expect.element(notice).not.toBeInTheDocument();
+        expect(stop.query()).toBeEnabled();
+        if (followUp === "shortcut") await userEvent.keyboard("{F8}");
+        else
+          await userEvent.click(screen.getByRole("button", { name: "Stop thread", exact: true }));
+        await expect.element(notice).toBeVisible();
+        expect(dispatch).toHaveBeenCalledTimes(2);
+        expect(legacyStops()).toEqual([]);
+        return;
+      }
+
+      await pressStop();
       await vi.waitFor(() =>
         expect(legacyStops()).toEqual([
           expect.objectContaining({ type: "thread.stop", threadId: thread.id }),
         ]),
       );
-      await expect.element(notice).not.toBeInTheDocument();
+      try {
+        await expect.element(notice).not.toBeInTheDocument();
+        expect(controller.getSnapshot()).toMatchObject({
+          phase: "pending",
+          handlesPress: true,
+          feedback: null,
+        });
+        if (source !== "shortcut") {
+          await expect.element(pendingStop).toBeDisabled();
+          await act(() => (pendingStop.element() as HTMLButtonElement).click());
+        }
+        await userEvent.keyboard("{F8}");
+      } finally {
+        await act(() => rejectPendingCommand("Stop was rejected"));
+      }
+      await expect.element(screen.getByText("Stop was rejected", { exact: true })).toBeVisible();
+      if (source !== "shortcut") await expect.element(stop).toBeEnabled();
+      expect(legacyStops()).toHaveLength(1);
       expect(dispatch).toHaveBeenCalledOnce();
-      expect(feedback).toHaveBeenCalledOnce();
+      expect(feedback).toHaveBeenCalledTimes(refusal === "local_work" ? 1 : 0);
       return;
     }
     const confirmed = screen.getByText("Remote Stop confirmed");

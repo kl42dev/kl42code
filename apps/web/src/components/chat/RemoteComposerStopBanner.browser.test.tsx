@@ -4,6 +4,9 @@ import type { ComposerStopSnapshot } from "@t3tools/client-runtime/state/remote-
 import fixture from "@t3tools/client-runtime/state/remote-composer-stop.fixture.json" with { type: "json" };
 import { EnvironmentId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
+import stylesheet from "~/index.css?inline";
+import { m } from "~/i18n/messages";
 import { act, render } from "../../../test/render";
 import { ComposerBannerStack } from "./ComposerBannerStack";
 import { remoteComposerStopBannerItem } from "./ThreadActivityBanners";
@@ -39,6 +42,9 @@ it.each(Object.entries(fixture))("renders the %s feedback snapshot", async (_key
   const snapshot = value as ComposerStopSnapshot;
   const dismiss = vi.fn();
   const item = remoteComposerStopBannerItem(snapshot, EnvironmentId.make("parent"), dismiss);
+  if (snapshot.feedback?.entries.length === 0 && snapshot.notice === null) {
+    expect(item).not.toHaveProperty("children");
+  }
   await using screen = await render(<ComposerBannerStack items={item ? [item] : []} detached />);
 
   if (snapshot.feedback === null) {
@@ -75,4 +81,32 @@ it.each(Object.entries(fixture))("renders the %s feedback snapshot", async (_key
   } else {
     expect(button.query()).toBeNull();
   }
+});
+
+it("wraps the German child Stop link within a narrow banner", async () => {
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  await page.viewport(360, 700);
+  const german = "Öffne den untergeordneten Thread, um die Arbeit dort zu stoppen";
+  const item = remoteComposerStopBannerItem(
+    fixture.phase_unsupported as ComposerStopSnapshot,
+    EnvironmentId.make("parent"),
+    () => {},
+    ((message, variables) => {
+      const english = m(message, variables);
+      return english === "Open the child thread to stop it there" ? german : english;
+    }) as typeof m,
+  );
+  await using screen = await render(
+    <div style={{ width: "328px", maxWidth: "100%" }}>
+      <ComposerBannerStack items={item ? [item] : []} detached />
+    </div>,
+  );
+  const banner = screen.container.querySelector("[data-slot=composer-banner]")!;
+  const link = screen.getByRole("link", { name: german }).element();
+  expect(link.getBoundingClientRect().right).toBeLessThanOrEqual(
+    banner.getBoundingClientRect().right,
+  );
 });
