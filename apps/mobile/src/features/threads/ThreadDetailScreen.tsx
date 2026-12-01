@@ -319,7 +319,6 @@ export interface ThreadDetailScreenProps {
   readonly activeThreadBusy: boolean;
   readonly canStopThread: boolean;
   readonly composerStop?: MobileComposerStopBinding;
-  readonly onOpenStopChild?: (child: ScopedThreadRef, destinationLabel: string | null) => void;
   readonly hasInterruptibleRecovery?: boolean;
   readonly cancellingWorktreeSetup?: boolean;
   readonly queuedRunEdit: QueuedRunEdit | null;
@@ -778,17 +777,6 @@ function ThreadDetailBody(
   const stopSnapshot = props.composerStop?.snapshot ?? EMPTY_COMPOSER_STOP_SNAPSHOT;
   const stopHandlesPress = stopSnapshot.handlesPress;
   const backgroundStopPending = stopHandlesPress ? stopSnapshot.phase === "pending" : statusPending;
-  const handleOpenStopChild = (child: ScopedThreadRef, destinationLabel: string | null) => {
-    Keyboard.dismiss();
-    if (props.onOpenStopChild !== undefined) {
-      props.onOpenStopChild(child, destinationLabel);
-      return;
-    }
-    openLinkedThread({
-      environmentId: String(child.environmentId),
-      threadId: String(child.threadId),
-    });
-  };
   const [lifecycleNow, setLifecycleNow] = useState(() => new Date().toISOString());
   useFocusEffect(
     useCallback(() => {
@@ -2003,9 +1991,9 @@ function ThreadDetailBody(
                     {stopSnapshot.feedback !== null ? (
                       <ThreadComposerStopFeedback
                         snapshot={stopSnapshot}
+                        viaEnvironmentId={props.environmentId}
                         announcementTracker={props.composerStop?.announcementTracker ?? null}
                         onDismiss={() => props.composerStop?.dismiss()}
-                        onOpenChild={handleOpenStopChild}
                       />
                     ) : null}
                     {freshSessionAvailable ? (

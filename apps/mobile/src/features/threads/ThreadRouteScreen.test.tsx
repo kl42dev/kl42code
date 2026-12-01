@@ -113,6 +113,11 @@ const { Slot, mocks } = vi.hoisted(() => ({
     confirm: vi.fn(),
     openDirectThread: vi.fn(),
     openLinkedThreadRead: vi.fn(),
+    keyboardDismiss: vi.fn(),
+    openThreadLinkCalls: [] as Array<
+      readonly [EnvironmentId | null, { readonly readPeerNames?: boolean } | undefined]
+    >,
+    environmentsHookCalls: 0,
     environmentPresentations: new Map<
       EnvironmentId,
       { readonly connection: { readonly phase: string } }
@@ -286,7 +291,7 @@ vi.mock("react-native", () => ({
       mocks.announceForAccessibilityWithOptions(...args),
   },
   AppState: { addEventListener: () => ({ remove: () => {} }) },
-  Keyboard: { dismiss: vi.fn() },
+  Keyboard: { dismiss: () => mocks.keyboardDismiss() },
   View: ({ children, className }: { children?: ReactNode; className?: string }) => (
     <div data-classname={className}>{children}</div>
   ),
@@ -841,7 +846,10 @@ vi.mock("./threadMessageJump", () => ({
 }));
 vi.mock("./threadStreamHaptics", () => ({ threadStreamHaptics: () => ({}) }));
 vi.mock("../../state/environments", () => ({
-  useEnvironments: () => ({ presentationById: mocks.environmentPresentations }),
+  useEnvironments: () => {
+    mocks.environmentsHookCalls += 1;
+    return { presentationById: mocks.environmentPresentations };
+  },
 }));
 vi.mock("../../state/peerLinks", () => ({
   useLinkedEnvironments: (envId: EnvironmentId | null) => {
@@ -854,6 +862,18 @@ vi.mock("./useOpenLinkedThread", () => ({
   useOpenLinkedThread: () => mocks.openDirectThread,
   useOpenLinkedThreadRead: () => mocks.openLinkedThreadRead,
 }));
+vi.mock("./useOpenThreadLink", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./useOpenThreadLink")>();
+  return {
+    useOpenThreadLink: (
+      viaEnvironmentId: EnvironmentId | null,
+      options?: { readonly readPeerNames?: boolean },
+    ) => {
+      mocks.openThreadLinkCalls.push([viaEnvironmentId, options]);
+      return actual.useOpenThreadLink(viaEnvironmentId, options);
+    },
+  };
+});
 vi.mock("./useRememberThreadProject", () => ({ useRememberThreadProject: () => {} }));
 vi.mock("./useStartSideChat", () => ({ useStartSideChat: () => vi.fn() }));
 vi.mock("./useThreadStatusAnnouncements", () => ({ useThreadStatusAnnouncements: () => {} }));
@@ -878,6 +898,9 @@ beforeEach(() => {
   mocks.confirm.mockReset();
   mocks.openDirectThread.mockReset();
   mocks.openLinkedThreadRead.mockReset();
+  mocks.keyboardDismiss.mockReset();
+  mocks.openThreadLinkCalls.length = 0;
+  mocks.environmentsHookCalls = 0;
   mocks.environmentPresentations.clear();
   mocks.linkedEnvironmentNames.clear();
   mocks.peerNameQueries.length = 0;
@@ -1297,38 +1320,89 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     expect(mocks.interruptTurn).not.toHaveBeenCalled();
   });
 
-  it("opens the authorized child via linked read without waiting for peer names, and prefers a live direct connection when available", () => {
-    const stub = makeStubController(presentationFixture.phase_unsupported as ComposerStopSnapshot);
+  it("mounts the child-link opener only while feedback is visible and routes links across all three connection cases", () => {
+    const stub = makeStubController(EMPTY_COMPOSER_STOP_SNAPSHOT);
     mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), stub.controller);
     renderRoute();
 
-    const link = container.querySelector('button[role="link"]') as HTMLButtonElement;
-    expect(link.getAttribute("aria-label")).toContain("Remote environment");
+    // With no feedback, the route mounts no child-link opener and does not subscribe to environments.
+    expect(mocks.openThreadLinkCalls).toEqual([]);
+    expect(mocks.environmentsHookCalls).toBe(0);
+    expect(mocks.peerNameQueries).toEqual([]);
 
-    // Unpaired peer with empty peer names -> linked read through parent using the frame's label.
-    act(() => link.click());
+    const phaseUnsupported = presentationFixture.phase_unsupported as ComposerStopSnapshot;
+    act(() => stub.setSnapshot(phaseUnsupported));
+    expect(mocks.openThreadLinkCalls).toEqual([
+      [mocks.selectedThreadRef.environmentId, { readPeerNames: false }],
+    ]);
+    expect(mocks.environmentsHookCalls).toBeGreaterThan(0);
+
+    const link = () => container.querySelector('button[role="link"]') as HTMLButtonElement;
+    expect(link().getAttribute("aria-label")).toContain("Remote environment");
+
+    // Case 1: Unpaired peer with empty peer names -> linked read through parent using the frame's label.
+    act(() => link().click());
+    expect(mocks.keyboardDismiss).toHaveBeenCalledTimes(1);
     expect(mocks.openDirectThread).not.toHaveBeenCalled();
     expect(mocks.openLinkedThreadRead).toHaveBeenCalledExactlyOnceWith(
       { environmentId: "peer", threadId: "child" },
       { viaEnvironmentId: mocks.selectedThreadRef.environmentId, label: "Remote environment" },
       null,
     );
-    // Route does not subscribe to the parent's peer-names query just to open frame-supplied child links.
+    // Card does not subscribe to the parent's peer-names query just to open frame-supplied child links.
     expect(mocks.peerNameQueries.every((envId) => envId === null)).toBe(true);
 
-    // Live direct connection to the child environment -> prefers direct thread navigation.
+    // Case 2: Unpaired peer with missing destinationLabel -> linked read falls back to child environment id.
     mocks.openDirectThread.mockReset();
     mocks.openLinkedThreadRead.mockReset();
+    mocks.keyboardDismiss.mockReset();
+    act(() =>
+      stub.setSnapshot({
+        ...phaseUnsupported,
+        feedback: {
+          ...phaseUnsupported.feedback!,
+          entries: phaseUnsupported.feedback!.entries.map((entry) => ({
+            ...entry,
+            destinationLabel: null,
+          })),
+        },
+      }),
+    );
+    act(() => link().click());
+    expect(mocks.keyboardDismiss).toHaveBeenCalledTimes(1);
+    expect(mocks.openDirectThread).not.toHaveBeenCalled();
+    expect(mocks.openLinkedThreadRead).toHaveBeenCalledExactlyOnceWith(
+      { environmentId: "peer", threadId: "child" },
+      { viaEnvironmentId: mocks.selectedThreadRef.environmentId, label: "peer" },
+      null,
+    );
+    expect(mocks.peerNameQueries.every((envId) => envId === null)).toBe(true);
+
+    // Case 3: Live direct connection to the child environment -> prefers direct thread navigation.
+    mocks.openDirectThread.mockReset();
+    mocks.openLinkedThreadRead.mockReset();
+    mocks.keyboardDismiss.mockReset();
     mocks.environmentPresentations.set(EnvironmentId.make("peer"), {
       connection: { phase: "connected" },
     });
     renderRoute();
-    act(() => (container.querySelector('button[role="link"]') as HTMLButtonElement).click());
+    act(() => link().click());
+    expect(mocks.keyboardDismiss).toHaveBeenCalledTimes(1);
     expect(mocks.openLinkedThreadRead).not.toHaveBeenCalled();
     expect(mocks.openDirectThread).toHaveBeenCalledExactlyOnceWith({
       environmentId: "peer",
       threadId: "child",
     });
+
+    // Clearing feedback unmounts the opener; subsequent route renders mount no opener or environment hook.
+    act(() => stub.setSnapshot(EMPTY_COMPOSER_STOP_SNAPSHOT));
+    mocks.openThreadLinkCalls.length = 0;
+    mocks.environmentsHookCalls = 0;
+    mocks.peerNameQueries.length = 0;
+    renderRoute();
+    expect(mocks.openThreadLinkCalls).toEqual([]);
+    expect(mocks.environmentsHookCalls).toBe(0);
+    expect(mocks.peerNameQueries).toEqual([]);
   });
 
   it.each([
@@ -2960,6 +3034,8 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
           expect(feedbackStreams).toEqual([]);
           expect(mocks.interruptTurn).not.toHaveBeenCalled();
           expect(mocks.announceForAccessibilityWithOptions).not.toHaveBeenCalled();
+          expect(mocks.openThreadLinkCalls).toEqual([]);
+          expect(mocks.environmentsHookCalls).toBe(0);
         } finally {
           act(() => root.unmount());
           registry.dispose();

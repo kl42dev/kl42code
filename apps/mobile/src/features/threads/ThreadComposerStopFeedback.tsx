@@ -1,8 +1,8 @@
 import type { ComposerStopSnapshot } from "@t3tools/client-runtime/state/remote-composer-stop";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useRef } from "react";
-import { AccessibilityInfo, Platform, Pressable, ScrollView, View } from "react-native";
+import { AccessibilityInfo, Keyboard, Platform, Pressable, ScrollView, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import {
@@ -14,6 +14,7 @@ import {
   presentComposerStopFeedback,
   type PresentedComposerStopEntry,
 } from "./composerStopPresentation";
+import { useOpenThreadLink } from "./useOpenThreadLink";
 
 function entryKey(entry: PresentedComposerStopEntry, index: number): string {
   const child = entry.openChild?.child;
@@ -23,7 +24,65 @@ function entryKey(entry: PresentedComposerStopEntry, index: number): string {
   return `${entry.state}:${entry.destinationLabel ?? ""}:${index}`;
 }
 
-export function ThreadComposerStopFeedback(props: {
+export type ThreadComposerStopFeedbackProps = {
+  readonly snapshot: ComposerStopSnapshot;
+  readonly onDismiss: () => void;
+  readonly announcementTracker?: ComposerStopAnnouncementTracker | null;
+} & (
+  | {
+      readonly onOpenChild: (child: ScopedThreadRef, destinationLabel: string | null) => void;
+      readonly viaEnvironmentId?: never;
+    }
+  | {
+      readonly viaEnvironmentId: EnvironmentId;
+      readonly onOpenChild?: never;
+    }
+);
+
+export function ThreadComposerStopFeedback(props: ThreadComposerStopFeedbackProps) {
+  if (props.onOpenChild !== undefined) {
+    return (
+      <ThreadComposerStopFeedbackCard
+        snapshot={props.snapshot}
+        announcementTracker={props.announcementTracker}
+        onDismiss={props.onDismiss}
+        onOpenChild={props.onOpenChild}
+      />
+    );
+  }
+  return (
+    <ThreadComposerStopFeedbackWithOpener
+      viaEnvironmentId={props.viaEnvironmentId}
+      snapshot={props.snapshot}
+      announcementTracker={props.announcementTracker}
+      onDismiss={props.onDismiss}
+    />
+  );
+}
+
+function ThreadComposerStopFeedbackWithOpener(props: {
+  readonly viaEnvironmentId: EnvironmentId;
+  readonly snapshot: ComposerStopSnapshot;
+  readonly onDismiss: () => void;
+  readonly announcementTracker?: ComposerStopAnnouncementTracker | null;
+}) {
+  const openThreadLink = useOpenThreadLink(props.viaEnvironmentId, {
+    readPeerNames: false,
+  });
+  return (
+    <ThreadComposerStopFeedbackCard
+      snapshot={props.snapshot}
+      announcementTracker={props.announcementTracker}
+      onDismiss={props.onDismiss}
+      onOpenChild={(child, destinationLabel) => {
+        Keyboard.dismiss();
+        openThreadLink(child, null, destinationLabel ?? String(child.environmentId));
+      }}
+    />
+  );
+}
+
+function ThreadComposerStopFeedbackCard(props: {
   readonly snapshot: ComposerStopSnapshot;
   readonly onDismiss: () => void;
   readonly onOpenChild: (child: ScopedThreadRef, destinationLabel: string | null) => void;

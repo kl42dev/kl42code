@@ -146,7 +146,6 @@ import { openSettings } from "../settings/settings-navigation";
 import { ThreadInspectorHeader, type ThreadInspectorPresentation } from "./thread-inspector-header";
 import { InspectorContentScope, ThreadInspectorPreview } from "./thread-inspector-preview";
 import { useStartSideChat } from "./useStartSideChat";
-import { useOpenThreadLink } from "./useOpenThreadLink";
 import { useThreadStatusAnnouncements } from "./useThreadStatusAnnouncements";
 import type { ThreadInspectorMode, ThreadInspectorTarget } from "./thread-inspector-navigation";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
@@ -476,9 +475,6 @@ function ThreadRouteContent({
     detailBehind: composer.selectedThreadDetailBehindShell,
   });
   const interruptThreadTurn = useAtomCommand(threadEnvironment.interruptTurn, "thread interrupt");
-  const openThreadLink = useOpenThreadLink(selectedThread?.environmentId ?? null, {
-    readPeerNames: false,
-  });
   const resumeThreadQueue = useAtomCommand(threadEnvironment.resumeThreadQueue, {
     label: "resume queue",
     reportFailure: false,
@@ -1158,9 +1154,6 @@ function ThreadRouteContent({
             composer.composerStop.snapshot.handlesPress
           }
           composerStop={composer.composerStop}
-          onOpenStopChild={(child, destinationLabel) =>
-            openThreadLink(child, null, destinationLabel ?? String(child.environmentId))
-          }
           hasInterruptibleRecovery={
             !awaitingBootstrapTurn && composer.hasInterruptibleManagedHostRecovery
           }
