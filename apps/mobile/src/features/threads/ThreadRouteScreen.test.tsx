@@ -921,7 +921,7 @@ afterEach(() => {
 
 describe("ThreadComposerStopFeedback presentation fixture coverage", () => {
   it("mounts every entry of remoteComposerStop.fixture.json without raw tags and with exact copy, notices, links, and coarse forms", () => {
-    expect(FIXTURE_ENTRIES).toHaveLength(28);
+    expect(FIXTURE_ENTRIES).toHaveLength(30);
 
     for (const [name, snapshot] of FIXTURE_ENTRIES) {
       expect(typeof snapshot.handlesPress, `entry ${name} handlesPress`).toBe("boolean");
