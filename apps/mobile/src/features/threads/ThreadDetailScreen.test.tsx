@@ -811,12 +811,12 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
         <ThreadDetailScreen
           {...makeProps({
             pendingBackgroundTasks: [
-              { taskId: "remote-1", kind: "subagent", label: "Remote task" },
+              { taskId: "remote-1", kind: "subagent", description: "Remote task" },
             ],
           })}
           composerStop={{
             snapshot: {
-              action: { kind: "guarded_remote", enabled: true },
+              action: { kind: "guarded_remote", enabled: true, label: "stop_thread" },
               handlesPress: true,
               phase: "pending",
               feedback: { headline: "pending", entries: [] },

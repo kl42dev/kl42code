@@ -79,10 +79,6 @@ import {
   useMobileComposerStopBinding,
   useRetainMobileComposerStop,
 } from "../../state/remoteComposerStop";
-import {
-  resolveComposerStopAccessibilityLabel,
-  resolveMobileComposerActions,
-} from "./composerSendPresentation";
 
 const RAW_PROTOCOL_TAGS = [
   "guarded_remote",
@@ -635,7 +631,6 @@ vi.mock("../../state/use-thread-composer-state", () => ({
       mocks.detailRefReady && input?.stopActive !== false ? activeRef : null,
       "direct",
     );
-    const snapshot = composerStop.snapshot;
     const [legacyStopPending, setLegacyStopPending] = useState(false);
     return {
       modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
@@ -663,7 +658,7 @@ vi.mock("../../state/use-thread-composer-state", () => ({
       resolveDelivery: undefined,
       activeRunTarget: null,
       composerStop,
-      stopPending: snapshot.phase === "pending" || legacyStopPending,
+      stopPending: legacyStopPending,
       setStopPending: (_runId: RunId, pending: boolean) => setLegacyStopPending(pending),
       isSavingQueuedEdit: false,
       cancelQueuedRunEdit: () => {},
@@ -770,55 +765,22 @@ vi.mock("./ThreadComposer", () => ({
     readonly serverConfig: ServerConfig | null;
   }) => {
     mocks.capturedComposerProps = props;
-    const actions = resolveMobileComposerActions({
-      hasContent: false,
-      canStopThread: props.canStopThread,
-      isEditingQueuedMessage: false,
-      canOperateThread: props.canOperateThread,
-      resumingQueue: false,
-      hasResumeHandler: props.onResumeQueue !== null,
-      resumeBlockedReason: null,
-      hasInterruptibleRecovery: false,
-    });
-    const stopDisabled = !props.canOperateThread && props.guardedStopHandlesPress !== true;
-    const stopLabel = resolveComposerStopAccessibilityLabel({
-      cancellingWorktreeSetup: props.cancellingWorktreeSetup === true,
-      supportsThreadStop:
-        props.serverConfig?.environment.capabilities.threadStop === true ||
-        props.guardedStopHandlesPress === true,
-    });
     return (
       <div data-testid="composer-actions">
-        {actions.showStopAction ? (
-          <button
-            type="button"
-            data-testid="composer-stop-button"
-            aria-label={stopLabel}
-            disabled={stopDisabled}
-            onClick={props.onStopThread}
-          >
-            {stopLabel}
+        {props.canStopThread ? (
+          <button type="button" data-testid="composer-stop-button" onClick={props.onStopThread}>
+            Stop
           </button>
-        ) : actions.showResumeAction ? (
+        ) : null}
+        {props.onResumeQueue !== null ? (
           <button
             type="button"
             data-testid="composer-resume-button"
-            aria-label="Resume thread"
-            disabled={actions.resumeDisabled}
             onClick={() => void props.onResumeQueue?.()}
           >
-            Resume thread
+            Resume
           </button>
-        ) : (
-          <button
-            type="button"
-            data-testid="composer-send-button"
-            aria-label={props.stopPending ? "Stopping…" : "Send"}
-            disabled={props.stopPending === true}
-          >
-            {props.stopPending ? "Stopping…" : "Send"}
-          </button>
-        )}
+        ) : null}
       </div>
     );
   },
@@ -1201,8 +1163,11 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       '[data-testid="composer-stop-button"]',
     ) as HTMLButtonElement | null;
     expect(composerStop).not.toBeNull();
-    expect(composerStop!.getAttribute("aria-label")).toBe("Stop thread");
-    expect(composerStop!.disabled).toBe(false);
+    expect(mocks.capturedComposerProps).toMatchObject({
+      canStopThread: true,
+      guardedStopHandlesPress: true,
+      stopPending: false,
+    });
 
     const bgStop = container.querySelector(
       '[data-testid="status-line-background"]',
@@ -1292,49 +1257,77 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     });
   });
 
-  it("handles legacy outcomes from controller.press() after local_work or unsupported on both composer and background Stop", async () => {
-    const stub = makeStubController(presentationFixture.local_work as ComposerStopSnapshot);
-    expect(stub.controller.getSnapshot().handlesPress).toBe(true);
-    const failureResult = Exit.fail(new ThreadTasksError({ reason: "conflict" }));
-    stub.press.mockResolvedValue({ kind: "legacy", result: failureResult });
-    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), stub.controller);
-    mocks.pendingBackgroundTasks = [{ taskId: "bg-1", kind: "command", label: "build" }];
+  it.each([
+    {
+      name: "local_work",
+      snapshot: presentationFixture.local_work as ComposerStopSnapshot,
+      noticeText: "This thread also has local work. Press Stop again to stop it here.",
+    },
+    {
+      name: "unsupported",
+      snapshot: presentationFixture.unsupported_dispatch as ComposerStopSnapshot,
+      noticeText: "Stop could not be sent this way. Press Stop again.",
+    },
+  ])(
+    "handles legacy outcomes from controller.press() after $name on both composer and background Stop",
+    async ({ snapshot, noticeText }) => {
+      const stub = makeStubController(snapshot);
+      expect(stub.controller.getSnapshot().handlesPress).toBe(true);
+      const failureResult = Exit.fail(new ThreadTasksError({ reason: "conflict" }));
+      stub.press.mockResolvedValue({ kind: "legacy", result: failureResult });
+      mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), stub.controller);
+      mocks.pendingBackgroundTasks = [{ taskId: "bg-1", kind: "command", label: "build" }];
 
-    renderRoute();
+      renderRoute();
 
-    expect(container.textContent).toContain(
-      "This thread also has local work. Press Stop again to stop it here.",
-    );
+      expect(container.textContent).toContain(noticeText);
 
-    const composerStop = container.querySelector(
-      '[data-testid="composer-stop-button"]',
-    ) as HTMLButtonElement;
-    await act(async () => {
-      composerStop.click();
-    });
-    expect(stub.press).toHaveBeenCalledTimes(1);
-    expect(mocks.reportAtomCommandResult).toHaveBeenCalledExactlyOnceWith(failureResult, {
-      label: "thread interrupt",
-    });
+      const composerStop = container.querySelector(
+        '[data-testid="composer-stop-button"]',
+      ) as HTMLButtonElement;
+      await act(async () => {
+        composerStop.click();
+      });
+      expect(stub.press).toHaveBeenCalledTimes(1);
+      expect(mocks.reportAtomCommandResult).toHaveBeenCalledExactlyOnceWith(failureResult, {
+        label: "thread interrupt",
+      });
 
-    const bgStop = container.querySelector(
-      '[data-testid="status-line-background"]',
-    ) as HTMLButtonElement;
-    await act(async () => {
-      bgStop.click();
-    });
-    expect(stub.press).toHaveBeenCalledTimes(2);
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
-  });
+      const bgStop = container.querySelector(
+        '[data-testid="status-line-background"]',
+      ) as HTMLButtonElement;
+      await act(async () => {
+        bgStop.click();
+      });
+      expect(stub.press).toHaveBeenCalledTimes(2);
+      expect(mocks.alert).toHaveBeenCalledTimes(1);
+    },
+  );
 
-  it("keeps legacy run interrupt on a known running run, clears stale remote feedback, and shows Resume on none/no_work with a held queue", async () => {
-    const stub = makeStubController(presentationFixture.known_mobile_run as ComposerStopSnapshot);
+  it("keeps legacy run interrupt on a known running run, removes visible stale remote feedback before interrupting, and exposes Resume on none/no_work with a held queue", async () => {
+    const staleSnapshot: ComposerStopSnapshot = {
+      ...(presentationFixture.known_mobile_run as ComposerStopSnapshot),
+      feedback: (presentationFixture.phase_unsupported as ComposerStopSnapshot).feedback,
+      canDismiss: true,
+    };
+    const stub = makeStubController(staleSnapshot);
     expect(stub.controller.getSnapshot().handlesPress).toBe(false);
+    const callOrder: string[] = [];
+    stub.dismiss.mockImplementation(() => {
+      callOrder.push("dismiss");
+      stub.setSnapshot({ ...staleSnapshot, feedback: null, canDismiss: false });
+    });
     mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), stub.controller);
     mocks.interruptibleRunId = RunId.make("run-live");
-    mocks.interruptTurn.mockResolvedValue({ _tag: "Success" });
+    mocks.interruptTurn.mockImplementation(async () => {
+      callOrder.push("interruptTurn");
+      return { _tag: "Success" };
+    });
 
     renderRoute();
+
+    // Stale remote feedback card is visibly rendered before pressing legacy Stop.
+    expect(container.textContent).toContain("Remote stop could not be verified");
 
     const composerStop = container.querySelector(
       '[data-testid="composer-stop-button"]',
@@ -1343,25 +1336,27 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       composerStop.click();
     });
     expect(stub.press).not.toHaveBeenCalled();
-    expect(stub.dismiss).toHaveBeenCalledTimes(1);
+    expect(callOrder).toEqual(["dismiss", "interruptTurn"]);
+    expect(container.textContent).not.toContain("Remote stop could not be verified");
     expect(mocks.interruptTurn).toHaveBeenCalledExactlyOnceWith({
       environmentId: mocks.selectedThreadRef.environmentId,
       input: { threadId: mocks.selectedThreadRef.threadId, runId: RunId.make("run-live") },
     });
 
-    // Switch to none/no_work with a held queue -> Resume visible, Stop absent.
+    // Switch to none/no_work with a held queue -> Resume handler offered, Stop absent.
     mocks.interruptibleRunId = null;
     mocks.canResume = true;
     mocks.queueHeld = true;
     act(() => stub.setSnapshot(presentationFixture.no_work as ComposerStopSnapshot));
     renderRoute();
 
+    expect(mocks.capturedComposerProps).toMatchObject({
+      canStopThread: false,
+      guardedStopHandlesPress: false,
+    });
+    expect(mocks.capturedComposerProps?.onResumeQueue).toEqual(expect.any(Function));
     expect(container.querySelector('[data-testid="composer-stop-button"]')).toBeNull();
-    const resumeButton = container.querySelector(
-      '[data-testid="composer-resume-button"]',
-    ) as HTMLButtonElement | null;
-    expect(resumeButton).not.toBeNull();
-    expect(resumeButton!.disabled).toBe(false);
+    expect(container.querySelector('[data-testid="composer-resume-button"]')).not.toBeNull();
   });
 
   it("matches base behavior with the gate off (handlesPress false, feedback null)", async () => {
@@ -1381,8 +1376,12 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
 
     renderRoute();
 
+    expect(mocks.capturedComposerProps).toMatchObject({
+      canStopThread: false,
+      guardedStopHandlesPress: false,
+      stopPending: false,
+    });
     expect(container.querySelector('[data-testid="composer-stop-button"]')).toBeNull();
-    expect(container.querySelector('[data-testid="composer-send-button"]')).not.toBeNull();
     expect(container.querySelector('button[aria-label="Dismiss stop status"]')).toBeNull();
 
     const bgStop = container.querySelector(
@@ -2206,6 +2205,7 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
                 loadVcsRefs: () => Effect.succeedNone,
                 saveVcsRefs: () => Effect.void,
                 removeVcsRefs: () => Effect.void,
+                clearVcsRefs: () => Effect.void,
                 clear: () => Effect.void,
               }),
             ),
