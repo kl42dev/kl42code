@@ -404,18 +404,19 @@ gets the same revisions. Add the exact revisions to the checkout's `t3.json` as 
 }
 ```
 
-Open **Package tools** under **Settings → Skills → Local Library**, then inspect the
-**Registered checkout** before writing the lock. A thread worktree shows its own lock
-read-only. In the mobile project's capabilities, open **Checkout Library pin**, choose
-**Inspect checkout pin**, and choose **Generate lock**. T3 Code writes `t3.library.lock.json` beside `t3.json` and leaves
-`t3.json` untouched. Commit both files. Import the revisions into each environment's Library
-before starting sessions there.
+On web and desktop, open **Package tools** under **Settings → Skills → Local Library**, inspect
+the **Registered checkout**, and choose **Write checkout lock**. A thread worktree shows its own
+lock read-only. In the mobile project's capabilities, open **Checkout Library pin**, choose
+**Inspect checkout pin**, and choose **Generate lock**. T3 Code writes `t3.library.lock.json` beside
+`t3.json` and leaves `t3.json` untouched. Commit both files. Import the revisions into each
+environment's Library before starting sessions there.
 
 A declaration with a current lock replaces the saved project selection in that checkout. If the
 lock is missing, stale, unreadable or names a revision this environment lacks, sessions in that
 checkout fail to start instead of using the saved selection. After editing the declaration,
-choose **Regenerate lock**. T3 Code locks only the declaration you inspected: if the lock or
-the declaration changed meanwhile, it shows the current state instead, so review it and retry.
+choose **Write checkout lock** on web and desktop or **Regenerate lock** on mobile. T3 Code locks
+the declaration you inspected. If the lock or the declaration changes before you write the lock,
+review the current state and retry.
 Remove the `library` key to use the saved project selection again. Generating a lock requires
 `filesystem.write` and `settings.write`.
 

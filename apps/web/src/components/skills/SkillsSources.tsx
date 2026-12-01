@@ -2,6 +2,7 @@ import type {
   SkillsManagerSource,
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
+import type { SkillInventoryInstanceStatus } from "@t3tools/contracts";
 import { LibraryPackageId } from "@t3tools/contracts/library";
 import * as Schema from "effect/Schema";
 import { msg, useGT, useMessages } from "gt-react";
@@ -29,7 +30,7 @@ const instanceStatus = {
   disabled: msg("Disabled"),
   unsupported: msg("Unsupported"),
   unavailable: msg("Unavailable"),
-};
+} satisfies Record<SkillInventoryInstanceStatus["status"], string>;
 
 const isPackageId = Schema.is(LibraryPackageId);
 
