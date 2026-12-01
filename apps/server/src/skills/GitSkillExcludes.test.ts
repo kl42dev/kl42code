@@ -454,14 +454,19 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         const fx = yield* repoFixture();
         const excludes = yield* Excludes.GitSkillExcludes;
 
-        // Read-only verify before writing reports not-ignored.
+        // Uncovered path with no active block reports not-ignored.
         expect(
-          yield* excludes.verify({
+          yield* excludes.sync({
             target: fx.registeredTarget(),
+            environmentId: ENV_A,
+            rules: { managedLinkLeaves: [], slotsInUse: false },
             verifyPaths: [STAGE_SLOT],
           }),
         ).toEqual({
           status: "ineffective",
+          changed: false,
+          blockPresent: false,
+          blockDigest: null,
           name: STAGE_SLOT,
           obstruction: "not-ignored",
         });
@@ -493,7 +498,7 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         ).toMatchObject({
           status: "ineffective",
           name: STAGE_SLOT,
-          obstruction: "negated",
+          obstruction: "not-ignored",
         });
 
         // Negation placed after our block inside info/exclude itself.
@@ -512,19 +517,20 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
           obstruction: "negated",
         });
 
-        // Clear user negation and verify read-only verify now reports effective.
+        // Clear user negation and verify an unchanged sync now reports effective.
         const cleaned = NodeFS.readFileSync(fx.excludeFile, "utf8").replace(
           "!/.agents/skills/review\n",
           "",
         );
         NodeFS.writeFileSync(fx.excludeFile, cleaned);
         expect(
-          yield* excludes.verify({
+          yield* excludes.sync({
             target: fx.registeredTarget(),
-            managedLinkLeaves: ["review"],
+            environmentId: ENV_A,
+            rules: { managedLinkLeaves: ["review"], slotsInUse: true },
             verifyPaths: [STAGE_SLOT],
           }),
-        ).toEqual({ status: "effective" });
+        ).toMatchObject({ status: "effective", changed: false, blockPresent: true });
 
         // Tracked file at a reserved slot name reports tracked obstruction.
         const tracked = fx.path.join(fx.repo, ".t3-skill-quarantine-existing/SKILL.md");
@@ -552,12 +558,13 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         NodeFS.writeFileSync(trackedSwap, "tracked swap\n");
         git(fx.repo, "add", "-f", ".agents/skills/.t3-skill-swap-existing");
         expect(
-          yield* excludes.verify({
+          yield* excludes.sync({
             target: fx.registeredTarget(),
-            managedLinkLeaves: ["review"],
+            environmentId: ENV_A,
+            rules: { managedLinkLeaves: ["review"], slotsInUse: true },
             verifyPaths: [STAGE_SLOT],
           }),
-        ).toEqual({
+        ).toMatchObject({
           status: "ineffective",
           name: ".agents/skills/.t3-skill-swap-existing",
           obstruction: "tracked",
@@ -570,12 +577,13 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         NodeFS.writeFileSync(trackedLeaf, "tracked leaf\n");
         git(fx.repo, "add", "-f", ".agents/skills/review/SKILL.md");
         expect(
-          yield* excludes.verify({
+          yield* excludes.sync({
             target: fx.registeredTarget(),
-            managedLinkLeaves: ["review"],
+            environmentId: ENV_A,
+            rules: { managedLinkLeaves: ["review"], slotsInUse: true },
             verifyPaths: [STAGE_SLOT],
           }),
-        ).toEqual({
+        ).toMatchObject({
           status: "ineffective",
           name: ".agents/skills/review/SKILL.md",
           obstruction: "tracked",
@@ -1240,11 +1248,13 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
 
         // Simulate a kill between temp file write+sync and renameat.
         let seenTempName = "";
-        const crashBeforeRename = nativeProbe((call, run) =>
-          call.funcName === "renameat"
-            ? { value: -1, errnoCode: NodeOS.constants.errno.EIO, errnoMessage: "EIO" }
-            : run(),
-        );
+        const crashBeforeRename = nativeProbe((call, run) => {
+          if (call.funcName === "renameat") {
+            seenTempName = String(call.paramsValue[1]);
+            return { value: -1, errnoCode: NodeOS.constants.errno.EIO, errnoMessage: "EIO" };
+          }
+          return run();
+        });
         const crashed = yield* excludes
           .sync({
             target: fx.registeredTarget(),
@@ -1252,12 +1262,7 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
             rules: { managedLinkLeaves: ["review"], slotsInUse: true },
             verifyPaths: [STAGE_SLOT],
           })
-          .pipe(
-            Effect.provideService(Excludes.LoadSkillTreeNative, crashBeforeRename),
-            Effect.provideService(Excludes.BeforeGitExcludeRename, ({ tempName }) => {
-              seenTempName = tempName;
-            }),
-          );
+          .pipe(Effect.provideService(Excludes.LoadSkillTreeNative, crashBeforeRename));
         expect(crashed).toEqual({ status: "unavailable", changed: false, stage: "write" });
         expect(seenTempName.startsWith(SKILL_EXCLUDE_TEMP_PREFIX)).toBe(true);
         expect(NodeFS.readFileSync(fx.excludeFile, "utf8")).toBe(original);
@@ -1280,8 +1285,33 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         expect(NodeFS.readFileSync(fx.excludeFile, "utf8")).toContain(original);
         expect(NodeFS.readFileSync(fx.excludeFile, "utf8")).toContain("/.agents/skills/review");
 
+        const afterTempCreateBeforeRecheck = (mutate: () => void) => {
+          let createdTemp = false;
+          let mutated = false;
+          return {
+            didMutate: () => mutated,
+            load: wrapNative((native) => ({
+              ...native,
+              create: (dirFd, name, mode) => {
+                createdTemp = true;
+                return native.create(dirFd, name, mode);
+              },
+              statAt: (dirFd, name) => {
+                if (createdTemp && !mutated) {
+                  mutated = true;
+                  mutate();
+                }
+                return native.statAt(dirFd, name);
+              },
+            })),
+          };
+        };
+
         // Pre-rename recheck rejects when exclude changes or info is swapped right before renameat.
         const beforeTamper = NodeFS.readFileSync(fx.excludeFile, "utf8");
+        const tamperExcludeHook = afterTempCreateBeforeRecheck(() => {
+          NodeFS.writeFileSync(fx.excludeFile, `${beforeTamper}# concurrent external edit\n`);
+        });
         const tampered = yield* excludes
           .sync({
             target: fx.registeredTarget(),
@@ -1289,11 +1319,8 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
             rules: { managedLinkLeaves: ["second"], slotsInUse: true },
             verifyPaths: [STAGE_SLOT],
           })
-          .pipe(
-            Effect.provideService(Excludes.BeforeGitExcludeRename, () => {
-              NodeFS.writeFileSync(fx.excludeFile, `${beforeTamper}# concurrent external edit\n`);
-            }),
-          );
+          .pipe(Effect.provideService(Excludes.LoadSkillTreeNative, tamperExcludeHook.load));
+        expect(tamperExcludeHook.didMutate()).toBe(true);
         expect(tampered).toEqual({ status: "unavailable", changed: false, stage: "write" });
         expect(NodeFS.readFileSync(fx.excludeFile, "utf8")).toContain(
           "# concurrent external edit\n",
@@ -1303,6 +1330,10 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         );
 
         const movedInfo = fx.path.join(fx.temp, "moved-info");
+        const swapInfoHook = afterTempCreateBeforeRecheck(() => {
+          NodeFS.renameSync(fx.infoDir, movedInfo);
+          NodeFS.mkdirSync(fx.infoDir);
+        });
         const swappedInfo = yield* excludes
           .sync({
             target: fx.registeredTarget(),
@@ -1310,12 +1341,8 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
             rules: { managedLinkLeaves: ["second"], slotsInUse: true },
             verifyPaths: [STAGE_SLOT],
           })
-          .pipe(
-            Effect.provideService(Excludes.BeforeGitExcludeRename, () => {
-              NodeFS.renameSync(fx.infoDir, movedInfo);
-              NodeFS.mkdirSync(fx.infoDir);
-            }),
-          );
+          .pipe(Effect.provideService(Excludes.LoadSkillTreeNative, swapInfoHook.load));
+        expect(swapInfoHook.didMutate()).toBe(true);
         expect(swappedInfo).toEqual({ status: "unavailable", changed: false, stage: "write" });
         expect(NodeFS.readFileSync(fx.path.join(movedInfo, "exclude"), "utf8")).not.toContain(
           `# BEGIN T3-SKILLS ${ENV_B}`,
@@ -1325,101 +1352,54 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
       }).pipe(Effect.provide(serviceLayer)),
   );
 
-  it.effect(
-    "fails closed on post-Git metadata tampering, unsafe index and Git output overflow",
-    () =>
-      Effect.gen(function* () {
-        if (!(yield* isPosix)) return;
-        const fx = yield* repoFixture();
+  it.effect("fails closed on unsafe index and Git output overflow", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* repoFixture();
 
-        // Tampering with info/exclude during Git verification is caught by post-Git metadata recheck.
-        const decoy = fx.path.join(fx.temp, "decoy");
-        NodeFS.writeFileSync(decoy, "decoy\n");
-        let tamperedDuringGit = false;
-        const tamperDuringVerify = withVcsSpy((input, run) => {
-          if (!tamperedDuringGit && input.operation === "GitSkillExcludes.checkIgnore") {
-            tamperedDuringGit = true;
-            NodeFS.unlinkSync(fx.excludeFile);
-            NodeFS.symlinkSync(decoy, fx.excludeFile);
-          }
-          return run(input);
-        });
-        const tamperOutcome = yield* Effect.flatMap(Excludes.GitSkillExcludes, (service) =>
+      // Git output overflow fails closed during verification.
+      const overflowLayer = withVcsSpy((input) =>
+        Effect.fail(
+          new VcsProcessOutputLimitError({
+            operation: input.operation,
+            command: input.command,
+            cwd: input.cwd,
+            argumentCount: input.args.length,
+            stream: "stdout",
+            maxBytes: 65_536,
+            observedBytes: 70_000,
+          }),
+        ),
+      );
+      expect(
+        yield* Effect.flatMap(Excludes.GitSkillExcludes, (service) =>
           service.sync({
             target: fx.registeredTarget(),
             environmentId: ENV_A,
             rules: { managedLinkLeaves: ["review"], slotsInUse: true },
             verifyPaths: [STAGE_SLOT],
           }),
-        ).pipe(Effect.provide(tamperDuringVerify));
-        expect(tamperOutcome).toEqual({ status: "unavailable", changed: true, stage: "verify" });
-        expect(tamperedDuringGit).toBe(true);
+        ).pipe(Effect.provide(overflowLayer)),
+      ).toEqual({ status: "unavailable", changed: true, stage: "verify" });
 
-        // Restore regular exclude file and verify output overflow fails closed.
-        NodeFS.unlinkSync(fx.excludeFile);
-        NodeFS.writeFileSync(fx.excludeFile, "");
-        const overflowLayer = withVcsSpy((input) =>
-          Effect.fail(
-            new VcsProcessOutputLimitError({
-              operation: input.operation,
-              command: input.command,
-              cwd: input.cwd,
-              argumentCount: input.args.length,
-              stream: "stdout",
-              maxBytes: 65_536,
-              observedBytes: 70_000,
-            }),
-          ),
-        );
-        expect(
-          yield* Effect.flatMap(Excludes.GitSkillExcludes, (service) =>
-            service.sync({
-              target: fx.registeredTarget(),
-              environmentId: ENV_A,
-              rules: { managedLinkLeaves: ["review"], slotsInUse: true },
-              verifyPaths: [STAGE_SLOT],
-            }),
-          ).pipe(Effect.provide(overflowLayer)),
-        ).toEqual({ status: "unavailable", changed: true, stage: "verify" });
-
-        // Unsafe index (symlink or hard link) returns unavailable during verify and sync.
-        const indexPath = fx.path.join(fx.commonDir, "index");
-        const savedIndex = fx.path.join(fx.temp, "saved-index");
-        NodeFS.renameSync(indexPath, savedIndex);
-        NodeFS.symlinkSync(savedIndex, indexPath);
-        expect(
-          yield* Effect.flatMap(Excludes.GitSkillExcludes, (service) =>
-            service.verify({
-              target: fx.registeredTarget(),
-              managedLinkLeaves: ["review"],
-              verifyPaths: [STAGE_SLOT],
-            }),
-          ).pipe(Effect.provide(serviceLayer)),
-        ).toEqual({ status: "unavailable", stage: "proof" });
-        expect(
-          yield* Effect.flatMap(Excludes.GitSkillExcludes, (service) =>
-            service.sync({
-              target: fx.registeredTarget(),
-              environmentId: ENV_A,
-              rules: { managedLinkLeaves: ["review"], slotsInUse: true },
-              verifyPaths: [STAGE_SLOT],
-            }),
-          ).pipe(Effect.provide(serviceLayer)),
-        ).toEqual({ status: "unavailable", changed: false, stage: "verify" });
-        NodeFS.unlinkSync(indexPath);
-        NodeFS.linkSync(savedIndex, indexPath);
-        expect(
-          yield* Effect.flatMap(Excludes.GitSkillExcludes, (service) =>
-            service.verify({
-              target: fx.registeredTarget(),
-              managedLinkLeaves: ["review"],
-              verifyPaths: [STAGE_SLOT],
-            }),
-          ).pipe(Effect.provide(serviceLayer)),
-        ).toEqual({ status: "unavailable", stage: "proof" });
-        NodeFS.unlinkSync(indexPath);
-        NodeFS.renameSync(savedIndex, indexPath);
-      }),
+      // Unsafe index (symlink) returns unavailable during verification.
+      const indexPath = fx.path.join(fx.commonDir, "index");
+      const savedIndex = fx.path.join(fx.temp, "saved-index");
+      NodeFS.renameSync(indexPath, savedIndex);
+      NodeFS.symlinkSync(savedIndex, indexPath);
+      expect(
+        yield* Effect.flatMap(Excludes.GitSkillExcludes, (service) =>
+          service.sync({
+            target: fx.registeredTarget(),
+            environmentId: ENV_A,
+            rules: { managedLinkLeaves: ["review"], slotsInUse: true },
+            verifyPaths: [STAGE_SLOT],
+          }),
+        ).pipe(Effect.provide(serviceLayer)),
+      ).toEqual({ status: "unavailable", changed: false, stage: "verify" });
+      NodeFS.unlinkSync(indexPath);
+      NodeFS.renameSync(savedIndex, indexPath);
+    }),
   );
 
   it.effect(
@@ -1439,12 +1419,6 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
               target: noneTarget,
               environmentId: ENV_A,
               rules: { managedLinkLeaves: ["review"], slotsInUse: true },
-              verifyPaths: [STAGE_SLOT],
-            }),
-          ).toEqual({ status: "no-git-directory", reason });
-          expect(
-            yield* excludes.verify({
-              target: noneTarget,
               verifyPaths: [STAGE_SLOT],
             }),
           ).toEqual({ status: "no-git-directory", reason });

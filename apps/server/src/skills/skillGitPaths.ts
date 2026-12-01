@@ -413,23 +413,6 @@ export function isReservedDirectorySlotPath(relativePath: string): boolean {
   );
 }
 
-export function isCoveredBySkillExcludeRules(
-  relativePath: string,
-  managedLeaves: ReadonlySet<string>,
-): boolean {
-  const firstSlash = relativePath.indexOf("/");
-  const top = firstSlash < 0 ? relativePath : relativePath.slice(0, firstSlash);
-  if (top.startsWith(".t3-skill-stage-") || top.startsWith(".t3-skill-quarantine-")) {
-    return true;
-  }
-  const neutralPrefix = `${SKILL_NEUTRAL_ROOT}/`;
-  if (!relativePath.startsWith(neutralPrefix)) return false;
-  const remainder = relativePath.slice(neutralPrefix.length);
-  const leafSlash = remainder.indexOf("/");
-  const leaf = leafSlash < 0 ? remainder : remainder.slice(0, leafSlash);
-  return leaf.startsWith(".t3-skill-swap-") || managedLeaves.has(leaf);
-}
-
 export function expandCheckIgnorePaths(paths: ReadonlyArray<string>): ReadonlyArray<string> {
   const seen = new Set<string>();
   const expanded: string[] = [];
@@ -440,12 +423,7 @@ export function expandCheckIgnorePaths(paths: ReadonlyArray<string>): ReadonlyAr
     }
   };
   for (const relativePath of paths) {
-    const segments = relativePath.split("/");
-    let prefix = "";
-    for (const segment of segments) {
-      prefix = prefix === "" ? segment : `${prefix}/${segment}`;
-      add(prefix);
-    }
+    add(relativePath);
     if (isReservedDirectorySlotPath(relativePath)) {
       add(`${relativePath}/SKILL.md`);
     }

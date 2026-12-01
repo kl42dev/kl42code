@@ -2,7 +2,6 @@ import { describe, expect, it } from "@effect/vitest";
 
 import {
   expandCheckIgnorePaths,
-  isCoveredBySkillExcludeRules,
   isReservedDirectorySlotPath,
   isValidExcludeEnvironmentId,
   isValidExcludeVerifyPath,
@@ -373,27 +372,18 @@ describe("skillGitPaths", () => {
     ).toEqual({ ok: false, reason: "too-large" });
   });
 
-  it("expands check-ignore probes and classifies covered rules", () => {
+  it("expands check-ignore probes for reserved directory slots", () => {
     expect(isReservedDirectorySlotPath(".t3-skill-stage-abc")).toBe(true);
     expect(isReservedDirectorySlotPath(".t3-skill-quarantine-abc")).toBe(true);
     expect(isReservedDirectorySlotPath(".t3-skill-stage-abc/SKILL.md")).toBe(false);
     expect(isReservedDirectorySlotPath(".agents/skills/.t3-skill-swap-abc")).toBe(false);
 
-    expect(expandCheckIgnorePaths([".t3-skill-stage-abc", ".agents/skills/review"])).toEqual([
-      ".t3-skill-stage-abc",
-      ".t3-skill-stage-abc/SKILL.md",
-      ".agents",
-      ".agents/skills",
-      ".agents/skills/review",
-    ]);
-
-    const leaves = new Set(["review", "a*b"]);
-    expect(isCoveredBySkillExcludeRules(".t3-skill-stage-abc", leaves)).toBe(true);
-    expect(isCoveredBySkillExcludeRules(".t3-skill-quarantine-1/x", leaves)).toBe(true);
-    expect(isCoveredBySkillExcludeRules(".agents/skills/.t3-skill-swap-1", leaves)).toBe(true);
-    expect(isCoveredBySkillExcludeRules(".agents/skills/review", leaves)).toBe(true);
-    expect(isCoveredBySkillExcludeRules(".agents/skills/a*b", leaves)).toBe(true);
-    expect(isCoveredBySkillExcludeRules(".agents/skills/aXb", leaves)).toBe(false);
-    expect(isCoveredBySkillExcludeRules("other/.t3-skill-stage-abc", leaves)).toBe(false);
+    expect(
+      expandCheckIgnorePaths([
+        ".t3-skill-stage-abc",
+        ".agents/skills/review",
+        ".t3-skill-stage-abc",
+      ]),
+    ).toEqual([".t3-skill-stage-abc", ".t3-skill-stage-abc/SKILL.md", ".agents/skills/review"]);
   });
 });

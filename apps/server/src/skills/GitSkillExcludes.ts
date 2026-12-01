@@ -19,7 +19,6 @@ import {
 } from "./skillGitIndex.ts";
 import {
   expandCheckIgnorePaths,
-  isCoveredBySkillExcludeRules,
   isReservedDirectorySlotPath,
   isValidExcludeEnvironmentId,
   isValidExcludeVerifyPath,
@@ -63,12 +62,6 @@ export type GitSkillExcludeSyncInput = {
   readonly target: GitSkillExcludeTarget;
   readonly environmentId: EnvironmentId;
   readonly rules: SkillExcludeRules;
-  readonly verifyPaths: ReadonlyArray<string>;
-};
-
-export type GitSkillExcludeVerifyInput = {
-  readonly target: GitSkillExcludeTarget;
-  readonly managedLinkLeaves?: ReadonlyArray<string>;
   readonly verifyPaths: ReadonlyArray<string>;
 };
 
@@ -116,32 +109,10 @@ export type GitSkillExcludeOutcome =
       readonly stage: GitSkillExcludeUnavailableStage;
     };
 
-export type GitSkillExcludeVerifyOutcome =
-  | {
-      readonly status: "no-git-directory";
-      readonly reason: Extract<ProvedTarget["git"], { readonly kind: "none" }>["reason"];
-    }
-  | { readonly status: "effective" }
-  | {
-      readonly status: "ineffective";
-      readonly name: string;
-      readonly obstruction: GitSkillExcludeObstruction;
-    }
-  | {
-      readonly status: "unavailable";
-      readonly stage: "platform" | "proof" | "info-dir" | "exclude-file" | "verify";
-    };
-
 export const LoadSkillTreeNative = Context.Reference<typeof openSkillTreeNative>(
   "t3/skills/GitSkillExcludes/LoadSkillTreeNative",
   { defaultValue: () => openSkillTreeNative },
 );
-
-export const BeforeGitExcludeRename = Context.Reference<
-  (context: { readonly tempName: string }) => void
->("t3/skills/GitSkillExcludes/BeforeGitExcludeRename", {
-  defaultValue: () => () => {},
-});
 
 /** @public Consumed by S2-C when the operation handlers land. */
 export class GitSkillExcludes extends Context.Service<
@@ -150,9 +121,6 @@ export class GitSkillExcludes extends Context.Service<
     readonly sync: (
       input: GitSkillExcludeSyncInput,
     ) => Effect.Effect<GitSkillExcludeOutcome, GitSkillExcludeInvalidRuleError>;
-    readonly verify: (
-      input: GitSkillExcludeVerifyInput,
-    ) => Effect.Effect<GitSkillExcludeVerifyOutcome, GitSkillExcludeInvalidRuleError>;
   }
 >()("t3/skills/GitSkillExcludes") {}
 
@@ -504,7 +472,6 @@ function applyUnderLock(params: {
   readonly environmentId: EnvironmentId;
   readonly rules: SkillExcludeRules;
   readonly path: Path.Path;
-  readonly beforeRename: (context: { readonly tempName: string }) => void;
 }): UnderLockResult {
   let stage: GitSkillExcludeUnavailableStage = "platform";
   let changed = false;
@@ -610,8 +577,6 @@ function applyUnderLock(params: {
       }
     }
 
-    params.beforeRename({ tempName });
-
     const preRenameOk =
       recheckProofAndInfo(native, params.target, held, infoStat) &&
       (beforeStat === null
@@ -646,96 +611,9 @@ function applyUnderLock(params: {
   }
 }
 
-function verifyMetadataSnapshot(params: {
-  readonly load: typeof openSkillTreeNative;
-  readonly platform: NodeJS.Platform;
-  readonly architecture: NodeJS.Architecture;
-  readonly target: OwnedGitTarget;
-  readonly path: Path.Path;
-  readonly allowMissingInfo: boolean;
-}): "ok" | "platform" | "proof" | "info-dir" | "exclude-file" {
-  let stage: "platform" | "proof" | "info-dir" | "exclude-file" = "platform";
-  try {
-    using scope = new DisposableStack();
-    const { native } = scope.use(params.load(params.platform, params.architecture));
-
-    stage = "proof";
-    const held = holdProofDirectories(native, params.target, params.path, scope);
-    const indexStat = native.statAt(held.gitDirFd, "index");
-    if (
-      indexStat !== null &&
-      (indexStat.kind !== "file" || indexStat.nlink !== 1 || indexStat.dev !== held.gitDirStat.dev)
-    ) {
-      return "proof";
-    }
-
-    stage = "info-dir";
-    const namedInfo = native.statAt(held.commonDirFd, "info");
-    if (namedInfo === null) {
-      return params.allowMissingInfo ? "ok" : "info-dir";
-    }
-    const infoFd = holdDescriptor(native, native.openDirectory(held.commonDirFd, "info"), scope);
-    const infoStat = native.stat(infoFd);
-    if (
-      infoStat.kind !== "directory" ||
-      infoStat.dev !== held.commonStat.dev ||
-      !sameIdentity(infoStat, namedInfo)
-    ) {
-      return "info-dir";
-    }
-
-    stage = "exclude-file";
-    const excludeStat = native.statAt(infoFd, "exclude");
-    if (excludeStat !== null) {
-      if (
-        excludeStat.kind !== "file" ||
-        excludeStat.nlink !== 1 ||
-        excludeStat.dev !== infoStat.dev ||
-        excludeStat.size < 0n ||
-        excludeStat.size > BigInt(SKILL_EXCLUDE_MAX_BYTES)
-      ) {
-        return "exclude-file";
-      }
-    }
-    return "ok";
-  } catch (caught) {
-    const error = caught instanceof SuppressedError ? (caught.error as unknown) : caught;
-    if (isStageFailure(error)) {
-      if (
-        error.stage === "platform" ||
-        error.stage === "proof" ||
-        error.stage === "info-dir" ||
-        error.stage === "exclude-file"
-      ) {
-        return error.stage;
-      }
-      return "proof";
-    }
-    return stage;
-  }
-}
-
-function hasNegatedAncestor(
-  relativePath: string,
-  byPath: ReadonlyMap<string, SkillGitIgnoreMatch>,
-): boolean {
-  const segments = relativePath.split("/");
-  let prefix = "";
-  for (let i = 0; i < segments.length - 1; i += 1) {
-    prefix = prefix === "" ? segments[i]! : `${prefix}/${segments[i]!}`;
-    const ancestor = byPath.get(prefix);
-    if (ancestor !== undefined && ancestor.source !== "" && ancestor.pattern.startsWith("!")) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function classifyIgnoreMatches(params: {
   readonly checkPaths: ReadonlyArray<string>;
   readonly matches: ReadonlyArray<SkillGitIgnoreMatch>;
-  readonly blockPresent: boolean;
-  readonly managedLeaves: ReadonlySet<string>;
 }):
   | { readonly status: "effective" }
   | {
@@ -755,29 +633,17 @@ function classifyIgnoreMatches(params: {
       return { status: "ineffective", name: targetPath, obstruction: "negated" };
     }
     if (match.source === "") {
-      const negated =
-        hasNegatedAncestor(targetPath, byPath) ||
-        (params.blockPresent && isCoveredBySkillExcludeRules(targetPath, params.managedLeaves));
-      return {
-        status: "ineffective",
-        name: targetPath,
-        obstruction: negated ? "negated" : "not-ignored",
-      };
+      return { status: "ineffective", name: targetPath, obstruction: "not-ignored" };
     }
     if (isReservedDirectorySlotPath(targetPath)) {
       const childPath = `${targetPath}/SKILL.md`;
       const childMatch = byPath.get(childPath);
       if (childMatch === undefined) return { status: "unavailable" };
-      if (childMatch.source === "" || childMatch.pattern.startsWith("!")) {
-        const negated =
-          childMatch.pattern.startsWith("!") ||
-          hasNegatedAncestor(childPath, byPath) ||
-          (params.blockPresent && isCoveredBySkillExcludeRules(childPath, params.managedLeaves));
-        return {
-          status: "ineffective",
-          name: targetPath,
-          obstruction: negated ? "negated" : "not-ignored",
-        };
+      if (childMatch.source !== "" && childMatch.pattern.startsWith("!")) {
+        return { status: "ineffective", name: targetPath, obstruction: "negated" };
+      }
+      if (childMatch.source === "") {
+        return { status: "ineffective", name: targetPath, obstruction: "not-ignored" };
       }
     }
   }
@@ -804,13 +670,10 @@ const make = Effect.gen(function* () {
   const listTrackedPaths = yield* makeListSkillGitTrackedPaths;
 
   const verifyWithGit = Effect.fn("GitSkillExcludes.verifyWithGit")(function* (params: {
-    readonly load: typeof openSkillTreeNative;
     readonly target: OwnedGitTarget;
     readonly checkReservedGlobs: boolean;
-    readonly blockPresent: boolean;
     readonly managedLeaves: ReadonlyArray<string>;
     readonly verifyPaths: ReadonlyArray<string>;
-    readonly allowMissingInfo: boolean;
   }): Effect.fn.Return<
     | { readonly status: "effective" }
     | {
@@ -835,15 +698,6 @@ const make = Effect.gen(function* () {
       return { status: "unavailable" };
     }
     if (trackedResult.success.length > 0) {
-      const postTracked = verifyMetadataSnapshot({
-        load: params.load,
-        platform,
-        architecture,
-        target: params.target,
-        path,
-        allowMissingInfo: params.allowMissingInfo,
-      });
-      if (postTracked !== "ok") return { status: "unavailable" };
       return {
         status: "ineffective",
         name: trackedResult.success[0]!,
@@ -851,41 +705,19 @@ const make = Effect.gen(function* () {
       };
     }
 
-    let ignoreOutcome:
-      | { readonly status: "effective" }
-      | {
-          readonly status: "ineffective";
-          readonly name: string;
-          readonly obstruction: GitSkillExcludeObstruction;
-        }
-      | { readonly status: "unavailable" } = { status: "effective" };
-
-    if (checkPaths.length > 0) {
-      const expanded = expandCheckIgnorePaths(checkPaths);
-      const ignoreResult = yield* Effect.result(checkIgnore(gitLocation, expanded));
-      if (ignoreResult._tag === "Failure") {
-        return { status: "unavailable" };
-      }
-      ignoreOutcome = classifyIgnoreMatches({
-        checkPaths,
-        matches: ignoreResult.success,
-        blockPresent: params.blockPresent,
-        managedLeaves: new Set(params.managedLeaves),
-      });
+    if (checkPaths.length === 0) {
+      return { status: "effective" };
     }
 
-    const postSnapshot = verifyMetadataSnapshot({
-      load: params.load,
-      platform,
-      architecture,
-      target: params.target,
-      path,
-      allowMissingInfo: params.allowMissingInfo,
-    });
-    if (postSnapshot !== "ok") {
+    const expanded = expandCheckIgnorePaths(checkPaths);
+    const ignoreResult = yield* Effect.result(checkIgnore(gitLocation, expanded));
+    if (ignoreResult._tag === "Failure") {
       return { status: "unavailable" };
     }
-    return ignoreOutcome;
+    return classifyIgnoreMatches({
+      checkPaths,
+      matches: ignoreResult.success,
+    });
   });
 
   const sync: GitSkillExcludes["Service"]["sync"] = Effect.fn("GitSkillExcludes.sync")(
@@ -908,7 +740,6 @@ const make = Effect.gen(function* () {
       }
 
       const load = yield* LoadSkillTreeNative;
-      const beforeRename = yield* BeforeGitExcludeRename;
       const ownedTarget: OwnedGitTarget = {
         boundary: input.target.boundary,
         git: input.target.git,
@@ -922,20 +753,16 @@ const make = Effect.gen(function* () {
         environmentId: input.environmentId,
         rules: input.rules,
         path,
-        beforeRename,
       });
       if (written.status !== "ok") {
         return written;
       }
 
       const verified = yield* verifyWithGit({
-        load,
         target: ownedTarget,
         checkReservedGlobs: written.blockPresent,
-        blockPresent: written.blockPresent,
         managedLeaves: written.managedLeaves,
         verifyPaths: input.verifyPaths,
-        allowMissingInfo: false,
       });
       if (verified.status === "unavailable") {
         return { status: "unavailable", changed: written.changed, stage: "verify" };
@@ -959,57 +786,7 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const verify: GitSkillExcludes["Service"]["verify"] = Effect.fn("GitSkillExcludes.verify")(
-    function* (input) {
-      if (input.target.git.kind === "none") {
-        return { status: "no-git-directory", reason: input.target.git.reason };
-      }
-      const managedLeaves = input.managedLinkLeaves ?? [];
-      for (const leaf of managedLeaves) {
-        if (!isValidManagedLinkLeaf(leaf)) {
-          return yield* new GitSkillExcludeInvalidRuleError({ field: "managed-leaf" });
-        }
-      }
-      for (const verifyPath of input.verifyPaths) {
-        if (!isValidExcludeVerifyPath(verifyPath)) {
-          return yield* new GitSkillExcludeInvalidRuleError({ field: "verify-path" });
-        }
-      }
-
-      const load = yield* LoadSkillTreeNative;
-      const ownedTarget: OwnedGitTarget = {
-        boundary: input.target.boundary,
-        git: input.target.git,
-      };
-      const preCheck = verifyMetadataSnapshot({
-        load,
-        platform,
-        architecture,
-        target: ownedTarget,
-        path,
-        allowMissingInfo: true,
-      });
-      if (preCheck !== "ok") {
-        return { status: "unavailable", stage: preCheck };
-      }
-
-      const verified = yield* verifyWithGit({
-        load,
-        target: ownedTarget,
-        checkReservedGlobs: true,
-        blockPresent: false,
-        managedLeaves,
-        verifyPaths: input.verifyPaths,
-        allowMissingInfo: true,
-      });
-      if (verified.status === "unavailable") {
-        return { status: "unavailable", stage: "verify" };
-      }
-      return verified;
-    },
-  );
-
-  return GitSkillExcludes.of({ sync, verify });
+  return GitSkillExcludes.of({ sync });
 });
 
 /** @public Consumed by S2-C when the operation handlers land. */
