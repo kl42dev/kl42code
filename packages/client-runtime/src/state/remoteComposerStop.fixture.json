@@ -549,18 +549,6 @@
     "notice": "unsupported",
     "canDismiss": true
   },
-  "dismissed_local_work": {
-    "action": {
-      "kind": "guarded_remote",
-      "enabled": true,
-      "label": "stop_thread"
-    },
-    "handlesPress": false,
-    "phase": "cleared",
-    "feedback": null,
-    "notice": null,
-    "canDismiss": false
-  },
   "ordinary_no_capability": {
     "action": {
       "kind": "ordinary",

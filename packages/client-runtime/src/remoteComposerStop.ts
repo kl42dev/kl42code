@@ -270,10 +270,9 @@ export function composerStopHandlesPress(input: {
   readonly action: ComposerStopAction;
   readonly guarded: boolean;
   readonly notice: ComposerStopSnapshot["notice"];
-  readonly dismissedLocalWork: boolean;
 }): boolean {
   if (!input.guarded) return false;
-  if (input.action.kind === "guarded_remote") return !input.dismissedLocalWork;
+  if (input.action.kind === "guarded_remote") return true;
   return (
     input.action.kind === "ordinary" &&
     (input.notice === "local_work" || input.notice === "unsupported")
