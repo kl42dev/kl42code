@@ -443,6 +443,15 @@ export function createComposerStopStore<C extends object, Legacy>(
           request: new AbortController(),
         };
         transition({ ...refusal, followUp }, facts);
+        if (state.kind !== "refused" || state.followUp !== followUp) {
+          return Promise.race([
+            followUp.deadline.elapsed,
+            Promise.resolve({
+              kind: "ignored",
+              reason: unwatch === null ? "unbound" : "unavailable",
+            } as const),
+          ]);
+        }
         return Promise.race([followUp.deadline.elapsed, dispatchFollowUp(followUp)]);
       }
 

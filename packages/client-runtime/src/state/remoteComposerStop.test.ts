@@ -1138,6 +1138,61 @@ it.each([
 });
 
 it.each([
+  ["dismisses", "unavailable"],
+  ["unsubscribes", "unbound"],
+] as const)(
+  "skips dispatch when a listener %s as the store publishes the ordinary follow-up",
+  async (event, reason) => {
+    const view = setup({ guarded: async () => "unsupported", skipSubscribe: true });
+    const unsubscribe = view.subscribe(() => {
+      const { phase, notice } = view.getSnapshot();
+      if (phase !== "pending" || notice !== "unsupported") return;
+      if (event === "dismisses") view.dismiss();
+      else unsubscribe();
+    });
+
+    try {
+      await view.press();
+      expect(view.getSnapshot().notice).toBe("unsupported");
+      const result = await view.press();
+      expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
+      expect(result).toEqual({ kind: "ignored", reason });
+      expect(view.getSnapshot()).toEqual(presentation.cleared);
+      expect(view.activeTimers()).toBe(0);
+    } finally {
+      unsubscribe();
+    }
+  },
+);
+
+it("sends only the retry when a listener expires the bound as the store publishes the ordinary follow-up", async () => {
+  const view = setup({ guarded: async () => "unsupported" });
+  await view.press();
+  const retry = Promise.withResolvers<ReturnType<typeof view.press>>();
+  let expired = false;
+  const unsubscribe = view.subscribe(() => {
+    if (expired || view.getSnapshot().phase !== "pending") return;
+    expired = true;
+    view.advance(10_000);
+    retry.resolve(view.press());
+  });
+
+  try {
+    await expect(view.press()).resolves.toEqual({ kind: "timed_out" });
+    await expect(retry.promise).resolves.toEqual({ kind: "legacy", result: undefined });
+    expect(view.mutations).toEqual([
+      { kind: "guarded", id: "guarded-press" },
+      { kind: "legacy", runId: undefined },
+    ]);
+    expect(view.getSnapshot()).toEqual(presentation.cleared);
+    expect(view.activeTimers()).toBe(0);
+  } finally {
+    unsubscribe();
+    view.unmount();
+  }
+});
+
+it.each([
   ["operate authority is lost", { canOperate: false }, "none", false],
   ["the capability is lost", { guarded: false }, "ordinary", false],
   ["the projection disappears", { work: null }, "none", false],
