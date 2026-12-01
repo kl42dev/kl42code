@@ -196,6 +196,8 @@ export function badgeLabel(badge: string, gt: GtFn): string {
       return gt("Read-only");
     case "supplemental":
       return gt("Supplemental");
+    case "package":
+      return gt("Package");
     case "empty":
       return gt("No skills");
     case "manifest-missing":

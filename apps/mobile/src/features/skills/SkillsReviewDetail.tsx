@@ -9,7 +9,7 @@ import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
-import { connectSpaceLabel } from "./skillsLibraryLabels";
+import { formatConnectSpaceLabel } from "./skillsLibraryLabels";
 import { formatSkillsError } from "./skillsReasonLabels";
 
 function ReviewFilePaths(props: { readonly files: readonly { readonly path: string }[] }) {
@@ -47,7 +47,10 @@ export function SkillsPullReviewDetail(props: {
           {review.summary.packageId} · {review.summary.revisionId}
         </Text>
         <Text selectable className="text-xs text-foreground-muted">
-          {gt("Destination: {destination}", { destination: detail.destinationLabel })}
+          {gt("Space: {space} · Destination: {destination}", {
+            space: formatConnectSpaceLabel(detail.spaceLabel, gt),
+            destination: detail.destinationLabel,
+          })}
         </Text>
         <Text className="text-xs text-foreground-muted">
           {gt("{files} files · {bytes} B", {
@@ -99,7 +102,7 @@ export function SkillsPublishReviewDetail(props: {
   const gt = useGT();
   const [error, setError] = useState<string | null>(null);
   const { review } = detail;
-  const spaceLabel = connectSpaceLabel(review.destination.scope, snapshot.teams, gt);
+  const spaceLabel = formatConnectSpaceLabel(detail.spaceLabel, gt);
 
   return (
     <View className="gap-3">

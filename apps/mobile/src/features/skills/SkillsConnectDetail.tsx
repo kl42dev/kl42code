@@ -13,7 +13,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { SkillsActionButton, SkillsRadioPill } from "./SkillsControlPrimitives";
 import { badgeLabel } from "./skillsLabels";
-import { compareHeadLabel, connectRoleLabel } from "./skillsLibraryLabels";
+import { compareHeadLabel, connectRoleLabel, formatConnectSpaceLabel } from "./skillsLibraryLabels";
 import { formatSkillsError, unavailableReasonLabel } from "./skillsReasonLabels";
 
 export function SkillsPullTargetsPicker(props: {
@@ -76,6 +76,11 @@ export function SkillsConnectDetail(props: {
 
   return (
     <View className="gap-3">
+      {detail.spaceLabel ? (
+        <Text className="text-xs font-t3-medium text-foreground-muted">
+          {formatConnectSpaceLabel(detail.spaceLabel, gt)}
+        </Text>
+      ) : null}
       {detail.row.description ? (
         <Text className="text-sm text-foreground-muted">{detail.row.description}</Text>
       ) : null}

@@ -16,7 +16,7 @@ import {
   sourceProgressSummary,
   sourceStatusLabel,
 } from "./skillsLabels";
-import { compareHeadLabel, connectRoleLabel } from "./skillsLibraryLabels";
+import { compareHeadLabel, connectRoleLabel, formatConnectSpaceLabel } from "./skillsLibraryLabels";
 import { unavailableReasonLabel } from "./skillsReasonLabels";
 
 export function SkillsSourceStrip(props: {
@@ -135,13 +135,20 @@ export function SkillsRowItem(props: {
         ) : null}
         {openReason ? <Text className="text-xs text-foreground-muted">{openReason}</Text> : null}
       </Pressable>
-      {row.badges.length > 0 ? (
+      {row.badges.length > 0 || row.spaceLabel ? (
         <View className="flex-row flex-wrap gap-1.5">
           {row.badges.map((badge) => (
             <View key={badge} className="rounded-full bg-secondary px-2.5 py-0.5">
               <Text className="text-xs text-secondary-foreground">{badgeLabel(badge, gt)}</Text>
             </View>
           ))}
+          {row.spaceLabel ? (
+            <View className="rounded-full bg-secondary px-2.5 py-0.5">
+              <Text className="text-xs text-secondary-foreground">
+                {formatConnectSpaceLabel(row.spaceLabel, gt)}
+              </Text>
+            </View>
+          ) : null}
         </View>
       ) : null}
       {row.tools.enabled || row.tools.reason !== "not-applicable" ? (

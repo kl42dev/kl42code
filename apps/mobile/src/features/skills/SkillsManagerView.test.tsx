@@ -2143,7 +2143,7 @@ describe("SkillsManagerView Round C & D regressions", () => {
     );
   });
 
-  it("Round C P3-1: older Connect summary badges and pending named Team space use localized labels without raw scope IDs", () => {
+  it("Round E Item 4: rows, Connect details, package tools, and Pull/Publish reviews render model spaceLabel without raw scope IDs", () => {
     const coalesced = skillsManagerFixture.coalesced;
     const row = coalesced.rows.find((item) => item.chips.length > 0)!;
     const olderRow = {
@@ -2158,20 +2158,27 @@ describe("SkillsManagerView Round C & D regressions", () => {
     expect(rowText).not.toContain("Member · unknown");
     expect(rowText).not.toContain("incomplete");
 
-    const pkg = skillsManagerFixture.package;
-    const target = pkg.toolsTarget;
-    if (target?.kind !== "connect" || pkg.detail?.kind !== "package") {
-      throw new Error("Missing connect tools target");
-    }
-    const namedTarget = { ...target, scope: rcTeam };
-    using pkgScreen = mountView({
-      ...pkg,
-      teams: [],
-      toolsTarget: namedTarget,
-      detail: { ...pkg.detail, target: namedTarget },
-    });
-    expect(pkgScreen.container.textContent).not.toContain("team:00000000");
-    expect(pkgScreen.container.textContent).toContain("Team space");
+    using named = mountView(skillsManagerFixture.emptyNamedTeamPackage);
+    expect(
+      named.container.querySelector('[data-testid="legend-list-item"]')?.textContent,
+    ).toContain("QA Team");
+    expect(named.container.textContent).not.toContain("team:00000000");
+
+    using unresolved = mountView(skillsManagerFixture.emptyUnresolvedTeamPackage);
+    const unresolvedRow =
+      unresolved.container.querySelector('[data-testid="legend-list-item"]')?.textContent ?? "";
+    const unresolvedSheet =
+      unresolved.container.querySelector('[data-sheet="true"]')?.textContent ?? "";
+    expect(unresolvedRow).toContain("Team space");
+    expect(unresolvedRow).not.toContain("team:00000000");
+    expect(unresolvedSheet).toContain("Team space");
+    expect(unresolvedSheet).not.toContain("team:00000000");
+
+    using pull = mountView(skillsManagerFixture.pull);
+    expect(pull.container.textContent).toContain("Space: Personal");
+
+    using publish = mountView(skillsManagerFixture.publish);
+    expect(publish.container.textContent).toContain("Space: Personal");
   });
 
   it("Round E Item 3: package tools follow detail.tools and checkout renders checkoutKind, lockAction, and lockDiagnostic", async () => {

@@ -1,7 +1,6 @@
 import type {
   SkillsCheckoutLockDiagnostic,
   SkillsConnectSpaceLabel,
-  SkillsManagerSnapshot,
   SkillsSelectedComponents,
 } from "@t3tools/client-runtime/state/skillsManager";
 import type {
@@ -50,17 +49,6 @@ export function formatConnectSpaceLabel(label: SkillsConnectSpaceLabel, gt: GtFn
     case "team":
       return label.displayName;
   }
-}
-
-export function connectSpaceLabel(
-  scope: string,
-  teams: SkillsManagerSnapshot["teams"],
-  gt: GtFn,
-): string {
-  if (scope === "private") return gt("Personal");
-  const known = teams.find((team) => team.ref.scope === scope)?.displayName;
-  if (known) return known;
-  return scope.startsWith("team:") ? gt("Team space") : gt("Connect space");
 }
 
 export function componentKindLabel(kind: LibraryComponentKind, gt: GtFn): string {

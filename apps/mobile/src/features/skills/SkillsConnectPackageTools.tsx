@@ -13,7 +13,7 @@ import { Button } from "../../components/ui/Button";
 import { ConnectRegistrySettings } from "../settings/components/ConnectRegistrySettings";
 import { SkillsPullTargetsPicker } from "./SkillsConnectDetail";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
-import { connectSpaceLabel } from "./skillsLibraryLabels";
+import { formatConnectSpaceLabel } from "./skillsLibraryLabels";
 import { formatSkillsError, unavailableReasonLabel } from "./skillsReasonLabels";
 
 type PackageDetail = Extract<SkillsDetail, { readonly kind: "package" }>;
@@ -35,8 +35,8 @@ export function SkillsConnectPackageTools(props: {
       : snapshot.toolsTarget?.kind === "connect"
         ? snapshot.toolsTarget
         : null;
-  const scopeLabel = connectTarget?.scope
-    ? connectSpaceLabel(connectTarget.scope, snapshot.teams, gt)
+  const scopeLabel = detail?.spaceLabel
+    ? formatConnectSpaceLabel(detail.spaceLabel, gt)
     : gt("WS Connect account");
   const packageId = connectTarget?.packageId ?? null;
   const remoteActions = detail?.remoteActions ?? [];
