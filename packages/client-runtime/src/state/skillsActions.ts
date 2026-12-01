@@ -36,6 +36,7 @@ import {
 import { createSkillsRelayReview } from "./skillsRelayReview.ts";
 import { revalidateSkillsDetail } from "./skillsActionRevalidation.ts";
 import { createSkillsToolsLaunch } from "./skillsToolsLaunch.ts";
+import { createSkillsDetailProjection } from "./skillsDetailProjection.ts";
 
 const denied = { ok: false, error: "denied" } as const;
 const stale = { ok: false, error: "stale" } as const;
@@ -357,6 +358,18 @@ export function createSkillsActions(
   ) =>
     sources.rowReason(ref) ??
     (ref.kind === "connect" ? (source ? connectToolsReason(source) : "needs-choice") : local);
+  const projectDetail = createSkillsDetailProjection({
+    pins,
+    files,
+    checkout,
+    selection,
+    blocked,
+    pinBlocked,
+    packageToolsReason,
+    rowToolsReason,
+    actionRow,
+    spaceLabel: sources.spaceLabel,
+  });
   function openTools(target: SkillsPackageTarget, row?: SkillsRowView, notify = true) {
     const owners =
       target.kind === "local"
@@ -800,41 +813,7 @@ export function createSkillsActions(
       const fileRow = current?.kind === "inventory" ? actionRow(current.row.ref) : undefined;
       const filePins = fileRow ? pinAffordance()(fileRow) : [];
       return {
-        detail:
-          current?.kind === "pins" && read().visible
-            ? pins.describe(editing ?? current, pinBlocked())
-            : current?.kind === "inventory"
-              ? files.describe(current)
-              : current?.kind === "checkout"
-                ? checkout.describe(current, writeLock)
-                : current?.kind === "local"
-                  ? {
-                      ...selection.describe(current),
-                      tools: skillCapability(blocked() ?? rowToolsReason(current.ref)),
-                    }
-                  : current?.kind === "package"
-                    ? {
-                        ...current,
-                        tools: skillCapability(packageToolsReason(current.target)),
-                        ...(current.target.kind === "connect" && {
-                          spaceLabel: sources.spaceLabel(current.target.scope),
-                        }),
-                        remoteActions: current.actions.map((ref) => remote(ref)),
-                      }
-                    : current?.kind === "connect"
-                      ? {
-                          ...current,
-                          tools: skillCapability(
-                            blocked() ??
-                              rowToolsReason(
-                                current.row.ref,
-                                current.action?.source ??
-                                  actionRow(current.row.ref)?.package?.source,
-                              ),
-                          ),
-                          remoteActions: current.row.chips.map(({ ref }) => remote(ref)),
-                        }
-                      : current,
+        detail: projectDetail(current, read().visible, editing, writeLock, remote),
         busy: runs.busy() || p?.kind === "loading",
         detailStatus: panel?.state.kind === "current" ? undefined : panel?.state.kind,
         packageTools: panel !== null && tools !== null,
