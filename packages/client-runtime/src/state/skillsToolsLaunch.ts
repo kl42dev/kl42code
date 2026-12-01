@@ -89,7 +89,7 @@ export function createSkillsToolsLaunch({
     reset(openDefault = false, scope?: ConnectRegistryScope) {
       intent = seed(openDefault, scope);
     },
-    present: () => intent !== null,
+    present: () => intent !== null && intent !== "default",
     snapshot: () => (intent && intent !== "default" ? intent.view : null),
   };
 }

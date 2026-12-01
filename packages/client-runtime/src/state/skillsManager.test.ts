@@ -2800,6 +2800,11 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   accountTools.open();
   accountTools.adapter.openConnectTools();
   save("accountTools", accountTools.adapter);
+  using defaultTools = setup({
+    context: { ...context, requestedTab: "connect", packageTools: true },
+  });
+  defaultTools.open();
+  save("defaultConnectToolsWaitingForSignIn", defaultTools.adapter);
   const connectSessionLoading = Atom.make(true);
   const namedContext = { ...context, connectScope: team };
   using coldTools = setup({ context: namedContext, connectSessionLoading });

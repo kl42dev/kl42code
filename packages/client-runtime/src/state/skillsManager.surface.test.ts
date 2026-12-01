@@ -602,6 +602,59 @@ describe("Skills published surface", () => {
     },
   );
 
+  it("offers Close Package tools only for a tools view or a named launch banner", () => {
+    using h = setup({ context: { ...baseContext, requestedTab: "connect", packageTools: true } });
+    h.adapter.setVisible(true);
+    const snapshot = h.adapter.getSnapshot;
+    expect(snapshot()).toMatchObject({
+      detail: null,
+      packageTools: false,
+      toolsTarget: null,
+      connectToolsLaunch: null,
+      controls: { closePackageTools: { enabled: false, reason: "needs-detail" } },
+    });
+
+    h.publishConnect({
+      account,
+      teamsStatus: "ready",
+      spaces: [makeSpace("private")],
+      evictionGeneration: 0,
+    });
+    expect(snapshot()).toMatchObject({
+      detail: { kind: "package" },
+      controls: { closePackageTools: { enabled: true } },
+    });
+    h.adapter.closePackageTools();
+    h.publishConnect({
+      account,
+      teamsStatus: "loading",
+      spaces: [makeSpace("private")],
+      evictionGeneration: 0,
+    });
+    h.adapter.openConnectTools(team1);
+    expect(snapshot()).toMatchObject({
+      connectToolsLaunch: { kind: "pending" },
+      controls: { closePackageTools: { enabled: true } },
+    });
+    h.adapter.closePackageTools();
+    expect(snapshot().connectToolsLaunch).toBeNull();
+    expect(snapshot().controls.closePackageTools.enabled).toBe(false);
+    h.publishConnect({
+      account,
+      teamsStatus: "ready",
+      spaces: [makeSpace("private")],
+      evictionGeneration: 0,
+    });
+    h.adapter.openConnectTools(team1);
+    expect(snapshot()).toMatchObject({
+      connectToolsLaunch: { kind: "rejected" },
+      controls: { closePackageTools: { enabled: true } },
+    });
+    h.adapter.closePackageTools();
+    expect(snapshot().connectToolsLaunch).toBeNull();
+    expect(snapshot().controls.closePackageTools.enabled).toBe(false);
+  });
+
   it("publishes late destinations and catalog changes to rows and the open Connect detail", async () => {
     const linked = EnvironmentId.make("linked");
     const third = EnvironmentId.make("third");
@@ -1144,16 +1197,18 @@ describe("Skills published surface", () => {
   it("drops a seeded tools request when bootstrap settles without authorization or a catalog", () => {
     using h = setup({ context: { ...baseContext, packageTools: true } });
     const environment = h.envs(host);
-    const waiting = { ...h.registry.get(environment), authorization: null, waiting: true };
+    const authorized = h.registry.get(environment);
+    const waiting = { ...authorized, authorization: null, waiting: true };
     h.registry.set(environment, waiting);
     h.adapter.setVisible(true);
-    expect(h.adapter.getSnapshot().controls.closePackageTools.enabled).toBe(true);
+    expect(h.adapter.getSnapshot().controls.closePackageTools.enabled).toBe(false);
 
     h.registry.set(environment, { ...waiting, waiting: false });
+    h.registry.set(environment, authorized);
     expect(h.adapter.getSnapshot()).toMatchObject({
       toolsTarget: null,
       detail: null,
-      controls: { closePackageTools: { enabled: false, reason: "needs-detail" } },
+      controls: { openLocalTools: { enabled: true } },
     });
   });
 

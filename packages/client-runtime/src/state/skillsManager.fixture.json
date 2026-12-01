@@ -5473,6 +5473,80 @@
         }
       ]
     ],
+    "defaultConnectToolsWaitingForSignIn": [
+      ["/context/requestedTab", "connect"],
+      ["/context/packageTools", true],
+      ["/tab", "connect"],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/tabs/0/selected", false],
+      ["/tabs/4/selected", true],
+      [
+        "/target/id",
+        "[\"host\",\"thread\",{\"kind\":\"thread\",\"threadId\":\"thread\"},\"project\",\"/registered\",\"worktree\",\"/worktree\",\"codex\",\"connect\",null]"
+      ],
+      ["/sources/0/status", "loading"],
+      ["/sources/0/active", false],
+      ["/sources/0/continuation/reason", "inactive-lane"],
+      [
+        "/sources/0/retry",
+        {
+          "enabled": false,
+          "reason": "busy"
+        }
+      ],
+      ["/sources/1/status", "loading"],
+      [
+        "/sources/1/retry",
+        {
+          "enabled": false,
+          "reason": "busy"
+        }
+      ],
+      ["/sources/2/status", "unavailable"],
+      ["/sources/2/label", "private"],
+      ["/sources/2/active", true],
+      ["/sources/2/continuation/reason", "no-more"],
+      [
+        "/sources/2/retry",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/sourceProgress/inventory",
+        {
+          "mode": "skills",
+          "reason": null
+        }
+      ],
+      ["/sourceProgress/local/reason", null],
+      ["/teamsStatus", "idle"],
+      ["/teams", []],
+      ["/rows", []],
+      ["/emptyReason", "signed-out"],
+      ["/pinTarget", null]
+    ],
     "namedToolsWaitingForSession": [
       ["/context/connectScope", "team:00000000-0000-4000-8000-000000000001"],
       ["/tab", "connect"],
