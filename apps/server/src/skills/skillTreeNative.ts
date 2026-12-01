@@ -21,6 +21,7 @@ export class SkillTreeNativeError extends Schema.TaggedError<
     "changed",
     "cross-device",
     "invalid-name",
+    "busy",
     "io",
   ]),
   code: Schema.optional(Schema.String),
@@ -58,6 +59,9 @@ function systemFailure(call: string, errno: number) {
     case "ENOTSUP":
     case "EOPNOTSUPP":
       return new SkillTreeNativeError({ call, code, reason: "unsupported" });
+    case "EAGAIN":
+    case "EWOULDBLOCK":
+      return new SkillTreeNativeError({ call, code, reason: "busy" });
     default:
       return new SkillTreeNativeError({ call, code, reason: "io" });
   }
@@ -327,6 +331,10 @@ export function openSkillTreeNative(
           [I32, String, I32],
           [fd, leaf(name), kind === "file" ? 0 : darwin ? 0x80 : 0x200],
         );
+      },
+      flock: (fd: number, mode: "exclusive-nonblocking" | "unlock") => {
+        // LOCK_EX (2) | LOCK_NB (4) = 6; LOCK_UN = 8 on both Darwin and Linux.
+        call("flock", [I32, I32], [fd, mode === "unlock" ? 8 : 6]);
       },
       sync: (fd: number) => {
         call("fsync", [I32], [fd]);
