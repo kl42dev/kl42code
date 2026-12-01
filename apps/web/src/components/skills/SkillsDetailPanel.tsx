@@ -146,7 +146,7 @@ function Detail({
     case "local":
       return <SkillsLocalDetail detail={detail} adapter={adapter} snapshot={snapshot} />;
     case "checkout":
-      return <SkillsCheckoutDetail detail={detail} adapter={adapter} snapshot={snapshot} />;
+      return <SkillsCheckoutDetail detail={detail} adapter={adapter} />;
     case "package": {
       const { target } = detail;
       return target.kind === "local" ? (

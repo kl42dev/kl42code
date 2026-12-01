@@ -1,7 +1,8 @@
+import type { SkillsCheckoutLockDiagnostic } from "@t3tools/client-runtime/state/skillsManager";
 import type { LibraryCheckoutPin as CheckoutPin } from "@t3tools/contracts/libraryRpc";
 import { msg, useGT, useMessages } from "gt-react";
 
-import { SkillsAction, useSkillsFeedback, useSkillsReason } from "./SkillsFeedback";
+import { SkillsAction, skillsReasonLabels, useSkillsFeedback } from "./SkillsFeedback";
 import { BlockedMcp, LockedComponents, SelectionEntryText } from "./SkillsSelectionEntries";
 import type { SkillsDetailProps } from "./useSkillsManager";
 
@@ -16,6 +17,20 @@ const lockLabels = {
   "declaration-invalid": msg("Invalid t3.json declaration"),
 } satisfies Record<CheckoutPin["status"], string>;
 
+const lockDiagnosticLabels = {
+  ...lockLabels,
+  denied: skillsReasonLabels.denied,
+  unsupported: skillsReasonLabels.unsupported,
+  unknown: msg("Checkout lock status unknown"),
+  "worktree-missing": msg("Worktree missing"),
+  "unreadable-lock": msg(
+    "Lock is unreadable. Fix or delete t3.library.lock.json, then generate it again.",
+  ),
+  "invalid-lock": lockLabels.invalid,
+  "blocked-mcp": msg("Remove blocked MCP components before writing the lock."),
+  "selection-conflict": msg("Resolve selection conflicts before writing the lock."),
+} satisfies Record<SkillsCheckoutLockDiagnostic, string>;
+
 export function SkillsCheckoutSummary({ pin }: { readonly pin: CheckoutPin | null }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -24,6 +39,15 @@ export function SkillsCheckoutSummary({ pin }: { readonly pin: CheckoutPin | nul
   return (
     <div className="space-y-1 text-sm wrap-anywhere text-muted-foreground">
       <p>{resolve(lockLabels[pin.status])}</p>
+      <CheckoutPinFacts pin={pin} />
+    </div>
+  );
+}
+
+function CheckoutPinFacts({ pin }: { readonly pin: CheckoutPin }) {
+  const gt = useGT();
+  return (
+    <>
       <p>
         {pin.applies === "repository"
           ? gt("Applies: checkout declaration (t3.json)")
@@ -51,34 +75,38 @@ export function SkillsCheckoutSummary({ pin }: { readonly pin: CheckoutPin | nul
       ) : null}
       <LockedComponents components={pin.locked} />
       {pin.blockedMcp ? <BlockedMcp components={pin.blockedMcp} /> : null}
-    </div>
+    </>
   );
 }
 
-export function SkillsCheckoutDetail({ detail, adapter, snapshot }: SkillsDetailProps<"checkout">) {
+export function SkillsCheckoutDetail({
+  detail,
+  adapter,
+}: Pick<SkillsDetailProps<"checkout">, "detail" | "adapter">) {
   const gt = useGT();
-  const reason = useSkillsReason();
+  const resolve = useMessages();
   const feedback = useSkillsFeedback();
-  const worktree = !detail.registered && snapshot.target.checkout?.kind === "worktree";
+  const { checkoutKind, lockAction, lockDiagnostic, path, pin } = detail;
+  const worktree = checkoutKind === "worktree";
   return (
     <>
       <h3 className="font-medium">
         {worktree ? gt("Thread worktree") : gt("Registered checkout")}
       </h3>
-      <p className="text-sm wrap-anywhere">{detail.path}</p>
-      <SkillsCheckoutSummary pin={detail.pin} />
-      {detail.pinUnavailableReason ? (
-        <p className="text-sm text-muted-foreground">{reason(detail.pinUnavailableReason)}</p>
-      ) : null}
+      <p className="text-sm wrap-anywhere">{path}</p>
+      <div className="space-y-1 text-sm wrap-anywhere text-muted-foreground">
+        <p>{resolve(lockDiagnosticLabels[lockDiagnostic])}</p>
+        {pin && lockDiagnostic !== "worktree-missing" ? <CheckoutPinFacts pin={pin} /> : null}
+      </div>
       {worktree ? (
         <p className="text-sm text-muted-foreground">{gt("Worktree locks are read-only here.")}</p>
       ) : null}
-      {detail.registered ? (
+      {lockAction ? (
         <SkillsAction
-          capability={snapshot.controls.writeLock}
+          capability={lockAction.capability}
           onClick={() => void adapter.writeLock().then(feedback)}
         >
-          {gt("Write checkout lock")}
+          {lockAction.kind === "generate" ? gt("Generate lock") : gt("Regenerate lock")}
         </SkillsAction>
       ) : null}
     </>

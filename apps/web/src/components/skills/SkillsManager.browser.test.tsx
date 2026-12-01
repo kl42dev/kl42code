@@ -681,13 +681,46 @@ it("uses exact continuation capabilities for sources and revision heads", async 
   expect(adapter.backToFirstResults).toHaveBeenCalledOnce();
 });
 
-it("closes a nested checkout with the detail command", async () => {
+it("uses published checkout diagnostics and lock actions and closes the nested detail", async () => {
   using _focus = mockSkillsFocus();
   const { adapter, replace } = setup("checkout");
   await using screen = await render(<SkillsManager context={fixtures.checkout.context} />);
   const detail = screen.getByRole("region", { name: "Skill details" });
-  expect(detail.getByRole("button", { name: "Write checkout lock" }).elements()).toHaveLength(0);
+  expect(detail.getByRole("heading", { name: "Thread worktree" }).element()).toBeVisible();
+  const writeActions = detail.getByRole("button", {
+    name: /^(Write checkout lock|Generate lock|Regenerate lock)$/,
+  });
+  expect(writeActions.elements()).toHaveLength(0);
+  for (const [fixture, writeLabel, diagnostic] of [
+    ["lockCurrent", null, "Lock is current."],
+    ["lockRegenerate", "Regenerate lock", "Lock is stale"],
+    ["lockInvalid", "Regenerate lock", "Lock is invalid"],
+    [
+      "lockUnreadable",
+      null,
+      "Lock is unreadable. Fix or delete t3.library.lock.json, then generate it again.",
+    ],
+    ["lockBlockedMcp", null, "Remove blocked MCP components before writing the lock."],
+    ["lockSelectionConflict", null, "Resolve selection conflicts before writing the lock."],
+    ["lockUnwritable", null, "Worktree missing"],
+  ] as const) {
+    await act(() => replace(fixtures[fixture]));
+    expect.soft(detail.getByText(diagnostic, { exact: true }).elements()).toHaveLength(1);
+    expect
+      .soft(writeActions.elements().map((button) => button.textContent))
+      .toEqual(writeLabel ? [writeLabel] : []);
+  }
+  await act(() => replace(fixtures.lockNeedsInspection));
+  const generate = detail.getByRole("button", { name: "Generate lock", exact: true });
+  expect(generate.elements()).toHaveLength(1);
+  expect(generate.element()).toBeDisabled();
+  expect(generate.element()).toHaveAccessibleDescription(
+    "Inspect the checkout again before writing the lock.",
+  );
   await act(() => replace(fixtures.registeredCheckoutTools));
+  expect(detail.getByRole("heading", { name: "Registered checkout" }).element()).toBeVisible();
+  await generate.click();
+  expect(adapter.writeLock).toHaveBeenCalledOnce();
   await detail.getByRole("button", { name: "Close details" }).click();
   expect(adapter.closeDetail).toHaveBeenCalledOnce();
   expect(adapter.closePackageTools).not.toHaveBeenCalled();
