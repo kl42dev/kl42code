@@ -349,6 +349,8 @@ export function createComposerStopStore<C extends object, Legacy>(
       if (
         state.kind === "guarded" &&
         state.attempt === attempt &&
+        state.observation?.kind === "dispatching" &&
+        state.observation.deadline !== null &&
         eligibleSocket(facts) === attempt.on &&
         facts.work !== null
       ) {

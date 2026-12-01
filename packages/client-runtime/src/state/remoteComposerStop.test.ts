@@ -559,6 +559,51 @@ it("keeps the first guarded press and reader while Stop is pending", async () =>
   view.unmount();
 });
 
+it.each(["canOperate", "guarded"] as const)(
+  "does not send after the guarded command ID arrives following loss and recovery of %s",
+  async (field) => {
+    const commandId = Promise.withResolvers<CommandId>();
+    const view = setup({ commandId: () => commandId.promise });
+    const press = view.press();
+    expect(view.getSnapshot().phase).toBe("pending");
+    view.update({ [field]: false });
+    view.update({ [field]: true });
+    expect(view.getSnapshot()).toMatchObject({
+      handlesPress: true,
+      phase: "settled",
+      feedback: { headline: "unverified", entries: [] },
+    });
+    expect(view.activeTimers()).toBe(0);
+
+    commandId.resolve(CommandId.make("guarded-press"));
+    await expect(press).resolves.toEqual({ kind: "guarded" });
+    expect(view.mutations).toEqual([]);
+    expect(view.reads).toEqual([]);
+    expect(view.activeTimers()).toBe(0);
+    view.unmount();
+  },
+);
+
+it("does not send after the guarded command ID arrives past the deadline", async () => {
+  const commandId = Promise.withResolvers<CommandId>();
+  const view = setup({ commandId: () => commandId.promise });
+  const press = view.press();
+  view.advance(25_000);
+  await expect(press).resolves.toEqual({ kind: "timed_out" });
+
+  commandId.resolve(CommandId.make("guarded-press"));
+  await commandId.promise;
+  expect(view.mutations).toEqual([]);
+  expect(view.reads).toEqual([]);
+  expect(view.getSnapshot()).toMatchObject({
+    handlesPress: true,
+    phase: "settled",
+    feedback: { headline: "unverified", entries: [] },
+  });
+  expect(view.activeTimers()).toBe(0);
+  view.unmount();
+});
+
 it("offers guarded Stop before subscribing but rejects a press as unbound", async () => {
   const view = setup({ skipSubscribe: true });
   expect(view.getSnapshot()).toEqual(presentation.cleared);
