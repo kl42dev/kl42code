@@ -103,7 +103,7 @@ export function fileReceiptMessage(
           }),
         };
       }
-      if (!receipt.discovered || pin.reason === "not-discovered") {
+      if (receipt.createdCopy.kind === "not-discovered-yet" || pin.reason === "not-discovered") {
         return {
           tone: "warning",
           text: gt(

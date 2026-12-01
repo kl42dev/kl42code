@@ -4,6 +4,7 @@ import {
   type SkillsDraftTarget,
   type SkillsManagerAdapter,
   type SkillsManagerSnapshot,
+  type SkillsTargetId,
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { ActivePromptSkillScope, ProviderInstanceId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
@@ -17,11 +18,17 @@ import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
 import { useHardwareBack } from "../../lib/backHandler";
 import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
-import { SkillsCreateTargetFields } from "./SkillsCreateTargetFields";
+import { SkillsCreateResultCard, SkillsCreateTargetFields } from "./SkillsCreateTargetFields";
 import { runWithFinally, type SkillsDirtyDraft } from "./skillsDetailTypes";
 import { formatSkillsError } from "./skillsReasonLabels";
 
 type CreateLocations = Readonly<Record<ActivePromptSkillScope, SkillsCreationOption>>;
+
+interface CreatedResult {
+  readonly message: string;
+  readonly name: string;
+  readonly target: SkillsTargetId;
+}
 
 interface CreateFormState {
   readonly initialInstanceId: ProviderInstanceId | undefined;
@@ -36,7 +43,7 @@ interface CreateFormState {
   readonly description: string;
   readonly body: string;
   readonly pinOnCreate: boolean;
-  readonly resultMessage: string | null;
+  readonly createdResult: CreatedResult | null;
   readonly version: number;
 }
 
@@ -45,9 +52,7 @@ function initialCreateForm(snapshot: SkillsManagerSnapshot, version: number): Cr
     snapshot.creatableInstances.find((item) => item.create.enabled) ??
     snapshot.creatableInstances[0] ??
     null;
-  const scope: ActivePromptSkillScope = first?.locations.project.create.enabled
-    ? "project"
-    : "user";
+  const scope: ActivePromptSkillScope = first?.defaultLocation ?? "user";
   return {
     initialInstanceId: first?.instanceId,
     initialScope: scope,
@@ -61,7 +66,7 @@ function initialCreateForm(snapshot: SkillsManagerSnapshot, version: number): Cr
     description: "",
     body: "",
     pinOnCreate: false,
-    resultMessage: null,
+    createdResult: null,
     version,
   };
 }
@@ -90,7 +95,7 @@ export function SkillsCreateSheet(props: {
     : snapshot.controls.createSkill;
 
   const hasUnsavedInput =
-    form.resultMessage === null &&
+    form.createdResult === null &&
     (form.name.trim().length > 0 ||
       form.description.trim().length > 0 ||
       form.body.trim().length > 0 ||
@@ -204,27 +209,24 @@ export function SkillsCreateSheet(props: {
           setError(formatSkillsError(result.error, gt));
           return;
         }
-        if (result.value.pinError) {
-          setForm((prev) => ({
-            ...prev,
-            resultMessage: gt("Created {name} on disk, but it was not pinned ({reason}).", {
-              name: result.value.name,
-              reason: formatSkillsError(result.value.pinError!, gt),
-            }),
-          }));
-          return;
-        }
-        if (!result.value.discovered) {
-          setForm((prev) => ({
-            ...prev,
-            resultMessage: gt(
-              "Created {name}, but the provider does not list it yet. Refresh and pin it later.",
-              { name: result.value.name },
-            ),
-          }));
-          return;
-        }
-        onClose();
+        const { name, pinError, pinned, createdCopy } = result.value;
+        const message = pinError
+          ? gt("Created {name} on disk, but it was not pinned ({reason}).", {
+              name,
+              reason: formatSkillsError(pinError, gt),
+            })
+          : createdCopy.kind === "not-discovered-yet"
+            ? gt(
+                "Created {name}, but the provider does not list it yet. Refresh and pin it later.",
+                { name },
+              )
+            : pinned
+              ? gt("Created and pinned {name}.", { name })
+              : gt("Created {name}.", { name });
+        setForm((prev) => ({
+          ...prev,
+          createdResult: { message, name, target: form.capturedTarget.id },
+        }));
       },
       () => setError(formatSkillsError("operation-failed", gt)),
       () => setSubmitting(false),
@@ -232,6 +234,14 @@ export function SkillsCreateSheet(props: {
   };
 
   const pendingRadioReason = submitting ? gt("Creating skill…") : undefined;
+
+  const liveCreatedCopy =
+    form.createdResult !== null &&
+    snapshot.fileReceipt?.kind === "created" &&
+    snapshot.fileReceipt.target === form.createdResult.target &&
+    snapshot.fileReceipt.name === form.createdResult.name
+      ? snapshot.fileReceipt.createdCopy
+      : null;
 
   return (
     <Sheet
@@ -268,24 +278,20 @@ export function SkillsCreateSheet(props: {
             )}
           </Text>
         ) : null}
-        {form.resultMessage ? (
-          <View className="gap-3">
-            <Text accessibilityLiveRegion="polite" className="text-sm text-foreground">
-              {form.resultMessage}
-            </Text>
-            <View className="flex-row flex-wrap gap-2">
-              <Button size="compact" tone="primary" label={gt("Done")} onPress={onClose} />
-              <Button
-                size="compact"
-                tone="secondary"
-                label={gt("Create another")}
-                onPress={() => {
-                  setError(null);
-                  setForm((prev) => initialCreateForm(snapshot, prev.version + 1));
-                }}
-              />
-            </View>
-          </View>
+        {form.createdResult ? (
+          <SkillsCreateResultCard
+            message={form.createdResult.message}
+            liveCreatedCopy={liveCreatedCopy}
+            onOpen={(ref) => {
+              void adapter.openCreatedSkill(ref);
+              onClose();
+            }}
+            onDone={onClose}
+            onCreateAnother={() => {
+              setError(null);
+              setForm((prev) => initialCreateForm(snapshot, prev.version + 1));
+            }}
+          />
         ) : (
           <>
             {submitting ? (

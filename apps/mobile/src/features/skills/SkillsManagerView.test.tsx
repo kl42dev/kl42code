@@ -2384,4 +2384,68 @@ describe("SkillsManagerView Round C & D regressions", () => {
     });
     expect(pageOne.button("Back to first results")).toBeUndefined();
   });
+
+  it("Round E Item 6: Create seeds defaultLocation and exposes Open from live fileReceipt.createdCopy", async () => {
+    using personal = mountView(skillsManagerFixture.personalCreationDefault);
+    await personal.press("New skill");
+    expect(personal.button("User folder")?.getAttribute("aria-selected")).toBe("true");
+
+    // Live receipt banner: discovered -> Open enabled; other target -> Open disabled (stale); undiscovered -> no Open
+    const discReceipt = skillsManagerFixture.discoveredCreateReceipt.fileReceipt;
+    if (discReceipt?.kind !== "created" || discReceipt.createdCopy.kind !== "discovered") {
+      throw new Error("Missing discoveredCreateReceipt fixture");
+    }
+    using discBanner = mountView(skillsManagerFixture.discoveredCreateReceipt);
+    await discBanner.press("Open");
+    expect(discBanner.adapter.openCreatedSkill).toHaveBeenCalledExactlyOnceWith(
+      discReceipt.createdCopy.ref,
+    );
+
+    using staleBanner = mountView(skillsManagerFixture.createdCopyOtherTarget);
+    expect(staleBanner.button("Open")?.disabled).toBe(true);
+    expect(staleBanner.button("Open")?.getAttribute("aria-description")).toContain("out of date");
+
+    using undiscBanner = mountView(skillsManagerFixture.undiscoveredCreateReceipt);
+    expect(undiscBanner.button("Open")).toBeUndefined();
+    expect(undiscBanner.container.textContent).toContain("does not list it yet");
+
+    // Create sheet result view reads LIVE snapshot.fileReceipt.createdCopy for Open
+    const createdSnap = {
+      ...skillsManagerFixture.creationOptions,
+      target: {
+        ...skillsManagerFixture.creationOptions.target,
+        id: discReceipt.target,
+      },
+    };
+    using createLive = mountView(createdSnap);
+    createLive.adapter.createSkill.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        name: discReceipt.name,
+        discovered: true,
+        pinned: false,
+        createdCopy: discReceipt.createdCopy,
+      },
+    });
+    await createLive.press("New skill");
+    typeValue(inputByLabel(createLive, "Skill name")!, discReceipt.name);
+    await createLive.press("Create skill");
+    act(() =>
+      createLive.publish({
+        ...createdSnap,
+        fileReceipt: skillsManagerFixture.createdCopyOtherTarget.fileReceipt,
+      }),
+    );
+    const sheetOpenBtn = () =>
+      createLive.container.querySelector<HTMLButtonElement>(
+        '[data-sheet="true"][aria-label="New skill"] button[aria-label="Open"]',
+      );
+    expect(sheetOpenBtn()?.disabled).toBe(true);
+    act(() => createLive.publish({ ...createdSnap, fileReceipt: discReceipt }));
+    expect(sheetOpenBtn()?.disabled).toBe(false);
+    await act(async () => sheetOpenBtn()!.click());
+    expect(createLive.adapter.openCreatedSkill).toHaveBeenCalledExactlyOnceWith(
+      discReceipt.createdCopy.ref,
+    );
+  });
 });

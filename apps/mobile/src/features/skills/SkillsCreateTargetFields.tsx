@@ -1,5 +1,7 @@
 import type {
   SkillsCapability,
+  SkillsCreatedCopy,
+  SkillsCreatedCopyRef,
   SkillsCreationOption,
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
@@ -8,7 +10,8 @@ import { useGT } from "gt-react-native";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
-import { SkillsRadioPill } from "./SkillsControlPrimitives";
+import { Button } from "../../components/ui/Button";
+import { SkillsActionButton, SkillsRadioPill } from "./SkillsControlPrimitives";
 import { creationPathPrecisionLabel, unavailableReasonLabel } from "./skillsReasonLabels";
 
 type SkillsCreatableInstance = SkillsManagerSnapshot["creatableInstances"][number];
@@ -120,5 +123,46 @@ export function SkillsCreateTargetFields(props: {
         </View>
       ) : null}
     </>
+  );
+}
+
+/** Post-create result view reading the live createdCopy capability from snapshot.fileReceipt. */
+export function SkillsCreateResultCard(props: {
+  readonly message: string;
+  readonly liveCreatedCopy: SkillsCreatedCopy | null;
+  readonly onOpen: (ref: SkillsCreatedCopyRef) => void;
+  readonly onDone: () => void;
+  readonly onCreateAnother: () => void;
+}) {
+  const gt = useGT();
+  const discovered = props.liveCreatedCopy?.kind === "discovered" ? props.liveCreatedCopy : null;
+  return (
+    <View className="gap-3">
+      <Text accessibilityLiveRegion="polite" className="text-sm text-foreground">
+        {props.message}
+      </Text>
+      <View className="flex-row flex-wrap gap-2">
+        {discovered ? (
+          <SkillsActionButton
+            capability={discovered.open}
+            tone="primary"
+            label={gt("Open")}
+            onPress={() => props.onOpen(discovered.ref)}
+          />
+        ) : null}
+        <Button
+          size="compact"
+          tone={discovered ? "secondary" : "primary"}
+          label={gt("Done")}
+          onPress={props.onDone}
+        />
+        <Button
+          size="compact"
+          tone="secondary"
+          label={gt("Create another")}
+          onPress={props.onCreateAnother}
+        />
+      </View>
+    </View>
   );
 }

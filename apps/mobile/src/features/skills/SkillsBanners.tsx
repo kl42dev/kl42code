@@ -72,8 +72,13 @@ export function SkillsFileReceiptBanner(props: {
 }) {
   const { adapter, snapshot } = props;
   const gt = useGT();
-  const receiptBanner = snapshot.fileReceipt ? fileReceiptMessage(snapshot.fileReceipt, gt) : null;
+  const receipt = snapshot.fileReceipt;
+  const receiptBanner = receipt ? fileReceiptMessage(receipt, gt) : null;
   if (!receiptBanner) return null;
+  const discoveredCopy =
+    receipt?.kind === "created" && receipt.createdCopy.kind === "discovered"
+      ? receipt.createdCopy
+      : null;
 
   return (
     <View className="flex-row flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3.5 py-2.5">
@@ -90,12 +95,22 @@ export function SkillsFileReceiptBanner(props: {
       >
         {receiptBanner.text}
       </Text>
-      <SkillsActionButton
-        capability={snapshot.controls.dismissFileReceipt}
-        tone="text"
-        label={gt("Dismiss")}
-        onPress={() => adapter.dismissFileReceipt()}
-      />
+      <View className="flex-row flex-wrap items-center gap-2">
+        {discoveredCopy ? (
+          <SkillsActionButton
+            capability={discoveredCopy.open}
+            tone="secondary"
+            label={gt("Open")}
+            onPress={() => void adapter.openCreatedSkill(discoveredCopy.ref)}
+          />
+        ) : null}
+        <SkillsActionButton
+          capability={snapshot.controls.dismissFileReceipt}
+          tone="text"
+          label={gt("Dismiss")}
+          onPress={() => adapter.dismissFileReceipt()}
+        />
+      </View>
     </View>
   );
 }
