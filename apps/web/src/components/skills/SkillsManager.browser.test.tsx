@@ -629,20 +629,31 @@ it("keeps a named Connect launch pending through account and directory startup",
   const pending = screen.getByRole("status", { name: "Package tools" });
   const tools = screen.getByRole("region", { name: "Package tools" });
   expect(pending.elements()).toHaveLength(1);
-  expect(pending.element()).toHaveTextContent("Sign in to browse Connect skills.");
+  expect(pending.element()).toHaveTextContent("Sign in to Connect to open Team.");
   expect(tools.elements()).toHaveLength(0);
-  expect(
-    screen.getByRole("button", { name: "Close Package tools", exact: true }).elements(),
-  ).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Dismiss", exact: true }).elements()).toHaveLength(1);
 
   await act(() => replace(fixtures.namedToolsWaitingForDirectory));
-  expect(pending.element()).toHaveTextContent("Checking that these details are still current…");
+  expect(pending.element()).toHaveTextContent("Team · Loading Connect spaces…");
   expect(tools.elements()).toHaveLength(0);
+
+  await act(() => replace(fixtures.namedToolsWaitingForKnownTeam));
+  expect(pending.element()).toHaveTextContent("QA Team · Could not load Connect spaces.");
+  const retry = screen.getByRole("button", { name: "Retry teams", exact: true });
+  expect(retry.elements()).toHaveLength(1);
+  expect(pending.element().parentElement).toContainElement(retry.element());
+  await retry.click();
+  expect(adapter.retryTeams).toHaveBeenCalledOnce();
 
   await act(() => replace(fixtures.namedToolsOpened));
   expect(pending.elements()).toHaveLength(0);
   expect(tools.getByRole("heading", { name: "QA Team" }).element()).toBeVisible();
   expect(adapter.openConnectTools).not.toHaveBeenCalled();
+
+  await act(() => replace(fixtures.namedToolsWaitingForSession));
+  await screen.getByRole("button", { name: "Dismiss", exact: true }).click();
+  expect(adapter.closePackageTools).toHaveBeenCalledOnce();
+  expect(pending.elements()).toHaveLength(0);
 });
 
 it("shows the model's rejected Connect link without opening account tools", async () => {
@@ -656,11 +667,11 @@ it("shows the model's rejected Connect link without opening account tools", asyn
   const rejected = screen.getByRole("alert", { name: "Package tools" });
   expect(rejected.elements()).toHaveLength(1);
   expect(rejected.element()).toHaveTextContent(
-    "This Connect space is not available in your account.",
+    "Team · This Connect space is not available in your account.",
   );
   expect(screen.getByRole("region", { name: "Package tools" }).elements()).toHaveLength(0);
   expect(adapter.openConnectTools).not.toHaveBeenCalled();
-  const close = screen.getByRole("button", { name: "Close Package tools", exact: true });
+  const close = screen.getByRole("button", { name: "Dismiss", exact: true });
   expect(close.elements()).toHaveLength(1);
   await close.click();
   expect(adapter.closePackageTools).toHaveBeenCalledOnce();

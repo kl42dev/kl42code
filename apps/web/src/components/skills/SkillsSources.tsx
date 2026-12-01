@@ -127,7 +127,7 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
       {snapshot.tab === "connect" || query ? (
         <ConnectTeamFilter adapter={adapter} snapshot={snapshot} />
       ) : null}
-      {teamDirectoryRetry ? (
+      {teamDirectoryRetry && snapshot.connectToolsLaunch?.reason !== "unavailable" ? (
         <SkillsAction size="xs" capability={teamDirectoryRetry} onClick={adapter.retryTeams}>
           {gt("Retry teams")}
         </SkillsAction>

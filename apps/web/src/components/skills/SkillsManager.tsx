@@ -13,7 +13,7 @@ import {
 } from "./SkillsFeedback";
 import { SkillsCreateForm } from "./SkillsCreateForm";
 import { SkillsConfiguredPins, skillsTabLabels } from "./SkillsPins";
-import { SkillsRows } from "./SkillsRows";
+import { SkillsRows, useSkillSpaceLabel } from "./SkillsRows";
 import { SkillsSources } from "./SkillsSources";
 import { useSkillsManager, type SkillsTarget, type SkillsViewProps } from "./useSkillsManager";
 
@@ -27,13 +27,12 @@ export function SkillsManager({
 }) {
   const gt = useGT();
   const resolve = useMessages();
-  const reason = useSkillsReason();
   const { adapter, snapshot } = useSkillsManager(hostTarget, visible);
   const resultsId = useId();
   const searchReasonId = useId();
   const opener = useRef<HTMLElement | null>(null);
   const resultsHeading = useRef<HTMLHeadingElement | null>(null);
-  const { detail, target, controls, connectToolsLaunch } = snapshot;
+  const { detail, target, controls } = snapshot;
   const restoreFocusOnClose = useStableCallback((panel: HTMLDivElement | null) => {
     if (panel) return;
     queueMicrotask(() => {
@@ -91,25 +90,7 @@ export function SkillsManager({
         </div>
       ) : null}
       <SkillsControls adapter={adapter} snapshot={snapshot} />
-      {connectToolsLaunch ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <p
-            role={connectToolsLaunch.kind === "pending" ? "status" : "alert"}
-            aria-label={gt("Package tools")}
-            className="text-sm wrap-anywhere text-muted-foreground"
-          >
-            {reason(connectToolsLaunch.reason)}
-          </p>
-          <SkillsAction
-            capability={controls.closePackageTools}
-            size="xs"
-            variant="ghost"
-            onClick={adapter.closePackageTools}
-          >
-            {gt("Close Package tools")}
-          </SkillsAction>
-        </div>
-      ) : null}
+      <SkillsConnectLaunchBanner adapter={adapter} snapshot={snapshot} />
       <div hidden={snapshot.tab === "library" || snapshot.tab === "connect"}>
         <SkillsCreateForm
           adapter={adapter}
@@ -178,6 +159,53 @@ export function SkillsManager({
         </section>
       </div>
     </section>
+  );
+}
+
+function SkillsConnectLaunchBanner({ adapter, snapshot }: SkillsViewProps) {
+  const gt = useGT();
+  const reason = useSkillsReason();
+  const spaceLabel = useSkillSpaceLabel();
+  const { connectToolsLaunch: launch, teamDirectoryRetry, controls } = snapshot;
+  if (!launch) return null;
+  const space = spaceLabel(launch.spaceLabel);
+  let message: string;
+  switch (launch.reason) {
+    case "signed-out":
+      message = gt("Sign in to Connect to open {space}.", { space });
+      break;
+    case "checking":
+      message = `${space} · ${gt("Loading Connect spaces…")}`;
+      break;
+    case "unavailable":
+      message = `${space} · ${gt("Could not load Connect spaces.")}`;
+      break;
+    default:
+      message = `${space} · ${reason(launch.reason)}`;
+  }
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      <p
+        role={launch.kind === "pending" ? "status" : "alert"}
+        aria-label={gt("Package tools")}
+        className="text-sm wrap-anywhere text-muted-foreground"
+      >
+        {message}
+      </p>
+      {launch.reason === "unavailable" && teamDirectoryRetry ? (
+        <SkillsAction size="xs" capability={teamDirectoryRetry} onClick={adapter.retryTeams}>
+          {gt("Retry teams")}
+        </SkillsAction>
+      ) : null}
+      <SkillsAction
+        capability={controls.closePackageTools}
+        size="xs"
+        variant="ghost"
+        onClick={adapter.closePackageTools}
+      >
+        {gt("Dismiss")}
+      </SkillsAction>
+    </div>
   );
 }
 
