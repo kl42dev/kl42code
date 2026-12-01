@@ -777,7 +777,7 @@ function ThreadDetailBody(
   );
   const stopSnapshot = props.composerStop?.snapshot ?? EMPTY_COMPOSER_STOP_SNAPSHOT;
   const stopHandlesPress = stopSnapshot.handlesPress;
-  const backgroundStopPending = statusPending || stopSnapshot.phase === "pending";
+  const backgroundStopPending = stopHandlesPress ? stopSnapshot.phase === "pending" : statusPending;
   const handleOpenStopChild = (child: ScopedThreadRef, destinationLabel: string | null) => {
     Keyboard.dismiss();
     if (props.onOpenStopChild !== undefined) {
@@ -833,35 +833,20 @@ function ThreadDetailBody(
   });
   const runStatusAction = async (action: "stop" | "wake" | "unsettle" | "dismiss") => {
     if (action === "stop" && stopHandlesPress && props.composerStop !== undefined) {
-      if (backgroundStopPending) return;
-      const request: BackgroundWorkStopRequest = {
-        threadKey: selectedThreadKey,
-        taskIds: props.selectedThread.pendingBackgroundTasks.map((task) => task.taskId),
-        retryAt: null,
-      };
-      props.setStatusRequests((current) => ({ ...current, [request.threadKey]: request }));
+      const taskIds = props.selectedThread.pendingBackgroundTasks.map((task) => task.taskId);
       const outcome = await props.composerStop.press();
       if (outcome.kind !== "legacy") {
-        props.setStatusRequests((current) =>
-          current[request.threadKey] !== request
-            ? current
-            : { ...current, [request.threadKey]: undefined },
-        );
         return;
       }
       const result = outcome.result;
-      props.setStatusRequests((current) =>
-        current[request.threadKey] !== request
-          ? current
-          : {
-              ...current,
-              [request.threadKey]:
-                result._tag !== "Failure"
-                  ? { ...request, retryAt: Date.now() + BACKGROUND_WORK_STOP_RETRY_AFTER_MS }
-                  : undefined,
-            },
-      );
-      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      if (result._tag !== "Failure") {
+        const request: BackgroundWorkStopRequest = {
+          threadKey: selectedThreadKey,
+          taskIds,
+          retryAt: Date.now() + BACKGROUND_WORK_STOP_RETRY_AFTER_MS,
+        };
+        props.setStatusRequests((current) => ({ ...current, [request.threadKey]: request }));
+      } else if (!isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
         Dialog.alert(
           gt("Could not update thread"),
@@ -989,7 +974,9 @@ function ThreadDetailBody(
           supportsThreadStop || stopHandlesPress ? gt("Stop thread") : gt("Stop background work"),
         accessibilityHint:
           stopHandlesPress && stopSnapshot.phase === "pending" ? gt("Stopping...") : undefined,
-        disabled: (!props.canOperateThread && !stopHandlesPress) || backgroundStopPending,
+        disabled: stopHandlesPress
+          ? stopSnapshot.phase === "pending"
+          : !props.canOperateThread || statusPending,
         onPress: () => void runStatusAction("stop"),
       },
     };

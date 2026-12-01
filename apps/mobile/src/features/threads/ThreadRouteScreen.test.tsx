@@ -1722,6 +1722,75 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
         .disabled,
     ).toBe(false);
   });
+
+  it("releases guarded background pending immediately on socket replacement before an old guarded reply settles", async () => {
+    const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
+    let socket: { readonly generation: number } | null = { generation: 1 };
+    let notifyFacts: (() => void) | undefined;
+    const reply = Promise.withResolvers<"accepted">();
+    const guardedCalls: CommandId[] = [];
+    const store = createComposerStopStore(
+      mocks.selectedThreadRef,
+      { client: "mobile", access: "direct" },
+      {
+        read: () => ({
+          work,
+          connection: socket,
+          guarded: true,
+          canOperate: true,
+          threadStop: true,
+        }),
+        subscribe: (listener) => {
+          notifyFacts = listener;
+          return () => {
+            notifyFacts = undefined;
+          };
+        },
+        now: () => 0,
+        after: () => () => {},
+        commandId: async () => CommandId.make("cmd-p2-1"),
+        legacy: async () => Exit.succeed({ sequence: 1 }),
+        guarded: async (_connection, id) => {
+          guardedCalls.push(id);
+          return reply.promise;
+        },
+        feedback: () => Promise.resolve(),
+      },
+    );
+    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
+    mocks.pendingBackgroundTasks = [{ taskId: "remote-1", kind: "subagent", label: "Remote task" }];
+    renderRoute();
+
+    try {
+      await act(async () => {
+        (
+          container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement
+        ).click();
+      });
+      expect(guardedCalls).toEqual([CommandId.make("cmd-p2-1")]);
+      expect(store.getSnapshot().phase).toBe("pending");
+      expect(
+        (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+
+      // Replacing the socket settles the model before the old guarded RPC resolves.
+      act(() => {
+        socket = { generation: 2 };
+        notifyFacts?.();
+      });
+      expect(store.getSnapshot().phase).toBe("settled");
+      const settledBg = container.querySelector(
+        '[data-testid="status-line-background"]',
+      ) as HTMLButtonElement;
+      expect(settledBg.disabled).toBe(false);
+      expect(settledBg.textContent).toBe("Stop thread");
+    } finally {
+      await act(async () => {
+        reply.resolve("accepted");
+      });
+    }
+  });
 });
 
 describe("mobile remote Stop lifetime across remounts and thread navigation", () => {
