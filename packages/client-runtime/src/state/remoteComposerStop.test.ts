@@ -784,6 +784,26 @@ it("offers legacy Stop on a later press when guarded dispatch is unsupported", a
   view.unmount();
 });
 
+it.each(["web", "mobile"] as const)(
+  "drops the unsupported follow-up when a local run starts on %s",
+  async (client) => {
+    const view = setup({
+      options: { client, access: "direct" },
+      guarded: async () => "unsupported",
+    });
+    await view.press();
+    expect(view.getSnapshot()).toMatchObject({ handlesPress: true, notice: "unsupported" });
+    view.update({ work: { remoteOnly: false, hasWork: true, runId: RunId.make("local-run") } });
+    expect(view.getSnapshot()).toMatchObject({
+      action: { kind: client === "web" ? "ordinary" : "interrupt_run" },
+      handlesPress: false,
+      notice: null,
+    });
+    expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
+    view.unmount();
+  },
+);
+
 it.each([
   ["local_work", "settles"],
   ["unsupported", "settles"],

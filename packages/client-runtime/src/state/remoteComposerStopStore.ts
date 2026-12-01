@@ -88,7 +88,8 @@ export function createComposerStopStore<C extends object, Legacy>(
         notice = "local_work";
       else if (
         press.outcome === "unsupported" &&
-        action.enabled &&
+        press.work === facts.work &&
+        action.kind === "ordinary" &&
         unsupported === facts.connection
       )
         notice = "unsupported";
