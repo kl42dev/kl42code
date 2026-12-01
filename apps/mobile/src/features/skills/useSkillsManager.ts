@@ -9,6 +9,7 @@ import type {
 import {
   createSkillsManager,
   type SkillsManagerAdapter,
+  type SkillsManagerLaunchContext,
   type SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { ProjectId, ProviderInstanceId } from "@t3tools/contracts";
@@ -93,17 +94,18 @@ const sameHeldMeta = (a: HeldMeta, b: HeldMeta) =>
       a.groupProjectIds.length === b.groupProjectIds.length &&
       a.groupProjectIds.every((id, i) => id === b.groupProjectIds![i])));
 
-const sameLaunchContext = (a: SkillsLaunchContext, b: SkillsLaunchContext) =>
+const sameLaunchContext = (a: SkillsManagerLaunchContext, b: SkillsManagerLaunchContext) =>
   a.environmentId === b.environmentId &&
   a.savedThreadId === b.savedThreadId &&
   a.draftProjectId === b.draftProjectId &&
   a.isScratch === b.isScratch &&
   a.requestedTab === b.requestedTab &&
   a.requestedDriver === b.requestedDriver &&
-  a.packageTools === b.packageTools;
+  a.packageTools === b.packageTools &&
+  a.connectScope === b.connectScope;
 
 export interface UseSkillsManagerOptions {
-  readonly context: SkillsLaunchContext;
+  readonly context: SkillsManagerLaunchContext;
   readonly draftInstanceId?: ProviderInstanceId | undefined;
   readonly groupProjectIds?: readonly ProjectId[] | undefined;
   readonly localPackageFilter?: LibraryPackageId | null | undefined;
@@ -213,6 +215,7 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
     options.context.isScratch ? "1" : "0",
     options.context.requestedTab ?? "",
     options.context.packageTools ? "1" : "0",
+    options.context.connectScope ?? "",
     options.localPackageFilter ?? "",
     options.teamScope ?? "",
   ].join("|");
@@ -275,11 +278,13 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
       if (options.localPackageFilter !== undefined) {
         state.adapter.setLocalPackageFilter(options.localPackageFilter);
       }
-      if (options.teamScope && options.teamScope !== "private") {
+      if (
+        options.teamScope &&
+        options.teamScope !== "private" &&
+        !options.context.connectScope &&
+        !(options.context.packageTools && options.context.requestedTab === "connect")
+      ) {
         state.adapter.setTeamScope(options.teamScope, true);
-      }
-      if (options.context.packageTools && options.context.requestedTab === "connect") {
-        state.adapter.openConnectTools(options.teamScope);
       }
     }
   }, [

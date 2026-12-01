@@ -1,5 +1,5 @@
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import type { SkillsLaunchContext } from "@t3tools/client-runtime/skillsManager";
+import type { SkillsManagerLaunchContext } from "@t3tools/client-runtime/state/skillsManager";
 import { EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
@@ -32,7 +32,12 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
   const environmentId =
     dirtyDraft !== null ? (latchedEnvId ?? liveEnvironmentId) : liveEnvironmentId;
 
-  const context: SkillsLaunchContext = {
+  const connectScope =
+    params?.packageTools && params?.requestedTab === "connect" && params?.teamScope !== undefined
+      ? params.teamScope
+      : undefined;
+
+  const context: SkillsManagerLaunchContext = {
     environmentId,
     savedThreadId: params?.savedThreadId ?? null,
     draftProjectId: params?.draftProjectId ?? null,
@@ -40,6 +45,7 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
     ...(params?.requestedTab !== undefined ? { requestedTab: params.requestedTab } : {}),
     ...(params?.requestedDriver !== undefined ? { requestedDriver: params.requestedDriver } : {}),
     ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
+    ...(connectScope !== undefined ? { connectScope } : {}),
   };
 
   const { adapter } = useSkillsManager({

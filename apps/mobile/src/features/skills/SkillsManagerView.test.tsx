@@ -2206,4 +2206,64 @@ describe("SkillsManagerView Round C & D regressions", () => {
     expect(rowButtons.some((b) => /package tools/i.test(b.textContent ?? ""))).toBe(true);
     expect(toolsRowScreen.button("Retry teams")).toBeUndefined();
   });
+
+  it("Round E Item 2: named Connect launch renders all four banner states with Dismiss, no raw scope, and hook forwards connectScope without preselecting", async () => {
+    using signedOut = mountView(skillsManagerFixture.namedToolsWaitingForSession);
+    expect(signedOut.container.textContent).toContain("Sign in to Connect to open Team space.");
+    expect(signedOut.container.textContent).not.toContain("team:00000000");
+    await signedOut.press("Dismiss");
+    expect(signedOut.adapter.closePackageTools).toHaveBeenCalledTimes(1);
+
+    using checking = mountView(skillsManagerFixture.namedToolsWaitingForDirectory);
+    expect(checking.container.textContent).toContain("Checking access to Team space");
+    expect(checking.container.textContent).not.toContain("team:00000000");
+
+    using unavailable = mountView(skillsManagerFixture.namedToolsWaitingForKnownTeam);
+    expect(unavailable.container.textContent).toContain(
+      "Could not load Team spaces to open QA Team.",
+    );
+    expect(unavailable.container.textContent).not.toContain("team:00000000");
+
+    using rejected = mountView(skillsManagerFixture.namedToolsSpaceNotFound);
+    expect(rejected.container.textContent).toContain(
+      "Could not open Team space: This Connect space was not found in your account.",
+    );
+    expect(rejected.container.textContent).not.toContain("team:00000000");
+    await rejected.press("Dismiss");
+    expect(rejected.adapter.closePackageTools).toHaveBeenCalledTimes(1);
+
+    // Settings route forwards teamScope into context.connectScope for named Connect tools without hook preselection/opener
+    const stub = makeStubAdapter(skillsManagerFixture.namedToolsWaitingForSession);
+    mocks.createSkillsManager.mockReset().mockReturnValue(stub.adapter);
+    const registry = AtomRegistry.make();
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      act(() =>
+        root.render(
+          <RegistryContext.Provider value={registry}>
+            <SettingsSkillsRouteScreen
+              route={{
+                params: { requestedTab: "connect", packageTools: true, teamScope: rcTeam },
+              }}
+            />
+          </RegistryContext.Provider>,
+        ),
+      );
+      expect(mocks.createSkillsManager).toHaveBeenCalledWith(
+        expect.objectContaining({
+          context: expect.objectContaining({
+            requestedTab: "connect",
+            packageTools: true,
+            connectScope: rcTeam,
+          }),
+        }),
+      );
+      expect(stub.adapter.openConnectTools).not.toHaveBeenCalled();
+      expect(stub.adapter.setTeamScope).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+      registry.dispose();
+    }
+  });
 });

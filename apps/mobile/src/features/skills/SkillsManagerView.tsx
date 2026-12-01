@@ -17,6 +17,7 @@ import {
   SkillsGroupPickerSection,
   SkillsTeamSelectorSection,
 } from "./SkillsActionsBar";
+import { SkillsConnectLaunchBanner, SkillsFileReceiptBanner } from "./SkillsBanners";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { SkillsCreateSheet } from "./SkillsCreateSheet";
 import { SkillsDetailSheet } from "./SkillsDetailSheet";
@@ -24,7 +25,6 @@ import { SkillsRowItem, SkillsSourceStrip } from "./SkillsResultsList";
 import type { SkillsDirtyDraft } from "./skillsDetailTypes";
 import { emptyReasonLabel, tabLabel } from "./skillsLabels";
 import { unavailableReasonLabel } from "./skillsReasonLabels";
-import { fileReceiptMessage } from "./skillsReceiptLabels";
 
 const rowKey = (row: SkillsManagerRow) => row.id;
 
@@ -94,7 +94,6 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
       : gt("Registered checkout · {path}", { path: snapshot.target.checkout.path })
     : null;
 
-  const receiptBanner = snapshot.fileReceipt ? fileReceiptMessage(snapshot.fileReceipt, gt) : null;
   const searchCap = snapshot.controls.search;
   const searchDisabledReason = searchCap.enabled
     ? undefined
@@ -170,29 +169,8 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         ))}
       </View>
 
-      {receiptBanner ? (
-        <View className="flex-row flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3.5 py-2.5">
-          <Text
-            accessibilityRole={receiptBanner.tone === "info" ? undefined : "alert"}
-            accessibilityLiveRegion="polite"
-            className={
-              receiptBanner.tone === "error"
-                ? "min-w-0 flex-1 text-xs text-danger-foreground"
-                : receiptBanner.tone === "warning"
-                  ? "min-w-0 flex-1 text-xs text-warning-foreground"
-                  : "min-w-0 flex-1 text-xs text-foreground"
-            }
-          >
-            {receiptBanner.text}
-          </Text>
-          <SkillsActionButton
-            capability={snapshot.controls.dismissFileReceipt}
-            tone="text"
-            label={gt("Dismiss")}
-            onPress={() => adapter.dismissFileReceipt()}
-          />
-        </View>
-      ) : null}
+      <SkillsConnectLaunchBanner adapter={adapter} snapshot={snapshot} />
+      <SkillsFileReceiptBanner adapter={adapter} snapshot={snapshot} />
 
       {snapshot.paused ? (
         <View className="gap-2 rounded-xl border border-border bg-card p-3.5">

@@ -1,4 +1,5 @@
 import type {
+  SkillsConnectSpaceLabel,
   SkillsManagerSnapshot,
   SkillsSelectedComponents,
 } from "@t3tools/client-runtime/state/skillsManager";
@@ -32,6 +33,21 @@ export function compareHeadLabel(status: "present" | "removed" | "unknown", gt: 
       return gt("Removed in head revision");
     case "unknown":
       return gt("Head revision status unknown");
+  }
+}
+
+export function formatConnectSpaceLabel(label: SkillsConnectSpaceLabel, gt: GtFn): string {
+  switch (label.kind) {
+    case "account":
+      return gt("WS Connect account");
+    case "personal":
+      return gt("Personal");
+    case "legacy-team":
+      return gt("Team");
+    case "unresolved-team":
+      return gt("Team space");
+    case "team":
+      return label.displayName;
   }
 }
 
