@@ -19,6 +19,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Scheduler from "effect/Scheduler";
@@ -456,41 +457,43 @@ it.effect(
           }
         }
 
-        // Concurrent session release triggered on generation check cannot interleave between check and write.
+        // Concurrent session release triggered on claim's generation check (armed after issue)
+        // completes before the predicate returns and causes claim to settle with unknown.
         const now = yield* Clock.currentTimeMillis;
         const checked = yield* Deferred.make<void>();
+        let armed = false;
+        let released = false;
+        let releasedBeforeReturn = false;
         const guarded = yield* store.issue(
           baseIssue({
             sourceGeneration: {
               generationId: "9".repeat(32),
               expiresAt: now + 60_000,
               isCurrent: () => {
-                Deferred.doneUnsafe(checked, Exit.void);
+                if (armed) {
+                  armed = false;
+                  Deferred.doneUnsafe(checked, Exit.void);
+                  releasedBeforeReturn = released;
+                }
                 return true;
               },
             },
           }),
         );
-        const [preReleasePeek, claimResult] = yield* Effect.all(
-          [
-            Effect.gen(function* () {
-              yield* Deferred.await(checked);
-              const peeked = yield* Effect.result(store.peek(guarded.reviewId, baseContext()));
-              yield* store.release(SESSION_A);
-              return peeked;
-            }),
-            Effect.result(store.claim(guarded.reviewId, REQ_1, baseContext())),
-          ],
-          { concurrency: 2 },
-        ).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 2));
-        if (claimResult._tag === "Success") {
-          assert.strictEqual(preReleasePeek._tag, "Failure");
-          if (preReleasePeek._tag === "Failure") {
-            assert.strictEqual(preReleasePeek.failure.reason, "consumed");
-          }
-        } else {
-          assert.strictEqual(claimResult.failure.reason, "unknown");
-        }
+        armed = true;
+        const releaseFiber = yield* Effect.forkChild(
+          Effect.gen(function* () {
+            yield* Deferred.await(checked);
+            yield* store.release(SESSION_A);
+            released = true;
+          }),
+          { startImmediately: true },
+        );
+        assert.isUndefined(releaseFiber.pollUnsafe());
+        const claimErr = yield* Effect.flip(store.claim(guarded.reviewId, REQ_1, baseContext()));
+        yield* Fiber.join(releaseFiber);
+        assert.isTrue(releasedBeforeReturn);
+        assert.strictEqual(claimErr.reason, "unknown");
         assert.strictEqual(
           (yield* Effect.flip(store.peek(guarded.reviewId, baseContext()))).reason,
           "unknown",
