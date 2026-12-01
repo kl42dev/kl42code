@@ -2127,16 +2127,34 @@ it.effect(
             const durable = NodeSqliteClient.withDurableTransaction(sql);
             const oneStep = [{ preimage: "before", postimage: "after", undo: null }];
             const rootClaim = claim("logical:encode-root", "physical:11:1", null);
-            const receipt: Journal.SkillStepReceipt = {
+            const readWhileWriterHeld: boolean[] = [];
+            const receiptValue: Journal.SkillStepReceipt = {
               version: 1,
               kind: "link",
               identity: { dev: "11", ino: "22" },
               literalDigest: `sha256:${"e".repeat(64)}`,
             };
-            const finishDetails: Journal.SkillFinishDetails = {
+            const finishDetailsValue: Journal.SkillFinishDetails = {
               version: 1,
               reason: "settled-cleanly",
               targets: [{ ordinal: 0, status: "applied" }],
+            };
+            const receipt: Journal.SkillStepReceipt = {
+              version: 1,
+              kind: "link",
+              literalDigest: receiptValue.literalDigest,
+              get identity() {
+                readWhileWriterHeld.push(!isWriterFree());
+                return receiptValue.identity;
+              },
+            };
+            const finishDetails: Journal.SkillFinishDetails = {
+              version: 1,
+              reason: "settled-cleanly",
+              get targets() {
+                readWhileWriterHeld.push(!isWriterFree());
+                return finishDetailsValue.targets;
+              },
             };
 
             const orig = yield* journal.reserve(
@@ -2152,25 +2170,32 @@ it.effect(
                 return originalStringify(value, replacer as never, space);
               });
 
-            // Standalone calls encode before opening their own writer.
+            // Standalone calls validate and encode before opening their own writer.
             yield* journal.markStepDone(orig.operation.opId, 0, receipt);
             yield* journal.finish(orig.operation.opId, "applied", finishDetails);
+            assert.isAtLeast(readWhileWriterHeld.length, 2);
+            assert.isTrue(readWhileWriterHeld.every((held) => !held));
             assert.equal(encodeWhileWriterHeld.length, 2);
             assert.deepEqual(encodeWhileWriterHeld, [false, false]);
 
             // Atomic caller-owned durable transaction path: prepare outside any writer,
-            // refuse unprepared/prepare calls inside the writer, and do zero JSON encoding under it.
+            // refuse unprepared/prepare calls inside the writer with zero field reads or encodes,
+            // and settle prepared values with zero further field reads or encodes under the writer.
             const inverse = yield* journal.reserve(
               { ...input("encode-undo", "/encode/undo"), kind: "setup", steps: oneStep },
               admissionOf([rootClaim], {
                 related: { opId: orig.operation.opId, purpose: "undo" },
               }),
             );
+            readWhileWriterHeld.length = 0;
             encodeWhileWriterHeld.length = 0;
             const preparedReceipt = yield* journal.prepareStepReceipt(receipt);
             const preparedDetails = yield* journal.prepareFinishDetails(finishDetails);
+            assert.isAtLeast(readWhileWriterHeld.length, 2);
+            assert.isTrue(readWhileWriterHeld.every((held) => !held));
             assert.deepEqual(encodeWhileWriterHeld, [false, false]);
 
+            readWhileWriterHeld.length = 0;
             encodeWhileWriterHeld.length = 0;
             yield* durable(
               Effect.gen(function* () {
@@ -2201,11 +2226,12 @@ it.effect(
                 yield* journal.recordUndo(orig.operation.opId, inverse.operation.opId);
               }),
             );
+            assert.deepEqual(readWhileWriterHeld, []);
             assert.deepEqual(encodeWhileWriterHeld, []);
 
             const settled = yield* journal.findById(inverse.operation.opId, { includePaths: true });
-            assert.deepEqual(settled?.details?.steps[0]?.receipt, receipt);
-            assert.deepEqual(settled?.finishDetails, finishDetails);
+            assert.deepEqual(settled?.details?.steps[0]?.receipt, receiptValue);
+            assert.deepEqual(settled?.finishDetails, finishDetailsValue);
             assert.equal(
               (yield* journal.findById(orig.operation.opId, { includePaths: false }))?.undoneByOpId,
               inverse.operation.opId,

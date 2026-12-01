@@ -800,8 +800,7 @@ const make = Effect.gen(function* () {
 
   const preparedField = <A, K extends symbol>(tag: K, encode: (value: A) => Refused<string>) => {
     const prepare = (value: A): Refused<Readonly<Record<K, string>>> =>
-      requireStandalone().pipe(
-        Effect.andThen(encode(value)),
+      Effect.flatMap(requireStandalone(), () => encode(value)).pipe(
         Effect.map((json) => Object.freeze({ [tag]: json }) as Readonly<Record<K, string>>),
       );
     const resolve = (value: A | Readonly<Record<K, string>> | undefined): Refused<string | null> =>
