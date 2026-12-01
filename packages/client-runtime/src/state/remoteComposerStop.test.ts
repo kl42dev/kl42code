@@ -394,6 +394,7 @@ function setup(
   input: {
     facts?: Partial<StopFacts<typeof socket>>;
     options?: Parameters<typeof createComposerStopStore>[1];
+    commandId?: () => Promise<CommandId>;
     guarded?: (id: CommandId) => Promise<"accepted" | "unsupported" | "unverified">;
     legacy?: () => Promise<void>;
   } = {},
@@ -433,8 +434,9 @@ function setup(
         };
       },
       now: () => clock,
-      commandId: async () =>
-        CommandId.make(allocated++ === 0 ? "guarded-press" : `press-${allocated}`),
+      commandId:
+        input.commandId ??
+        (async () => CommandId.make(allocated++ === 0 ? "guarded-press" : `press-${allocated}`)),
       legacy: async (runId) => {
         mutations.push({ kind: "legacy", runId });
         return input.legacy?.();
@@ -478,7 +480,48 @@ function setup(
   };
 }
 
-it("replaces a guarded press before dispatch and drops its late frames", async () => {
+it("keeps the first guarded press and reader while Stop is pending", async () => {
+  const commandId = Promise.withResolvers<CommandId>();
+  const entered = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<"accepted">();
+  const allocate = vi.fn(() => commandId.promise);
+  const view = setup({
+    commandId: allocate,
+    guarded: async () => {
+      entered.resolve();
+      return reply.promise;
+    },
+  });
+  const background = view.press();
+  const composer = view.press();
+  expect(allocate).toHaveBeenCalledOnce();
+  await expect(composer).resolves.toMatchObject({ kind: "ignored" });
+  expect(view.mutations).toEqual([]);
+  commandId.resolve(CommandId.make("guarded-press"));
+  await entered.promise;
+
+  expect(await view.press()).toMatchObject({ kind: "ignored" });
+  expect(view.mutations).toEqual([{ kind: "guarded", id: "guarded-press" }]);
+  reply.resolve("accepted");
+  await background;
+
+  const firstReader = view.reads[0]!;
+  firstReader.emit(decode(wire.pending));
+  const pending = view.getSnapshot();
+  expect(await view.press()).toMatchObject({ kind: "ignored" });
+  expect(allocate).toHaveBeenCalledOnce();
+  expect(view.reads).toEqual([firstReader]);
+  expect(firstReader.signal.aborted).toBe(false);
+  expect(view.getSnapshot()).toBe(pending);
+  firstReader.emit(decode(wire.removed));
+  expect(view.getSnapshot()).toMatchObject({
+    phase: "settled",
+    feedback: { headline: "confirmed" },
+  });
+  view.unmount();
+});
+
+it("drops late frames from a dismissed guarded press", async () => {
   const view = setup({ facts: { threadStop: false } });
   expect(view.getSnapshot().action).toEqual({
     kind: "guarded_remote",
@@ -493,6 +536,7 @@ it("replaces a guarded press before dispatch and drops its late frames", async (
   old.emit(decode(wire.pending));
   expect(view.getSnapshot().feedback?.entries[0]?.destinationLabel).toBe("Remote environment");
 
+  view.dismiss();
   const second = view.press();
   expect(view.getSnapshot()).toMatchObject({ phase: "pending", feedback: { entries: [] } });
   expect(old.signal.aborted).toBe(true);
@@ -522,6 +566,7 @@ it("ignores an accepted reply from a superseded dispatch", async () => {
   });
   const first = view.press();
   await entered.promise;
+  view.dismiss();
   await view.press();
   firstReply.resolve("accepted");
   await first;

@@ -223,7 +223,7 @@ export function createComposerStopStore<C extends object, Legacy>(
     },
     dismiss: clearPress,
     async press() {
-      if (unwatch === null || legacyPending !== null) return { kind: "ignored" } as const;
+      if (unwatch === null || snapshot.phase === "pending") return { kind: "ignored" } as const;
       const facts = transport.read();
       const action = actionFor(facts);
       if (!action.enabled || facts.connection === null) return { kind: "ignored" } as const;
