@@ -132,7 +132,7 @@ export function SkillsDiscardConfirmBanner(props: {
     <View
       accessibilityRole="alert"
       accessibilityLiveRegion="assertive"
-      className="mx-5 gap-2 rounded-xl border border-border bg-card p-3"
+      className="mx-5 mb-3 gap-2 rounded-xl border border-border bg-card p-3"
       style={{ marginTop: topOverlap + 12 }}
     >
       <Text className="text-sm font-t3-semibold text-warning-foreground">{props.title}</Text>
