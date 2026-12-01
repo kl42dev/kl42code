@@ -1347,33 +1347,43 @@ const awaitingWithNoWork = {
   action: presentation.no_work.action,
   handlesPress: false,
 };
+const confirmed = presentation.removed;
+const confirmedWithLocalWork = { ...confirmed, action: forShell.action, handlesPress: false };
+const confirmedWithNoWork = {
+  ...confirmed,
+  action: presentation.no_work.action,
+  handlesPress: false,
+};
 const guardedAfterBound = { ...awaitingGuard, phase: "settled" };
-const origins = ["idle", "dispatching", "reading", "refused", "follow-up"] as const;
+const origins = ["idle", "dispatching", "reading", "settled", "refused", "follow-up"] as const;
 
 const transitions = [
-  // Idle, dispatching, reading, refused, follow-up.
-  ["press", awaitingGuard, awaitingGuard, awaitingGuard, following, following],
-  ["dismiss", ready, ready, ready, ready, ready],
-  ["accepted reply", ready, awaitingGuard, awaitingGuard, refusedLocal, following],
-  ["uncertain reply", ready, guardedUnknown, awaitingGuard, refusedLocal, following],
-  ["unverified reply", ready, guardedUnknown, awaitingGuard, refusedLocal, following],
+  // Idle, dispatching, reading, settled, refused, follow-up.
+  ["press", awaitingGuard, awaitingGuard, awaitingGuard, awaitingGuard, following, following],
+  ["dismiss", ready, ready, ready, ready, ready, ready],
+  ["accepted reply", ready, awaitingGuard, awaitingGuard, confirmed, refusedLocal, following],
+  ["uncertain reply", ready, guardedUnknown, awaitingGuard, confirmed, refusedLocal, following],
+  ["unverified reply", ready, guardedUnknown, awaitingGuard, confirmed, refusedLocal, following],
+  ["dispatch throws", ready, guardedUnknown, awaitingGuard, confirmed, refusedLocal, following],
   [
     "unsupported reply",
     ready,
     presentation.unsupported_dispatch,
     awaitingGuard,
+    confirmed,
     refusedLocal,
     following,
   ],
-  ["frame", ready, awaitingGuard, presentation.pending, refusedLocal, following],
-  ["settled frame", ready, awaitingGuard, presentation.removed, refusedLocal, following],
-  ["refusal frame", ready, awaitingGuard, refusedLocal, refusedLocal, following],
-  ["stream end", ready, awaitingGuard, guardedUnknown, refusedLocal, following],
-  ["bound", ready, guardedAfterBound, guardedAfterBound, refusedLocal, refusedLocal],
-  ["connection change", ready, guardedUnknown, guardedUnknown, ready, ready],
+  ["frame", ready, awaitingGuard, presentation.pending, confirmed, refusedLocal, following],
+  ["settled frame", ready, awaitingGuard, confirmed, confirmed, refusedLocal, following],
+  ["refusal frame", ready, awaitingGuard, refusedLocal, confirmed, refusedLocal, following],
+  ["stream end", ready, awaitingGuard, guardedUnknown, confirmed, refusedLocal, following],
+  ["bound", ready, guardedAfterBound, guardedAfterBound, confirmed, refusedLocal, refusedLocal],
+  ["connection change", ready, guardedUnknown, guardedUnknown, guardedUnknown, ready, ready],
   [
     "disconnect",
     disconnectedIdle,
+    presentation.disconnected,
     presentation.disconnected,
     presentation.disconnected,
     disconnectedIdle,
@@ -1384,6 +1394,7 @@ const transitions = [
     forShell,
     guardedWithoutCapability,
     guardedWithoutCapability,
+    guardedWithoutCapability,
     forShell,
     forShell,
   ],
@@ -1392,16 +1403,26 @@ const transitions = [
     presentation.permission_denied,
     guardedWithoutAuthority,
     guardedWithoutAuthority,
+    guardedWithoutAuthority,
     presentation.permission_denied,
     presentation.permission_denied,
   ],
-  ["new remote slice", ready, awaitingGuard, awaitingGuard, ready, ready],
-  ["local work starts", forShell, awaitingWithLocalWork, awaitingWithLocalWork, forShell, forShell],
+  ["new remote slice", ready, awaitingGuard, awaitingGuard, confirmed, ready, ready],
+  [
+    "local work starts",
+    forShell,
+    awaitingWithLocalWork,
+    awaitingWithLocalWork,
+    confirmedWithLocalWork,
+    forShell,
+    forShell,
+  ],
   [
     "all work ends",
     presentation.no_work,
     awaitingWithNoWork,
     awaitingWithNoWork,
+    confirmedWithNoWork,
     presentation.no_work,
     presentation.no_work,
   ],
@@ -1412,10 +1433,11 @@ const transitions = [
     presentation.no_work,
     presentation.no_work,
     presentation.no_work,
+    presentation.no_work,
   ],
-  ["follow-up succeeds", ready, awaitingGuard, awaitingGuard, refusedLocal, ready],
-  ["follow-up fails", ready, awaitingGuard, awaitingGuard, refusedLocal, refusedLocal],
-  ["last unsubscribe", ready, ready, ready, ready, ready],
+  ["follow-up succeeds", ready, awaitingGuard, awaitingGuard, confirmed, refusedLocal, ready],
+  ["follow-up fails", ready, awaitingGuard, awaitingGuard, confirmed, refusedLocal, refusedLocal],
+  ["last unsubscribe", ready, ready, ready, ready, ready, ready],
 ] as const;
 
 it.each(transitions)(
@@ -1426,7 +1448,12 @@ it.each(transitions)(
       const activeReply = Promise.withResolvers<ComposerStopDispatchOutcome>();
       const retiredEntered = Promise.withResolvers<void>();
       const activeEntered = Promise.withResolvers<void>();
+      const retiredFollowUpReply = Promise.withResolvers<LegacyReply>();
       const followUpReply = Promise.withResolvers<LegacyReply>();
+      const legacy = vi
+        .fn<(signal?: AbortSignal) => Promise<LegacyReply>>()
+        .mockReturnValueOnce(retiredFollowUpReply.promise)
+        .mockReturnValue(followUpReply.promise);
       const delays = new Map([
         ["guarded-press", { reply: retiredReply, entered: retiredEntered }],
         ...(origin === "dispatching"
@@ -1439,21 +1466,29 @@ it.each(transitions)(
           delay?.entered.resolve();
           return delay?.reply.promise ?? Promise.resolve("accepted");
         },
-        legacy: () => followUpReply.promise,
+        legacy,
       });
       const retiredPress = view.press();
       await retiredEntered.promise;
       view.dismiss();
       await view.press();
       const retiredReader = view.reads[0]!;
+      retiredReader.emit(decode({ ...wire.local_work, commandId: retiredReader.id }));
+      const retiredFollowUp = view.press();
+      expect(legacy).toHaveBeenCalledOnce();
       view.dismiss();
+      expect(legacy.mock.calls[0]?.[0]?.aborted).toBe(true);
 
       const activePress = origin === "dispatching" ? view.press() : undefined;
       if (activePress) await activeEntered.promise;
       else if (origin !== "idle") {
         await view.press();
-        if (origin === "refused" || origin === "follow-up")
-          view.reads[1]!.emit(decode({ ...wire.local_work, commandId: "press-3" }));
+        const reader = view.reads[1]!;
+        if (origin === "settled") {
+          reader.emit(decode({ ...wire.removed, commandId: reader.id }));
+        } else if (origin === "refused" || origin === "follow-up") {
+          reader.emit(decode({ ...wire.local_work, commandId: reader.id }));
+        }
       }
       const followUp = origin === "follow-up" ? view.press() : undefined;
       const reader = origin === "reading" ? view.reads[1]! : retiredReader;
@@ -1480,6 +1515,10 @@ it.each(transitions)(
             break;
           case "unverified reply":
             await reply("unverified");
+            break;
+          case "dispatch throws":
+            (activePress ? activeReply : retiredReply).reject(new Error("Guarded dispatch failed"));
+            await expect(activePress ?? retiredPress).resolves.toEqual({ kind: "guarded" });
             break;
           case "unsupported reply":
             await reply("unsupported");
@@ -1524,13 +1563,18 @@ it.each(transitions)(
             view.update({ work: null });
             break;
           case "follow-up succeeds":
-            followUpReply.resolve();
-            await followUp;
+          case "follow-up fails": {
+            const result = event === "follow-up succeeds" ? undefined : ordinaryFailure;
+            const before = view.getSnapshot();
+            retiredFollowUpReply.resolve(result);
+            await expect(retiredFollowUp).resolves.toEqual({ kind: "legacy", result });
+            expect(view.getSnapshot(), origin).toBe(before);
+            if (followUp) {
+              followUpReply.resolve(result);
+              await expect(followUp).resolves.toEqual({ kind: "legacy", result });
+            }
             break;
-          case "follow-up fails":
-            followUpReply.resolve(ordinaryFailure);
-            await followUp;
-            break;
+          }
           case "last unsubscribe":
             view.unmount();
             break;
@@ -1542,6 +1586,7 @@ it.each(transitions)(
         view.unmount();
         retiredReply.resolve("accepted");
         activeReply.resolve("accepted");
+        retiredFollowUpReply.resolve();
         followUpReply.resolve();
       }
     }
