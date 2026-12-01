@@ -835,13 +835,11 @@ function ThreadDetailBody(
     if (action === "stop" && stopHandlesPress && props.composerStop !== undefined) {
       const taskIds = props.selectedThread.pendingBackgroundTasks.map((task) => task.taskId);
       const outcome = await props.composerStop.press();
+      if (outcome.kind === "timed_out" || outcome.kind === "guarded") return;
       if (outcome.kind === "ignored") {
         if (outcome.reason === "unavailable") {
           Dialog.alert(gt("Could not update thread"), gt("Try again."));
         }
-        return;
-      }
-      if (outcome.kind !== "legacy") {
         return;
       }
       const result = outcome.result;

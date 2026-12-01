@@ -1883,6 +1883,169 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       }
     },
   );
+
+  it("re-enables both Stop controls silently at the F-6 ten-second bound and lets a second tap send one new command", async () => {
+    const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
+    const socket = { generation: 1 };
+    let seq = 0;
+    const scheduled: Array<{ readonly ms: number; readonly fire: () => void; cancelled: boolean }> =
+      [];
+    const guardedCalls: CommandId[] = [];
+    const guardedReplies = [
+      Promise.withResolvers<"accepted">(),
+      Promise.withResolvers<"accepted">(),
+    ];
+    const legacySignals: Array<AbortSignal | undefined> = [];
+    const legacyReplies = [
+      Promise.withResolvers<Exit.Exit<{ readonly sequence: number }, never>>(),
+      Promise.withResolvers<Exit.Exit<{ readonly sequence: number }, never>>(),
+    ];
+    const readers: Array<{ readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean }> = [];
+    const store = createComposerStopStore(
+      mocks.selectedThreadRef,
+      { client: "mobile", access: "direct" },
+      {
+        read: () => ({
+          work,
+          connection: socket,
+          guarded: true,
+          canOperate: true,
+          threadStop: true,
+        }),
+        subscribe: () => () => {},
+        now: () => 0,
+        after: (ms, callback) => {
+          const entry = { ms, fire: callback, cancelled: false };
+          scheduled.push(entry);
+          return () => {
+            entry.cancelled = true;
+          };
+        },
+        commandId: async () => CommandId.make(`cmd-f6-${++seq}`),
+        legacy: (_runId, signal) => {
+          const idx = legacySignals.length;
+          legacySignals.push(signal);
+          return legacyReplies[idx]!.promise;
+        },
+        guarded: async (_connection, id) => {
+          const idx = guardedCalls.length;
+          guardedCalls.push(id);
+          return guardedReplies[idx]!.promise;
+        },
+        feedback: (_connection, _id, receive, signal) => {
+          const deferred = Promise.withResolvers<void>();
+          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
+          readers.push({
+            emit: (frame) => {
+              const done = receive(frame);
+              if (done) deferred.resolve();
+              return done;
+            },
+          });
+          return deferred.promise;
+        },
+      },
+    );
+    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
+    mocks.pendingBackgroundTasks = [{ taskId: "remote-1", kind: "subagent", label: "Remote task" }];
+    renderRoute();
+
+    try {
+      // Part 1: Held guarded press from background Stop times out at 10s.
+      await act(async () => {
+        (
+          container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement
+        ).click();
+      });
+      expect(guardedCalls).toEqual([CommandId.make("cmd-f6-1")]);
+      expect(scheduled).toHaveLength(1);
+      expect(scheduled[0]!.ms).toBe(10_000);
+      expect(mocks.capturedComposerProps?.stopPending).toBe(true);
+      expect(
+        (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+
+      // Fire the model's 10s deadline: both controls re-enable silently (no alert, no report).
+      await act(async () => {
+        scheduled[0]!.fire();
+      });
+      expect(store.getSnapshot().phase).toBe("settled");
+      expect(mocks.capturedComposerProps?.stopPending).toBe(false);
+      expect(
+        (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+      expect(mocks.alert).not.toHaveBeenCalled();
+      expect(mocks.reportAtomCommandResult).not.toHaveBeenCalled();
+
+      // Second tap (from composer Stop) sends one new guarded command.
+      await act(async () => {
+        (
+          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+        ).click();
+      });
+      expect(guardedCalls).toEqual([CommandId.make("cmd-f6-1"), CommandId.make("cmd-f6-2")]);
+
+      // Resolve second guarded command with local_work so we can test F-6 on the ordinary follow-up.
+      await act(async () => {
+        guardedReplies[1]!.resolve("accepted");
+      });
+      act(() => {
+        readers[0]!.emit(
+          decodeFeedbackFrame({
+            ...wireFixture.local_work,
+            commandId: CommandId.make("cmd-f6-2"),
+            threadId: mocks.selectedThreadRef.threadId,
+          }),
+        );
+      });
+      expect(container.textContent).toContain("Press Stop again to stop it here.");
+
+      // Part 2: Held ordinary follow-up times out at 10s, aborts its signal, and re-enables both controls silently.
+      await act(async () => {
+        (
+          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+        ).click();
+      });
+      expect(legacySignals).toHaveLength(1);
+      expect(mocks.capturedComposerProps?.stopPending).toBe(true);
+      expect(
+        (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+
+      const ordinaryTimer = scheduled.at(-1)!;
+      expect(ordinaryTimer.ms).toBe(10_000);
+      await act(async () => {
+        ordinaryTimer.fire();
+      });
+      expect(legacySignals[0]?.aborted).toBe(true);
+      expect(store.getSnapshot().phase).toBe("cleared");
+      expect(mocks.capturedComposerProps?.stopPending).toBe(false);
+      expect(
+        (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+      expect(mocks.alert).not.toHaveBeenCalled();
+      expect(mocks.reportAtomCommandResult).not.toHaveBeenCalled();
+
+      // Next tap sends one new ordinary command.
+      await act(async () => {
+        (
+          container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement
+        ).click();
+      });
+      expect(legacySignals).toHaveLength(2);
+    } finally {
+      await act(async () => {
+        guardedReplies[0]!.resolve("accepted");
+        guardedReplies[1]!.resolve("accepted");
+        legacyReplies[0]!.resolve(Exit.succeed({ sequence: 1 }));
+        legacyReplies[1]!.resolve(Exit.succeed({ sequence: 2 }));
+      });
+    }
+  });
 });
 
 describe("mobile remote Stop lifetime across remounts and thread navigation", () => {
