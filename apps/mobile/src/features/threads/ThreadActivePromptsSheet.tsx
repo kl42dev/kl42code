@@ -42,7 +42,7 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
     ...(connectScope !== undefined ? { connectScope } : {}),
   };
 
-  const { adapter } = useSkillsManager({
+  const { adapter, cancelPendingPackageFilter } = useSkillsManager({
     context,
     draftInstanceId: params?.draftInstanceId,
     groupProjectIds: params?.groupProjectIds,
@@ -58,6 +58,7 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
           adapter={adapter}
           onOpenLabs={() => openSettings(navigation, "SettingsLabs")}
           onDraftTargetChange={onDraftTargetChange}
+          onPackageFilterTouch={cancelPendingPackageFilter}
         />
       </ScreenContent>
     </View>

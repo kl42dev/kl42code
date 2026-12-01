@@ -16,7 +16,7 @@ import type { ProjectId, ProviderInstanceId } from "@t3tools/contracts";
 import type { ConnectRegistryScope } from "@t3tools/contracts/connectRegistry";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import { Atom } from "effect/reactivity";
-import { useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { usePaneRole, type PaneRole } from "../../components/ui/Pane";
 import { connectionAtomRuntime } from "../../connection/runtime";
@@ -117,6 +117,7 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly visibility: SkillsVisibilityState;
+  readonly cancelPendingPackageFilter: () => void;
 } {
   const registry = useContext(RegistryContext);
   const focused = useIsFocused();
@@ -229,6 +230,13 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   const lastFocusedRef = useRef(focused);
   const hasBeenVisibleRef = useRef(false);
   const seededRouteKeyRef = useRef<string | null>(null);
+  const pendingPackageFilterRef = useRef<{ readonly value: LibraryPackageId | null } | null>(null);
+  const cancelPendingPackageFilter = useCallback(() => {
+    pendingPackageFilterRef.current = null;
+  }, []);
+
+  const filterApplyEnabled = snapshot.localPackageFilterEdit?.apply.enabled === true;
+  const appliedPackageFilter = snapshot.localPackageFilterEdit?.applied ?? null;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- withdraws demand before context updates when leaving visible, and applies latest context before opening/resuming
   useEffect(() => {
@@ -275,9 +283,8 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
 
     if (seededRouteKeyRef.current !== routeSeedKey) {
       seededRouteKeyRef.current = routeSeedKey;
-      if (options.localPackageFilter !== undefined) {
-        state.adapter.setLocalPackageFilter(options.localPackageFilter);
-      }
+      pendingPackageFilterRef.current =
+        options.localPackageFilter !== undefined ? { value: options.localPackageFilter } : null;
       if (
         options.teamScope &&
         options.teamScope !== "private" &&
@@ -287,10 +294,21 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
         state.adapter.setTeamScope(options.teamScope, true);
       }
     }
+
+    const pendingFilter = pendingPackageFilterRef.current;
+    if (pendingFilter !== null && filterApplyEnabled) {
+      if (appliedPackageFilter === pendingFilter.value) {
+        pendingPackageFilterRef.current = null;
+      } else {
+        state.adapter.setLocalPackageFilter(pendingFilter.value);
+      }
+    }
   }, [
     visibility,
     focused,
     routeSeedKey,
+    filterApplyEnabled,
+    appliedPackageFilter,
     options.context,
     options.draftInstanceId,
     options.groupProjectIds,
@@ -304,5 +322,5 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- disposes the WP5 adapter and withdraws demand on unmount
   useEffect(() => () => state.adapter.dispose(), [state.adapter]);
 
-  return { adapter: state.adapter, snapshot, visibility };
+  return { adapter: state.adapter, snapshot, visibility, cancelPendingPackageFilter };
 }

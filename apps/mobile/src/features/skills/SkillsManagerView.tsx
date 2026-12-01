@@ -32,10 +32,11 @@ export interface SkillsManagerViewProps {
   readonly adapter: SkillsManagerAdapter;
   readonly onOpenLabs?: (() => void) | undefined;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
+  readonly onPackageFilterTouch?: (() => void) | undefined;
 }
 
 export function SkillsManagerView(props: SkillsManagerViewProps) {
-  const { adapter, onOpenLabs, onDraftTargetChange } = props;
+  const { adapter, onOpenLabs, onDraftTargetChange, onPackageFilterTouch } = props;
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const snapshot = useSyncExternalStore(
@@ -227,7 +228,10 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
               placeholder={gt("Exact package ID")}
               editable={filterEdit.apply.enabled}
               value={filterText}
-              onChangeText={setFilterText}
+              onChangeText={(text) => {
+                onPackageFilterTouch?.();
+                setFilterText(text);
+              }}
               autoCapitalize="none"
               autoCorrect={false}
               className="min-w-0 flex-1"
@@ -236,6 +240,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
               capability={filterEdit.apply}
               label={gt("Apply filter")}
               onPress={() => {
+                onPackageFilterTouch?.();
                 adapter.setLocalPackageFilter(
                   trimmedFilter ? (trimmedFilter as LibraryPackageId) : null,
                 );
@@ -247,6 +252,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
                 tone="text"
                 label={gt("Clear filter")}
                 onPress={() => {
+                  onPackageFilterTouch?.();
                   setFilterText("");
                   adapter.setLocalPackageFilter(null);
                 }}

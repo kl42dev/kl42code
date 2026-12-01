@@ -1167,7 +1167,21 @@ describe("useSkillsManager three-state adapter wiring and deep-link routing", ()
   it("drives setVisible, setSuspended, revalidate, hasCloudPublicConfig, and one-time deep-link seeding with exact call counts", () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     mocks.hasCloudPublicConfig = true;
-    const stub = makeStubAdapter(skillsManagerFixture.savedWorktree);
+    const stub = makeStubAdapter(skillsManagerFixture.exactPackageFilterOffered);
+    stub.adapter.setLocalPackageFilter.mockImplementation((id) => {
+      const current = stub.adapter.getSnapshot();
+      if (current.localPackageFilterEdit) {
+        stub.publish({
+          ...current,
+          localPackageFilter: id,
+          localPackageFilterEdit: {
+            ...current.localPackageFilterEdit,
+            applied: id,
+            clear: id === null ? null : current.localPackageFilterEdit.apply,
+          },
+        });
+      }
+    });
     mocks.createSkillsManager.mockReset().mockReturnValue(stub.adapter);
     const registry = AtomRegistry.make();
     const container = document.createElement("div");
@@ -1528,6 +1542,7 @@ function makeRealAdapter(
                 skillInventory: true,
               },
             },
+            libraryManagement: 1,
             providers: [
               {
                 instanceId: rcInstance,
@@ -1622,6 +1637,19 @@ function makeRealAdapter(
     registry,
     adapter,
     calls,
+    getProjects() {
+      return registry.get(held).projects;
+    },
+    setProjects(
+      projects: ReadonlyArray<{
+        readonly environmentId: EnvironmentId;
+        readonly projectId: ProjectId;
+        readonly title: string;
+        readonly workspaceRoot: string;
+      }>,
+    ) {
+      registry.set(held, { ...registry.get(held), projects: [...projects] });
+    },
     setOffline(envId: EnvironmentId, offline: boolean) {
       const next = new Set(registry.get(offlineAtom));
       if (offline) next.add(envId);
@@ -1674,7 +1702,10 @@ async function openReadyInventory(adapter: SkillsManagerAdapter) {
   return row;
 }
 
-function mountSettingsRoute(real: ReturnType<typeof makeRealAdapter>) {
+function mountSettingsRoute(
+  real: ReturnType<typeof makeRealAdapter>,
+  params?: Parameters<typeof SettingsSkillsRouteScreen>[0]["route"]["params"],
+) {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   mocks.createSkillsManager.mockReset().mockReturnValue(real.adapter);
   const container = document.createElement("div");
@@ -1682,7 +1713,7 @@ function mountSettingsRoute(real: ReturnType<typeof makeRealAdapter>) {
   const rerender = () =>
     root.render(
       <RegistryContext.Provider value={real.registry}>
-        <SettingsSkillsRouteScreen route={{ params: undefined }} />
+        <SettingsSkillsRouteScreen route={{ params }} />
       </RegistryContext.Provider>,
     );
   return {
@@ -2783,5 +2814,109 @@ describe("SkillsManagerView Round C & D regressions", () => {
       "Select a source space above before pulling or opening Package tools.",
     );
     expect(multiUnselected.button("Open Package tools")).toBeUndefined();
+  });
+
+  it("Round F Item 6 (P2-4): cold exact-package link applies after its explicit project arrives, and manual Clear before arrival stays cleared", async () => {
+    const filter = LibraryPackageId.make("example.linked");
+    const linkParams = {
+      environmentId: rcEnvA,
+      savedThreadId: null,
+      draftProjectId: rcProject,
+      isScratch: false,
+      requestedTab: "library" as const,
+      localPackageFilter: filter,
+    };
+
+    // 1. Cold link arrives before held projects hydrate; once project arrives, filter applies and later Clear stays cleared
+    using real = makeRealAdapter(
+      {
+        environmentId: rcEnvA,
+        savedThreadId: null,
+        draftProjectId: rcProject,
+        isScratch: false,
+        requestedTab: "library",
+      },
+      (name) => (name === "list" ? Effect.succeed({ items: [], nextCursor: null }) : undefined),
+    );
+    const heldProjects = real.getProjects();
+    real.setProjects([]);
+    mocks.environments = [
+      { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+    ];
+    mocks.settingsFilter = {
+      ...mocks.settingsFilter,
+      availableTargets: [{ environmentId: rcEnvA }],
+      selectedTargets: [{ environmentId: rcEnvA }],
+    };
+    using route = mountSettingsRoute(real, linkParams);
+    try {
+      await act(async () => route.rerender());
+      expect(real.adapter.getSnapshot().target.project).toBeNull();
+      expect(real.adapter.getSnapshot().localPackageFilterEdit?.apply.enabled).toBe(false);
+
+      await act(async () => real.setProjects(heldProjects));
+      expect(real.adapter.getSnapshot().target.project?.projectId).toBe(rcProject);
+      expect(real.adapter.getSnapshot().localPackageFilterEdit?.apply.enabled).toBe(true);
+      expect(real.adapter.getSnapshot().localPackageFilterEdit?.applied).toBe(filter);
+
+      // Manual Clear after acceptance stays cleared across re-renders
+      const clearBtn = [...route.container.querySelectorAll("button")].find(
+        (b) => b.getAttribute("aria-label") === "Clear filter",
+      )!;
+      await act(async () => clearBtn.click());
+      expect(real.adapter.getSnapshot().localPackageFilterEdit?.applied).toBeNull();
+      await act(async () => route.rerender());
+      expect(real.adapter.getSnapshot().localPackageFilterEdit?.applied).toBeNull();
+    } finally {
+      mocks.environments = [];
+    }
+
+    // 2. Manual Clear before apply becomes enabled cancels the pending route filter so arrival stays cleared
+    const base = skillsManagerFixture.exactPackageFilterOffered;
+    const beforeArrival: SkillsManagerSnapshot = {
+      ...base,
+      localPackageFilterEdit: {
+        applied: LibraryPackageId.make("stale.pkg"),
+        apply: { enabled: false, reason: "checking" },
+        clear: { enabled: true, reason: null },
+      },
+    };
+    const stub = makeStubAdapter(beforeArrival);
+    mocks.createSkillsManager.mockReset().mockReturnValue(stub.adapter);
+    const registry = AtomRegistry.make();
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      await act(async () =>
+        root.render(
+          <RegistryContext.Provider value={registry}>
+            <SettingsSkillsRouteScreen route={{ params: linkParams }} />
+          </RegistryContext.Provider>,
+        ),
+      );
+      expect(stub.adapter.setLocalPackageFilter).not.toHaveBeenCalledWith(filter);
+      const clearBtn = [...container.querySelectorAll("button")].find(
+        (b) => b.getAttribute("aria-label") === "Clear filter",
+      )!;
+      await act(async () => clearBtn.click());
+      expect(stub.adapter.setLocalPackageFilter).toHaveBeenCalledWith(null);
+      stub.adapter.setLocalPackageFilter.mockClear();
+
+      // Now the project arrives (apply becomes enabled, applied is null): pending route filter must NOT re-apply
+      await act(async () =>
+        stub.publish({
+          ...base,
+          localPackageFilterEdit: {
+            applied: null,
+            apply: { enabled: true, reason: null },
+            clear: null,
+          },
+        }),
+      );
+      expect(stub.adapter.setLocalPackageFilter).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+      registry.dispose();
+    }
   });
 });
