@@ -57,8 +57,7 @@ export function createSkillsToolsLaunch({
     if (intent === "default") {
       const connect = read().tab === "connect";
       const reason = connect ? connectReason() : localReason();
-      if (reason === "no-public-config" || (reason === "denied" && !auth.value().waiting))
-        intent = null;
+      if (reason === "denied" && !auth.value().waiting) intent = null;
       if (!reason) open(connect ? accountTools : { kind: "local", ref: null });
       return;
     }

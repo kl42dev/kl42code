@@ -692,6 +692,41 @@ describe("Skills published surface", () => {
     },
   );
 
+  it.each(["hide", "tab change", "context change", "another opener"] as const)(
+    "drops a waiting unnamed Connect launch on %s",
+    async (event) => {
+      const context = { ...baseContext, requestedTab: "connect" as const, packageTools: true };
+      using h = setup({ context });
+      h.adapter.setVisible(true);
+      expect(h.adapter.getSnapshot()).toMatchObject({ connectToolsLaunch: null, detail: null });
+
+      switch (event) {
+        case "hide":
+          h.adapter.setVisible(false);
+          h.adapter.setVisible(true);
+          break;
+        case "tab change":
+          h.adapter.setTab("library");
+          break;
+        case "context change":
+          h.adapter.setContext({ ...context, savedThreadId: null, draftProjectId: project });
+          break;
+        case "another opener":
+          await expect(h.adapter.openPins("project")).resolves.toMatchObject({ ok: true });
+          break;
+      }
+      h.publishConnect({
+        account,
+        teamsStatus: "ready",
+        spaces: [makeSpace("private")],
+        evictionGeneration: 0,
+      });
+      expect(h.adapter.getSnapshot().detail?.kind ?? null).toBe(
+        event === "another opener" ? "pins" : null,
+      );
+    },
+  );
+
   const resumeArrivals = [
     "signed out",
     "a new account",
