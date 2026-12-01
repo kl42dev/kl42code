@@ -4,7 +4,11 @@ import type { Authorization } from "./skillsAuthority.ts";
 import type { SkillsOwner, SkillsRowView } from "./skillsManager.ts";
 import type { SkillsDetail } from "./skillsManagerTypes.ts";
 
-export type Detail<K> = Extract<SkillsDetail, { kind: K }>;
+export type PanelDetail =
+  | Exclude<SkillsDetail, { kind: "package" | "checkout" }>
+  | Omit<Extract<SkillsDetail, { kind: "package" }>, "tools">
+  | Omit<Extract<SkillsDetail, { kind: "checkout" }>, "lockAction" | "lockDiagnostic">;
+export type Detail<K> = Extract<PanelDetail, { kind: K }>;
 
 type StaleCause = "source" | "identity" | "conflict";
 type PanelState =
@@ -27,14 +31,14 @@ type PanelLifecycle = {
 export type ActionPanel = Readonly<PanelLifecycle> & {
   readonly owners: readonly SkillsOwner[];
   readonly launch: SkillsResolvedLaunch;
-  detail: SkillsDetail;
+  detail: PanelDetail;
   row: SkillsRowView | undefined;
 };
 
 export function createSkillsPanel(
   owners: readonly SkillsOwner[],
   launch: SkillsResolvedLaunch,
-  detail: SkillsDetail,
+  detail: PanelDetail,
   row: SkillsRowView | undefined,
 ): ActionPanel {
   return {

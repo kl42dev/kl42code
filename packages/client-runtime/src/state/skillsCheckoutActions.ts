@@ -1,15 +1,30 @@
-import type { ActionPanel } from "./skillsActionPanel.ts";
+import { checkoutLockAction } from "./libraryCheckout.ts";
+import type { ActionPanel, Detail, PanelDetail } from "./skillsActionPanel.ts";
 import type { SkillsPanelOpen } from "./skillsActions.ts";
 import type { SkillsActionRun } from "./skillsActionRuns.ts";
 import { checkoutInput, type SkillsAuthority } from "./skillsAuthority.ts";
 import type { SkillsView } from "./skillsManager.ts";
 import type {
-  SkillsDetail,
+  SkillsCapability,
+  SkillsCheckoutLockDiagnostic,
   SkillsManagerAdapter,
   SkillsUnavailable,
 } from "./skillsManagerTypes.ts";
 
 const denied = { ok: false, error: "denied" } as const;
+
+function diagnostic({
+  pin,
+  pinUnavailableReason,
+}: Detail<"checkout">): SkillsCheckoutLockDiagnostic {
+  if (!pin) return pinUnavailableReason ?? "unknown";
+  if (pin.checkoutState === "worktree-missing") return "worktree-missing";
+  if (pin.status === "invalid")
+    return pin.lockGeneration === null ? "unreadable-lock" : "invalid-lock";
+  if (pin.status === "conflict")
+    return pin.blockedMcp?.length ? "blocked-mcp" : "selection-conflict";
+  return pin.status;
+}
 
 export function createSkillsCheckoutActions({
   read,
@@ -26,7 +41,7 @@ export function createSkillsCheckoutActions({
   open: SkillsPanelOpen;
   run: SkillsActionRun;
   checkoutReason: (registered: boolean) => SkillsUnavailable | null;
-  lockReason: (detail: SkillsDetail | null) => SkillsUnavailable | null;
+  lockReason: (detail: PanelDetail | null) => SkillsUnavailable | null;
 }) {
   function inspect(launch: SkillsView["launch"], registered: boolean, signal: AbortSignal) {
     const payload = !signal.aborted && checkoutInput(launch, registered);
@@ -49,6 +64,7 @@ export function createSkillsCheckoutActions({
       return open(["local"], undefined, { kind: "checkout", registered }, async (s) => ({
         kind: "checkout",
         registered,
+        checkoutKind: registered ? "registered" : (launch.checkout ?? "registered"),
         path,
         pin: input && !pinUnavailableReason ? await auth.call("inspectCheckout", input, s) : null,
         pinUnavailableReason,
@@ -83,5 +99,16 @@ export function createSkillsCheckoutActions({
     },
   } satisfies Pick<SkillsManagerAdapter, "openCheckout" | "writeLock">;
 
-  return { methods, inspect };
+  return {
+    methods,
+    inspect,
+    describe(value: Detail<"checkout">, capability: SkillsCapability) {
+      const kind = value.registered ? checkoutLockAction(value.pin) : null;
+      return {
+        ...value,
+        lockDiagnostic: diagnostic(value),
+        lockAction: kind ? { kind, capability } : null,
+      };
+    },
+  };
 }

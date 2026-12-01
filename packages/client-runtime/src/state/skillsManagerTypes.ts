@@ -1,6 +1,7 @@
 import type {
   ActivePromptCreateSkillInput,
   ActivePromptDeleteSkillResult,
+  ActivePromptReadSkillInput,
   EnvironmentId,
   ProjectHarnessPinsView,
   ProjectId,
@@ -55,6 +56,22 @@ import type {
 export type LocalRef = Extract<SkillsRowRef, { kind: "local" }>;
 export type PinScope = "thread" | "project" | "environment" | "driver";
 
+export interface SkillsManagerLaunchContext extends SkillsLaunchContext {
+  readonly connectScope?: ConnectRegistryScope;
+}
+
+export type SkillsConnectToolsLaunch =
+  | {
+      readonly kind: "pending";
+      readonly scope: ConnectRegistryScope;
+      readonly reason: "connect-loading" | "unavailable";
+    }
+  | {
+      readonly kind: "rejected";
+      readonly scope: ConnectRegistryScope;
+      readonly reason: "no-public-config" | "signed-out" | "space-not-found" | "denied" | "stale";
+    };
+
 export type SkillsDetail =
   | { readonly kind: "loading" }
   | {
@@ -66,6 +83,7 @@ export type SkillsDetail =
       readonly kind: "inventory";
       readonly row: SkillsRowView;
       readonly copyIdentity: SkillsCopyIdentity;
+      readonly createdCopyRef?: SkillsCreatedCopyRef;
       readonly content: string | null;
       readonly status: SkillReadFileResult["status"] | "held";
       readonly truncated: boolean;
@@ -87,6 +105,7 @@ export type SkillsDetail =
       readonly kind: "connect";
       readonly row: SkillsRowView;
       readonly action: ConnectSkillsActionRef | null;
+      readonly spaceLabel?: SkillsConnectSpaceLabel;
       readonly tools?: SkillsCapability;
       readonly remoteActions?: readonly SkillsConnectActions[];
     }
@@ -113,9 +132,12 @@ export type SkillsDetail =
   | {
       readonly kind: "checkout";
       readonly registered: boolean;
+      readonly checkoutKind: "registered" | "worktree";
       readonly path: string;
       readonly pin: LibraryCheckoutPin | null;
       readonly pinUnavailableReason: SkillsCheckoutPinUnavailable | null;
+      readonly lockAction: SkillsCheckoutLockAction | null;
+      readonly lockDiagnostic: SkillsCheckoutLockDiagnostic;
     }
   | {
       readonly kind: "package";
@@ -124,6 +146,8 @@ export type SkillsDetail =
       readonly nextCursor: string | null;
       readonly error: SkillsFailure | null;
       readonly actions: readonly ConnectSkillsActionRef[];
+      readonly tools: SkillsCapability;
+      readonly spaceLabel?: SkillsConnectSpaceLabel;
       readonly remoteActions?: readonly SkillsConnectActions[];
     }
   | {
@@ -150,8 +174,24 @@ export type SkillsPackageTarget =
 
 export type SkillsCheckoutPinUnavailable = "denied" | "unsupported";
 
+export interface SkillsCheckoutLockAction {
+  readonly kind: "generate" | "regenerate";
+  readonly capability: SkillsCapability;
+}
+
+export type SkillsCheckoutLockDiagnostic =
+  | Exclude<LibraryCheckoutPin["status"], "invalid" | "conflict">
+  | SkillsCheckoutPinUnavailable
+  | "unknown"
+  | "worktree-missing"
+  | "unreadable-lock"
+  | "invalid-lock"
+  | "blocked-mcp"
+  | "selection-conflict";
+
 export type SkillsDetailOperation =
   | { readonly kind: "row"; readonly ref: SkillsRowRef }
+  | { readonly kind: "created-copy"; readonly ref: SkillsCreatedCopyRef }
   | { readonly kind: "pins"; readonly driver: ProviderDriverKind }
   | { readonly kind: "instructions" }
   | { readonly kind: "checkout"; readonly registered: boolean }
@@ -193,6 +233,8 @@ export const skillsUnavailableReasons = [
   "inactive-lane",
   "no-more",
   "signed-out",
+  "connect-loading",
+  "space-not-found",
   "no-public-config",
   "unselected",
   "needs-project",
@@ -346,6 +388,7 @@ export interface SkillsCopyIdentity {
 }
 
 export interface SkillsManagerRow extends SkillsRowView {
+  readonly spaceLabel?: SkillsConnectSpaceLabel;
   readonly copyIdentity?: SkillsCopyIdentity;
   readonly pin?: SkillsInventoryPin;
   readonly pinChoices?: readonly SkillsInventoryPin[];
@@ -353,6 +396,10 @@ export interface SkillsManagerRow extends SkillsRowView {
   readonly tools: SkillsCapability;
   readonly connectActions: readonly SkillsConnectActions[];
 }
+
+export type SkillsConnectSpaceLabel =
+  | { readonly kind: "account" | "personal" | "legacy-team" | "unresolved-team" }
+  | { readonly kind: "team"; readonly displayName: string };
 
 export interface SkillsConnectActions {
   readonly ref: ConnectSkillsActionRef;
@@ -378,6 +425,12 @@ export interface SkillsTabOption {
   readonly available: boolean;
   readonly selected: boolean;
   readonly select: SkillsCapability;
+}
+
+export interface SkillsLocalPackageFilterEdit {
+  readonly applied: LibraryPackageId | null;
+  readonly apply: SkillsCapability;
+  readonly clear: SkillsCapability | null;
 }
 
 export type SkillsControlName =
@@ -420,6 +473,20 @@ export type SkillsCreatedPin =
   | { readonly kind: "pinned" }
   | { readonly kind: "failed"; readonly reason: SkillsFailure }
   | { readonly kind: "not-attempted"; readonly reason: SkillsCreationPinSkipReason };
+export interface SkillsCreatedCopyRef {
+  readonly target: SkillsTargetId;
+  readonly input: ActivePromptReadSkillInput;
+  readonly filePath: string;
+  readonly scope: ActivePromptCreateSkillInput["scope"];
+}
+export type SkillsCreatedCopy =
+  | {
+      readonly kind: "discovered";
+      readonly ref: SkillsCreatedCopyRef;
+      readonly open: SkillsCapability;
+    }
+  | { readonly kind: "not-discovered-yet" };
+
 export type SkillsFileReceipt = (
   | { readonly kind: "saved" }
   | { readonly kind: "conflict"; readonly operation: "save" | "delete" }
@@ -433,6 +500,7 @@ export type SkillsFileReceipt = (
       readonly kind: "created";
       readonly discovered: boolean;
       readonly pin: SkillsCreatedPin;
+      readonly createdCopy: SkillsCreatedCopy;
     }
 ) & { readonly target: SkillsTargetId; readonly name: string; readonly targetLabel: string };
 
@@ -454,6 +522,8 @@ export type SkillsSelectedComponents =
   | { readonly kind: "components"; readonly ids: readonly LibraryComponentId[] };
 
 export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
+  readonly context: SkillsManagerLaunchContext;
+  readonly connectToolsLaunch: SkillsConnectToolsLaunch | null;
   readonly target: SkillsDraftTarget;
   readonly rows: readonly SkillsManagerRow[];
   readonly sources: readonly SkillsManagerSource[];
@@ -471,6 +541,7 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
   readonly query: string;
   readonly window: number;
   readonly localPackageFilter: LibraryPackageId | null;
+  readonly localPackageFilterEdit: SkillsLocalPackageFilterEdit | null;
   readonly teamScopes: readonly ConnectRegistryScope[];
   readonly teams: readonly (Pick<
     ConnectSkillsSpace,
@@ -482,6 +553,7 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
     readonly publish: SkillsCapability;
   })[];
   readonly teamsStatus: ReturnType<ConnectSkillsStore["getSnapshot"]>["teamsStatus"];
+  readonly teamDirectoryRetry: SkillsCapability | null;
   readonly sourceProgress: Readonly<Partial<Record<SkillsSourceId, SkillsSourceProgress>>>;
   readonly pins: ReturnType<typeof resolveSkillsPins>;
   readonly pinTarget: SkillsPinTarget | null;
@@ -524,6 +596,7 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
   setSuspended(suspended: boolean): void;
   revalidate(): void;
   setContext(context: SkillsLaunchContext): void;
+  setContext(context: SkillsManagerLaunchContext): void;
   selectProject(projectId: ProjectId): void;
   returnToGroup(): void;
   setTeamScope(scope: ConnectSkillsScopeRef["scope"], selected: boolean): void;
@@ -558,8 +631,10 @@ export interface SkillsManagerAdapter extends SkillsShellAdapter {
       readonly discovered: boolean;
       readonly pinned: boolean;
       readonly pinError?: SkillsFailure;
+      readonly createdCopy: SkillsCreatedCopy;
     }>
   >;
+  openCreatedSkill(ref: SkillsCreatedCopyRef): Promise<SkillsResult>;
   saveFile(content: string, target: SkillsTargetId): Promise<SkillsResult>;
   deleteFile(): Promise<
     SkillsResult<ActivePromptDeleteSkillResult & { readonly pinError?: SkillsFailure }>

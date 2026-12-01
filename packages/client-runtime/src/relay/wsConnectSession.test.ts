@@ -14,6 +14,7 @@ import {
   wsConnectAccountAtom,
   wsConnectInstallationAdminAtom,
   wsConnectOriginAtom,
+  wsConnectSessionLoadingAtom,
   wsConnectSettingsCapabilitiesAtom,
   wsConnectSettingsSessionAtom,
 } from "./wsConnectSession.ts";
@@ -62,6 +63,35 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe("WS Connect account session", () => {
+  it("reports startup as pending through address and saved session loading", async () => {
+    const registry = AtomRegistry.make();
+    const entered = Promise.withResolvers<void>();
+    const saved = Promise.withResolvers<WsConnectSessionLoadResult>();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const controller = createWsConnectSessionController({
+      registry,
+      fetch,
+      storage: {
+        load: () => {
+          entered.resolve();
+          return saved.promise;
+        },
+        save: async () => "saved",
+        clear: async () => "saved",
+      },
+    });
+    expect(registry.get(wsConnectSessionLoadingAtom)).toBe(true);
+    await controller.setOrigin(origin);
+    const restoring = controller.refreshSession();
+    await entered.promise;
+    expect(registry.get(wsConnectSessionLoadingAtom)).toBe(true);
+    saved.resolve({ status: "ready", token: null });
+    await restoring;
+    expect(registry.get(wsConnectSessionLoadingAtom)).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+    registry.dispose();
+  });
+
   it("keeps the sign-in wait duration and allows sign-in after it ends", async () => {
     const { controller, fetch, state } = fixture();
     fetch
