@@ -106,12 +106,12 @@ export function ControlPill(props: {
     !props.iconNode &&
     !props.label &&
     !props.className &&
-    !props.activateOnPressIn &&
-    !props.accessibilityHint
+    !props.activateOnPressIn
   ) {
     return (
       <IconButton
         accessibilityLabel={props.accessibilityLabel}
+        accessibilityHint={props.accessibilityHint}
         icon={props.icon}
         onPress={props.onPress}
         disabled={props.disabled}
@@ -125,7 +125,6 @@ export function ControlPill(props: {
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       accessibilityHint={props.accessibilityHint}
       accessibilityRole="button"
-      accessibilityState={{ disabled: props.disabled }}
       onPress={props.activateOnPressIn ? handlePress : props.onPress}
       onPressIn={props.activateOnPressIn ? handlePressIn : undefined}
       onPressOut={props.activateOnPressIn ? handlePressOut : undefined}
