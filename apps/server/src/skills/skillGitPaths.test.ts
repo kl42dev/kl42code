@@ -240,7 +240,7 @@ describe("skillGitPaths", () => {
         "/.agents/skills/.t3-skill-swap-*\n" +
         "/.agents/skills/a\n" +
         "/.agents/skills/z\n" +
-        "# END T3-SKILLS env-a\n",
+        "# END T3-SKILLS env-a",
     );
 
     // Reordered / deduplicated identical set writes nothing.
@@ -285,10 +285,10 @@ describe("skillGitPaths", () => {
         "/.t3-skill-stage-*\n" +
         "/.t3-skill-quarantine-*\n" +
         "/.agents/skills/.t3-skill-swap-*\n" +
-        "# END T3-SKILLS env-a\n",
+        "# END T3-SKILLS env-a",
     );
 
-    // Empty leaves with slotsInUse: false removes the block completely; a repeat is unchanged.
+    // Empty leaves with slotsInUse: false removes the block and separator, restoring exact bytes.
     const gone = planSkillExcludeEdit({
       existing: slotsOnly.nextBytes,
       environmentId: "env-a",
@@ -298,7 +298,47 @@ describe("skillGitPaths", () => {
     if (!gone.ok || gone.nextBytes === null) return;
     expect(gone.changed).toBe(true);
     expect(gone.blockPresent).toBe(false);
-    expect(decode(gone.nextBytes)).toBe("*.log\n");
+    expect(decode(gone.nextBytes)).toBe("*.log");
+
+    // Terminated LF, unterminated CRLF, and two-environment interleaving (both removal orders)
+    // all round-trip byte-identically.
+    for (const original of ["*.log\n", "a\r\nb", "foo\r", "*.backup"]) {
+      const addA = planSkillExcludeEdit({
+        existing: utf8(original),
+        environmentId: "env-a",
+        rules: { managedLinkLeaves: ["one"], slotsInUse: true },
+      });
+      expect(addA.ok).toBe(true);
+      if (!addA.ok || addA.nextBytes === null) return;
+      const addB = planSkillExcludeEdit({
+        existing: addA.nextBytes,
+        environmentId: "env-b",
+        rules: { managedLinkLeaves: ["two"], slotsInUse: true },
+      });
+      expect(addB.ok).toBe(true);
+      if (!addB.ok || addB.nextBytes === null) return;
+
+      for (const order of [
+        ["env-b", "env-a"],
+        ["env-a", "env-b"],
+      ] as const) {
+        const step1 = planSkillExcludeEdit({
+          existing: addB.nextBytes,
+          environmentId: order[0],
+          rules: { managedLinkLeaves: [], slotsInUse: false },
+        });
+        expect(step1.ok).toBe(true);
+        if (!step1.ok || step1.nextBytes === null) return;
+        const step2 = planSkillExcludeEdit({
+          existing: step1.nextBytes,
+          environmentId: order[1],
+          rules: { managedLinkLeaves: [], slotsInUse: false },
+        });
+        expect(step2.ok).toBe(true);
+        if (!step2.ok || step2.nextBytes === null) return;
+        expect(decode(step2.nextBytes)).toBe(original);
+      }
+    }
 
     const alreadyGone = planSkillExcludeEdit({
       existing: gone.nextBytes,

@@ -419,6 +419,27 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         const statAfterRepeat = NodeFS.lstatSync(fx.excludeFile, { bigint: true });
         expect(statAfterRepeat.ino).toBe(statBeforeRepeat.ino);
         expect(statAfterRepeat.mtimeNs).toBe(statBeforeRepeat.mtimeNs);
+
+        // Install then removal leaves an unterminated user last rule byte-identical (P3-2).
+        const unterminated = "*.backup";
+        NodeFS.writeFileSync(fx.excludeFile, unterminated);
+        expect(
+          yield* excludes.sync({
+            target: fx.registeredTarget(),
+            environmentId: ENV_A,
+            rules: { managedLinkLeaves: ["review"], slotsInUse: true },
+            verifyPaths: [STAGE_SLOT],
+          }),
+        ).toMatchObject({ status: "effective", changed: true, blockPresent: true });
+        expect(
+          yield* excludes.sync({
+            target: fx.registeredTarget(),
+            environmentId: ENV_A,
+            rules: { managedLinkLeaves: [], slotsInUse: false },
+            verifyPaths: [],
+          }),
+        ).toMatchObject({ status: "effective", changed: true, blockPresent: false });
+        expect(NodeFS.readFileSync(fx.excludeFile, "utf8")).toBe(unterminated);
       }).pipe(Effect.provide(serviceLayer)),
   );
 

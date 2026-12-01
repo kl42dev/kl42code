@@ -295,6 +295,21 @@ function concatBytes(parts: ReadonlyArray<Uint8Array>): Uint8Array {
   return out;
 }
 
+function stripOneTrailingEol(bytes: Uint8Array, crlf: boolean): Uint8Array {
+  if (
+    crlf &&
+    bytes.byteLength >= 2 &&
+    bytes[bytes.byteLength - 2] === 0x0d &&
+    bytes[bytes.byteLength - 1] === 0x0a
+  ) {
+    return bytes.subarray(0, bytes.byteLength - 2);
+  }
+  if (bytes.byteLength >= 1 && bytes[bytes.byteLength - 1] === 0x0a) {
+    return bytes.subarray(0, bytes.byteLength - 1);
+  }
+  return bytes;
+}
+
 export function planSkillExcludeEdit(input: {
   readonly existing: Uint8Array | null;
   readonly environmentId: string;
@@ -342,7 +357,11 @@ export function planSkillExcludeEdit(input: {
         managedLeaves,
       };
     }
-    const nextBytes = concatBytes([parsed.before, parsed.after]);
+    const before =
+      !parsed.block.hasTrailingNewline && parsed.after.byteLength === 0
+        ? stripOneTrailingEol(parsed.before, parsed.block.crlf)
+        : parsed.before;
+    const nextBytes = concatBytes([before, parsed.after]);
     if (nextBytes.byteLength > SKILL_EXCLUDE_MAX_BYTES) {
       return { ok: false, reason: "too-large" };
     }
@@ -376,19 +395,22 @@ export function planSkillExcludeEdit(input: {
       ? parsed.block.crlf
         ? "\r\n"
         : "\n"
-      : input.existing !== null && scanLines(input.existing).some((line) => line.crlf)
+      : input.existing !== null &&
+          (scanLines(input.existing).findLast((line) => line.hasNewline)?.crlf ?? false)
         ? "\r\n"
         : "\n";
-  const separator =
-    parsed.before.byteLength > 0 && parsed.before[parsed.before.byteLength - 1] !== 0x0a
-      ? Buffer.from(eol, "utf8")
-      : new Uint8Array(0);
+  const needsSeparator =
+    parsed.before.byteLength > 0 && parsed.before[parsed.before.byteLength - 1] !== 0x0a;
+  const separator = needsSeparator ? Buffer.from(eol, "utf8") : new Uint8Array(0);
+  const omitTrailingNewline =
+    parsed.after.byteLength === 0 &&
+    (needsSeparator || (parsed.block !== null && !parsed.block.hasTrailingNewline));
   const renderedBlock = Buffer.from(
     [
       `# BEGIN T3-SKILLS ${input.environmentId}`,
       ...desiredRuleLines,
       `# END T3-SKILLS ${input.environmentId}`,
-    ].join(eol) + eol,
+    ].join(eol) + (omitTrailingNewline ? "" : eol),
     "utf8",
   );
   const nextBytes = concatBytes([parsed.before, separator, renderedBlock, parsed.after]);
