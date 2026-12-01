@@ -55,6 +55,7 @@ import {
   skillCapability,
   type SkillsFileReceipt,
   type SkillsManagerAdapter,
+  type SkillsManagerLaunchContext,
   type SkillsManagerSnapshot,
   type SkillsManagerRow,
   type SkillsInventoryPin,
@@ -147,7 +148,7 @@ export interface SkillsShellAdapter {
 
 interface ShellInputs {
   readonly registry: AtomRegistry.AtomRegistry;
-  readonly context: SkillsLaunchContext;
+  readonly context: SkillsManagerLaunchContext;
   readonly held: (context: SkillsLaunchContext) => Atom.Atom<SkillsHeldState>;
   readonly environment: (
     environmentId: EnvironmentId,
@@ -165,7 +166,7 @@ interface ShellInputs {
 export function createSkillsManager<R, E>(options: {
   readonly runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>;
   readonly registry: AtomRegistry.AtomRegistry;
-  readonly context: SkillsLaunchContext;
+  readonly context: SkillsManagerLaunchContext;
   readonly held: ShellInputs["held"];
   readonly server: Server;
   readonly library: Library;
@@ -196,9 +197,15 @@ export function createSkillsManager<R, E>(options: {
   });
 }
 
-const defaultTab = (context: SkillsLaunchContext): SkillsTab =>
+const defaultTab = (context: SkillsManagerLaunchContext): SkillsTab =>
   context.requestedTab ??
-  (context.savedThreadId ? "thread" : context.draftProjectId ? "project" : "environment");
+  (context.connectScope
+    ? "connect"
+    : context.savedThreadId
+      ? "thread"
+      : context.draftProjectId
+        ? "project"
+        : "environment");
 const tabs = ["thread", "project", "environment", "library", "connect"] as const;
 function tabReason(tab: SkillsTab, launch: SkillsResolvedLaunch) {
   if (tab === "thread" && !launch.thread) return "needs-thread";
@@ -222,7 +229,7 @@ function sameAuthorization(before: Authorization | null, after: Authorization | 
 }
 
 export interface SkillsView {
-  readonly context: SkillsLaunchContext;
+  readonly context: SkillsManagerLaunchContext;
   readonly launch: SkillsResolvedLaunch;
   readonly tab: SkillsTab;
   readonly visible: boolean;
@@ -320,7 +327,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       "reason" in value &&
       (typeof value.reason === "string" || value.reason === null)
     )
-      return suspendedCapability;
+      return value.reason === "not-applicable" ? value : suspendedCapability;
     let unchanged = true;
     const next = entries.map(([key, child]: [string, unknown]) => {
       const projected = suspendCapabilities(child);
@@ -337,8 +344,9 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     return projected;
   }
   function groupReason() {
-    if (!view.visible) return view.suspended ? "suspended" : "hidden";
-    return view.context.draftProjectId && view.launch.choices.length > 1 ? null : "not-applicable";
+    if (!view.visible && !view.suspended) return "hidden";
+    if (!view.context.draftProjectId || view.launch.choices.length <= 1) return "not-applicable";
+    return view.suspended ? "suspended" : null;
   }
   function onAuthorityChanged() {
     actions.sourceChanged();
@@ -358,6 +366,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       packageTools,
       actionPermissions,
       toolsTarget,
+      connectToolsLaunch,
       controls,
       pinEditors,
       pinEdits,
@@ -391,10 +400,8 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         const { view: row, package: parent } = entry;
         const prior = rowViews.get(row);
         const options = row.ref.kind === "inventory" ? rowPin(entry, prior?.pins) : undefined;
-        const source =
-          parent?.source ?? (row.chips.length === 1 ? row.chips[0]?.ref.source : undefined);
         const open = skillCapability(rowCapabilities.open(row.ref));
-        const tools = skillCapability(rowCapabilities.tools(row.ref, source));
+        const tools = skillCapability(rowCapabilities.tools(row.ref, parent?.source));
         const connectActions = reuseProjectedArray(
           row.chips,
           prior?.value.connectActions,
@@ -413,6 +420,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
           open,
           tools,
           connectActions,
+          ...(parent && { spaceLabel: parent.spaceLabel }),
           ...(options?.length === 1 && { pin: options[0]! }),
           ...(options && options.length > 1 && { pinChoices: options }),
           ...(row.ref.kind === "inventory" && {
@@ -439,6 +447,16 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
           tab === "thread" ? launch.thread?.activePromptSkills : undefined,
         )
       : resolveSkillsPins(undefined, null, undefined);
+    let receipt = fileReceipt;
+    if (receipt?.kind === "created" && receipt.createdCopy.kind === "discovered") {
+      const { createdCopy } = receipt;
+      const open = skillCapability(actions.files.createdCopyReadReason(createdCopy.ref));
+      if (open !== createdCopy.open)
+        receipt = reuseUnchanged(previous?.fileReceipt, {
+          ...receipt,
+          createdCopy: { ...createdCopy, open },
+        });
+    }
     const projected: SkillsManagerSnapshot = {
       ...view,
       ...(detailStatus && { detailStatus }),
@@ -447,32 +465,39 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
           ? (frozen?.detail ?? projectedDetail)
           : projectedDetail,
       busy,
-      fileReceipt,
+      fileReceipt: receipt,
       packageTools,
       toolsTarget,
-      controls: reuseUnchanged(previous?.controls, {
-        ...controls,
-        createSkill: create,
-        changeContext: skillCapability(),
-        show: skillCapability(view.visible || view.suspended ? "already-visible" : null),
-        hide: skillCapability(view.visible || view.suspended ? null : "hidden"),
-        suspend: surface,
-        refresh: surface,
-        revalidate: surface,
-        search: skillCapability(view.suspended ? "suspended" : null),
-        setTeams: skillCapability(inactive ?? sources.connectReason()),
-        retryTeams: skillCapability(sources.retryTeamsReason()),
-        setLocalPackageFilter: skillCapability(sources.localFilterReason()),
-        backToFirstResults: skillCapability(
-          inactive ?? (sourceState.window ? null : "no-earlier-results"),
-        ),
-        returnToGroup: skillCapability(groupReason()),
-        dismissFileReceipt: skillCapability(fileReceipt ? null : "no-receipt"),
-      }),
+      connectToolsLaunch: frozen
+        ? frozen.connectToolsLaunch
+        : reuseUnchanged(previous?.connectToolsLaunch, connectToolsLaunch),
+      controls:
+        frozen?.controls ??
+        reuseUnchanged(previous?.controls, {
+          ...controls,
+          createSkill: create,
+          changeContext: skillCapability(),
+          show: skillCapability(view.visible || view.suspended ? "already-visible" : null),
+          hide: skillCapability(view.visible || view.suspended ? null : "hidden"),
+          suspend: surface,
+          refresh: surface,
+          revalidate: surface,
+          search: skillCapability(view.suspended ? "suspended" : null),
+          setTeams: skillCapability(inactive ?? sources.connectReason()),
+          retryTeams: skillCapability(sources.retryTeamsReason()),
+          setLocalPackageFilter: skillCapability(sources.localFilterReason()),
+          backToFirstResults: skillCapability(
+            inactive ?? (sourceState.window ? null : "no-earlier-results"),
+          ),
+          returnToGroup: skillCapability(groupReason()),
+          dismissFileReceipt: skillCapability(fileReceipt ? null : "no-receipt"),
+        }),
       pinEditors: frozen?.pinEditors ?? reuseUnchanged(previous?.pinEditors, pinEditors),
-      pinEdits: reuseUnchanged(previous?.pinEdits, pinEdits),
+      pinEdits: frozen?.pinEdits ?? reuseUnchanged(previous?.pinEdits, pinEdits),
       filePins: frozen?.filePins ?? reuseUnchanged(previous?.filePins, filePins),
-      localSelectionEdits: reuseUnchanged(previous?.localSelectionEdits, localSelectionEdits),
+      localSelectionEdits:
+        frozen?.localSelectionEdits ??
+        reuseUnchanged(previous?.localSelectionEdits, localSelectionEdits),
       tabs: reuseUnchanged(
         previous?.tabs,
         tabs.map((id) => ({
@@ -505,15 +530,19 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         sources: frozen.sources,
         sourceProgress: frozen.sourceProgress,
         window: frozen.window,
+        localPackageFilterEdit: frozen.localPackageFilterEdit,
+        teamDirectoryRetry: frozen.teamDirectoryRetry,
       }),
-      teams: reuseUnchanged(
-        previous?.teams,
-        teams.map((team) => ({
-          ...team,
-          tools: skillCapability(actions.spaceToolsReason(team.ref)),
-          publish: publishTo(team.ref),
-        })),
-      ),
+      teams:
+        frozen?.teams ??
+        reuseUnchanged(
+          previous?.teams,
+          teams.map((team) => ({
+            ...team,
+            tools: skillCapability(actions.spaceToolsReason(team.ref)),
+            publish: publishTo(team.ref),
+          })),
+        ),
       rows: rendered,
       emptyReason: frozen
         ? frozen.emptyReason
@@ -651,7 +680,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       unwatch = undefined;
       authority.clear();
       if (!suspending) {
-        actions.reset(view.context.packageTools === true);
+        actions.reset(!view.context.connectScope && view.context.packageTools === true);
         view = { ...view, launch: resolveSkillsLaunch(view.context, { projects: [] }) };
       }
       sources.close(suspending);
@@ -661,15 +690,17 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     update();
   }
   const setVisible = (visible: boolean) => setSurface(visible ? "visible" : "hidden");
-  function setContext(context: SkillsLaunchContext) {
+  function setContext(context: SkillsManagerLaunchContext) {
     if (disposed || reuseUnchanged(view.context, context) === view.context) return;
+    const newConnectScope =
+      context.connectScope === view.context.connectScope ? undefined : context.connectScope;
     view = {
       ...view,
       context,
       tab: defaultTab(context),
       launch: resolveSkillsLaunch(context, { projects: [] }),
     };
-    actions.reset(context.packageTools === true);
+    actions.reset(!context.connectScope && context.packageTools === true, newConnectScope);
     sources.setFilter(null, false);
     if (view.visible) bind();
     update();

@@ -327,6 +327,8 @@ export function detailOperationLabel(op: SkillsDetailOperation, gt: GtFn): strin
   switch (op.kind) {
     case "row":
       return gt("Loading skill details");
+    case "created-copy":
+      return gt("Opening created skill");
     case "pins":
       return gt("Loading harness pins ({driver})", { driver: op.driver });
     case "instructions":

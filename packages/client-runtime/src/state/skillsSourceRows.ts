@@ -25,7 +25,7 @@ import type {
   ConnectSkillsSpace,
 } from "./connectRegistry.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
-import type { SkillsCopyIdentity } from "./skillsManagerTypes.ts";
+import type { SkillsConnectSpaceLabel, SkillsCopyIdentity } from "./skillsManagerTypes.ts";
 
 export type Row = {
   readonly view: SkillsRowView;
@@ -33,8 +33,25 @@ export type Row = {
   readonly inventory?: SkillInventoryRow;
   readonly pinKey?: string;
   readonly legacy?: { copy: ActivePromptCatalogCopy; input: ActivePromptReadSkillInput };
-  readonly package?: { source: ConnectSkillsScopeRef; packageId: LibraryPackageId };
+  readonly package?: {
+    readonly source: ConnectSkillsScopeRef;
+    readonly packageId: LibraryPackageId;
+    readonly spaceLabel: SkillsConnectSpaceLabel;
+  };
 };
+
+export function connectSpaceLabel(
+  scope: ConnectRegistryScope | null,
+  displayName?: string,
+): SkillsConnectSpaceLabel {
+  if (scope === null) return { kind: "account" };
+  if (scope === "private") return { kind: "personal" };
+  if (scope === "team") return { kind: "legacy-team" };
+  return displayName && displayName !== scope
+    ? { kind: "team", displayName }
+    : { kind: "unresolved-team" };
+}
+
 export function inventoryCopyIdentity(
   row: Row,
   ref: Extract<SkillsRowRef, { kind: "inventory" }>,

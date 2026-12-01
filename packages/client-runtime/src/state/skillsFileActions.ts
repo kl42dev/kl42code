@@ -1,19 +1,26 @@
-import { activePromptSkillKey, type ProviderDriverKind } from "@t3tools/contracts";
+import {
+  activePromptLexicalCopyId,
+  activePromptSkillKey,
+  type ProviderDriverKind,
+} from "@t3tools/contracts";
 import {
   activePromptCopyMatchesFilePath,
   unpinsAfterActivePromptDelete,
 } from "../providerSkills.ts";
 import { transitionSkillsPanel, type ActionPanel, type Detail } from "./skillsActionPanel.ts";
+import type { SkillsPanelOpen } from "./skillsActions.ts";
 import type { SkillsActionRun } from "./skillsActionRuns.ts";
 import type { SkillsAuthority } from "./skillsAuthority.ts";
 import { invalidCursor, type SkillsSources } from "./skillsSources.ts";
-import { inventoryCopyIdentity } from "./skillsSourceRows.ts";
+import { inventoryCopyIdentity, isSkillName, makeRow } from "./skillsSourceRows.ts";
 import type { SkillsView } from "./skillsManager.ts";
 import { configuredPins, pinTarget, type createSkillsPinEdits } from "./skillsPinEdits.ts";
 import {
   skillCapability,
   failure,
   type SkillsFileReceipt,
+  type SkillsCreatedCopy,
+  type SkillsCreatedCopyRef,
   type SkillsManagerAdapter,
   type SkillsTargetId,
   type SkillsUnavailable,
@@ -38,9 +45,11 @@ export function createSkillsFileActions({
   sources,
   panel,
   pins,
+  open,
   close,
   run,
   blocked,
+  openingReason,
   canAct,
   targetId,
   publishReceipt,
@@ -50,9 +59,11 @@ export function createSkillsFileActions({
   sources: SkillsSources;
   panel: () => ActionPanel | null;
   pins: ReturnType<typeof createSkillsPinEdits>;
+  open: SkillsPanelOpen;
   close: () => void;
   run: SkillsActionRun;
   blocked: () => SkillsUnavailable | null;
+  openingReason: () => SkillsUnavailable | null;
   canAct: () => boolean;
   targetId: () => SkillsTargetId;
   publishReceipt: (receipt: SkillsFileReceipt) => void;
@@ -95,6 +106,59 @@ export function createSkillsFileActions({
     if (scope.driver && scope.driver !== driver) return skillCapability("driver-mismatch");
     return pins.edits(scope, panel()?.detail.kind === "pins" ? blocked() : null).add;
   };
+  const createdCopyReadReason = (ref: SkillsCreatedCopyRef): SkillsUnavailable | null =>
+    openingReason() ??
+    (ref.target !== targetId() ? "stale" : auth.allowsCreatedCopyRead(ref.input) ? null : "denied");
+
+  async function readCreatedInventory(
+    createdCopyRef: SkillsCreatedCopyRef,
+    signal: AbortSignal,
+  ): Promise<Detail<"inventory">> {
+    const { input, filePath, scope } = createdCopyRef;
+    const { context, launch, tab } = read();
+    const value = await auth.readCreatedCopy(input, signal);
+    if (!value.found || value.filePath?.replaceAll("\\", "/") !== filePath.replaceAll("\\", "/"))
+      throw { reason: "missing-copy" };
+    const copyId = activePromptLexicalCopyId(filePath);
+    const provenance = scope === "project" ? "workspace" : "user";
+    const row = makeRow(
+      {
+        kind: "inventory",
+        environmentId: context.environmentId,
+        target:
+          tab === "environment"
+            ? { kind: "environment" }
+            : (launch.inventoryTarget ?? { kind: "environment" }),
+        snapshotId: "created",
+        copyId,
+      },
+      [copyId],
+      value.name,
+      value.description,
+      [provenance],
+    );
+    return {
+      kind: "inventory",
+      row: row.view,
+      createdCopyRef,
+      copyIdentity: { name: value.name, provenance, copyId, path: filePath },
+      status: "found",
+      content: value.rawContent,
+      displayPath: filePath,
+      truncated: value.truncated,
+      binding:
+        !value.truncated && !value.managed && value.fileId && value.revision
+          ? {
+              ...input,
+              fileId: value.fileId,
+              revision: value.revision,
+              canEdit: value.editable,
+              canDelete: value.deletable,
+            }
+          : null,
+    };
+  }
+
   async function readInventory(
     row: NonNullable<ReturnType<SkillsSources["row"]>>,
     signal: AbortSignal,
@@ -185,6 +249,11 @@ export function createSkillsFileActions({
     if (read().suspended) return { reason: "suspended" } as const;
     if (!read().visible) return { reason: "hidden" } as const;
     if (blocked() === "busy") return { reason: "busy" } as const;
+    if (value.createdCopyRef)
+      return {
+        reason: createdCopyReadReason(value.createdCopyRef),
+        createdCopyRef: value.createdCopyRef,
+      };
     return sources.fileRecovery(value.row.ref);
   }
   const conflict =
@@ -225,7 +294,12 @@ export function createSkillsFileActions({
       let pin: CreatedPin = { kind: "not-attempted", reason: "not-requested" };
       const result = await write("create", captured, async (s, receipt) => {
         const created = await auth.call("createActivePromptSkill", { ...input, cwd }, receipt);
-        const value = { name: created.name, discovered: created.discovered, pinned: false };
+        const value = {
+          name: created.name,
+          discovered: created.discovered,
+          filePath: created.filePath,
+          pinned: false,
+        };
         if (!pinOnCreate) return value;
         if (!created.discovered || !scope || !capability.enabled) {
           pin = {
@@ -253,13 +327,34 @@ export function createSkillsFileActions({
           return { ...value, pinError: reason };
         }
       });
-      if (result.ok) {
-        const { name, discovered } = result.value;
-        publishReceipt({ kind: "created", ...captured, name, discovered, pin });
-        if (read().visible && read().context === context && identity === targetId())
-          sources.retry("inventory");
-      }
-      return result;
+      if (!result.ok) return result;
+      const { name, discovered, filePath, ...value } = result.value;
+      const ref =
+        discovered && filePath && isSkillName(name)
+          ? {
+              target: identity,
+              input: { instanceId: input.instanceId, cwd, skillName: name },
+              filePath,
+              scope: input.scope,
+            }
+          : null;
+      const createdCopy: SkillsCreatedCopy = ref
+        ? { kind: "discovered", ref, open: skillCapability(createdCopyReadReason(ref)) }
+        : { kind: "not-discovered-yet" };
+      publishReceipt({ kind: "created", ...captured, name, discovered, pin, createdCopy });
+      if (read().visible && read().context === context && identity === targetId())
+        sources.retry("inventory");
+      return { ok: true, value: { ...value, name, discovered, createdCopy } } as const;
+    },
+    openCreatedSkill(ref) {
+      const reason = createdCopyReadReason(ref);
+      if (reason)
+        return Promise.resolve(
+          ref.target !== targetId() ? changedTarget : ({ ok: false, error: reason } as const),
+        );
+      return open(["inventory"], undefined, { kind: "created-copy", ref }, (signal) =>
+        readCreatedInventory(ref, signal),
+      );
     },
     async saveFile(content, targetIdentity) {
       if (targetIdentity !== targetId()) return changedTarget;
@@ -384,14 +479,17 @@ export function createSkillsFileActions({
       const result = await run(
         "read",
         async (signal) => {
-          const next = await readInventory(candidate.row, signal);
+          const next =
+            "createdCopyRef" in candidate
+              ? await readCreatedInventory(candidate.createdCopyRef, signal)
+              : await readInventory(candidate.row, signal);
           if (
             signal.aborted ||
             panel() !== p ||
-            sources.rebound(candidate.row.view) !== candidate.row
+            ("row" in candidate && sources.rebound(candidate.row.view) !== candidate.row)
           )
             throw stale;
-          p.row = candidate.row.view;
+          if ("row" in candidate) p.row = candidate.row.view;
           p.detail = next;
           transitionSkillsPanel(p, { kind: "recovered" });
         },
@@ -400,11 +498,16 @@ export function createSkillsFileActions({
       if (!result.ok && invalidCursor(result.error) && panel() === p) sources.retry("inventory");
       return result;
     },
-  } satisfies Pick<SkillsManagerAdapter, "createSkill" | "saveFile" | "deleteFile" | "rereadFile">;
+  } satisfies Pick<
+    SkillsManagerAdapter,
+    "createSkill" | "openCreatedSkill" | "saveFile" | "deleteFile" | "rereadFile"
+  >;
 
   return {
     methods,
     readInventory,
+    readCreatedInventory,
+    createdCopyReadReason,
     pinAfterCreate,
     describe(value: Detail<"inventory">) {
       const scope = pins.current();

@@ -1,12 +1,11 @@
 import type { ProviderDriverKind } from "@t3tools/contracts";
-import type { Detail } from "./skillsActionPanel.ts";
+import type { Detail, PanelDetail } from "./skillsActionPanel.ts";
 import { checkoutInput, type SkillsAuthority } from "./skillsAuthority.ts";
 import type { SkillsRowRef, SkillsView } from "./skillsManager.ts";
 import {
   skillCapability,
   type PinScope,
   type SkillsConnectActions,
-  type SkillsDetail,
   type SkillsManagerAdapter,
   type SkillsPackageTarget,
   type SkillsUnavailable,
@@ -36,7 +35,7 @@ export function skillActionCapabilities({
   surfaceReason: () => SkillsUnavailable | null;
   openingReason: () => SkillsUnavailable | null;
   toolsTarget: () => SkillsPackageTarget | null;
-  detail: () => SkillsDetail | null;
+  detail: () => PanelDetail | null;
   live: (ref: SkillsConnectActions["ref"]) => unknown;
   actionRow: (ref: SkillsRowRef) => ReturnType<SkillsSources["row"]>;
 }) {
@@ -46,6 +45,21 @@ export function skillActionCapabilities({
     source?: NonNullable<Extract<SkillsPackageTarget, { kind: "connect" }>["source"]>,
   ): SkillsUnavailable | null =>
     surfaceReason() ?? (source ? sources.scopeReason(source) : sources.connectReason());
+  function packageToolsReason(target: SkillsPackageTarget): SkillsUnavailable | null {
+    if (target.kind === "local") return blocked() ?? localToolsReason();
+    const reason = connectToolsReason();
+    if (reason || !target.scope) return reason ?? blocked();
+    const directory = sources.connectLaunchReason(target.scope);
+    if (directory) return directory;
+    if (!target.source) return "checking";
+    const scope = sources.scopeReason(target.source);
+    const space = sources.space(target.scope);
+    return scope === "unavailable" &&
+      space?.ref === target.source &&
+      (space.status === "idle" || space.status === "loading")
+      ? "checking"
+      : (scope ?? blocked());
+  }
   const pinsReason = (scope: PinScope, driver?: ProviderDriverKind): SkillsUnavailable | null => {
     const { launch } = read();
     return (
@@ -77,7 +91,7 @@ export function skillActionCapabilities({
         : registered
           ? auth.checkoutPinReason(checkoutInput(read().launch, true))
           : null);
-  const fileEditReason = (p: SkillsDetail | null, kind: "save" | "delete") =>
+  const fileEditReason = (p: PanelDetail | null, kind: "save" | "delete") =>
     blocked() ??
     (p?.kind !== "inventory"
       ? "needs-detail"
@@ -88,7 +102,7 @@ export function skillActionCapabilities({
           : auth.allows(kind === "save" ? "writeActivePromptSkill" : "deleteActivePromptSkill")
             ? null
             : "denied");
-  function lockReason(p: SkillsDetail | null): SkillsUnavailable | null {
+  function lockReason(p: PanelDetail | null): SkillsUnavailable | null {
     if (blocked()) return blocked();
     if (p?.kind !== "checkout") return "needs-detail";
     if (!p.registered) return "read-only";
@@ -177,7 +191,7 @@ export function skillActionCapabilities({
             auth.allows("exportRevision", undefined, p.review.environmentId),
           );
   }
-  const confirmReason = (p: SkillsDetail | null): SkillsUnavailable | null =>
+  const confirmReason = (p: PanelDetail | null): SkillsUnavailable | null =>
     blocked() ??
     (p?.kind !== "pull" && p?.kind !== "publish"
       ? "no-review"
@@ -189,6 +203,7 @@ export function skillActionCapabilities({
   return {
     localToolsReason,
     connectToolsReason,
+    packageToolsReason,
     pinsReason,
     instructionsReason,
     checkoutReason,

@@ -515,9 +515,15 @@ function makeStubAdapter(initial: SkillsManagerSnapshot) {
     createSkill: vi.fn<SkillsManagerAdapter["createSkill"]>(() =>
       Promise.resolve({
         ok: true as const,
-        value: { name: "new-skill", discovered: true, pinned: false },
+        value: {
+          name: "new-skill",
+          discovered: true,
+          pinned: false,
+          createdCopy: { kind: "not-discovered-yet" as const },
+        },
       }),
     ),
+    openCreatedSkill: vi.fn<SkillsManagerAdapter["openCreatedSkill"]>(() => ok),
     saveFile: vi.fn<SkillsManagerAdapter["saveFile"]>(() => ok),
     deleteFile: vi.fn<SkillsManagerAdapter["deleteFile"]>(() =>
       Promise.resolve({
@@ -632,6 +638,7 @@ const ALL_UNAVAILABLE_REASONS = Object.keys({
   "inactive-lane": true,
   "no-more": true,
   "signed-out": true,
+  "space-not-found": true,
   "no-public-config": true,
   unselected: true,
   "needs-project": true,
@@ -714,9 +721,9 @@ const FORBIDDEN_RAW_WIRE_SLUGS = [
   "· winner",
 ];
 
-describe("SkillsManagerView all-92 fixture and typed-reason coverage", () => {
-  it("covers all 92 model snapshots and every closed reason/failure union member has a localized string", () => {
-    expect(ALL_FIXTURE_KEYS).toHaveLength(92);
+describe("SkillsManagerView all-120 fixture and typed-reason coverage", () => {
+  it("covers all 120 model snapshots and every closed reason/failure union member has a localized string", () => {
+    expect(ALL_FIXTURE_KEYS).toHaveLength(120);
     const identityGt = ((text: string) => text) as unknown as GtFn;
 
     for (const reason of ALL_UNAVAILABLE_REASONS) {
@@ -1969,7 +1976,12 @@ describe("SkillsManagerView Round C & D regressions", () => {
     await act(async () =>
       pendingCreate.resolve({
         ok: true,
-        value: { name: "in-flight-create", discovered: true, pinned: false },
+        value: {
+          name: "in-flight-create",
+          discovered: true,
+          pinned: false,
+          createdCopy: { kind: "not-discovered-yet" },
+        },
       }),
     );
 
@@ -2121,7 +2133,12 @@ describe("SkillsManagerView Round C & D regressions", () => {
     await act(async () =>
       pending.resolve({
         ok: true,
-        value: { name: "pending-radio", discovered: false, pinned: false },
+        value: {
+          name: "pending-radio",
+          discovered: false,
+          pinned: false,
+          createdCopy: { kind: "not-discovered-yet" },
+        },
       }),
     );
   });
