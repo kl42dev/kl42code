@@ -762,6 +762,52 @@ describe("Skills published surface", () => {
     });
   });
 
+  it("uses row.tools alone to distinguish row-level Package tools from chip actions", async () => {
+    const team = makeSpace(team1);
+    if (!team.first) throw new Error("Expected package results");
+    const empty = {
+      ...team,
+      first: { ...team.first, packages: [{ ...team.first.packages[0]!, head: null }] },
+    };
+    using h = setup({
+      connect: {
+        account,
+        spaces: [makeSpace("private"), empty],
+        teamsStatus: "ready",
+        evictionGeneration: 0,
+      },
+      replies: {
+        listLibrarySkillSummaries: fake({
+          status: "ready",
+          nextCursor: null,
+          items: [{ packageId, revisionId, kind: "skill", componentId, skillName: "Local Review" }],
+        }),
+      },
+    });
+    h.adapter.setQuery("review");
+    h.adapter.setTeamScopes([team1]);
+    h.adapter.setVisible(true);
+    await h.when(({ rows }) => rows.length === 4);
+    const actions = () =>
+      h.adapter
+        .getSnapshot()
+        .rows.map(({ ref, tools, chips }) => [ref.kind, chips.length, tools.reason]);
+    expect(actions()).toEqual([
+      ["inventory", 0, "not-applicable"],
+      ["local", 0, null],
+      ["connect", 1, "not-applicable"],
+      ["connect", 0, null],
+    ]);
+    h.adapter.setSuspended(true);
+    expect(actions()).toEqual([
+      ["inventory", 0, "not-applicable"],
+      ["local", 0, "suspended"],
+      ["connect", 1, "not-applicable"],
+      ["connect", 0, "suspended"],
+    ]);
+    expect(h.adapter.getSnapshot().rows[2]?.connectActions[0]?.tools.reason).toBe("suspended");
+  });
+
   it("uses the current Connect space name when an already requested page arrives", async () => {
     const team = makeSpace(team1, { displayName: "Team A" });
     const first = team.first;
@@ -967,9 +1013,15 @@ describe("Skills published surface", () => {
       if ("enabled" in value && "reason" in value) return [value];
       return Object.values(value).flatMap(collect);
     };
-    expect(collect(snap)).not.toHaveLength(0);
-    expect(collect(snap)).toEqual(
-      collect(snap).map(() => ({ enabled: false, reason: "suspended" })),
+    const activeControls = collect({
+      ...snap,
+      rows: snap.rows.map(({ tools, ...row }) =>
+        tools.reason === "not-applicable" ? row : { ...row, tools },
+      ),
+    });
+    expect(activeControls).not.toHaveLength(0);
+    expect(activeControls).toEqual(
+      activeControls.map(() => ({ enabled: false, reason: "suspended" })),
     );
     h.counts.length = 0;
     await expect(h.adapter.togglePin(snap.rows[0]!.ref)).resolves.toEqual({

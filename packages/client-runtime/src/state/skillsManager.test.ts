@@ -2716,6 +2716,8 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   adapter.setTeamScopes([team]);
   save("coalesced", adapter);
   const row = adapter.getSnapshot().rows[0]!;
+  adapter.openDetail(row.ref);
+  save("coalescedChooseToolsSpace", adapter);
   adapter.openDetail(row.ref, teamSpace.ref);
   save("connect", adapter);
   adapter.setSuspended(true);
@@ -2816,6 +2818,11 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("emptyNamedTeamPackage", emptySpace.adapter);
   emptySpace.publishConnect(remote([{ ...emptyTeam, displayName: team }]));
   save("emptyUnresolvedTeamPackage", emptySpace.adapter);
+  emptySpace.adapter.setQuery("review");
+  await emptySpace.when(({ rows }) => rows.some(({ ref }) => ref.kind === "inventory"));
+  save("rowToolsSearch", emptySpace.adapter);
+  emptySpace.adapter.setSuspended(true);
+  save("suspendedRowTools", emptySpace.adapter);
   using noConfig = setup({ hasCloudPublicConfig: false });
   noConfig.adapter.setTab("connect");
   noConfig.open();

@@ -212,6 +212,7 @@ const defaultTab = (context: SkillsManagerLaunchContext): SkillsTab =>
         ? "project"
         : "environment");
 const tabs = ["thread", "project", "environment", "library", "connect"] as const;
+const absentRowTools = { enabled: false, reason: "not-applicable" } as const;
 function tabReason(tab: SkillsTab, launch: SkillsResolvedLaunch) {
   if (tab === "thread" && !launch.thread) return "needs-thread";
   if (tab === "project" && !launch.project && !launch.choices.length) return "needs-project";
@@ -324,7 +325,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
   const suspensionViews = new WeakMap<object, object>();
   const suspendedCapability = skillCapability("suspended");
   function suspendCapabilities(value: unknown): unknown {
-    if (typeof value !== "object" || value === null) return value;
+    if (typeof value !== "object" || value === null || value === absentRowTools) return value;
     const cached = suspensionViews.get(value);
     if (cached) return cached;
     const entries = Object.entries(value);
@@ -407,10 +408,9 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         const { view: row, package: parent } = entry;
         const prior = rowViews.get(row);
         const options = row.ref.kind === "inventory" ? rowPin(entry, prior?.pins) : undefined;
-        const source =
-          parent?.source ?? (row.chips.length === 1 ? row.chips[0]?.ref.source : undefined);
         const open = skillCapability(rowCapabilities.open(row.ref));
-        const tools = skillCapability(rowCapabilities.tools(row.ref, source));
+        const reason = rowCapabilities.tools(row.ref, parent?.source);
+        const tools = reason === "not-applicable" ? absentRowTools : skillCapability(reason);
         const connectActions = reuseProjectedArray(
           row.chips,
           prior?.value.connectActions,

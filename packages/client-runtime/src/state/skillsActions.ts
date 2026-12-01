@@ -730,7 +730,9 @@ export function createSkillsActions(
       return {
         open: (ref: SkillsRowView["ref"]) => opener ?? sources.openRowReason(ref, localRead),
         tools: (ref: SkillsRowView["ref"], source?: Parameters<typeof rowToolsReason>[1]) =>
-          rowToolsReason(ref, source, localTools),
+          ref.kind === "inventory" || (ref.kind === "connect" && ref.actions.length)
+            ? "not-applicable"
+            : rowToolsReason(ref, source, localTools),
       };
     },
     pinAffordance,
