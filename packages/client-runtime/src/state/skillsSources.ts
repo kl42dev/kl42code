@@ -26,6 +26,7 @@ import type {
 } from "./connectRegistry.ts";
 import {
   createSkillsLaneRows,
+  connectSpaceLabel,
   fileRecovery,
   hasMore,
   inventoryEvidence,
@@ -147,9 +148,16 @@ export function createSkillsSources(
           [s.ref.scope, packageId],
           packageId,
           null,
-          ["package", s.ref.scope],
+          ["package"],
         );
-        rows.push({ ...row, package: { source: s.ref, packageId } });
+        rows.push({
+          ...row,
+          package: {
+            source: s.ref,
+            packageId,
+            spaceLabel: connectSpaceLabel(s.ref.scope, s.displayName),
+          },
+        });
         continue;
       }
       const ref = { source: s.ref, packageId, revisionId: head.revisionId };
@@ -292,6 +300,12 @@ export function createSkillsSources(
         if (metadataChanged) {
           const { displayName, role } = s;
           const withMetadata = (row: Row): Row => {
+            if (row.package)
+              return {
+                ...row,
+                view: { ...row.view },
+                package: { ...row.package, spaceLabel: connectSpaceLabel(id, displayName) },
+              };
             const chip = row.view.chips[0];
             return chip
               ? { ...row, view: { ...row.view, chips: [{ ...chip, displayName, role }] } }
@@ -662,6 +676,8 @@ export function createSkillsSources(
     ...laneRows,
     exact,
     space,
+    spaceLabel: (scope: ConnectRegistryScope | null) =>
+      connectSpaceLabel(scope, scope === null ? undefined : space(scope)?.displayName),
     connectReason,
     connectLaunchReason,
     connectAccount: () => shared?.account ?? null,

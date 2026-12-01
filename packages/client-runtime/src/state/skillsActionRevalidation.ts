@@ -116,7 +116,15 @@ export function revalidateSkillsDetail(
         detail.action &&
         row.view.chips.find((chip) => chip.ref.source === detail.action?.source)?.ref;
       if (detail.action && (!action || !sources.exact(action.source))) return sourceFailed;
-      return current({ ...detail, row: row.view, action: action ?? null }, row.view);
+      return current(
+        {
+          ...detail,
+          row: row.view,
+          action: action ?? null,
+          ...(row.package && { spaceLabel: row.package.spaceLabel }),
+        },
+        row.view,
+      );
     }
     case "local":
       return row?.view.ref.kind === "local"

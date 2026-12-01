@@ -718,6 +718,50 @@ describe("Skills published surface", () => {
     expectChip("Core Team", "member");
   });
 
+  it("labels chip-less Connect results and tools without exposing a team scope badge", () => {
+    const team = makeSpace(team1, { displayName: "Core Team" });
+    const first = team.first;
+    if (first?.kind !== "packages") throw new Error("Expected package results");
+    const empty = {
+      ...team,
+      first: { ...first, packages: [{ ...first.packages[0]!, head: null }] },
+    };
+    const connect = {
+      account,
+      spaces: [empty],
+      teamsStatus: "ready",
+      evictionGeneration: 0,
+    } as const;
+    using h = setup({ connect });
+    h.adapter.setTab("connect");
+    h.adapter.setTeamScopes([team1]);
+    h.adapter.setVisible(true);
+    const row = h.adapter.getSnapshot().rows[0]!;
+    expect(row).toMatchObject({
+      badges: ["package"],
+      chips: [],
+      spaceLabel: { kind: "team", displayName: "Core Team" },
+    });
+    h.adapter.openDetail(row.ref);
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "connect",
+      spaceLabel: { kind: "team", displayName: "Core Team" },
+    });
+
+    h.publishConnect({ ...connect, spaces: [{ ...empty, displayName: team1 }] });
+    expect(h.adapter.getSnapshot().rows[0]).toMatchObject({
+      spaceLabel: { kind: "unresolved-team" },
+    });
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      spaceLabel: { kind: "unresolved-team" },
+    });
+    h.adapter.openConnectTools(team1);
+    expect(h.adapter.getSnapshot().detail).toMatchObject({
+      kind: "package",
+      spaceLabel: { kind: "unresolved-team" },
+    });
+  });
+
   it("uses the current Connect space name when an already requested page arrives", async () => {
     const team = makeSpace(team1, { displayName: "Team A" });
     const first = team.first;

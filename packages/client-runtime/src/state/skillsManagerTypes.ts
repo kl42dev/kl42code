@@ -103,6 +103,7 @@ export type SkillsDetail =
       readonly kind: "connect";
       readonly row: SkillsRowView;
       readonly action: ConnectSkillsActionRef | null;
+      readonly spaceLabel?: SkillsConnectSpaceLabel;
       readonly tools?: SkillsCapability;
       readonly remoteActions?: readonly SkillsConnectActions[];
     }
@@ -144,6 +145,7 @@ export type SkillsDetail =
       readonly error: SkillsFailure | null;
       readonly actions: readonly ConnectSkillsActionRef[];
       readonly tools: SkillsCapability;
+      readonly spaceLabel?: SkillsConnectSpaceLabel;
       readonly remoteActions?: readonly SkillsConnectActions[];
     }
   | {
@@ -383,6 +385,7 @@ export interface SkillsCopyIdentity {
 }
 
 export interface SkillsManagerRow extends SkillsRowView {
+  readonly spaceLabel?: SkillsConnectSpaceLabel;
   readonly copyIdentity?: SkillsCopyIdentity;
   readonly pin?: SkillsInventoryPin;
   readonly pinChoices?: readonly SkillsInventoryPin[];
@@ -390,6 +393,10 @@ export interface SkillsManagerRow extends SkillsRowView {
   readonly tools: SkillsCapability;
   readonly connectActions: readonly SkillsConnectActions[];
 }
+
+export type SkillsConnectSpaceLabel =
+  | { readonly kind: "account" | "personal" | "legacy-team" | "unresolved-team" }
+  | { readonly kind: "team"; readonly displayName: string };
 
 export interface SkillsConnectActions {
   readonly ref: ConnectSkillsActionRef;

@@ -2803,6 +2803,19 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   using absentTools = setup({ context: namedContext, connect: remote([personal]) });
   absentTools.open();
   save("namedToolsSpaceNotFound", absentTools.adapter);
+  const emptyTeam: ConnectSkillsSpace = {
+    ...teamSpace,
+    first: {
+      kind: "packages",
+      packages: [{ packageId, revisionCount: 0, latestPublishedAt: null, head: null }],
+      nextCursor: null,
+    },
+  };
+  using emptySpace = setup({ context: namedContext, connect: remote([emptyTeam]) });
+  emptySpace.open();
+  save("emptyNamedTeamPackage", emptySpace.adapter);
+  emptySpace.publishConnect(remote([{ ...emptyTeam, displayName: team }]));
+  save("emptyUnresolvedTeamPackage", emptySpace.adapter);
   using noConfig = setup({ hasCloudPublicConfig: false });
   noConfig.adapter.setTab("connect");
   noConfig.open();

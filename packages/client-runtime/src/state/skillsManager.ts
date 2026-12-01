@@ -429,6 +429,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
           open,
           tools,
           connectActions,
+          ...(parent && { spaceLabel: parent.spaceLabel }),
           ...(options?.length === 1 && { pin: options[0]! }),
           ...(options && options.length > 1 && { pinChoices: options }),
           ...(row.ref.kind === "inventory" && {

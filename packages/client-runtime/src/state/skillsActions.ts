@@ -453,7 +453,16 @@ export function createSkillsActions(
         const owners = row.package
           ? [row.package.source.scope]
           : row.view.chips.map((c) => c.ref.source.scope);
-        begin(owners, { kind: "connect", row: row.view, action: picked?.ref ?? null }, row.view);
+        begin(
+          owners,
+          {
+            kind: "connect",
+            row: row.view,
+            action: picked?.ref ?? null,
+            ...(row.package && { spaceLabel: row.package.spaceLabel }),
+          },
+          row.view,
+        );
         changed();
       } else void openRow(row);
     },
@@ -798,6 +807,9 @@ export function createSkillsActions(
                     ? {
                         ...current,
                         tools: skillCapability(packageToolsReason(current.target)),
+                        ...(current.target.kind === "connect" && {
+                          spaceLabel: sources.spaceLabel(current.target.scope),
+                        }),
                         remoteActions: current.actions.map((ref) => remote(ref)),
                       }
                     : current?.kind === "connect"
