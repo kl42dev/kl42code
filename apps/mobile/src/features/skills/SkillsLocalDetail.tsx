@@ -16,6 +16,7 @@ import {
   checkoutAppliesLabel,
   checkoutStatusLabel,
   componentKindLabel,
+  formatConnectSpaceLabel,
   selectedComponentsLabel,
   selectionChangeLabel,
 } from "./skillsLibraryLabels";
@@ -239,7 +240,7 @@ export function SkillsLocalDetail(props: {
             hideWhenNotApplicable
             capability={team.publish}
             label={gt("Publish to {space}", {
-              space: team.ref.scope === "private" ? gt("Personal") : team.displayName,
+              space: formatConnectSpaceLabel(team.spaceLabel, gt),
             })}
             onPress={async () => {
               setFeedback(null);

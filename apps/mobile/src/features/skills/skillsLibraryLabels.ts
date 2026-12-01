@@ -10,7 +10,7 @@ import type {
 } from "@t3tools/contracts/library";
 import type { LibraryCheckoutPin } from "@t3tools/contracts/libraryRpc";
 
-import { fallbackTag, type GtFn } from "./skillsLabels";
+import { fallbackTag, type GtFn } from "./skillsReasonLabels";
 
 export function connectRoleLabel(role: string, gt: GtFn): string {
   switch (role) {

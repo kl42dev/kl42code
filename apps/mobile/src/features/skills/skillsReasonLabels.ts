@@ -7,6 +7,9 @@ import type { useGT } from "gt-react-native";
 
 export type GtFn = ReturnType<typeof useGT>;
 
+export const fallbackTag = (raw: string): string =>
+  raw.includes(" ") ? raw : raw.replace(/[-_]+/g, " ");
+
 export function unavailableReasonLabel(reason: SkillsUnavailable, gt: GtFn): string {
   switch (reason) {
     case "busy":

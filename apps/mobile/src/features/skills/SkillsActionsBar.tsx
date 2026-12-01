@@ -13,6 +13,7 @@ import {
   pinSourceLabel,
   pinTargetLabel,
 } from "./skillsLabels";
+import { formatConnectSpaceLabel } from "./skillsLibraryLabels";
 import { unavailableReasonLabel } from "./skillsReasonLabels";
 
 export function SkillsActionsBar(props: {
@@ -195,6 +196,7 @@ export function SkillsTeamSelectorSection(props: {
       {selectableTeams.length > 0 ? (
         <View className="flex-row flex-wrap items-start gap-2">
           {selectableTeams.map((team) => {
+            const label = formatConnectSpaceLabel(team.spaceLabel, gt);
             const disabled = !team.select.enabled;
             const reasonText = disabled
               ? unavailableReasonLabel(team.select.reason, gt)
@@ -203,7 +205,7 @@ export function SkillsTeamSelectorSection(props: {
               <View key={team.ref.scope} className="max-w-full gap-0.5">
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={team.displayName}
+                  accessibilityLabel={label}
                   accessibilityHint={reasonText}
                   accessibilityState={{ selected: team.selected, disabled }}
                   disabled={disabled}
@@ -213,7 +215,7 @@ export function SkillsTeamSelectorSection(props: {
                   <Text
                     className={`text-xs font-t3-medium ${team.selected ? "text-screen" : disabled ? "text-foreground-muted" : "text-secondary-foreground"}`}
                   >
-                    {team.displayName}
+                    {label}
                   </Text>
                 </Pressable>
                 {reasonText ? (
@@ -231,7 +233,7 @@ export function SkillsTeamSelectorSection(props: {
               key={`tools:${space.ref.scope}`}
               capability={space.tools}
               label={gt("Tools · {space}", {
-                space: space.ref.scope === "private" ? gt("Personal") : space.displayName,
+                space: formatConnectSpaceLabel(space.spaceLabel, gt),
               })}
               onPress={() => adapter.openConnectTools(space.ref.scope)}
             />

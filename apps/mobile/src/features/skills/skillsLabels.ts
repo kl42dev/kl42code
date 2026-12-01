@@ -3,6 +3,7 @@ import type {
   SkillsCopyIdentity,
   SkillsDetailOperation,
   SkillsManagerSnapshot,
+  SkillsManagerSource,
   SkillsPinTarget,
   SkillsSourceProgress,
   SkillsSourceStatus,
@@ -10,12 +11,10 @@ import type {
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { SkillInventoryInstanceStatus } from "@t3tools/contracts";
 
-import { formatSkillsError, type GtFn } from "./skillsReasonLabels";
+import { formatConnectSpaceLabel } from "./skillsLibraryLabels";
+import { fallbackTag, formatSkillsError, type GtFn } from "./skillsReasonLabels";
 
 export type { GtFn } from "./skillsReasonLabels";
-
-export const fallbackTag = (raw: string): string =>
-  raw.includes(" ") ? raw : raw.replace(/[-_]+/g, " ");
 
 export function tabLabel(tab: SkillsTab, gt: GtFn): string {
   switch (tab) {
@@ -32,10 +31,10 @@ export function tabLabel(tab: SkillsTab, gt: GtFn): string {
   }
 }
 
-export function sourceDisplayLabel(source: SkillsSourceView, gt: GtFn): string {
+export function sourceDisplayLabel(source: SkillsManagerSource, gt: GtFn): string {
+  if (source.spaceLabel !== null) return formatConnectSpaceLabel(source.spaceLabel, gt);
   if (source.id === "inventory") return gt("Inventory");
   if (source.id === "local") return gt("Local Library");
-  if (source.id === "private") return gt("Personal");
   return source.label;
 }
 

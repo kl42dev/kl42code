@@ -2935,4 +2935,58 @@ describe("SkillsManagerView Round C & D regressions", () => {
     expect(mocks.alert).toHaveBeenCalledTimes(1);
     expect(inputByLabel(screen, "Skill instructions")).toBeNull();
   });
+
+  it("Round G Item 2 (P3-1): no fixture snapshot leaks a raw team:<uuid> in visible text or accessibility labels, and Local publish uses team.spaceLabel", () => {
+    const rawTeamPattern = /team:[0-9a-f]{8}-/i;
+    const leaks: string[] = [];
+    for (const key of ALL_FIXTURE_KEYS) {
+      using screen = mountView(skillsManagerFixture[key]);
+      const visible = screen.container.textContent ?? "";
+      const a11y = [...screen.container.querySelectorAll("[aria-label], [aria-description]")]
+        .map(
+          (el) =>
+            `${el.getAttribute("aria-label") ?? ""} ${el.getAttribute("aria-description") ?? ""}`,
+        )
+        .join(" ");
+      if (rawTeamPattern.test(visible) || rawTeamPattern.test(a11y)) {
+        leaks.push(key);
+      }
+    }
+    expect(leaks).toEqual([]);
+
+    // Local detail publish destinations format team.spaceLabel (including unresolved-team and legacy-team)
+    const localSnap = skillsManagerFixture.local;
+    const baseTeam = skillsManagerFixture.emptyUnresolvedTeamPackage.teams[0]!;
+    const publishReady = { enabled: true as const, reason: null };
+    using localWithTeams = mountView({
+      ...localSnap,
+      teams: [
+        {
+          ...baseTeam,
+          ref: { ...baseTeam.ref, scope: "private" as const },
+          displayName: "raw-ignored-personal",
+          spaceLabel: { kind: "personal" as const },
+          publish: publishReady,
+        },
+        {
+          ...baseTeam,
+          ref: { ...baseTeam.ref, scope: "team" as const },
+          displayName: "raw-ignored-legacy",
+          spaceLabel: { kind: "legacy-team" as const },
+          publish: publishReady,
+        },
+        {
+          ...baseTeam,
+          ref: { ...baseTeam.ref, scope: rcTeam },
+          displayName: rcTeam,
+          spaceLabel: { kind: "unresolved-team" as const },
+          publish: publishReady,
+        },
+      ],
+    });
+    expect(localWithTeams.button("Publish to Personal")).toBeDefined();
+    expect(localWithTeams.button("Publish to Team")).toBeDefined();
+    expect(localWithTeams.button("Publish to Team space")).toBeDefined();
+    expect(localWithTeams.container.textContent).not.toMatch(rawTeamPattern);
+  });
 });
