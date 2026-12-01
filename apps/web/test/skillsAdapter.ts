@@ -48,7 +48,9 @@ export function skillsTestAdapter(initial: SkillsManagerSnapshot) {
     openPackageTools: vi.fn(),
     openLocalTools: vi.fn(),
     openConnectTools: vi.fn(),
-    closePackageTools: vi.fn(() => update({ detail: null, toolsTarget: null })),
+    closePackageTools: vi.fn(() =>
+      update({ detail: null, toolsTarget: null, connectToolsLaunch: null }),
+    ),
     retryDetail: vi.fn(async () => success),
     loadPackageHistory: vi.fn(async () => success),
     canUsePackageTools: vi.fn(() => false),

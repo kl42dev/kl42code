@@ -1,14 +1,13 @@
 import { RegistryContext } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { SkillsLaunchContext } from "@t3tools/client-runtime/skillsManager";
 import {
   createSkillsManager,
   type SkillsDetail,
   type SkillsManagerAdapter,
+  type SkillsManagerLaunchContext,
   type SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { ProjectId, ProviderInstanceId } from "@t3tools/contracts";
-import type { ConnectRegistryScope } from "@t3tools/contracts/connectRegistry";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import { Atom } from "effect/reactivity";
 import {
@@ -35,10 +34,9 @@ import { serverEnvironment } from "../../state/server";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 
 export interface SkillsTarget {
-  readonly context: SkillsLaunchContext;
+  readonly context: SkillsManagerLaunchContext;
   readonly groupProjectIds?: readonly ProjectId[];
   readonly draftInstanceId?: ProviderInstanceId;
-  readonly connectScope?: ConnectRegistryScope;
   readonly localPackageFilter?: LibraryPackageId;
 }
 
@@ -51,27 +49,18 @@ export type SkillsDetailProps<Kind extends SkillsDetail["kind"]> = SkillsViewPro
   readonly detail: Extract<SkillsDetail, { kind: Kind }>;
 };
 
-interface RouteActions {
-  scope: ConnectRegistryScope | undefined;
-  filter: LibraryPackageId | null | undefined;
-}
-
-function applyRouteActions(adapter: SkillsManagerAdapter, actions: RouteActions) {
-  const { visible, suspended } = adapter.getSnapshot();
-  if (!suspended && actions.filter !== undefined) {
-    const filter = actions.filter;
-    actions.filter = undefined;
-    adapter.setLocalPackageFilter(filter);
-  }
-  if (visible && actions.scope !== undefined) {
-    const scope = actions.scope;
-    actions.scope = undefined;
-    adapter.openConnectTools(scope);
-  }
+function applyRouteFilter(
+  adapter: SkillsManagerAdapter,
+  pending: { current: LibraryPackageId | null | undefined },
+) {
+  const filter = pending.current;
+  if (filter === undefined || adapter.getSnapshot().suspended) return;
+  pending.current = undefined;
+  adapter.setLocalPackageFilter(filter);
 }
 
 export function useSkillsManager(
-  { context, groupProjectIds, draftInstanceId, connectScope, localPackageFilter }: SkillsTarget,
+  { context, groupProjectIds, draftInstanceId, localPackageFilter }: SkillsTarget,
   visible: boolean,
 ) {
   const registry = useContext(RegistryContext);
@@ -131,32 +120,22 @@ export function useSkillsManager(
   );
   const mounted = useRef(false);
   const previousRoute = useRef<{ key: string; hadFilter: boolean } | null>(null);
-  const pending = useRef<RouteActions>({ scope: undefined, filter: undefined });
-  const routeKey = JSON.stringify([
-    context,
-    groupProjectIds,
-    draftInstanceId,
-    connectScope,
-    localPackageFilter,
-  ]);
+  const pendingFilter = useRef<LibraryPackageId | null | undefined>(undefined);
+  const routeKey = JSON.stringify([context, groupProjectIds, draftInstanceId, localPackageFilter]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- commit route inputs before a handler can act on the preceding target
   useLayoutEffect(() => {
     const previous = previousRoute.current;
     if (previous?.key === routeKey) return;
     previousRoute.current = { key: routeKey, hadFilter: localPackageFilter !== undefined };
-    pending.current = {
-      scope: connectScope,
-      filter: localPackageFilter ?? (previous?.hadFilter ? null : undefined),
-    };
+    pendingFilter.current = localPackageFilter ?? (previous?.hadFilter ? null : undefined);
     Atom.batch(() => {
       registry.set(heldOptions, { groupProjectIds, draftInstanceId });
       if (previous) adapter.setContext(context);
     });
-    applyRouteActions(adapter, pending.current);
+    applyRouteFilter(adapter, pendingFilter);
   }, [
     adapter,
-    connectScope,
     context,
     draftInstanceId,
     groupProjectIds,
@@ -183,7 +162,7 @@ export function useSkillsManager(
         suspended = occluded;
         adapter.setSuspended(occluded);
       }
-      if (!occluded) applyRouteActions(adapter, pending.current);
+      if (!occluded) applyRouteFilter(adapter, pendingFilter);
     };
     const stopActivity = visible ? subscribeDocumentActivity(sync) : undefined;
     const stopReturn = visible

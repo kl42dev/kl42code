@@ -64,21 +64,19 @@ export function SkillsSettings() {
                 isScratch: false,
                 requestedTab:
                   search.tab ??
-                  (search.connectScope
-                    ? "connect"
-                    : search.localPackageFilter
-                      ? "library"
-                      : search.thread
-                        ? "thread"
-                        : search.draftProject || projectScope
-                          ? "project"
-                          : "environment"),
+                  (search.localPackageFilter
+                    ? "library"
+                    : search.thread
+                      ? "thread"
+                      : search.draftProject || projectScope
+                        ? "project"
+                        : "environment"),
                 ...(search.driver ? { requestedDriver: search.driver } : {}),
-                ...(search.packageTools && !search.connectScope ? { packageTools: true } : {}),
+                ...(search.packageTools ? { packageTools: true } : {}),
+                ...(search.connectScope ? { connectScope: search.connectScope } : {}),
               }}
               {...(groupProjectIds ? { groupProjectIds } : {})}
               {...(search.instance ? { draftInstanceId: search.instance } : {})}
-              {...(search.connectScope ? { connectScope: search.connectScope } : {})}
               {...(search.localPackageFilter
                 ? { localPackageFilter: search.localPackageFilter }
                 : {})}

@@ -46,32 +46,43 @@ it.each([
   { query: "", label: "All projects", thread: null, project: onlyMember.id },
   { query: "?thread=saved", label: "Thread · saved", thread: "saved", project: onlyMember.id },
   { query: "?draftProject=draft", label: null, thread: null, project: "draft" },
-])("launches the concrete Skills target for $query", async ({ query, label, thread, project }) => {
-  launch.mockClear();
-  const root = createRootRoute();
-  const chat = createRoute({ getParentRoute: () => root, id: "_chat" });
-  const settings = createRoute({ getParentRoute: () => chat, path: "settings" });
-  const skills = createRoute({
-    getParentRoute: () => settings,
-    path: "skills",
-    validateSearch: validateSkillsRouteSearch,
-    component: SkillsSettings,
-  });
-  const router = createRouter({
-    routeTree: root.addChildren([chat.addChildren([settings.addChildren([skills])])]),
-    history: createMemoryHistory({ initialEntries: [`/settings/skills${query}`] }),
-    disableGlobalCatchBoundary: true,
-  });
-  // This route tree provides the Skills-specific search context.
-  await using screen = await render(<RouterProvider router={router} />, { router: false });
-  await expect.element(screen.getByText("Skills view")).toBeVisible();
-  if (label) expect(screen.container.textContent).toContain(label);
-  if (query) expect(screen.container.textContent).not.toContain("All projects");
-  const target = launch.mock.lastCall?.[0] as SkillsTarget;
-  expect(target.groupProjectIds).toBeUndefined();
-  expect(target.context).toMatchObject({
-    environmentId,
-    savedThreadId: thread,
-    draftProjectId: project,
-  });
-});
+  {
+    query: "?connectScope=team%3A00000000-0000-4000-8000-000000000001&packageTools=true",
+    label: "All projects",
+    thread: null,
+    project: onlyMember.id,
+    connectScope: "team:00000000-0000-4000-8000-000000000001",
+  },
+])(
+  "launches the concrete Skills target for $query",
+  async ({ query, label, thread, project, connectScope }) => {
+    launch.mockClear();
+    const root = createRootRoute();
+    const chat = createRoute({ getParentRoute: () => root, id: "_chat" });
+    const settings = createRoute({ getParentRoute: () => chat, path: "settings" });
+    const skills = createRoute({
+      getParentRoute: () => settings,
+      path: "skills",
+      validateSearch: validateSkillsRouteSearch,
+      component: SkillsSettings,
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([chat.addChildren([settings.addChildren([skills])])]),
+      history: createMemoryHistory({ initialEntries: [`/settings/skills${query}`] }),
+      disableGlobalCatchBoundary: true,
+    });
+    // This route tree provides the Skills-specific search context.
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    await expect.element(screen.getByText("Skills view")).toBeVisible();
+    if (label) expect(screen.container.textContent).toContain(label);
+    if (label === null) expect(screen.container.textContent).not.toContain("All projects");
+    const target = launch.mock.lastCall?.[0] as SkillsTarget;
+    expect(target.groupProjectIds).toBeUndefined();
+    expect(target.context).toMatchObject({
+      environmentId,
+      savedThreadId: thread,
+      draftProjectId: project,
+      ...(connectScope ? { connectScope, packageTools: true } : {}),
+    });
+  },
+);

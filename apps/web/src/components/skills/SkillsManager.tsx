@@ -5,7 +5,12 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import { Input } from "../ui/input";
 import { SkillsControls } from "./SkillsControls";
 import { SkillsDetailPanel } from "./SkillsDetailPanel";
-import { SkillsAction, SkillsDisabledReason, SkillsReceipt } from "./SkillsFeedback";
+import {
+  SkillsAction,
+  SkillsDisabledReason,
+  SkillsReceipt,
+  useSkillsReason,
+} from "./SkillsFeedback";
 import { SkillsCreateForm } from "./SkillsCreateForm";
 import { SkillsConfiguredPins, skillsTabLabels } from "./SkillsPins";
 import { SkillsRows } from "./SkillsRows";
@@ -22,12 +27,13 @@ export function SkillsManager({
 }) {
   const gt = useGT();
   const resolve = useMessages();
+  const reason = useSkillsReason();
   const { adapter, snapshot } = useSkillsManager(hostTarget, visible);
   const resultsId = useId();
   const searchReasonId = useId();
   const opener = useRef<HTMLElement | null>(null);
   const resultsHeading = useRef<HTMLHeadingElement | null>(null);
-  const { detail, target, controls } = snapshot;
+  const { detail, target, controls, connectToolsLaunch } = snapshot;
   const restoreFocusOnClose = useStableCallback((panel: HTMLDivElement | null) => {
     if (panel) return;
     queueMicrotask(() => {
@@ -85,6 +91,25 @@ export function SkillsManager({
         </div>
       ) : null}
       <SkillsControls adapter={adapter} snapshot={snapshot} />
+      {connectToolsLaunch ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <p
+            role={connectToolsLaunch.kind === "pending" ? "status" : "alert"}
+            aria-label={gt("Package tools")}
+            className="text-sm wrap-anywhere text-muted-foreground"
+          >
+            {reason(connectToolsLaunch.reason)}
+          </p>
+          <SkillsAction
+            capability={controls.closePackageTools}
+            size="xs"
+            variant="ghost"
+            onClick={adapter.closePackageTools}
+          >
+            {gt("Close Package tools")}
+          </SkillsAction>
+        </div>
+      ) : null}
       <div hidden={snapshot.tab === "library" || snapshot.tab === "connect"}>
         <SkillsCreateForm
           adapter={adapter}

@@ -460,25 +460,58 @@ it("explains disabled Connect tools and retries the model's failed detail in pla
   expect(adapter.previewPull).not.toHaveBeenCalled();
 });
 
-it("passes a named Connect space and package filter to the adapter", async () => {
+it("keeps a named Connect launch pending through account and directory startup", async () => {
   using _focus = mockSkillsFocus();
-  const { adapter } = setup("coalesced");
-  const team = fixtures.coalesced.teams.find((entry) => entry.ref.scope !== "private")!;
-  const localPackageFilter = "review-kit" as NonNullable<
-    (typeof fixtures.local)["localPackageFilter"]
-  >;
-  await using _screen = await render(
-    <SkillsManager
-      context={fixtures.coalesced.context}
-      connectScope={team.ref.scope}
-      localPackageFilter={localPackageFilter}
-    />,
+  const { adapter, replace } = setup("namedToolsWaitingForSession");
+  const { context } = fixtures.namedToolsWaitingForSession;
+  const localPackageFilter = fixtures.exactPackageFilterApplied.localPackageFilter!;
+  await using screen = await render(
+    <SkillsManager context={context} localPackageFilter={localPackageFilter} />,
   );
+  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ context }));
   expect(adapter.setLocalPackageFilter).toHaveBeenCalledExactlyOnceWith(localPackageFilter);
-  expect(adapter.openConnectTools).toHaveBeenCalledExactlyOnceWith(team.ref.scope);
   expect(adapter.setLocalPackageFilter.mock.invocationCallOrder[0]).toBeLessThan(
     adapter.setVisible.mock.invocationCallOrder[0]!,
   );
+  const pending = screen.getByRole("status", { name: "Package tools" });
+  const tools = screen.getByRole("region", { name: "Package tools" });
+  expect(pending.elements()).toHaveLength(1);
+  expect(pending.element()).toHaveTextContent("Connect is still loading.");
+  expect(tools.elements()).toHaveLength(0);
+  expect(
+    screen.getByRole("button", { name: "Close Package tools", exact: true }).elements(),
+  ).toHaveLength(1);
+
+  await act(() => replace(fixtures.namedToolsWaitingForDirectory));
+  expect(pending.element()).toHaveTextContent("Connect is still loading.");
+  expect(tools.elements()).toHaveLength(0);
+
+  await act(() => replace(fixtures.namedToolsOpened));
+  expect(pending.elements()).toHaveLength(0);
+  expect(tools.getByRole("heading", { name: "QA Team" }).element()).toBeVisible();
+  expect(adapter.openConnectTools).not.toHaveBeenCalled();
+});
+
+it("shows the model's rejected Connect link without opening account tools", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace } = setup("namedToolsWaitingForSession");
+  const context = { ...fixtures.namedToolsWaitingForSession.context, packageTools: true };
+  await using screen = await render(<SkillsManager context={context} />);
+
+  await act(() => replace(fixtures.namedToolsWaitingForDirectory));
+  await act(() => replace(fixtures.namedToolsSpaceNotFound));
+  const rejected = screen.getByRole("alert", { name: "Package tools" });
+  expect(rejected.elements()).toHaveLength(1);
+  expect(rejected.element()).toHaveTextContent(
+    "This Connect space is not available in your account.",
+  );
+  expect(screen.getByRole("region", { name: "Package tools" }).elements()).toHaveLength(0);
+  expect(adapter.openConnectTools).not.toHaveBeenCalled();
+  const close = screen.getByRole("button", { name: "Close Package tools", exact: true });
+  expect(close.elements()).toHaveLength(1);
+  await close.click();
+  expect(adapter.closePackageTools).toHaveBeenCalledOnce();
+  expect(rejected.elements()).toHaveLength(0);
 });
 
 it("restores keyboard focus to a result, or the Results heading if it has gone", async () => {
