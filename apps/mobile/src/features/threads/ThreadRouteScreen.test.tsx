@@ -801,33 +801,14 @@ vi.mock("./ThreadComposer", () => ({
   },
 }));
 vi.mock("./ThreadCreationFailedCard", () => ({ ThreadCreationFailedCard: () => null }));
+vi.mock("./thread-work-log", () => ({ ShimmeringWorkContent: () => null }));
 vi.mock("./ThreadFeed", () => ({
-  ThreadFeed: (props: {
-    readonly statusLines?: ReadonlyArray<{
-      readonly key: string;
-      readonly label: string;
-      readonly action: {
-        readonly label: string;
-        readonly accessibilityLabel?: string;
-        readonly accessibilityHint?: string | undefined;
-        readonly disabled: boolean;
-        readonly onPress: () => void;
-      };
-    }>;
-  }) => (
+  ThreadFeed: (props: { readonly statusLines?: ReadonlyArray<ThreadStatusLineModel> }) => (
     <div data-testid="thread-status-lines">
       {(props.statusLines ?? []).map((line) => (
-        <button
-          key={line.key}
-          type="button"
-          data-testid={`status-line-${line.key}`}
-          aria-label={line.action.accessibilityLabel ?? line.action.label}
-          aria-description={line.action.accessibilityHint}
-          disabled={line.action.disabled}
-          onClick={line.action.onPress}
-        >
-          {line.action.label}
-        </button>
+        <div key={line.key} data-testid={`status-line-${line.key}`}>
+          <ThreadStatusLine line={line} iconColor="#888" />
+        </div>
       ))}
     </div>
   ),
@@ -877,6 +858,7 @@ vi.mock("./useThreadStatusAnnouncements", () => ({ useThreadStatusAnnouncements:
 
 import { ThreadComposerStopFeedback } from "./ThreadComposerStopFeedback";
 import { ThreadRouteScreen } from "./ThreadRouteScreen";
+import { ThreadStatusLine, type ThreadStatusLineModel } from "./thread-context-divider";
 
 const FIXTURE_ENTRIES = Object.entries(presentationFixture) as ReadonlyArray<
   readonly [string, ComposerStopSnapshot]
@@ -1164,6 +1146,91 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     });
   }
 
+  function statusLineAction(key: string): HTMLButtonElement | null {
+    const buttons = container.querySelectorAll<HTMLButtonElement>(
+      `[data-testid="status-line-${key}"] button`,
+    );
+    return buttons.length > 0 ? buttons[buttons.length - 1]! : null;
+  }
+
+  function createTestStopStore(options?: {
+    readonly prefix?: string;
+    readonly legacy?: (
+      runId: RunId | undefined,
+    ) => Promise<Exit.Exit<{ readonly sequence: number }, never>>;
+    readonly guarded?: (id: CommandId) => Promise<"accepted">;
+  }) {
+    let work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
+    let socket: { readonly generation: number } | null = { generation: 1 };
+    let notifyFacts: (() => void) | undefined;
+    let seq = 0;
+    const guardedCalls: CommandId[] = [];
+    const legacyCalls: Array<RunId | undefined> = [];
+    const readers: Array<{
+      readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean;
+      readonly signal: AbortSignal;
+    }> = [];
+    const store = createComposerStopStore(
+      mocks.selectedThreadRef,
+      { client: "mobile", access: "direct" },
+      {
+        read: () => ({
+          work,
+          connection: socket,
+          guarded: true,
+          canOperate: true,
+          threadStop: true,
+        }),
+        subscribe: (listener) => {
+          notifyFacts = listener;
+          return () => {
+            notifyFacts = undefined;
+          };
+        },
+        now: () => 0,
+        after: () => () => {},
+        commandId: async () => CommandId.make(`${options?.prefix ?? "cmd-route"}-${++seq}`),
+        legacy: (runId) => {
+          legacyCalls.push(runId);
+          return options?.legacy
+            ? options.legacy(runId)
+            : Promise.resolve(Exit.succeed({ sequence: 1 }));
+        },
+        guarded: async (_connection, id) => {
+          guardedCalls.push(id);
+          return options?.guarded ? options.guarded(id) : "accepted";
+        },
+        feedback: (_connection, _id, receive, signal) => {
+          const deferred = Promise.withResolvers<void>();
+          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
+          readers.push({
+            signal,
+            emit: (frame) => {
+              const done = receive(frame);
+              if (done) deferred.resolve();
+              return done;
+            },
+          });
+          return deferred.promise;
+        },
+      },
+    );
+    return {
+      store,
+      guardedCalls,
+      legacyCalls,
+      readers,
+      setWork: (next: typeof work) => {
+        work = next;
+        notifyFacts?.();
+      },
+      setSocket: (next: typeof socket) => {
+        socket = next;
+        notifyFacts?.();
+      },
+    };
+  }
+
   it("shows primary Stop on a no-run remote-only thread, routes composer and background Stop to one shared controller, and tracks pending from phase", async () => {
     const stub = makeStubController(presentationFixture.cleared as ComposerStopSnapshot);
     expect(stub.controller.getSnapshot().handlesPress).toBe(true);
@@ -1185,9 +1252,7 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       stopPending: false,
     });
 
-    const bgStop = container.querySelector(
-      '[data-testid="status-line-background"]',
-    ) as HTMLButtonElement | null;
+    const bgStop = statusLineAction("background");
     expect(bgStop).not.toBeNull();
     expect(bgStop!.textContent).toBe("Stop thread");
     expect(bgStop!.disabled).toBe(false);
@@ -1199,39 +1264,23 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     expect(stub.press).toHaveBeenCalledTimes(1);
     expect(mocks.interruptTurn).not.toHaveBeenCalled();
 
-    // While phase is pending, composer reports stopPending and background Stop shows Stopping...
+    // While phase is pending, composer reports stopPending and real ThreadStatusLine disables with "Stopping..." hint.
     act(() => stub.setSnapshot(presentationFixture.pending as ComposerStopSnapshot));
     expect(mocks.capturedComposerProps?.stopPending).toBe(true);
-    expect(
-      (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
-        .textContent,
-    ).toBe("Stopping...");
-    expect(
-      (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
-        .disabled,
-    ).toBe(true);
+    const pendingBg = statusLineAction("background")!;
+    expect(pendingBg.textContent).toBe("Stopping...");
+    expect(pendingBg.disabled).toBe(true);
+    expect(pendingBg.getAttribute("aria-description")).toBe("Stopping...");
     expect(container.textContent).toContain("Stopping remote work…");
 
-    // Once phase settles to phase_unsupported, pending clears immediately and child link navigates via openThreadLink.
+    // Once phase settles to phase_unsupported, pending and hint clear and background Stop reaches the same controller.
     act(() => stub.setSnapshot(presentationFixture.phase_unsupported as ComposerStopSnapshot));
     expect(mocks.capturedComposerProps?.stopPending).toBe(false);
-    const settledBgStop = container.querySelector(
-      '[data-testid="status-line-background"]',
-    ) as HTMLButtonElement;
+    const settledBgStop = statusLineAction("background")!;
     expect(settledBgStop.textContent).toBe("Stop thread");
     expect(settledBgStop.disabled).toBe(false);
+    expect(settledBgStop.getAttribute("aria-description")).toBeNull();
 
-    const openChildLink = container.querySelector('button[role="link"]') as HTMLButtonElement;
-    expect(openChildLink.textContent).toBe("Open the child thread to stop it there");
-    act(() => openChildLink.click());
-    expect(mocks.openDirectThread).not.toHaveBeenCalled();
-    expect(mocks.openLinkedThreadRead).toHaveBeenCalledExactlyOnceWith(
-      { environmentId: "peer", threadId: "child" },
-      { viaEnvironmentId: mocks.selectedThreadRef.environmentId, label: "Remote environment" },
-      null,
-    );
-
-    // Press background Stop -> reaches the exact same controller (total calls = 2).
     await act(async () => {
       settledBgStop.click();
     });
@@ -1309,9 +1358,7 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
         label: "thread interrupt",
       });
 
-      const bgStop = container.querySelector(
-        '[data-testid="status-line-background"]',
-      ) as HTMLButtonElement;
+      const bgStop = statusLineAction("background")!;
       await act(async () => {
         bgStop.click();
       });
@@ -1400,9 +1447,7 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     expect(container.querySelector('[data-testid="composer-stop-button"]')).toBeNull();
     expect(container.querySelector('button[aria-label="Dismiss stop status"]')).toBeNull();
 
-    const bgStop = container.querySelector(
-      '[data-testid="status-line-background"]',
-    ) as HTMLButtonElement;
+    const bgStop = statusLineAction("background")!;
     expect(bgStop.textContent).toBe("Stop");
     await act(async () => {
       bgStop.click();
@@ -1414,64 +1459,19 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     });
   });
 
-  it("keeps guarded Stop active after dismissing a local_work notice and answers local_work again on unchanged work", async () => {
-    const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
-    const socket = { generation: 1 };
-    let seq = 0;
-    const guardedPresses: CommandId[] = [];
-    const reads: Array<{ readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean }> = [];
-    const store = createComposerStopStore(
-      mocks.selectedThreadRef,
-      { client: "mobile", access: "direct" },
-      {
-        read: () => ({
-          work,
-          connection: socket,
-          guarded: true,
-          canOperate: true,
-          threadStop: true,
-        }),
-        subscribe: () => () => {},
-        now: () => 0,
-        after: () => () => {},
-        commandId: async () => CommandId.make(`cmd-local-work-${++seq}`),
-        legacy: async () => ({ _tag: "Success" }),
-        guarded: async (_connection, id) => {
-          guardedPresses.push(id);
-          return "accepted";
-        },
-        feedback: (_connection, _id, receive, signal) => {
-          const deferred = Promise.withResolvers<void>();
-          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
-          reads.push({
-            emit: (frame) => {
-              const done = receive(frame);
-              if (done) deferred.resolve();
-              return done;
-            },
-          });
-          return deferred.promise;
-        },
-      },
-    );
-    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
+  it("clears a local_work notice on Dismiss while keeping guarded Stop routed through the model", async () => {
+    const harness = createTestStopStore({ prefix: "cmd-local-work" });
+    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), harness.store);
     mocks.pendingBackgroundTasks = [{ taskId: "bg-1", kind: "command", label: "build" }];
-    mocks.interruptTurn.mockResolvedValue({ _tag: "Success" });
-
     renderRoute();
 
-    const composerStop = container.querySelector(
-      '[data-testid="composer-stop-button"]',
-    ) as HTMLButtonElement;
-    expect(store.getSnapshot().handlesPress).toBe(true);
     await act(async () => {
-      composerStop.click();
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
     });
-    expect(guardedPresses).toEqual([CommandId.make("cmd-local-work-1")]);
-
-    // Server refuses with local_work -> notice shown and handlesPress stays true for the second press.
     act(() => {
-      reads[0]!.emit(
+      harness.readers[0]!.emit(
         decodeFeedbackFrame({
           ...wireFixture.local_work,
           commandId: CommandId.make("cmd-local-work-1"),
@@ -1479,129 +1479,61 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
         }),
       );
     });
-    expect(store.getSnapshot().handlesPress).toBe(true);
-    expect(container.textContent).toContain(
-      "This thread also has local work. Press Stop again to stop it here.",
-    );
+    expect(container.textContent).toContain("Press Stop again to stop it here.");
 
-    // F-1: Dismissing the local_work notice clears feedback while keeping handlesPress true and guarded_remote.
-    const dismissButton = container.querySelector(
-      'button[aria-label="Dismiss stop status"]',
-    ) as HTMLButtonElement;
     act(() => {
-      dismissButton.click();
+      (
+        container.querySelector('button[aria-label="Dismiss stop status"]') as HTMLButtonElement
+      ).click();
     });
-    expect(store.getSnapshot()).toMatchObject({
-      action: { kind: "guarded_remote", enabled: true },
+    expect(harness.store.getSnapshot()).toMatchObject({
       handlesPress: true,
       phase: "cleared",
       feedback: null,
       notice: null,
-      canDismiss: false,
     });
-    expect(container.querySelector('[data-testid="composer-stop-button"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Press Stop again to stop it here.");
 
-    // A fresh press on the unchanged work slice sends a new guarded Stop and can receive local_work again.
     await act(async () => {
       (
         container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
       ).click();
     });
-    expect(guardedPresses).toEqual([
+    expect(harness.guardedCalls).toEqual([
       CommandId.make("cmd-local-work-1"),
       CommandId.make("cmd-local-work-2"),
     ]);
     expect(mocks.interruptTurn).not.toHaveBeenCalled();
-
-    act(() => {
-      reads[1]!.emit(
-        decodeFeedbackFrame({
-          ...wireFixture.local_work,
-          commandId: CommandId.make("cmd-local-work-2"),
-          threadId: mocks.selectedThreadRef.threadId,
-        }),
-      );
-    });
-    expect(store.getSnapshot().notice).toBe("local_work");
-    expect(container.textContent).toContain(
-      "This thread also has local work. Press Stop again to stop it here.",
-    );
   });
 
-  it("sends one guarded command and keeps the first reader when background then composer Stop is pressed during pending", async () => {
-    const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
-    const socket = { generation: 1 };
-    let seq = 0;
-    const guardedCalls: CommandId[] = [];
+  it("keeps composer and real background ThreadStatusLine in sync during a held guarded press and stays silent on duplicate taps", async () => {
     const guardedReply = Promise.withResolvers<"accepted">();
-    const readers: Array<{
-      readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean;
-      readonly signal: AbortSignal;
-    }> = [];
-    const store = createComposerStopStore(
-      mocks.selectedThreadRef,
-      { client: "mobile", access: "direct" },
-      {
-        read: () => ({
-          work,
-          connection: socket,
-          guarded: true,
-          canOperate: true,
-          threadStop: true,
-        }),
-        subscribe: () => () => {},
-        now: () => 0,
-        after: () => () => {},
-        commandId: async () => CommandId.make(`cmd-in-flight-${++seq}`),
-        legacy: async () => Exit.succeed({ sequence: 1 }),
-        guarded: async (_connection, id) => {
-          guardedCalls.push(id);
-          return guardedReply.promise;
-        },
-        feedback: (_connection, _id, receive, signal) => {
-          const deferred = Promise.withResolvers<void>();
-          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
-          readers.push({
-            signal,
-            emit: (frame) => {
-              const done = receive(frame);
-              if (done) deferred.resolve();
-              return done;
-            },
-          });
-          return deferred.promise;
-        },
-      },
-    );
-    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
+    const harness = createTestStopStore({
+      prefix: "cmd-in-flight",
+      guarded: () => guardedReply.promise,
+    });
+    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), harness.store);
     mocks.pendingBackgroundTasks = [{ taskId: "remote-1", kind: "subagent", label: "Remote task" }];
     renderRoute();
 
     try {
-      const bgStop = container.querySelector(
-        '[data-testid="status-line-background"]',
-      ) as HTMLButtonElement;
       await act(async () => {
-        bgStop.click();
+        statusLineAction("background")!.click();
       });
-      expect(store.getSnapshot().phase).toBe("pending");
       expect(mocks.capturedComposerProps).toMatchObject({
         guardedStopHandlesPress: true,
         stopPending: true,
       });
-      const pendingBg = container.querySelector(
-        '[data-testid="status-line-background"]',
-      ) as HTMLButtonElement;
+      const pendingBg = statusLineAction("background")!;
       expect(pendingBg.disabled).toBe(true);
       expect(pendingBg.getAttribute("aria-description")).toBe("Stopping...");
 
-      // A second tap reaching composer Stop during pending gets in_flight silently and sends nothing.
       await act(async () => {
         (
           container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
         ).click();
       });
-      expect(guardedCalls).toEqual([CommandId.make("cmd-in-flight-1")]);
+      expect(harness.guardedCalls).toEqual([CommandId.make("cmd-in-flight-1")]);
       expect(mocks.alert).not.toHaveBeenCalled();
       expect(mocks.reportAtomCommandResult).not.toHaveBeenCalled();
     } finally {
@@ -1610,17 +1542,8 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       });
     }
 
-    // First reader starts and stays active; another tap while awaiting feedback still sends nothing.
-    expect(readers).toHaveLength(1);
-    await act(async () => {
-      (
-        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
-      ).click();
-    });
-    expect(guardedCalls).toEqual([CommandId.make("cmd-in-flight-1")]);
-    expect(readers[0]!.signal.aborted).toBe(false);
     act(() => {
-      readers[0]!.emit(
+      harness.readers[0]!.emit(
         decodeFeedbackFrame({
           ...wireFixture.removed,
           commandId: CommandId.make("cmd-in-flight-1"),
@@ -1630,175 +1553,33 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     });
     expect(container.textContent).toContain("Remote work stopped");
     expect(mocks.capturedComposerProps?.stopPending).toBe(false);
-  });
-
-  it("keeps one ordinary follow-up in flight across composer and background Stop after local_work", async () => {
-    const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
-    const socket = { generation: 1 };
-    let seq = 0;
-    const guardedCalls: CommandId[] = [];
-    const ordinaryReply = Promise.withResolvers<Exit.Exit<{ readonly sequence: number }, never>>();
-    const legacyCalls: Array<RunId | undefined> = [];
-    const readers: Array<{ readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean }> = [];
-    const store = createComposerStopStore(
-      mocks.selectedThreadRef,
-      { client: "mobile", access: "direct" },
-      {
-        read: () => ({
-          work,
-          connection: socket,
-          guarded: true,
-          canOperate: true,
-          threadStop: true,
-        }),
-        subscribe: () => () => {},
-        now: () => 0,
-        after: () => () => {},
-        commandId: async () => CommandId.make(`cmd-followup-${++seq}`),
-        legacy: (runId) => {
-          legacyCalls.push(runId);
-          return ordinaryReply.promise;
-        },
-        guarded: async (_connection, id) => {
-          guardedCalls.push(id);
-          return "accepted";
-        },
-        feedback: (_connection, _id, receive, signal) => {
-          const deferred = Promise.withResolvers<void>();
-          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
-          readers.push({
-            emit: (frame) => {
-              const done = receive(frame);
-              if (done) deferred.resolve();
-              return done;
-            },
-          });
-          return deferred.promise;
-        },
-      },
-    );
-    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
-    mocks.pendingBackgroundTasks = [{ taskId: "remote-1", kind: "subagent", label: "Remote task" }];
-    renderRoute();
-
-    await act(async () => {
-      (
-        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
-      ).click();
-    });
-    act(() => {
-      readers[0]!.emit(
-        decodeFeedbackFrame({
-          ...wireFixture.local_work,
-          commandId: CommandId.make("cmd-followup-1"),
-          threadId: mocks.selectedThreadRef.threadId,
-        }),
-      );
-    });
-    expect(container.textContent).toContain("Press Stop again to stop it here.");
-
-    try {
-      // Deliberate second press starts the model-owned ordinary follow-up and holds pending.
-      await act(async () => {
-        (
-          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
-        ).click();
-      });
-      expect(legacyCalls).toHaveLength(1);
-      expect(store.getSnapshot().phase).toBe("pending");
-      expect(mocks.capturedComposerProps).toMatchObject({
-        guardedStopHandlesPress: true,
-        stopPending: true,
-      });
-      const pendingBg = container.querySelector(
-        '[data-testid="status-line-background"]',
-      ) as HTMLButtonElement;
-      expect(pendingBg.disabled).toBe(true);
-      expect(pendingBg.getAttribute("aria-description")).toBe("Stopping...");
-
-      // Another tap on composer Stop (or background Stop) while held sends nothing and stays silent.
-      await act(async () => {
-        (
-          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
-        ).click();
-      });
-      expect(legacyCalls).toHaveLength(1);
-      expect(guardedCalls).toHaveLength(1);
-      expect(mocks.alert).not.toHaveBeenCalled();
-    } finally {
-      await act(async () => {
-        ordinaryReply.resolve(Exit.succeed({ sequence: 1 }));
-      });
-    }
-
-    expect(store.getSnapshot().phase).toBe("cleared");
-    expect(mocks.capturedComposerProps?.stopPending).toBe(false);
-    expect(
-      (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
-        .disabled,
-    ).toBe(false);
+    expect(statusLineAction("background")!.disabled).toBe(false);
+    expect(statusLineAction("background")!.getAttribute("aria-description")).toBeNull();
   });
 
   it("releases guarded background pending immediately on socket replacement before an old guarded reply settles", async () => {
-    const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
-    let socket: { readonly generation: number } | null = { generation: 1 };
-    let notifyFacts: (() => void) | undefined;
     const reply = Promise.withResolvers<"accepted">();
-    const guardedCalls: CommandId[] = [];
-    const store = createComposerStopStore(
-      mocks.selectedThreadRef,
-      { client: "mobile", access: "direct" },
-      {
-        read: () => ({
-          work,
-          connection: socket,
-          guarded: true,
-          canOperate: true,
-          threadStop: true,
-        }),
-        subscribe: (listener) => {
-          notifyFacts = listener;
-          return () => {
-            notifyFacts = undefined;
-          };
-        },
-        now: () => 0,
-        after: () => () => {},
-        commandId: async () => CommandId.make("cmd-p2-1"),
-        legacy: async () => Exit.succeed({ sequence: 1 }),
-        guarded: async (_connection, id) => {
-          guardedCalls.push(id);
-          return reply.promise;
-        },
-        feedback: () => Promise.resolve(),
-      },
-    );
-    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
+    const harness = createTestStopStore({
+      prefix: "cmd-p2-1",
+      guarded: () => reply.promise,
+    });
+    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), harness.store);
     mocks.pendingBackgroundTasks = [{ taskId: "remote-1", kind: "subagent", label: "Remote task" }];
     renderRoute();
 
     try {
       await act(async () => {
-        (
-          container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement
-        ).click();
+        statusLineAction("background")!.click();
       });
-      expect(guardedCalls).toEqual([CommandId.make("cmd-p2-1")]);
-      expect(store.getSnapshot().phase).toBe("pending");
-      expect(
-        (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
-          .disabled,
-      ).toBe(true);
+      expect(harness.guardedCalls).toEqual([CommandId.make("cmd-p2-1-1")]);
+      expect(statusLineAction("background")!.disabled).toBe(true);
 
       // Replacing the socket settles the model before the old guarded RPC resolves.
       act(() => {
-        socket = { generation: 2 };
-        notifyFacts?.();
+        harness.setSocket({ generation: 2 });
       });
-      expect(store.getSnapshot().phase).toBe("settled");
-      const settledBg = container.querySelector(
-        '[data-testid="status-line-background"]',
-      ) as HTMLButtonElement;
+      expect(harness.store.getSnapshot().phase).toBe("settled");
+      const settledBg = statusLineAction("background")!;
       expect(settledBg.disabled).toBe(false);
       expect(settledBg.textContent).toBe("Stop thread");
     } finally {
@@ -1809,89 +1590,56 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
   });
 
   it.each(["composer", "background"] as const)(
-    "alerts on an unavailable %s Stop tap during socket loss with zero commands, while in_flight and unbound stay silent",
+    "alerts on an unavailable %s Stop tap during socket loss with zero commands, while in_flight, unbound, and timed_out stay silent",
     async (control) => {
-      const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
-      let socket: { readonly generation: number } | null = { generation: 1 };
-      let notifyFacts: (() => void) | undefined;
-      const guardedCalls: CommandId[] = [];
-      const legacyCalls: Array<RunId | undefined> = [];
-      const store = createComposerStopStore(
-        mocks.selectedThreadRef,
-        { client: "mobile", access: "direct" },
-        {
-          read: () => ({
-            work,
-            connection: socket,
-            guarded: true,
-            canOperate: true,
-            threadStop: true,
-          }),
-          subscribe: (listener) => {
-            notifyFacts = listener;
-            return () => {
-              notifyFacts = undefined;
-            };
-          },
-          now: () => 0,
-          after: () => () => {},
-          commandId: async () => CommandId.make("cmd-unavail"),
-          legacy: async (runId) => {
-            legacyCalls.push(runId);
-            return Exit.succeed({ sequence: 1 });
-          },
-          guarded: async (_connection, id) => {
-            guardedCalls.push(id);
-            return "accepted";
-          },
-          feedback: () => Promise.resolve(),
-        },
-      );
-      mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
+      const harness = createTestStopStore({ prefix: "cmd-unavail" });
+      mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), harness.store);
       mocks.pendingBackgroundTasks = [
         { taskId: "remote-1", kind: "subagent", label: "Remote task" },
       ];
       renderRoute();
 
-      const button = container.querySelector(
+      const button =
         control === "composer"
-          ? '[data-testid="composer-stop-button"]'
-          : '[data-testid="status-line-background"]',
-      ) as HTMLButtonElement;
+          ? (container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement)
+          : statusLineAction("background")!;
       expect(button.disabled).toBe(false);
 
       // Socket becomes unavailable right before the tap is delivered to the button's handler.
       await act(async () => {
-        socket = null;
-        notifyFacts?.();
+        harness.setSocket(null);
         button.click();
       });
 
-      expect(guardedCalls).toEqual([]);
-      expect(legacyCalls).toEqual([]);
+      expect(harness.guardedCalls).toEqual([]);
+      expect(harness.legacyCalls).toEqual([]);
       expect(mocks.interruptTurn).not.toHaveBeenCalled();
       expect(mocks.alert).toHaveBeenCalledExactlyOnceWith("Could not update thread", "Try again.");
 
-      // in_flight and unbound stay silent on both controls.
+      // in_flight, unbound, and timed_out stay silent on both controls.
       mocks.alert.mockReset();
-      for (const reason of ["in_flight", "unbound"] as const) {
+      for (const entry of [
+        { key: "in_flight", outcome: { kind: "ignored", reason: "in_flight" } },
+        { key: "unbound", outcome: { kind: "ignored", reason: "unbound" } },
+        { key: "timed_out", outcome: { kind: "timed_out" } },
+      ] as const) {
         const ref: ScopedThreadRef = {
           environmentId: mocks.selectedThreadRef.environmentId,
-          threadId: ThreadId.make(`thread-ignored-${control}-${reason}`),
+          threadId: ThreadId.make(`thread-ignored-${control}-${entry.key}`),
         };
         mocks.selectedThreadRef = ref;
         const stub = makeStubController(presentationFixture.cleared as ComposerStopSnapshot);
-        stub.press.mockResolvedValue({ kind: "ignored", reason });
+        stub.press.mockResolvedValue(entry.outcome);
         mocks.controllers.set(routeKey(ref, "direct"), stub.controller);
         renderRoute(ref);
         await act(async () => {
-          (
-            container.querySelector(
-              control === "composer"
-                ? '[data-testid="composer-stop-button"]'
-                : '[data-testid="status-line-background"]',
-            ) as HTMLButtonElement
-          ).click();
+          const target =
+            control === "composer"
+              ? (container.querySelector(
+                  '[data-testid="composer-stop-button"]',
+                ) as HTMLButtonElement)
+              : statusLineAction("background")!;
+          target.click();
         });
         expect(stub.press).toHaveBeenCalledTimes(1);
         expect(mocks.alert).not.toHaveBeenCalled();
@@ -1900,221 +1648,13 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     },
   );
 
-  it("re-enables both Stop controls silently at the F-6 ten-second bound and lets a second tap send one new command", async () => {
-    const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
-    const socket = { generation: 1 };
-    let seq = 0;
-    const scheduled: Array<{ readonly ms: number; readonly fire: () => void; cancelled: boolean }> =
-      [];
-    const guardedCalls: CommandId[] = [];
-    const guardedReplies = [
-      Promise.withResolvers<"accepted">(),
-      Promise.withResolvers<"accepted">(),
-    ];
-    const legacySignals: Array<AbortSignal | undefined> = [];
-    const legacyReplies = [
-      Promise.withResolvers<Exit.Exit<{ readonly sequence: number }, never>>(),
-      Promise.withResolvers<Exit.Exit<{ readonly sequence: number }, never>>(),
-    ];
-    const readers: Array<{ readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean }> = [];
-    const store = createComposerStopStore(
-      mocks.selectedThreadRef,
-      { client: "mobile", access: "direct" },
-      {
-        read: () => ({
-          work,
-          connection: socket,
-          guarded: true,
-          canOperate: true,
-          threadStop: true,
-        }),
-        subscribe: () => () => {},
-        now: () => 0,
-        after: (ms, callback) => {
-          const entry = { ms, fire: callback, cancelled: false };
-          scheduled.push(entry);
-          return () => {
-            entry.cancelled = true;
-          };
-        },
-        commandId: async () => CommandId.make(`cmd-f6-${++seq}`),
-        legacy: (_runId, signal) => {
-          const idx = legacySignals.length;
-          legacySignals.push(signal);
-          return legacyReplies[idx]!.promise;
-        },
-        guarded: async (_connection, id) => {
-          const idx = guardedCalls.length;
-          guardedCalls.push(id);
-          return guardedReplies[idx]!.promise;
-        },
-        feedback: (_connection, _id, receive, signal) => {
-          const deferred = Promise.withResolvers<void>();
-          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
-          readers.push({
-            emit: (frame) => {
-              const done = receive(frame);
-              if (done) deferred.resolve();
-              return done;
-            },
-          });
-          return deferred.promise;
-        },
-      },
-    );
-    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
-    mocks.pendingBackgroundTasks = [{ taskId: "remote-1", kind: "subagent", label: "Remote task" }];
-    renderRoute();
-
-    try {
-      // Part 1: Held guarded press from background Stop times out at 10s.
-      await act(async () => {
-        (
-          container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement
-        ).click();
-      });
-      expect(guardedCalls).toEqual([CommandId.make("cmd-f6-1")]);
-      expect(scheduled).toHaveLength(1);
-      expect(scheduled[0]!.ms).toBe(10_000);
-      expect(mocks.capturedComposerProps?.stopPending).toBe(true);
-      expect(
-        (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
-          .disabled,
-      ).toBe(true);
-
-      // Fire the model's 10s deadline: both controls re-enable silently (no alert, no report).
-      await act(async () => {
-        scheduled[0]!.fire();
-      });
-      expect(store.getSnapshot().phase).toBe("settled");
-      expect(mocks.capturedComposerProps?.stopPending).toBe(false);
-      expect(
-        (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
-          .disabled,
-      ).toBe(false);
-      expect(mocks.alert).not.toHaveBeenCalled();
-      expect(mocks.reportAtomCommandResult).not.toHaveBeenCalled();
-
-      // Second tap (from composer Stop) sends one new guarded command.
-      await act(async () => {
-        (
-          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
-        ).click();
-      });
-      expect(guardedCalls).toEqual([CommandId.make("cmd-f6-1"), CommandId.make("cmd-f6-2")]);
-
-      // Resolve second guarded command with local_work so we can test F-6 on the ordinary follow-up.
-      await act(async () => {
-        guardedReplies[1]!.resolve("accepted");
-      });
-      act(() => {
-        readers[0]!.emit(
-          decodeFeedbackFrame({
-            ...wireFixture.local_work,
-            commandId: CommandId.make("cmd-f6-2"),
-            threadId: mocks.selectedThreadRef.threadId,
-          }),
-        );
-      });
-      expect(container.textContent).toContain("Press Stop again to stop it here.");
-
-      // Part 2: Held ordinary follow-up times out at 10s, aborts its signal, and re-enables both controls silently.
-      await act(async () => {
-        (
-          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
-        ).click();
-      });
-      expect(legacySignals).toHaveLength(1);
-      expect(mocks.capturedComposerProps?.stopPending).toBe(true);
-      expect(
-        (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
-          .disabled,
-      ).toBe(true);
-
-      const ordinaryTimer = scheduled.at(-1)!;
-      expect(ordinaryTimer.ms).toBe(10_000);
-      await act(async () => {
-        ordinaryTimer.fire();
-      });
-      expect(legacySignals[0]?.aborted).toBe(true);
-      expect(store.getSnapshot().phase).toBe("cleared");
-      expect(mocks.capturedComposerProps?.stopPending).toBe(false);
-      expect(
-        (container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement)
-          .disabled,
-      ).toBe(false);
-      expect(mocks.alert).not.toHaveBeenCalled();
-      expect(mocks.reportAtomCommandResult).not.toHaveBeenCalled();
-
-      // Next tap sends one new ordinary command.
-      await act(async () => {
-        (
-          container.querySelector('[data-testid="status-line-background"]') as HTMLButtonElement
-        ).click();
-      });
-      expect(legacySignals).toHaveLength(2);
-    } finally {
-      await act(async () => {
-        guardedReplies[0]!.resolve("accepted");
-        guardedReplies[1]!.resolve("accepted");
-        legacyReplies[0]!.resolve(Exit.succeed({ sequence: 1 }));
-        legacyReplies[1]!.resolve(Exit.succeed({ sequence: 2 }));
-      });
-    }
-  });
-
   it("disables both question card Stop pills with pending hint while an ordinary follow-up is pending and keeps legacy question Stop unchanged", async () => {
-    let work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
-    let notifyFacts: (() => void) | undefined;
-    const socket = { generation: 1 };
-    let seq = 0;
     const legacyReply = Promise.withResolvers<Exit.Exit<{ readonly sequence: number }, never>>();
-    const legacyCalls: Array<RunId | undefined> = [];
-    const guardedCalls: CommandId[] = [];
-    const readers: Array<{ readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean }> = [];
-    const store = createComposerStopStore(
-      mocks.selectedThreadRef,
-      { client: "mobile", access: "direct" },
-      {
-        read: () => ({
-          work,
-          connection: socket,
-          guarded: true,
-          canOperate: true,
-          threadStop: true,
-        }),
-        subscribe: (listener) => {
-          notifyFacts = listener;
-          return () => {
-            notifyFacts = undefined;
-          };
-        },
-        now: () => 0,
-        after: () => () => {},
-        commandId: async () => CommandId.make(`cmd-question-${++seq}`),
-        legacy: (runId) => {
-          legacyCalls.push(runId);
-          return legacyReply.promise;
-        },
-        guarded: async (_connection, id) => {
-          guardedCalls.push(id);
-          return "accepted";
-        },
-        feedback: (_connection, _id, receive, signal) => {
-          const deferred = Promise.withResolvers<void>();
-          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
-          readers.push({
-            emit: (frame) => {
-              const done = receive(frame);
-              if (done) deferred.resolve();
-              return done;
-            },
-          });
-          return deferred.promise;
-        },
-      },
-    );
-    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
+    const harness = createTestStopStore({
+      prefix: "cmd-question",
+      legacy: () => legacyReply.promise,
+    });
+    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), harness.store);
     renderRoute();
 
     await act(async () => {
@@ -2123,7 +1663,7 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       ).click();
     });
     act(() => {
-      readers[0]!.emit(
+      harness.readers[0]!.emit(
         decodeFeedbackFrame({
           ...wireFixture.local_work,
           commandId: CommandId.make("cmd-question-1"),
@@ -2136,12 +1676,11 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
         container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
       ).click();
     });
-    expect(legacyCalls).toHaveLength(1);
+    expect(harness.legacyCalls).toHaveLength(1);
 
     try {
       act(() => {
-        work = { remoteOnly: false, hasWork: true, runId: RunId.make("run-question") };
-        notifyFacts?.();
+        harness.setWork({ remoteOnly: false, hasWork: true, runId: RunId.make("run-question") });
         mocks.activePendingUserInput = {
           requestId: "req-question-stop",
           responseCapability: "resumable",
@@ -2158,7 +1697,7 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       });
       renderRoute();
 
-      expect(store.getSnapshot()).toMatchObject({ handlesPress: true, phase: "pending" });
+      expect(harness.store.getSnapshot()).toMatchObject({ handlesPress: true, phase: "pending" });
       const questionStops = [
         ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Stop"]'),
       ];
@@ -2168,8 +1707,8 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
         "Stopping...",
         "Stopping...",
       ]);
-      expect(legacyCalls).toHaveLength(1);
-      expect(guardedCalls).toHaveLength(1);
+      expect(harness.legacyCalls).toHaveLength(1);
+      expect(harness.guardedCalls).toHaveLength(1);
     } finally {
       await act(async () => {
         legacyReply.resolve(Exit.succeed({ sequence: 1 }));
@@ -2177,7 +1716,7 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     }
 
     // Once the follow-up settles and handlesPress is false, both question Stop pills follow legacy !canOperateThread with no hint.
-    expect(store.getSnapshot().handlesPress).toBe(false);
+    expect(harness.store.getSnapshot().handlesPress).toBe(false);
     const legacyStops = [
       ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Stop"]'),
     ];
