@@ -131,6 +131,9 @@ export const LoadSkillTreeNative = Context.Reference<typeof openSkillTreeNative>
   "t3/skills/LoadSkillTreeNative",
   { defaultValue: () => openSkillTreeNative },
 );
+export const SkillCopyMask = Context.Reference<number | undefined>("t3/skills/SkillCopyMask", {
+  defaultValue: () => undefined,
+});
 
 type Held = { readonly native: SkillTreeNative; readonly scope: DisposableStack; changed: boolean };
 
@@ -353,7 +356,14 @@ function prepareCopy(plan: CopyPlan) {
   return { root, count };
 }
 
-function readCopyMask() {
+let copyMaskProbes = 0;
+
+export function getCopyMaskProbeCount(): number {
+  return copyMaskProbes;
+}
+
+export function readCopyMask(): number {
+  copyMaskProbes += 1;
   const mask = NodeChildProcess.execFileSync("/bin/sh", ["-c", "umask"], {
     encoding: "utf8",
     env: {},
@@ -361,6 +371,13 @@ function readCopyMask() {
   }).trim();
   if (!/^[0-7]{3,4}$/u.test(mask)) throw new SkillTreeNativeError({ call: "umask", reason: "io" });
   return Number.parseInt(mask, 8);
+}
+
+function resolveCopyMask(mask: number): number {
+  if (!Number.isInteger(mask) || mask < 0 || mask > 0o777) {
+    throw new SkillTreeNativeError({ call: "umask", reason: "io" });
+  }
+  return mask;
 }
 
 function writeCopy(held: Held, parent: number, copy: CopyDirectory, device: bigint, mask: number) {
@@ -431,6 +448,7 @@ function discardTree(held: Held, parent: number, slot: string, image: SkillTreeI
 const make = Effect.gen(function* () {
   const beforeAction = yield* BeforeSkillTreeAction;
   const load = yield* LoadSkillTreeNative;
+  const configuredMask = yield* SkillCopyMask;
   const platform = yield* HostProcess.Platform;
   const architecture = yield* HostProcess.Architecture;
   const checked = <A>(held: Held, action: () => A) =>
@@ -661,7 +679,7 @@ const make = Effect.gen(function* () {
       const device = proof.boundary.identity.dev;
       if (!sameEntry(readTarget(native, parent, proof), expected)) conflict();
       const copy = prepareCopy(plan);
-      const mask = readCopyMask();
+      const mask = resolveCopyMask(configuredMask ?? readCopyMask());
       const stage = newDirectory(held, root, staging, device);
       writeCopy(held, stage.fd, copy.root, device, mask);
       const staged = observeSkillTree(native, root, staging, device, undefined, stage.identity);

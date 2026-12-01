@@ -934,19 +934,63 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
         if (call.funcName.startsWith("renameat")) beforeRename.push(mode(slot));
         return invoke();
       });
-      const image = yield* onTree((tree) => tree.publishCopy(fx.proof(), absent, opId, copy)).pipe(
-        Effect.provide(Tree.layer),
-        Effect.provideService(Tree.LoadSkillTreeNative, load),
-      );
-      expect(beforeWrites).toEqual([0o700, 0o700]);
-      expect(beforeRename).toEqual([0o777 & ~mask]);
-      expect(image.entries.map(({ path, mode }) => [path, mode & 0o777])).toEqual([
+      const uninjectedProbesBefore = Tree.getCopyMaskProbeCount();
+      const [image, secondUninjected] = yield* onTree((tree) =>
+        Effect.all([
+          tree.publishCopy(fx.proof(), absent, opId, copy),
+          tree.publishCopy({ ...fx.proof(), leaf: "second-skill" }, absent, opId, copy),
+        ]),
+      ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.LoadSkillTreeNative, load));
+      expect(Tree.getCopyMaskProbeCount() - uninjectedProbesBefore).toBe(2);
+      expect(secondUninjected.descriptorDigest).toBe(copy.descriptorDigest);
+      expect(beforeWrites).toEqual([0o700, 0o700, 0o700, 0o700]);
+      expect(beforeRename).toEqual([0o777 & ~mask, 0o777 & ~mask]);
+      const expectedModes = [
         ["", 0o777 & ~mask],
         ["SKILL.md", 0o666 & ~mask],
         ["bin", 0o777 & ~mask],
         ["bin/run", 0o777 & ~mask],
-      ]);
+      ];
+      expect(image.entries.map(({ path, mode }) => [path, mode & 0o777])).toEqual(expectedModes);
       expect(image.descriptorDigest).toBe(copy.descriptorDigest);
+
+      const probesBefore = Tree.getCopyMaskProbeCount();
+      const fxInjected = yield* fixture();
+      const injectedSlot = fxInjected.path.join(fxInjected.root, stage);
+      const injectedWrites: number[] = [];
+      const injectedRename: number[] = [];
+      const injectedLoad = nativeProbe((call, invoke) => {
+        if (call.funcName === "write") injectedWrites.push(mode(injectedSlot));
+        if (call.funcName.startsWith("renameat")) injectedRename.push(mode(injectedSlot));
+        return invoke();
+      });
+      const injectedImage = yield* onTree((tree) =>
+        tree.publishCopy(fxInjected.proof(), absent, opId, copy),
+      ).pipe(
+        Effect.provide(Tree.layer),
+        Effect.provideService(Tree.LoadSkillTreeNative, injectedLoad),
+        Effect.provideService(Tree.SkillCopyMask, mask),
+      );
+      expect(Tree.getCopyMaskProbeCount()).toBe(probesBefore);
+      expect(injectedWrites).toEqual([0o700, 0o700]);
+      expect(injectedRename).toEqual([0o777 & ~mask]);
+      expect(injectedImage.entries.map(({ path, mode }) => [path, mode & 0o777])).toEqual(
+        expectedModes,
+      );
+      expect(injectedImage.descriptorDigest).toBe(copy.descriptorDigest);
+
+      const altMask = mask === 0o027 ? 0o077 : 0o027;
+      const fxAlt = yield* fixture();
+      const altImage = yield* onTree((tree) =>
+        tree.publishCopy(fxAlt.proof(), absent, opId, copy),
+      ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.SkillCopyMask, altMask));
+      expect(Tree.getCopyMaskProbeCount()).toBe(probesBefore);
+      expect(altImage.entries.map(({ path, mode }) => [path, mode & 0o777])).toEqual([
+        ["", 0o777 & ~altMask],
+        ["SKILL.md", 0o666 & ~altMask],
+        ["bin", 0o777 & ~altMask],
+        ["bin/run", 0o777 & ~altMask],
+      ]);
     }),
   );
 

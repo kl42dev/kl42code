@@ -1,0 +1,294 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Manage one scoped native worker child over private IPC.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeURL from "node:url";
+
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
+
+import type { SkillMutationTree } from "./SkillMutationTree.ts";
+import * as WorkerMain from "./skillMutationWorkerMain.ts";
+import { SkillTreeNativeError } from "./skillTreeNative.ts";
+import { SkillTreeObservationError, type SkillTreeImage } from "./skillTreeObservation.ts";
+
+type TreeSvc = SkillMutationTree["Service"];
+type Obs = Effect.Success<ReturnType<TreeSvc["observe"]>>;
+type Job = WorkerMain.SkillMutationWorkerJob;
+type Res = WorkerMain.SkillMutationWorkerResult;
+type Err = SkillMutationWorkerError;
+type WorkerOp<A> = Effect.Effect<A, Err>;
+
+/** @public Consumed by S2-C when the operation handlers land. */
+export class SkillMutationWorkerError extends Schema.TaggedError<
+  SkillMutationWorkerError,
+  { readonly brand: unique symbol }
+>()("SkillMutationWorkerError", {
+  reason: Schema.Literals([...WorkerMain.WORKER_CHILD_ERROR_REASONS, "worker-lost"]),
+  cause: Schema.optional(Schema.Union([SkillTreeNativeError, SkillTreeObservationError])),
+}) {
+  override get message() {
+    return `The skill mutation worker step failed (${this.reason}).`;
+  }
+}
+
+export type SkillMutationWorkerLaunchSpec = {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+};
+export type SkillMutationWorkerEvent = {
+  readonly type: "spawn" | "dispatched" | "started" | "settled" | "exit";
+  readonly pid: number;
+  readonly id?: number;
+  readonly copyMaskProbes?: number;
+  readonly launch?: SkillMutationWorkerLaunchSpec;
+  readonly code?: number | null;
+  readonly signal?: NodeJS.Signals | null;
+};
+export const SkillMutationWorkerConfig = Context.Reference<{
+  readonly launch?: () => SkillMutationWorkerLaunchSpec;
+  readonly killChild?: (child: NodeChildProcess.ChildProcess) => void;
+  readonly stopGraceMs?: number;
+  readonly jobTimeoutMs?: number;
+  readonly onEvent?: (event: SkillMutationWorkerEvent) => void;
+}>("t3/skills/SkillMutationWorkerConfig", { defaultValue: () => ({}) });
+
+export function resolveSkillMutationWorkerLaunch(input: {
+  readonly executable: string;
+  readonly isExecutable: boolean;
+  readonly moduleUrl?: string;
+}): SkillMutationWorkerLaunchSpec {
+  const url = input.moduleUrl ?? import.meta.url;
+  const entry = input.isExecutable
+    ? []
+    : [NodeURL.fileURLToPath(new URL(url.endsWith(".ts") ? "../bin.ts" : "./bin.mjs", url))];
+  return {
+    command: input.executable,
+    args: [...entry, WorkerMain.SKILL_WORKER_COMMAND],
+    cwd: "/",
+    env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+  };
+}
+
+/** @public Consumed by S2-C when the operation handlers land. */
+export class SkillMutationWorker extends Context.Service<
+  SkillMutationWorker,
+  {
+    readonly publishCopy: (...args: Parameters<TreeSvc["publishCopy"]>) => WorkerOp<SkillTreeImage>;
+    readonly observe: (...args: Parameters<TreeSvc["observe"]>) => WorkerOp<Obs>;
+    readonly dispatch: (job: Job) => WorkerOp<Res>;
+  }
+>()("t3/skills/SkillMutationWorker") {}
+
+type Pending = {
+  readonly id: number;
+  readonly op: Job["op"];
+  readonly done: Deferred.Deferred<Res, Err>;
+};
+type ChildState = {
+  readonly child: NodeChildProcess.ChildProcess;
+  readonly pid: number;
+  readonly ready: Deferred.Deferred<number, Err>;
+  readonly exited: Deferred.Deferred<void>;
+  didExit: boolean;
+  pending: Pending | null;
+};
+
+const fail = (reason: Err["reason"]) => new SkillMutationWorkerError({ reason });
+const done = Deferred.doneUnsafe;
+const waitTimed = <A, E>(e: Effect.Effect<A, E>, ms: number) =>
+  e.pipe(Effect.timeoutOption(Duration.millis(ms)));
+const tryRun = (fn: () => void, onErr?: () => void) => {
+  try {
+    fn();
+  } catch {
+    onErr?.();
+  }
+};
+const toError = (e: WorkerMain.SkillMutationWorkerSerializedError) =>
+  new SkillMutationWorkerError(
+    e.native
+      ? { reason: e.reason, cause: new SkillTreeNativeError(e.native) }
+      : e.observation
+        ? { reason: e.reason, cause: new SkillTreeObservationError(e.observation) }
+        : { reason: e.reason },
+  );
+
+const make = Effect.gen(function* () {
+  const platform = yield* HostProcess.Platform;
+  const architecture = yield* HostProcess.Architecture;
+  const executable = yield* HostProcess.ExecutablePath;
+  const isExecutable = yield* HostProcess.IsExecutable;
+  const config = yield* SkillMutationWorkerConfig;
+  const serviceScope = yield* Effect.scope;
+  const { stopGraceMs = 5_000, jobTimeoutMs = 30_000, onEvent: emit } = config;
+  const killChild = config.killChild ?? ((c) => c.kill("SIGKILL"));
+  const lock = Semaphore.makeUnsafe(1);
+  let activeChild: ChildState | null = null;
+  let retiringChild: ChildState | null = null;
+  let closed = false;
+  let nextId = 0;
+
+  const killIfAlive = (s: ChildState) => {
+    if (!s.didExit && s.child.exitCode === null && s.child.signalCode === null)
+      tryRun(() => killChild(s.child));
+  };
+  const settle = (s: ChildState, p: Pending, out: Exit.Exit<Res, Err>, copyMaskProbes?: number) => {
+    if (s.pending !== p) return;
+    s.pending = null;
+    const ev = { type: "settled", id: p.id, pid: s.pid } as const;
+    emit?.(copyMaskProbes === undefined ? ev : { ...ev, copyMaskProbes });
+    done(p.done, out);
+  };
+  const loseChild = (s: ChildState) => {
+    if (activeChild === s) activeChild = null;
+    if (!s.didExit) retiringChild = s;
+    const lost = fail("worker-lost");
+    done(s.ready, Exit.fail(lost));
+    if (s.pending) settle(s, s.pending, Exit.fail(lost));
+    killIfAlive(s);
+  };
+  const onExit = (s: ChildState, emitExit?: () => void) => {
+    s.didExit = true;
+    if (retiringChild === s) retiringChild = null;
+    loseChild(s);
+    emitExit?.();
+    done(s.exited, Exit.void);
+  };
+  const awaitRetirement = Effect.fnUntraced(function* (s: ChildState, ms: number) {
+    if (s.didExit) return true;
+    killIfAlive(s);
+    return Option.isSome(yield* waitTimed(Deferred.await(s.exited), ms)) && s.didExit;
+  });
+  const awaitOrLose = Effect.fnUntraced(function* <A>(s: ChildState, d: Deferred.Deferred<A, Err>) {
+    const res = yield* waitTimed(Deferred.await(d), jobTimeoutMs);
+    if (Option.isSome(res)) return res.value;
+    loseChild(s);
+    return yield* fail("worker-lost");
+  });
+  const onMessage = (s: ChildState, raw: unknown) => {
+    try {
+      const decoded = WorkerMain.decodeWorkerMessage(raw);
+      if (Option.isNone(decoded)) return loseChild(s);
+      const msg = decoded.value;
+      if (msg.type === "ready")
+        return void (done(s.ready, Exit.succeed(msg.copyMaskProbes)) || loseChild(s));
+      const p = s.pending;
+      if (msg.type === "started")
+        return p?.id === msg.id ? emit?.({ type: "started", id: p.id, pid: s.pid }) : loseChild(s);
+      if (p?.id !== msg.id) return loseChild(s);
+      if (!msg.ok)
+        return msg.error.reason === "message-too-large"
+          ? loseChild(s)
+          : settle(s, p, Exit.fail(toError(msg.error)), msg.copyMaskProbes);
+      const val = WorkerMain.decodeWorkerResult(p.op, msg.value);
+      return Option.isSome(val)
+        ? settle(s, p, Exit.succeed(val.value), msg.copyMaskProbes)
+        : loseChild(s);
+    } catch {
+      loseChild(s);
+    }
+  };
+  const spawnChild = Effect.fnUntraced(function* () {
+    const launch =
+      config.launch?.() ?? resolveSkillMutationWorkerLaunch({ executable, isExecutable });
+    const child = NodeChildProcess.spawn(launch.command, [...launch.args], {
+      cwd: launch.cwd,
+      env: launch.env,
+      serialization: "advanced",
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+    const s: ChildState = {
+      child,
+      pid: child.pid ?? -1,
+      ready: Deferred.makeUnsafe(),
+      exited: Deferred.makeUnsafe(),
+      didExit: false,
+      pending: null,
+    };
+    activeChild = s;
+    child
+      .on("message", (raw) => onMessage(s, raw))
+      .on("error", () => (child.pid === undefined ? onExit(s) : loseChild(s)))
+      .once("disconnect", () => (!closed || s.pending !== null) && loseChild(s))
+      .once("exit", (code, signal) =>
+        onExit(s, () => emit?.({ type: "exit", pid: s.pid, code, signal })),
+      );
+    const copyMaskProbes = yield* awaitOrLose(s, s.ready);
+    emit?.({ type: "spawn", pid: s.pid, copyMaskProbes, launch });
+    return s;
+  });
+  yield* Scope.addFinalizer(
+    serviceScope,
+    Effect.gen(function* () {
+      closed = true;
+      const s = activeChild;
+      if (s) {
+        if (s.pending) yield* waitTimed(Effect.exit(Deferred.await(s.pending.done)), stopGraceMs);
+        if (s.pending) loseChild(s);
+        else if (activeChild === s) {
+          if (s.child.connected) tryRun(() => s.child.disconnect());
+          if (Option.isNone(yield* waitTimed(Deferred.await(s.exited), 500))) loseChild(s);
+        }
+      }
+      const target = retiringChild ?? s;
+      if (target) yield* awaitRetirement(target, stopGraceMs);
+    }),
+  );
+  const runJob = <A extends Res>(job: Job): WorkerOp<A> => {
+    if (!WorkerMain.isSupportedWorkerHost(platform, architecture))
+      return Effect.fail(fail("unsupported"));
+    const decoded = WorkerMain.decodeWorkerJob(job);
+    if (!decoded.ok) return Effect.fail(fail(decoded.reason));
+    return lock.withPermits(1)(
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          if (closed) return yield* fail("worker-lost");
+          if (activeChild && !activeChild.child.connected) loseChild(activeChild);
+          if (retiringChild && !(yield* awaitRetirement(retiringChild, jobTimeoutMs)))
+            return yield* fail("worker-lost");
+          const s = closed ? null : (activeChild ?? (yield* spawnChild()));
+          if (!s || closed) return yield* fail("worker-lost");
+          const p: Pending = { id: ++nextId, op: decoded.job.op, done: Deferred.makeUnsafe() };
+          s.pending = p;
+          emit?.({ type: "dispatched", id: p.id, pid: s.pid });
+          const msg = { type: "job", id: p.id, job: decoded.job } as NodeChildProcess.Serializable;
+          tryRun(
+            () => s.child.send(msg, (e) => e !== null && loseChild(s)),
+            () => loseChild(s),
+          );
+          return (yield* awaitOrLose(s, p.done)) as A;
+        }),
+      ),
+    );
+  };
+
+  const observeJob = (...[proof, slot]: Parameters<TreeSvc["observe"]>): Job =>
+    "rootKind" in proof
+      ? slot
+        ? { op: "observe", proof, slot }
+        : { op: "observe", proof }
+      : { op: "observe", proof, slot: slot as WorkerMain.WorkerRootSlot };
+
+  return SkillMutationWorker.of({
+    publishCopy: Effect.fn("SkillMutationWorker.publishCopy")(
+      (proof, expected, operationId, plan) =>
+        runJob<SkillTreeImage>({ op: "publishCopy", proof, expected, operationId, plan }),
+    ),
+    observe: Effect.fn("SkillMutationWorker.observe")((...args: Parameters<TreeSvc["observe"]>) =>
+      runJob<Obs>(observeJob(...args)),
+    ),
+    dispatch: Effect.fn("SkillMutationWorker.dispatch")(runJob),
+  });
+});
+/** @public Consumed by S2-C when the operation handlers land. */
+export const layer = Layer.effect(SkillMutationWorker, make);

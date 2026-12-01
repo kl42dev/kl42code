@@ -602,6 +602,7 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
   const instanceRegistry = yield* Effect.serviceOption(ProviderInstanceRegistry);
   const activePrompts = yield* ActivePrompts.ActivePrompts;
+  const clock = yield* Clock.Clock;
   const serviceScope = yield* Effect.scope;
 
   const ignoreMissingPathCase = platform === "darwin" || platform === "win32";
@@ -2343,6 +2344,28 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const makeGenerationCurrentCheck = (
+    generationId: string,
+    expiresAt: number,
+    sessionId: AuthSessionId,
+    snapshotId: SkillSnapshotId,
+  ) => {
+    let alive = true;
+    return () => {
+      if (!alive) return false;
+      const currentGeneration = generations.get(generationId);
+      const currentHandle = sessionHandles.get(snapshotId);
+      alive =
+        currentGeneration !== undefined &&
+        currentGeneration.sessions.has(sessionId) &&
+        currentHandle !== undefined &&
+        currentHandle.generationId === generationId &&
+        currentHandle.sessionId === sessionId &&
+        clock.currentTimeMillisUnsafe() < expiresAt;
+      return alive;
+    };
+  };
+
   const readBinding = Effect.fn("SkillInventory.readMutationBinding")(function* (
     context: SkillInventoryRequestContext,
     ref: MutationRef,
@@ -2395,6 +2418,14 @@ const make = Effect.gen(function* () {
       (verifiedCheckout !== null && verifiedCheckout.registration === undefined)
     )
       return yield* refuse("missing-evidence");
+    const generationId = generation.generationId;
+    const expiresAt = generation.expiresAt;
+    const isCurrent = makeGenerationCurrentCheck(
+      generationId,
+      expiresAt,
+      handle.sessionId,
+      ref.snapshotId,
+    );
     return {
       ...alias,
       ancestry: alias.ancestry,
@@ -2403,6 +2434,9 @@ const make = Effect.gen(function* () {
       logicalTargetKey: handle.logicalTargetKey,
       verifiedCheckout,
       provenance: row.provenance,
+      generationId,
+      expiresAt,
+      isCurrent,
     };
   });
 

@@ -299,6 +299,8 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
       yield* Effect.gen(function* () {
         const inventory = yield* SkillInventory.SkillInventory;
         const session = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+        const sessionB = { sessionId: SESSION_B, scopes: FULL_SCOPES };
+        const listedAt = yield* Clock.currentTimeMillis;
         const page = yield* inventory.listInventory({ target }, session);
         const row = page.rows[0]!;
         const ref = {
@@ -310,9 +312,26 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
         assert.strictEqual(binding.canonicalPath, file);
         assert.strictEqual(binding.lexicalPath, file);
         assert.strictEqual(binding.ancestry.length, 64);
+        assert.match(binding.generationId, /^[0-9a-f]{32}$/);
+        assert.strictEqual(
+          binding.expiresAt,
+          listedAt + SkillInventory.SKILL_INVENTORY_CACHE_TTL_MS,
+        );
+        assert.isTrue(binding.isCurrent());
+
+        const sharedPageB = yield* inventory.listInventory({ target }, sessionB);
+        const sharedRowB = sharedPageB.rows[0]!;
+        const sharedBindingB = yield* SkillInventory.readSkillMutationBinding(sessionB, {
+          snapshotId: sharedPageB.snapshotId,
+          copyId: sharedRowB.copyId,
+          aliasId: sharedRowB.aliases[0]!.aliasId,
+        });
+        assert.strictEqual(sharedBindingB.generationId, binding.generationId);
+        assert.strictEqual(sharedBindingB.expiresAt, binding.expiresAt);
+        assert.isTrue(sharedBindingB.isCurrent());
 
         for (const [context, candidate, reason] of [
-          [{ ...session, sessionId: SESSION_B }, ref, "snapshot-mismatch"],
+          [sessionB, ref, "snapshot-mismatch"],
           [session, { ...ref, snapshotId: "0".repeat(32) }, "snapshot-expired"],
           [session, { ...ref, copyId: "0".repeat(32) }, "missing-evidence"],
           [session, { ...ref, aliasId: "0".repeat(32) }, "missing-evidence"],
@@ -346,15 +365,96 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
           )).reason,
           "lexical-evidence",
         );
-        yield* TestClock.adjust(Duration.millis(SkillInventory.SKILL_INVENTORY_CACHE_TTL_MS));
+        yield* TestClock.adjust(Duration.millis(SkillInventory.SKILL_INVENTORY_CACHE_TTL_MS - 1));
+        assert.isTrue(binding.isCurrent());
+        yield* TestClock.adjust(Duration.millis(1));
+        assert.isFalse(binding.isCurrent());
+        assert.isFalse(sharedBindingB.isCurrent());
         assert.strictEqual(
           (yield* Effect.flip(SkillInventory.readSkillMutationBinding(session, ref))).reason,
           "snapshot-expired",
         );
+
+        // Release ends the released session's binding even when another session shares the generation.
+        const relPageA = yield* inventory.listInventory({ target }, session);
+        const relPageB = yield* inventory.listInventory({ target }, sessionB);
+        const relBindingA = yield* SkillInventory.readSkillMutationBinding(session, {
+          snapshotId: relPageA.snapshotId,
+          copyId: relPageA.rows[0]!.copyId,
+          aliasId: relPageA.rows[0]!.aliases[0]!.aliasId,
+        });
+        const relBindingB = yield* SkillInventory.readSkillMutationBinding(sessionB, {
+          snapshotId: relPageB.snapshotId,
+          copyId: relPageB.rows[0]!.copyId,
+          aliasId: relPageB.rows[0]!.aliases[0]!.aliasId,
+        });
+        assert.strictEqual(relBindingA.generationId, relBindingB.generationId);
+        assert.isTrue(relBindingA.isCurrent());
+        assert.isTrue(relBindingB.isCurrent());
+        yield* inventory.releaseSession(SESSION_A);
+        assert.isFalse(relBindingA.isCurrent());
+        assert.isTrue(relBindingB.isCurrent());
+        yield* inventory.releaseSession(SESSION_B);
+        assert.isFalse(relBindingB.isCurrent());
       }).pipe(
         Effect.provide(
           makeSkillInventoryHarness({ root, home, path, environmentId: () => environmentId }),
         ),
+      );
+
+      // Evicting a live generation ends its binding immediately before TTL expiry.
+      const evictionProjects = Array.from(
+        { length: SkillInventory.SKILL_INVENTORY_CACHE_MAX_ENTRIES },
+        (_, i) => makeProjectRow({ projectId: ProjectId.make(`evict-${i}`), workspaceRoot: root }),
+      );
+      yield* Effect.gen(function* () {
+        const inventory = yield* SkillInventory.SkillInventory;
+        const session = { sessionId: SESSION_A, scopes: FULL_SCOPES };
+        const evictPage = yield* inventory.listInventory({ target }, session);
+        const evictRef = {
+          snapshotId: evictPage.snapshotId,
+          copyId: evictPage.rows[0]!.copyId,
+          aliasId: evictPage.rows[0]!.aliases[0]!.aliasId,
+        };
+        const evictBinding = yield* SkillInventory.readSkillMutationBinding(session, evictRef);
+        assert.isTrue(evictBinding.isCurrent());
+        for (const project of evictionProjects) {
+          yield* inventory.listInventory(
+            { target: { kind: "project", projectId: project.projectId } },
+            session,
+          );
+        }
+        assert.isFalse(evictBinding.isCurrent());
+        assert.strictEqual(
+          (yield* Effect.flip(SkillInventory.readSkillMutationBinding(session, evictRef))).reason,
+          "snapshot-expired",
+        );
+        const freshPage = yield* inventory.listInventory({ target }, session);
+        const freshBinding = yield* SkillInventory.readSkillMutationBinding(session, {
+          snapshotId: freshPage.snapshotId,
+          copyId: freshPage.rows[0]!.copyId,
+          aliasId: freshPage.rows[0]!.aliases[0]!.aliasId,
+        });
+        assert.notStrictEqual(freshBinding.generationId, evictBinding.generationId);
+        assert.isTrue(freshBinding.isCurrent());
+        assert.isFalse(evictBinding.isCurrent());
+
+        // Exact handle eviction ends that binding even while its generation stays live.
+        const handlePages = [freshPage];
+        for (let i = 0; i < SkillInventory.SKILL_INVENTORY_CACHE_MAX_ENTRIES; i += 1) {
+          handlePages.push(yield* inventory.listInventory({ target }, session));
+        }
+        const newestPage = handlePages.at(-1)!;
+        const newestBinding = yield* SkillInventory.readSkillMutationBinding(session, {
+          snapshotId: newestPage.snapshotId,
+          copyId: newestPage.rows[0]!.copyId,
+          aliasId: newestPage.rows[0]!.aliases[0]!.aliasId,
+        });
+        assert.strictEqual(newestBinding.generationId, freshBinding.generationId);
+        assert.isTrue(newestBinding.isCurrent());
+        assert.isFalse(freshBinding.isCurrent());
+      }).pipe(
+        Effect.provide(makeSkillInventoryHarness({ root, home, path, projects: evictionProjects })),
       );
 
       const alternateProvider = makeProvider({

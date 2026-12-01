@@ -28,6 +28,9 @@ export async function runCliCommand() {
   } else if (command === "__library-staging") {
     const { runLibraryStagingHelper } = await import("./library/libraryStagingHelper.ts");
     runLibraryStagingHelper();
+  } else if (command === "__skill-mutation-worker") {
+    const { runSkillMutationWorker } = await import("./skills/skillMutationWorkerMain.ts");
+    await runSkillMutationWorker();
   } else if (command === "__speech-worker") {
     const mode = process.argv[3];
     if (mode !== "discover" && mode !== "model") throw new Error("Unknown speech worker mode.");
