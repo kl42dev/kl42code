@@ -127,6 +127,8 @@ export function SkillsCreateSheet(props: {
 
   const draftVersionRef = useRef(form.version);
   const handlingTickRef = useRef(false);
+  const discardTitle = gt("Discard new skill?");
+  const discardMessage = gt("Your unsaved text will be lost.");
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest draft version for Alert discard callbacks
   useEffect(() => {
@@ -138,13 +140,13 @@ export function SkillsCreateSheet(props: {
     onDirtyChange?.(
       hasUnsavedInput
         ? {
-            title: gt("Discard new skill?"),
-            message: gt("Your unsaved text will be lost."),
+            title: discardTitle,
+            message: discardMessage,
             discard: onClose,
           }
         : null,
     );
-  }, [gt, hasUnsavedInput, onClose, onDirtyChange]);
+  }, [discardMessage, discardTitle, hasUnsavedInput, onClose, onDirtyChange]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears dirty registration on unmount
   useEffect(() => () => onDirtyChange?.(null), [onDirtyChange]);
@@ -160,7 +162,7 @@ export function SkillsCreateSheet(props: {
       return;
     }
     const askedVersion = form.version;
-    Alert.alert(gt("Discard new skill?"), gt("Your unsaved text will be lost."), [
+    Alert.alert(discardTitle, discardMessage, [
       { text: gt("Keep editing"), style: "cancel" },
       {
         text: gt("Discard"),
@@ -222,6 +224,8 @@ export function SkillsCreateSheet(props: {
         return;
       }
       onClose();
+    } catch {
+      setError(formatSkillsError("operation-failed", gt));
     } finally {
       setSubmitting(false);
     }

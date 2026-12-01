@@ -38,6 +38,8 @@ export function SkillsPinsDetail(props: {
       const res = await run();
       if (!res.ok) setError(formatSkillsError(res.error, gt));
       else if (clearInput) setPinInput("");
+    } catch {
+      setError(formatSkillsError("operation-failed", gt));
     } finally {
       if (clearInput) setSubmitting(false);
     }

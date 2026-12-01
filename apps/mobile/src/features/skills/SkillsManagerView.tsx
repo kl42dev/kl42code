@@ -54,6 +54,9 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
     onDirtyDraftChange?.(activeDirtyDraft);
   }, [activeDirtyDraft, onDirtyDraftChange]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears route host dirty draft on unmount
+  useEffect(() => () => onDirtyDraftChange?.(null), [onDirtyDraftChange]);
+
   const [filterText, setFilterText] = useState(snapshot.localPackageFilter ?? "");
   const [syncedAppliedFilter, setSyncedAppliedFilter] = useState(snapshot.localPackageFilter);
   if (snapshot.localPackageFilter !== syncedAppliedFilter) {

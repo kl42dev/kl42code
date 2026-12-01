@@ -53,6 +53,8 @@ export function SkillsInventoryDetail(props: {
 
   const isDirty = edit !== null && edit.draft !== edit.baseContent;
   const clearEdit = useCallback(() => setEdit(null), []);
+  const discardTitle = gt("Discard unsaved changes?");
+  const discardMessage = gt("Your edits to this skill have not been saved.");
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers sheet leave guard when the file draft is dirty
   useEffect(() => {
@@ -61,8 +63,8 @@ export function SkillsInventoryDetail(props: {
         ? {
             kind: "dirty",
             identity,
-            title: gt("Discard unsaved changes?"),
-            message: gt("Your edits to this skill have not been saved."),
+            title: discardTitle,
+            message: discardMessage,
             onDiscard: () => {
               clearEdit();
               onCloseAfterDiscard();
@@ -70,7 +72,15 @@ export function SkillsInventoryDetail(props: {
           }
         : null,
     );
-  }, [clearEdit, gt, identity, isDirty, onCloseAfterDiscard, onLeaveGuardChange]);
+  }, [
+    clearEdit,
+    discardMessage,
+    discardTitle,
+    identity,
+    isDirty,
+    onCloseAfterDiscard,
+    onLeaveGuardChange,
+  ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases sheet leave guard when the detail unmounts
   useEffect(() => () => onLeaveGuardChange(null), [onLeaveGuardChange]);
@@ -106,6 +116,8 @@ export function SkillsInventoryDetail(props: {
         return;
       }
       clearEdit();
+    } catch {
+      setError(formatSkillsError("operation-failed", gt));
     } finally {
       setSubmitting(null);
     }
@@ -121,6 +133,8 @@ export function SkillsInventoryDetail(props: {
         return;
       }
       setEdit((prev) => (prev ? { ...prev, rereadSeq: prev.rereadSeq + 1 } : null));
+    } catch {
+      setError(formatSkillsError("operation-failed", gt));
     } finally {
       setSubmitting(null);
     }
@@ -128,14 +142,10 @@ export function SkillsInventoryDetail(props: {
 
   const handleCancelEdit = () => {
     if (!isDirty) return clearEdit();
-    Alert.alert(
-      gt("Discard unsaved changes?"),
-      gt("Your edits to this skill have not been saved."),
-      [
-        { text: gt("Keep editing"), style: "cancel" },
-        { text: gt("Discard"), style: "destructive", onPress: clearEdit },
-      ],
-    );
+    Alert.alert(discardTitle, discardMessage, [
+      { text: gt("Keep editing"), style: "cancel" },
+      { text: gt("Discard"), style: "destructive", onPress: clearEdit },
+    ]);
   };
 
   const handleDelete = async () => {
@@ -144,6 +154,8 @@ export function SkillsInventoryDetail(props: {
     try {
       const res = await adapter.deleteFile();
       if (!res.ok) setError(formatSkillsError(res.error, gt));
+    } catch {
+      setError(formatSkillsError("operation-failed", gt));
     } finally {
       setSubmitting(null);
       setConfirmDelete(false);
