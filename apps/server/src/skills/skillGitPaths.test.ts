@@ -68,6 +68,7 @@ describe("skillGitPaths", () => {
       "lone\udfffLow",
       "a".repeat(256),
       "é".repeat(128),
+      "cafe\u0301",
     ];
     for (const leaf of invalidLeaves) {
       expect(renderManagedLinkExcludeRule(leaf)).toBeNull();
@@ -114,6 +115,8 @@ describe("skillGitPaths", () => {
       "a\rb",
       "a\0b",
       "a\ud800b",
+      ".agents/skills/cafe\u0301",
+      "cafe\u0301/SKILL.md",
       "a".repeat(256),
       `${"a".repeat(200)}/`.repeat(21) + "end",
     ];
@@ -123,6 +126,7 @@ describe("skillGitPaths", () => {
     expect(isValidExcludeVerifyPath(".t3-skill-stage-abc")).toBe(true);
     expect(isValidExcludeVerifyPath(".t3-skill-stage-abc/SKILL.md")).toBe(true);
     expect(isValidExcludeVerifyPath(".agents/skills/my skill ")).toBe(true);
+    expect(isValidExcludeVerifyPath(".agents/skills/caf\u00e9")).toBe(true);
   });
 
   it("parses surrounding user rules, another environment block, CRLF and missing final newline", () => {

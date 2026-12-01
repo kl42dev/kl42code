@@ -95,6 +95,7 @@ export function isValidManagedLinkLeaf(leaf: string): boolean {
     !leaf.includes("/") &&
     !CONTROL_CHARACTER.test(leaf) &&
     isWellFormedUtf8(leaf) &&
+    leaf.normalize("NFC") === leaf &&
     Buffer.byteLength(leaf, "utf8") <= 255
   );
 }
@@ -117,6 +118,7 @@ export function isValidExcludeVerifyPath(relativePath: string): boolean {
         segment.length > 0 &&
         segment !== "." &&
         segment !== ".." &&
+        segment.normalize("NFC") === segment &&
         Buffer.byteLength(segment, "utf8") <= 255,
     );
 }

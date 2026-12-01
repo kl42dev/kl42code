@@ -1379,6 +1379,30 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
           }),
         );
         expect(badVerify.field).toBe("verify-path");
+
+        // Decomposed Unicode (NFD) leaf and verify path are refused without writing (R-35).
+        const decomposed = "cafe\u0301";
+        const nfdLeaf = yield* Effect.flip(
+          excludes.sync({
+            target: fx.registeredTarget(),
+            environmentId: ENV_A,
+            rules: { managedLinkLeaves: [decomposed], slotsInUse: true },
+            verifyPaths: [`.agents/skills/${decomposed}`],
+          }),
+        );
+        expect(nfdLeaf).toBeInstanceOf(Excludes.GitSkillExcludeInvalidRuleError);
+        expect(nfdLeaf.field).toBe("managed-leaf");
+
+        const nfdVerify = yield* Effect.flip(
+          excludes.sync({
+            target: fx.registeredTarget(),
+            environmentId: ENV_A,
+            rules: { managedLinkLeaves: [], slotsInUse: true },
+            verifyPaths: [`.agents/skills/${decomposed}`],
+          }),
+        );
+        expect(nfdVerify).toBeInstanceOf(Excludes.GitSkillExcludeInvalidRuleError);
+        expect(nfdVerify.field).toBe("verify-path");
         expect(NodeFS.readFileSync(fx.excludeFile, "utf8")).toBe(beforeBody);
 
         // Unsupported platform returns typed unavailable without throwing.
