@@ -50,6 +50,10 @@ export function SkillsInventoryDetail({
   const { controls, target } = snapshot;
   const { content, displayPath } = detail;
   const dirty = draft !== null && draft.text !== content;
+  if (draft && !dirty) {
+    setDraft(null);
+    setTargetChanged(false);
+  }
   const saveFile = async () => {
     if (!controls.saveFile.enabled || !dirty) return;
     const result = await adapter.saveFile(draft.text, draft.target);
@@ -106,7 +110,7 @@ export function SkillsInventoryDetail({
           {reason(detail.saveError)}
         </p>
       ) : null}
-      {snapshot.detailStatus === "stale" || detail.saveError ? (
+      {controls.rereadFile.reason !== "not-applicable" ? (
         <SkillsAction
           capability={controls.rereadFile}
           onClick={() => void adapter.rereadFile().then(feedback)}
@@ -165,7 +169,7 @@ export function SkillsInventoryDetail({
               <Button
                 size="sm"
                 variant="outline"
-                disabled={!draft}
+                disabled={!dirty}
                 onClick={() => {
                   setDraft(null);
                   setTargetChanged(false);
@@ -173,8 +177,8 @@ export function SkillsInventoryDetail({
               >
                 {gt("Discard")}
               </Button>
-              <fieldset id={saveReasonId} disabled={!dirty}>
-                <SkillsAction type="submit" capability={controls.saveFile}>
+              <fieldset disabled={!dirty}>
+                <SkillsAction type="submit" capability={controls.saveFile} reasonId={saveReasonId}>
                   {gt("Save skill file")}
                 </SkillsAction>
               </fieldset>

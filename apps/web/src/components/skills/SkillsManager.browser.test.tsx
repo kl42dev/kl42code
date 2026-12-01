@@ -155,6 +155,59 @@ it("keeps a file draft through stale detail and a rejected target change", async
   await expect.element(screen.getByText("The target changed. Your draft was kept.")).toBeVisible();
 });
 
+it("ignores whitespace search and captures a fresh target after reverting a file edit", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, update } = setup("inventory");
+  await using screen = await render(<SkillsManager context={fixtures.inventory.context} />);
+  await screen.getByRole("searchbox", { name: "Search skills" }).fill("   ");
+  expect.soft(screen.getByRole("textbox", { name: "Exact package ID" }).elements()).toHaveLength(0);
+  expect.soft(screen.getByText("Search teams", { exact: true }).elements()).toHaveLength(0);
+
+  const editor = screen.getByRole("textbox", { name: "Skill file" });
+  await editor.fill("# Review\nX");
+  await editor.fill("# Review\n");
+  expect
+    .soft(screen.getByRole("button", { name: "Discard", exact: true }).element())
+    .toBeDisabled();
+  expect(screen.getByText("Unsaved changes", { exact: true }).elements()).toHaveLength(0);
+  await act(() => update({ target: fixtures.draft.target }));
+  await editor.fill("# Fresh edit on new target\n");
+  await screen.getByRole("button", { name: "Save skill file" }).click();
+  expect(adapter.saveFile).toHaveBeenCalledExactlyOnceWith(
+    "# Fresh edit on new target\n",
+    fixtures.draft.target.id,
+  );
+});
+
+it("uses the published Reload capability and describes fields with the disabled reason alone", async () => {
+  using _focus = mockSkillsFocus();
+  const { replace, update } = setup("heldFilePath");
+  await using screen = await render(<SkillsManager context={fixtures.heldFilePath.context} />);
+  const reload = screen.getByRole("button", { name: "Reload skill file" });
+  expect(reload.elements()).toHaveLength(0);
+  expect
+    .soft(screen.getByRole("textbox", { name: "Skill file" }).element())
+    .toHaveAccessibleDescription("Read-only");
+  await act(() =>
+    update({
+      controls: {
+        ...fixtures.heldFilePath.controls,
+        rereadFile: fixtures.recoverableFileConflict.controls.rereadFile,
+      },
+    }),
+  );
+  expect.soft(reload.elements()).toHaveLength(1);
+
+  await act(() => replace(fixtures.lockedProjectReset));
+  expect
+    .soft(screen.getByRole("textbox", { name: "Skill pin key" }).element())
+    .toHaveAccessibleDescription("Managed by policy");
+  await act(() => replace(fixtures.suspendedLocalSelection));
+  expect(
+    screen.getByRole("textbox", { name: "Exact package ID" }).element(),
+  ).toHaveAccessibleDescription("Return to Skills to continue.");
+});
+
 it("keeps 1,000-row results bounded through scrolling and typing", async () => {
   using _focus = mockSkillsFocus();
   using warn = vi.spyOn(console, "warn");

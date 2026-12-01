@@ -164,6 +164,7 @@ export function SkillsAction({
   label,
   pressed,
   opensDetail,
+  reasonId,
 }: {
   readonly capability: SkillsCapability;
   readonly onClick?: () => void;
@@ -174,8 +175,10 @@ export function SkillsAction({
   readonly label?: string;
   readonly pressed?: boolean;
   readonly opensDetail?: true;
+  readonly reasonId?: string;
 }) {
-  const reasonId = useId();
+  const actionReasonId = useId();
+  const descriptionId = reasonId ?? actionReasonId;
   return (
     <div className="min-w-0 space-y-1">
       <Button
@@ -185,13 +188,13 @@ export function SkillsAction({
         disabled={!capability.enabled}
         aria-label={label}
         aria-pressed={pressed}
-        aria-describedby={capability.enabled ? undefined : reasonId}
+        aria-describedby={capability.enabled ? undefined : descriptionId}
         data-skills-detail-trigger={opensDetail}
         onClick={onClick}
       >
         <span className="wrap-anywhere">{children}</span>
       </Button>
-      <SkillsDisabledReason id={reasonId} capability={capability} />
+      <SkillsDisabledReason id={descriptionId} capability={capability} />
     </div>
   );
 }

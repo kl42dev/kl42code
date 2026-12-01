@@ -151,11 +151,9 @@ export function SkillsPins({ detail, adapter, snapshot }: SkillsDetailProps<"pin
             placeholder={gt("Skill pin key")}
           />
         </div>
-        <div id={reasonId}>
-          <SkillsAction type="submit" capability={edits.add}>
-            {gt("Pin skill")}
-          </SkillsAction>
-        </div>
+        <SkillsAction type="submit" capability={edits.add} reasonId={reasonId}>
+          {gt("Pin skill")}
+        </SkillsAction>
       </form>
       <div className="flex flex-wrap items-start gap-2">
         {detail.scope === "environment" ? (

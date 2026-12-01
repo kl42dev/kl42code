@@ -37,6 +37,7 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
   const gt = useGT();
   const resolve = useMessages();
   const reason = useSkillsReason();
+  const query = snapshot.query.trim();
   return (
     <section aria-label={gt("Skill sources")} className="min-w-0 space-y-3">
       <ul className="grid min-w-0 gap-2 @min-[42rem]:grid-cols-3">
@@ -117,10 +118,10 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
           );
         })}
       </ul>
-      {snapshot.tab === "library" || snapshot.localPackageFilter || snapshot.query ? (
+      {snapshot.tab === "library" || snapshot.localPackageFilter || query ? (
         <LocalFilter key={snapshot.localPackageFilter} adapter={adapter} snapshot={snapshot} />
       ) : null}
-      {snapshot.tab === "connect" || snapshot.query ? (
+      {snapshot.tab === "connect" || query ? (
         <ConnectTeamFilter adapter={adapter} snapshot={snapshot} />
       ) : null}
     </section>
@@ -160,11 +161,9 @@ function LocalFilter({ adapter, snapshot }: SkillsViewProps) {
           onChange={(event) => event.currentTarget.setCustomValidity("")}
         />
       </div>
-      <div id={reasonId}>
-        <SkillsAction type="submit" capability={capability}>
-          {gt("Filter")}
-        </SkillsAction>
-      </div>
+      <SkillsAction type="submit" capability={capability} reasonId={reasonId}>
+        {gt("Filter")}
+      </SkillsAction>
       {snapshot.localPackageFilter ? (
         <SkillsAction
           variant="ghost"
