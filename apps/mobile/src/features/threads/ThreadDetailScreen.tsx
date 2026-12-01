@@ -2108,6 +2108,10 @@ function ThreadDetailBody(
                             collapsed={userInputCollapsed}
                             onToggleCollapsed={handleToggleUserInputCollapsed}
                             onStopThread={props.onStopThread}
+                            guardedStopHandlesPress={
+                              props.cancellingWorktreeSetup !== true && stopHandlesPress
+                            }
+                            stopPending={composerStopPending}
                             cardProgress={userInputCardProgress}
                             cardCoverage={userInputCardCoverage}
                             onLayout={

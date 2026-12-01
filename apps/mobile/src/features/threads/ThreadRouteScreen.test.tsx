@@ -73,6 +73,7 @@ import {
 } from "../../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
 import { ThreadSnapshotLoader } from "../../../../../packages/client-runtime/src/state/threadSnapshotHttp.ts";
 import wireFixture from "../../../../../packages/contracts/src/__fixtures__/remoteComposerStop.json";
+import type { PendingUserInput } from "../../lib/threadActivity";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import {
   EMPTY_COMPOSER_STOP_SNAPSHOT,
@@ -124,6 +125,7 @@ const { Slot, mocks } = vi.hoisted(() => ({
     announceForAccessibilityWithOptions: vi.fn(),
     platformOs: "ios" as "ios" | "android",
     canOperateThread: true,
+    activePendingUserInput: null as PendingUserInput | null,
     interruptibleRunId: null as RunId | null,
     canResume: false,
     queueHeld: false,
@@ -295,6 +297,7 @@ vi.mock("react-native", () => ({
   Pressable: (props: {
     accessibilityRole?: string;
     accessibilityLabel?: string;
+    accessibilityHint?: string | undefined;
     disabled?: boolean;
     onPress?: () => void;
     children?: ReactNode;
@@ -303,6 +306,7 @@ vi.mock("react-native", () => ({
       type="button"
       role={props.accessibilityRole === "link" ? "link" : "button"}
       aria-label={props.accessibilityLabel}
+      aria-description={props.accessibilityHint}
       disabled={props.disabled === true}
       onClick={props.disabled === true ? undefined : props.onPress}
     >
@@ -489,6 +493,7 @@ vi.mock("../../state/edit-pending-thread-message", () => ({
 }));
 vi.mock("../../state/entities", () => ({
   useChildThreadInputs: () => [],
+  useLiveThreadLinkLabels: (markdown: string) => markdown,
   useProjects: () => [],
   useServerConfigs: () => new Map(),
   useThreadReportedModelSelection: () => null,
@@ -600,7 +605,7 @@ vi.mock("../../state/use-selected-thread-requests", () => ({
     activePendingApproval: null,
     activePendingApprovals: [],
     respondingApprovalId: null,
-    activePendingUserInput: null,
+    activePendingUserInput: mocks.activePendingUserInput,
     activePendingUserInputDrafts: {},
     activePendingUserInputAnswers: null,
     respondingUserInputId: null,
@@ -749,7 +754,17 @@ vi.mock("./GitActionProgressOverlay", () => ({ GitActionProgressOverlay: () => n
 vi.mock("./ManagedRuntimeModeNotice", () => ({ ManagedRuntimeModeNotice: () => null }));
 vi.mock("./NewTaskDraftRouteScreen", () => ({ NewTaskDraftRouteScreen: () => null }));
 vi.mock("./PendingApprovalCard", () => ({ PendingApprovalCard: () => null }));
-vi.mock("./PendingUserInputCard", () => ({ PendingUserInputCard: () => null }));
+vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
+vi.mock("../../components/ui/Button", () => ({ Button: () => null }));
+vi.mock("../../components/ui/useAndroidControlSizing", () => ({
+  useAndroidControlSizing: () => ({ scale: 1, smallIconSize: 16 }),
+}));
+vi.mock("./QuestionAttachments", () => ({ QuestionAttachments: () => null }));
+vi.mock("../files/FileMarkdownPreview", () => ({
+  useMarkdownPreviewStyles: () => ({ nativeTextStyle: {} }),
+}));
+vi.mock("../../native/SelectableMarkdownText", () => ({ SelectableMarkdownText: () => null }));
+vi.mock("../browser/useOpenLoopbackLink", () => ({ useOpenLoopbackLink: () => () => false }));
 vi.mock("./ProviderSubagentBar", () => ({ ProviderSubagentBar: () => null }));
 vi.mock("./ThreadAgentsSheet", () => ({ useThreadTurnSubagents: () => null }));
 vi.mock("./ThreadComposer", () => ({
@@ -888,6 +903,7 @@ beforeEach(() => {
   mocks.announceForAccessibilityWithOptions.mockReset();
   mocks.platformOs = "ios";
   mocks.canOperateThread = true;
+  mocks.activePendingUserInput = null;
   mocks.interruptibleRunId = null;
   mocks.canResume = false;
   mocks.queueHeld = false;
@@ -2045,6 +2061,132 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
         legacyReplies[1]!.resolve(Exit.succeed({ sequence: 2 }));
       });
     }
+  });
+
+  it("disables both question card Stop pills with pending hint while an ordinary follow-up is pending and keeps legacy question Stop unchanged", async () => {
+    let work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
+    let notifyFacts: (() => void) | undefined;
+    const socket = { generation: 1 };
+    let seq = 0;
+    const legacyReply = Promise.withResolvers<Exit.Exit<{ readonly sequence: number }, never>>();
+    const legacyCalls: Array<RunId | undefined> = [];
+    const guardedCalls: CommandId[] = [];
+    const readers: Array<{ readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean }> = [];
+    const store = createComposerStopStore(
+      mocks.selectedThreadRef,
+      { client: "mobile", access: "direct" },
+      {
+        read: () => ({
+          work,
+          connection: socket,
+          guarded: true,
+          canOperate: true,
+          threadStop: true,
+        }),
+        subscribe: (listener) => {
+          notifyFacts = listener;
+          return () => {
+            notifyFacts = undefined;
+          };
+        },
+        now: () => 0,
+        after: () => () => {},
+        commandId: async () => CommandId.make(`cmd-question-${++seq}`),
+        legacy: (runId) => {
+          legacyCalls.push(runId);
+          return legacyReply.promise;
+        },
+        guarded: async (_connection, id) => {
+          guardedCalls.push(id);
+          return "accepted";
+        },
+        feedback: (_connection, _id, receive, signal) => {
+          const deferred = Promise.withResolvers<void>();
+          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
+          readers.push({
+            emit: (frame) => {
+              const done = receive(frame);
+              if (done) deferred.resolve();
+              return done;
+            },
+          });
+          return deferred.promise;
+        },
+      },
+    );
+    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
+    renderRoute();
+
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+    });
+    act(() => {
+      readers[0]!.emit(
+        decodeFeedbackFrame({
+          ...wireFixture.local_work,
+          commandId: CommandId.make("cmd-question-1"),
+          threadId: mocks.selectedThreadRef.threadId,
+        }),
+      );
+    });
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+    });
+    expect(legacyCalls).toHaveLength(1);
+
+    try {
+      act(() => {
+        work = { remoteOnly: false, hasWork: true, runId: RunId.make("run-question") };
+        notifyFacts?.();
+        mocks.activePendingUserInput = {
+          requestId: "req-question-stop",
+          responseCapability: "resumable",
+          questions: [
+            {
+              id: "q-1",
+              header: "Confirmation",
+              question: "Proceed?",
+              options: [],
+              allowCustomAnswer: false,
+            },
+          ],
+        } as unknown as PendingUserInput;
+      });
+      renderRoute();
+
+      expect(store.getSnapshot()).toMatchObject({ handlesPress: true, phase: "pending" });
+      const questionStops = [
+        ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Stop"]'),
+      ];
+      expect(questionStops).toHaveLength(2);
+      expect(questionStops.map((button) => button.disabled)).toEqual([true, true]);
+      expect(questionStops.map((button) => button.getAttribute("aria-description"))).toEqual([
+        "Stopping...",
+        "Stopping...",
+      ]);
+      expect(legacyCalls).toHaveLength(1);
+      expect(guardedCalls).toHaveLength(1);
+    } finally {
+      await act(async () => {
+        legacyReply.resolve(Exit.succeed({ sequence: 1 }));
+      });
+    }
+
+    // Once the follow-up settles and handlesPress is false, both question Stop pills follow legacy !canOperateThread with no hint.
+    expect(store.getSnapshot().handlesPress).toBe(false);
+    const legacyStops = [
+      ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Stop"]'),
+    ];
+    expect(legacyStops).toHaveLength(2);
+    expect(legacyStops.map((button) => button.disabled)).toEqual([false, false]);
+    expect(legacyStops.map((button) => button.getAttribute("aria-description"))).toEqual([
+      null,
+      null,
+    ]);
   });
 });
 
