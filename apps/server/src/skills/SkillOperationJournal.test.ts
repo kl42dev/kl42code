@@ -2207,3 +2207,45 @@ it.effect(
       }
     }).pipe(Effect.provide(setup)),
 );
+
+it.effect(
+  "listHistory reads committed rows without taking a writer transaction when readerWorker is unavailable",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath, use: open } = yield* fixture(false, "FULL", false);
+      const lockDb = new NodeSqlite.DatabaseSync(dbPath);
+      let locked = false;
+      try {
+        yield* open(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const journal = yield* SkillOperationJournal;
+            const finishDetails: Journal.SkillFinishDetails = {
+              version: 1,
+              reason: "done",
+              targets: [{ ordinal: 0, status: "applied" }],
+            };
+            const { operation } = yield* journal.reserve({
+              ...input("history-read", "/history/read"),
+              steps: [{ preimage: "before", postimage: "after", undo: null }],
+            });
+            yield* journal.markStepDone(operation.opId, 0);
+            yield* journal.finish(operation.opId, "applied", finishDetails);
+
+            yield* sql`PRAGMA busy_timeout = 0`;
+            lockDb.exec("BEGIN IMMEDIATE;");
+            locked = true;
+
+            const history = yield* journal.listHistory({ includePaths: false });
+            assert.lengthOf(history, 1);
+            assert.equal(history[0]?.opId, operation.opId);
+            assert.equal(history[0]?.targetIdentity, null);
+            assert.deepEqual(history[0]?.finishDetails, finishDetails);
+          }),
+        );
+      } finally {
+        if (locked) lockDb.exec("ROLLBACK;");
+        lockDb.close();
+      }
+    }).pipe(Effect.provide(setup)),
+);

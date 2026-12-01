@@ -1015,7 +1015,7 @@ const make = Effect.gen(function* () {
     includePaths,
   }: HistoryOptions) {
     const now = yield* Clock.currentTimeMillis;
-    const rows = yield* snapshot(sql<OperationHistoryRow>`
+    const rows = yield* NodeSqlite.readOnly(sql<OperationHistoryRow>`
       SELECT ${historyColumns}, ${includePaths ? sql`target_identity` : sql`NULL`} AS targetIdentity
       FROM skill_operations WHERE ${activeStatus} OR finished_at > ${now - historyAgeMs}
       ORDER BY COALESCE(finished_at, created_at) DESC, op_id DESC
