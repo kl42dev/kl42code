@@ -10,6 +10,7 @@ import type {
   SkillsRowRef,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { msg, useGT, useMessages } from "gt-react";
+import { useRef } from "react";
 
 import { Badge } from "../ui/badge";
 import { SkillsAction, useSkillsFeedback } from "./SkillsFeedback";
@@ -120,6 +121,20 @@ export function SkillsRows({ adapter, snapshot }: SkillsViewProps) {
   const gt = useGT();
   const resolve = useMessages();
   const { emptyReason, rows } = snapshot;
+  const previousRow = useRef<string | undefined>(undefined);
+  const restoreFocus = (list: HTMLElement | null) => {
+    if (!list) return;
+    const id = previousRow.current;
+    queueMicrotask(() => {
+      if (!id || !list.isConnected || document.activeElement !== document.body) return;
+      const row = list.querySelector(`[data-row-id="${CSS.escape(id)}"]`);
+      (row?.querySelector<HTMLElement>("[data-skills-detail-trigger]:enabled") ?? list).focus();
+    });
+    return () => {
+      const row = list.querySelector<HTMLElement>("[data-row-id]:focus-within");
+      previousRow.current = row?.dataset.rowId;
+    };
+  };
   if (emptyReason) {
     return (
       <p role="status" className="py-3 text-sm text-muted-foreground">
@@ -127,12 +142,12 @@ export function SkillsRows({ adapter, snapshot }: SkillsViewProps) {
       </p>
     );
   }
-  const label = gt("Skill results");
+  const listProps = { role: "list", "aria-label": gt("Skill results"), tabIndex: -1 };
   if (rows.length <= maxUnvirtualizedRows) {
     return (
       <div
-        role="list"
-        aria-label={label}
+        {...listProps}
+        ref={restoreFocus}
         className="min-w-0 max-h-[min(60vh,32rem)] overflow-x-hidden overflow-y-auto overscroll-y-contain"
       >
         {rows.map((row) => (
@@ -149,8 +164,8 @@ export function SkillsRows({ adapter, snapshot }: SkillsViewProps) {
       estimatedItemSize={72}
       drawDistance={50}
       recycleItems={false}
-      role="list"
-      aria-label={label}
+      {...listProps}
+      ref={(list) => restoreFocus(list?.getScrollableNode() ?? null)}
       className="h-[min(60vh,32rem)] min-h-0 min-w-0 overflow-x-hidden overscroll-y-contain"
     />
   );
@@ -168,7 +183,11 @@ function SkillsRow({
   const chipLabel = useSkillChipLabel();
   const spaceLabel = useSkillSpaceLabel();
   return (
-    <div role="listitem" className="min-w-0 space-y-1.5 border-b border-border p-2.5">
+    <div
+      role="listitem"
+      data-row-id={row.id}
+      className="min-w-0 space-y-1.5 border-b border-border p-2.5"
+    >
       <div className="flex flex-wrap items-start gap-2">
         <SkillsAction
           capability={row.open}

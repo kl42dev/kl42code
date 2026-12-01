@@ -373,6 +373,37 @@ it("sizes two results to their rows and keeps 1,000 rows bounded", async () => {
   expect(messages.map(String).filter((message) => layoutWarnings.test(message))).toEqual([]);
 });
 
+it("keeps keyboard focus across the short and virtualized results lists", async () => {
+  using _focus = mockSkillsFocus();
+  const { update } = setup("local");
+  const row = fixtures.local.rows[0]!;
+  const rows = Array.from({ length: 11 }, (_, i) => ({
+    ...row,
+    id: JSON.stringify(["local", i]),
+    name: `Skill ${i}`,
+  }));
+  update({ rows: rows.slice(0, 10), detail: null });
+  await using screen = await render(<SkillsManager context={fixtures.local.context} />);
+  const list = screen.getByRole("list", { name: "Skill results" });
+  const opener = list.getByRole("button", { name: "Skill 0", exact: true });
+
+  for (const count of [11, 10]) {
+    (opener.element() as HTMLElement).focus();
+    await act(() => update({ rows: rows.slice(0, count) }));
+    await expect.element(opener).toBeVisible();
+    expect.soft(opener.element()).toHaveFocus();
+  }
+
+  const search = screen.getByRole("searchbox", { name: "Search skills" });
+  (search.element() as HTMLElement).focus();
+  await act(() => update({ rows }));
+  expect(search.element()).toHaveFocus();
+
+  (opener.element() as HTMLElement).focus();
+  await act(() => update({ rows: rows.slice(1) }));
+  expect.soft(list.element()).toHaveFocus();
+});
+
 it("keeps the file receipt after details close and the target changes", async () => {
   using _focus = mockSkillsFocus();
   const { adapter, update } = setup("savedFileReceipt");
