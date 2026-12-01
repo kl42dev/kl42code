@@ -21,8 +21,12 @@ vi.mock(import("@t3tools/client-runtime/state/skillsManager"), async (original) 
   createSkillsManager: create,
 }));
 vi.mock(import("../settings/LibrarySettings"), () => ({
-  LibrarySettings: ({ scope, enabled } = {}) => (
-    <div data-testid="connect-tools-widget" data-scope={scope} data-enabled={enabled} />
+  LibrarySettings: (props) => (
+    <div
+      data-testid="connect-tools-widget"
+      data-scope={props?.scope}
+      data-enabled={props?.enabled}
+    />
   ),
 }));
 vi.mock(import("../settings/ProjectLibrary"), () => ({
@@ -273,7 +277,7 @@ it("offers Retry teams only from the directory retry capability", async () => {
   expect(retry.element()).toHaveAccessibleDescription("Return to Skills to continue.");
 });
 
-it("keeps 1,000-row results bounded through scrolling and typing", async () => {
+it("sizes two results to their rows and keeps 1,000 rows bounded", async () => {
   using _focus = mockSkillsFocus();
   using warn = vi.spyOn(console, "warn");
   using error = vi.spyOn(console, "error");
@@ -292,16 +296,35 @@ it("keeps 1,000-row results bounded through scrolling and typing", async () => {
     name: `Skill ${i} ${"long".repeat(75)}`,
     description: "An ordinary description that wraps at word boundaries.",
   }));
+  const shortRows = rows
+    .slice(0, 2)
+    .map((item, index) => ({ ...item, name: `Short skill ${index}` }));
+  update({ rows: shortRows });
   const container = document.createElement("div");
   container.style.width = "420px";
   await using screen = await render(<SkillsManager context={fixtures.publish.context} />, {
     container,
   });
-  await act(() => update({ rows }));
   const list = screen.getByRole("list", { name: "Skill results" });
+  await expect
+    .element(list.getByRole("button", { name: "Short skill 1", exact: true }))
+    .toBeVisible();
+  const shortHeight = list.element().getBoundingClientRect().height;
+  const items = list.getByRole("listitem").elements();
+  expect(items).toHaveLength(2);
+  expect(shortHeight).toBeGreaterThan(0);
+  expect(shortHeight).toBeCloseTo(
+    items.reduce((height, item) => height + item.getBoundingClientRect().height, 0),
+    1,
+  );
+
+  await act(() => update({ rows }));
   await expect.element(list.getByRole("button", { name: /^Skill 0 / })).toBeVisible();
   expect(list.getByRole("listitem").elements().length).toBeLessThan(80);
   const viewport = list.element();
+  const rootFontSize = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+  const cap = Math.min(window.innerHeight * 0.6, rootFontSize * 32);
+  expect(viewport.getBoundingClientRect().height).toBeCloseTo(cap, 0);
   await act(() => {
     viewport.scrollTop = viewport.scrollHeight;
   });

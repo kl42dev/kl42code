@@ -113,24 +113,44 @@ export function SkillsPinButton({
 }
 
 const rowKey = (row: SkillsManagerRow) => row.id;
+// Eleven rows at the minimum of 3rem already exceed the 32rem viewport cap.
+const maxUnvirtualizedRows = 10;
 
 export function SkillsRows({ adapter, snapshot }: SkillsViewProps) {
   const gt = useGT();
   const resolve = useMessages();
-  return snapshot.emptyReason ? (
-    <p role="status" className="py-3 text-sm text-muted-foreground">
-      {resolve(emptyLabels[snapshot.emptyReason])}
-    </p>
-  ) : (
+  const { emptyReason, rows } = snapshot;
+  if (emptyReason) {
+    return (
+      <p role="status" className="py-3 text-sm text-muted-foreground">
+        {resolve(emptyLabels[emptyReason])}
+      </p>
+    );
+  }
+  const label = gt("Skill results");
+  if (rows.length <= maxUnvirtualizedRows) {
+    return (
+      <div
+        role="list"
+        aria-label={label}
+        className="min-w-0 max-h-[min(60vh,32rem)] overflow-x-hidden overflow-y-auto overscroll-y-contain"
+      >
+        {rows.map((row) => (
+          <SkillsRow key={row.id} row={row} adapter={adapter} />
+        ))}
+      </div>
+    );
+  }
+  return (
     <LegendList
-      data={snapshot.rows}
+      data={rows}
       keyExtractor={rowKey}
       renderItem={({ item }) => <SkillsRow row={item} adapter={adapter} />}
       estimatedItemSize={72}
       drawDistance={50}
       recycleItems={false}
       role="list"
-      aria-label={gt("Skill results")}
+      aria-label={label}
       className="h-[min(60vh,32rem)] min-h-0 min-w-0 overflow-x-hidden overscroll-y-contain"
     />
   );
