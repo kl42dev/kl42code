@@ -86,6 +86,7 @@ export function createSkillsSources(
     if (reason === "no-public-config") return reason;
     if (!observation || !shared) return "checking";
     if (reason) return reason;
+    if (!shared.account?.origin) return "checking";
     const s = space(scope);
     if (scope === "private") return s?.status === "denied" ? "denied" : null;
     if (shared.teamsStatus === "loading") return "checking";

@@ -13,6 +13,7 @@ import type { LibraryPortableRevision } from "@t3tools/contracts/libraryPortable
 import type { LibraryInspectionView } from "@t3tools/contracts/libraryRpc";
 import { RelayApi } from "@t3tools/contracts/relay";
 import {
+  WS_CONNECT_AUTH_PATHS,
   WS_CONNECT_TEAM_PATHS,
   WsConnectListMyTeamsResponse,
   type WsConnectMyTeam,
@@ -34,6 +35,7 @@ import relayFixture from "../../../contracts/src/__fixtures__/skillsS1Relay.json
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import { createManagedRelaySession, managedRelaySessionAtom } from "../relay/managedRelayState.ts";
+import { createWsConnectAddressController } from "../relay/wsConnectAddress.ts";
 import {
   createWsConnectSessionController,
   wsConnectOriginAtom,
@@ -44,6 +46,7 @@ import {
   createConnectSkillsWorkflow,
   registrySpaceLockedAtom,
   type ConnectRegistrySessionContext,
+  type ConnectSkillsStore,
 } from "./connectRegistry.ts";
 import { createLibraryCommands } from "./library.ts";
 import type { AtomCommand, AtomCommandResult } from "./runtime.ts";
@@ -346,6 +349,225 @@ describe("createConnectSkillsWorkflow", () => {
     });
   };
 
+  const mountSkills = Effect.fnUntraced(function* (
+    registry: AtomRegistry.AtomRegistry,
+    store: ConnectSkillsStore,
+    connectScope?: ConnectRegistryScope,
+    hasCloudPublicConfig = true,
+  ) {
+    const adapter = createSkillsShellAdapter({
+      registry,
+      hasCloudPublicConfig,
+      context: {
+        environmentId: source,
+        savedThreadId: null,
+        draftProjectId: null,
+        isScratch: false,
+        requestedTab: "connect",
+        ...(connectScope && { connectScope }),
+      },
+      held: () => Atom.make({ projects: [] }),
+      environment: () => Atom.make({ authorization: null, config: null }),
+      commands: {} as Parameters<typeof createSkillsShellAdapter>[0]["commands"],
+      connect: () => store,
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => adapter.dispose()));
+    adapter.setVisible(true);
+    return adapter;
+  });
+
+  it.effect.each([teamAScope, "team", "private"] as const)(
+    "opens a hosted named launch for %s once after the probe fills the account origin",
+    (scope) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const probeStarted = Promise.withResolvers<void>();
+          const probeReply = Promise.withResolvers<Response>();
+          const { registry, makeSkillsWorkflow, signIn, requests } = yield* harness({
+            ...readyRoutes,
+            "GET /v1/registry": () => {
+              probeStarted.resolve();
+              return probeReply.promise;
+            },
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [teamA] }),
+          });
+          const store = makeSkillsWorkflow();
+          const adapter = yield* mountSkills(registry, store, scope);
+          const snapshot = adapter.getSnapshot;
+          expect(snapshot().connectToolsLaunch).toMatchObject({
+            kind: "pending",
+            reason: "signed-out",
+          });
+          const targets: Array<ReturnType<typeof snapshot>["toolsTarget"]> = [];
+          const stop = adapter.subscribe(() => targets.push(snapshot().toolsTarget));
+          yield* Effect.addFinalizer(() => Effect.sync(stop));
+          signIn("account-1");
+          yield* Effect.promise(() => probeStarted.promise);
+          const before = store.getSnapshot().account!;
+          expect(before.origin).toBe("");
+          expect(snapshot()).toMatchObject({
+            detail: null,
+            connectToolsLaunch: { kind: "pending", scope, reason: "checking" },
+          });
+          expect(targets.filter(Boolean)).toEqual([]);
+
+          probeReply.resolve(
+            json(200, {
+              ...capabilities,
+              ...(scope !== "private" && { teamLibrary: true }),
+              ...(scope === teamAScope && { teamScopes: true }),
+            }),
+          );
+          const published = yield* Effect.promise(() =>
+            waitForSpace(store, ({ spaces }) =>
+              spaces.some(({ ref }) => ref.scope === scope && ref.origin !== ""),
+            ),
+          );
+          expect(published.account).toEqual({ ...before, origin: "https://relay.test" });
+          expect(published.account).not.toBe(before);
+          const ref = published.spaces.find(({ ref }) => ref.scope === scope)!.ref;
+          expect(snapshot()).toMatchObject({
+            connectToolsLaunch: null,
+            detail: { kind: "package", target: { kind: "connect", scope, source: ref } },
+          });
+          const openedTarget = snapshot().toolsTarget;
+          yield* Effect.promise(() =>
+            waitForSpace(store, ({ spaces }) =>
+              spaces.some((space) => space.ref === ref && space.status === "ready"),
+            ),
+          );
+          expect(snapshot().toolsTarget).toBe(openedTarget);
+          const opening = targets.findIndex((target) => target !== null);
+          expect(opening).toBeGreaterThanOrEqual(0);
+          expect(targets.slice(opening).every((target) => target === openedTarget)).toBe(true);
+          expect(requests.filter(({ route }) => route === "GET /v1/registry")).toHaveLength(1);
+        }),
+      ),
+  );
+
+  it.effect("opens the named Team after a suspended directory load restarts from idle", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const teamsRoute = `GET ${WS_CONNECT_TEAM_PATHS.teams}`;
+        const firstReply = Promise.withResolvers<Response>();
+        let teamsReads = 0;
+        const { registry, makeSkillsWorkflow, signIn, requests } = yield* harness({
+          ...readyRoutes,
+          "GET /v1/registry": () => json(200, { ...capabilities, teamScopes: true }),
+          [teamsRoute]: () =>
+            ++teamsReads === 1 ? firstReply.promise : json(200, { teams: [teamA] }),
+        });
+        signIn("account-1");
+        const store = makeSkillsWorkflow();
+        const adapter = yield* mountSkills(registry, store);
+        yield* Effect.promise(() =>
+          waitForSpace(
+            store,
+            ({ teamsStatus, spaces }) =>
+              teamsStatus === "loading" &&
+              spaces.some(({ ref, status }) => ref.scope === "private" && status === "ready"),
+          ),
+        );
+        adapter.openConnectTools(teamAScope);
+        expect(adapter.getSnapshot().connectToolsLaunch).toMatchObject({
+          kind: "pending",
+          reason: "checking",
+        });
+
+        adapter.setSuspended(true);
+        firstReply.resolve(json(200, { teams: [teamA] }));
+        yield* Effect.promise(() =>
+          waitForSpace(store, ({ teamsStatus }) => teamsStatus === "idle"),
+        );
+        expect(store.getSnapshot().spaces.find(({ ref }) => ref.scope === "private")?.status).toBe(
+          "ready",
+        );
+
+        adapter.setSuspended(false);
+        const ready = yield* Effect.promise(() =>
+          waitForSpace(store, ({ teamsStatus }) => teamsStatus === "ready"),
+        );
+        const ref = ready.spaces.find(({ ref }) => ref.scope === teamAScope)!.ref;
+        expect(adapter.getSnapshot()).toMatchObject({
+          connectToolsLaunch: null,
+          detail: { kind: "package", target: { scope: teamAScope, source: ref } },
+        });
+        yield* Effect.promise(() =>
+          waitForSpace(store, ({ spaces }) =>
+            spaces.some((space) => space.ref === ref && space.status === "ready"),
+          ),
+        );
+        expect(adapter.getSnapshot().toolsTarget).toMatchObject({ scope: teamAScope, source: ref });
+        expect(requests.filter(({ route }) => route === teamsRoute)).toHaveLength(2);
+      }),
+    ),
+  );
+
+  it.effect("opens a WS Connect named launch after the address and saved session arrive", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { registry, makeSkillsWorkflow, requests } = yield* harness(
+          {
+            ...readyRoutes,
+            "GET /v1/registry": () => json(200, { ...capabilities, teamScopes: true }),
+          },
+          true,
+        );
+        const addressReply = Promise.withResolvers<{ override: null; runtimeDefault: null }>();
+        const accountId = "de77443d-b1c9-49a7-80cd-60a18e01c351";
+        const session = createWsConnectSessionController({
+          registry,
+          fetch: async (input) => {
+            switch (new URL(String(input)).pathname) {
+              case WS_CONNECT_AUTH_PATHS.session:
+                return json(200, {
+                  account: { userId: accountId, username: "rowan", role: "member" },
+                  expiresAt: "2099-01-01T00:00:00.000Z",
+                });
+              case WS_CONNECT_TEAM_PATHS.teams:
+                return json(200, { teams: [teamA] });
+              default:
+                return new Response(null, { status: 404 });
+            }
+          },
+          storage: {
+            load: async () => ({ status: "ready", token: "T".repeat(43) }),
+            save: async () => "saved",
+            clear: async () => "saved",
+          },
+        });
+        yield* Effect.addFinalizer(() => Effect.promise(() => session.setOrigin(null)));
+        const address = createWsConnectAddressController({
+          registry,
+          session,
+          buildDefault: "https://relay.test",
+          storage: { load: () => addressReply.promise, save: async () => {} },
+        });
+        const startup = address.load().then(session.refreshSession);
+        const store = makeSkillsWorkflow();
+        const adapter = yield* mountSkills(registry, store, teamAScope, false);
+        expect(adapter.getSnapshot()).toMatchObject({
+          detail: null,
+          connectToolsLaunch: { kind: "rejected", reason: "no-public-config" },
+        });
+        expect(requests).toEqual([]);
+
+        addressReply.resolve({ override: null, runtimeDefault: null });
+        yield* Effect.promise(() => startup);
+        expect(registry.get(wsConnectOriginAtom)).toBe("https://relay.test");
+        const ready = yield* Effect.promise(() =>
+          waitForSpace(store, ({ teamsStatus }) => teamsStatus === "ready"),
+        );
+        const ref = ready.spaces.find(({ ref }) => ref.scope === teamAScope)!.ref;
+        expect(ref.accountId).toBe(accountId);
+        expect(adapter.getSnapshot()).toMatchObject({
+          connectToolsLaunch: null,
+          detail: { kind: "package", target: { scope: teamAScope, source: ref } },
+        });
+      }),
+    ),
+  );
+
   it.effect(
     "drops a shipped Settings pull review after the production relay reports that its revision vanished",
     () =>
@@ -588,23 +810,7 @@ describe("createConnectSkillsWorkflow", () => {
           });
         signIn("account-1");
         const store = makeSkillsWorkflow();
-        const adapter = createSkillsShellAdapter({
-          registry,
-          hasCloudPublicConfig: true,
-          context: {
-            environmentId: source,
-            savedThreadId: null,
-            draftProjectId: null,
-            isScratch: false,
-            requestedTab: "connect",
-          },
-          held: () => Atom.make({ projects: [] }),
-          environment: () => Atom.make({ authorization: null, config: null }),
-          commands: {} as Parameters<typeof createSkillsShellAdapter>[0]["commands"],
-          connect: () => store,
-        });
-        yield* Effect.addFinalizer(() => Effect.sync(() => adapter.dispose()));
-        adapter.setVisible(true);
+        const adapter = yield* mountSkills(registry, store);
         yield* Effect.promise(() =>
           waitForSpace(store, (snapshot) => snapshot.spaces[0]?.status === "ready"),
         );
