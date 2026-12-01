@@ -36,7 +36,7 @@ export function createSkillsToolsLaunch({
     view: {
       kind: "pending",
       scope,
-      reason: "connect-loading",
+      reason: "signed-out",
       spaceLabel: connectSpaceLabel(scope),
     },
   });
@@ -63,25 +63,22 @@ export function createSkillsToolsLaunch({
       return;
     }
 
-    if (intent.view.kind === "rejected") return;
-    const { scope } = intent.view;
     const observed = sources.connectAccount();
-    const account = observed === undefined ? intent.account : observed;
-    const reason =
-      intent.account && intent.account !== account
-        ? account
-          ? "stale"
-          : "signed-out"
-        : sources.connectLaunchReason(scope);
+    if (observed === undefined && connectReason() !== "no-public-config") return;
+    if (intent.account && intent.account !== observed) {
+      intent = null;
+      return;
+    }
+    if (intent.view.kind === "rejected") return;
+
+    const { scope } = intent.view;
+    const reason = sources.connectLaunchReason(scope);
+    const account = observed ?? null;
     const spaceLabel = reuseUnchanged(
       intent.view.spaceLabel,
-      observed === undefined && reason === "connect-loading"
-        ? intent.view.spaceLabel
-        : observed && (!intent.account || intent.account === observed)
-          ? sources.spaceLabel(scope)
-          : connectSpaceLabel(scope),
+      account ? sources.spaceLabel(scope) : connectSpaceLabel(scope),
     );
-    if (reason === "connect-loading" || reason === "unavailable") {
+    if (reason === "signed-out" || reason === "checking" || reason === "unavailable") {
       if (
         intent.view.reason !== reason ||
         intent.account !== account ||
@@ -91,9 +88,17 @@ export function createSkillsToolsLaunch({
     } else if (reason) {
       intent = { account, view: { kind: "rejected", scope, reason, spaceLabel } };
     } else {
+      intent = null;
       open({ ...accountTools, scope, source: sources.space(scope)?.ref ?? null });
       sources.setTeamScope(scope, true);
     }
+  }
+
+  function snapshot() {
+    if (!intent || intent === "default") return null;
+    // Resume can publish before the live Connect observer has attached.
+    if (intent.account && read().visible && sources.connectAccount() === undefined) return null;
+    return intent.view;
   }
 
   return {
@@ -108,7 +113,7 @@ export function createSkillsToolsLaunch({
     reset(openDefault = false, scope?: ConnectRegistryScope) {
       intent = seed(openDefault, scope);
     },
-    present: () => intent !== null && intent !== "default",
-    snapshot: () => (intent && intent !== "default" ? intent.view : null),
+    present: () => snapshot() !== null,
+    snapshot,
   };
 }

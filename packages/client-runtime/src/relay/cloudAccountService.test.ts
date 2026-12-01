@@ -197,53 +197,51 @@ describe("createCloudAccountService", () => {
     expect(log).toEqual(["prepare:a", "signOutTransition", "deactivate", "cleanUp:a:false"]);
   });
 
-  it.each([false, true])(
-    "retries a rejected activation after prior sign-out: %s",
-    async (signedOut) => {
-      const log: string[] = [];
-      const failed = Promise.withResolvers<void>();
-      const activated = Promise.withResolvers<void>();
-      let attempts = 0;
-      const service = createCloudAccountService<CloudAccountSource>({
-        deactivate: () => log.push("deactivate"),
-        settleWithoutSession: () => log.push("settleWithoutSession"),
-        detach: () => log.push("detach"),
-        cleanUp: async ({ accountId, wasActive }) => {
-          log.push(`cleanUp:${accountId}:${wasActive}`);
-        },
-        prepare: async ({ accountId }) => {
-          attempts += 1;
-          log.push(`prepare:${accountId}`);
-          if (attempts === 1) {
-            // Queued before the rejection, so the service's catch runs before
-            // the test's `await failed.promise` continuation.
-            queueMicrotask(failed.resolve);
-            throw new Error("restore failed");
-          }
-        },
-        activate: ({ accountId, isAccountTransition }) => {
-          log.push(`activate:${accountId}:${isAccountTransition}`);
-          activated.resolve();
-        },
-      });
-      const { source, emit } = makeSource();
-      service.attach(source);
-      if (signedOut) emit(null);
-      emit({ id: "a" });
-      await failed.promise;
-      expect(service.getState()).toMatchObject({ _tag: "Failed", accountId: "a" });
-      const beforeRetry = signedOut
-        ? ["deactivate", "cleanUp:null:false", "prepare:a"]
-        : ["prepare:a", "settleWithoutSession"];
-      expect(log).toEqual(beforeRetry);
+  it("retries a rejected activation on the next emission for the same account", async () => {
+    const log: string[] = [];
+    const failed = Promise.withResolvers<void>();
+    const activated = Promise.withResolvers<void>();
+    let attempts = 0;
+    const service = createCloudAccountService<CloudAccountSource>({
+      deactivate: () => log.push("deactivate"),
+      detach: () => log.push("detach"),
+      cleanUp: async ({ accountId, wasActive }) => {
+        log.push(`cleanUp:${accountId}:${wasActive}`);
+      },
+      prepare: async ({ accountId }) => {
+        attempts += 1;
+        log.push(`prepare:${accountId}`);
+        if (attempts === 1) {
+          // Queued before the rejection, so the service's catch runs before
+          // the test's `await failed.promise` continuation.
+          queueMicrotask(failed.resolve);
+          throw new Error("restore failed");
+        }
+      },
+      activate: ({ accountId, isAccountTransition }) => {
+        log.push(`activate:${accountId}:${isAccountTransition}`);
+        activated.resolve();
+      },
+    });
+    const { source, emit } = makeSource();
+    service.attach(source);
+    emit(null);
+    emit({ id: "a" });
+    await failed.promise;
+    expect(service.getState()).toMatchObject({ _tag: "Failed", accountId: "a" });
 
-      emit({ id: "a" });
-      await activated.promise;
+    emit({ id: "a" });
+    await activated.promise;
 
-      expect(service.getState()).toEqual({ _tag: "Active", accountId: "a" });
-      expect(log).toEqual([...beforeRetry, "prepare:a", `activate:a:${signedOut}`]);
-    },
-  );
+    expect(service.getState()).toEqual({ _tag: "Active", accountId: "a" });
+    expect(log).toEqual([
+      "deactivate",
+      "cleanUp:null:false",
+      "prepare:a",
+      "prepare:a",
+      "activate:a:true",
+    ]);
+  });
 
   it("detaches from a replaced Clerk instance", () => {
     const { service, log } = makeService();

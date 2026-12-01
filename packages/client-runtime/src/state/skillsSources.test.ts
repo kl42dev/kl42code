@@ -39,6 +39,66 @@ const inventoryPage = (snapshotId: string): SkillInventoryPage => ({
 });
 
 describe("Skills source generation guards", () => {
+  it("labels a held Connect review only from its exact scope ref", () => {
+    const account = { origin: "https://relay.invalid", accountId: "first-account", epoch: 1 };
+    const scope = "team:00000000-0000-4000-8000-000000000001" as const;
+    const heldRef = { ...account, scope, generation: 1 };
+    const first: ConnectSkillsSpace = {
+      ref: heldRef,
+      displayName: "First Account Team",
+      role: "owner",
+      mode: "skills",
+      status: "ready",
+      stale: false,
+      lastVerifiedAt: 1,
+      error: null,
+      first: null,
+    };
+    let snapshot: ConnectSkillsSnapshot = {
+      account,
+      teamsStatus: "ready",
+      evictionGeneration: 0,
+      spaces: [first],
+    };
+    let notify = () => {};
+    const store = {
+      getSnapshot: () => snapshot,
+      subscribe: (listener: () => void) => {
+        notify = listener;
+        return () => {};
+      },
+      observeSkillSummaries: () => ({ dispose() {}, setDemand() {} }),
+    } as unknown as ConnectSkillsStore;
+    const view: SkillsView = { context, launch, tab: "connect", query: "", visible: true };
+    const sources = createSkillsSources(
+      () => view,
+      {} as SkillsAuthority,
+      () => {},
+      () => {},
+    );
+    sources.open(store);
+    expect(sources.spaceLabel(scope, heldRef)).toEqual({
+      kind: "team",
+      displayName: first.displayName,
+    });
+
+    const replacement = { ...account, accountId: "second-account", epoch: 2 };
+    const ref = { ...heldRef, ...replacement };
+    snapshot = {
+      ...snapshot,
+      account: replacement,
+      evictionGeneration: 1,
+      spaces: [{ ...first, ref, displayName: "Second Account Team" }],
+    };
+    notify();
+    expect(sources.spaceLabel(scope, ref)).toEqual({
+      kind: "team",
+      displayName: "Second Account Team",
+    });
+    expect(sources.spaceLabel(scope, heldRef)).toEqual({ kind: "unresolved-team" });
+    sources.close();
+  });
+
   it("does not notify or schedule a request when a detached inventory read settles", async () => {
     const late = Promise.withResolvers<SkillInventoryPage>();
     const fresh = Promise.withResolvers<SkillInventoryPage>();

@@ -106,14 +106,6 @@ export const wsConnectAccountAtom = Atom.make(emptyState).pipe(
   Atom.withLabel("ws-connect:account"),
 );
 
-const wsConnectRestorePendingAtom = Atom.make(false).pipe(Atom.keepAlive);
-export const wsConnectSessionLoadingAtom = Atom.make((get) => {
-  const { pending } = get(wsConnectAccountAtom);
-  return (
-    get(wsConnectRestorePendingAtom) || pending === "signIn" || pending === "completeActivation"
-  );
-});
-
 export const wsConnectInstallationAdminAtom = Atom.map(
   wsConnectAccountAtom,
   ({ account, installationAdminRefused }) => account?.role === "admin" && !installationAdminRefused,
@@ -198,7 +190,6 @@ export function createWsConnectSessionController({
   let expiry: Fiber.Fiber<void> | undefined;
   let cancelRetryWait: (() => void) | undefined;
   let canRestore = false;
-  let startupRestore: Promise<void> | undefined;
   let storageQueue = Promise.resolve();
   let savedSession: {
     readonly revision: number;
@@ -214,11 +205,6 @@ export function createWsConnectSessionController({
     | undefined;
 
   const state = () => registry.get(wsConnectAccountAtom);
-  const restorePending = (pending: boolean) => registry.set(wsConnectRestorePendingAtom, pending);
-  const cancelRestore = () => {
-    startupRestore = undefined;
-    restorePending(false);
-  };
   const capabilities = () => registry.get(wsConnectSettingsCapabilitiesAtom);
   const usesInvitations = () => capabilities().value?.accountAdminV2 === true;
 
@@ -292,7 +278,6 @@ export function createWsConnectSessionController({
     relayStore.reset(false);
     lastTeamAccessNotice = null;
     registry.set(wsConnectAccountAtom, { ...emptyState, ...next });
-    cancelRestore();
     if (!storage) return Promise.resolve();
     return enqueueStorage(async () => {
       // Rotation can leave the prior token on disk if secure storage is temporarily locked.
@@ -329,24 +314,16 @@ export function createWsConnectSessionController({
     if (previous && token !== undefined) {
       void previous.client.logout(token).catch(() => undefined);
     }
-    const first = !initialized;
-    if (first) canRestore = next !== null && storage !== undefined;
+    if (!initialized) canRestore = next !== null && storage !== undefined;
     initialized = true;
     binding =
       next === null ? null : { origin: next, client: createWsConnectAuthClient(next, fetch) };
     relayStore.reset(true);
-    Atom.batch(() => {
-      if (first) {
-        if (origin === undefined && canRestore) startupRestore = refreshSession();
-        else restorePending(false);
-      }
-      registry.set(wsConnectOriginAtom, next);
-    });
+    registry.set(wsConnectOriginAtom, next);
     return cleared;
   };
 
   if (origin !== undefined) void setOrigin(origin);
-  else restorePending(true);
 
   const expire = () => clear({ error: "sessionExpired" });
 
@@ -447,7 +424,6 @@ export function createWsConnectSessionController({
         ? { notice: "accessChanged" as const }
         : {}),
     });
-    restorePending(false);
     if (previousAccount?.role !== account.role && binding) {
       bindSettingsSession(binding.client);
     }
@@ -470,7 +446,6 @@ export function createWsConnectSessionController({
     const current = () => started === revision;
     clearRetryWait();
     update({ pending: action, error: null, retryAfterSeconds: null, notice: null });
-    if (action === "signIn") cancelRestore();
     try {
       await operation(current);
     } catch (error) {
@@ -698,11 +673,9 @@ export function createWsConnectSessionController({
     const request = verifySession(binding, token, started, current).finally(() => {
       if (refreshing?.revision === started && refreshing.token === token) {
         refreshing = undefined;
-        if (token === undefined && current()) restorePending(false);
       }
     });
     refreshing = { revision: started, token, request };
-    if (token === undefined) restorePending(true);
     return request;
   }
 
@@ -801,7 +774,6 @@ export function createWsConnectSessionController({
         notice: null,
         restoreStatus: null,
       });
-      cancelRestore();
       try {
         const auth = await client.completeActivation(ticket, input, signal);
         if (!current()) return wsConnectSettingsStale;
@@ -816,12 +788,7 @@ export function createWsConnectSessionController({
         if (started === revision) update({ pending: null });
       }
     },
-    refreshSession() {
-      // Join startup even when the host awaits other address work before refreshing.
-      const request = startupRestore;
-      startupRestore = undefined;
-      return request ?? refreshSession();
-    },
+    refreshSession,
     signIn: (input: WsConnectLoginRequest) => {
       if (!binding || active || state().pending || state().retryAfterSeconds !== null) {
         return Promise.resolve();

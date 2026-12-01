@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { WsConnectSessionLoadResult } from "@t3tools/contracts/wsConnectAuth";
 import * as Effect from "effect/Effect";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { AtomRegistry } from "effect/reactivity";
 import { afterEach, beforeEach, vi } from "vite-plus/test";
 
 import { managedRelaySessionAtom } from "./managedRelayState.ts";
@@ -14,7 +14,6 @@ import {
   wsConnectAccountAtom,
   wsConnectInstallationAdminAtom,
   wsConnectOriginAtom,
-  wsConnectSessionLoadingAtom,
   wsConnectSettingsCapabilitiesAtom,
   wsConnectSettingsSessionAtom,
 } from "./wsConnectSession.ts";
@@ -63,79 +62,6 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe("WS Connect account session", () => {
-  it("reports startup as pending through address and saved session loading", async () => {
-    const registry = AtomRegistry.make();
-    const saved = Promise.withResolvers<WsConnectSessionLoadResult>();
-    const fetch = vi.fn<typeof globalThis.fetch>();
-    const load = vi.fn(() => saved.promise);
-    const controller = createWsConnectSessionController({
-      registry,
-      fetch,
-      storage: {
-        load,
-        save: async () => "saved",
-        clear: async () => "saved",
-      },
-    });
-    expect(registry.get(wsConnectSessionLoadingAtom)).toBe(true);
-    await controller.setOrigin(origin);
-    expect(load).toHaveBeenCalledOnce();
-    const restoring = controller.refreshSession();
-    expect(registry.get(wsConnectSessionLoadingAtom)).toBe(true);
-    saved.resolve({ status: "ready", token: null });
-    await restoring;
-    expect(registry.get(wsConnectSessionLoadingAtom)).toBe(false);
-    expect(fetch).not.toHaveBeenCalled();
-    registry.dispose();
-  });
-
-  it("joins startup verification even if it answered before the first host refresh", async () => {
-    const registry = AtomRegistry.make();
-    const load = vi.fn(async () => ({ status: "ready" as const, token: firstToken }));
-    const fetch = vi
-      .fn<typeof globalThis.fetch>()
-      .mockResolvedValue(Response.json({ account: admin, expiresAt }));
-    const controller = createWsConnectSessionController({
-      registry,
-      fetch,
-      storage: {
-        load,
-        save: async () => "saved",
-        clear: async () => "saved",
-      },
-    });
-    const settled = Promise.withResolvers<void>();
-    const stop = registry.subscribe(wsConnectSessionLoadingAtom, (loading) => {
-      if (!loading) settled.resolve();
-    });
-    await controller.setOrigin(origin);
-    expect(load).toHaveBeenCalledOnce();
-    await settled.promise;
-    await controller.refreshSession();
-    expect(fetch).toHaveBeenCalledOnce();
-    expect(registry.get(wsConnectAccountAtom).account).toEqual(admin);
-    stop();
-    registry.dispose();
-  });
-
-  it("publishes the first relay origin with settled readiness when storage is absent", async () => {
-    const registry = AtomRegistry.make();
-    const fetch = vi.fn<typeof globalThis.fetch>();
-    const controller = createWsConnectSessionController({ registry, fetch });
-    const startup = Atom.make((get) => ({
-      origin: get(wsConnectOriginAtom),
-      loading: get(wsConnectSessionLoadingAtom),
-    }));
-    const publish = vi.fn();
-    const stop = registry.subscribe(startup, publish);
-    await controller.setOrigin(origin);
-
-    expect(publish.mock.calls).toEqual([[{ origin, loading: false }]]);
-    expect(fetch).not.toHaveBeenCalled();
-    stop();
-    registry.dispose();
-  });
-
   it("keeps the sign-in wait duration and allows sign-in after it ends", async () => {
     const { controller, fetch, state } = fixture();
     fetch
@@ -622,13 +548,12 @@ describe("WS Connect account session", () => {
       save: vi.fn(async (_origin: string, _token: string) => "saved" as const),
       clear: vi.fn(async (_origin: string, _token: string) => "saved" as const),
     };
-    const { controller, fetch, registry, state, relaySession } = fixture(storage);
+    const { controller, fetch, state, relaySession } = fixture(storage);
     fetch.mockResolvedValueOnce(error(401));
 
     await controller.refreshSession();
 
     expect(state()).toMatchObject({ account: null, error: "sessionExpired" });
-    expect(registry.get(wsConnectSessionLoadingAtom)).toBe(false);
     expect(relaySession()).toBeNull();
     expect(storage.clear).toHaveBeenCalledWith(origin, firstToken);
 
@@ -637,29 +562,6 @@ describe("WS Connect account session", () => {
     expect(storage.load).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledTimes(1);
   });
-
-  it.each(["clearFailed", "launchOnly", "throw"] as const)(
-    "ends restore loading when saved session storage reports %s",
-    async (outcome) => {
-      const { controller, fetch, registry, state } = fixture({
-        load: async () => {
-          if (outcome === "throw") throw new Error("storage is locked");
-          return { status: outcome };
-        },
-        save: async () => "saved",
-        clear: async () => "saved",
-      });
-      await controller.refreshSession();
-      expect(state()).toMatchObject({
-        account: null,
-        pending: null,
-        storageIssue: outcome === "throw" ? "readFailed" : outcome,
-      });
-      expect(registry.get(wsConnectSessionLoadingAtom)).toBe(false);
-      expect(fetch).not.toHaveBeenCalled();
-      registry.dispose();
-    },
-  );
 
   it("keeps a stored token across transient restore errors and clears it on sign-out, password rotation, or account disable", async () => {
     const restoredTokenCleared = Promise.withResolvers<void>();
@@ -671,28 +573,23 @@ describe("WS Connect account session", () => {
         return "saved" as const;
       }),
     };
-    const { controller, fetch, registry, state, relaySession } = fixture(storage);
+    const { controller, fetch, state, relaySession } = fixture(storage);
     fetch
-      .mockResolvedValueOnce(error(500))
+      .mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValueOnce(error(401))
       .mockResolvedValueOnce(Response.json({ account: admin, expiresAt }))
       .mockResolvedValueOnce(auth(admin, secondToken));
 
-    expect(registry.get(wsConnectSessionLoadingAtom)).toBe(false);
-    // A transient restore failure leaves the stored token available for Retry.
+    // Offline restore stays signed out without wiping the stored token.
     await controller.refreshSession();
     expect(state()).toMatchObject({ account: null, pending: null, restoreStatus: "failed" });
-    expect(registry.get(wsConnectSessionLoadingAtom)).toBe(false);
     expect(relaySession()).toBeNull();
     expect(storage.save).not.toHaveBeenCalled();
 
     await controller.signIn(credentials);
     expect(state().error).toBe("invalidCredentials");
 
-    const retry = controller.refreshSession();
-    expect(registry.get(wsConnectSessionLoadingAtom)).toBe(true);
-    await retry;
-    expect(registry.get(wsConnectSessionLoadingAtom)).toBe(false);
+    await controller.refreshSession();
     expect(state()).toMatchObject({ account: admin, restoreStatus: null, error: null });
     expect(relaySession()?.accountId).toBe(admin.userId);
 
@@ -738,52 +635,6 @@ describe("WS Connect upgraded settings", () => {
     ticketExpiresAt: null,
   };
   const teamId = "401b2509-bfdf-4a10-9634-3e897bc324f1";
-
-  it.each(["sign-in failure", "activation failure", "aborted activation"] as const)(
-    "settles %s after superseding a pending restore",
-    async (outcome) => {
-      const saved = Promise.withResolvers<WsConnectSessionLoadResult>();
-      const { controller, fetch, registry, state } = fixture({
-        load: () => saved.promise,
-        save: async () => "saved",
-        clear: async () => "saved",
-      });
-      if (outcome !== "sign-in failure") {
-        fetch.mockResolvedValueOnce(capabilities());
-        await controller.discoverSettings();
-      }
-
-      const restore = controller.refreshSession();
-      expect(registry.get(wsConnectSessionLoadingAtom)).toBe(true);
-      const abort = new AbortController();
-      if (outcome === "aborted activation") {
-        fetch.mockImplementationOnce(async () => {
-          throw new DOMException("Aborted", "AbortError");
-        });
-      } else {
-        fetch.mockResolvedValueOnce(error(401));
-      }
-      const attempt =
-        outcome === "sign-in failure"
-          ? controller.signIn(credentials)
-          : controller.completeActivation(ticket, { newPassword: password }, abort.signal);
-      expect(registry.get(wsConnectSessionLoadingAtom)).toBe(true);
-      if (outcome === "aborted activation") abort.abort();
-      const result = await attempt;
-      const loadingAfterAttempt = registry.get(wsConnectSessionLoadingAtom);
-
-      saved.resolve({ status: "ready", token: null });
-      await restore;
-      expect(state()).toMatchObject({ account: null, pending: null });
-      if (outcome === "sign-in failure") expect(state().error).toBe("invalidCredentials");
-      else if (outcome === "activation failure")
-        expect(result).toMatchObject({ status: "error", issue: { code: "invalidInvitation" } });
-      else expect(result).toMatchObject({ status: "stale" });
-      expect(loadingAfterAttempt).toBe(false);
-      expect(registry.get(wsConnectSessionLoadingAtom)).toBe(false);
-      registry.dispose();
-    },
-  );
 
   it("hides and blocks both legacy account writes after discovering invitations", async () => {
     const { controller, fetch, registry } = fixture();

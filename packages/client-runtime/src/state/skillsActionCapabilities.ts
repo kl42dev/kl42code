@@ -51,13 +51,13 @@ export function skillActionCapabilities({
     if (reason || !target.scope) return reason ?? blocked();
     const directory = sources.connectLaunchReason(target.scope);
     if (directory) return directory;
-    if (!target.source) return "connect-loading";
+    if (!target.source) return "checking";
     const scope = sources.scopeReason(target.source);
     const space = sources.space(target.scope);
     return scope === "unavailable" &&
       space?.ref === target.source &&
       (space.status === "idle" || space.status === "loading")
-      ? "connect-loading"
+      ? "checking"
       : (scope ?? blocked());
   }
   const pinsReason = (scope: PinScope, driver?: ProviderDriverKind): SkillsUnavailable | null => {

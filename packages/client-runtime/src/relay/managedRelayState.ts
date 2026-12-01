@@ -106,8 +106,6 @@ export const hostedManagedRelaySessionAtom = Atom.make((get) => {
   return session?.kind === "clerk" ? session : null;
 }).pipe(Atom.withLabel("managed-relay:hosted-session"));
 
-export const hostedManagedRelaySessionReadyAtom = Atom.make(false).pipe(Atom.keepAlive);
-
 const managedRelaySessionControls = new WeakMap<
   HostedManagedRelaySession,
   ManagedRelaySessionControl
@@ -197,22 +195,15 @@ export function createManagedRelaySession(
   return session;
 }
 
-/** A "settled" input records the answer while leaving the installed session alone. */
 export function setManagedRelaySession(
   registry: AtomRegistry.AtomRegistry,
-  input: ManagedRelaySessionInput | null | "settled",
-  options?: { readonly settled?: boolean },
+  input: ManagedRelaySessionInput | null,
 ): void {
-  if (input === "settled") {
-    registry.set(hostedManagedRelaySessionReadyAtom, true);
-    return;
-  }
   const current = registry.get(managedRelaySessionAtom);
   if (input === null) {
-    Atom.batch(() => {
-      if (current !== null) registry.set(managedRelaySessionAtom, null);
-      registry.set(hostedManagedRelaySessionReadyAtom, options?.settled ?? true);
-    });
+    if (current !== null) {
+      registry.set(managedRelaySessionAtom, null);
+    }
     return;
   }
   if (current?.kind === "clerk" && current.accountId === input.accountId) {
@@ -221,12 +212,10 @@ export function setManagedRelaySession(
       // Clerk can replace its token reader during routine same-account refreshes.
       // Keep the session stable so those refreshes do not invalidate queries or reconnect leases.
       control.updateReadClerkToken(input.readClerkToken);
-      registry.set(hostedManagedRelaySessionReadyAtom, true);
       return;
     }
   }
   registry.set(managedRelaySessionAtom, createManagedRelaySession(input));
-  registry.set(hostedManagedRelaySessionReadyAtom, true);
 }
 
 export function managedRelayAccountChanges(

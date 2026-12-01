@@ -83,12 +83,11 @@ const cleanUpCloudAccount = async (
 
 export const cloudAccountService = createCloudAccountService<ClerkInstance>({
   deactivate: deactivateCloudRelayAccount,
-  settleWithoutSession: () => setManagedRelaySession(appAtomRegistry, "settled"),
   // Detaching is not a sign-out: the user is usually still signed in, so keep
   // lock-screen activities and the persisted registration for the next attach.
   detach: () => {
     releaseAgentAwarenessRelayTokenProvider();
-    setManagedRelaySession(appAtomRegistry, null, { settled: false });
+    setManagedRelaySession(appAtomRegistry, null);
   },
   // A not-yet-presented onboarding request belongs to the account that left.
   onSignOutTransition: clearConnectOnboardingRequest,

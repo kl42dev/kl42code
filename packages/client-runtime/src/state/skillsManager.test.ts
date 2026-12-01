@@ -151,7 +151,6 @@ function setup(
     readonly connect?: ConnectSkillsSnapshot;
     readonly hasCloudPublicConfig?: boolean;
     readonly destinations?: Inputs["destinations"];
-    readonly connectSessionLoading?: Atom.Atom<boolean>;
   } = {},
 ) {
   const registry = AtomRegistry.make();
@@ -309,7 +308,6 @@ function setup(
     connect: connectFactory,
     commands,
     ...(options.destinations && { destinations: options.destinations }),
-    ...(options.connectSessionLoading && { connectSessionLoading: options.connectSessionLoading }),
     hasCloudPublicConfig: options.hasCloudPublicConfig ?? true,
   });
   const when = (predicate: (state: SkillsManagerSnapshot) => boolean) => {
@@ -524,12 +522,27 @@ describe("Skills demand and permission matrix", () => {
       ],
       off: ["getSelection", "previewSelection", "import", "transfer", "writeCheckoutLock"],
     },
-  ])("$label", (row) => {
+  ])("$label", async (row) => {
     using h = setup(row);
     h.open();
     const { permissions } = h.adapter.getSnapshot();
     for (const name of row.on) expect(permissions[name as CommandName], name).toBe(true);
     for (const name of row.off) expect(permissions[name as CommandName], name).toBe(false);
+    if (row.profile) {
+      await expect(
+        h.adapter.openCreatedSkill({
+          target: h.adapter.getSnapshot().target.id,
+          input: {
+            instanceId: ProviderInstanceId.make("codex"),
+            cwd: "/worktree",
+            skillName: "fresh",
+          },
+          filePath: "/worktree/.agents/skills/fresh/SKILL.md",
+          scope: "project",
+        }),
+      ).resolves.toEqual({ ok: false, error: "denied" });
+      expect(h.names()).not.toContain("readActivePromptSkill");
+    }
     if (row.old) {
       h.adapter.refresh();
       expect(h.names().every((name) => name === "list")).toBe(true);
@@ -2805,13 +2818,11 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   });
   defaultTools.open();
   save("defaultConnectToolsWaitingForSignIn", defaultTools.adapter);
-  const connectSessionLoading = Atom.make(true);
   const namedContext = { ...context, connectScope: team };
-  using coldTools = setup({ context: namedContext, connectSessionLoading });
+  using coldTools = setup({ context: namedContext });
   coldTools.open();
   save("namedToolsWaitingForSession", coldTools.adapter);
   coldTools.publishConnect({ ...remote([personal]), teamsStatus: "loading" });
-  coldTools.registry.set(connectSessionLoading, false);
   save("namedToolsWaitingForDirectory", coldTools.adapter);
   coldTools.publishConnect({ ...remote([personal, teamSpace]), teamsStatus: "error" });
   save("namedToolsWaitingForKnownTeam", coldTools.adapter);

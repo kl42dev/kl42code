@@ -5558,7 +5558,7 @@
         {
           "kind": "pending",
           "scope": "team:00000000-0000-4000-8000-000000000001",
-          "reason": "connect-loading",
+          "reason": "signed-out",
           "spaceLabel": {
             "kind": "unresolved-team"
           }
@@ -5568,7 +5568,7 @@
         "/controls/openConnectTools",
         {
           "enabled": false,
-          "reason": "connect-loading"
+          "reason": "signed-out"
         }
       ],
       [
@@ -5582,14 +5582,14 @@
         "/controls/setTeams",
         {
           "enabled": false,
-          "reason": "connect-loading"
+          "reason": "signed-out"
         }
       ],
       [
         "/controls/retryTeams",
         {
           "enabled": false,
-          "reason": "connect-loading"
+          "reason": "signed-out"
         }
       ],
       ["/tabs/0/selected", false],
@@ -5624,7 +5624,7 @@
         "/sources/2/retry",
         {
           "enabled": false,
-          "reason": "connect-loading"
+          "reason": "signed-out"
         }
       ],
       [
@@ -5638,7 +5638,7 @@
       ["/teamsStatus", "idle"],
       ["/teams", []],
       ["/rows", []],
-      ["/emptyReason", "loading"],
+      ["/emptyReason", "signed-out"],
       ["/pinTarget", null]
     ],
     "namedToolsWaitingForDirectory": [
@@ -5649,7 +5649,7 @@
         {
           "kind": "pending",
           "scope": "team:00000000-0000-4000-8000-000000000001",
-          "reason": "connect-loading",
+          "reason": "checking",
           "spaceLabel": {
             "kind": "unresolved-team"
           }
@@ -6350,7 +6350,7 @@
           "error": null,
           "tools": {
             "enabled": false,
-            "reason": "connect-loading"
+            "reason": "checking"
           },
           "spaceLabel": {
             "kind": "team",
