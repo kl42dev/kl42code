@@ -2237,6 +2237,181 @@ describe("mobile remote Stop lifetime across remounts and thread navigation", ()
     await pressAndSettle(3);
     expect(announcements().filter((msg) => msg === settledMsg)).toHaveLength(4);
   });
+
+  it("does not reset or repeat VoiceOver announcements on a refusal follow-up press or unavailable tap, while still announcing eventual results", async () => {
+    const threadA: ScopedThreadRef = {
+      environmentId: EnvironmentId.make("env-local"),
+      threadId: ThreadId.make("thread-announce-f10"),
+    };
+    let work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
+    const socket = { generation: 1 };
+    let seq = 0;
+    const reads: Array<{ readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean }> = [];
+    const legacyReplies = [
+      Promise.withResolvers<Exit.Exit<{ readonly sequence: number }, ThreadTasksError>>(),
+      Promise.withResolvers<Exit.Exit<{ readonly sequence: number }, ThreadTasksError>>(),
+    ];
+    let legacyIndex = 0;
+    const storeA = createComposerStopStore(
+      threadA,
+      { client: "mobile", access: "direct" },
+      {
+        read: () => ({
+          work,
+          connection: socket,
+          guarded: true,
+          canOperate: true,
+          threadStop: true,
+        }),
+        subscribe: () => () => {},
+        now: () => 0,
+        after: () => () => {},
+        commandId: async () => CommandId.make(`cmd-ann-f10-${++seq}`),
+        legacy: () => legacyReplies[legacyIndex++]!.promise,
+        guarded: async () => "accepted",
+        feedback: (_connection, _id, receive, signal) => {
+          const deferred = Promise.withResolvers<void>();
+          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
+          reads.push({
+            emit: (frame) => {
+              const done = receive(frame);
+              if (done) deferred.resolve();
+              return done;
+            },
+          });
+          return deferred.promise;
+        },
+      },
+    );
+    mocks.controllers.set(routeKey(threadA, "direct"), storeA);
+
+    const routeA = {
+      key: "Thread-ann-f10",
+      name: "Thread",
+      params: { environmentId: String(threadA.environmentId), threadId: String(threadA.threadId) },
+    };
+    const fullscreenA = {
+      key: "ThreadInspectorFullscreen-ann-f10",
+      name: "ThreadInspectorFullscreen",
+      params: { environmentId: String(threadA.environmentId), threadId: String(threadA.threadId) },
+    };
+
+    const renderView = (
+      routes: ReadonlyArray<{
+        readonly key: string;
+        readonly name: string;
+        readonly params?: object;
+      }>,
+      fullscreenKey?: string,
+    ) => {
+      mocks.navState = { index: routes.length - 1, routes };
+      act(() => {
+        root.render(
+          <>
+            <TestRouteContext value={routeA}>
+              <ThreadRouteScreen route={{ params: routeA.params }} />
+            </TestRouteContext>
+            {fullscreenKey ? (
+              <TestRouteContext key={fullscreenKey} value={fullscreenA}>
+                <ThreadRouteScreen route={{ params: fullscreenA.params }} />
+              </TestRouteContext>
+            ) : null}
+          </>,
+        );
+      });
+    };
+
+    const announcements = () =>
+      mocks.announceForAccessibilityWithOptions.mock.calls.map(([msg]) => msg as string);
+
+    const localWorkMsg =
+      "Remote stop could not be verified. This thread also has local work. Press Stop again to stop it here.";
+    const settledMsg = "Remote work stopped. Removed from the remote queue before it started.";
+
+    renderView([{ key: "Home-1", name: "Home" }, routeA]);
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+    });
+    act(() => {
+      reads[0]!.emit(
+        decodeFeedbackFrame({
+          ...wireFixture.local_work,
+          commandId: CommandId.make("cmd-ann-f10-1"),
+          threadId: threadA.threadId,
+        }),
+      );
+    });
+    expect(announcements()).toEqual(["Stopping remote work…", localWorkMsg]);
+
+    // F-10: starting a follow-up keeps the exact refusal on screen and must NOT reset/repeat VoiceOver.
+    try {
+      await act(async () => {
+        (
+          container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+        ).click();
+      });
+      expect(storeA.getSnapshot()).toMatchObject({ phase: "pending", notice: "local_work" });
+      renderView([{ key: "Home-1", name: "Home" }, routeA, fullscreenA], "fs-follow-up-pending");
+      expect(announcements()).toEqual(["Stopping remote work…", localWorkMsg]);
+    } finally {
+      await act(async () => {
+        legacyReplies[0]!.resolve(Exit.fail(new ThreadTasksError({ reason: "conflict" })));
+      });
+    }
+
+    // Returning to the same refusal after a rejected follow-up still announces nothing new.
+    renderView([{ key: "Home-1", name: "Home" }, routeA, fullscreenA], "fs-follow-up-rejected");
+    expect(announcements()).toEqual(["Stopping remote work…", localWorkMsg]);
+
+    // Once the follow-up succeeds (clearing the refusal), a later press announces pending and its eventual result.
+    renderView([{ key: "Home-1", name: "Home" }, routeA]);
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+      legacyReplies[1]!.resolve(Exit.succeed({ sequence: 1 }));
+    });
+    expect(storeA.getSnapshot().feedback).toBeNull();
+
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+    });
+    act(() => {
+      reads[1]!.emit(
+        decodeFeedbackFrame({
+          ...wireFixture.removed,
+          commandId: CommandId.make("cmd-ann-f10-2"),
+          threadId: threadA.threadId,
+        }),
+      );
+    });
+    expect(announcements()).toEqual([
+      "Stopping remote work…",
+      localWorkMsg,
+      "Stopping remote work…",
+      settledMsg,
+    ]);
+
+    // A stale unavailable press (local run starts before changed() flushed) must NOT reset/repeat VoiceOver either.
+    work = { remoteOnly: false, hasWork: true, runId: RunId.make("run-f8") };
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+    });
+    expect(mocks.alert).toHaveBeenCalledExactlyOnceWith("Could not update thread", "Try again.");
+    renderView([{ key: "Home-1", name: "Home" }, routeA, fullscreenA], "fs-unavailable");
+    expect(announcements()).toEqual([
+      "Stopping remote work…",
+      localWorkMsg,
+      "Stopping remote work…",
+      settledMsg,
+    ]);
+  });
 });
 
 describe("mobile remote Stop zero cost when unused and burst render count", () => {

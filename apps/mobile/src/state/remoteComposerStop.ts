@@ -110,11 +110,17 @@ export function useMobileComposerStopBinding(
       if (controller === null) {
         return Promise.resolve({ kind: "ignored", reason: "unbound" } as const);
       }
-      const current = controller.getSnapshot();
-      if (current.phase !== "pending" && current.action.kind !== "none") {
+      const before = controller.getSnapshot();
+      const pending = controller.press();
+      const after = controller.getSnapshot();
+      if (
+        after.feedback !== before.feedback ||
+        after.notice !== before.notice ||
+        (before.phase !== "pending" && after.phase === "pending" && after.notice === null)
+      ) {
         announcementTracker?.reset();
       }
-      return controller.press();
+      return pending;
     },
     dismiss: () => {
       announcementTracker?.reset();
