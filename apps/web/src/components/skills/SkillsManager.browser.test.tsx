@@ -84,6 +84,12 @@ it("localizes every typed reason", async () => {
     expect(reason.textContent?.trim()).toBeTruthy();
     expect(reason.textContent).not.toBe(reason.getAttribute("data-reason"));
   }
+  expect(screen.getByText("Connect is still loading.", { exact: true }).elements()).toHaveLength(1);
+  expect(
+    screen
+      .getByText("This Connect space is not available in your account.", { exact: true })
+      .elements(),
+  ).toHaveLength(1);
 });
 
 it("suspends on document hide, revalidates on return and closes only on host exit", async () => {

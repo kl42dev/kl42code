@@ -35,6 +35,8 @@ export const skillsReasonLabels = {
   "inactive-lane": msg("This source is outside the current view."),
   "no-more": msg("There are no more results."),
   "signed-out": msg("Sign in to browse Connect skills."),
+  "connect-loading": msg("Connect is still loading."),
+  "space-not-found": msg("This Connect space is not available in your account."),
   "no-public-config": msg("The Connect registry is not configured."),
   unselected: msg("Select this team to use its skills."),
   "needs-project": msg("Choose a project checkout first."),
