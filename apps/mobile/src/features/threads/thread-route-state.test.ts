@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   draftRouteIdentity,
   isDraftThreadRoute,
+  isThreadRouteActiveInNavigationState,
   submittedThreadParams,
 } from "./thread-route-state";
 
@@ -113,4 +114,63 @@ it("starts a fresh controller for repeated new-task requests in the same project
   expect(draftRouteIdentity({ ...project, requestId: "first" })).not.toBe(
     draftRouteIdentity({ ...project, requestId: "second" }),
   );
+});
+
+describe("isThreadRouteActiveInNavigationState", () => {
+  const home = { key: "Home-1", name: "Home" };
+  const threadA = {
+    key: "Thread-a",
+    name: "Thread",
+    params: { environmentId: "env", threadId: "a" },
+  };
+  const threadB = {
+    key: "Thread-b",
+    name: "Thread",
+    params: { environmentId: "env", threadId: "b" },
+  };
+
+  it("keeps ownership on top, under sheets, and under same-thread views or fullscreen", () => {
+    const current = { routeKey: threadA.key, threadKey: "env:a" };
+    const keepingCases = [
+      [home, threadA],
+      [home, threadA, { key: "Sheet-1", name: "ThreadSettingsSheet", params: threadA.params }],
+      [
+        home,
+        threadA,
+        { key: "Git-1", name: "GitOverview", params: threadA.params },
+        { key: "Git-2", name: "GitConfirm", params: threadA.params },
+      ],
+      [home, threadA, { key: "Linked-1", name: "LinkedThread", params: threadB.params }],
+      [home, threadA, { key: "Files-1", name: "ThreadFiles", params: threadA.params }],
+      [home, threadA, { key: "Term-1", name: "ThreadTerminal", params: threadA.params }],
+      [home, threadA, { key: "Review-1", name: "ThreadReview", params: threadA.params }],
+      [home, threadA, { key: "Full-a", name: "ThreadInspectorFullscreen", params: threadA.params }],
+      [threadA],
+    ] as const;
+
+    for (const routes of keepingCases) {
+      expect(
+        isThreadRouteActiveInNavigationState({ index: routes.length - 1, routes }, current),
+      ).toBe(true);
+    }
+  });
+
+  it("releases ownership when another thread is pushed, replaced, fullscreened, or this route is popped", () => {
+    const current = { routeKey: threadA.key, threadKey: "env:a" };
+    const releasingCases = [
+      [home, threadA, threadB],
+      [home, threadB],
+      [home],
+      [home, threadA, { key: "Full-b", name: "ThreadInspectorFullscreen", params: threadB.params }],
+      [home, threadA, { key: "Draft-1", name: "Thread", params: { draft: { projectId: "p" } } }],
+      [home, threadA, { key: "PR-1", name: "PullRequest", params: {} }],
+      [home, threadA, { key: "Settings-1", name: "SettingsEnvironments" }],
+    ] as const;
+
+    for (const routes of releasingCases) {
+      expect(
+        isThreadRouteActiveInNavigationState({ index: routes.length - 1, routes }, current),
+      ).toBe(false);
+    }
+  });
 });

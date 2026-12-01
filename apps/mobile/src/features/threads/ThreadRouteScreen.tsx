@@ -14,6 +14,7 @@ import {
   StackActions,
   useIsFocused,
   useNavigation,
+  useNavigationState,
   useRoute,
   type StaticScreenProps,
 } from "@react-navigation/native";
@@ -93,7 +94,7 @@ import {
 } from "../terminal/terminalLaunchContext";
 import type { ThreadDetailScreenProps } from "./ThreadDetailScreen";
 import { ThreadScreenBinding, ThreadScreenFallback, ThreadScreenHost } from "./ThreadScreenHost";
-import { draftRouteIdentity } from "./thread-route-state";
+import { draftRouteIdentity, isThreadRouteActiveInNavigationState } from "./thread-route-state";
 import { NewTaskDraftRouteScreen, type NewTaskDraftRouteParams } from "./NewTaskDraftRouteScreen";
 import { GitOverviewSheet } from "./git/GitOverviewSheet";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -102,6 +103,7 @@ import { useSelectedThreadGitState } from "../../state/use-selected-thread-git-s
 import { useSelectedThreadRequests } from "../../state/use-selected-thread-requests";
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
 import { useRetainMobileComposerStop } from "../../state/remoteComposerStop";
+import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import { useThreadComposerState } from "../../state/use-thread-composer-state";
 import { resolveMergeBackTargetThreadId } from "@t3tools/client-runtime/state/thread-relationships";
 import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-workflows";
@@ -289,11 +291,21 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   const environmentIdRaw = firstRouteParam(params.environmentId);
   const threadIdRaw = firstRouteParam(params.threadId);
   const environmentId = environmentIdRaw ? EnvironmentId.make(environmentIdRaw) : null;
+  const currentRoute = useRoute();
+  const routeName = currentRoute.name;
+  const routeKey = currentRoute.key;
   const routeThreadKey =
     environmentId !== null && threadIdRaw !== null
       ? scopedThreadKey(environmentId, ThreadId.make(threadIdRaw))
       : null;
+  const tabActivity = use(NativeWorkspaceTabActivityContext);
+  const tabActive = tabActivity === null || (tabActivity.active && tabActivity.headerOnly !== true);
+  const routeActiveInStack = useNavigationState((state) =>
+    isThreadRouteActiveInNavigationState(state, { routeKey, threadKey: routeThreadKey }),
+  );
+  const threadRouteActive = tabActive && routeActiveInStack;
   const retainedStopRef =
+    threadRouteActive &&
     selectedThreadDetailRef !== null &&
     scopedThreadKey(selectedThreadDetailRef.environmentId, selectedThreadDetailRef.threadId) ===
       routeThreadKey
@@ -304,7 +316,6 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   const routeEnvironmentShellState = useEnvironmentShellReadiness(environmentId);
   const { onReconnectEnvironment } = useRemoteConnections();
   const navigation = useNavigation();
-  const routeName = useRoute().name;
   const routeConnectionState =
     routeEnvironmentRuntime?.connectionState ?? (environmentId ? "available" : connectionState);
   const selectedThreadKey =
@@ -340,7 +351,11 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
     // ThreadRouteContent draws its own inspector header so it can show the sync status.
     return (
       <InspectorHeaderShownContext value={props.inspectorPresentation !== undefined}>
-        <ThreadRouteContent {...props} selectedThreadDetailState={selectedThreadDetailState} />
+        <ThreadRouteContent
+          {...props}
+          selectedThreadDetailState={selectedThreadDetailState}
+          stopActive={threadRouteActive}
+        />
       </InspectorHeaderShownContext>
     );
   }
@@ -399,8 +414,10 @@ function ThreadRouteContent({
   renderInspector,
   onReturnToThread,
   selectedThreadDetailState,
+  stopActive,
 }: ThreadRouteScreenProps & {
   readonly selectedThreadDetailState: ReturnType<typeof useSelectedThreadDetailState>;
+  readonly stopActive: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -436,6 +453,7 @@ function ThreadRouteContent({
     hasPendingApproval: requests.activePendingApprovals.length > 0,
     hasPendingQuestion:
       requests.activePendingUserInput !== null || selectedThread?.hasPendingUserInput === true,
+    stopActive,
   });
   const gitState = useSelectedThreadGitState();
   const gitActions = useSelectedThreadGitActions();

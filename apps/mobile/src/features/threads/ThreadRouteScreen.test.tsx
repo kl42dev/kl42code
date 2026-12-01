@@ -44,7 +44,15 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { Atom, AtomRegistry } from "effect/reactivity";
-import { act, Profiler, useState, useSyncExternalStore, type ReactNode } from "react";
+import {
+  act,
+  createContext,
+  Profiler,
+  use,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
@@ -65,6 +73,7 @@ import {
 } from "../../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
 import { ThreadSnapshotLoader } from "../../../../../packages/client-runtime/src/state/threadSnapshotHttp.ts";
 import wireFixture from "../../../../../packages/contracts/src/__fixtures__/remoteComposerStop.json";
+import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import {
   EMPTY_COMPOSER_STOP_SNAPSHOT,
   useMobileComposerStop,
@@ -151,6 +160,16 @@ const { Slot, mocks } = vi.hoisted(() => ({
       | ((thread: ScopedThreadRef) => ComposerStopController<unknown>)
       | undefined,
     detailRefReady: true,
+    navState: undefined as
+      | {
+          readonly index: number;
+          readonly routes: ReadonlyArray<{
+            readonly key: string;
+            readonly name: string;
+            readonly params?: object;
+          }>;
+        }
+      | undefined,
     capturedComposerProps: null as {
       readonly canStopThread: boolean;
       readonly guardedStopHandlesPress?: boolean;
@@ -297,14 +316,34 @@ vi.mock("react-native", () => ({
   ),
   useWindowDimensions: () => ({ width: 390, height: 844 }),
 }));
+const TestRouteContext = createContext<{
+  readonly key: string;
+  readonly name: string;
+  readonly params?: { readonly environmentId?: string; readonly threadId?: string };
+} | null>(null);
+
 vi.mock("@react-navigation/native", () => ({
   StackActions: {
     replace: (name: string, params?: unknown) => ({ type: "REPLACE", name, params }),
   },
   useNavigation: () => ({ navigate: mocks.navigate, setParams: vi.fn(), dispatch: vi.fn() }),
+  useNavigationState: (selector: (state: typeof mocks.navState) => unknown) =>
+    selector(mocks.navState),
   useFocusEffect: () => {},
-  useIsFocused: () => true,
-  useRoute: () => ({ name: "Thread" }),
+  useIsFocused: () => {
+    const route = use(TestRouteContext);
+    if (mocks.navState === undefined || route === null) return true;
+    return mocks.navState.routes[mocks.navState.index]?.key === route.key;
+  },
+  useRoute: () =>
+    use(TestRouteContext) ?? {
+      key: "Thread-default",
+      name: "Thread",
+      params: {
+        environmentId: String(mocks.selectedThreadRef.environmentId),
+        threadId: String(mocks.selectedThreadRef.threadId),
+      },
+    },
 }));
 vi.mock("react-native-keyboard-controller", () => ({
   KeyboardController: { isVisible: () => false, dismiss: async () => {} },
@@ -584,9 +623,17 @@ vi.mock("../../state/use-terminal-session", () => ({
   useKnownTerminalSessions: () => ({ sessions: [] }),
 }));
 vi.mock("../../state/use-thread-composer-state", () => ({
-  useThreadComposerState: () => {
+  useThreadComposerState: (input?: { readonly stopActive?: boolean }) => {
+    const route = use(TestRouteContext);
+    const activeRef: ScopedThreadRef =
+      route?.params?.environmentId && route.params.threadId
+        ? {
+            environmentId: EnvironmentId.make(route.params.environmentId),
+            threadId: ThreadId.make(route.params.threadId),
+          }
+        : mocks.selectedThreadRef;
     const { controller, snapshot } = useMobileComposerStop(
-      mocks.detailRefReady ? mocks.selectedThreadRef : null,
+      mocks.detailRefReady && input?.stopActive !== false ? activeRef : null,
       "direct",
     );
     const [legacyStopPending, setLegacyStopPending] = useState(false);
@@ -667,13 +714,21 @@ vi.mock("../../state/use-thread-detail", () => ({
 }));
 vi.mock("../../state/use-thread-selection", () => ({
   useThreadSelection: () => {
-    const selectedThread = makeSelectedThread(mocks.selectedThreadRef);
+    const route = use(TestRouteContext);
+    const ref: ScopedThreadRef =
+      route?.params?.environmentId && route.params.threadId
+        ? {
+            environmentId: EnvironmentId.make(route.params.environmentId),
+            threadId: ThreadId.make(route.params.threadId),
+          }
+        : mocks.selectedThreadRef;
+    const selectedThread = makeSelectedThread(ref);
     return {
       selectedThread,
       selectedThreadCreation: null,
-      selectedThreadDetailRef: mocks.detailRefReady ? mocks.selectedThreadRef : null,
+      selectedThreadDetailRef: mocks.detailRefReady ? ref : null,
       selectedThreadProject: {
-        environmentId: mocks.selectedThreadRef.environmentId,
+        environmentId: ref.environmentId,
         id: ProjectId.make("project-1"),
         title: "Project",
         workspaceRoot: "/repo",
@@ -902,6 +957,7 @@ beforeEach(() => {
   mocks.controllers.clear();
   mocks.bindStopOverride = undefined;
   mocks.detailRefReady = true;
+  mocks.navState = undefined;
   mocks.capturedComposerProps = null;
 });
 
@@ -1578,6 +1634,146 @@ describe("mobile remote Stop lifetime across remounts and thread navigation", ()
       canDismiss: false,
     });
     expect(container.textContent).not.toContain("Remote stop could not be verified");
+  });
+
+  it("retains feedback under a sheet over the same thread, and clears it when a different Thread is pushed above a retained Thread route", async () => {
+    const threadA: ScopedThreadRef = {
+      environmentId: EnvironmentId.make("env-local"),
+      threadId: ThreadId.make("thread-a"),
+    };
+    const threadB: ScopedThreadRef = {
+      environmentId: EnvironmentId.make("env-local"),
+      threadId: ThreadId.make("thread-b"),
+    };
+    const socket = { generation: 1 };
+    const reads: Array<{ readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean }> = [];
+    const storeA = createComposerStopStore(
+      threadA,
+      { client: "mobile", access: "direct" },
+      {
+        read: () => ({
+          work: { remoteOnly: true, hasWork: true, runId: null },
+          connection: socket,
+          guarded: true,
+          canOperate: true,
+          threadStop: true,
+        }),
+        subscribe: () => () => {},
+        now: () => 0,
+        commandId: async () => CommandId.make("cmd-stack"),
+        legacy: async () => ({ _tag: "Success" }),
+        guarded: async () => "accepted",
+        feedback: (_connection, _id, receive, signal) => {
+          const deferred = Promise.withResolvers<void>();
+          signal.addEventListener("abort", () => deferred.resolve(), { once: true });
+          reads.push({
+            emit: (frame) => {
+              const done = receive(frame);
+              if (done) deferred.resolve();
+              return done;
+            },
+          });
+          return deferred.promise;
+        },
+      },
+    );
+    mocks.controllers.set(routeKey(threadA, "direct"), storeA);
+
+    const routeA = {
+      key: "Thread-a",
+      name: "Thread",
+      params: { environmentId: String(threadA.environmentId), threadId: String(threadA.threadId) },
+    };
+    const routeB = {
+      key: "Thread-b",
+      name: "Thread",
+      params: { environmentId: String(threadB.environmentId), threadId: String(threadB.threadId) },
+    };
+    const sheetRoute = {
+      key: "ThreadSettingsSheet-1",
+      name: "ThreadSettingsSheet",
+      params: { environmentId: String(threadA.environmentId), threadId: String(threadA.threadId) },
+    };
+
+    const renderStack = (
+      routes: ReadonlyArray<{
+        readonly key: string;
+        readonly name: string;
+        readonly params?: object;
+      }>,
+      showB: boolean,
+      tabActive = true,
+    ) => {
+      mocks.navState = { index: routes.length - 1, routes };
+      act(() => {
+        root.render(
+          <NativeWorkspaceTabActivityContext
+            value={{ active: tabActive, isActive: () => tabActive }}
+          >
+            <div hidden={showB}>
+              <TestRouteContext value={routeA}>
+                <ThreadRouteScreen route={{ params: routeA.params }} />
+              </TestRouteContext>
+            </div>
+            {showB ? (
+              <div>
+                <TestRouteContext value={routeB}>
+                  <ThreadRouteScreen route={{ params: routeB.params }} />
+                </TestRouteContext>
+              </div>
+            ) : null}
+          </NativeWorkspaceTabActivityContext>,
+        );
+      });
+    };
+
+    renderStack([{ key: "Home-1", name: "Home" }, routeA], false);
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+    });
+    act(() => {
+      reads[0]!.emit(
+        decodeFeedbackFrame({
+          ...wireFixture.removed,
+          commandId: CommandId.make("cmd-stack"),
+          threadId: threadA.threadId,
+        }),
+      );
+    });
+    expect(container.textContent).toContain("Remote work stopped");
+
+    // Presenting a sheet over Thread A blurs Thread A but does NOT clear its feedback.
+    renderStack([{ key: "Home-1", name: "Home" }, routeA, sheetRoute], false);
+    expect(storeA.getSnapshot().feedback?.headline).toBe("confirmed");
+
+    // Pushing Thread B above retained Thread A clears Thread A's feedback even while mounted.
+    renderStack([{ key: "Home-1", name: "Home" }, routeA, routeB], true);
+    expect(storeA.getSnapshot().feedback).toBeNull();
+
+    // Popping back to Thread A does not show stale feedback.
+    renderStack([{ key: "Home-1", name: "Home" }, routeA], false);
+    expect(container.textContent).not.toContain("Remote work stopped");
+
+    // Switching away from a retained iOS workspace tab also clears feedback while Thread A stays mounted.
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="composer-stop-button"]') as HTMLButtonElement
+      ).click();
+    });
+    act(() => {
+      reads[1]!.emit(
+        decodeFeedbackFrame({
+          ...wireFixture.removed,
+          commandId: CommandId.make("cmd-stack"),
+          threadId: threadA.threadId,
+        }),
+      );
+    });
+    expect(storeA.getSnapshot().feedback?.headline).toBe("confirmed");
+    renderStack([{ key: "Home-1", name: "Home" }, routeA], false, false);
+    expect(storeA.getSnapshot().feedback).toBeNull();
   });
 });
 

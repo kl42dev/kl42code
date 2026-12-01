@@ -249,6 +249,7 @@ export function useThreadComposerState(input: {
   ) => Promise<boolean>;
   readonly hasPendingApproval?: boolean;
   readonly hasPendingQuestion?: boolean;
+  readonly stopActive?: boolean;
 }) {
   const {
     selectedThread: selectedThreadShell,
@@ -544,7 +545,7 @@ export function useThreadComposerState(input: {
     ) === true;
 
   const { controller: stopController, snapshot: stopSnapshot } = useMobileComposerStop(
-    selectedThreadDetailRef,
+    input.stopActive === false ? null : selectedThreadDetailRef,
     "direct",
   );
   const composerStop: MobileComposerStopBinding = {
