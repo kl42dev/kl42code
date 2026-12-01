@@ -1168,6 +1168,80 @@ describe("createConnectSkillsWorkflow", () => {
     ),
   );
 
+  it.effect.each(["first show after a Settings probe", "resume after a Personal read"] as const)(
+    "reports a failed focus probe with no Personal page on %s",
+    (transition) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(1_800_000_000_000);
+          const firstShow = transition === "first show after a Settings probe";
+          const scope = firstShow ? "private" : teamBScope;
+          const recheckStarted = Promise.withResolvers<void>();
+          const recheckReply = Promise.withResolvers<Response>();
+          const personalStarted = Promise.withResolvers<void>();
+          const personalReply = Promise.withResolvers<Response>();
+          const emptyPage = () => json(200, { packages: [], nextCursor: null });
+          let probes = 0;
+          const { registry, makeSkillsWorkflow, signIn, workflow, waitForActiveRuns } =
+            yield* harness({
+              ...readyRoutes,
+              "GET /v1/registry": () => {
+                if (++probes === 1)
+                  return json(200, { ...richCapabilities, teamLibrary: true, teamScopes: true });
+                recheckStarted.resolve();
+                return { abortable: () => recheckReply.promise };
+              },
+              "GET /v1/registry/packages": () => {
+                if (firstShow) return emptyPage();
+                personalStarted.resolve();
+                return personalReply.promise;
+              },
+              [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [teamA] }),
+            });
+          signIn("account-1");
+          const store = makeSkillsWorkflow();
+          if (firstShow) {
+            yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          }
+          const adapter = yield* mountSkills(registry, store, {
+            connectScope: scope,
+            visible: !firstShow,
+          });
+          if (!firstShow) {
+            yield* Effect.promise(() => personalStarted.promise);
+            adapter.setSuspended(true);
+            personalReply.resolve(emptyPage());
+            yield* Effect.promise(waitForActiveRuns);
+          }
+          const personal = () =>
+            store.getSnapshot().spaces.find(({ ref }) => ref.scope === "private");
+          expect(probes).toBe(1);
+          expect(personal()).toMatchObject({ status: "idle", first: null });
+
+          yield* TestClock.adjust("6 minutes");
+          if (firstShow) adapter.setVisible(true);
+          else adapter.setSuspended(false);
+          yield* Effect.promise(() => recheckStarted.promise);
+          const checking = store.getSnapshot();
+          const settled = waitForSpace(store, (snapshot) => snapshot !== checking);
+          recheckReply.reject(new Error("offline"));
+          yield* Effect.promise(() => settled);
+
+          expect(probes).toBe(2);
+          const snapshot = adapter.getSnapshot();
+          expect({
+            personalStatus: personal()?.status,
+            sourceStatus: snapshot.sources.find(({ id }) => id === "private")?.status,
+            launch: snapshot.connectToolsLaunch,
+          }).toMatchObject({
+            personalStatus: "error",
+            sourceStatus: "error",
+            launch: { kind: "pending", scope, reason: "unavailable" },
+          });
+        }),
+      ),
+  );
+
   it.effect("aborts a focus verification read when the final observer hides", () =>
     Effect.scoped(
       Effect.gen(function* () {

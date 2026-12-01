@@ -752,7 +752,10 @@ export class ConnectSkillsCoordinator {
           const failure = classifySkillsFailure(probeError);
           for (const slot of this.slots.values()) {
             if (slot.first) slot.stale = true;
-            else if (!this.capabilities && slot.status === "idle") {
+            else if (
+              (!this.capabilities || this.hasVisibleDemandFor(slot.scope)) &&
+              slot.status === "idle"
+            ) {
               slot.status = "error";
               slot.error = failure;
             }
