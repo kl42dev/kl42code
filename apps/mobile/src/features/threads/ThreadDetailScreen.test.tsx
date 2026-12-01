@@ -1,3 +1,5 @@
+import type { ComposerStopSnapshot } from "@t3tools/client-runtime/state/remote-composer-stop";
+import presentationFixture from "@t3tools/client-runtime/state/remote-composer-stop.fixture.json";
 import {
   initialThreadTasksState,
   reduceThreadTasksFixture,
@@ -931,15 +933,11 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
     const followup = Promise.withResolvers<MobileComposerStopPressResult>();
     const visit = Promise.withResolvers<{ readonly _tag: "Success" }>();
     mocks.visitThread.mockReturnValue(visit.promise);
-    const baseSnapshot: NonNullable<ThreadDetailScreenProps["composerStop"]>["snapshot"] = {
-      action: { kind: "ordinary", enabled: true, label: "stop_thread" },
-      handlesPress: true,
-      phase: "settled",
-      feedback: { headline: "unverified", entries: [] },
-      notice: "local_work",
-      canDismiss: true,
-    };
-    const renderView = (taskId: string, snapshot = baseSnapshot) => {
+    const localWorkSnapshot = presentationFixture.local_work as ComposerStopSnapshot;
+    const followUpPendingSnapshot =
+      presentationFixture.local_work_follow_up_pending as ComposerStopSnapshot;
+    const clearedSnapshot = presentationFixture.cleared as ComposerStopSnapshot;
+    const renderView = (taskId: string, snapshot = localWorkSnapshot) => {
       const props = makeProps({
         pendingBackgroundTasks: [{ taskId, kind: "subagent", description: taskId }],
       });
@@ -964,14 +962,7 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
     try {
       act(() => renderView("old-remote-task"));
       act(() => statusAction("background").onPress());
-      act(() =>
-        renderView("old-remote-task", {
-          ...baseSnapshot,
-          phase: "pending",
-          feedback: null,
-          notice: null,
-        }),
-      );
+      act(() => renderView("old-remote-task", followUpPendingSnapshot));
       expect(statusAction("background").disabled).toBe(true);
       expect(statusAction("lifecycle").disabled).toBe(false);
       expect(statusAction("lifecycle").accessibilityLabel).toBe("Dismiss");
@@ -983,13 +974,7 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
 
       // Background tasks change and the older model-owned Stop resolves with a legacy success.
       await act(async () => {
-        renderView("different-remote-task", {
-          ...baseSnapshot,
-          action: { kind: "guarded_remote", enabled: true, label: "stop_thread" },
-          phase: "cleared",
-          feedback: null,
-          notice: null,
-        });
+        renderView("different-remote-task", clearedSnapshot);
         followup.resolve({ kind: "legacy", result: AsyncResult.success({ sequence: 1 }) });
       });
 
