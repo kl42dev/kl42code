@@ -62,3 +62,219 @@ export const makeReadSkillGitIndex = Effect.gen(function* () {
     return result.stdout;
   });
 });
+
+export type SkillGitLocation = {
+  readonly repoRoot: string;
+  readonly gitDir: string;
+  readonly commonDir: string;
+};
+
+export type SkillGitIgnoreMatch = {
+  readonly source: string;
+  readonly line: number | null;
+  readonly pattern: string;
+  readonly path: string;
+};
+
+const SKILL_GIT_READ_TIMEOUT_MS = 5_000;
+const SKILL_GIT_READ_MAX_OUTPUT_BYTES = 65_536;
+
+function hardenedSkillGitArgs(git: SkillGitLocation, nullDevice: string): ReadonlyArray<string> {
+  return [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    `core.hooksPath=${nullDevice}`,
+    "-c",
+    "core.pager=cat",
+    `--git-dir=${git.gitDir}`,
+    `--work-tree=${git.repoRoot}`,
+  ];
+}
+
+function hardenedSkillGitEnv(git: SkillGitLocation, indexFile?: string): NodeJS.ProcessEnv {
+  return {
+    ...(indexFile === undefined ? {} : { GIT_INDEX_FILE: indexFile }),
+    GIT_COMMON_DIR: git.commonDir,
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_CONFIG: undefined,
+    GIT_CONFIG_PARAMETERS: undefined,
+    GIT_CONFIG_COUNT: undefined,
+    GIT_PAGER: "cat",
+    PAGER: "cat",
+    GIT_EXTERNAL_DIFF: undefined,
+    GIT_ALLOW_PROTOCOL: "",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_LITERAL_PATHSPECS: undefined,
+    GIT_GLOB_PATHSPECS: undefined,
+    GIT_NOGLOB_PATHSPECS: undefined,
+    GIT_ICASE_PATHSPECS: undefined,
+  };
+}
+
+export const makeCheckSkillGitIgnore = Effect.gen(function* () {
+  const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
+  const vcs = yield* VcsProcess;
+  return Effect.fn("GitSkillExcludes.checkIgnore")(function* (
+    git: SkillGitLocation,
+    paths: ReadonlyArray<string>,
+  ) {
+    if (paths.length === 0) return [] as ReadonlyArray<SkillGitIgnoreMatch>;
+    if (paths.some((item) => item.length === 0 || item.includes("\0"))) {
+      return yield* Effect.fail("unreadable" as const);
+    }
+    const result = yield* vcs
+      .run({
+        operation: "GitSkillExcludes.checkIgnore",
+        command: "git",
+        cwd: git.repoRoot,
+        args: [
+          ...hardenedSkillGitArgs(git, nullDevice),
+          "check-ignore",
+          "--no-index",
+          "-v",
+          "-n",
+          "-z",
+          "--stdin",
+        ],
+        stdin: `${paths.join("\0")}\0`,
+        allowNonZeroExit: true,
+        env: hardenedSkillGitEnv(git),
+        timeoutMs: SKILL_GIT_READ_TIMEOUT_MS,
+        maxOutputBytes: SKILL_GIT_READ_MAX_OUTPUT_BYTES,
+        outputMode: "error",
+      })
+      .pipe(Effect.mapError(() => "unreadable" as const));
+    if (
+      (result.exitCode !== 0 && result.exitCode !== 1) ||
+      result.stdoutInvalidUtf8 ||
+      result.stdoutTruncated ||
+      !result.stdout.endsWith("\0")
+    ) {
+      return yield* Effect.fail("unreadable" as const);
+    }
+    const fields = result.stdout.slice(0, -1).split("\0");
+    if (fields.length !== paths.length * 4) {
+      return yield* Effect.fail("unreadable" as const);
+    }
+    const matches: SkillGitIgnoreMatch[] = [];
+    for (let index = 0; index < paths.length; index += 1) {
+      const offset = index * 4;
+      const source = fields[offset]!;
+      const lineRaw = fields[offset + 1]!;
+      const pattern = fields[offset + 2]!;
+      const pathname = fields[offset + 3]!;
+      if (pathname !== paths[index]) {
+        return yield* Effect.fail("unreadable" as const);
+      }
+      let line: number | null = null;
+      if (lineRaw !== "") {
+        if (!/^\d+$/u.test(lineRaw)) return yield* Effect.fail("unreadable" as const);
+        line = Number.parseInt(lineRaw, 10);
+      }
+      matches.push({ source, line, pattern, path: pathname });
+    }
+    return matches as ReadonlyArray<SkillGitIgnoreMatch>;
+  });
+});
+
+export const makeListSkillGitTrackedPaths = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
+  const vcs = yield* VcsProcess;
+  return Effect.fn("GitSkillExcludes.listTrackedPaths")(function* (
+    git: SkillGitLocation,
+    pathspecs: { readonly globs: ReadonlyArray<string>; readonly literals: ReadonlyArray<string> },
+  ) {
+    if (pathspecs.globs.length === 0 && pathspecs.literals.length === 0) {
+      return [] as ReadonlyArray<string>;
+    }
+    if (
+      pathspecs.globs.some((item) => item.length === 0 || item.includes("\0")) ||
+      pathspecs.literals.some((item) => item.length === 0 || item.includes("\0"))
+    ) {
+      return yield* Effect.fail("unreadable" as const);
+    }
+    const index = path.join(git.gitDir, "index");
+    const stat = yield* fs.lstat(index).pipe(
+      Effect.catchIf(
+        (e) => e.reason._tag === "NotFound",
+        () => Effect.succeed(null),
+      ),
+      Effect.mapError(() => "unreadable" as const),
+    );
+    if (stat !== null && stat.type !== "File") return yield* Effect.fail("unsafe-index" as const);
+    // Git's shared-index mtime refresh on split-index reads is permitted.
+    const specs = [
+      ...pathspecs.globs.map((glob) => `:(top,glob)${glob}`),
+      ...pathspecs.literals.map((literal) => `:(top,literal)${literal}`),
+    ];
+    const runGit = (
+      args: ReadonlyArray<string>,
+      options?: { readonly indexFile?: string; readonly allowNonZeroExit?: boolean },
+    ) =>
+      vcs
+        .run({
+          operation: "GitSkillExcludes.listTrackedPaths",
+          command: "git",
+          cwd: git.repoRoot,
+          args: [...hardenedSkillGitArgs(git, nullDevice), ...args],
+          env: hardenedSkillGitEnv(git, options?.indexFile),
+          ...(options?.allowNonZeroExit ? { allowNonZeroExit: true } : {}),
+          timeoutMs: SKILL_GIT_READ_TIMEOUT_MS,
+          maxOutputBytes: SKILL_GIT_READ_MAX_OUTPUT_BYTES,
+          outputMode: "error",
+        })
+        .pipe(Effect.mapError(() => "unreadable" as const));
+
+    let result = yield* runGit(["ls-files", "-z", "--with-tree=HEAD", "--", ...specs], {
+      indexFile: index,
+      allowNonZeroExit: true,
+    });
+    if (result.stdoutInvalidUtf8 || result.stdoutTruncated) {
+      return yield* Effect.fail("unreadable" as const);
+    }
+    if (result.exitCode !== 0) {
+      const symbolicRef = yield* runGit(["symbolic-ref", "--quiet", "HEAD"], {
+        allowNonZeroExit: true,
+      });
+      const headCommit = yield* runGit(["rev-parse", "--verify", "--quiet", "HEAD"], {
+        allowNonZeroExit: true,
+      });
+      const isUnbornHead =
+        symbolicRef.exitCode === 0 &&
+        !symbolicRef.stdoutInvalidUtf8 &&
+        !symbolicRef.stdoutTruncated &&
+        symbolicRef.stdout.trim().startsWith("refs/") &&
+        headCommit.exitCode === 1 &&
+        !headCommit.stdoutInvalidUtf8 &&
+        !headCommit.stdoutTruncated &&
+        headCommit.stdout === "" &&
+        headCommit.stderr === "";
+      if (!isUnbornHead) {
+        return yield* Effect.fail("unreadable" as const);
+      }
+      if (stat === null) return [] as ReadonlyArray<string>;
+      result = yield* runGit(["ls-files", "-z", "--", ...specs], { indexFile: index });
+      if (result.stdoutInvalidUtf8 || result.stdoutTruncated) {
+        return yield* Effect.fail("unreadable" as const);
+      }
+    }
+    if (result.stdout === "") return [] as ReadonlyArray<string>;
+    if (!result.stdout.endsWith("\0")) {
+      return yield* Effect.fail("unreadable" as const);
+    }
+    const seen = new Set<string>();
+    const tracked: string[] = [];
+    for (const entry of result.stdout.slice(0, -1).split("\0")) {
+      if (entry.length === 0) return yield* Effect.fail("unreadable" as const);
+      if (!seen.has(entry)) {
+        seen.add(entry);
+        tracked.push(entry);
+      }
+    }
+    return tracked as ReadonlyArray<string>;
+  });
+});
