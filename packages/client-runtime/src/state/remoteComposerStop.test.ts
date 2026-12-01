@@ -701,14 +701,21 @@ it.each(["work changes", "dismissed", "an ordinary Stop is pressed"] as const)(
       expect(view.mutations[2]).toEqual({ kind: "guarded", id: "press-2" });
       view.dismiss();
     }
-    expect(view.getSnapshot().action.kind).toBe("guarded_remote");
-    expect(view.getSnapshot().notice).toBeNull();
-    expect(view.getSnapshot().handlesPress).toBe(reset !== "dismissed");
+    expect(view.getSnapshot()).toMatchObject({
+      action: { kind: "guarded_remote", enabled: true },
+      handlesPress: true,
+      notice: null,
+    });
     if (reset === "dismissed") {
-      view.update({ work });
-      expect(view.getSnapshot().handlesPress).toBe(false);
-      view.update({ work: { ...work } });
-      expect(view.getSnapshot().handlesPress).toBe(true);
+      expect(view.getSnapshot().feedback).toBeNull();
+      await view.press();
+      expect(view.mutations[1]).toEqual({ kind: "guarded", id: "press-2" });
+      view.reads[1]!.emit(decode({ ...wire.local_work, commandId: "press-2" }));
+      expect(view.getSnapshot()).toMatchObject({
+        phase: "settled",
+        handlesPress: true,
+        notice: "local_work",
+      });
     }
     view.unmount();
   },
@@ -842,10 +849,6 @@ it("pins the complete composer presentation fixture", async () => {
   const olderServer = setup({ facts: { guarded: false, threadStop: false } });
   const unsupported = setup({ guarded: async () => "unsupported" });
   await unsupported.press();
-  const mixed = setup();
-  await mixed.press();
-  mixed.reads[0]!.emit(decode(wire.local_work));
-  mixed.dismiss();
   const knownRun = setup({
     options: { client: "mobile", access: "direct" },
     facts: { work: { ...work, runId: RunId.make("live") } },
@@ -859,7 +862,6 @@ it("pins the complete composer presentation fixture", async () => {
     connect_directly: linked.getSnapshot(),
     no_work: idle.getSnapshot(),
     unsupported_dispatch: unsupported.getSnapshot(),
-    dismissed_local_work: mixed.getSnapshot(),
     ordinary_no_capability: olderServer.getSnapshot(),
     known_mobile_run: knownRun.getSnapshot(),
   };
@@ -867,7 +869,6 @@ it("pins the complete composer presentation fixture", async () => {
   linked.unmount();
   idle.unmount();
   unsupported.unmount();
-  mixed.unmount();
   olderServer.unmount();
   knownRun.unmount();
   expect(actual).toEqual(presentation);

@@ -53,7 +53,6 @@ export function createComposerStopStore<C extends object, Legacy>(
 ): ComposerStopController<Legacy> {
   let press: Press<C> | null = null;
   let localWork: ComposerStopWork | null = null;
-  let dismissedLocalWork: ComposerStopWork | null = null;
   let unsupported: C | null = null;
   let connection: C | null = null;
   let reader: AbortController | null = null;
@@ -99,7 +98,6 @@ export function createComposerStopStore<C extends object, Legacy>(
         action,
         guarded: facts.guarded,
         notice,
-        dismissedLocalWork: dismissedLocalWork === facts.work,
       }),
       phase:
         feedback === null ? "cleared" : feedback.headline === "pending" ? "pending" : "settled",
@@ -169,7 +167,6 @@ export function createComposerStopStore<C extends object, Legacy>(
     if (moved) unsupported = null;
     const lost = moved || !facts.guarded || !facts.canOperate;
     if (lost || localWork !== facts.work) localWork = null;
-    if (lost || dismissedLocalWork !== facts.work) dismissedLocalWork = null;
     if (press !== null && (lost || facts.work === null)) {
       stopReading();
       press.readOn = null;
@@ -212,15 +209,11 @@ export function createComposerStopStore<C extends object, Legacy>(
         if (!listeners.delete(entry) || listeners.size !== 0) return;
         unwatch?.();
         unwatch = null;
-        dismissedLocalWork = null;
         clearPress();
         onUnused?.();
       };
     },
-    dismiss: () => {
-      dismissedLocalWork = localWork ?? dismissedLocalWork;
-      clearPress();
-    },
+    dismiss: clearPress,
     async press() {
       if (unwatch === null) return { kind: "ignored" } as const;
       const facts = transport.read();
