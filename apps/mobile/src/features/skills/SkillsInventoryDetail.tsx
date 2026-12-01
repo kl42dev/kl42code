@@ -30,10 +30,8 @@ interface FileEditState {
   readonly draft: string;
   readonly baseContent: string;
   readonly target: SkillsDraftTarget;
-  readonly rereadSeq: number;
   readonly ackRevision: string | null;
   readonly ackContent: string | null;
-  readonly ackRereadSeq: number;
 }
 
 export function SkillsInventoryDetail(props: {
@@ -88,10 +86,7 @@ export function SkillsInventoryDetail(props: {
   const currentRevision = detail.binding?.revision ?? null;
   const currentContent = detail.content;
   const isAcknowledged =
-    edit !== null &&
-    edit.ackRereadSeq === edit.rereadSeq &&
-    edit.ackRevision === currentRevision &&
-    edit.ackContent === currentContent;
+    edit !== null && edit.ackRevision === currentRevision && edit.ackContent === currentContent;
   const needsReloadReview =
     edit !== null &&
     !isAcknowledged &&
@@ -129,11 +124,7 @@ export function SkillsInventoryDetail(props: {
     return runWithFinally(
       async () => {
         const res = await adapter.rereadFile();
-        if (!res.ok) {
-          setError(formatSkillsError(res.error, gt));
-          return;
-        }
-        setEdit((prev) => (prev ? { ...prev, rereadSeq: prev.rereadSeq + 1 } : null));
+        if (!res.ok) setError(formatSkillsError(res.error, gt));
       },
       () => setError(formatSkillsError("operation-failed", gt)),
       () => setSubmitting(null),
@@ -282,7 +273,6 @@ export function SkillsInventoryDetail(props: {
                     draft: content,
                     ackRevision: currentRevision,
                     ackContent: content,
-                    ackRereadSeq: prev.rereadSeq,
                   }
                 : null,
             )
@@ -294,7 +284,6 @@ export function SkillsInventoryDetail(props: {
                     ...prev,
                     ackRevision: currentRevision,
                     ackContent: currentContent,
-                    ackRereadSeq: prev.rereadSeq,
                   }
                 : null,
             )
@@ -361,10 +350,8 @@ export function SkillsInventoryDetail(props: {
                     draft: content,
                     baseContent: content,
                     target: snapshot.target,
-                    rereadSeq: 0,
                     ackRevision: currentRevision,
                     ackContent: currentContent,
-                    ackRereadSeq: 0,
                   });
                 }}
               />

@@ -883,7 +883,21 @@ describe("SkillsManagerView disabled capabilities, receipts, drafts, and conflic
     expect(editor.value).toBe("# Review - draft kept across suspend and conflict");
 
     // 6. Post-conflict reload disables Save until Keep my draft, then Save passes captured target.id and preserves draft on target-changed
-    act(() => screen.publish(skillsManagerFixture.inventory));
+    const invDetail = skillsManagerFixture.inventory.detail;
+    if (invDetail?.kind !== "inventory" || !invDetail.binding) {
+      throw new Error("Missing inventory detail fixture");
+    }
+    const invBinding = invDetail.binding;
+    act(() =>
+      screen.publish({
+        ...skillsManagerFixture.inventory,
+        detail: {
+          ...invDetail,
+          content: "# Review (updated on disk)\n",
+          binding: { ...invBinding, revision: "revision-reloaded" },
+        },
+      }),
+    );
     expect(screen.button("Save")?.disabled).toBe(true);
     await screen.press("Keep my draft");
     screen.adapter.saveFile.mockResolvedValue(skillsManagerFixtureResults.targetChanged);
@@ -2447,5 +2461,58 @@ describe("SkillsManagerView Round C & D regressions", () => {
     expect(createLive.adapter.openCreatedSkill).toHaveBeenCalledExactlyOnceWith(
       discReceipt.createdCopy.ref,
     );
+  });
+
+  it("Round E Item 7: reload rule checks both revision-without-reload (same bytes) and content-without-revision-change independently", async () => {
+    const inv = skillsManagerFixture.inventory;
+    const invDetail = inv.detail;
+    if (invDetail?.kind !== "inventory" || !invDetail.binding) {
+      throw new Error("Missing inventory fixture");
+    }
+    const invBinding = invDetail.binding;
+
+    // Condition 1: revision changes on refresh without a reload (identical bytes) -> requires review
+    using revOnly = mountView(inv);
+    await revOnly.press("Edit");
+    typeValue(inputByLabel(revOnly, "Skill file content")!, "draft-rev-only");
+    act(() =>
+      revOnly.publish({
+        ...inv,
+        detail: {
+          ...invDetail,
+          binding: { ...invBinding, revision: "rev-changed-by-refresh" },
+        },
+      }),
+    );
+    expect(revOnly.adapter.rereadFile).not.toHaveBeenCalled();
+    expect(revOnly.button("Save")?.disabled).toBe(true);
+    expect(revOnly.container.textContent).toContain("Reloaded file from disk");
+    await revOnly.press("Keep my draft");
+    expect(revOnly.button("Save")?.disabled).toBe(false);
+
+    // Condition 2: disk content changes without a revision change -> requires review
+    using contentOnly = mountView(inv);
+    await contentOnly.press("Edit");
+    typeValue(inputByLabel(contentOnly, "Skill file content")!, "draft-content-only");
+    act(() =>
+      contentOnly.publish({
+        ...inv,
+        detail: { ...invDetail, content: "# Changed bytes same revision\n" },
+      }),
+    );
+    expect(contentOnly.adapter.rereadFile).not.toHaveBeenCalled();
+    expect(contentOnly.button("Save")?.disabled).toBe(true);
+    expect(contentOnly.container.textContent).toContain("# Changed bytes same revision");
+    await contentOnly.press("Keep my draft");
+    expect(contentOnly.button("Save")?.disabled).toBe(false);
+
+    // Unchanged stale reload (same revision and same content) does not require re-review
+    using unchanged = mountView(inv);
+    await unchanged.press("Edit");
+    typeValue(inputByLabel(unchanged, "Skill file content")!, "draft-unchanged-disk");
+    act(() => unchanged.publish(skillsManagerFixture.staleDetail));
+    act(() => unchanged.publish(inv));
+    expect(unchanged.button("Save")?.disabled).toBe(false);
+    expect(unchanged.container.textContent).not.toContain("Reloaded file from disk");
   });
 });
