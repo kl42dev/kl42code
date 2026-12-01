@@ -196,6 +196,64 @@ describe("resolveMobileComposerActions", () => {
       showStopBesideSend: false,
     });
   });
+
+  it("keeps a model-owned Stop beside Send when drafting or editing a queued message, without altering gate-off draft behaviour", () => {
+    const withDraft = resolveMobileComposerActions({
+      hasContent: true,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      guardedStopHandlesPress: true,
+    });
+    expect(withDraft).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: true,
+    });
+
+    const withQueuedEdit = resolveMobileComposerActions({
+      hasContent: false,
+      canStopThread: true,
+      isEditingQueuedMessage: true,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      guardedStopHandlesPress: true,
+    });
+    expect(withQueuedEdit).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: true,
+    });
+
+    const emptyGuarded = resolveMobileComposerActions({
+      hasContent: false,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      guardedStopHandlesPress: true,
+    });
+    expect(emptyGuarded).toMatchObject({
+      showStopAction: true,
+      showStopBesideSend: false,
+    });
+
+    const gateOffDraft = resolveMobileComposerActions({
+      hasContent: true,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      guardedStopHandlesPress: false,
+    });
+    expect(gateOffDraft).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: false,
+    });
+  });
 });
 
 describe("resolveComposerStopAccessibilityLabel", () => {

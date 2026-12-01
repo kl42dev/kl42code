@@ -351,6 +351,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     hasResumeHandler: onResumeQueue !== null,
     resumeBlockedReason: props.resumeBlockedReason,
     hasInterruptibleRecovery: props.hasInterruptibleRecovery === true,
+    guardedStopHandlesPress: props.guardedStopHandlesPress === true,
   });
   const showStopAction = composerActions.showStopAction;
   const showResumeAction = composerActions.showResumeAction;
@@ -1187,7 +1188,11 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                       <ComposerActionButton
                         size={usesLargeControls ? "large" : "regular"}
                         enforceAndroidTouchMinimum
-                        accessibilityLabel={gt("Stop agent")}
+                        accessibilityLabel={
+                          props.guardedStopHandlesPress === true
+                            ? stopThreadAccessibilityLabel
+                            : gt("Stop agent")
+                        }
                         icon="stop.fill"
                         variant="danger"
                         disabled={stopButtonDisabled}
@@ -1275,7 +1280,11 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                         <ComposerActionButton
                           size={usesLargeControls ? "large" : "regular"}
                           enforceAndroidTouchMinimum
-                          accessibilityLabel={gt("Stop agent")}
+                          accessibilityLabel={
+                            props.guardedStopHandlesPress === true
+                              ? stopThreadAccessibilityLabel
+                              : gt("Stop agent")
+                          }
                           icon="stop.fill"
                           variant="danger"
                           disabled={stopButtonDisabled}
