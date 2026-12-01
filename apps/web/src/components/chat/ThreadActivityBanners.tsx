@@ -118,7 +118,7 @@ export function remoteComposerStopBannerItem(
     occurrences.set(data, occurrence);
     return { entry, key: `${occurrence}:${data}` };
   });
-  return {
+  const banner: ComposerBannerStackItem = {
     id: "remote-composer-stop",
     variant: feedback.headline === "confirmed" ? "success" : "info",
     icon: <CircleStopIcon />,
@@ -126,6 +126,10 @@ export function remoteComposerStopBannerItem(
     ...(snapshot.canDismiss
       ? { onDismiss: dismiss, dismissLabel: resolve(msg("Dismiss Stop result")) }
       : {}),
+  };
+  if (snapshot.notice === null && entries.length === 0) return banner;
+  return {
+    ...banner,
     children: (
       <>
         {snapshot.notice === null ? null : (
@@ -136,7 +140,7 @@ export function remoteComposerStopBannerItem(
         {entries.length === 0 ? null : (
           <ComposerBanner.Scroll>
             <ComposerBanner.Body>
-              <ul className="grid gap-1 pb-1">
+              <ul className="grid gap-1 pb-1 [--inline-button-text-align:start] [--inline-button-white-space:normal]">
                 {entries.map(({ entry, key }) => (
                   <li key={key}>
                     <div className="flex flex-wrap items-baseline gap-x-2">

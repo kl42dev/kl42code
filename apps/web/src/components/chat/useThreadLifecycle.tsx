@@ -750,7 +750,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           turnItems,
           // Interrupt stops the active run first, not this work; the composer owns that Stop.
           stopDisabled:
-            modelStop?.pending ?? (runIsLive || !canOperateThread || isStoppingBackgroundWork),
+            runIsLive || (modelStop?.pending ?? (!canOperateThread || isStoppingBackgroundWork)),
           stopping: modelStop?.pending ?? isStoppingBackgroundWork,
           onStop: handleStopBackgroundWorkStable,
           onOpenThread: onOpenRelatedThreadStable,
