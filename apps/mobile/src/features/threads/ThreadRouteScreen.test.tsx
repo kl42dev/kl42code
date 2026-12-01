@@ -1166,6 +1166,7 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     let seq = 0;
     const guardedCalls: CommandId[] = [];
     const legacyCalls: Array<RunId | undefined> = [];
+    const legacySignals: Array<AbortSignal | undefined> = [];
     const readers: Array<{
       readonly emit: (frame: RemoteComposerStopFeedbackV1) => boolean;
       readonly signal: AbortSignal;
@@ -1190,8 +1191,9 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
         now: () => 0,
         after: () => () => {},
         commandId: async () => CommandId.make(`${options?.prefix ?? "cmd-route"}-${++seq}`),
-        legacy: (runId) => {
+        legacy: (runId, signal) => {
           legacyCalls.push(runId);
+          legacySignals.push(signal);
           return options?.legacy
             ? options.legacy(runId)
             : Promise.resolve(Exit.succeed({ sequence: 1 }));
@@ -1219,6 +1221,7 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       store,
       guardedCalls,
       legacyCalls,
+      legacySignals,
       readers,
       setWork: (next: typeof work) => {
         work = next;
@@ -1648,13 +1651,93 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
     },
   );
 
-  it("disables both question card Stop pills with pending hint while an ordinary follow-up is pending and keeps legacy question Stop unchanged", async () => {
+  function makePendingQuestion(): PendingUserInput {
+    return {
+      requestId: "req-question-stop",
+      responseCapability: "resumable",
+      questions: [
+        {
+          id: "q-1",
+          header: "Confirmation",
+          question: "Proceed?",
+          options: [],
+          allowCustomAnswer: false,
+        },
+      ],
+    } as unknown as PendingUserInput;
+  }
+
+  it("disables both question card Stop pills with pending hint during a model-owned guarded press and re-enables them on settlement", async () => {
+    const guardedReply = Promise.withResolvers<"accepted">();
+    const harness = createTestStopStore({
+      prefix: "cmd-question-guarded",
+      guarded: () => guardedReply.promise,
+    });
+    mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), harness.store);
+    mocks.activePendingUserInput = makePendingQuestion();
+    renderRoute();
+
+    const initialStops = [
+      ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Stop"]'),
+    ];
+    expect(initialStops).toHaveLength(2);
+    expect(initialStops.map((button) => button.disabled)).toEqual([false, false]);
+    expect(initialStops.map((button) => button.getAttribute("aria-description"))).toEqual([
+      null,
+      null,
+    ]);
+
+    try {
+      await act(async () => {
+        initialStops[0]!.click();
+      });
+      expect(harness.guardedCalls).toEqual([CommandId.make("cmd-question-guarded-1")]);
+      expect(harness.store.getSnapshot()).toMatchObject({ handlesPress: true, phase: "pending" });
+
+      const pendingStops = [
+        ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Stop"]'),
+      ];
+      expect(pendingStops).toHaveLength(2);
+      expect(pendingStops.map((button) => button.disabled)).toEqual([true, true]);
+      expect(pendingStops.map((button) => button.getAttribute("aria-description"))).toEqual([
+        "Stopping...",
+        "Stopping...",
+      ]);
+    } finally {
+      await act(async () => {
+        guardedReply.resolve("accepted");
+      });
+    }
+
+    act(() => {
+      harness.readers[0]!.emit(
+        decodeFeedbackFrame({
+          ...wireFixture.removed,
+          commandId: CommandId.make("cmd-question-guarded-1"),
+          threadId: mocks.selectedThreadRef.threadId,
+        }),
+      );
+    });
+    expect(harness.store.getSnapshot().phase).toBe("settled");
+    const settledStops = [
+      ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Stop"]'),
+    ];
+    expect(settledStops).toHaveLength(2);
+    expect(settledStops.map((button) => button.disabled)).toEqual([false, false]);
+    expect(settledStops.map((button) => button.getAttribute("aria-description"))).toEqual([
+      null,
+      null,
+    ]);
+  });
+
+  it("hands the question card Stop back to the legacy control when a local run starts during a held local_work follow-up", async () => {
     const legacyReply = Promise.withResolvers<Exit.Exit<{ readonly sequence: number }, never>>();
     const harness = createTestStopStore({
-      prefix: "cmd-question",
+      prefix: "cmd-question-f11",
       legacy: () => legacyReply.promise,
     });
     mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), harness.store);
+    mocks.interruptTurn.mockResolvedValue({ _tag: "Success" });
     renderRoute();
 
     await act(async () => {
@@ -1666,7 +1749,7 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       harness.readers[0]!.emit(
         decodeFeedbackFrame({
           ...wireFixture.local_work,
-          commandId: CommandId.make("cmd-question-1"),
+          commandId: CommandId.make("cmd-question-f11-1"),
           threadId: mocks.selectedThreadRef.threadId,
         }),
       );
@@ -1677,55 +1760,65 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       ).click();
     });
     expect(harness.legacyCalls).toHaveLength(1);
+    expect(harness.legacySignals[0]?.aborted).toBe(false);
+    expect(harness.store.getSnapshot()).toMatchObject({
+      handlesPress: true,
+      phase: "pending",
+      notice: "local_work",
+    });
 
     try {
+      // F-11: starting a live local run ends the refusal, aborts the follow-up wait, and hands question Stop back to legacy.
+      const localRunId = RunId.make("run-question");
       act(() => {
-        harness.setWork({ remoteOnly: false, hasWork: true, runId: RunId.make("run-question") });
-        mocks.activePendingUserInput = {
-          requestId: "req-question-stop",
-          responseCapability: "resumable",
-          questions: [
-            {
-              id: "q-1",
-              header: "Confirmation",
-              question: "Proceed?",
-              options: [],
-              allowCustomAnswer: false,
-            },
-          ],
-        } as unknown as PendingUserInput;
+        harness.setWork({ remoteOnly: false, hasWork: true, runId: localRunId });
+        mocks.interruptibleRunId = localRunId;
+        mocks.activePendingUserInput = makePendingQuestion();
       });
       renderRoute();
 
-      expect(harness.store.getSnapshot()).toMatchObject({ handlesPress: true, phase: "pending" });
-      const questionStops = [
+      expect(harness.legacySignals[0]?.aborted).toBe(true);
+      expect(harness.store.getSnapshot()).toMatchObject({
+        handlesPress: false,
+        phase: "cleared",
+        notice: null,
+        feedback: null,
+      });
+
+      const legacyStops = [
         ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Stop"]'),
       ];
-      expect(questionStops).toHaveLength(2);
-      expect(questionStops.map((button) => button.disabled)).toEqual([true, true]);
-      expect(questionStops.map((button) => button.getAttribute("aria-description"))).toEqual([
-        "Stopping...",
-        "Stopping...",
+      expect(legacyStops).toHaveLength(2);
+      expect(legacyStops.map((button) => button.disabled)).toEqual([false, false]);
+      expect(legacyStops.map((button) => button.getAttribute("aria-description"))).toEqual([
+        null,
+        null,
       ]);
-      expect(harness.legacyCalls).toHaveLength(1);
-      expect(harness.guardedCalls).toHaveLength(1);
+
+      await act(async () => {
+        legacyStops[0]!.click();
+      });
+      expect(mocks.interruptTurn).toHaveBeenCalledExactlyOnceWith({
+        environmentId: mocks.selectedThreadRef.environmentId,
+        input: { threadId: mocks.selectedThreadRef.threadId, runId: localRunId },
+      });
+
+      // Legacy permission gating applies once handlesPress is false.
+      mocks.canOperateThread = false;
+      renderRoute();
+      const deniedStops = [
+        ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Stop"]'),
+      ];
+      expect(deniedStops.map((button) => button.disabled)).toEqual([true, true]);
+      expect(deniedStops.map((button) => button.getAttribute("aria-description"))).toEqual([
+        null,
+        null,
+      ]);
     } finally {
       await act(async () => {
         legacyReply.resolve(Exit.succeed({ sequence: 1 }));
       });
     }
-
-    // Once the follow-up settles and handlesPress is false, both question Stop pills follow legacy !canOperateThread with no hint.
-    expect(harness.store.getSnapshot().handlesPress).toBe(false);
-    const legacyStops = [
-      ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Stop"]'),
-    ];
-    expect(legacyStops).toHaveLength(2);
-    expect(legacyStops.map((button) => button.disabled)).toEqual([false, false]);
-    expect(legacyStops.map((button) => button.getAttribute("aria-description"))).toEqual([
-      null,
-      null,
-    ]);
   });
 });
 
