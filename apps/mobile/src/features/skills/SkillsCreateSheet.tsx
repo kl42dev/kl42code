@@ -1,12 +1,8 @@
 import {
   skillCreationPath,
-  type SkillsCreationOption,
-  type SkillsDraftTarget,
   type SkillsManagerAdapter,
   type SkillsManagerSnapshot,
-  type SkillsTargetId,
 } from "@t3tools/client-runtime/state/skillsManager";
-import type { ActivePromptSkillScope, ProviderInstanceId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
 import { Alert, ScrollView, View } from "react-native";
@@ -18,58 +14,13 @@ import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
 import { useHardwareBack } from "../../lib/backHandler";
 import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
-import { SkillsCreateResultCard, SkillsCreateTargetFields } from "./SkillsCreateTargetFields";
+import {
+  initialCreateForm,
+  SkillsCreateResultCard,
+  SkillsCreateTargetFields,
+} from "./SkillsCreateTargetFields";
 import { runWithFinally, type SkillsDirtyDraft } from "./skillsDetailTypes";
 import { formatSkillsError } from "./skillsReasonLabels";
-
-type CreateLocations = Readonly<Record<ActivePromptSkillScope, SkillsCreationOption>>;
-
-interface CreatedResult {
-  readonly message: string;
-  readonly name: string;
-  readonly target: SkillsTargetId;
-}
-
-interface CreateFormState {
-  readonly initialInstanceId: ProviderInstanceId | undefined;
-  readonly initialScope: ActivePromptSkillScope;
-  readonly capturedTarget: SkillsDraftTarget;
-  readonly capturedInstanceId: ProviderInstanceId | undefined;
-  readonly capturedInstanceLabel: string | null;
-  readonly capturedLocations: CreateLocations | null;
-  readonly instanceId: ProviderInstanceId | undefined;
-  readonly scope: ActivePromptSkillScope;
-  readonly name: string;
-  readonly description: string;
-  readonly body: string;
-  readonly pinOnCreate: boolean;
-  readonly createdResult: CreatedResult | null;
-  readonly version: number;
-}
-
-function initialCreateForm(snapshot: SkillsManagerSnapshot, version: number): CreateFormState {
-  const first =
-    snapshot.creatableInstances.find((item) => item.create.enabled) ??
-    snapshot.creatableInstances[0] ??
-    null;
-  const scope: ActivePromptSkillScope = first?.defaultLocation ?? "user";
-  return {
-    initialInstanceId: first?.instanceId,
-    initialScope: scope,
-    capturedTarget: snapshot.target,
-    capturedInstanceId: first?.instanceId,
-    capturedInstanceLabel: first?.label ?? null,
-    capturedLocations: first?.locations ?? null,
-    instanceId: first?.instanceId,
-    scope,
-    name: "",
-    description: "",
-    body: "",
-    pinOnCreate: false,
-    createdResult: null,
-    version,
-  };
-}
 
 export function SkillsCreateSheet(props: {
   readonly adapter: SkillsManagerAdapter;

@@ -1,10 +1,14 @@
-import type { SkillsCapability } from "@t3tools/client-runtime/state/skillsManager";
+import type {
+  SkillsCapability,
+  SkillsPinTarget,
+} from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
 import { View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
+import { pinTargetLabel } from "./skillsLabels";
 
 /** Revision-checked file editor and post-reload comparison panel for SkillsInventoryDetail. */
 export function SkillsFileEditor(props: {
@@ -89,6 +93,46 @@ export function SkillsFileEditor(props: {
           onPress={onSave}
         />
         <Button size="compact" tone="text" label={gt("Cancel")} onPress={onCancel} />
+      </View>
+    </View>
+  );
+}
+
+/** Delete confirmation panel naming the skill path and optional pin cleanup scope. */
+export function SkillsDeleteConfirmCard(props: {
+  readonly name: string;
+  readonly displayPath: string | undefined;
+  readonly cleanupTarget: SkillsPinTarget | null | undefined;
+  readonly deleteCapability: SkillsCapability;
+  readonly onConfirm: () => void;
+  readonly onCancel: () => void;
+}) {
+  const gt = useGT();
+  return (
+    <View className="gap-2 rounded-xl border border-border bg-card p-3">
+      <Text className="text-xs font-t3-medium text-foreground">
+        {gt("Delete {name}?", { name: props.name })}
+      </Text>
+      {props.displayPath ? (
+        <Text selectable className="font-mono text-xs text-foreground-muted">
+          {props.displayPath}
+        </Text>
+      ) : null}
+      <Text className="text-xs text-foreground-muted">
+        {props.cleanupTarget
+          ? gt("If no other copy remains, also unpins from {scope}.", {
+              scope: pinTargetLabel(props.cleanupTarget, gt),
+            })
+          : gt("Removes the file on disk without changing pins.")}
+      </Text>
+      <View className="flex-row flex-wrap gap-2">
+        <SkillsActionButton
+          capability={props.deleteCapability}
+          tone="danger"
+          label={gt("Confirm delete")}
+          onPress={props.onConfirm}
+        />
+        <Button size="compact" tone="text" label={gt("Cancel")} onPress={props.onCancel} />
       </View>
     </View>
   );

@@ -3,7 +3,9 @@ import type {
   SkillsCreatedCopy,
   SkillsCreatedCopyRef,
   SkillsCreationOption,
+  SkillsDraftTarget,
   SkillsManagerSnapshot,
+  SkillsTargetId,
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { ActivePromptSkillScope, ProviderInstanceId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
@@ -15,6 +17,57 @@ import { SkillsActionButton, SkillsRadioPill } from "./SkillsControlPrimitives";
 import { creationPathPrecisionLabel, unavailableReasonLabel } from "./skillsReasonLabels";
 
 type SkillsCreatableInstance = SkillsManagerSnapshot["creatableInstances"][number];
+type CreateLocations = Readonly<Record<ActivePromptSkillScope, SkillsCreationOption>>;
+
+export interface CreatedResult {
+  readonly message: string;
+  readonly name: string;
+  readonly target: SkillsTargetId;
+}
+
+export interface CreateFormState {
+  readonly initialInstanceId: ProviderInstanceId | undefined;
+  readonly initialScope: ActivePromptSkillScope;
+  readonly capturedTarget: SkillsDraftTarget;
+  readonly capturedInstanceId: ProviderInstanceId | undefined;
+  readonly capturedInstanceLabel: string | null;
+  readonly capturedLocations: CreateLocations | null;
+  readonly instanceId: ProviderInstanceId | undefined;
+  readonly scope: ActivePromptSkillScope;
+  readonly name: string;
+  readonly description: string;
+  readonly body: string;
+  readonly pinOnCreate: boolean;
+  readonly createdResult: CreatedResult | null;
+  readonly version: number;
+}
+
+export function initialCreateForm(
+  snapshot: SkillsManagerSnapshot,
+  version: number,
+): CreateFormState {
+  const first =
+    snapshot.creatableInstances.find((item) => item.create.enabled) ??
+    snapshot.creatableInstances[0] ??
+    null;
+  const scope: ActivePromptSkillScope = first?.defaultLocation ?? "user";
+  return {
+    initialInstanceId: first?.instanceId,
+    initialScope: scope,
+    capturedTarget: snapshot.target,
+    capturedInstanceId: first?.instanceId,
+    capturedInstanceLabel: first?.label ?? null,
+    capturedLocations: first?.locations ?? null,
+    instanceId: first?.instanceId,
+    scope,
+    name: "",
+    description: "",
+    body: "",
+    pinOnCreate: false,
+    createdResult: null,
+    version,
+  };
+}
 
 /** Provider, save-location, and destination-path fields for SkillsCreateSheet. */
 export function SkillsCreateTargetFields(props: {

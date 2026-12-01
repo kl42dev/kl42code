@@ -2,7 +2,6 @@ import type {
   SkillsDetail,
   SkillsManagerAdapter,
   SkillsManagerSnapshot,
-  SkillsPackageTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -23,7 +22,12 @@ import { SkillsLocalDetail } from "./SkillsLocalDetail";
 import { SkillsLocalPackageTools } from "./SkillsLocalPackageTools";
 import { SkillsPinsDetail } from "./SkillsPinsDetail";
 import { SkillsPublishReviewDetail, SkillsPullReviewDetail } from "./SkillsReviewDetail";
-import type { SkillsDetailLeaveGuard, SkillsDirtyDraft } from "./skillsDetailTypes";
+import {
+  detailIdentityKey,
+  toolsParentKey,
+  type SkillsDetailLeaveGuard,
+  type SkillsDirtyDraft,
+} from "./skillsDetailTypes";
 import {
   detailOperationLabel,
   detailStatusBannerText,
@@ -56,46 +60,6 @@ function detailTitle(detail: SkillsDetail, gt: GtFn): string {
       return gt("Review pull");
     case "publish":
       return gt("Review publish");
-  }
-}
-
-function toolsParentKey(
-  toolsTarget: SkillsPackageTarget | null,
-  snapshot: SkillsManagerSnapshot,
-): string | null {
-  if (!toolsTarget) return null;
-  if (toolsTarget.kind === "local") {
-    return `tools:local:${snapshot.target.environmentId}:${snapshot.target.project?.projectId ?? "env"}`;
-  }
-  return `tools:connect:${toolsTarget.scope ?? "account"}:${toolsTarget.packageId ?? ""}`;
-}
-
-function detailIdentityKey(
-  detail: SkillsDetail | null,
-  toolsTarget: SkillsPackageTarget | null,
-  snapshot: SkillsManagerSnapshot,
-): string | null {
-  if (detail === null) return toolsParentKey(toolsTarget, snapshot);
-  switch (detail.kind) {
-    case "inventory":
-      return `inventory:${detail.copyIdentity.copyId}`;
-    case "pins":
-      return `pins:${detail.scope}:${detail.driver ?? ""}`;
-    case "connect":
-      return `connect:${detail.row.id}:${detail.action?.source.scope ?? "pick"}`;
-    case "instructions":
-      return `instructions:${detail.value.source}`;
-    case "local":
-      return `local:${detail.ref.packageId}:${detail.ref.revisionId}`;
-    case "checkout":
-      return `checkout:${detail.registered ? "reg" : "wt"}:${detail.path}`;
-    case "package":
-      return toolsParentKey(detail.target, snapshot);
-    case "pull":
-    case "publish":
-      return `${detail.kind}:${detail.review.reviewId}`;
-    default:
-      return detail.kind;
   }
 }
 

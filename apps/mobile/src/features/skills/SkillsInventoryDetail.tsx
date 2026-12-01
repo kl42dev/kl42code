@@ -10,9 +10,8 @@ import { Alert, View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
-import { Button } from "../../components/ui/Button";
 import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
-import { SkillsFileEditor } from "./SkillsFileEditor";
+import { SkillsDeleteConfirmCard, SkillsFileEditor } from "./SkillsFileEditor";
 import { runWithFinally, type SkillsDetailLeaveGuard } from "./skillsDetailTypes";
 import {
   badgeLabel,
@@ -22,7 +21,6 @@ import {
   disabledReasonLabel,
   fileReadStatusLabel,
   observationResolutionLabel,
-  pinTargetLabel,
 } from "./skillsLabels";
 import { formatSkillsError } from "./skillsReasonLabels";
 
@@ -308,37 +306,14 @@ export function SkillsInventoryDetail(props: {
       {!edit ? (
         <View className="gap-2">
           {confirmDelete ? (
-            <View className="gap-2 rounded-xl border border-border bg-card p-3">
-              <Text className="text-xs font-t3-medium text-foreground">
-                {gt("Delete {name}?", { name: detail.copyIdentity.name })}
-              </Text>
-              {detail.displayPath ? (
-                <Text selectable className="font-mono text-xs text-foreground-muted">
-                  {detail.displayPath}
-                </Text>
-              ) : null}
-              <Text className="text-xs text-foreground-muted">
-                {detail.cleanupTarget
-                  ? gt("If no other copy remains, also unpins from {scope}.", {
-                      scope: pinTargetLabel(detail.cleanupTarget, gt),
-                    })
-                  : gt("Removes the file on disk without changing pins.")}
-              </Text>
-              <View className="flex-row flex-wrap gap-2">
-                <SkillsActionButton
-                  capability={deleteCap}
-                  tone="danger"
-                  label={gt("Confirm delete")}
-                  onPress={() => void handleDelete()}
-                />
-                <Button
-                  size="compact"
-                  tone="text"
-                  label={gt("Cancel")}
-                  onPress={() => setConfirmDelete(false)}
-                />
-              </View>
-            </View>
+            <SkillsDeleteConfirmCard
+              name={detail.copyIdentity.name}
+              displayPath={detail.displayPath}
+              cleanupTarget={detail.cleanupTarget}
+              deleteCapability={deleteCap}
+              onConfirm={() => void handleDelete()}
+              onCancel={() => setConfirmDelete(false)}
+            />
           ) : (
             <View className="flex-row flex-wrap gap-2">
               <SkillsActionButton
