@@ -4,7 +4,7 @@ import type {
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -44,8 +44,26 @@ export function SkillsInventoryDetail(props: {
   const baseContent = fileDraft?.baseContent ?? detail.content ?? "";
   const draftTarget = fileDraft?.target ?? null;
 
+  const isConflictState = detail.saveError === "conflict";
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records conflict state on the session draft so post-conflict reread requires explicit comparison
+  useEffect(() => {
+    if (fileDraft && isConflictState && !fileDraft.hadConflict) {
+      drafts.markFileConflict();
+    }
+  }, [drafts, fileDraft, isConflictState]);
+
+  const unreviewedReload =
+    fileDraft && !isConflictState && snapshot.detailStatus !== "stale"
+      ? (fileDraft.conflictReread?.content ??
+        (fileDraft.hadConflict && detail.content !== null && detail.content !== baseContent
+          ? detail.content
+          : null))
+      : null;
+
   const diskDiffersFromBase =
     editing &&
+    unreviewedReload === null &&
     detail.content !== null &&
     detail.content !== baseContent &&
     detail.content !== draft;
@@ -64,6 +82,7 @@ export function SkillsInventoryDetail(props: {
     drafts.endSubmit();
     setSubmitting(null);
     if (!res.ok) {
+      if (res.error === "conflict") drafts.markFileConflict();
       setError(formatSkillsError(res.error, gt));
       return;
     }
@@ -73,9 +92,17 @@ export function SkillsInventoryDetail(props: {
   const handleReread = async () => {
     setError(null);
     setSubmitting("reread");
+    const wasConflict = isConflictState || Boolean(fileDraft?.hadConflict);
     const res = await adapter.rereadFile();
     setSubmitting(null);
-    if (!res.ok) setError(formatSkillsError(res.error, gt));
+    if (!res.ok) {
+      setError(formatSkillsError(res.error, gt));
+      return;
+    }
+    const latest = adapter.getSnapshot().detail;
+    if (wasConflict && latest?.kind === "inventory" && latest.content !== null) {
+      drafts.recordConflictReread(latest.binding?.revision ?? null, latest.content);
+    }
   };
 
   const handleCancelEdit = () => {
@@ -206,6 +233,33 @@ export function SkillsInventoryDetail(props: {
       ) : null}
       {editing ? (
         <View className="gap-3">
+          {unreviewedReload !== null ? (
+            <View className="gap-2 rounded-xl border border-border bg-card p-3">
+              <Text
+                accessibilityRole="alert"
+                className="text-xs font-t3-semibold text-warning-foreground"
+              >
+                {gt("Reloaded file from disk")}
+              </Text>
+              <Text selectable className="font-mono text-xs text-foreground">
+                {unreviewedReload}
+              </Text>
+              <View className="flex-row flex-wrap gap-2">
+                <Button
+                  size="compact"
+                  tone="secondary"
+                  label={gt("Use reloaded copy")}
+                  onPress={() => drafts.adoptReloadedFile(unreviewedReload)}
+                />
+                <Button
+                  size="compact"
+                  tone="secondary"
+                  label={gt("Keep my draft")}
+                  onPress={() => drafts.keepFileDraftOverReload()}
+                />
+              </View>
+            </View>
+          ) : null}
           <AppTextInput
             accessibilityLabel={gt("Skill file content")}
             multiline
@@ -227,6 +281,13 @@ export function SkillsInventoryDetail(props: {
           <View className="flex-row flex-wrap gap-2">
             <SkillsActionButton
               capability={saveCap}
+              overrideDisabledReason={
+                unreviewedReload !== null
+                  ? gt(
+                      "Review the reloaded file and choose Keep my draft or Use reloaded copy before saving.",
+                    )
+                  : undefined
+              }
               tone="primary"
               label={submitting === "save" ? gt("Saving…") : gt("Save")}
               onPress={() => void handleSave()}

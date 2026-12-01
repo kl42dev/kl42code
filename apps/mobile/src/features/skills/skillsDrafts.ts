@@ -15,6 +15,12 @@ export interface SkillsFileDraft {
   readonly displayPath: string | null;
   readonly baseContent: string;
   readonly text: string;
+  readonly hadConflict: boolean;
+  /** Unseen disk copy from a post-conflict reread; held until the user adopts it or keeps their draft. */
+  readonly conflictReread: {
+    readonly revision: string | null;
+    readonly content: string;
+  } | null;
 }
 
 type CreateLocations = Readonly<Record<ActivePromptSkillScope, SkillsCreationOption>>;
@@ -116,7 +122,10 @@ export interface SkillsDraftStore {
     readonly baseContent: string;
   }) => void;
   readonly setFileText: (text: string) => void;
+  readonly markFileConflict: () => void;
+  readonly recordConflictReread: (revision: string | null, content: string) => void;
   readonly adoptReloadedFile: (content: string) => void;
+  readonly keepFileDraftOverReload: () => void;
   readonly clearFileDraft: () => void;
   readonly openCreate: (defaults: SkillsCreateDefaults) => void;
   readonly closeCreate: () => void;
@@ -190,12 +199,31 @@ export function createSkillsDraftStore(): SkillsDraftStore {
         file: {
           ...input,
           text: input.baseContent,
+          hadConflict: false,
+          conflictReread: null,
         },
       });
     },
     setFileText(text) {
       if (!state.file || state.file.text === text) return;
       set({ ...state, file: { ...state.file, text } });
+    },
+    markFileConflict() {
+      if (!state.file || state.file.hadConflict) return;
+      set({ ...state, file: { ...state.file, hadConflict: true } });
+    },
+    recordConflictReread(revision, content) {
+      if (!state.file) return;
+      if (
+        state.file.conflictReread?.revision === revision &&
+        state.file.conflictReread?.content === content
+      ) {
+        return;
+      }
+      set({
+        ...state,
+        file: { ...state.file, hadConflict: true, conflictReread: { revision, content } },
+      });
     },
     adoptReloadedFile(content) {
       if (!state.file) return;
@@ -205,7 +233,16 @@ export function createSkillsDraftStore(): SkillsDraftStore {
           ...state.file,
           baseContent: content,
           text: content,
+          hadConflict: false,
+          conflictReread: null,
         },
+      });
+    },
+    keepFileDraftOverReload() {
+      if (!state.file) return;
+      set({
+        ...state,
+        file: { ...state.file, hadConflict: false, conflictReread: null },
       });
     },
     clearFileDraft() {

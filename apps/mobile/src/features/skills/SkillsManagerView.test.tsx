@@ -922,8 +922,10 @@ describe("SkillsManagerView disabled capabilities, receipts, drafts, and conflic
     expect(screen.adapter.rereadFile).toHaveBeenCalledTimes(1);
     expect(editor.value).toBe("# Review - draft kept across suspend and conflict");
 
-    // 6. Save passes captured target.id and preserves draft on target-changed
+    // 6. Post-conflict reload disables Save until Keep my draft, then Save passes captured target.id and preserves draft on target-changed
     act(() => screen.publish(skillsManagerFixture.inventory));
+    expect(screen.button("Save")?.disabled).toBe(true);
+    await screen.press("Keep my draft");
     screen.adapter.saveFile.mockResolvedValue(skillsManagerFixtureResults.targetChanged);
     await screen.press("Save");
     expect(screen.adapter.saveFile).toHaveBeenCalledWith(
@@ -1897,6 +1899,61 @@ describe("SkillsManagerView Round C regressions", () => {
     expect(connectScreen.adapter.closeDetail).toHaveBeenCalledTimes(1);
     act(() => connectScreen.publish(historyFixture));
     expect(connectScreen.button("RC chosen")?.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("Round C P1-5: reread after conflict displays reloaded disk text beside draft and disables Save until Keep my draft or Use reloaded copy", async () => {
+    const fixture = skillsManagerFixture.inventory;
+    if (fixture.detail?.kind !== "inventory" || !fixture.detail.binding) {
+      throw new Error("Missing file binding");
+    }
+    const invDetail = fixture.detail;
+    const invBinding = fixture.detail.binding;
+    using screen = mountView(fixture);
+    await screen.press("Edit");
+    typeValue(inputByLabel(screen, "Skill file content")!, "my unsaved draft");
+    act(() => screen.publish(skillsManagerFixture.recoverableFileConflict));
+    screen.adapter.rereadFile.mockImplementationOnce(async () => {
+      screen.publish({
+        ...fixture,
+        detail: {
+          ...invDetail,
+          content: "server-authored changes",
+          binding: { ...invBinding, revision: "rc-new-revision" },
+        },
+      });
+      return { ok: true, value: undefined };
+    });
+    await screen.press("Reload copy");
+    expect(inputByLabel(screen, "Skill file content")?.value).toBe("my unsaved draft");
+    expect(screen.container.textContent).toContain("server-authored changes");
+    expect(screen.button("Save")?.disabled).toBe(true);
+    await screen.press("Keep my draft");
+    expect(inputByLabel(screen, "Skill file content")?.value).toBe("my unsaved draft");
+    expect(screen.button("Save")?.disabled).toBe(false);
+    await screen.press("Save");
+    expect(screen.adapter.saveFile).toHaveBeenCalledWith("my unsaved draft", fixture.target.id);
+
+    // Adopting the reloaded copy replaces the draft with disk content and clears the conflict banner
+    using adoptScreen = mountView(fixture);
+    await adoptScreen.press("Edit");
+    typeValue(inputByLabel(adoptScreen, "Skill file content")!, "stale local draft");
+    act(() => adoptScreen.publish(skillsManagerFixture.recoverableFileConflict));
+    adoptScreen.adapter.rereadFile.mockImplementationOnce(async () => {
+      adoptScreen.publish({
+        ...fixture,
+        detail: {
+          ...invDetail,
+          content: "disk-replacement-content",
+          binding: { ...invBinding, revision: "rc-new-revision-2" },
+        },
+      });
+      return { ok: true, value: undefined };
+    });
+    await adoptScreen.press("Reload copy");
+    expect(adoptScreen.button("Save")?.disabled).toBe(true);
+    await adoptScreen.press("Use reloaded copy");
+    expect(inputByLabel(adoptScreen, "Skill file content")?.value).toBe("disk-replacement-content");
+    expect(adoptScreen.container.textContent).not.toContain("Reloaded file from disk");
   });
 
   it("Round C P2-2: target change on background transition withdraws demand before setContext and starts zero requests on B", async () => {
