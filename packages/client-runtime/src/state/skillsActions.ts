@@ -777,6 +777,7 @@ export function createSkillsActions(
       const current = detail();
       const editing = edited();
       const pinEdits = pins.affordance(current?.kind === "pins" ? editing : null, pinBlocked());
+      const writeLock = skillCapability(lockReason(current));
       const remote = remoteAffordance(true);
       const fileRow = current?.kind === "inventory" ? actionRow(current.row.ref) : undefined;
       const filePins = fileRow ? pinAffordance()(fileRow) : [];
@@ -786,30 +787,33 @@ export function createSkillsActions(
             ? pins.describe(editing ?? current, pinBlocked())
             : current?.kind === "inventory"
               ? files.describe(current)
-              : current?.kind === "local"
-                ? {
-                    ...selection.describe(current),
-                    tools: skillCapability(blocked() ?? rowToolsReason(current.ref)),
-                  }
-                : current?.kind === "package"
+              : current?.kind === "checkout"
+                ? checkout.describe(current, writeLock)
+                : current?.kind === "local"
                   ? {
-                      ...current,
-                      tools: skillCapability(packageToolsReason(current.target)),
-                      remoteActions: current.actions.map((ref) => remote(ref)),
+                      ...selection.describe(current),
+                      tools: skillCapability(blocked() ?? rowToolsReason(current.ref)),
                     }
-                  : current?.kind === "connect"
+                  : current?.kind === "package"
                     ? {
                         ...current,
-                        tools: skillCapability(
-                          blocked() ??
-                            rowToolsReason(
-                              current.row.ref,
-                              current.action?.source ?? actionRow(current.row.ref)?.package?.source,
-                            ),
-                        ),
-                        remoteActions: current.row.chips.map(({ ref }) => remote(ref)),
+                        tools: skillCapability(packageToolsReason(current.target)),
+                        remoteActions: current.actions.map((ref) => remote(ref)),
                       }
-                    : current,
+                    : current?.kind === "connect"
+                      ? {
+                          ...current,
+                          tools: skillCapability(
+                            blocked() ??
+                              rowToolsReason(
+                                current.row.ref,
+                                current.action?.source ??
+                                  actionRow(current.row.ref)?.package?.source,
+                              ),
+                          ),
+                          remoteActions: current.row.chips.map(({ ref }) => remote(ref)),
+                        }
+                      : current,
         busy: runs.busy() || p?.kind === "loading",
         detailStatus: panel?.state.kind === "current" ? undefined : panel?.state.kind,
         packageTools: panel !== null && tools !== null,
@@ -825,7 +829,7 @@ export function createSkillsActions(
           openInstructions: skillCapability(instructionsReason()),
           openCheckout: skillCapability(checkoutReason(false)),
           openRegisteredCheckout: skillCapability(checkoutReason(true)),
-          writeLock: skillCapability(lockReason(current)),
+          writeLock,
           saveFile: skillCapability(fileEditReason(current, "save")),
           deleteFile: skillCapability(fileEditReason(current, "delete")),
           rereadFile:
@@ -864,7 +868,7 @@ export function createSkillsActions(
         actionPermissions: {
           saveFile: !fileEditReason(current, "save"),
           deleteFile: !fileEditReason(current, "delete"),
-          writeLock: !lockReason(current),
+          writeLock: writeLock.enabled,
           confirmPull: p?.kind === "pull" && !confirmReason(p),
           confirmPublish: p?.kind === "publish" && !confirmReason(p),
         },

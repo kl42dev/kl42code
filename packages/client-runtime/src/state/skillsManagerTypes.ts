@@ -129,9 +129,12 @@ export type SkillsDetail =
   | {
       readonly kind: "checkout";
       readonly registered: boolean;
+      readonly checkoutKind: "registered" | "worktree";
       readonly path: string;
       readonly pin: LibraryCheckoutPin | null;
       readonly pinUnavailableReason: SkillsCheckoutPinUnavailable | null;
+      readonly lockAction: SkillsCheckoutLockAction | null;
+      readonly lockDiagnostic: SkillsCheckoutLockDiagnostic;
     }
   | {
       readonly kind: "package";
@@ -166,6 +169,21 @@ export type SkillsPackageTarget =
     };
 
 export type SkillsCheckoutPinUnavailable = "denied" | "unsupported";
+
+export interface SkillsCheckoutLockAction {
+  readonly kind: "generate" | "regenerate";
+  readonly capability: SkillsCapability;
+}
+
+export type SkillsCheckoutLockDiagnostic =
+  | Exclude<LibraryCheckoutPin["status"], "invalid" | "conflict">
+  | SkillsCheckoutPinUnavailable
+  | "unknown"
+  | "worktree-missing"
+  | "unreadable-lock"
+  | "invalid-lock"
+  | "blocked-mcp"
+  | "selection-conflict";
 
 export type SkillsDetailOperation =
   | { readonly kind: "row"; readonly ref: SkillsRowRef }

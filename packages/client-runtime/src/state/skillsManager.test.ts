@@ -2823,6 +2823,18 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
     ["lockCurrent", { ...checkoutPin, status: "valid" }],
     ["lockNeedsInspection", { ...checkoutPin, selectionDigest: null }],
     ["lockUnwritable", { ...checkoutPin, checkoutState: "worktree-missing" }],
+    ["lockRegenerate", { ...checkoutPin, status: "stale" }],
+    ["lockInvalid", { ...checkoutPin, status: "invalid" }],
+    ["lockUnreadable", { ...checkoutPin, status: "invalid", lockGeneration: null }],
+    ["lockSelectionConflict", { ...checkoutPin, status: "conflict" }],
+    [
+      "lockBlockedMcp",
+      {
+        ...checkoutPin,
+        status: "conflict",
+        blockedMcp: [{ packageId, revisionId, componentId, reason: "broker-required" }],
+      },
+    ],
   ] as const) {
     lock = pin;
     await nestedTools.adapter.openCheckout(true);

@@ -626,6 +626,53 @@ describe("Skills published surface", () => {
     });
   });
 
+  it.each([
+    ["missing", 0, false, "missing", "generate"],
+    ["stale", 2, false, "stale", "regenerate"],
+    ["valid", 2, false, "valid", null],
+    ["invalid", null, false, "unreadable-lock", null],
+    ["invalid", 2, false, "invalid-lock", "regenerate"],
+    ["conflict", 2, true, "blocked-mcp", null],
+    ["conflict", 2, false, "selection-conflict", null],
+  ] as const)(
+    "publishes the checkout diagnostic and action for %s, generation %s, blocked MCP %s",
+    async (status, lockGeneration, mcp, lockDiagnostic, action) => {
+      using h = setup({
+        replies: {
+          inspectCheckout: fake({
+            applies: "repository",
+            status,
+            selection: [],
+            selectionDigest: revisionId,
+            lockGeneration,
+            lockDigest: null,
+            locked: [],
+            environmentGeneration: 1,
+            ...(mcp && {
+              blockedMcp: [{ packageId, revisionId, componentId, reason: "broker-required" }],
+            }),
+          }),
+        },
+      });
+      h.adapter.setVisible(true);
+      await h.adapter.openCheckout();
+      expect(h.adapter.getSnapshot().detail).toMatchObject({
+        kind: "checkout",
+        checkoutKind: "worktree",
+        lockDiagnostic,
+        lockAction: null,
+      });
+      h.adapter.openLocalTools();
+      await h.adapter.openCheckout(true);
+      expect(h.adapter.getSnapshot().detail).toMatchObject({
+        kind: "checkout",
+        checkoutKind: "registered",
+        lockDiagnostic,
+        lockAction: action ? { kind: action, capability: { enabled: true, reason: null } } : null,
+      });
+    },
+  );
+
   it("updates Connect chips and rechecks the open detail when the space changes with the same page", async () => {
     const personal = makeSpace("private");
     const team = makeSpace(team1, { displayName: "Team A", role: "admin" });

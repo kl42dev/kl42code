@@ -1614,6 +1614,7 @@
         {
           "kind": "checkout",
           "registered": false,
+          "checkoutKind": "worktree",
           "path": "/worktree",
           "pin": {
             "applies": "repository",
@@ -1625,7 +1626,9 @@
             "locked": [],
             "environmentGeneration": 1
           },
-          "pinUnavailableReason": null
+          "pinUnavailableReason": null,
+          "lockDiagnostic": "missing",
+          "lockAction": null
         }
       ],
       [
@@ -6275,6 +6278,7 @@
         {
           "kind": "checkout",
           "registered": true,
+          "checkoutKind": "registered",
           "path": "/registered",
           "pin": {
             "applies": "repository",
@@ -6286,7 +6290,15 @@
             "locked": [],
             "environmentGeneration": 1
           },
-          "pinUnavailableReason": null
+          "pinUnavailableReason": null,
+          "lockDiagnostic": "missing",
+          "lockAction": {
+            "kind": "generate",
+            "capability": {
+              "enabled": true,
+              "reason": null
+            }
+          }
         }
       ],
       ["/packageTools", true],
@@ -6365,6 +6377,7 @@
         {
           "kind": "checkout",
           "registered": true,
+          "checkoutKind": "registered",
           "path": "/registered",
           "pin": {
             "applies": "repository",
@@ -6376,7 +6389,9 @@
             "locked": [],
             "environmentGeneration": 1
           },
-          "pinUnavailableReason": null
+          "pinUnavailableReason": null,
+          "lockDiagnostic": "valid",
+          "lockAction": null
         }
       ],
       ["/packageTools", true],
@@ -6448,6 +6463,7 @@
         {
           "kind": "checkout",
           "registered": true,
+          "checkoutKind": "registered",
           "path": "/registered",
           "pin": {
             "applies": "repository",
@@ -6459,7 +6475,15 @@
             "locked": [],
             "environmentGeneration": 1
           },
-          "pinUnavailableReason": null
+          "pinUnavailableReason": null,
+          "lockDiagnostic": "missing",
+          "lockAction": {
+            "kind": "generate",
+            "capability": {
+              "enabled": false,
+              "reason": "lock-needs-inspection"
+            }
+          }
         }
       ],
       ["/packageTools", true],
@@ -6531,6 +6555,7 @@
         {
           "kind": "checkout",
           "registered": true,
+          "checkoutKind": "registered",
           "path": "/registered",
           "pin": {
             "applies": "repository",
@@ -6543,7 +6568,473 @@
             "environmentGeneration": 1,
             "checkoutState": "worktree-missing"
           },
-          "pinUnavailableReason": null
+          "pinUnavailableReason": null,
+          "lockDiagnostic": "worktree-missing",
+          "lockAction": null
+        }
+      ],
+      ["/packageTools", true],
+      [
+        "/toolsTarget",
+        {
+          "kind": "local",
+          "ref": null
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/closePackageTools",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/closeDetail",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/openRegisteredCheckout",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      ["/controls/writeLock/reason", "lock-unwritable"],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/sources/2/status", "unavailable"],
+      ["/sources/2/label", "private"],
+      [
+        "/sources/2/retry",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/teamsStatus", "idle"],
+      ["/teams", []]
+    ],
+    "lockRegenerate": [
+      [
+        "/detail",
+        {
+          "kind": "checkout",
+          "registered": true,
+          "checkoutKind": "registered",
+          "path": "/registered",
+          "pin": {
+            "applies": "repository",
+            "status": "stale",
+            "selection": [],
+            "selectionDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lockGeneration": 1,
+            "lockDigest": null,
+            "locked": [],
+            "environmentGeneration": 1
+          },
+          "pinUnavailableReason": null,
+          "lockDiagnostic": "stale",
+          "lockAction": {
+            "kind": "regenerate",
+            "capability": {
+              "enabled": true,
+              "reason": null
+            }
+          }
+        }
+      ],
+      ["/packageTools", true],
+      [
+        "/toolsTarget",
+        {
+          "kind": "local",
+          "ref": null
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/closePackageTools",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/closeDetail",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/openRegisteredCheckout",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/writeLock",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/sources/2/status", "unavailable"],
+      ["/sources/2/label", "private"],
+      [
+        "/sources/2/retry",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/teamsStatus", "idle"],
+      ["/teams", []],
+      ["/permissions/writeLock", true]
+    ],
+    "lockInvalid": [
+      [
+        "/detail",
+        {
+          "kind": "checkout",
+          "registered": true,
+          "checkoutKind": "registered",
+          "path": "/registered",
+          "pin": {
+            "applies": "repository",
+            "status": "invalid",
+            "selection": [],
+            "selectionDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lockGeneration": 1,
+            "lockDigest": null,
+            "locked": [],
+            "environmentGeneration": 1
+          },
+          "pinUnavailableReason": null,
+          "lockDiagnostic": "invalid-lock",
+          "lockAction": {
+            "kind": "regenerate",
+            "capability": {
+              "enabled": true,
+              "reason": null
+            }
+          }
+        }
+      ],
+      ["/packageTools", true],
+      [
+        "/toolsTarget",
+        {
+          "kind": "local",
+          "ref": null
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/closePackageTools",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/closeDetail",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/openRegisteredCheckout",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/writeLock",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/sources/2/status", "unavailable"],
+      ["/sources/2/label", "private"],
+      [
+        "/sources/2/retry",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/teamsStatus", "idle"],
+      ["/teams", []],
+      ["/permissions/writeLock", true]
+    ],
+    "lockUnreadable": [
+      [
+        "/detail",
+        {
+          "kind": "checkout",
+          "registered": true,
+          "checkoutKind": "registered",
+          "path": "/registered",
+          "pin": {
+            "applies": "repository",
+            "status": "invalid",
+            "selection": [],
+            "selectionDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lockGeneration": null,
+            "lockDigest": null,
+            "locked": [],
+            "environmentGeneration": 1
+          },
+          "pinUnavailableReason": null,
+          "lockDiagnostic": "unreadable-lock",
+          "lockAction": null
+        }
+      ],
+      ["/packageTools", true],
+      [
+        "/toolsTarget",
+        {
+          "kind": "local",
+          "ref": null
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/closePackageTools",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/closeDetail",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/openRegisteredCheckout",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      ["/controls/writeLock/reason", "lock-needs-inspection"],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/sources/2/status", "unavailable"],
+      ["/sources/2/label", "private"],
+      [
+        "/sources/2/retry",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/teamsStatus", "idle"],
+      ["/teams", []]
+    ],
+    "lockSelectionConflict": [
+      [
+        "/detail",
+        {
+          "kind": "checkout",
+          "registered": true,
+          "checkoutKind": "registered",
+          "path": "/registered",
+          "pin": {
+            "applies": "repository",
+            "status": "conflict",
+            "selection": [],
+            "selectionDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lockGeneration": 1,
+            "lockDigest": null,
+            "locked": [],
+            "environmentGeneration": 1
+          },
+          "pinUnavailableReason": null,
+          "lockDiagnostic": "selection-conflict",
+          "lockAction": null
+        }
+      ],
+      ["/packageTools", true],
+      [
+        "/toolsTarget",
+        {
+          "kind": "local",
+          "ref": null
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/closePackageTools",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/closeDetail",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      [
+        "/controls/openRegisteredCheckout",
+        {
+          "enabled": true,
+          "reason": null
+        }
+      ],
+      ["/controls/writeLock/reason", "lock-unwritable"],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/sources/2/status", "unavailable"],
+      ["/sources/2/label", "private"],
+      [
+        "/sources/2/retry",
+        {
+          "enabled": false,
+          "reason": "signed-out"
+        }
+      ],
+      ["/teamsStatus", "idle"],
+      ["/teams", []]
+    ],
+    "lockBlockedMcp": [
+      [
+        "/detail",
+        {
+          "kind": "checkout",
+          "registered": true,
+          "checkoutKind": "registered",
+          "path": "/registered",
+          "pin": {
+            "applies": "repository",
+            "status": "conflict",
+            "selection": [],
+            "selectionDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lockGeneration": 1,
+            "lockDigest": null,
+            "locked": [],
+            "environmentGeneration": 1,
+            "blockedMcp": [
+              {
+                "packageId": "review-kit",
+                "revisionId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "componentId": "skill",
+                "reason": "broker-required"
+              }
+            ]
+          },
+          "pinUnavailableReason": null,
+          "lockDiagnostic": "blocked-mcp",
+          "lockAction": null
         }
       ],
       ["/packageTools", true],
@@ -6615,9 +7106,12 @@
         {
           "kind": "checkout",
           "registered": false,
+          "checkoutKind": "worktree",
           "path": "/worktree",
           "pin": null,
-          "pinUnavailableReason": "unsupported"
+          "pinUnavailableReason": "unsupported",
+          "lockDiagnostic": "unsupported",
+          "lockAction": null
         }
       ],
       [
@@ -6690,9 +7184,12 @@
         {
           "kind": "checkout",
           "registered": false,
+          "checkoutKind": "worktree",
           "path": "/worktree",
           "pin": null,
-          "pinUnavailableReason": "denied"
+          "pinUnavailableReason": "denied",
+          "lockDiagnostic": "denied",
+          "lockAction": null
         }
       ],
       [
