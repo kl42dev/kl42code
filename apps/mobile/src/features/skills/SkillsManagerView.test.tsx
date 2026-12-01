@@ -732,9 +732,9 @@ const FORBIDDEN_RAW_WIRE_SLUGS = [
   "· winner",
 ];
 
-describe("SkillsManagerView all-120 fixture and typed-reason coverage", () => {
-  it("covers all 120 model snapshots and every closed reason/failure union member has a localized string", () => {
-    expect(ALL_FIXTURE_KEYS).toHaveLength(120);
+describe("SkillsManagerView all-125 fixture and typed-reason coverage", () => {
+  it("covers all 125 model snapshots and every closed reason/failure union member has a localized string", () => {
+    expect(ALL_FIXTURE_KEYS).toHaveLength(125);
     const identityGt = ((text: string) => text) as unknown as GtFn;
 
     for (const reason of ALL_UNAVAILABLE_REASONS) {
@@ -2242,7 +2242,7 @@ describe("SkillsManagerView Round C & D regressions", () => {
 
     using unavailable = mountView(skillsManagerFixture.namedToolsWaitingForKnownTeam);
     expect(unavailable.container.textContent).toContain(
-      "Could not load Team spaces to open QA Team.",
+      "Could not load Team spaces to open Team space.",
     );
     expect(unavailable.container.textContent).not.toContain("team:00000000");
 
@@ -2988,5 +2988,29 @@ describe("SkillsManagerView Round C & D regressions", () => {
     expect(localWithTeams.button("Publish to Team")).toBeDefined();
     expect(localWithTeams.button("Publish to Team space")).toBeDefined();
     expect(localWithTeams.container.textContent).not.toMatch(rawTeamPattern);
+  });
+
+  it("Round G Item 3: initial pending/checking banner before observation renders as any other checking banner with Dismiss", async () => {
+    using beforeObs = mountView(skillsManagerFixture.namedToolsBeforeObservation);
+    using directoryChecking = mountView(skillsManagerFixture.namedToolsWaitingForDirectory);
+
+    for (const screen of [beforeObs, directoryChecking]) {
+      expect(screen.container.textContent).toContain("Checking access to Team space…");
+      expect(screen.container.textContent).not.toContain("team:00000000");
+      expect(screen.container.textContent).not.toContain("Team spaces could not be refreshed");
+      expect(screen.button("Retry teams")).toBeUndefined();
+      expect(screen.button("Dismiss")?.disabled).toBe(false);
+    }
+
+    await beforeObs.press("Dismiss");
+    expect(beforeObs.adapter.closePackageTools).toHaveBeenCalledTimes(1);
+
+    using noConfig = mountView(skillsManagerFixture.namedToolsWaitingForAddress);
+    expect(noConfig.container.textContent).toContain(
+      "Could not open Team space: WS Connect is not configured in this build.",
+    );
+    expect(noConfig.container.textContent).not.toContain("team:00000000");
+    await noConfig.press("Dismiss");
+    expect(noConfig.adapter.closePackageTools).toHaveBeenCalledTimes(1);
   });
 });
