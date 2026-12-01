@@ -36,7 +36,7 @@ export function createSkillsToolsLaunch({
     view: {
       kind: "pending",
       scope,
-      reason: "signed-out",
+      reason: "checking",
       spaceLabel: connectSpaceLabel(scope),
     },
   });
@@ -57,41 +57,48 @@ export function createSkillsToolsLaunch({
     if (intent === "default") {
       const connect = read().tab === "connect";
       const reason = connect ? connectReason() : localReason();
-      if (reason === "no-public-config" || (reason === "denied" && !auth.value().waiting))
-        intent = null;
+      if (reason === "denied" && !auth.value().waiting) intent = null;
       if (!reason) open(connect ? accountTools : { kind: "local", ref: null });
       return;
     }
 
     const observed = sources.connectAccount();
     if (observed === undefined && connectReason() !== "no-public-config") return;
-    if (intent.account && intent.account !== observed) {
+    if (
+      intent.account &&
+      (intent.account.accountId !== observed?.accountId || intent.account.epoch !== observed?.epoch)
+    ) {
       intent = null;
       return;
     }
-    if (intent.view.kind === "rejected") return;
 
     const { scope } = intent.view;
     const reason = sources.connectLaunchReason(scope);
+    if (reason === null) {
+      intent = null;
+      open({ ...accountTools, scope, source: sources.space(scope)?.ref ?? null });
+      sources.setTeamScope(scope, true);
+      return;
+    }
+
     const account = observed ?? null;
     const spaceLabel = reuseUnchanged(
       intent.view.spaceLabel,
       account ? sources.spaceLabel(scope) : connectSpaceLabel(scope),
     );
-    if (reason === "signed-out" || reason === "checking" || reason === "unavailable") {
-      if (
-        intent.view.reason !== reason ||
-        intent.account !== account ||
-        intent.view.spaceLabel !== spaceLabel
-      )
-        intent = { account, view: { kind: "pending", scope, reason, spaceLabel } };
-    } else if (reason) {
-      intent = { account, view: { kind: "rejected", scope, reason, spaceLabel } };
-    } else {
-      intent = null;
-      open({ ...accountTools, scope, source: sources.space(scope)?.ref ?? null });
-      sources.setTeamScope(scope, true);
-    }
+    if (
+      intent.view.reason === reason &&
+      intent.account === account &&
+      intent.view.spaceLabel === spaceLabel
+    )
+      return;
+    intent = {
+      account,
+      view:
+        reason === "signed-out" || reason === "checking" || reason === "unavailable"
+          ? { kind: "pending", scope, reason, spaceLabel }
+          : { kind: "rejected", scope, reason, spaceLabel },
+    };
   }
 
   function snapshot() {

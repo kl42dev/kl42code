@@ -418,6 +418,7 @@ export interface SkillsConnectActions {
 }
 
 export interface SkillsManagerSource extends SkillsSourceView {
+  readonly spaceLabel: SkillsConnectSpaceLabel | null;
   readonly active: boolean;
   readonly continuation: SkillsCapability;
   readonly retry: SkillsCapability;
@@ -550,6 +551,7 @@ export interface SkillsManagerSnapshot extends SkillsShellSnapshot {
     ConnectSkillsSpace,
     "ref" | "displayName" | "role" | "status" | "stale"
   > & {
+    readonly spaceLabel: SkillsConnectSpaceLabel;
     readonly selected: boolean;
     readonly select: SkillsCapability;
     readonly tools: SkillsCapability;

@@ -333,7 +333,7 @@ export class VerificationFlight<A, Plan extends VerificationRead<A>> {
     this.flight = null;
     flight.readers.finish({ ok: false, error });
     flight.attempt?.abort.abort();
-    if (notify && flight.attempt?.started) this.onAbandoned?.();
+    if (notify) this.onAbandoned?.();
   }
 
   private queue(flight: Flight<A, Plan>): void {
@@ -463,6 +463,10 @@ class ConnectRegistryAuthority {
 
   get hasCurrentDirectory(): boolean {
     return this.directoryCached;
+  }
+
+  get directoryPending(): boolean {
+    return this.directory.pending;
   }
 
   nowMs(): number {
@@ -849,9 +853,9 @@ class ConnectRegistryAuthority {
   }
 
   resetDirectory(): void {
+    const changed = this.directoryPending || this.state.directory !== emptyDirectory;
     this.abortDirectory();
-    if (this.state.directory !== emptyDirectory)
-      this.commit({ directory: emptyDirectory }, { kind: "directory" });
+    if (changed) this.commit({ directory: emptyDirectory }, { kind: "directory" });
   }
 
   private abortDirectory(): void {
@@ -869,7 +873,8 @@ class ConnectRegistryAuthority {
       kind: "directory" as const,
       ...(read.initiator ? { initiator: read.initiator } : {}),
     };
-    return this.directory.read(
+    const queuedFromIdle = this.state.directory.status === "idle" && !this.directoryPending;
+    const result = this.directory.read(
       {
         ...read,
         started: () => {
@@ -910,11 +915,15 @@ class ConnectRegistryAuthority {
       },
       signal,
     );
+    if (queuedFromIdle) this.commit({}, change);
+    return result;
   }
 
   private finishDirectoryLoading(): void {
     if (this.state.directory.status === "loading")
       this.commit({ directory: this.directoryBeforeLoading }, { kind: "directory" });
+    else if (this.state.directory.status === "idle" && !this.directoryPending)
+      this.commit({}, { kind: "directory" });
   }
 
   loadDirectory(
