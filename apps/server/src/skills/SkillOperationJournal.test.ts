@@ -1,7 +1,9 @@
-import { assert, it } from "@effect/vitest";
+import * as NodeSqlite from "node:sqlite";
+import { assert, it, vi } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AuthSessionId } from "@t3tools/contracts";
+import { AuthSessionId, ProjectId } from "@t3tools/contracts";
 import {
+  SkillOperationId,
   SkillOperationRequestId,
   SkillOperationTargetIdentity,
 } from "@t3tools/contracts/skillOperations";
@@ -949,6 +951,1055 @@ it.effect.each(["request replay", "quota"] as const)(
           const result = yield* Fiber.join(reservation);
           assert.equal(result.kind, scenario === "request replay" ? "existing" : "reserved");
         }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+const admissionOf = (
+  claims: ReadonlyArray<Journal.SkillOperationClaim>,
+  options: {
+    readonly projectId?: ProjectId | null;
+    readonly related?: Journal.SkillOperationAdmission["related"];
+    readonly checkLive?: Journal.SkillOperationAdmission["checkLive"];
+  } = {},
+): Journal.SkillOperationAdmission => ({
+  projectId: options.projectId ?? null,
+  claims,
+  ...(options.related === undefined ? {} : { related: options.related }),
+  checkLive: options.checkLive ?? Effect.succeed(true),
+});
+
+const claim = (
+  logicalRootKey: string,
+  physicalRootKey: string,
+  leafKey: string | null,
+): Journal.SkillOperationClaim => ({ logicalRootKey, physicalRootKey, leafKey });
+
+it.effect("reads, finishes, and retires rows migrated from 129 without claim metadata", () =>
+  Effect.gen(function* () {
+    const { stateDir, dbPath } = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    yield* fs.makeDirectory(stateDir, { recursive: true });
+    const dbLayer = NodeSqliteClient.layer({ filename: dbPath });
+    const pendingId = SkillOperationId.make("1".repeat(32));
+    const repairId = SkillOperationId.make("2".repeat(32));
+    const appliedId = SkillOperationId.make("3".repeat(32));
+    const preimageJson = JSON.stringify({ fingerprint: "before:0", undo: null });
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`PRAGMA journal_mode = WAL`;
+      yield* runMigrations({ toMigrationInclusive: 129 });
+      yield* sql`
+        INSERT INTO skill_operations (
+          op_id, issuer_session_id, request_id, target_identity, operation_kind,
+          schema_version, status, precondition_digest, plan_json, reserved_bytes,
+          created_at, finished_at
+        ) VALUES
+          (${pendingId}, 'session-a', 'legacy-pending', '/legacy/pending', 'update', 1, 'pending',
+            ${"a".repeat(64)}, '{"legacy":true}', 0, 1, NULL),
+          (${repairId}, 'session-a', 'legacy-repair', '/legacy/repair', 'update', 1, 'repair-required',
+            ${"a".repeat(64)}, '{"legacy":true}', 0, 2, 3),
+          (${appliedId}, 'session-a', 'legacy-applied', '/legacy/applied', 'setup', 1, 'applied',
+            ${"a".repeat(64)}, '{"legacy":true}', 0, 4, 5)
+      `;
+      yield* sql`
+        INSERT INTO skill_operation_steps (op_id, ordinal, expected_preimage, expected_postimage, state)
+        VALUES
+          (${pendingId}, 0, ${preimageJson}, 'after:0', 'pending'),
+          (${repairId}, 0, ${preimageJson}, 'after:0', 'done'),
+          (${appliedId}, 0, ${preimageJson}, 'after:0', 'done')
+      `;
+      yield* runMigrations();
+    }).pipe(Effect.provide(dbLayer));
+
+    yield* SkillOperationJournal.use((journal) =>
+      Effect.gen(function* () {
+        const applied = yield* journal.findById(appliedId, { includePaths: true });
+        assert.equal(applied?.projectId, null);
+        assert.equal(applied?.undoOfOpId, null);
+        assert.equal(applied?.repairsOpId, null);
+        assert.equal(applied?.undoneByOpId, null);
+        assert.equal(applied?.finishDetails, null);
+        assert.equal(applied?.details?.steps[0]?.receipt, null);
+        assert.propertyVal(
+          yield* journal.reserve(input("conflict-pending", "/legacy/pending")).pipe(Effect.flip),
+          "reason",
+          "target-conflict",
+        );
+        assert.propertyVal(
+          yield* journal.reserve(input("conflict-repair", "/legacy/repair")).pipe(Effect.flip),
+          "reason",
+          "target-conflict",
+        );
+        const reports = yield* journal.classifyOnStart(() => Effect.succeed(["before:0"]));
+        assert.deepEqual(reports, [{ kind: "closed", opId: pendingId }]);
+        yield* journal.retireRepair(repairId);
+        assert.equal(
+          (yield* journal.findById(repairId, { includePaths: false }))?.status,
+          "retired",
+        );
+        assert.lengthOf(yield* journal.listHistory({ includePaths: false }), 3);
+      }),
+    ).pipe(Effect.provide(Journal.layer.pipe(Layer.provideMerge(dbLayer))));
+  }).pipe(Effect.provide(setup)),
+);
+
+it.effect.each([
+  {
+    name: "setup blocks a leaf on the same root",
+    first: claim("logical:root-1", "physical:1:10", null),
+    second: claim("logical:root-1", "physical:1:10", "skill-a"),
+    expectConflict: true,
+  },
+  {
+    name: "a leaf blocks setup on the same root",
+    first: claim("logical:root-1", "physical:1:10", "skill-a"),
+    second: claim("logical:root-1", "physical:1:10", null),
+    expectConflict: true,
+  },
+  {
+    name: "logical-only match after remount blocks same leaf",
+    first: claim("logical:root-1", "physical:1:10", "skill-a"),
+    second: claim("logical:root-1", "physical:99:10", "skill-a"),
+    expectConflict: true,
+  },
+  {
+    name: "logical-only match after remount blocks setup against leaf",
+    first: claim("logical:root-1", "physical:1:10", null),
+    second: claim("logical:root-1", "physical:99:10", "skill-a"),
+    expectConflict: true,
+  },
+  {
+    name: "physical-only match across projects blocks same leaf",
+    first: claim("logical:project-a", "physical:1:10", "skill-a"),
+    second: claim("logical:project-b", "physical:1:10", "skill-a"),
+    expectConflict: true,
+  },
+  {
+    name: "physical-only match across projects blocks leaf against setup",
+    first: claim("logical:project-a", "physical:1:10", "skill-a"),
+    second: claim("logical:project-b", "physical:1:10", null),
+    expectConflict: true,
+  },
+  {
+    name: "two different leaves of the same root do not overlap",
+    first: claim("logical:root-1", "physical:1:10", "skill-a"),
+    second: claim("logical:root-1", "physical:1:10", "skill-b"),
+    expectConflict: false,
+  },
+] as const)("claim overlap: $name", ({ first, second, expectConflict }) =>
+  Effect.gen(function* () {
+    const { use: open } = yield* fixture();
+    yield* open(
+      SkillOperationJournal.use((journal) =>
+        Effect.gen(function* () {
+          const op1 = yield* journal.reserve(
+            input("req-1", "/target/first"),
+            admissionOf([first], { projectId: ProjectId.make("project-a") }),
+          );
+          assert.equal(op1.kind, "reserved");
+          const result = yield* journal
+            .reserve(
+              input("req-2", "/target/second", "session-b"),
+              admissionOf([second], { projectId: ProjectId.make("project-b") }),
+            )
+            .pipe(Effect.result);
+          if (expectConflict) {
+            assert.equal(result._tag, "Failure");
+            if (result._tag === "Failure") {
+              assert.propertyVal(result.failure, "reason", "target-conflict");
+            }
+          } else {
+            assert.equal(result._tag, "Success");
+            if (result._tag === "Success") assert.equal(result.success.kind, "reserved");
+          }
+        }),
+      ),
+    );
+  }).pipe(Effect.provide(setup)),
+);
+
+it.effect("two SQLite connections racing on overlapping claims admit only one operation", () =>
+  Effect.gen(function* () {
+    const { use: open } = yield* fixture(true);
+    const results = yield* Effect.forEach(
+      [
+        {
+          req: input("setup-race", "/target/setup"),
+          adm: admissionOf([claim("logical:shared", "physical:1:2", null)]),
+        },
+        {
+          req: input("leaf-race", "/target/leaf", "session-b"),
+          adm: admissionOf([claim("logical:other", "physical:1:2", "skill-a")]),
+        },
+      ],
+      ({ req, adm }) =>
+        open(SkillOperationJournal.use((journal) => journal.reserve(req, adm))).pipe(Effect.result),
+      { concurrency: 2 },
+    );
+    assert.sameMembers(
+      results.map((r) => (r._tag === "Success" ? r.success.kind : r.failure.reason)),
+      ["reserved", "target-conflict"],
+    );
+  }).pipe(Effect.provide(setup)),
+);
+
+it.effect("enforces 64-claim and 1024-byte bounds, canonical keys, and live admission guards", () =>
+  Effect.gen(function* () {
+    const { fs, root, use: open } = yield* fixture();
+    yield* open(
+      SkillOperationJournal.use((journal) =>
+        Effect.gen(function* () {
+          const makeClaims = (count: number) =>
+            Array.from({ length: count }, (_, i) =>
+              claim(`logical:root-${i}`, `physical:1:${i}`, `leaf-${i}`),
+            );
+          for (const badAdmission of [
+            admissionOf(makeClaims(65)),
+            admissionOf([claim("r".repeat(1025), "p:1", null)]),
+            admissionOf([claim("l:1", "p".repeat(1025), null)]),
+            admissionOf([claim("l:1", "p:1", "é".repeat(513))]),
+            admissionOf([claim("bad space", "p:1", null)]),
+            admissionOf([claim("café", "p:1", null)]),
+            admissionOf([claim("l:1", "p:1", "UpperCase")]),
+            admissionOf([claim("l:1", "p:1", "cafe\u0301")]),
+            admissionOf([claim("l:1", "p:1", "a/b")]),
+            admissionOf([claim("l:1", "p:1", "..")]),
+            admissionOf([claim("l:1", "p:1", null), claim("l:1", "p:2", "leaf")]),
+            admissionOf([], { projectId: " " as ProjectId }),
+            admissionOf([], {
+              related: { opId: "not-hex" as SkillOperationId, purpose: "undo" },
+            }),
+          ]) {
+            assert.propertyVal(
+              yield* journal.reserve(input("bad", "/bad"), badAdmission).pipe(Effect.flip),
+              "reason",
+              "invalid-plan",
+            );
+          }
+          assert.isFalse(yield* fs.exists(root));
+
+          // Precheck checkLive false refuses before staging undo bytes.
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                input("dead-pre", "/dead-pre"),
+                admissionOf([claim("l:dead", "p:dead", "a")], {
+                  checkLive: Effect.succeed(false),
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          assert.isFalse(yield* fs.exists(root));
+
+          // checkLive flipping false between precheck and commit refuses and removes staged undo bytes.
+          let liveChecks = 0;
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                input("dead-commit", "/dead-commit"),
+                admissionOf([claim("l:flip", "p:flip", "a")], {
+                  checkLive: Effect.sync(() => liveChecks++ === 0),
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          assert.equal(liveChecks, 2);
+          assert.deepEqual(yield* fs.readDirectory(root), []);
+
+          // Exact 64 claims and exact 1024-byte ASCII root + 1024-byte UTF-8 NFC lowercase leaf succeed.
+          const max64 = yield* journal.reserve(
+            input("max-64", "/max-64"),
+            admissionOf(makeClaims(64)),
+          );
+          assert.equal(max64.kind, "reserved");
+          const maxBytes = yield* journal.reserve(
+            input("max-bytes", "/max-bytes"),
+            admissionOf([claim("l".repeat(1024), "p".repeat(1024), "é".repeat(512))]),
+          );
+          assert.equal(maxBytes.kind, "reserved");
+        }),
+      ),
+    );
+  }).pipe(Effect.provide(setup)),
+);
+
+it.effect.each(["applied", "conflict", "partial", "retired"] as const)(
+  "removes active claims atomically on terminal transition %s while keeping them on repair-required",
+  (terminal) =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const journal = yield* SkillOperationJournal;
+          const durable = NodeSqliteClient.withDurableTransaction(sql);
+          const shared = claim("logical:term", "physical:7:7", "skill-x");
+          const { operation } = yield* journal.reserve(
+            input("first", "/term/first"),
+            admissionOf([shared]),
+          );
+          assert.deepEqual(
+            yield* sql<{
+              count: number;
+            }>`SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${operation.opId}`,
+            [{ count: 1 }],
+          );
+
+          if (terminal === "applied") {
+            for (const step of operation.steps)
+              yield* journal.markStepDone(operation.opId, step.ordinal);
+          } else if (terminal === "partial") {
+            yield* journal.markStepDone(operation.opId, 0);
+          } else if (terminal === "retired") {
+            yield* journal.finish(operation.opId, "repair-required");
+            assert.deepEqual(
+              yield* sql<{
+                count: number;
+              }>`SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${operation.opId}`,
+              [{ count: 1 }],
+            );
+            assert.propertyVal(
+              yield* journal
+                .reserve(input("blocked", "/term/other"), admissionOf([shared]))
+                .pipe(Effect.flip),
+              "reason",
+              "target-conflict",
+            );
+          }
+
+          const settle =
+            terminal === "retired"
+              ? journal.retireRepair(operation.opId)
+              : journal.finish(operation.opId, terminal);
+          const aborted = yield* durable(settle.pipe(Effect.andThen(Effect.fail("abort")))).pipe(
+            Effect.flip,
+          );
+          assert.equal(aborted, "abort");
+          assert.deepEqual(
+            yield* sql<{
+              count: number;
+            }>`SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${operation.opId}`,
+            [{ count: 1 }],
+          );
+
+          yield* settle;
+          assert.deepEqual(
+            yield* sql<{
+              count: number;
+            }>`SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${operation.opId}`,
+            [{ count: 0 }],
+          );
+          const next = yield* journal.reserve(input("next", "/term/next"), admissionOf([shared]));
+          assert.equal(next.kind, "reserved");
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "decodes versioned details outside the SQLite writer and never parses plan_json during admission",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath, fs, root, use: open } = yield* fixture(false, "FULL", true);
+      const probeDb = new NodeSqlite.DatabaseSync(dbPath);
+      probeDb.exec("PRAGMA busy_timeout = 0;");
+      const isWriterFree = () => {
+        try {
+          probeDb.exec("BEGIN IMMEDIATE; ROLLBACK;");
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      try {
+        yield* open(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const journal = yield* SkillOperationJournal;
+            const durable = NodeSqliteClient.withDurableTransaction(sql);
+
+            // Prove the writer probe genuinely detects a held SQLite write transaction.
+            const heldInsideWriter = yield* durable(Effect.sync(() => isWriterFree()));
+            assert.isFalse(heldInsideWriter);
+
+            const receipt: Journal.SkillStepReceipt = {
+              version: 1,
+              kind: "setup",
+              parents: [
+                { dev: "1", ino: "2" },
+                { dev: "1", ino: "3" },
+              ],
+              alias: null,
+            };
+            const finishDetails: Journal.SkillFinishDetails = {
+              version: 1,
+              reason: "partial-setup",
+              targets: [
+                { ordinal: 0, status: "applied" },
+                { ordinal: 1, status: "not-attempted" },
+              ],
+            };
+
+            // Seed one active op on an unrelated leaf so claim probes run against a non-empty table.
+            yield* journal.reserve(
+              input("seed-active", "/seed/active"),
+              admissionOf([claim("logical:r1", "physical:1:1", "other-leaf")]),
+            );
+
+            // Verify claim probes use the covering indexes and admission parses zero JSON inside the writer.
+            const claimStatements: Array<{ sql: string; params: ReadonlyArray<unknown> }> = [];
+            const recordSql: Statement.Transformer = (statement) => {
+              const [text, params] = statement.compile();
+              if (
+                text.includes("skill_operation_claims") &&
+                text.trimStart().startsWith("SELECT")
+              ) {
+                claimStatements.push({ sql: text, params });
+              }
+              return Effect.succeed(statement);
+            };
+            const originalParse = JSON.parse;
+            const parseWhileWriterHeld: boolean[] = [];
+            const parsedTexts: string[] = [];
+            using _parseSpy = vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+              parseWhileWriterHeld.push(!isWriterFree());
+              parsedTexts.push(String(text));
+              return originalParse(text, reviver);
+            });
+
+            const uniquePlanMarker = "never-parsed-plan-marker";
+            const freshReq = {
+              ...input("fresh-req", "/fresh/target"),
+              plan: { marker: uniquePlanMarker },
+            };
+            const freshAdmission = admissionOf([claim("logical:r1", "physical:1:1", "fresh-leaf")]);
+            const freshRes = yield* journal
+              .reserve(freshReq, freshAdmission)
+              .pipe(Effect.provideService(Statement.CurrentTransformer, recordSql));
+            assert.equal(freshRes.kind, "reserved");
+            assert.isAbove(claimStatements.length, 0);
+            for (const stmt of claimStatements) {
+              const plan = probeDb
+                .prepare(`EXPLAIN QUERY PLAN ${stmt.sql}`)
+                .all(...(stmt.params as ReadonlyArray<NodeSqlite.SQLInputValue>))
+                .map((row) => String((row as { detail: string }).detail));
+              assert.isTrue(
+                plan.some((line) => line.includes("USING COVERING INDEX skill_operation_claims_")),
+                `expected covering index for ${stmt.sql}, got ${plan.join("; ")}`,
+              );
+            }
+            assert.deepEqual(parseWhileWriterHeld, []);
+
+            // Force reserve to discover an existing row INSIDE its durable writer transaction:
+            // pause after readonly precheck, commit & finish the same request on another connection
+            // with step receipt + finish details, then resume and verify decoding runs AFTER COMMIT/release.
+            const racingReq = {
+              ...input("race-replay", "/race/replay"),
+              plan: { marker: uniquePlanMarker },
+            };
+            const racingAdmission = admissionOf([claim("logical:r2", "physical:2:2", "leaf-race")]);
+            const paused = yield* Deferred.make<void>();
+            const resume = yield* Deferred.make<void>();
+            let precheckChecks = 0;
+            const pausedAdmission: Journal.SkillOperationAdmission = {
+              ...racingAdmission,
+              checkLive: Effect.suspend(() =>
+                precheckChecks++ === 0
+                  ? Deferred.succeed(paused, undefined).pipe(
+                      Effect.andThen(Deferred.await(resume)),
+                      Effect.as(true),
+                    )
+                  : Effect.succeed(true),
+              ),
+            };
+            const racingFiber = yield* journal
+              .reserve(racingReq, pausedAdmission)
+              .pipe(Effect.forkChild);
+            yield* Deferred.await(paused);
+
+            yield* open(
+              SkillOperationJournal.use((other) =>
+                Effect.gen(function* () {
+                  const won = yield* other.reserve(racingReq, racingAdmission);
+                  assert.equal(won.kind, "reserved");
+                  yield* other.markStepDone(won.operation.opId, 0, receipt);
+                  yield* other.finish(won.operation.opId, "partial", finishDetails);
+                }),
+              ),
+            );
+
+            parseWhileWriterHeld.length = 0;
+            parsedTexts.length = 0;
+            yield* Deferred.succeed(resume, undefined);
+            const replayed = yield* Fiber.join(racingFiber);
+            assert.equal(replayed.kind, "existing");
+            assert.deepEqual(replayed.operation.steps[0]?.receipt, receipt);
+            assert.deepEqual(replayed.operation.finishDetails, finishDetails);
+            // Decoding ran for preimages, receipt, and finish details — every time with the writer free,
+            // and never parsed plan_json.
+            assert.isAtLeast(parseWhileWriterHeld.length, 5);
+            assert.isTrue(parseWhileWriterHeld.every((held) => !held));
+            assert.isTrue(parsedTexts.every((text) => !text.includes(uniquePlanMarker)));
+            // Abandoned staged undo directory was cleaned up, leaving only the committed ops.
+            assert.sameMembers(yield* fs.readDirectory(root), [
+              freshRes.operation.opId,
+              replayed.operation.opId,
+              (yield* journal.findByRequest(
+                AuthSessionId.make("session-a"),
+                SkillOperationRequestId.make("seed-active"),
+              ))!.opId,
+            ]);
+          }),
+        );
+      } finally {
+        probeDb.close();
+      }
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "records step receipts atomically in strict prefix order with idempotent retry and conflict checks",
+  () =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const journal = yield* SkillOperationJournal;
+          const digest = `sha256:${"c".repeat(64)}`;
+          const placementId = "d".repeat(32);
+          const receipts: ReadonlyArray<Journal.SkillStepReceipt> = [
+            { version: 1, kind: "absent" },
+            {
+              version: 1,
+              kind: "setup",
+              parents: [{ dev: "10", ino: "20" }, null],
+              alias: { identity: { dev: "10", ino: "21" }, targetDigest: digest },
+            },
+            { version: 1, kind: "link", identity: { dev: "10", ino: "22" }, literalDigest: digest },
+            {
+              version: 1,
+              kind: "tree",
+              identity: { dev: "10", ino: "23" },
+              contentModeDigest: digest,
+              descriptorDigest: digest,
+            },
+            { version: 1, kind: "git-exclude", blockPresent: true, ruleDigest: digest },
+            { version: 1, kind: "placement-cas", placementId, marker: "active:1" },
+          ];
+          const sixSteps = receipts.map((_, ordinal) => ({
+            preimage: `pre:${ordinal}`,
+            postimage: `post:${ordinal}`,
+            undo: null,
+          }));
+          const prepared = { ...input("receipts", "/receipts"), steps: sixSteps };
+          const { operation } = yield* journal.reserve(prepared);
+
+          // Out-of-order receipt fails and never writes receipt_json on a pending step.
+          assert.propertyVal(
+            yield* journal.markStepDone(operation.opId, 1, receipts[1]!).pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          assert.deepEqual(
+            yield* sql<{ state: string; receipt_json: string | null }>`
+              SELECT state, receipt_json FROM skill_operation_steps
+              WHERE op_id = ${operation.opId} AND ordinal = 1
+            `,
+            [{ state: "pending", receipt_json: null }],
+          );
+
+          // Invalid receipts (absolute paths, tree bytes, wrong version, inconsistent git-exclude) fail before write.
+          for (const badReceipt of [
+            { version: 1, kind: "absent", path: "/etc/passwd" },
+            { version: 1, kind: "absent", bytes: new Uint8Array(8) },
+            { version: 1, kind: "placement-cas", placementId, marker: "/abs/path" },
+            { version: 1, kind: "git-exclude", blockPresent: true, ruleDigest: null },
+            { version: 2, kind: "absent" },
+          ] as ReadonlyArray<unknown>) {
+            assert.propertyVal(
+              yield* journal
+                .markStepDone(operation.opId, 0, badReceipt as Journal.SkillStepReceipt)
+                .pipe(Effect.flip),
+              "reason",
+              "invalid-plan",
+            );
+          }
+
+          // Mark step 0 in one single UPDATE statement writing state and receipt_json together.
+          const stepUpdates: string[] = [];
+          const observeUpdates: Statement.Transformer = (statement) => {
+            const [text] = statement.compile();
+            if (text.includes("UPDATE skill_operation_steps")) stepUpdates.push(text);
+            return Effect.succeed(statement);
+          };
+          yield* journal
+            .markStepDone(operation.opId, 0, receipts[0]!)
+            .pipe(Effect.provideService(Statement.CurrentTransformer, observeUpdates));
+          assert.lengthOf(stepUpdates, 1);
+
+          // Retry with equal receipt (including different key order) succeeds; incompatible retry fails.
+          const reorderedAbsent = {
+            kind: "absent",
+            version: 1,
+          } as unknown as Journal.SkillStepReceipt;
+          yield* journal.markStepDone(operation.opId, 0, reorderedAbsent);
+          assert.propertyVal(
+            yield* journal.markStepDone(operation.opId, 0, receipts[1]!).pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          assert.propertyVal(
+            yield* journal.markStepDone(operation.opId, 0).pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+
+          // Mark remaining five receipt variants in order and verify full round-trip.
+          for (let ordinal = 1; ordinal < receipts.length; ordinal++) {
+            yield* journal.markStepDone(operation.opId, ordinal, receipts[ordinal]!);
+          }
+          const loaded = yield* journal.findById(operation.opId, { includePaths: true });
+          assert.deepEqual(
+            loaded?.details?.steps.map((step) => step.receipt),
+            [...receipts],
+          );
+
+          // Unreceipted done step rejects a conflicting receipt on retry, and finished ops reject pending writes.
+          const plain = yield* journal.reserve(input("plain-step", "/plain-step"));
+          yield* journal.markStepDone(plain.operation.opId, 0);
+          assert.propertyVal(
+            yield* journal.markStepDone(plain.operation.opId, 0, receipts[0]!).pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          yield* journal.finish(plain.operation.opId, "partial");
+          assert.propertyVal(
+            yield* journal.markStepDone(plain.operation.opId, 1, receipts[0]!).pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          assert.deepEqual(
+            yield* sql<{ state: string; receipt_json: string | null }>`
+              SELECT state, receipt_json FROM skill_operation_steps
+              WHERE op_id = ${plain.operation.opId} AND ordinal = 1
+            `,
+            [{ state: "pending", receipt_json: null }],
+          );
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "records bounded finish details without touching pending steps and exposes them in history",
+  () =>
+    Effect.gen(function* () {
+      const { use: open } = yield* fixture();
+      yield* open(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const journal = yield* SkillOperationJournal;
+
+          // Legacy finish without details stores NULL.
+          const plain = yield* journal.reserve(input("no-details", "/no-details"));
+          yield* journal.finish(plain.operation.opId, "conflict");
+          assert.deepEqual(
+            yield* sql<{ finish_details_json: string | null }>`
+            SELECT finish_details_json FROM skill_operations WHERE op_id = ${plain.operation.opId}
+          `,
+            [{ finish_details_json: null }],
+          );
+
+          // Partial finish with target dispositions distinguishes failed target from unattempted target.
+          const multi = yield* journal.reserve(input("with-details", "/private/multi"));
+          yield* journal.markStepDone(multi.operation.opId, 0, { version: 1, kind: "absent" });
+          const details: Journal.SkillFinishDetails = {
+            version: 1,
+            reason: "changed-copy",
+            targets: [
+              { ordinal: 0, status: "applied" },
+              { ordinal: 1, status: "conflict", reason: "changed-copy" },
+              { ordinal: 2, status: "not-attempted" },
+            ],
+          };
+          for (const badDetails of [
+            {
+              version: 1,
+              targets: Array.from({ length: 65 }, (_, ordinal) => ({
+                ordinal: ordinal % 64,
+                status: "applied" as const,
+              })),
+            },
+            {
+              version: 1,
+              targets: [
+                { ordinal: 0, status: "applied" as const },
+                { ordinal: 0, status: "conflict" as const },
+              ],
+            },
+            {
+              version: 1,
+              targets: Array.from({ length: 64 }, (_, ordinal) => ({
+                ordinal,
+                status: "repair-required" as const,
+                reason: "r".repeat(128),
+              })),
+            },
+            { ...details, extraPath: "/private/leak" },
+          ] as ReadonlyArray<unknown>) {
+            assert.propertyVal(
+              yield* journal
+                .finish(multi.operation.opId, "partial", badDetails as Journal.SkillFinishDetails)
+                .pipe(Effect.flip),
+              "reason",
+              "invalid-plan",
+            );
+          }
+
+          yield* journal.finish(multi.operation.opId, "partial", details);
+          // Same-status retry with identical details observes it; mismatched or omitted details fail.
+          yield* journal.finish(multi.operation.opId, "partial", details);
+          assert.propertyVal(
+            yield* journal.finish(multi.operation.opId, "partial").pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          assert.propertyVal(
+            yield* journal
+              .finish(multi.operation.opId, "partial", { version: 1, targets: [] })
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+
+          // Pending steps stayed untouched.
+          assert.deepEqual(
+            yield* sql<{ ordinal: number; state: string; receipt_json: string | null }>`
+            SELECT ordinal, state, receipt_json FROM skill_operation_steps
+            WHERE op_id = ${multi.operation.opId} AND ordinal > 0 ORDER BY ordinal
+          `,
+            [
+              { ordinal: 1, state: "pending", receipt_json: null },
+              { ordinal: 2, state: "pending", receipt_json: null },
+            ],
+          );
+
+          // Redacted history exposes finishDetails (failed vs unattempted) without leaking paths or session IDs.
+          const hiddenHistory = yield* journal.listHistory({ includePaths: false });
+          assert.notInclude(JSON.stringify(hiddenHistory), "private");
+          assert.notInclude(JSON.stringify(hiddenHistory), "session-a");
+          const entry = hiddenHistory.find((item) => item.opId === multi.operation.opId);
+          assert.deepEqual(entry?.finishDetails, details);
+          assert.deepEqual(
+            (yield* journal.findById(multi.operation.opId, { includePaths: false }))?.finishDetails,
+            details,
+          );
+
+          // Maximum 64 targets within 8192 bytes succeeds.
+          const maxOp = yield* journal.reserve(input("max-targets", "/max-targets"));
+          const max64Details: Journal.SkillFinishDetails = {
+            version: 1,
+            targets: Array.from({ length: 64 }, (_, ordinal) => ({
+              ordinal,
+              status: ordinal === 0 ? "conflict" : "not-attempted",
+            })),
+          };
+          yield* journal.finish(maxOp.operation.opId, "conflict", max64Details);
+          assert.lengthOf(
+            (yield* journal.findById(maxOp.operation.opId, { includePaths: false }))?.finishDetails
+              ?.targets ?? [],
+            64,
+          );
+        }),
+      );
+    }).pipe(Effect.provide(setup)),
+);
+
+it.effect(
+  "recordUndo enforces exact relation, runs in caller durable transaction without file I/O, and pins eviction",
+  () =>
+    Effect.gen(function* () {
+      const { fs, use: open } = yield* fixture();
+      let fsCalls = 0;
+      const countFs = FileSystem.make({
+        ...fs,
+        open: (file, options) => {
+          fsCalls++;
+          return fs.open(file, options);
+        },
+        readFile: (file) => {
+          fsCalls++;
+          return fs.readFile(file);
+        },
+        stat: (file) => {
+          fsCalls++;
+          return fs.stat(file);
+        },
+        remove: (file, options) => {
+          fsCalls++;
+          return fs.remove(file, options);
+        },
+      });
+      yield* open(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const journal = yield* SkillOperationJournal;
+          const durable = NodeSqliteClient.withDurableTransaction(sql);
+          const projectId = ProjectId.make("project-1");
+          const rootClaim = claim("logical:proj-1", "physical:5:5", null);
+          const oneStep = [{ preimage: "before:0", postimage: "after:0", undo: payload }];
+
+          const orig = yield* journal.reserve(
+            { ...input("orig", "/setup/orig"), kind: "setup", steps: oneStep },
+            admissionOf([rootClaim], { projectId }),
+          );
+          yield* journal.markStepDone(orig.operation.opId, 0, {
+            version: 1,
+            kind: "setup",
+            parents: [{ dev: "5", ino: "6" }],
+            alias: null,
+          });
+          yield* journal.finish(orig.operation.opId, "applied");
+
+          // Unrelated op cannot be recorded as undo of orig.
+          const unrelated = yield* journal.reserve(
+            { ...input("unrelated", "/setup/unrelated"), kind: "setup", steps: oneStep },
+            admissionOf([], { projectId }),
+          );
+          yield* journal.markStepDone(unrelated.operation.opId, 0);
+          yield* journal.finish(unrelated.operation.opId, "applied");
+          assert.propertyVal(
+            yield* journal
+              .recordUndo(orig.operation.opId, unrelated.operation.opId)
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+
+          // Wrong projectId on undo admission is refused.
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                { ...input("wrong-proj", "/setup/undo-bad"), kind: "setup", steps: oneStep },
+                admissionOf([rootClaim], {
+                  projectId: ProjectId.make("project-2"),
+                  related: { opId: orig.operation.opId, purpose: "undo" },
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+
+          // First inverse that fails as conflict leaves original un-reversed and allows a second inverse.
+          const failedUndo = yield* journal.reserve(
+            { ...input("undo-1", "/setup/undo-1"), kind: "setup", steps: oneStep },
+            admissionOf([rootClaim], {
+              projectId,
+              related: { opId: orig.operation.opId, purpose: "undo" },
+            }),
+          );
+          // Pending inverse cannot be recorded yet; concurrent second undo is blocked.
+          assert.propertyVal(
+            yield* journal
+              .recordUndo(orig.operation.opId, failedUndo.operation.opId)
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                { ...input("undo-concurrent", "/setup/undo-c"), kind: "setup", steps: oneStep },
+                admissionOf([], {
+                  projectId,
+                  related: { opId: orig.operation.opId, purpose: "undo" },
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "target-conflict",
+          );
+          yield* journal.finish(failedUndo.operation.opId, "conflict");
+          assert.propertyVal(
+            yield* journal
+              .recordUndo(orig.operation.opId, failedUndo.operation.opId)
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+
+          // Fill history to 100 terminal rows with orig as the oldest to prove eviction pinning during undo.
+          yield* TestClock.setTime(100);
+          yield* sql`
+          WITH RECURSIVE entries(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM entries WHERE i < 98)
+          INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+            operation_kind, schema_version, status, precondition_digest, plan_json, reserved_bytes,
+            created_at, finished_at)
+          SELECT printf('%032x', i + 1000), 'fixture', 'fill:' || i, 'fill:' || i,
+            'update', 1, 'conflict', ${"a".repeat(64)}, '{}', 0, 10, 50 FROM entries
+        `;
+
+          const inverse = yield* journal.reserve(
+            { ...input("undo-2", "/setup/undo-2"), kind: "setup", steps: oneStep },
+            admissionOf([rootClaim], {
+              projectId,
+              related: { opId: orig.operation.opId, purpose: "undo" },
+            }),
+          );
+          assert.equal(inverse.operation.undoOfOpId, orig.operation.opId);
+
+          const settleInverse = Effect.gen(function* () {
+            yield* journal.markStepDone(inverse.operation.opId, 0, { version: 1, kind: "absent" });
+            yield* journal.finish(inverse.operation.opId, "applied", {
+              version: 1,
+              targets: [{ ordinal: 0, status: "applied" }],
+            });
+            yield* journal.recordUndo(orig.operation.opId, inverse.operation.opId);
+          });
+
+          // Caller rollback reverts marker, finish, claim removal, and undone_by_op_id together.
+          assert.equal(
+            yield* durable(settleInverse.pipe(Effect.andThen(Effect.fail("rollback undo")))).pipe(
+              Effect.flip,
+            ),
+            "rollback undo",
+          );
+          assert.equal(
+            (yield* journal.findById(orig.operation.opId, { includePaths: false }))?.undoneByOpId,
+            null,
+          );
+          assert.equal(
+            (yield* journal.findById(inverse.operation.opId, { includePaths: false }))?.status,
+            "pending",
+          );
+
+          // Commit inside caller's durable transaction performs zero undo-file I/O inside the transaction.
+          fsCalls = 0;
+          let fsCallsInsideTx = -1;
+          yield* durable(
+            settleInverse.pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  fsCallsInsideTx = fsCalls;
+                }),
+              ),
+            ),
+          );
+          assert.equal(fsCallsInsideTx, 0);
+          assert.equal(
+            (yield* journal.findById(orig.operation.opId, { includePaths: false }))?.undoneByOpId,
+            inverse.operation.opId,
+          );
+          // Idempotent retry succeeds; a second undo reservation or direct recordUndo for a second applied inverse is refused.
+          yield* journal.recordUndo(orig.operation.opId, inverse.operation.opId);
+          const secondInverseId = SkillOperationId.make("e".repeat(32));
+          yield* sql`
+          INSERT INTO skill_operations (op_id, issuer_session_id, request_id, target_identity,
+            operation_kind, schema_version, status, precondition_digest, plan_json, reserved_bytes,
+            created_at, finished_at, project_id, undo_of_op_id)
+          VALUES (${secondInverseId}, 'session-a', 'undo-seeded', '/setup/undo-seeded',
+            'setup', 1, 'applied', ${"a".repeat(64)}, '{}', 0, 101, 102, ${projectId}, ${orig.operation.opId})
+        `;
+          yield* sql`
+          INSERT INTO skill_operation_steps (op_id, ordinal, expected_preimage, expected_postimage, state)
+          VALUES (${secondInverseId}, 0, ${JSON.stringify({ fingerprint: "before:0", undo: null })}, 'after:0', 'done')
+        `;
+          assert.propertyVal(
+            yield* journal.recordUndo(orig.operation.opId, secondInverseId).pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          assert.equal(
+            (yield* journal.findById(orig.operation.opId, { includePaths: false }))?.undoneByOpId,
+            inverse.operation.opId,
+          );
+          // Replaying an existing request with mismatched or omitted admission metadata returns request-conflict.
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                { ...input("undo-2", "/setup/undo-2"), kind: "setup", steps: oneStep },
+                admissionOf([rootClaim], {
+                  projectId: ProjectId.make("project-2"),
+                  related: { opId: orig.operation.opId, purpose: "undo" },
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "request-conflict",
+          );
+          assert.propertyVal(
+            yield* journal
+              .reserve({ ...input("undo-2", "/setup/undo-2"), kind: "setup", steps: oneStep })
+              .pipe(Effect.flip),
+            "reason",
+            "request-conflict",
+          );
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                { ...input("undo-3", "/setup/undo-3"), kind: "setup", steps: oneStep },
+                admissionOf([rootClaim], {
+                  projectId,
+                  related: { opId: orig.operation.opId, purpose: "undo" },
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+          // Self-undo and unknown IDs fail.
+          assert.propertyVal(
+            yield* journal.recordUndo(orig.operation.opId, orig.operation.opId).pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+
+          // Repair relation: admitted under its repair-required parent's claim, single active child, cannot recordUndo.
+          const broken = yield* journal.reserve(
+            { ...input("broken", "/repair/broken"), steps: oneStep },
+            admissionOf([rootClaim], { projectId }),
+          );
+          yield* journal.finish(broken.operation.opId, "repair-required");
+          const repair = yield* journal.reserve(
+            { ...input("repair-1", "/repair/child-1"), steps: oneStep },
+            admissionOf([rootClaim], {
+              projectId,
+              related: { opId: broken.operation.opId, purpose: "repair" },
+            }),
+          );
+          assert.equal(repair.operation.repairsOpId, broken.operation.opId);
+          assert.propertyVal(
+            yield* journal
+              .reserve(
+                { ...input("repair-2", "/repair/child-2"), steps: oneStep },
+                admissionOf([], {
+                  projectId,
+                  related: { opId: broken.operation.opId, purpose: "repair" },
+                }),
+              )
+              .pipe(Effect.flip),
+            "reason",
+            "target-conflict",
+          );
+          yield* journal.markStepDone(repair.operation.opId, 0);
+          yield* journal.finish(repair.operation.opId, "applied");
+          assert.propertyVal(
+            yield* journal
+              .recordUndo(broken.operation.opId, repair.operation.opId)
+              .pipe(Effect.flip),
+            "reason",
+            "invalid-transition",
+          );
+        }),
+        countFs,
       );
     }).pipe(Effect.provide(setup)),
 );

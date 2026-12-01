@@ -11,7 +11,7 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128];
+const previousHeads = [null, 99, 109, 112, 115, 116, 125, 127, 128, 129];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -138,12 +138,17 @@ describe("runMigrations", () => {
               [127, "ContextRescue"],
               [128, "RescueHistoryIndexes"],
               [129, "SkillOperationJournal"],
+              [130, "SkillOperationClaims"],
             ],
           );
-          if (from === 128) {
+          if (from === 128 || from === 129) {
             assert.deepStrictEqual(
               yield* sql`SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'skill_%' ORDER BY name`,
-              [{ name: "skill_operation_steps" }, { name: "skill_operations" }],
+              [
+                { name: "skill_operation_claims" },
+                { name: "skill_operation_steps" },
+                { name: "skill_operations" },
+              ],
             );
             if (!restart) {
               const invalidIssuer = yield* Effect.exit(sql`
@@ -156,7 +161,7 @@ describe("runMigrations", () => {
               assert.isTrue(Exit.isFailure(invalidIssuer));
             }
             if (restart) {
-              assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 128 }), []);
+              assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: from }), []);
               assert.deepStrictEqual(yield* history, migrationManifest);
             }
           }
@@ -540,6 +545,218 @@ describe("runMigrations", () => {
         assert.isDefined(sGenRecreated);
         assert.match(sGenRecreated, /^[0-9a-f]{32}$/);
         assert.notStrictEqual(sGenRecreated, sGenPaused);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "migration 130 upgrades a 129 database with existing rows and enforces claims, receipts, and bounds",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA foreign_keys = ON`;
+        yield* runMigrations({ toMigrationInclusive: 129 });
+
+        const pendingId = "1".repeat(32);
+        const repairId = "2".repeat(32);
+        const appliedId = "3".repeat(32);
+        const undoId = "4".repeat(32);
+        const preimage = JSON.stringify({ fingerprint: "before:0", undo: null });
+        yield* sql`
+          INSERT INTO skill_operations (
+            op_id, issuer_session_id, request_id, target_identity, operation_kind,
+            schema_version, status, precondition_digest, plan_json, reserved_bytes,
+            created_at, finished_at
+          ) VALUES
+            (${pendingId}, 'sess', 'req-pending', 'target:pending', 'update', 1, 'pending',
+              ${"a".repeat(64)}, '{}', 0, 10, NULL),
+            (${repairId}, 'sess', 'req-repair', 'target:repair', 'update', 1, 'repair-required',
+              ${"a".repeat(64)}, '{}', 0, 11, 12),
+            (${appliedId}, 'sess', 'req-applied', 'target:applied', 'setup', 1, 'applied',
+              ${"a".repeat(64)}, '{}', 0, 13, 14)
+        `;
+        yield* sql`
+          INSERT INTO skill_operation_steps (op_id, ordinal, expected_preimage, expected_postimage, state)
+          VALUES
+            (${pendingId}, 0, ${preimage}, 'after:0', 'pending'),
+            (${repairId}, 0, ${preimage}, 'after:0', 'done'),
+            (${repairId}, 1, ${preimage}, 'after:1', 'pending'),
+            (${appliedId}, 0, ${preimage}, 'after:0', 'done')
+        `;
+
+        assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 130 }), [
+          [130, "SkillOperationClaims"],
+        ]);
+
+        // Existing 129 rows remain intact with NULL for all new additive columns.
+        const upgraded = yield* sql<{
+          op_id: string;
+          status: string;
+          project_id: string | null;
+          undo_of_op_id: string | null;
+          repairs_op_id: string | null;
+          finish_details_json: string | null;
+          undone_by_op_id: string | null;
+        }>`
+          SELECT op_id, status, project_id, undo_of_op_id, repairs_op_id,
+            finish_details_json, undone_by_op_id
+          FROM skill_operations ORDER BY op_id
+        `;
+        assert.deepStrictEqual(upgraded, [
+          {
+            op_id: pendingId,
+            status: "pending",
+            project_id: null,
+            undo_of_op_id: null,
+            repairs_op_id: null,
+            finish_details_json: null,
+            undone_by_op_id: null,
+          },
+          {
+            op_id: repairId,
+            status: "repair-required",
+            project_id: null,
+            undo_of_op_id: null,
+            repairs_op_id: null,
+            finish_details_json: null,
+            undone_by_op_id: null,
+          },
+          {
+            op_id: appliedId,
+            status: "applied",
+            project_id: null,
+            undo_of_op_id: null,
+            repairs_op_id: null,
+            finish_details_json: null,
+            undone_by_op_id: null,
+          },
+        ]);
+        const upgradedSteps = yield* sql<{ op_id: string; receipt_json: string | null }>`
+          SELECT op_id, receipt_json FROM skill_operation_steps ORDER BY op_id, ordinal
+        `;
+        assert.isTrue(upgradedSteps.every((step) => step.receipt_json === null));
+
+        const indexes = yield* sql<{ name: string }>`
+          SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (
+            'skill_operations_project_status_idx',
+            'skill_operations_undo_of_status_idx',
+            'skill_operations_repairs_status_idx',
+            'skill_operation_claims_logical_idx',
+            'skill_operation_claims_physical_idx'
+          ) ORDER BY name
+        `;
+        assert.deepStrictEqual(
+          indexes.map((row) => row.name),
+          [
+            "skill_operation_claims_logical_idx",
+            "skill_operation_claims_physical_idx",
+            "skill_operations_project_status_idx",
+            "skill_operations_repairs_status_idx",
+            "skill_operations_undo_of_status_idx",
+          ],
+        );
+
+        // Receipt bounds: valid 4096-byte JSON on done passes; >4096 UTF-8 bytes, invalid JSON, or pending step fails.
+        const exactReceipt = JSON.stringify({ pad: "a".repeat(4096 - '{"pad":""}'.length) });
+        const overReceiptUtf8 = JSON.stringify({ pad: "é".repeat(2044) }); // 4098 UTF-8 bytes, < 4096 chars
+        assert.equal(Buffer.byteLength(exactReceipt), 4096);
+        assert.isBelow(overReceiptUtf8.length, 4096);
+        assert.isAbove(Buffer.byteLength(overReceiptUtf8), 4096);
+        yield* sql`
+          UPDATE skill_operation_steps SET receipt_json = ${exactReceipt}
+          WHERE op_id = ${appliedId} AND ordinal = 0
+        `;
+        for (const badReceipt of [
+          sql`UPDATE skill_operation_steps SET receipt_json = 'not-json' WHERE op_id = ${appliedId} AND ordinal = 0`,
+          sql`UPDATE skill_operation_steps SET receipt_json = ${overReceiptUtf8} WHERE op_id = ${appliedId} AND ordinal = 0`,
+          sql`UPDATE skill_operation_steps SET receipt_json = '{}' WHERE op_id = ${pendingId} AND ordinal = 0`,
+        ]) {
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(badReceipt)));
+        }
+
+        // Finish details bounds: 8192-byte JSON on finished passes; >8192 bytes, invalid JSON, or pending fails.
+        const exactDetails = JSON.stringify({ pad: "a".repeat(8192 - '{"pad":""}'.length) });
+        const overDetails = JSON.stringify({ pad: "a".repeat(8193 - '{"pad":""}'.length) });
+        yield* sql`UPDATE skill_operations SET finish_details_json = ${exactDetails} WHERE op_id = ${appliedId}`;
+        for (const badDetails of [
+          sql`UPDATE skill_operations SET finish_details_json = 'not-json' WHERE op_id = ${appliedId}`,
+          sql`UPDATE skill_operations SET finish_details_json = ${overDetails} WHERE op_id = ${appliedId}`,
+          sql`UPDATE skill_operations SET finish_details_json = '{}' WHERE op_id = ${pendingId}`,
+        ]) {
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(badDetails)));
+        }
+
+        // Claims bounds: ordinal 0..63, 1024-byte ASCII roots, 1024-byte UTF-8 leaf or NULL, cascade on delete.
+        const maxRoot = "r".repeat(1024);
+        const maxUtf8Leaf = "é".repeat(512);
+        yield* sql`
+          INSERT INTO skill_operation_claims (op_id, ordinal, logical_root_key, physical_root_key, leaf_key)
+          VALUES
+            (${pendingId}, 0, ${maxRoot}, ${maxRoot}, NULL),
+            (${pendingId}, 63, 'logical:1', 'physical:1', ${maxUtf8Leaf})
+        `;
+        for (const badClaim of [
+          sql`INSERT INTO skill_operation_claims VALUES (${pendingId}, 64, 'l', 'p', NULL)`,
+          sql`INSERT INTO skill_operation_claims VALUES (${pendingId}, -1, 'l', 'p', NULL)`,
+          sql`INSERT INTO skill_operation_claims VALUES (${pendingId}, 1, ${"r".repeat(1025)}, 'p', NULL)`,
+          sql`INSERT INTO skill_operation_claims VALUES (${pendingId}, 1, 'bad space', 'p', NULL)`,
+          sql`INSERT INTO skill_operation_claims VALUES (${pendingId}, 1, 'café', 'p', NULL)`,
+          sql`INSERT INTO skill_operation_claims VALUES (${pendingId}, 1, 'l', 'p', ${"é".repeat(513)})`,
+          sql`INSERT INTO skill_operation_claims VALUES (${pendingId}, 1, 'l', 'p', 'a/b')`,
+          sql`INSERT INTO skill_operation_claims VALUES (${pendingId}, 1, 'l', 'p', '..')`,
+        ]) {
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(badClaim)));
+        }
+
+        // Related FKs use ON DELETE SET NULL; undone_by_op_id has no FK so evicting inverse keeps reversal marker.
+        yield* sql`
+          INSERT INTO skill_operations (
+            op_id, issuer_session_id, request_id, target_identity, operation_kind,
+            schema_version, status, precondition_digest, plan_json, reserved_bytes,
+            created_at, finished_at, undo_of_op_id
+          ) VALUES (
+            ${undoId}, 'sess', 'req-undo', 'target:undo', 'setup', 1, 'applied',
+            ${"a".repeat(64)}, '{}', 0, 15, 16, ${appliedId}
+          )
+        `;
+        yield* sql`UPDATE skill_operations SET undone_by_op_id = ${undoId} WHERE op_id = ${appliedId}`;
+        for (const badRelation of [
+          sql`UPDATE skill_operations SET undone_by_op_id = 'not-32-hex' WHERE op_id = ${appliedId}`,
+          sql`UPDATE skill_operations SET undone_by_op_id = ${appliedId} WHERE op_id = ${appliedId}`,
+          sql`UPDATE skill_operations SET repairs_op_id = ${repairId} WHERE op_id = ${undoId}`,
+        ]) {
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(badRelation)));
+        }
+        // Deleting the inverse keeps undone_by_op_id on the original.
+        yield* sql`DELETE FROM skill_operations WHERE op_id = ${undoId}`;
+        assert.deepStrictEqual(
+          yield* sql<{ undone_by_op_id: string | null }>`
+            SELECT undone_by_op_id FROM skill_operations WHERE op_id = ${appliedId}
+          `,
+          [{ undone_by_op_id: undoId }],
+        );
+        // Deleting an op with undo_of_op_id parent sets child undo_of_op_id to NULL; deleting pending cascades claims.
+        yield* sql`
+          INSERT INTO skill_operations (
+            op_id, issuer_session_id, request_id, target_identity, operation_kind,
+            schema_version, status, precondition_digest, plan_json, reserved_bytes,
+            created_at, finished_at, undo_of_op_id
+          ) VALUES (
+            ${undoId}, 'sess', 'req-undo-2', 'target:undo-2', 'setup', 1, 'applied',
+            ${"a".repeat(64)}, '{}', 0, 17, 18, ${appliedId}
+          )
+        `;
+        yield* sql`DELETE FROM skill_operations WHERE op_id = ${appliedId}`;
+        assert.deepStrictEqual(
+          yield* sql<{ undo_of_op_id: string | null }>`
+            SELECT undo_of_op_id FROM skill_operations WHERE op_id = ${undoId}
+          `,
+          [{ undo_of_op_id: null }],
+        );
+        yield* sql`DELETE FROM skill_operations WHERE op_id = ${pendingId}`;
+        assert.deepStrictEqual(
+          yield* sql<{ count: number }>`SELECT COUNT(*) AS count FROM skill_operation_claims`,
+          [{ count: 0 }],
+        );
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });
