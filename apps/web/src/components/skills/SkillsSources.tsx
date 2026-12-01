@@ -13,7 +13,7 @@ import { Badge } from "../ui/badge";
 import { Checkbox } from "../ui/checkbox";
 import { Input } from "../ui/input";
 import { SkillsAction, SkillsDisabledReason, useSkillsReason } from "./SkillsFeedback";
-import { useSkillTeamName } from "./SkillsRows";
+import { useSkillSpaceLabel } from "./SkillsRows";
 import type { SkillsViewProps } from "./useSkillsManager";
 
 const sourceStatus = {
@@ -40,7 +40,7 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
   const gt = useGT();
   const resolve = useMessages();
   const reason = useSkillsReason();
-  const teamName = useSkillTeamName();
+  const spaceLabel = useSkillSpaceLabel();
   const query = snapshot.query.trim();
   const { localPackageFilterEdit, teamDirectoryRetry } = snapshot;
   return (
@@ -48,12 +48,11 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
       <ul className="grid min-w-0 gap-2 @min-[42rem]:grid-cols-3">
         {snapshot.sources.map((source) => {
           const progress = snapshot.sourceProgress[source.id];
-          const name =
-            source.id === "inventory"
+          const name = source.spaceLabel
+            ? spaceLabel(source.spaceLabel)
+            : source.id === "inventory"
               ? gt("Provider inventory")
-              : source.id === "local"
-                ? gt("Local Library")
-                : teamName(source.id, source.label);
+              : gt("Local Library");
           return (
             <li key={source.id} className="min-w-0 space-y-2 rounded-lg border border-border p-2.5">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm">
@@ -235,7 +234,7 @@ function TeamChoice({
 }) {
   const gt = useGT();
   const reasonId = useId();
-  const name = useSkillTeamName()(team.ref.scope, team.displayName);
+  const name = useSkillSpaceLabel()(team.spaceLabel);
   return (
     <div className="space-y-1">
       <label className="flex min-w-0 items-center gap-2 text-sm wrap-anywhere">

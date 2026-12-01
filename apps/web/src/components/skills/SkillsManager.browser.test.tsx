@@ -283,6 +283,32 @@ it("offers Retry teams only from the directory retry capability", async () => {
   expect(retry.element()).toHaveAccessibleDescription("Return to Skills to continue.");
 });
 
+it("uses published space labels for sources, Team choices and publish destinations", async () => {
+  using _focus = mockSkillsFocus();
+  const { update } = setup("local");
+  const { sources, teams } = fixtures.coalesced;
+  const team = teams[1]!;
+  const spaceLabel = { kind: "team", displayName: "Published Team" } as const;
+  update({
+    query: "review",
+    sources: sources.map((source) =>
+      source.id === team.ref.scope ? { ...source, spaceLabel } : source,
+    ),
+    teams: [{ ...team, spaceLabel }],
+  });
+  await using screen = await render(<SkillsManager context={fixtures.local.context} />);
+  const sourcePanel = screen.getByRole("region", { name: "Skill sources" });
+  const names = [
+    sourcePanel.getByRole("list").getByText("Published Team", { exact: true }),
+    sourcePanel.getByRole("button", { name: "Retry Published Team" }),
+    sourcePanel.getByRole("button", { name: "Load more from Published Team" }),
+    sourcePanel.getByRole("checkbox", { name: "Published Team" }),
+    sourcePanel.getByRole("button", { name: "Package tools for Published Team" }),
+    screen.getByRole("button", { name: "Review publish to Published Team" }),
+  ];
+  for (const name of names) expect.soft(name.elements()).toHaveLength(1);
+});
+
 it("sizes two results to their rows and keeps 1,000 rows bounded", async () => {
   using _focus = mockSkillsFocus();
   using warn = vi.spyOn(console, "warn");
@@ -622,8 +648,8 @@ it("explains disabled Connect tools and retries the model's failed detail in pla
 
 it("keeps a named Connect launch pending through account and directory startup", async () => {
   using _focus = mockSkillsFocus();
-  const { adapter, replace } = setup("namedToolsWaitingForSession");
-  const { context } = fixtures.namedToolsWaitingForSession;
+  const { adapter, replace } = setup("namedToolsBeforeObservation");
+  const { context } = fixtures.namedToolsBeforeObservation;
   const localPackageFilter = fixtures.exactPackageFilterApplied.localPackageFilter!;
   await using screen = await render(
     <SkillsManager context={context} localPackageFilter={localPackageFilter} />,
@@ -636,6 +662,10 @@ it("keeps a named Connect launch pending through account and directory startup",
   const pending = screen.getByRole("status", { name: "Package tools" });
   const tools = screen.getByRole("region", { name: "Package tools" });
   expect(pending.elements()).toHaveLength(1);
+  expect(pending.element()).toHaveTextContent("Team · Loading Connect spaces…");
+  expect(tools.elements()).toHaveLength(0);
+
+  await act(() => replace(fixtures.namedToolsWaitingForSession));
   expect(pending.element()).toHaveTextContent("Sign in to Connect to open Team.");
   expect(tools.elements()).toHaveLength(0);
   expect(screen.getByRole("button", { name: "Dismiss", exact: true }).elements()).toHaveLength(1);
@@ -645,7 +675,7 @@ it("keeps a named Connect launch pending through account and directory startup",
   expect(tools.elements()).toHaveLength(0);
 
   await act(() => replace(fixtures.namedToolsWaitingForKnownTeam));
-  expect(pending.element()).toHaveTextContent("QA Team · Could not load Connect spaces.");
+  expect(pending.element()).toHaveTextContent("Team · Could not load Connect spaces.");
   const retry = screen.getByRole("button", { name: "Retry teams", exact: true });
   expect(retry.elements()).toHaveLength(1);
   expect(pending.element().parentElement).toContainElement(retry.element());
@@ -688,7 +718,7 @@ it("shows the model's rejected Connect link without opening account tools", asyn
 it("keeps package widgets wired to the open detail's tools capability", async () => {
   using _focus = mockSkillsFocus();
   const { replace } = setup("scopedPackageToolsDirectoryLoading");
-  const loading = fixtures.scopedPackageToolsDirectoryLoading;
+  const { detailStatus: _detailStatus, ...loading } = fixtures.scopedPackageToolsDirectoryLoading;
   replace({ ...loading, teams: fixtures.namedToolsWaitingForDirectory.teams });
   await using screen = await render(<SkillsManager context={loading.context} />);
 
