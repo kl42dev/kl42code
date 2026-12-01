@@ -1791,6 +1791,98 @@ describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () =>
       });
     }
   });
+
+  it.each(["composer", "background"] as const)(
+    "alerts on an unavailable %s Stop tap during socket loss with zero commands, while in_flight and unbound stay silent",
+    async (control) => {
+      const work = { remoteOnly: true, hasWork: true, runId: null as RunId | null };
+      let socket: { readonly generation: number } | null = { generation: 1 };
+      let notifyFacts: (() => void) | undefined;
+      const guardedCalls: CommandId[] = [];
+      const legacyCalls: Array<RunId | undefined> = [];
+      const store = createComposerStopStore(
+        mocks.selectedThreadRef,
+        { client: "mobile", access: "direct" },
+        {
+          read: () => ({
+            work,
+            connection: socket,
+            guarded: true,
+            canOperate: true,
+            threadStop: true,
+          }),
+          subscribe: (listener) => {
+            notifyFacts = listener;
+            return () => {
+              notifyFacts = undefined;
+            };
+          },
+          now: () => 0,
+          after: () => () => {},
+          commandId: async () => CommandId.make("cmd-unavail"),
+          legacy: async (runId) => {
+            legacyCalls.push(runId);
+            return Exit.succeed({ sequence: 1 });
+          },
+          guarded: async (_connection, id) => {
+            guardedCalls.push(id);
+            return "accepted";
+          },
+          feedback: () => Promise.resolve(),
+        },
+      );
+      mocks.controllers.set(routeKey(mocks.selectedThreadRef, "direct"), store);
+      mocks.pendingBackgroundTasks = [
+        { taskId: "remote-1", kind: "subagent", label: "Remote task" },
+      ];
+      renderRoute();
+
+      const button = container.querySelector(
+        control === "composer"
+          ? '[data-testid="composer-stop-button"]'
+          : '[data-testid="status-line-background"]',
+      ) as HTMLButtonElement;
+      expect(button.disabled).toBe(false);
+
+      // Socket becomes unavailable right before the tap is delivered to the button's handler.
+      await act(async () => {
+        socket = null;
+        notifyFacts?.();
+        button.click();
+      });
+
+      expect(guardedCalls).toEqual([]);
+      expect(legacyCalls).toEqual([]);
+      expect(mocks.interruptTurn).not.toHaveBeenCalled();
+      expect(mocks.alert).toHaveBeenCalledExactlyOnceWith("Could not update thread", "Try again.");
+
+      // in_flight and unbound stay silent on both controls.
+      mocks.alert.mockReset();
+      for (const reason of ["in_flight", "unbound"] as const) {
+        const ref: ScopedThreadRef = {
+          environmentId: mocks.selectedThreadRef.environmentId,
+          threadId: ThreadId.make(`thread-ignored-${control}-${reason}`),
+        };
+        mocks.selectedThreadRef = ref;
+        const stub = makeStubController(presentationFixture.cleared as ComposerStopSnapshot);
+        stub.press.mockResolvedValue({ kind: "ignored", reason });
+        mocks.controllers.set(routeKey(ref, "direct"), stub.controller);
+        renderRoute(ref);
+        await act(async () => {
+          (
+            container.querySelector(
+              control === "composer"
+                ? '[data-testid="composer-stop-button"]'
+                : '[data-testid="status-line-background"]',
+            ) as HTMLButtonElement
+          ).click();
+        });
+        expect(stub.press).toHaveBeenCalledTimes(1);
+        expect(mocks.alert).not.toHaveBeenCalled();
+        expect(mocks.reportAtomCommandResult).not.toHaveBeenCalled();
+      }
+    },
+  );
 });
 
 describe("mobile remote Stop lifetime across remounts and thread navigation", () => {

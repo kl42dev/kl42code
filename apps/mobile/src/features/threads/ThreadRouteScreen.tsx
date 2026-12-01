@@ -682,6 +682,12 @@ function ThreadRouteContent({
   const handleStopThread = async () => {
     if (composer.composerStop.snapshot.handlesPress) {
       const outcome = await composer.composerStop.press();
+      if (outcome.kind === "ignored") {
+        if (outcome.reason === "unavailable") {
+          Dialog.alert(gt("Could not update thread"), gt("Try again."));
+        }
+        return;
+      }
       if (outcome.kind === "legacy" && outcome.result._tag === "Failure") {
         reportAtomCommandResult(outcome.result, { label: "thread interrupt" });
       }
