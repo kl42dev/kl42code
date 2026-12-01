@@ -849,7 +849,11 @@ function ThreadDetailBody(
           taskIds,
           retryAt: Date.now() + BACKGROUND_WORK_STOP_RETRY_AFTER_MS,
         };
-        props.setStatusRequests((current) => ({ ...current, [request.threadKey]: request }));
+        props.setStatusRequests((current) =>
+          current[request.threadKey]?.retryAt === null
+            ? current
+            : { ...current, [request.threadKey]: request },
+        );
       } else if (!isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
         Dialog.alert(

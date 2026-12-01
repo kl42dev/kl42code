@@ -15,9 +15,11 @@ import {
   type ServerConfig,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { AsyncResult } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import type { MobileComposerStopPressResult } from "../../state/remoteComposerStop";
 
 const { Slot, mocks } = vi.hoisted(() => ({
   Slot: ({ children }: { children?: ReactNode }) => children,
@@ -38,6 +40,7 @@ const { Slot, mocks } = vi.hoisted(() => ({
     canForceStopLegacy: true,
     forceStopLegacy: vi.fn(),
     interruptTurn: vi.fn(),
+    visitThread: vi.fn(),
     capturedStatusLines: [] as Array<{
       readonly key: string;
       readonly label: string;
@@ -200,6 +203,7 @@ vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: (cmd: { key?: string }) => {
     if (cmd.key === "forceStopLegacy") return mocks.forceStopLegacy;
     if (cmd.key === "interruptTurn") return mocks.interruptTurn;
+    if (cmd.key === "visit") return mocks.visitThread;
     return vi.fn(async () => ({ _tag: "Success" }));
   },
 }));
@@ -531,6 +535,7 @@ beforeEach(() => {
   mocks.canForceStopLegacy = true;
   mocks.forceStopLegacy.mockReset();
   mocks.interruptTurn.mockReset();
+  mocks.visitThread.mockReset();
   mocks.capturedStatusLines = [];
   mocks.capturedFloatingStatus = null;
 });
@@ -920,5 +925,87 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
       guardedStopHandlesPress: false,
       stopPending: true,
     });
+  });
+
+  it("retains a newer Dismiss request when an older model-owned background Stop succeeds", async () => {
+    const followup = Promise.withResolvers<MobileComposerStopPressResult>();
+    const visit = Promise.withResolvers<{ readonly _tag: "Success" }>();
+    mocks.visitThread.mockReturnValue(visit.promise);
+    const baseSnapshot: NonNullable<ThreadDetailScreenProps["composerStop"]>["snapshot"] = {
+      action: { kind: "ordinary", enabled: true, label: "stop_thread" },
+      handlesPress: true,
+      phase: "settled",
+      feedback: { headline: "unverified", entries: [] },
+      notice: "local_work",
+      canDismiss: true,
+    };
+    const renderView = (taskId: string, snapshot = baseSnapshot) => {
+      const props = makeProps({
+        pendingBackgroundTasks: [{ taskId, kind: "subagent", description: taskId }],
+      });
+      root.render(
+        <ThreadDetailScreen
+          {...props}
+          selectedThread={{
+            ...props.selectedThread,
+            snoozedUntil: "2000-01-01T00:00:00.000Z",
+          }}
+          composerStop={{
+            snapshot,
+            press: () => followup.promise,
+            dismiss: () => {},
+          }}
+        />,
+      );
+    };
+    const statusAction = (key: "background" | "lifecycle") =>
+      mocks.capturedStatusLines.find((line) => line.key === key)!.action;
+
+    try {
+      act(() => renderView("old-remote-task"));
+      act(() => statusAction("background").onPress());
+      act(() =>
+        renderView("old-remote-task", {
+          ...baseSnapshot,
+          phase: "pending",
+          feedback: null,
+          notice: null,
+        }),
+      );
+      expect(statusAction("background").disabled).toBe(true);
+      expect(statusAction("lifecycle").disabled).toBe(false);
+      expect(statusAction("lifecycle").accessibilityLabel).toBe("Dismiss");
+
+      // Dismiss takes the legacy status slot while the model-owned background follow-up is still held.
+      act(() => statusAction("lifecycle").onPress());
+      expect(mocks.visitThread).toHaveBeenCalledTimes(1);
+      expect(statusAction("lifecycle").disabled).toBe(true);
+
+      // Background tasks change and the older model-owned Stop resolves with a legacy success.
+      await act(async () => {
+        renderView("different-remote-task", {
+          ...baseSnapshot,
+          action: { kind: "guarded_remote", enabled: true, label: "stop_thread" },
+          phase: "cleared",
+          feedback: null,
+          notice: null,
+        });
+        followup.resolve({ kind: "legacy", result: AsyncResult.success({ sequence: 1 }) });
+      });
+
+      // The newer in-flight Dismiss request must still hold the slot (disabled=true) so no duplicate visit runs.
+      const stillPending = statusAction("lifecycle").disabled;
+      if (!stillPending) act(() => statusAction("lifecycle").onPress());
+      expect({ stillPending, commands: mocks.visitThread.mock.calls.length }).toEqual({
+        stillPending: true,
+        commands: 1,
+      });
+
+      // Completing the visit releases its own slot via the existing identity check.
+      await act(async () => visit.resolve({ _tag: "Success" }));
+      expect(statusAction("lifecycle").disabled).toBe(false);
+    } finally {
+      await act(async () => visit.resolve({ _tag: "Success" }));
+    }
   });
 });
