@@ -12,7 +12,11 @@ import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
 import { SkillsDeleteConfirmCard, SkillsFileEditor } from "./SkillsFileEditor";
-import { runWithFinally, type SkillsDetailLeaveGuard } from "./skillsDetailTypes";
+import {
+  runWithFinally,
+  type SkillsDetailLeaveGuard,
+  type SkillsDirtyDraftChange,
+} from "./skillsDetailTypes";
 import {
   badgeLabel,
   copyIdentitySummary,
@@ -38,9 +42,18 @@ export function SkillsInventoryDetail(props: {
   readonly detail: Extract<SkillsDetail, { readonly kind: "inventory" }>;
   readonly identity: string;
   readonly onLeaveGuardChange: (guard: SkillsDetailLeaveGuard | null) => void;
+  readonly onDirtyDraftChange?: SkillsDirtyDraftChange | undefined;
   readonly onCloseAfterDiscard: () => void;
 }) {
-  const { adapter, snapshot, detail, identity, onLeaveGuardChange, onCloseAfterDiscard } = props;
+  const {
+    adapter,
+    snapshot,
+    detail,
+    identity,
+    onLeaveGuardChange,
+    onDirtyDraftChange,
+    onCloseAfterDiscard,
+  } = props;
   const gt = useGT();
   const [edit, setEdit] = useState<FileEditState | null>(null);
   const [submitting, setSubmitting] = useState<"save" | "delete" | "reread" | null>(null);
@@ -48,38 +61,64 @@ export function SkillsInventoryDetail(props: {
   const [error, setError] = useState<string | null>(null);
 
   const isDirty = edit !== null && edit.draft !== edit.baseContent;
-  const clearEdit = useCallback(() => setEdit(null), []);
   const discardTitle = gt("Discard unsaved changes?");
   const discardMessage = gt("Your edits to this skill have not been saved.");
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers sheet leave guard when the file draft is dirty
-  useEffect(() => {
-    onLeaveGuardChange(
-      isDirty
-        ? {
-            kind: "dirty",
-            identity,
-            title: discardTitle,
-            message: discardMessage,
-            onDiscard: () => {
-              clearEdit();
-              onCloseAfterDiscard();
-            },
-          }
-        : null,
-    );
-  }, [
-    clearEdit,
-    discardMessage,
-    discardTitle,
-    identity,
-    isDirty,
-    onCloseAfterDiscard,
-    onLeaveGuardChange,
-  ]);
+  const clearEdit = useCallback(() => {
+    setEdit(null);
+    onDirtyDraftChange?.("file", null);
+    onLeaveGuardChange(null);
+  }, [onDirtyDraftChange, onLeaveGuardChange]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases sheet leave guard when the detail unmounts
-  useEffect(() => () => onLeaveGuardChange(null), [onLeaveGuardChange]);
+  const discardAndClose = useCallback(() => {
+    clearEdit();
+    onCloseAfterDiscard();
+  }, [clearEdit, onCloseAfterDiscard]);
+
+  const syncDirty = useCallback(
+    (nextEdit: FileEditState | null) => {
+      const dirty = nextEdit !== null && nextEdit.draft !== nextEdit.baseContent;
+      onDirtyDraftChange?.(
+        "file",
+        dirty
+          ? {
+              target: nextEdit.target,
+              title: discardTitle,
+              message: discardMessage,
+              discard: discardAndClose,
+            }
+          : null,
+      );
+      onLeaveGuardChange(
+        dirty
+          ? {
+              kind: "dirty",
+              identity,
+              title: discardTitle,
+              message: discardMessage,
+              onDiscard: discardAndClose,
+            }
+          : null,
+      );
+    },
+    [
+      discardAndClose,
+      discardMessage,
+      discardTitle,
+      identity,
+      onDirtyDraftChange,
+      onLeaveGuardChange,
+    ],
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases dirty latch and sheet leave guard when the detail unmounts
+  useEffect(
+    () => () => {
+      onDirtyDraftChange?.("file", null);
+      onLeaveGuardChange(null);
+    },
+    [onDirtyDraftChange, onLeaveGuardChange],
+  );
 
   const currentRevision = detail.binding?.revision ?? null;
   const currentContent = detail.content;
@@ -259,22 +298,24 @@ export function SkillsInventoryDetail(props: {
       {edit ? (
         <SkillsFileEditor
           draft={edit.draft}
-          onChangeDraft={(draft) => setEdit((prev) => (prev ? { ...prev, draft } : null))}
+          onChangeDraft={(draft) => {
+            const next = { ...edit, draft };
+            setEdit(next);
+            syncDirty(next);
+          }}
           unreviewedReload={unreviewedReload}
           needsReloadReview={needsReloadReview}
-          onUseReloaded={(content) =>
-            setEdit((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    baseContent: content,
-                    draft: content,
-                    ackRevision: currentRevision,
-                    ackContent: content,
-                  }
-                : null,
-            )
-          }
+          onUseReloaded={(content) => {
+            const next = {
+              ...edit,
+              baseContent: content,
+              draft: content,
+              ackRevision: currentRevision,
+              ackContent: content,
+            };
+            setEdit(next);
+            syncDirty(next);
+          }}
           onKeepDraft={() =>
             setEdit((prev) =>
               prev

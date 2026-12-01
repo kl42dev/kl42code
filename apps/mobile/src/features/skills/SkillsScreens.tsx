@@ -1,9 +1,7 @@
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import type { SkillsLaunchContext } from "@t3tools/client-runtime/skillsManager";
 import type { SkillsManagerLaunchContext } from "@t3tools/client-runtime/state/skillsManager";
-import { EnvironmentId, type ProjectId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
-import { useState } from "react";
 import { Alert } from "react-native";
 
 import type { AppBarMenu, AppBarMenuItem } from "../../components/ui/AppBar.types";
@@ -14,17 +12,10 @@ import { useSettingsEnvironmentFilter } from "../settings/settings-environment-f
 import { toggleSettingsEnvironment } from "../settings/settings-environment-filter.logic";
 import { openSettings } from "../settings/settings-navigation";
 import { SkillsManagerView } from "./SkillsManagerView";
-import type { SkillsDirtyDraft } from "./skillsDetailTypes";
+import { useSkillsDirtyDraftLatch, type SkillsDirtyDraft } from "./skillsDetailTypes";
 import { useSkillsManager, type SkillsRouteParams } from "./useSkillsManager";
 
 const FALLBACK_ENVIRONMENT_ID = EnvironmentId.make("none");
-
-interface ResolvedSkillsTarget {
-  readonly environmentId: EnvironmentId;
-  readonly draftProjectId: ProjectId | null;
-  readonly groupProjectIds: readonly ProjectId[] | undefined;
-  readonly requestedTab: SkillsLaunchContext["requestedTab"];
-}
 
 function guardMenuForDirtyDraft(options: {
   readonly menu: AppBarMenu | null | undefined;
@@ -144,6 +135,8 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
   } = useSettingsEnvironmentFilter();
   const params = props.route.params;
 
+  const { dirtyDraft, onDirtyDraftChange } = useSkillsDirtyDraftLatch();
+
   const liveEnvironmentId =
     params?.environmentId ??
     selectedTargets[0]?.environmentId ??
@@ -151,59 +144,48 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
     environments[0]?.environmentId ??
     FALLBACK_ENVIRONMENT_ID;
 
-  const liveEnvProjectMembers =
+  const activeEnvironmentId = dirtyDraft?.target.environmentId ?? liveEnvironmentId;
+
+  const envProjectMembers =
     selectedProjectKey !== null
-      ? selectedProjectMembers.filter((member) => member.environmentId === liveEnvironmentId)
+      ? selectedProjectMembers.filter((member) => member.environmentId === activeEnvironmentId)
       : [];
 
-  const liveDraftProjectId =
+  const activeDraftProjectId =
     params?.draftProjectId !== undefined
       ? params.draftProjectId
-      : liveEnvProjectMembers.length === 1
-        ? liveEnvProjectMembers[0]!.id
-        : null;
+      : envProjectMembers.length === 1
+        ? envProjectMembers[0]!.id
+        : envProjectMembers.length === 0 &&
+            selectedProjectKey !== null &&
+            dirtyDraft?.target.project
+          ? dirtyDraft.target.project.projectId
+          : null;
 
-  const liveGroupProjectIds =
+  const activeGroupProjectIds =
     params?.groupProjectIds !== undefined
       ? params.groupProjectIds
-      : liveDraftProjectId === null && liveEnvProjectMembers.length > 1
-        ? liveEnvProjectMembers.map((member) => member.id)
+      : activeDraftProjectId === null && envProjectMembers.length > 1
+        ? envProjectMembers.map((member) => member.id)
         : undefined;
 
-  const liveRequestedTab =
+  const activeRequestedTab =
     params?.requestedTab ??
-    (liveDraftProjectId !== null || (liveGroupProjectIds && liveGroupProjectIds.length > 1)
+    (activeDraftProjectId !== null || (activeGroupProjectIds && activeGroupProjectIds.length > 1)
       ? "project"
       : "environment");
 
-  const liveTarget: ResolvedSkillsTarget = {
-    environmentId: liveEnvironmentId,
-    draftProjectId: liveDraftProjectId,
-    groupProjectIds: liveGroupProjectIds,
-    requestedTab: liveRequestedTab,
-  };
-
-  // Latch the draft's target ONLY while a file or Create draft is dirty (Ruling 4).
-  const [dirtyDraft, setDirtyDraft] = useState<SkillsDirtyDraft | null>(null);
-  const [latchedTarget, setLatchedTarget] = useState<ResolvedSkillsTarget | null>(null);
-  if (dirtyDraft !== null && latchedTarget === null) setLatchedTarget(liveTarget);
-  else if (dirtyDraft === null && latchedTarget !== null) setLatchedTarget(null);
-
-  const activeTarget = dirtyDraft !== null ? (latchedTarget ?? liveTarget) : liveTarget;
-
   const connectScope =
-    params?.packageTools &&
-    activeTarget.requestedTab === "connect" &&
-    params?.teamScope !== undefined
+    params?.packageTools && activeRequestedTab === "connect" && params?.teamScope !== undefined
       ? params.teamScope
       : undefined;
 
   const context: SkillsManagerLaunchContext = {
-    environmentId: activeTarget.environmentId,
+    environmentId: activeEnvironmentId,
     savedThreadId: params?.savedThreadId ?? null,
-    draftProjectId: activeTarget.draftProjectId,
+    draftProjectId: activeDraftProjectId,
     isScratch: params?.isScratch === true,
-    requestedTab: activeTarget.requestedTab,
+    requestedTab: activeRequestedTab,
     ...(params?.requestedDriver !== undefined ? { requestedDriver: params.requestedDriver } : {}),
     ...(params?.packageTools !== undefined ? { packageTools: params.packageTools } : {}),
     ...(connectScope !== undefined ? { connectScope } : {}),
@@ -212,22 +194,22 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
   const { adapter } = useSkillsManager({
     context,
     draftInstanceId: params?.draftInstanceId,
-    groupProjectIds: activeTarget.groupProjectIds,
+    groupProjectIds: activeGroupProjectIds,
     localPackageFilter: params?.localPackageFilter,
     teamScope: params?.teamScope,
   });
 
   const latchedEnvConnected = availableTargets.some(
-    (entry) => entry.environmentId === activeTarget.environmentId,
+    (entry) => entry.environmentId === activeEnvironmentId,
   );
   const latchedEnvLabel =
-    environments.find((entry) => entry.environmentId === activeTarget.environmentId)?.label ??
-    activeTarget.environmentId;
+    environments.find((entry) => entry.environmentId === activeEnvironmentId)?.label ??
+    activeEnvironmentId;
 
   const guardedMenu = guardMenuForDirtyDraft({
     menu: environmentMenu,
     dirtyDraft,
-    latchedEnvId: activeTarget.environmentId,
+    latchedEnvId: activeEnvironmentId,
     latchedEnvLabel,
     latchedEnvConnected,
     availableTargets,
@@ -243,7 +225,7 @@ export function SettingsSkillsRouteScreen(props: StaticScreenProps<SkillsRoutePa
       <SkillsManagerView
         adapter={adapter}
         onOpenLabs={() => openSettings(navigation, "SettingsLabs")}
-        onDirtyDraftChange={setDirtyDraft}
+        onDirtyDraftChange={onDirtyDraftChange}
       />
     </SettingsScreen>
   );

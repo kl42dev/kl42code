@@ -1,13 +1,45 @@
 import type {
   SkillsDetail,
+  SkillsDraftTarget,
   SkillsManagerSnapshot,
   SkillsPackageTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
+import { useCallback, useState } from "react";
+
+export type SkillsDraftKind = "file" | "create";
 
 export interface SkillsDirtyDraft {
+  readonly target: SkillsDraftTarget;
   readonly title: string;
   readonly message: string;
   readonly discard: () => void;
+}
+
+export type SkillsDirtyDraftChange = (
+  kind: SkillsDraftKind,
+  draft: SkillsDirtyDraft | null,
+) => void;
+
+export function useSkillsDirtyDraftLatch() {
+  const [drafts, setDrafts] = useState<{
+    readonly file: SkillsDirtyDraft | null;
+    readonly create: SkillsDirtyDraft | null;
+  }>({ file: null, create: null });
+  const onDirtyDraftChange = useCallback<SkillsDirtyDraftChange>((kind, draft) => {
+    setDrafts((prev) =>
+      prev[kind] === draft ||
+      (prev[kind] !== null &&
+        draft !== null &&
+        prev[kind].target.id === draft.target.id &&
+        prev[kind].discard === draft.discard)
+        ? prev
+        : { ...prev, [kind]: draft },
+    );
+  }, []);
+  return {
+    dirtyDraft: drafts.create ?? drafts.file,
+    onDirtyDraftChange,
+  };
 }
 
 export type SkillsDetailLeaveGuard =

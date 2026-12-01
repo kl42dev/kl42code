@@ -295,6 +295,17 @@ vi.mock("../../components/ui/Button", () => ({
 vi.mock("../../components/ui/Pane", () => ({
   usePaneRole: () => mocks.paneRole,
 }));
+vi.mock("../../components/ui/ScreenContent", () => ({
+  ScreenContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+}));
+vi.mock("../../components/ui/SheetHeader", () => ({
+  SheetHeader: ({ title, onClose }: { title: string; onClose: () => void }) => (
+    <div>
+      <span>{title}</span>
+      <button onClick={onClose}>Close root sheet</button>
+    </div>
+  ),
+}));
 vi.mock("../../components/ui/ScreenScrollView", () => ({
   ScreenScrollView: ({ children, horizontal }: { children?: ReactNode; horizontal?: boolean }) => {
     mocks.screenScrollViewUsed = true;
@@ -456,6 +467,7 @@ import {
 } from "../../native/v5-workspace-context";
 import { toggleSettingsEnvironment } from "../settings/settings-environment-filter.logic";
 import { restoreSettingsLinkState, settingsLinkAction } from "../settings/settings-navigation";
+import { SkillsRouteScreen } from "../threads/ThreadActivePromptsSheet";
 import { SettingsSkillsRouteScreen } from "./SkillsScreens";
 import { SkillsManagerView } from "./SkillsManagerView";
 import { formatSkillsError, unavailableReasonLabel, type GtFn } from "./skillsReasonLabels";
@@ -1498,7 +1510,9 @@ function makeRealAdapter(
   const registry = AtomRegistry.make();
   const calls: { name: Command; request: Request }[] = [];
   const page = { ...decodeInventoryPage(inventoryFixture.page), nextCursor: null };
-  const offlineAtom = Atom.make(new Set<EnvironmentId>() as ReadonlySet<EnvironmentId>);
+  const offlineAtom = Atom.make(new Set<EnvironmentId>() as ReadonlySet<EnvironmentId>).pipe(
+    Atom.keepAlive,
+  );
   const environments = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
       const offline = get(offlineAtom).has(environmentId);
@@ -1568,7 +1582,7 @@ function makeRealAdapter(
         workspaceRoot: "/checkout-b",
       },
     ],
-  });
+  }).pipe(Atom.keepAlive);
   const commands = new Proxy(
     {},
     {
@@ -2514,5 +2528,128 @@ describe("SkillsManagerView Round C & D regressions", () => {
     act(() => unchanged.publish(inv));
     expect(unchanged.button("Save")?.disabled).toBe(false);
     expect(unchanged.container.textContent).not.toContain("Reloaded file from disk");
+  });
+
+  it("Round F Item 1 (P1-1): first file edit and Create edit latch synchronously when disconnect commits in the same render", async () => {
+    const connectedEnvs = [
+      { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+      { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
+    ];
+    const dispatchRawInput = (input: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    // 1. Settings host: first file edit + disconnect A in the exact same React commit
+    using settingsReal = makeRealAdapter({
+      ...rcContext(rcEnvA),
+      draftProjectId: null,
+      requestedTab: "environment",
+    });
+    mocks.environments = connectedEnvs;
+    mocks.settingsFilter = {
+      ...mocks.settingsFilter,
+      availableTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+      selectedTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+      selectedIds: null,
+      selectedProjectKey: null,
+      selectedProjectMembers: [],
+    };
+    using settingsRoute = mountSettingsRoute(settingsReal);
+    try {
+      await act(async () => settingsRoute.rerender());
+      await openReadyInventory(settingsReal.adapter);
+      const editBtn = [...settingsRoute.container.querySelectorAll("button")].find(
+        (b) => b.getAttribute("aria-label") === "Edit",
+      )!;
+      await act(async () => editBtn.click());
+      const fileInput = inputByLabel(settingsRoute, "Skill file content")!;
+      await act(async () => {
+        dispatchRawInput(fileInput, "just typed on A");
+        mocks.environments = [
+          { environmentId: rcEnvA, label: "Machine A", connection: { phase: "disconnected" } },
+          { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
+        ];
+        mocks.settingsFilter = {
+          ...mocks.settingsFilter,
+          availableTargets: [{ environmentId: rcEnvB }],
+          selectedTargets: [{ environmentId: rcEnvB }],
+        };
+        settingsReal.setOffline(rcEnvA, true);
+        settingsRoute.rerender();
+      });
+      expect(inputByLabel(settingsRoute, "Skill file content")?.value).toBe("just typed on A");
+      expect(settingsReal.adapter.getSnapshot().target.environmentId).toBe(rcEnvA);
+
+      // 2. Unscoped root host (SkillsRouteScreen): first file edit + A removed in the same render
+      using rootReal = makeRealAdapter({ ...rcContext(rcEnvA), draftProjectId: null });
+      mocks.createSkillsManager.mockReset().mockReturnValue(rootReal.adapter);
+      mocks.environments = connectedEnvs;
+      const rootContainer = document.createElement("div");
+      const rootTree = createRoot(rootContainer);
+      const renderRoot = () =>
+        rootTree.render(
+          <RegistryContext.Provider value={rootReal.registry}>
+            <SkillsRouteScreen route={{ params: undefined }} />
+          </RegistryContext.Provider>,
+        );
+      try {
+        await act(async () => renderRoot());
+        await openReadyInventory(rootReal.adapter);
+        const rootEditBtn = [...rootContainer.querySelectorAll("button")].find(
+          (b) => b.getAttribute("aria-label") === "Edit",
+        )!;
+        await act(async () => rootEditBtn.click());
+        const rootInput = inputByLabel({ container: rootContainer }, "Skill file content")!;
+        await act(async () => {
+          dispatchRawInput(rootInput, "root typed on A");
+          mocks.environments = [
+            { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
+          ];
+          rootReal.setOffline(rcEnvA, true);
+          renderRoot();
+        });
+        expect(inputByLabel({ container: rootContainer }, "Skill file content")?.value).toBe(
+          "root typed on A",
+        );
+        expect(rootReal.adapter.getSnapshot().target.environmentId).toBe(rcEnvA);
+      } finally {
+        act(() => rootTree.unmount());
+      }
+
+      // 3. Settings host: first Create edit + disconnect A in the exact same render
+      using createReal = makeRealAdapter({
+        ...rcContext(rcEnvA),
+        draftProjectId: null,
+        requestedTab: "environment",
+      });
+      mocks.environments = connectedEnvs;
+      mocks.settingsFilter = {
+        ...mocks.settingsFilter,
+        availableTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+        selectedTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+      };
+      using createRoute = mountSettingsRoute(createReal);
+      await act(async () => createRoute.rerender());
+      const newSkillBtn = [...createRoute.container.querySelectorAll("button")].find(
+        (b) => b.getAttribute("aria-label") === "New skill",
+      )!;
+      await act(async () => newSkillBtn.click());
+      const nameInput = inputByLabel(createRoute, "Skill name")!;
+      await act(async () => {
+        dispatchRawInput(nameInput, "create-same-render");
+        mocks.settingsFilter = {
+          ...mocks.settingsFilter,
+          availableTargets: [{ environmentId: rcEnvB }],
+          selectedTargets: [{ environmentId: rcEnvB }],
+        };
+        createReal.setOffline(rcEnvA, true);
+        createRoute.rerender();
+      });
+      expect(inputByLabel(createRoute, "Skill name")?.value).toBe("create-same-render");
+      expect(createReal.adapter.getSnapshot().target.environmentId).toBe(rcEnvA);
+    } finally {
+      mocks.environments = [];
+    }
   });
 });

@@ -2,7 +2,6 @@ import { useNavigation, type StaticScreenProps } from "@react-navigation/native"
 import type { SkillsManagerLaunchContext } from "@t3tools/client-runtime/state/skillsManager";
 import { EnvironmentId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
-import { useState } from "react";
 import { View } from "react-native";
 
 import { ScreenContent } from "../../components/ui/ScreenContent";
@@ -10,7 +9,7 @@ import { SheetHeader } from "../../components/ui/SheetHeader";
 import { useEnvironments } from "../../state/environments";
 import { openSettings } from "../settings/settings-navigation";
 import { SkillsManagerView } from "../skills/SkillsManagerView";
-import type { SkillsDirtyDraft } from "../skills/skillsDetailTypes";
+import { useSkillsDirtyDraftLatch } from "../skills/skillsDetailTypes";
 import { useSkillsManager, type SkillsRouteParams } from "../skills/useSkillsManager";
 
 const FALLBACK_ENVIRONMENT_ID = EnvironmentId.make("none");
@@ -21,16 +20,11 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
   const navigation = useNavigation();
   const { environments } = useEnvironments();
   const params = props.route.params;
+  const { dirtyDraft, onDirtyDraftChange } = useSkillsDirtyDraftLatch();
   const liveEnvironmentId =
     params?.environmentId ?? environments[0]?.environmentId ?? FALLBACK_ENVIRONMENT_ID;
 
-  const [dirtyDraft, setDirtyDraft] = useState<SkillsDirtyDraft | null>(null);
-  const [latchedEnvId, setLatchedEnvId] = useState<EnvironmentId | null>(null);
-  if (dirtyDraft !== null && latchedEnvId === null) setLatchedEnvId(liveEnvironmentId);
-  else if (dirtyDraft === null && latchedEnvId !== null) setLatchedEnvId(null);
-
-  const environmentId =
-    dirtyDraft !== null ? (latchedEnvId ?? liveEnvironmentId) : liveEnvironmentId;
+  const environmentId = dirtyDraft?.target.environmentId ?? liveEnvironmentId;
 
   const connectScope =
     params?.packageTools && params?.requestedTab === "connect" && params?.teamScope !== undefined
@@ -63,7 +57,7 @@ export function SkillsRouteScreen(props: StaticScreenProps<SkillsRouteParams | u
         <SkillsManagerView
           adapter={adapter}
           onOpenLabs={() => openSettings(navigation, "SettingsLabs")}
-          onDirtyDraftChange={setDirtyDraft}
+          onDirtyDraftChange={onDirtyDraftChange}
         />
       </ScreenContent>
     </View>

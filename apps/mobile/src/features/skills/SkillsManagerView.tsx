@@ -5,7 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import { useGT } from "gt-react-native";
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useState, useSyncExternalStore } from "react";
 import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -22,7 +22,7 @@ import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { SkillsCreateSheet } from "./SkillsCreateSheet";
 import { SkillsDetailSheet } from "./SkillsDetailSheet";
 import { SkillsRowItem, SkillsSourceStrip } from "./SkillsResultsList";
-import type { SkillsDirtyDraft } from "./skillsDetailTypes";
+import type { SkillsDirtyDraftChange } from "./skillsDetailTypes";
 import { emptyReasonLabel, tabLabel } from "./skillsLabels";
 import { unavailableReasonLabel } from "./skillsReasonLabels";
 
@@ -31,7 +31,7 @@ const rowKey = (row: SkillsManagerRow) => row.id;
 export interface SkillsManagerViewProps {
   readonly adapter: SkillsManagerAdapter;
   readonly onOpenLabs?: (() => void) | undefined;
-  readonly onDirtyDraftChange?: ((draft: SkillsDirtyDraft | null) => void) | undefined;
+  readonly onDirtyDraftChange?: SkillsDirtyDraftChange | undefined;
 }
 
 export function SkillsManagerView(props: SkillsManagerViewProps) {
@@ -44,18 +44,7 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
     adapter.getSnapshot,
   );
   const [createOpen, setCreateOpen] = useState(false);
-  const [fileDirty, setFileDirty] = useState<SkillsDirtyDraft | null>(null);
-  const [createDirty, setCreateDirty] = useState<SkillsDirtyDraft | null>(null);
   const closeCreate = useCallback(() => setCreateOpen(false), []);
-
-  const activeDirtyDraft = createDirty ?? fileDirty;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies route host of the active dirty file or Create draft
-  useEffect(() => {
-    onDirtyDraftChange?.(activeDirtyDraft);
-  }, [activeDirtyDraft, onDirtyDraftChange]);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears route host dirty draft on unmount
-  useEffect(() => () => onDirtyDraftChange?.(null), [onDirtyDraftChange]);
 
   const filterEdit = snapshot.localPackageFilterEdit;
   const appliedFilterId = filterEdit?.applied ?? null;
@@ -312,14 +301,14 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         adapter={adapter}
         snapshot={snapshot}
         onOpenLabs={onOpenLabs}
-        onDirtyChange={setFileDirty}
+        onDirtyDraftChange={onDirtyDraftChange}
       />
       {createOpen ? (
         <SkillsCreateSheet
           adapter={adapter}
           snapshot={snapshot}
           onClose={closeCreate}
-          onDirtyChange={setCreateDirty}
+          onDirtyDraftChange={onDirtyDraftChange}
         />
       ) : null}
     </View>

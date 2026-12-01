@@ -18,17 +18,27 @@ import {
   initialCreateForm,
   SkillsCreateResultCard,
   SkillsCreateTargetFields,
+  type CreateFormState,
 } from "./SkillsCreateTargetFields";
-import { runWithFinally, type SkillsDirtyDraft } from "./skillsDetailTypes";
+import { runWithFinally, type SkillsDirtyDraftChange } from "./skillsDetailTypes";
 import { formatSkillsError } from "./skillsReasonLabels";
+
+const isCreateFormDirty = (form: CreateFormState) =>
+  form.createdResult === null &&
+  (form.name.trim().length > 0 ||
+    form.description.trim().length > 0 ||
+    form.body.trim().length > 0 ||
+    form.instanceId !== form.initialInstanceId ||
+    form.scope !== form.initialScope ||
+    form.pinOnCreate);
 
 export function SkillsCreateSheet(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly onClose: () => void;
-  readonly onDirtyChange?: ((draft: SkillsDirtyDraft | null) => void) | undefined;
+  readonly onDirtyDraftChange?: SkillsDirtyDraftChange | undefined;
 }) {
-  const { adapter, snapshot, onClose, onDirtyChange } = props;
+  const { adapter, snapshot, onClose, onDirtyDraftChange } = props;
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const [form, setForm] = useState(() => initialCreateForm(snapshot, 1));
@@ -45,14 +55,7 @@ export function SkillsCreateSheet(props: {
     ? ({ enabled: false, reason: "unavailable" } as const)
     : snapshot.controls.createSkill;
 
-  const hasUnsavedInput =
-    form.createdResult === null &&
-    (form.name.trim().length > 0 ||
-      form.description.trim().length > 0 ||
-      form.body.trim().length > 0 ||
-      form.instanceId !== form.initialInstanceId ||
-      form.scope !== form.initialScope ||
-      form.pinOnCreate);
+  const hasUnsavedInput = isCreateFormDirty(form);
   const targetDrifted = form.capturedTarget.id !== snapshot.target.id;
 
   const capturedLocation =
@@ -91,21 +94,24 @@ export function SkillsCreateSheet(props: {
     draftVersionRef.current = form.version;
   }, [form.version]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports dirty Create state to host for Ruling 4 target latch
-  useEffect(() => {
-    onDirtyChange?.(
-      hasUnsavedInput
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears dirty registration on unmount
+  useEffect(() => () => onDirtyDraftChange?.("create", null), [onDirtyDraftChange]);
+
+  const patchForm = (patch: Partial<CreateFormState>) => {
+    const next = { ...form, ...patch };
+    setForm(next);
+    onDirtyDraftChange?.(
+      "create",
+      isCreateFormDirty(next)
         ? {
+            target: next.capturedTarget,
             title: discardTitle,
             message: discardMessage,
             discard: onClose,
           }
         : null,
     );
-  }, [discardMessage, discardTitle, hasUnsavedInput, onClose, onDirtyChange]);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears dirty registration on unmount
-  useEffect(() => () => onDirtyChange?.(null), [onDirtyChange]);
+  };
 
   const requestClose = () => {
     if (handlingTickRef.current) return;
@@ -178,6 +184,7 @@ export function SkillsCreateSheet(props: {
           ...prev,
           createdResult: { message, name, target: form.capturedTarget.id },
         }));
+        onDirtyDraftChange?.("create", null);
       },
       () => setError(formatSkillsError("operation-failed", gt)),
       () => setSubmitting(false),
@@ -241,6 +248,7 @@ export function SkillsCreateSheet(props: {
             onCreateAnother={() => {
               setError(null);
               setForm((prev) => initialCreateForm(snapshot, prev.version + 1));
+              onDirtyDraftChange?.("create", null);
             }}
           />
         ) : (
@@ -272,8 +280,7 @@ export function SkillsCreateSheet(props: {
               submitting={submitting}
               pendingRadioReason={pendingRadioReason}
               onSelectInstance={(instance) =>
-                setForm((prev) => ({
-                  ...prev,
+                patchForm({
                   instanceId: instance.instanceId,
                   capturedInstanceLabel: instance.label,
                   ...(targetDrifted
@@ -282,16 +289,16 @@ export function SkillsCreateSheet(props: {
                         capturedInstanceId: instance.instanceId,
                         capturedLocations: instance.locations,
                       }),
-                }))
+                })
               }
-              onSelectScope={(scope) => setForm((prev) => ({ ...prev, scope }))}
+              onSelectScope={(scope) => patchForm({ scope })}
             />
             <AppTextInput
               accessibilityLabel={gt("Skill name")}
               placeholder={gt("Skill name")}
               editable={!submitting}
               value={form.name}
-              onChangeText={(name) => setForm((prev) => ({ ...prev, name }))}
+              onChangeText={(name) => patchForm({ name })}
               autoCapitalize="none"
               autoCorrect={false}
             />
@@ -300,7 +307,7 @@ export function SkillsCreateSheet(props: {
               placeholder={gt("Description (optional)")}
               editable={!submitting}
               value={form.description}
-              onChangeText={(description) => setForm((prev) => ({ ...prev, description }))}
+              onChangeText={(description) => patchForm({ description })}
             />
             <AppTextInput
               accessibilityLabel={gt("Skill instructions")}
@@ -308,7 +315,7 @@ export function SkillsCreateSheet(props: {
               multiline
               editable={!submitting}
               value={form.body}
-              onChangeText={(body) => setForm((prev) => ({ ...prev, body }))}
+              onChangeText={(body) => patchForm({ body })}
               className="min-h-32 font-mono text-xs"
             />
             {liveInstance || selectedProviderMissing ? (
@@ -316,7 +323,7 @@ export function SkillsCreateSheet(props: {
                 capability={liveInstance ? liveInstance.pinAfterCreate : missingProviderCap}
                 label={gt("Pin after creating")}
                 value={form.pinOnCreate}
-                onValueChange={(pinOnCreate) => setForm((prev) => ({ ...prev, pinOnCreate }))}
+                onValueChange={(pinOnCreate) => patchForm({ pinOnCreate })}
               />
             ) : null}
             <View className="flex-row flex-wrap gap-2">

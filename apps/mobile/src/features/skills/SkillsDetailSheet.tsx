@@ -26,7 +26,7 @@ import {
   detailIdentityKey,
   toolsParentKey,
   type SkillsDetailLeaveGuard,
-  type SkillsDirtyDraft,
+  type SkillsDirtyDraftChange,
 } from "./skillsDetailTypes";
 import {
   detailOperationLabel,
@@ -67,9 +67,9 @@ export function SkillsDetailSheet(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly onOpenLabs?: (() => void) | undefined;
-  readonly onDirtyChange?: ((draft: SkillsDirtyDraft | null) => void) | undefined;
+  readonly onDirtyDraftChange?: SkillsDirtyDraftChange | undefined;
 }) {
-  const { adapter, snapshot, onOpenLabs, onDirtyChange } = props;
+  const { adapter, snapshot, onOpenLabs, onDirtyDraftChange } = props;
   const detail = snapshot.detail;
   const resolvedToolsTarget = detail?.kind === "package" ? detail.target : snapshot.toolsTarget;
   const open = detail !== null || resolvedToolsTarget !== null;
@@ -115,21 +115,8 @@ export function SkillsDetailSheet(props: {
     currentKeyRef.current = instanceKey;
   }, [instanceKey]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports dirty file draft to host for Ruling 4 target latch
-  useEffect(() => {
-    if (childGuard?.kind === "dirty") {
-      onDirtyChange?.({
-        title: childGuard.title,
-        message: childGuard.message,
-        discard: childGuard.onDiscard,
-      });
-    } else {
-      onDirtyChange?.(null);
-    }
-  }, [childGuard, onDirtyChange]);
-
   const setChildGuard = useCallback((guard: SkillsDetailLeaveGuard | null) => {
-    const key = currentKeyRef.current;
+    const key = guard?.kind === "dirty" ? guard.identity : currentKeyRef.current;
     if (!key) return;
     setGuardEntry((prev) =>
       guard === null ? (prev?.instanceKey === key ? null : prev) : { instanceKey: key, guard },
@@ -260,6 +247,7 @@ export function SkillsDetailSheet(props: {
             detail={detail}
             identity={instanceKey}
             onLeaveGuardChange={setChildGuard}
+            onDirtyDraftChange={onDirtyDraftChange}
             onCloseAfterDiscard={closeInventory}
           />
         ) : detail.kind === "pins" ? (
