@@ -4,8 +4,8 @@ import {
   type SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useEffect, useRef, useState } from "react";
-import { Alert, ScrollView, View } from "react-native";
+import { useEffect, useState } from "react";
+import { ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -20,7 +20,11 @@ import {
   SkillsCreateTargetFields,
   type CreateFormState,
 } from "./SkillsCreateTargetFields";
-import { runWithFinally, type SkillsDraftTargetChange } from "./skillsDetailTypes";
+import {
+  runWithFinally,
+  useDiscardPrompt,
+  type SkillsDraftTargetChange,
+} from "./skillsDetailTypes";
 import { formatSkillsError } from "./skillsReasonLabels";
 
 const isCreateFormDirty = (form: CreateFormState) =>
@@ -33,12 +37,14 @@ const isCreateFormDirty = (form: CreateFormState) =>
     form.pinOnCreate);
 
 export function SkillsCreateSheet(props: {
+  readonly sessionId: number;
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
-  readonly onClose: () => void;
+  readonly onClose: (sessionId: number) => void;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
 }) {
-  const { adapter, snapshot, onClose, onDraftTargetChange } = props;
+  const { sessionId, adapter, snapshot, onClose, onDraftTargetChange } = props;
+  const closeSelf = () => onClose(sessionId);
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const [form, setForm] = useState(() => initialCreateForm(snapshot, 1));
@@ -84,15 +90,9 @@ export function SkillsCreateSheet(props: {
             : null) ?? skillCreationPath(selectedLocation, trimmedName || "my-skill"))
         : null;
 
-  const draftVersionRef = useRef(form.version);
-  const handlingTickRef = useRef(false);
   const discardTitle = gt("Discard new skill?");
   const discardMessage = gt("Your unsaved text will be lost.");
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest draft version for Alert discard callbacks
-  useEffect(() => {
-    draftVersionRef.current = form.version;
-  }, [form.version]);
+  const askDiscard = useDiscardPrompt(hasUnsavedInput ? `${sessionId}:${form.version}` : null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears dirty registration on unmount
   useEffect(() => () => onDraftTargetChange?.("create", null), [onDraftTargetChange]);
@@ -104,26 +104,20 @@ export function SkillsCreateSheet(props: {
   };
 
   const requestClose = () => {
-    if (handlingTickRef.current) return;
-    handlingTickRef.current = true;
-    queueMicrotask(() => {
-      handlingTickRef.current = false;
-    });
     if (!hasUnsavedInput) {
-      onClose();
+      closeSelf();
       return;
     }
-    const askedVersion = form.version;
-    Alert.alert(discardTitle, discardMessage, [
-      { text: gt("Keep editing"), style: "cancel" },
-      {
-        text: gt("Discard"),
-        style: "destructive",
-        onPress: () => {
-          if (draftVersionRef.current === askedVersion) onClose();
-        },
+    askDiscard({
+      title: discardTitle,
+      message: discardMessage,
+      keepLabel: gt("Keep editing"),
+      discardLabel: gt("Discard"),
+      onDiscard: () => {
+        onDraftTargetChange?.("create", null);
+        closeSelf();
       },
-    ]);
+    });
   };
 
   useHardwareBack(true, () => {
@@ -195,7 +189,7 @@ export function SkillsCreateSheet(props: {
     <Sheet
       title={gt("New skill")}
       onRequestClose={hasUnsavedInput ? requestClose : undefined}
-      onClose={onClose}
+      onClose={closeSelf}
     >
       <ScrollView
         automaticallyAdjustKeyboardInsets
@@ -232,9 +226,9 @@ export function SkillsCreateSheet(props: {
             liveCreatedCopy={liveCreatedCopy}
             onOpen={(ref) => {
               void adapter.openCreatedSkill(ref);
-              onClose();
+              closeSelf();
             }}
-            onDone={onClose}
+            onDone={closeSelf}
             onCreateAnother={() => {
               setError(null);
               setForm((prev) => initialCreateForm(snapshot, prev.version + 1));

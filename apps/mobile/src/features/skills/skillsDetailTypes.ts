@@ -4,7 +4,8 @@ import type {
   SkillsManagerSnapshot,
   SkillsPackageTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Alert } from "react-native";
 
 export type SkillsDraftKind = "file" | "create";
 
@@ -31,6 +32,74 @@ export function useSkillsDirtyTargetLatch() {
     latchedTarget: targets.create ?? targets.file,
     onDraftTargetChange,
   };
+}
+
+export interface SkillsDiscardPromptOptions {
+  readonly title: string;
+  readonly message: string;
+  readonly keepLabel: string;
+  readonly discardLabel: string;
+  readonly onDiscard: () => void;
+}
+
+/**
+ * Owns one active sheet discard prompt at a time (Ruling 8): ignores further close attempts
+ * while open, recovers on Android dismissal, and drops answers if the sheet identity changed.
+ */
+export function useDiscardPrompt(identity: string | null) {
+  const currentIdentityRef = useRef<string | null>(identity);
+  const pendingAskRef = useRef<{ readonly id: number; readonly identity: string } | null>(null);
+  const nextAskIdRef = useRef(0);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks active sheet identity and retires pending Alert callbacks on replacement
+  useEffect(() => {
+    currentIdentityRef.current = identity;
+    if (pendingAskRef.current && pendingAskRef.current.identity !== identity) {
+      pendingAskRef.current = null;
+    }
+  }, [identity]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retires pending Alert callbacks when the sheet unmounts
+  useEffect(
+    () => () => {
+      currentIdentityRef.current = null;
+      pendingAskRef.current = null;
+    },
+    [],
+  );
+
+  return useCallback(
+    (options: SkillsDiscardPromptOptions) => {
+      if (!identity || pendingAskRef.current !== null) return;
+      currentIdentityRef.current = identity;
+      const askId = ++nextAskIdRef.current;
+      pendingAskRef.current = { id: askId, identity };
+      const clearIfCurrent = () => {
+        if (pendingAskRef.current?.id === askId) {
+          pendingAskRef.current = null;
+        }
+      };
+      Alert.alert(
+        options.title,
+        options.message,
+        [
+          { text: options.keepLabel, style: "cancel", onPress: clearIfCurrent },
+          {
+            text: options.discardLabel,
+            style: "destructive",
+            onPress: () => {
+              const stillCurrent =
+                pendingAskRef.current?.id === askId && currentIdentityRef.current === identity;
+              clearIfCurrent();
+              if (stillCurrent) options.onDiscard();
+            },
+          },
+        ],
+        { cancelable: true, onDismiss: clearIfCurrent },
+      );
+    },
+    [identity],
+  );
 }
 
 export type SkillsDetailLeaveGuard =

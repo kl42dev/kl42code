@@ -2682,4 +2682,54 @@ describe("SkillsManagerView Round C & D regressions", () => {
       mocks.settingsMenu = null;
     }
   });
+
+  it("Round F Item 3 (P1-3 / Ruling 8): double close opens one question, dismissal recovers, and stale Create Discard cannot close replacement sheet", async () => {
+    using screen = mountView(skillsManagerFixture.creationOptions);
+    await screen.press("New skill");
+    typeValue(inputByLabel(screen, "Skill name")!, "old-create");
+
+    // 1. Separate-turn double close attempts while leave question is open produce only one Alert
+    await screen.press("Cancel");
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    const oldDiscard = mocks.alert.mock.calls[0]![2][1].onPress as () => void;
+    const oldDismiss = mocks.alert.mock.calls[0]![3]?.onDismiss as (() => void) | undefined;
+    expect(screen.triggerBack()).toBe(true);
+    await screen.press("Close New skill");
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+
+    // 2. Native dialog dismissal (Android back / tap outside) recovers so the next close asks again
+    expect(oldDismiss).toBeTypeOf("function");
+    act(() => oldDismiss?.());
+    expect(screen.triggerBack()).toBe(true);
+    expect(mocks.alert).toHaveBeenCalledTimes(2);
+    await alertPress(1, 1);
+    expect(inputByLabel(screen, "Skill name")).toBeNull();
+
+    // 3. Reopening Create and delivering the stale Discard from the unmounted sheet leaves the new draft intact
+    await screen.press("New skill");
+    typeValue(inputByLabel(screen, "Skill name")!, "replacement-create");
+    act(() => oldDiscard());
+    expect(inputByLabel(screen, "Skill name")?.value).toBe("replacement-create");
+
+    // 4. File detail sheet also enforces one open question at a time and drops stale Discard on replacement
+    mocks.alert.mockClear();
+    using fileScreen = mountView(skillsManagerFixture.inventory);
+    await fileScreen.press("Edit");
+    typeValue(inputByLabel(fileScreen, "Skill file content")!, "file-one");
+    await fileScreen.press("Close Review");
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    const staleFileDiscard = mocks.alert.mock.calls[0]![2][1].onPress as () => void;
+    expect(fileScreen.triggerBack()).toBe(true);
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    const fileDismiss = mocks.alert.mock.calls[0]![3]?.onDismiss as (() => void) | undefined;
+    act(() => fileDismiss?.());
+    // Replace detail with another copy and ensure stale Discard does nothing
+    act(() => fileScreen.publish({ ...skillsManagerFixture.inventory, detail: null }));
+    act(() => fileScreen.publish(skillsManagerFixture.inventory));
+    await fileScreen.press("Edit");
+    typeValue(inputByLabel(fileScreen, "Skill file content")!, "file-two");
+    act(() => staleFileDiscard());
+    expect(fileScreen.adapter.closeDetail).not.toHaveBeenCalled();
+    expect(inputByLabel(fileScreen, "Skill file content")?.value).toBe("file-two");
+  });
 });

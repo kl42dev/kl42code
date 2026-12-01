@@ -5,7 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, ScrollView, View } from "react-native";
+import { ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -25,6 +25,7 @@ import { SkillsPublishReviewDetail, SkillsPullReviewDetail } from "./SkillsRevie
 import {
   detailIdentityKey,
   toolsParentKey,
+  useDiscardPrompt,
   type SkillsDetailLeaveGuard,
   type SkillsDraftTargetChange,
 } from "./skillsDetailTypes";
@@ -109,8 +110,11 @@ export function SkillsDetailSheet(props: {
 
   const currentKeyRef = useRef<string | null>(instanceKey);
   const handlingTickRef = useRef(false);
+  const askDiscard = useDiscardPrompt(
+    effectiveGuard?.kind === "dirty" ? effectiveGuard.identity : null,
+  );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest detail identity for async Alert discard callbacks
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest detail identity for child leave guards
   useEffect(() => {
     currentKeyRef.current = instanceKey;
   }, [instanceKey]);
@@ -124,6 +128,16 @@ export function SkillsDetailSheet(props: {
   }, []);
 
   const requestClose = () => {
+    if (effectiveGuard?.kind === "dirty") {
+      askDiscard({
+        title: effectiveGuard.title,
+        message: effectiveGuard.message,
+        keepLabel: gt("Keep editing"),
+        discardLabel: gt("Discard"),
+        onDiscard: effectiveGuard.onDiscard,
+      });
+      return;
+    }
     if (handlingTickRef.current) return;
     handlingTickRef.current = true;
     queueMicrotask(() => {
@@ -131,21 +145,6 @@ export function SkillsDetailSheet(props: {
     });
     if (effectiveGuard?.kind === "step-back") {
       effectiveGuard.onStepBack();
-      return;
-    }
-    if (effectiveGuard?.kind === "dirty") {
-      const askedIdentity = effectiveGuard.identity;
-      const onDiscard = effectiveGuard.onDiscard;
-      Alert.alert(effectiveGuard.title, effectiveGuard.message, [
-        { text: gt("Keep editing"), style: "cancel" },
-        {
-          text: gt("Discard"),
-          style: "destructive",
-          onPress: () => {
-            if (currentKeyRef.current === askedIdentity) onDiscard();
-          },
-        },
-      ]);
       return;
     }
     close();
@@ -248,6 +247,7 @@ export function SkillsDetailSheet(props: {
             identity={instanceKey}
             onLeaveGuardChange={setChildGuard}
             onDraftTargetChange={onDraftTargetChange}
+            onAskDiscard={askDiscard}
             onCloseAfterDiscard={closeInventory}
           />
         ) : detail.kind === "pins" ? (

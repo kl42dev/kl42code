@@ -6,7 +6,7 @@ import type {
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
 import { useCallback, useEffect, useState } from "react";
-import { Alert, View } from "react-native";
+import { View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -15,6 +15,7 @@ import { SkillsDeleteConfirmCard, SkillsFileEditor } from "./SkillsFileEditor";
 import {
   runWithFinally,
   type SkillsDetailLeaveGuard,
+  type SkillsDiscardPromptOptions,
   type SkillsDraftTargetChange,
 } from "./skillsDetailTypes";
 import {
@@ -43,6 +44,7 @@ export function SkillsInventoryDetail(props: {
   readonly identity: string;
   readonly onLeaveGuardChange: (guard: SkillsDetailLeaveGuard | null) => void;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
+  readonly onAskDiscard: (options: SkillsDiscardPromptOptions) => void;
   readonly onCloseAfterDiscard: () => void;
 }) {
   const {
@@ -52,6 +54,7 @@ export function SkillsInventoryDetail(props: {
     identity,
     onLeaveGuardChange,
     onDraftTargetChange,
+    onAskDiscard,
     onCloseAfterDiscard,
   } = props;
   const gt = useGT();
@@ -160,10 +163,13 @@ export function SkillsInventoryDetail(props: {
 
   const handleCancelEdit = () => {
     if (!isDirty) return clearEdit();
-    Alert.alert(discardTitle, discardMessage, [
-      { text: gt("Keep editing"), style: "cancel" },
-      { text: gt("Discard"), style: "destructive", onPress: clearEdit },
-    ]);
+    onAskDiscard({
+      title: discardTitle,
+      message: discardMessage,
+      keepLabel: gt("Keep editing"),
+      discardLabel: gt("Discard"),
+      onDiscard: clearEdit,
+    });
   };
 
   const handleDelete = () => {

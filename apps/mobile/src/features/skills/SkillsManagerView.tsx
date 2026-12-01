@@ -5,7 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import { useGT } from "gt-react-native";
-import { useCallback, useState, useSyncExternalStore } from "react";
+import { useCallback, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -43,8 +43,12 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
     adapter.getSnapshot,
     adapter.getSnapshot,
   );
-  const [createOpen, setCreateOpen] = useState(false);
-  const closeCreate = useCallback(() => setCreateOpen(false), []);
+  const nextCreateIdRef = useRef(1);
+  const [createSessionId, setCreateSessionId] = useState<number | null>(null);
+  const closeCreate = useCallback(
+    (sessionId: number) => setCreateSessionId((prev) => (prev === sessionId ? null : prev)),
+    [],
+  );
 
   const filterEdit = snapshot.localPackageFilterEdit;
   const appliedFilterId = filterEdit?.applied ?? null;
@@ -56,7 +60,10 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
   }
   const trimmedFilter = filterText.trim();
 
-  const openCreate = () => setCreateOpen(true);
+  const openCreate = () => {
+    const id = nextCreateIdRef.current++;
+    setCreateSessionId(id);
+  };
 
   const availableTabs = snapshot.tabs.filter((tab) => tab.available);
   const disabledTabReasons = [
@@ -303,8 +310,10 @@ export function SkillsManagerView(props: SkillsManagerViewProps) {
         onOpenLabs={onOpenLabs}
         onDraftTargetChange={onDraftTargetChange}
       />
-      {createOpen ? (
+      {createSessionId !== null ? (
         <SkillsCreateSheet
+          key={createSessionId}
+          sessionId={createSessionId}
           adapter={adapter}
           snapshot={snapshot}
           onClose={closeCreate}
