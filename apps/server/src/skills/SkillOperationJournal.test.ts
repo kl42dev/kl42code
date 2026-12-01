@@ -2300,3 +2300,61 @@ it.effect("keeps the 100-row finished cap when 101 Undo inverses settle as repai
     );
   }).pipe(Effect.provide(setup)),
 );
+
+it.effect(
+  "classifyOnStart reads pending steps without a writer transaction when readerWorker is unavailable",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath, use: open } = yield* fixture(false, "FULL", false);
+      const lockDb = new NodeSqlite.DatabaseSync(dbPath);
+      let locked = false;
+      try {
+        yield* open(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const journal = yield* SkillOperationJournal;
+            const { operation } = yield* journal.reserve({
+              ...input("startup-lock", "/startup/lock"),
+              steps: [{ preimage: "before", postimage: "after", undo: null }],
+            });
+
+            yield* sql`PRAGMA busy_timeout = 0`;
+            let tookLock = false;
+            const lockAtPendingSelect: Statement.Transformer = (statement) => {
+              const [text] = statement.compile();
+              if (!tookLock && text.includes("FROM skill_operations WHERE status = 'pending'")) {
+                tookLock = true;
+                lockDb.exec("BEGIN IMMEDIATE;");
+                locked = true;
+              }
+              return Effect.succeed(statement);
+            };
+
+            let observedOpId: SkillOperationId | null = null;
+            const reports = yield* journal
+              .classifyOnStart((pending) =>
+                Effect.sync(() => {
+                  observedOpId = pending.opId;
+                  assert.isTrue(locked);
+                  lockDb.exec("ROLLBACK;");
+                  locked = false;
+                  return ["before"];
+                }),
+              )
+              .pipe(Effect.provideService(Statement.CurrentTransformer, lockAtPendingSelect));
+
+            assert.isTrue(tookLock);
+            assert.equal(observedOpId, operation.opId);
+            assert.deepEqual(reports, [{ kind: "closed", opId: operation.opId }]);
+            assert.equal(
+              (yield* journal.findById(operation.opId, { includePaths: false }))?.status,
+              "conflict",
+            );
+          }),
+        );
+      } finally {
+        if (locked) lockDb.exec("ROLLBACK;");
+        lockDb.close();
+      }
+    }).pipe(Effect.provide(setup)),
+);

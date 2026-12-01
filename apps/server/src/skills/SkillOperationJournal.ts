@@ -1007,7 +1007,7 @@ const make = Effect.gen(function* () {
     row: OperationRow,
     observe: Observe,
   ): Effect.fn.Return<StartClassification, Failure> {
-    const rawSteps = yield* snapshot(readStepsRaw(row.opId));
+    const rawSteps = yield* NodeSqlite.readOnly(readStepsRaw(row.opId));
     const operation = yield* decodeOperation(row, rawSteps).pipe(
       Effect.catchTags({ SkillOperationJournalRefused: () => Effect.undefined }),
     );
