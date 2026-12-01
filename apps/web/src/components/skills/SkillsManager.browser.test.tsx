@@ -222,6 +222,56 @@ it("uses the published Reload capability and describes fields with the disabled 
   ).toHaveAccessibleDescription("Return to Skills to continue.");
 });
 
+it("keeps exact package input until the model applies or clears it", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace } = setup("creationOptions");
+  await using screen = await render(<SkillsManager context={fixtures.creationOptions.context} />);
+
+  const field = screen.getByRole("textbox", { name: "Exact package ID" });
+  const clear = screen.getByRole("button", { name: "Clear filter", exact: true });
+  expect(field.elements()).toHaveLength(0);
+  await act(() => replace(fixtures.exactPackageFilterOffered));
+  expect(field.elements()).toHaveLength(1);
+  expect(clear.elements()).toHaveLength(0);
+  const input = field.element();
+  await field.fill("  review-kit  ");
+  await screen.getByRole("button", { name: "Filter", exact: true }).click();
+  expect(adapter.setLocalPackageFilter).toHaveBeenCalledExactlyOnceWith("review-kit");
+  expect(input).toHaveValue("  review-kit  ");
+
+  await act(() => replace(fixtures.exactPackageFilterApplied));
+  expect(field.element()).toBe(input);
+  expect(input).toHaveValue("review-kit");
+  await field.fill("next-package");
+  await act(() => replace(fixtures.exactPackageFilterSuspended));
+  expect(input).toHaveValue("next-package");
+  expect(input).toHaveAttribute("readonly");
+  expect(clear.element()).toBeDisabled();
+
+  await act(() => replace(fixtures.exactPackageFilterApplied));
+  await clear.click();
+  expect(adapter.setLocalPackageFilter).toHaveBeenNthCalledWith(2, null);
+  expect(input).toHaveValue("next-package");
+  await act(() => replace(fixtures.exactPackageFilterOffered));
+  expect(field.element()).toBe(input);
+  expect(input).toHaveValue("");
+  expect(clear.elements()).toHaveLength(0);
+});
+
+it("offers Retry teams only from the directory retry capability", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace } = setup("namedToolsOpened");
+  await using screen = await render(<SkillsManager context={fixtures.namedToolsOpened.context} />);
+  const retry = screen.getByRole("button", { name: "Retry teams", exact: true });
+  expect(retry.elements()).toHaveLength(0);
+  await act(() => replace(fixtures.failedTeamDirectoryRetry));
+  await retry.click();
+  expect(adapter.retryTeams).toHaveBeenCalledOnce();
+  await act(() => replace(fixtures.suspendedTeamDirectoryRetry));
+  expect(retry.element()).toBeDisabled();
+  expect(retry.element()).toHaveAccessibleDescription("Return to Skills to continue.");
+});
+
 it("keeps 1,000-row results bounded through scrolling and typing", async () => {
   using _focus = mockSkillsFocus();
   using warn = vi.spyOn(console, "warn");
@@ -657,16 +707,42 @@ it("labels a Team package without revisions from its published space", async () 
   ).toHaveLength(1);
 });
 
+it("places row-level Package tools from the published row capability", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace, update } = setup("rowToolsSearch");
+  const { context, rows } = fixtures.rowToolsSearch;
+  const [inventory, remote] = rows;
+  await using screen = await render(<SkillsManager context={context} />);
+  const results = screen.getByRole("list", { name: "Skill results" });
+  const tools = results.getByRole("button", { name: "Package tools", exact: true });
+  expect(tools.elements()).toHaveLength(1);
+  await tools.click();
+  expect(adapter.openPackageTools).toHaveBeenCalledExactlyOnceWith(remote!.ref);
+
+  await act(() => replace(fixtures.suspendedRowTools));
+  expect(tools.element()).toBeDisabled();
+  expect(tools.element()).toHaveAccessibleDescription("Return to Skills to continue.");
+  await act(() => update({ rows: [inventory!, { ...remote!, tools: inventory!.tools }] }));
+  expect(tools.elements()).toHaveLength(0);
+});
+
 it("uses the chosen Connect chip, review destination and removal reference", async () => {
   using _focus = mockSkillsFocus();
-  const { adapter, replace } = setup("coalesced");
+  const { adapter, replace, update } = setup("coalesced");
   const row = fixtures.coalesced.rows[0]!;
   const team = fixtures.coalesced.teams.find((entry) => entry.ref.scope !== "private")!;
   await using screen = await render(<SkillsManager context={fixtures.coalesced.context} />);
+  const tools = screen.getByRole("button", { name: "Package tools for QA Team", exact: true });
+  await tools.click();
+  expect(adapter.openPackageTools).toHaveBeenCalledExactlyOnceWith(undefined, team.ref);
+  expect(adapter.openConnectTools).not.toHaveBeenCalled();
   await screen.getByRole("button", { name: "Remote Review in QA Team" }).click();
   expect(adapter.openDetail).toHaveBeenCalledWith(row.ref, row.connectActions[1]!.ref.source);
   await screen.getByRole("checkbox", { name: "QA Team" }).click();
   expect(adapter.setTeamScope).toHaveBeenCalledWith(team.ref.scope, false);
+  await act(() => update({ teams: fixtures.checkout.teams }));
+  expect(tools.element()).toBeDisabled();
+  expect(tools.element()).toHaveAccessibleDescription("Select this team to use its skills.");
   await act(() => replace(fixtures.connect));
   const value = fixtures.connect.detail;
   if (value?.kind !== "connect") throw new Error("Missing Connect detail");

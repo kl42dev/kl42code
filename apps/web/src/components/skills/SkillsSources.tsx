@@ -1,4 +1,5 @@
 import type {
+  SkillsLocalPackageFilterEdit,
   SkillsManagerSource,
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
@@ -6,7 +7,7 @@ import type { SkillInventoryInstanceStatus } from "@t3tools/contracts";
 import { LibraryPackageId } from "@t3tools/contracts/library";
 import * as Schema from "effect/Schema";
 import { msg, useGT, useMessages } from "gt-react";
-import { useId } from "react";
+import { useId, useState } from "react";
 
 import { Badge } from "../ui/badge";
 import { Checkbox } from "../ui/checkbox";
@@ -39,6 +40,7 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
   const resolve = useMessages();
   const reason = useSkillsReason();
   const query = snapshot.query.trim();
+  const { localPackageFilterEdit, teamDirectoryRetry } = snapshot;
   return (
     <section aria-label={gt("Skill sources")} className="min-w-0 space-y-3">
       <ul className="grid min-w-0 gap-2 @min-[42rem]:grid-cols-3">
@@ -119,31 +121,50 @@ export function SkillsSources({ adapter, snapshot }: SkillsViewProps) {
           );
         })}
       </ul>
-      {snapshot.tab === "library" || snapshot.localPackageFilter || query ? (
-        <LocalFilter key={snapshot.localPackageFilter} adapter={adapter} snapshot={snapshot} />
+      {localPackageFilterEdit ? (
+        <LocalFilter adapter={adapter} edit={localPackageFilterEdit} />
       ) : null}
       {snapshot.tab === "connect" || query ? (
         <ConnectTeamFilter adapter={adapter} snapshot={snapshot} />
+      ) : null}
+      {teamDirectoryRetry ? (
+        <SkillsAction size="xs" capability={teamDirectoryRetry} onClick={adapter.retryTeams}>
+          {gt("Retry teams")}
+        </SkillsAction>
       ) : null}
     </section>
   );
 }
 
-function LocalFilter({ adapter, snapshot }: SkillsViewProps) {
+function LocalFilter({
+  adapter,
+  edit,
+}: {
+  readonly adapter: SkillsViewProps["adapter"];
+  readonly edit: SkillsLocalPackageFilterEdit;
+}) {
   const gt = useGT();
-  const capability = snapshot.controls.setLocalPackageFilter;
+  const { applied, apply, clear } = edit;
   const reasonId = useId();
+  const [draft, setDraft] = useState<{
+    readonly text: string;
+    readonly submitted?: LibraryPackageId | null;
+  } | null>(null);
+  if (draft && draft.submitted === applied) setDraft(null);
   return (
     <form
       className="flex flex-wrap items-start gap-2"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!capability.enabled) return;
+        if (!apply.enabled) return;
         const input = event.currentTarget.elements.namedItem("packageId");
         if (!(input instanceof HTMLInputElement)) return;
-        const id = input.value.trim();
-        if (isPackageId(id)) adapter.setLocalPackageFilter(id);
-        else {
+        const text = input.value;
+        const id = text.trim();
+        if (isPackageId(id)) {
+          setDraft({ text, submitted: id });
+          adapter.setLocalPackageFilter(id);
+        } else {
           input.setCustomValidity(gt("Enter a valid package ID."));
           input.reportValidity();
         }
@@ -154,22 +175,28 @@ function LocalFilter({ adapter, snapshot }: SkillsViewProps) {
           name="packageId"
           size="sm"
           required
-          readOnly={!capability.enabled}
+          readOnly={!apply.enabled}
           aria-label={gt("Exact package ID")}
-          aria-describedby={capability.enabled ? undefined : reasonId}
+          aria-describedby={apply.enabled ? undefined : reasonId}
           placeholder={gt("Exact package ID")}
-          defaultValue={snapshot.localPackageFilter ?? ""}
-          onChange={(event) => event.currentTarget.setCustomValidity("")}
+          value={draft?.text ?? applied ?? ""}
+          onChange={(event) => {
+            event.currentTarget.setCustomValidity("");
+            setDraft({ text: event.currentTarget.value });
+          }}
         />
       </div>
-      <SkillsAction type="submit" capability={capability} reasonId={reasonId}>
+      <SkillsAction type="submit" capability={apply} reasonId={reasonId}>
         {gt("Filter")}
       </SkillsAction>
-      {snapshot.localPackageFilter ? (
+      {clear ? (
         <SkillsAction
           variant="ghost"
-          capability={capability}
-          onClick={() => adapter.setLocalPackageFilter(null)}
+          capability={clear}
+          onClick={() => {
+            if (draft) setDraft({ ...draft, submitted: null });
+            adapter.setLocalPackageFilter(null);
+          }}
         >
           {gt("Clear filter")}
         </SkillsAction>
@@ -194,13 +221,6 @@ function ConnectTeamFilter({ adapter, snapshot }: SkillsViewProps) {
             <TeamChoice key={team.ref.scope} team={team} adapter={adapter} />
           ),
         )}
-        <SkillsAction
-          size="xs"
-          capability={snapshot.controls.retryTeams}
-          onClick={adapter.retryTeams}
-        >
-          {gt("Retry teams")}
-        </SkillsAction>
       </div>
     </fieldset>
   );
@@ -232,7 +252,7 @@ function TeamChoice({
         opensDetail
         capability={team.tools}
         label={gt("Package tools for {source}", { source: team.displayName })}
-        onClick={() => adapter.openConnectTools(team.ref.scope)}
+        onClick={() => adapter.openPackageTools(undefined, team.ref)}
       >
         {gt("Package tools")}
       </SkillsAction>

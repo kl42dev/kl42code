@@ -162,7 +162,7 @@ function SkillsRow({
         {row.pinChoices?.map((pin) => (
           <SkillsPinButton key={pin.key} adapter={adapter} pin={pin} rowRef={row.ref} />
         ))}
-        {!row.copyIdentity && row.connectActions.length === 0 ? (
+        {row.tools.reason !== "not-applicable" ? (
           <SkillsAction
             capability={row.tools}
             opensDetail
