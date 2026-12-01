@@ -107,7 +107,7 @@ export function projectSkillsSources({
         stale,
         selected: ref.scope === "private" || teams.includes(ref.scope),
         select: skillCapability(
-          surfaceReason ?? connectReason() ?? (ref.scope === "private" ? "not-applicable" : null),
+          ref.scope === "private" ? "not-applicable" : (surfaceReason ?? connectReason()),
         ),
         tools: skillCapability(surfaceReason ?? scopeReason(ref)),
         publish: skillCapability("needs-detail"),

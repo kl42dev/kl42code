@@ -7551,6 +7551,279 @@
         }
       ]
     ],
+    "suspendedConnectAfterContextChange": [
+      ["/context/savedThreadId", null],
+      ["/context/draftProjectId", "project"],
+      ["/context/connectScope", "team:00000000-0000-4000-8000-000000000001"],
+      [
+        "/launch",
+        {
+          "thread": null,
+          "project": null,
+          "choices": [],
+          "inventoryTarget": null,
+          "cwd": null,
+          "checkout": null,
+          "kind": "unresolved"
+        }
+      ],
+      ["/tab", "connect"],
+      ["/visible", false],
+      ["/suspended", true],
+      [
+        "/controls/openLocalTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/openRegisteredCheckout/reason", "suspended"],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "suspended"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
+      [
+        "/pinEditors/0/open",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/pinEditors/1/open",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/pinEditors/2/open",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/pinEdits/add/reason", "suspended"],
+      ["/pinEdits/turnOff/reason", "suspended"],
+      ["/pinEdits/reset/reason", "suspended"],
+      ["/pinEdits/clear/reason", "suspended"],
+      ["/localSelectionEdits/component/reason", "suspended"],
+      ["/localSelectionEdits/whole/reason", "suspended"],
+      ["/localSelectionEdits/remove-component/reason", "suspended"],
+      ["/localSelectionEdits/remove-package/reason", "suspended"],
+      ["/localSelectionEdits/commit/reason", "suspended"],
+      ["/localSelectionEdits/discard/reason", "suspended"],
+      [
+        "/tabs/0",
+        {
+          "id": "thread",
+          "selected": false,
+          "available": false,
+          "select": {
+            "enabled": false,
+            "reason": "suspended"
+          }
+        }
+      ],
+      ["/tabs/1/available", false],
+      [
+        "/tabs/1/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/tabs/2/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/tabs/3/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/tabs/4/selected", true],
+      [
+        "/tabs/4/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/target/id", "[\"host\",\"unresolved\",null,null,null,null,null,null,\"connect\",null]"],
+      ["/target/project", null],
+      ["/target/checkout", null],
+      ["/teamScopes", ["team:00000000-0000-4000-8000-000000000001"]],
+      ["/sources", []],
+      ["/sourceProgress", {}],
+      ["/teamsStatus", "error"],
+      [
+        "/teamDirectoryRetry",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/teams/0/tools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/teams/0/publish/reason", "suspended"],
+      ["/teams/1/selected", true],
+      [
+        "/teams/1/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/teams/1/tools/reason", "suspended"],
+      ["/teams/1/publish/reason", "suspended"],
+      ["/rows", []],
+      ["/emptyReason", "unavailable"],
+      ["/pinTarget", null],
+      [
+        "/permissions",
+        {
+          "listSkillInventory": false,
+          "readSkillInventoryFile": false,
+          "readActivePromptSkill": false,
+          "writeActivePromptSkill": false,
+          "deleteActivePromptSkill": false,
+          "createActivePromptSkill": false,
+          "setActivePrompts": false,
+          "updateSettings": false,
+          "getProjectHarnessPins": false,
+          "setProjectHarnessPins": false,
+          "readThreadInstructions": false,
+          "listLibrarySkillSummaries": false,
+          "list": false,
+          "readRevision": false,
+          "inspect": false,
+          "import": false,
+          "getSelection": false,
+          "previewSelection": false,
+          "commitSelection": false,
+          "previewExport": false,
+          "exportRevision": false,
+          "importRevision": false,
+          "previewTransfer": false,
+          "transfer": false,
+          "inspectSource": false,
+          "importSource": false,
+          "inspectCheckout": false,
+          "writeCheckoutLock": false,
+          "saveFile": false,
+          "deleteFile": false,
+          "writeLock": false,
+          "confirmPull": false,
+          "confirmPublish": false
+        }
+      ]
+    ],
     "namedToolsSpaceNotFound": [
       ["/context/connectScope", "team:00000000-0000-4000-8000-000000000001"],
       ["/tab", "connect"],

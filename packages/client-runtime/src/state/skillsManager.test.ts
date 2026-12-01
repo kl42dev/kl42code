@@ -2823,6 +2823,8 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("failedTeamDirectoryRetry", coldTools.adapter);
   coldTools.adapter.setSuspended(true);
   save("suspendedTeamDirectoryRetry", coldTools.adapter);
+  coldTools.adapter.setContext({ ...namedContext, savedThreadId: null, draftProjectId: project });
+  save("suspendedConnectAfterContextChange", coldTools.adapter);
   using absentTools = setup({ context: namedContext, connect: remote([personal]) });
   absentTools.open();
   save("namedToolsSpaceNotFound", absentTools.adapter);

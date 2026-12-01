@@ -1232,6 +1232,10 @@ describe("Skills published surface", () => {
       reason: "suspended",
     });
     expect(h.adapter.getSnapshot().rows[0]?.open).toEqual({ enabled: false, reason: "suspended" });
+    h.adapter.setContext({ ...baseContext, environmentId: EnvironmentId.make("linked") });
+    expect(
+      h.adapter.getSnapshot().teams.find(({ ref }) => ref.scope === "private")?.select,
+    ).toEqual(absent);
   });
 
   it("drops a seeded tools request when bootstrap settles without authorization or a catalog", () => {
