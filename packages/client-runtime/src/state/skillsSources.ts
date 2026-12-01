@@ -82,20 +82,19 @@ export function createSkillsSources(
   const connectReason = () =>
     !connectConfigured() ? "no-public-config" : !shared?.account ? "signed-out" : null;
   const connectLaunchReason = (scope: ConnectRegistryScope) => {
-    const reason = connectReason();
-    if (reason === "no-public-config") return reason;
+    if (!connectConfigured()) return "no-public-config";
     if (!observation || !shared) return "checking";
-    if (reason) return reason;
-    if (!shared.account?.origin) return "checking";
-    const s = space(scope);
-    if (scope === "private") return s?.status === "denied" ? "denied" : null;
-    if (shared.teamsStatus === "loading") return "checking";
-    if (shared.teamsStatus === "error") return "unavailable";
-    if (s) return s.status === "denied" ? "denied" : null;
-    if (shared.teamsStatus === "ready") return "space-not-found";
+    if (!shared.account) return "signed-out";
     const personal = space("private");
-    if (!personal || personal.status === "idle" || personal.status === "loading") return "checking";
-    return personal.status === "error" ? "unavailable" : "space-not-found";
+    if (!personal || personal.status === "idle") return "checking";
+    const failed =
+      (personal.status === "error" || personal.status === "unavailable") && !personal.first;
+    if (!shared.account.origin) return failed ? "unavailable" : "checking";
+    const named = scope === "private" ? personal : space(scope);
+    if (named?.status === "denied") return "denied";
+    if (named) return scope === "private" && failed ? "unavailable" : null;
+    if (shared.teamsStatus === "loading") return "checking";
+    return shared.teamsStatus === "error" || failed ? "unavailable" : "space-not-found";
   };
   const surfaceReason = () => (read().suspended ? "suspended" : !read().visible ? "hidden" : null);
   const scopeReason = (ref: ConnectSkillsScopeRef): SkillsUnavailable | null => {

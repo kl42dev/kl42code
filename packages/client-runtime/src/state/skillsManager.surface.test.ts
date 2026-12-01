@@ -710,8 +710,11 @@ describe("Skills published surface", () => {
         },
         connect: {
           account,
-          teamsStatus: wasBound ? "loading" : "ready",
-          spaces: [makeSpace("private"), makeSpace(team1)],
+          teamsStatus: "ready",
+          spaces: [
+            makeSpace("private"),
+            makeSpace(team1, wasBound ? { status: "denied", role: null, first: null } : {}),
+          ],
           evictionGeneration: 0,
         },
       });
@@ -742,7 +745,7 @@ describe("Skills published surface", () => {
         h.adapter.setContext({ ...h.adapter.getSnapshot().context, connectScope: team1 });
       const snapshot = h.adapter.getSnapshot;
       expect(snapshot().connectToolsLaunch).toMatchObject({
-        kind: "pending",
+        kind: wasBound ? "rejected" : "pending",
         scope: team1,
         spaceLabel: wasBound ? { kind: "team" } : { kind: "unresolved-team" },
       });
@@ -847,30 +850,37 @@ describe("Skills published surface", () => {
     });
 
     const personal = makeSpace("private");
-    const known = makeSpace(team1, { displayName: "Core Team" });
+    const known = makeSpace(team1, {
+      displayName: "Core Team",
+      status: "denied",
+      role: null,
+      first: null,
+    });
     const directory = { account, teamsStatus: "error", evictionGeneration: 0 } as const;
-    h.publishConnect({ ...directory, spaces: [personal, known] });
+    h.publishConnect({ ...directory, spaces: [personal] });
     expect(launch()).toMatchObject({
       kind: "pending",
       reason: "unavailable",
+      spaceLabel: { kind: "unresolved-team" },
+    });
+    h.publishConnect({ ...directory, spaces: [personal, known] });
+    expect(launch()).toMatchObject({
+      kind: "rejected",
+      reason: "denied",
       spaceLabel: { kind: "team", displayName: "Core Team" },
     });
     const renamed = { ...known, displayName: "Product Team" };
     h.publishConnect({ ...directory, spaces: [personal, renamed] });
     expect(launch()).toMatchObject({
-      kind: "pending",
-      reason: "unavailable",
-      spaceLabel: { kind: "team", displayName: "Product Team" },
-    });
-    h.publishConnect({
-      ...directory,
-      teamsStatus: "ready",
-      spaces: [personal, { ...renamed, status: "denied", role: null, first: null }],
-    });
-    expect(launch()).toMatchObject({
       kind: "rejected",
       reason: "denied",
       spaceLabel: { kind: "team", displayName: "Product Team" },
+    });
+    const available = makeSpace(team1, { displayName: renamed.displayName, ref: renamed.ref });
+    h.publishConnect({ ...directory, spaces: [personal, available] });
+    expect(h.adapter.getSnapshot()).toMatchObject({
+      connectToolsLaunch: null,
+      detail: { kind: "package", target: { scope: team1, source: available.ref } },
     });
   });
 
@@ -944,7 +954,7 @@ describe("Skills published surface", () => {
     stop();
   });
 
-  it("publishes scoped package tools readiness during directory and space loading", () => {
+  it("uses the listed Team's readiness while the directory loads", () => {
     const personal = makeSpace("private");
     const team = makeSpace(team1);
     const connect = {
@@ -966,7 +976,7 @@ describe("Skills published surface", () => {
     h.publishConnect({ ...connect, spaces: [personal, team] });
     expectTools(null);
     h.publishConnect({ ...connect, spaces: [personal, team], teamsStatus: "loading" });
-    expectTools("checking");
+    expectTools(null);
     h.adapter.openConnectTools();
     expect(h.adapter.getSnapshot().detail).toMatchObject({
       kind: "package",
@@ -1069,9 +1079,12 @@ describe("Skills published surface", () => {
 
   it("labels chip-less Connect results and tools without exposing a team scope badge", () => {
     const empty = teamWithoutHead("Core Team");
+    const personal = makeSpace("private", {
+      first: { kind: "packages", packages: [], nextCursor: null },
+    });
     const connect = {
       account,
-      spaces: [empty],
+      spaces: [personal, empty],
       teamsStatus: "ready",
       evictionGeneration: 0,
     } as const;
@@ -1091,7 +1104,7 @@ describe("Skills published surface", () => {
       spaceLabel: { kind: "team", displayName: "Core Team" },
     });
 
-    h.publishConnect({ ...connect, spaces: [{ ...empty, displayName: team1 }] });
+    h.publishConnect({ ...connect, spaces: [personal, { ...empty, displayName: team1 }] });
     expect(h.adapter.getSnapshot().rows[0]).toMatchObject({
       spaceLabel: { kind: "unresolved-team" },
     });

@@ -5941,8 +5941,7 @@
           "scope": "team:00000000-0000-4000-8000-000000000001",
           "reason": "unavailable",
           "spaceLabel": {
-            "kind": "team",
-            "displayName": "QA Team"
+            "kind": "unresolved-team"
           }
         }
       ],
@@ -5994,6 +5993,37 @@
           "enabled": true,
           "reason": null
         }
+      ],
+      [
+        "/teams",
+        [
+          {
+            "ref": {
+              "origin": "https://relay.example.test",
+              "accountId": "account",
+              "epoch": 1,
+              "scope": "private",
+              "generation": 1
+            },
+            "displayName": "Personal",
+            "role": "owner",
+            "status": "ready",
+            "stale": false,
+            "selected": true,
+            "select": {
+              "enabled": false,
+              "reason": "not-applicable"
+            },
+            "tools": {
+              "enabled": true,
+              "reason": null
+            },
+            "publish": {
+              "enabled": false,
+              "reason": "needs-detail"
+            }
+          }
+        ]
       ],
       ["/rows/0/pin"],
       ["/rows/0/copyIdentity"],
@@ -6431,6 +6461,7 @@
     "scopedPackageToolsDirectoryLoading": [
       ["/context/connectScope", "team:00000000-0000-4000-8000-000000000001"],
       ["/tab", "connect"],
+      ["/detailStatus", "checking"],
       [
         "/detail",
         {
@@ -6494,6 +6525,23 @@
           "reason": null
         }
       ],
+      ["/controls/writeLock/reason", "checking"],
+      ["/controls/saveFile/reason", "checking"],
+      ["/controls/deleteFile/reason", "checking"],
+      ["/controls/loadPackageHistory/reason", "checking"],
+      ["/controls/retryDetail/reason", "checking"],
+      ["/controls/confirmRelayReview/reason", "checking"],
+      ["/controls/previewSelection/reason", "checking"],
+      ["/controls/setPins/reason", "checking"],
+      ["/pinEdits/add/reason", "checking"],
+      ["/pinEdits/turnOff/reason", "checking"],
+      ["/pinEdits/reset/reason", "checking"],
+      ["/pinEdits/clear/reason", "checking"],
+      ["/localSelectionEdits/component/reason", "checking"],
+      ["/localSelectionEdits/whole/reason", "checking"],
+      ["/localSelectionEdits/remove-component/reason", "checking"],
+      ["/localSelectionEdits/remove-package/reason", "checking"],
+      ["/localSelectionEdits/commit/reason", "checking"],
       ["/tabs/0/selected", false],
       ["/tabs/4/selected", true],
       [
@@ -6554,7 +6602,7 @@
           },
           {
             "id": "team:00000000-0000-4000-8000-000000000001",
-            "status": "ready",
+            "status": "loading",
             "label": "QA Team",
             "hasMore": false,
             "stale": false,
@@ -6586,14 +6634,9 @@
         }
       ],
       ["/teamsStatus", "loading"],
+      ["/teams/1/status", "loading"],
       ["/teams/1/selected", true],
-      [
-        "/teams/1/tools",
-        {
-          "enabled": true,
-          "reason": null
-        }
-      ],
+      ["/teams/1/tools/reason", "unavailable"],
       ["/rows/0/pin"],
       ["/rows/0/copyIdentity"],
       [
@@ -6737,35 +6780,74 @@
               "reason": null
             },
             "tools": {
-              "enabled": true,
-              "reason": null
+              "enabled": false,
+              "reason": "unavailable"
             },
             "continueHead": {
               "enabled": false,
-              "reason": "no-more"
+              "reason": "unavailable"
             },
             "remove": {
               "enabled": false,
-              "reason": "denied"
+              "reason": "unavailable"
             },
             "pull": [
               {
                 "environmentId": "host",
                 "label": "host",
                 "capability": {
-                  "enabled": true,
-                  "reason": null
+                  "enabled": false,
+                  "reason": "unavailable"
                 }
               }
             ]
           }
         ]
       ],
-      ["/pinTarget", null]
+      ["/pinTarget", null],
+      [
+        "/permissions",
+        {
+          "listSkillInventory": false,
+          "readSkillInventoryFile": false,
+          "readActivePromptSkill": false,
+          "writeActivePromptSkill": false,
+          "deleteActivePromptSkill": false,
+          "createActivePromptSkill": false,
+          "setActivePrompts": false,
+          "updateSettings": false,
+          "getProjectHarnessPins": false,
+          "setProjectHarnessPins": false,
+          "readThreadInstructions": false,
+          "listLibrarySkillSummaries": false,
+          "list": false,
+          "readRevision": false,
+          "inspect": false,
+          "import": false,
+          "getSelection": false,
+          "previewSelection": false,
+          "commitSelection": false,
+          "previewExport": false,
+          "exportRevision": false,
+          "importRevision": false,
+          "previewTransfer": false,
+          "transfer": false,
+          "inspectSource": false,
+          "importSource": false,
+          "inspectCheckout": false,
+          "writeCheckoutLock": false,
+          "saveFile": false,
+          "deleteFile": false,
+          "writeLock": false,
+          "confirmPull": false,
+          "confirmPublish": false
+        }
+      ]
     ],
     "failedTeamDirectoryRetry": [
       ["/context/connectScope", "team:00000000-0000-4000-8000-000000000001"],
       ["/tab", "connect"],
+      ["/detailStatus", "stale"],
       [
         "/detail",
         {
@@ -6789,7 +6871,7 @@
           "error": null,
           "tools": {
             "enabled": false,
-            "reason": "unavailable"
+            "reason": "stale"
           },
           "spaceLabel": {
             "kind": "team",
@@ -6829,6 +6911,23 @@
           "reason": null
         }
       ],
+      ["/controls/writeLock/reason", "stale"],
+      ["/controls/saveFile/reason", "stale"],
+      ["/controls/deleteFile/reason", "stale"],
+      ["/controls/loadPackageHistory/reason", "stale"],
+      ["/controls/retryDetail/reason", "stale"],
+      ["/controls/confirmRelayReview/reason", "stale"],
+      ["/controls/previewSelection/reason", "stale"],
+      ["/controls/setPins/reason", "stale"],
+      ["/pinEdits/add/reason", "stale"],
+      ["/pinEdits/turnOff/reason", "stale"],
+      ["/pinEdits/reset/reason", "stale"],
+      ["/pinEdits/clear/reason", "stale"],
+      ["/localSelectionEdits/component/reason", "stale"],
+      ["/localSelectionEdits/whole/reason", "stale"],
+      ["/localSelectionEdits/remove-component/reason", "stale"],
+      ["/localSelectionEdits/remove-package/reason", "stale"],
+      ["/localSelectionEdits/commit/reason", "stale"],
       ["/tabs/0/selected", false],
       ["/tabs/4/selected", true],
       [
@@ -6892,7 +6991,7 @@
             "status": "ready",
             "label": "QA Team",
             "hasMore": false,
-            "stale": false,
+            "stale": true,
             "active": true,
             "continuation": {
               "enabled": false,
@@ -6928,14 +7027,9 @@
           "reason": null
         }
       ],
+      ["/teams/1/stale", true],
       ["/teams/1/selected", true],
-      [
-        "/teams/1/tools",
-        {
-          "enabled": true,
-          "reason": null
-        }
-      ],
+      ["/teams/1/tools/reason", "stale"],
       ["/rows/0/pin"],
       ["/rows/0/copyIdentity"],
       [
@@ -7079,37 +7173,76 @@
               "reason": null
             },
             "tools": {
-              "enabled": true,
-              "reason": null
+              "enabled": false,
+              "reason": "stale"
             },
             "continueHead": {
               "enabled": false,
-              "reason": "no-more"
+              "reason": "stale"
             },
             "remove": {
               "enabled": false,
-              "reason": "denied"
+              "reason": "stale"
             },
             "pull": [
               {
                 "environmentId": "host",
                 "label": "host",
                 "capability": {
-                  "enabled": true,
-                  "reason": null
+                  "enabled": false,
+                  "reason": "stale"
                 }
               }
             ]
           }
         ]
       ],
-      ["/pinTarget", null]
+      ["/pinTarget", null],
+      [
+        "/permissions",
+        {
+          "listSkillInventory": false,
+          "readSkillInventoryFile": false,
+          "readActivePromptSkill": false,
+          "writeActivePromptSkill": false,
+          "deleteActivePromptSkill": false,
+          "createActivePromptSkill": false,
+          "setActivePrompts": false,
+          "updateSettings": false,
+          "getProjectHarnessPins": false,
+          "setProjectHarnessPins": false,
+          "readThreadInstructions": false,
+          "listLibrarySkillSummaries": false,
+          "list": false,
+          "readRevision": false,
+          "inspect": false,
+          "import": false,
+          "getSelection": false,
+          "previewSelection": false,
+          "commitSelection": false,
+          "previewExport": false,
+          "exportRevision": false,
+          "importRevision": false,
+          "previewTransfer": false,
+          "transfer": false,
+          "inspectSource": false,
+          "importSource": false,
+          "inspectCheckout": false,
+          "writeCheckoutLock": false,
+          "saveFile": false,
+          "deleteFile": false,
+          "writeLock": false,
+          "confirmPull": false,
+          "confirmPublish": false
+        }
+      ]
     ],
     "suspendedTeamDirectoryRetry": [
       ["/context/connectScope", "team:00000000-0000-4000-8000-000000000001"],
       ["/tab", "connect"],
       ["/visible", false],
       ["/suspended", true],
+      ["/detailStatus", "stale"],
       [
         "/detail",
         {
@@ -7394,7 +7527,7 @@
             "status": "ready",
             "label": "QA Team",
             "hasMore": false,
-            "stale": false,
+            "stale": true,
             "active": true,
             "continuation": {
               "enabled": false,
@@ -7438,6 +7571,7 @@
         }
       ],
       ["/teams/0/publish/reason", "suspended"],
+      ["/teams/1/stale", true],
       ["/teams/1/selected", true],
       [
         "/teams/1/select",
@@ -7876,6 +8010,7 @@
         }
       ],
       ["/teams/0/publish/reason", "suspended"],
+      ["/teams/1/stale", true],
       ["/teams/1/selected", true],
       [
         "/teams/1/select",
@@ -8554,7 +8689,7 @@
               "accountId": "account",
               "epoch": 1,
               "scope": "private",
-              "generation": 1
+              "generation": 2
             },
             "packageId": null,
             "revisionId": null
@@ -8584,7 +8719,7 @@
             "accountId": "account",
             "epoch": 1,
             "scope": "private",
-            "generation": 1
+            "generation": 2
           },
           "packageId": null,
           "revisionId": null
@@ -8649,11 +8784,11 @@
               "accountId": "account",
               "epoch": 1,
               "scope": "private",
-              "generation": 1
+              "generation": 2
             },
             "displayName": "Personal",
             "role": "owner",
-            "status": "idle",
+            "status": "loading",
             "stale": false,
             "selected": true,
             "select": {
@@ -8785,8 +8920,8 @@
           },
           {
             "id": "private",
-            "status": "loading",
-            "label": "private",
+            "status": "ready",
+            "label": "Personal",
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -8795,8 +8930,8 @@
               "reason": "no-more"
             },
             "retry": {
-              "enabled": false,
-              "reason": "unavailable"
+              "enabled": true,
+              "reason": null
             }
           },
           {
@@ -8832,36 +8967,13 @@
           "reason": null
         }
       ],
+      ["/teams/1/selected", true],
       [
-        "/teams",
-        [
-          {
-            "ref": {
-              "origin": "https://relay.example.test",
-              "accountId": "account",
-              "epoch": 1,
-              "scope": "team:00000000-0000-4000-8000-000000000001",
-              "generation": 1
-            },
-            "displayName": "QA Team",
-            "role": "member",
-            "status": "ready",
-            "stale": false,
-            "selected": true,
-            "select": {
-              "enabled": true,
-              "reason": null
-            },
-            "tools": {
-              "enabled": true,
-              "reason": null
-            },
-            "publish": {
-              "enabled": false,
-              "reason": "needs-detail"
-            }
-          }
-        ]
+        "/teams/1/tools",
+        {
+          "enabled": true,
+          "reason": null
+        }
       ],
       ["/rows/0/pin"],
       ["/rows/0/copyIdentity"],
@@ -9001,8 +9113,8 @@
           },
           {
             "id": "private",
-            "status": "loading",
-            "label": "private",
+            "status": "ready",
+            "label": "Personal",
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9011,8 +9123,8 @@
               "reason": "no-more"
             },
             "retry": {
-              "enabled": false,
-              "reason": "unavailable"
+              "enabled": true,
+              "reason": null
             }
           },
           {
@@ -9048,36 +9160,14 @@
           "reason": null
         }
       ],
+      ["/teams/1/displayName", "team:00000000-0000-4000-8000-000000000001"],
+      ["/teams/1/selected", true],
       [
-        "/teams",
-        [
-          {
-            "ref": {
-              "origin": "https://relay.example.test",
-              "accountId": "account",
-              "epoch": 1,
-              "scope": "team:00000000-0000-4000-8000-000000000001",
-              "generation": 1
-            },
-            "displayName": "team:00000000-0000-4000-8000-000000000001",
-            "role": "member",
-            "status": "ready",
-            "stale": false,
-            "selected": true,
-            "select": {
-              "enabled": true,
-              "reason": null
-            },
-            "tools": {
-              "enabled": true,
-              "reason": null
-            },
-            "publish": {
-              "enabled": false,
-              "reason": "needs-detail"
-            }
-          }
-        ]
+        "/teams/1/tools",
+        {
+          "enabled": true,
+          "reason": null
+        }
       ],
       ["/rows/0/pin"],
       ["/rows/0/copyIdentity"],
@@ -9228,8 +9318,8 @@
           },
           {
             "id": "private",
-            "status": "loading",
-            "label": "private",
+            "status": "ready",
+            "label": "Personal",
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9238,8 +9328,8 @@
               "reason": "no-more"
             },
             "retry": {
-              "enabled": false,
-              "reason": "unavailable"
+              "enabled": true,
+              "reason": null
             }
           },
           {
@@ -9267,36 +9357,14 @@
           "reason": null
         }
       ],
+      ["/teams/1/displayName", "team:00000000-0000-4000-8000-000000000001"],
+      ["/teams/1/selected", true],
       [
-        "/teams",
-        [
-          {
-            "ref": {
-              "origin": "https://relay.example.test",
-              "accountId": "account",
-              "epoch": 1,
-              "scope": "team:00000000-0000-4000-8000-000000000001",
-              "generation": 1
-            },
-            "displayName": "team:00000000-0000-4000-8000-000000000001",
-            "role": "member",
-            "status": "ready",
-            "stale": false,
-            "selected": true,
-            "select": {
-              "enabled": true,
-              "reason": null
-            },
-            "tools": {
-              "enabled": true,
-              "reason": null
-            },
-            "publish": {
-              "enabled": false,
-              "reason": "needs-detail"
-            }
-          }
-        ]
+        "/teams/1/tools",
+        {
+          "enabled": true,
+          "reason": null
+        }
       ],
       [
         "/rows",
@@ -9641,8 +9709,8 @@
           },
           {
             "id": "private",
-            "status": "loading",
-            "label": "private",
+            "status": "ready",
+            "label": "Personal",
             "hasMore": false,
             "stale": false,
             "active": true,
@@ -9681,36 +9749,24 @@
         }
       ],
       [
-        "/teams",
-        [
-          {
-            "ref": {
-              "origin": "https://relay.example.test",
-              "accountId": "account",
-              "epoch": 1,
-              "scope": "team:00000000-0000-4000-8000-000000000001",
-              "generation": 1
-            },
-            "displayName": "team:00000000-0000-4000-8000-000000000001",
-            "role": "member",
-            "status": "ready",
-            "stale": false,
-            "selected": true,
-            "select": {
-              "enabled": false,
-              "reason": "suspended"
-            },
-            "tools": {
-              "enabled": false,
-              "reason": "suspended"
-            },
-            "publish": {
-              "enabled": false,
-              "reason": "suspended"
-            }
-          }
-        ]
+        "/teams/0/tools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
       ],
+      ["/teams/0/publish/reason", "suspended"],
+      ["/teams/1/displayName", "team:00000000-0000-4000-8000-000000000001"],
+      ["/teams/1/selected", true],
+      [
+        "/teams/1/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/teams/1/tools/reason", "suspended"],
+      ["/teams/1/publish/reason", "suspended"],
       [
         "/rows",
         [
