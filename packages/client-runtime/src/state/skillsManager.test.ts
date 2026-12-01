@@ -2819,6 +2819,9 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   defaultTools.open();
   save("defaultConnectToolsWaitingForSignIn", defaultTools.adapter);
   const namedContext = { ...context, connectScope: team };
+  using unconfiguredTools = setup({ context: namedContext, hasCloudPublicConfig: false });
+  unconfiguredTools.open();
+  save("namedToolsWaitingForAddress", unconfiguredTools.adapter);
   using coldTools = setup({ context: namedContext });
   coldTools.open();
   save("namedToolsWaitingForSession", coldTools.adapter);
@@ -2839,6 +2842,22 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   using absentTools = setup({ context: namedContext, connect: remote([personal]) });
   absentTools.open();
   save("namedToolsSpaceNotFound", absentTools.adapter);
+  absentTools.publishConnect(remote([personal, teamSpace]));
+  save("namedToolsOpenedAfterMissingSpace", absentTools.adapter);
+  const personalContext = { ...context, connectScope: "private" as const };
+  const idlePersonal = { ...personal, status: "idle", first: null } as const;
+  using hostedPersonal = setup({
+    context: personalContext,
+    connect: {
+      ...remote([{ ...idlePersonal, ref: { ...personal.ref, origin: "" } }]),
+      account: { ...account, origin: "" },
+      teamsStatus: "idle",
+    },
+  });
+  hostedPersonal.open();
+  save("namedPersonalWaitingForOrigin", hostedPersonal.adapter);
+  hostedPersonal.publishConnect({ ...remote([idlePersonal]), teamsStatus: "idle" });
+  save("namedPersonalOpenedAfterOrigin", hostedPersonal.adapter);
   const emptyTeam: ConnectSkillsSpace = {
     ...teamSpace,
     mode: "base",
