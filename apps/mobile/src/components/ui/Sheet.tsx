@@ -1,4 +1,3 @@
-import { HeaderHeightContext } from "@react-navigation/elements";
 import { useGT } from "gt-react-native";
 import { useId, useState } from "react";
 import { Platform, View } from "react-native";
@@ -20,7 +19,6 @@ export function Sheet(props: SheetProps) {
   const containerStyle = useResolveClassNames("bg-sheet");
   const screenId = useId();
   const [isOpen, setIsOpen] = useState(true);
-  const [headerHeight, setHeaderHeight] = useState(56);
   const intercepted = Boolean(props.onRequestClose);
   const close = () => {
     if (props.dismissDisabled) return;
@@ -55,13 +53,9 @@ export function Sheet(props: SheetProps) {
             isNativeStack
             screenId={`app-sheet-${screenId}`}
             scrollEdgeEffects={HEADER_SCROLL_EDGE_EFFECTS}
-            onHeaderHeightChange={(event) => {
-              const next = Math.round(event.nativeEvent.headerHeight);
-              if (next > 0) setHeaderHeight(next);
-            }}
             className="flex-1 bg-sheet"
           >
-            <HeaderHeightContext value={headerHeight}>{props.children}</HeaderHeightContext>
+            {props.children}
             <NativeHeader
               backgroundColor="rgba(0,0,0,0)"
               tintColorClassName="accent-foreground"
