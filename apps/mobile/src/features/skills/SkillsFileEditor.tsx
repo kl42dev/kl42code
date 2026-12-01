@@ -3,7 +3,8 @@ import type {
   SkillsPinTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { View } from "react-native";
+import type { Ref } from "react";
+import { View, type TextInputInstance } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
@@ -12,6 +13,7 @@ import { pinTargetLabel } from "./skillsLabels";
 
 /** Revision-checked file editor and post-reload comparison panel for SkillsInventoryDetail. */
 export function SkillsFileEditor(props: {
+  readonly ref?: Ref<TextInputInstance> | undefined;
   readonly draft: string;
   readonly onChangeDraft: (next: string) => void;
   readonly unreviewedReload: string | null;
@@ -26,6 +28,7 @@ export function SkillsFileEditor(props: {
 }) {
   const gt = useGT();
   const {
+    ref,
     draft,
     onChangeDraft,
     unreviewedReload,
@@ -69,6 +72,7 @@ export function SkillsFileEditor(props: {
         </View>
       ) : null}
       <AppTextInput
+        ref={ref}
         accessibilityLabel={gt("Skill file content")}
         multiline
         editable={editable}

@@ -12,6 +12,7 @@ import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Sheet } from "../../components/ui/Sheet";
 import { useHardwareBack } from "../../lib/backHandler";
+import { SkillsDiscardConfirmBanner } from "./SkillsBanners";
 import { SkillsCheckoutDetail } from "./SkillsCheckoutDetail";
 import { SkillsConnectDetail } from "./SkillsConnectDetail";
 import { SkillsConnectPackageTools } from "./SkillsConnectPackageTools";
@@ -25,7 +26,6 @@ import { SkillsPublishReviewDetail, SkillsPullReviewDetail } from "./SkillsRevie
 import {
   detailIdentityKey,
   toolsParentKey,
-  useDiscardPrompt,
   type SkillsDetailLeaveGuard,
   type SkillsDraftTargetChange,
 } from "./skillsDetailTypes";
@@ -106,13 +106,13 @@ export function SkillsDetailSheet(props: {
       ? { kind: "step-back", onStepBack: () => adapter.closeDetail() }
       : null);
 
-  const closeInventory = useCallback(() => adapter.closeDetail(), [adapter]);
+  const [leavePrompt, setLeavePrompt] = useState<{
+    readonly instanceKey: string;
+    readonly mode: "close-sheet" | "cancel-edit";
+  } | null>(null);
 
   const currentKeyRef = useRef<string | null>(instanceKey);
   const handlingTickRef = useRef(false);
-  const askDiscard = useDiscardPrompt(
-    effectiveGuard?.kind === "dirty" ? effectiveGuard.identity : null,
-  );
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks latest detail identity for child leave guards
   useEffect(() => {
@@ -120,22 +120,24 @@ export function SkillsDetailSheet(props: {
   }, [instanceKey]);
 
   const setChildGuard = useCallback((guard: SkillsDetailLeaveGuard | null) => {
-    const key = guard?.kind === "dirty" ? guard.identity : currentKeyRef.current;
+    const key = currentKeyRef.current;
     if (!key) return;
     setGuardEntry((prev) =>
       guard === null ? (prev?.instanceKey === key ? null : prev) : { instanceKey: key, guard },
     );
   }, []);
 
+  const requestCancelEdit = useCallback(() => {
+    const key = currentKeyRef.current;
+    if (!key) return;
+    setLeavePrompt((prev) =>
+      prev !== null && prev.instanceKey === key ? prev : { instanceKey: key, mode: "cancel-edit" },
+    );
+  }, []);
+
   const requestClose = () => {
     if (effectiveGuard?.kind === "dirty") {
-      askDiscard({
-        title: effectiveGuard.title,
-        message: effectiveGuard.message,
-        keepLabel: gt("Keep editing"),
-        discardLabel: gt("Discard"),
-        onDiscard: effectiveGuard.onDiscard,
-      });
+      if (instanceKey !== null) setLeavePrompt({ instanceKey, mode: "close-sheet" });
       return;
     }
     if (handlingTickRef.current) return;
@@ -163,6 +165,12 @@ export function SkillsDetailSheet(props: {
     detail && detail.kind !== "inventory"
       ? detailStatusBannerText(snapshot.detailStatus, undefined, gt)
       : null;
+  const dirtyGuard =
+    effectiveGuard !== null && effectiveGuard.kind === "dirty" ? effectiveGuard : null;
+  const activeLeaveMode =
+    leavePrompt !== null && leavePrompt.instanceKey === instanceKey && dirtyGuard !== null
+      ? leavePrompt.mode
+      : null;
 
   return (
     <Sheet
@@ -170,6 +178,21 @@ export function SkillsDetailSheet(props: {
       onRequestClose={effectiveGuard ? requestClose : undefined}
       onClose={close}
     >
+      {activeLeaveMode !== null && dirtyGuard !== null ? (
+        <SkillsDiscardConfirmBanner
+          title={dirtyGuard.title}
+          message={dirtyGuard.message}
+          onKeepEditing={() => {
+            setLeavePrompt(null);
+            dirtyGuard.onKeepEditing();
+          }}
+          onDiscard={() => {
+            setLeavePrompt(null);
+            if (activeLeaveMode === "cancel-edit") dirtyGuard.onDiscardEdit();
+            else dirtyGuard.onDiscardAndClose();
+          }}
+        />
+      ) : null}
       <ScrollView
         automaticallyAdjustKeyboardInsets
         contentInsetAdjustmentBehavior="automatic"
@@ -244,11 +267,9 @@ export function SkillsDetailSheet(props: {
             adapter={adapter}
             snapshot={snapshot}
             detail={detail}
-            identity={instanceKey}
             onLeaveGuardChange={setChildGuard}
+            onRequestCancelEdit={requestCancelEdit}
             onDraftTargetChange={onDraftTargetChange}
-            onAskDiscard={askDiscard}
-            onCloseAfterDiscard={closeInventory}
           />
         ) : detail.kind === "pins" ? (
           <SkillsPinsDetail

@@ -4,8 +4,8 @@ import {
   type SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useEffect, useState } from "react";
-import { ScrollView, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { ScrollView, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -13,6 +13,7 @@ import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
 import { useHardwareBack } from "../../lib/backHandler";
+import { SkillsDiscardConfirmBanner } from "./SkillsBanners";
 import { SkillsActionButton, SkillsCapabilitySwitch } from "./SkillsControlPrimitives";
 import {
   initialCreateForm,
@@ -20,11 +21,7 @@ import {
   SkillsCreateTargetFields,
   type CreateFormState,
 } from "./SkillsCreateTargetFields";
-import {
-  runWithFinally,
-  useDiscardPrompt,
-  type SkillsDraftTargetChange,
-} from "./skillsDetailTypes";
+import { runWithFinally, type SkillsDraftTargetChange } from "./skillsDetailTypes";
 import { formatSkillsError } from "./skillsReasonLabels";
 
 const isCreateFormDirty = (form: CreateFormState) =>
@@ -50,6 +47,11 @@ export function SkillsCreateSheet(props: {
   const [form, setForm] = useState(() => initialCreateForm(snapshot, 1));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmingLeave, setConfirmingLeave] = useState(false);
+  const inputsRef = useRef<
+    Partial<Record<"name" | "description" | "body", TextInputInstance | null>>
+  >({});
+  const lastFieldRef = useRef<"name" | "description" | "body">("name");
 
   const instances = snapshot.creatableInstances;
   const liveInstance =
@@ -90,35 +92,41 @@ export function SkillsCreateSheet(props: {
             : null) ?? skillCreationPath(selectedLocation, trimmedName || "my-skill"))
         : null;
 
-  const discardTitle = gt("Discard new skill?");
-  const discardMessage = gt("Your unsaved text will be lost.");
-  const askDiscard = useDiscardPrompt(hasUnsavedInput ? `${sessionId}:${form.version}` : null);
+  const showLeaveConfirm = confirmingLeave && hasUnsavedInput;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears dirty registration on unmount
   useEffect(() => () => onDraftTargetChange?.("create", null), [onDraftTargetChange]);
 
   const patchForm = (patch: Partial<CreateFormState>) => {
+    if (patch.body !== undefined) lastFieldRef.current = "body";
+    else if (patch.description !== undefined) lastFieldRef.current = "description";
+    else if (patch.name !== undefined) lastFieldRef.current = "name";
     const next = { ...form, ...patch };
     setForm(next);
     onDraftTargetChange?.("create", isCreateFormDirty(next) ? next.capturedTarget : null);
   };
 
-  const requestClose = () => {
-    if (!hasUnsavedInput) {
-      closeSelf();
-      return;
-    }
-    askDiscard({
-      title: discardTitle,
-      message: discardMessage,
-      keepLabel: gt("Keep editing"),
-      discardLabel: gt("Discard"),
-      onDiscard: () => {
-        onDraftTargetChange?.("create", null);
-        closeSelf();
-      },
-    });
+  const requestClose = () => (hasUnsavedInput ? setConfirmingLeave(true) : closeSelf());
+
+  const keepEditing = () => {
+    setConfirmingLeave(false);
+    inputsRef.current[lastFieldRef.current]?.focus();
   };
+
+  const confirmDiscard = () => {
+    setConfirmingLeave(false);
+    onDraftTargetChange?.("create", null);
+    closeSelf();
+  };
+
+  const bindField = (field: "name" | "description" | "body") => ({
+    ref: (node: TextInputInstance | null) => {
+      inputsRef.current[field] = node;
+    },
+    onFocus: () => {
+      lastFieldRef.current = field;
+    },
+  });
 
   useHardwareBack(true, () => {
     requestClose();
@@ -191,6 +199,14 @@ export function SkillsCreateSheet(props: {
       onRequestClose={hasUnsavedInput ? requestClose : undefined}
       onClose={closeSelf}
     >
+      {showLeaveConfirm ? (
+        <SkillsDiscardConfirmBanner
+          title={gt("Discard new skill?")}
+          message={gt("Your unsaved text will be lost.")}
+          onKeepEditing={keepEditing}
+          onDiscard={confirmDiscard}
+        />
+      ) : null}
       <ScrollView
         automaticallyAdjustKeyboardInsets
         contentInsetAdjustmentBehavior="automatic"
@@ -278,6 +294,7 @@ export function SkillsCreateSheet(props: {
               onSelectScope={(scope) => patchForm({ scope })}
             />
             <AppTextInput
+              {...bindField("name")}
               accessibilityLabel={gt("Skill name")}
               placeholder={gt("Skill name")}
               editable={!submitting}
@@ -287,6 +304,7 @@ export function SkillsCreateSheet(props: {
               autoCorrect={false}
             />
             <AppTextInput
+              {...bindField("description")}
               accessibilityLabel={gt("Description (optional)")}
               placeholder={gt("Description (optional)")}
               editable={!submitting}
@@ -294,6 +312,7 @@ export function SkillsCreateSheet(props: {
               onChangeText={(description) => patchForm({ description })}
             />
             <AppTextInput
+              {...bindField("body")}
               accessibilityLabel={gt("Skill instructions")}
               placeholder={gt("Skill instructions")}
               multiline

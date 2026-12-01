@@ -5,8 +5,8 @@ import type {
   SkillsManagerSnapshot,
 } from "@t3tools/client-runtime/state/skillsManager";
 import { useGT } from "gt-react-native";
-import { useEffect, useState } from "react";
-import { View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { View, type TextInputInstance } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -15,7 +15,6 @@ import { SkillsDeleteConfirmCard, SkillsFileEditor } from "./SkillsFileEditor";
 import {
   runWithFinally,
   type SkillsDetailLeaveGuard,
-  type SkillsDiscardPromptOptions,
   type SkillsDraftTargetChange,
 } from "./skillsDetailTypes";
 import {
@@ -41,23 +40,20 @@ export function SkillsInventoryDetail(props: {
   readonly adapter: SkillsManagerAdapter;
   readonly snapshot: SkillsManagerSnapshot;
   readonly detail: Extract<SkillsDetail, { readonly kind: "inventory" }>;
-  readonly identity: string;
   readonly onLeaveGuardChange: (guard: SkillsDetailLeaveGuard | null) => void;
+  readonly onRequestCancelEdit: () => void;
   readonly onDraftTargetChange?: SkillsDraftTargetChange | undefined;
-  readonly onAskDiscard: (options: SkillsDiscardPromptOptions) => void;
-  readonly onCloseAfterDiscard: () => void;
 }) {
   const {
     adapter,
     snapshot,
     detail,
-    identity,
     onLeaveGuardChange,
+    onRequestCancelEdit,
     onDraftTargetChange,
-    onAskDiscard,
-    onCloseAfterDiscard,
   } = props;
   const gt = useGT();
+  const editorRef = useRef<TextInputInstance>(null);
   const [edit, setEdit] = useState<FileEditState | null>(null);
   const [submitting, setSubmitting] = useState<"save" | "delete" | "reread" | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -80,12 +76,13 @@ export function SkillsInventoryDetail(props: {
       dirty
         ? {
             kind: "dirty",
-            identity,
             title: discardTitle,
             message: discardMessage,
-            onDiscard: () => {
+            onKeepEditing: () => editorRef.current?.focus(),
+            onDiscardEdit: clearEdit,
+            onDiscardAndClose: () => {
               clearEdit();
-              onCloseAfterDiscard();
+              adapter.closeDetail();
             },
           }
         : null,
@@ -152,13 +149,7 @@ export function SkillsInventoryDetail(props: {
 
   const handleCancelEdit = () => {
     if (!isDirty) return clearEdit();
-    onAskDiscard({
-      title: discardTitle,
-      message: discardMessage,
-      keepLabel: gt("Keep editing"),
-      discardLabel: gt("Discard"),
-      onDiscard: clearEdit,
-    });
+    onRequestCancelEdit();
   };
 
   return (
@@ -266,6 +257,7 @@ export function SkillsInventoryDetail(props: {
       ) : null}
       {edit ? (
         <SkillsFileEditor
+          ref={editorRef}
           draft={edit.draft}
           onChangeDraft={(draft) => updateEdit({ draft })}
           unreviewedReload={unreviewedReload}

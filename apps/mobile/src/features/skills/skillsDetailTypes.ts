@@ -6,8 +6,7 @@ import type {
   SkillsPackageTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
 import type { ProjectId } from "@t3tools/contracts";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Alert } from "react-native";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 export type SkillsDraftKind = "file" | "create";
 
@@ -56,74 +55,15 @@ export function useSkillsDirtyTargetLatch(liveLaunch: SkillsLatchedLaunch) {
   return { activeLaunch, isDirty: activeEntry !== null, onDraftTargetChange };
 }
 
-export interface SkillsDiscardPromptOptions {
-  readonly title: string;
-  readonly message: string;
-  readonly keepLabel: string;
-  readonly discardLabel: string;
-  readonly onDiscard: () => void;
-}
-
-/** One open sheet discard prompt at a time (Ruling 8); recovers on dismiss and drops stale answers. */
-export function useDiscardPrompt(identity: string | null) {
-  const currentIdRef = useRef<string | null>(identity);
-  const pendingRef = useRef<{ readonly id: number; readonly identity: string } | null>(null);
-  const nextIdRef = useRef(0);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks sheet identity and retires pending prompts on replacement
-  useEffect(() => {
-    currentIdRef.current = identity;
-    if (pendingRef.current && pendingRef.current.identity !== identity) pendingRef.current = null;
-  }, [identity]);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retires pending prompts on unmount
-  useEffect(
-    () => () => {
-      currentIdRef.current = null;
-      pendingRef.current = null;
-    },
-    [],
-  );
-
-  return useCallback(
-    (options: SkillsDiscardPromptOptions) => {
-      if (!identity || pendingRef.current !== null) return;
-      currentIdRef.current = identity;
-      const askId = ++nextIdRef.current;
-      pendingRef.current = { id: askId, identity };
-      const clear = () => {
-        if (pendingRef.current?.id === askId) pendingRef.current = null;
-      };
-      Alert.alert(
-        options.title,
-        options.message,
-        [
-          { text: options.keepLabel, style: "cancel", onPress: clear },
-          {
-            text: options.discardLabel,
-            style: "destructive",
-            onPress: () => {
-              const ok = pendingRef.current?.id === askId && currentIdRef.current === identity;
-              clear();
-              if (ok) options.onDiscard();
-            },
-          },
-        ],
-        { cancelable: true, onDismiss: clear },
-      );
-    },
-    [identity],
-  );
-}
-
 export type SkillsDetailLeaveGuard =
   | { readonly kind: "step-back"; readonly onStepBack: () => void }
   | {
       readonly kind: "dirty";
-      readonly identity: string;
       readonly title: string;
       readonly message: string;
-      readonly onDiscard: () => void;
+      readonly onKeepEditing: () => void;
+      readonly onDiscardEdit: () => void;
+      readonly onDiscardAndClose: () => void;
     };
 
 /**

@@ -7,6 +7,8 @@ import { useGT } from "gt-react-native";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import { useAccessibilityAnnouncement } from "../../components/ui/useAccessibilityAnnouncement";
 import { SkillsActionButton } from "./SkillsControlPrimitives";
 import { formatConnectSpaceLabel } from "./skillsLibraryLabels";
 import { unavailableReasonLabel, type GtFn } from "./skillsReasonLabels";
@@ -110,6 +112,36 @@ export function SkillsFileReceiptBanner(props: {
           label={gt("Dismiss")}
           onPress={() => adapter.dismissFileReceipt()}
         />
+      </View>
+    </View>
+  );
+}
+
+/** In-sheet confirmation for leaving a dirty File or Create draft (Ruling 8). */
+export function SkillsDiscardConfirmBanner(props: {
+  readonly title: string;
+  readonly message: string;
+  readonly onKeepEditing: () => void;
+  readonly onDiscard: () => void;
+}) {
+  const gt = useGT();
+  useAccessibilityAnnouncement(`${props.title} ${props.message}`);
+  return (
+    <View
+      accessibilityRole="alert"
+      accessibilityLiveRegion="assertive"
+      className="mx-5 mt-3 gap-2 rounded-xl border border-border bg-card p-3"
+    >
+      <Text className="text-sm font-t3-semibold text-warning-foreground">{props.title}</Text>
+      <Text className="text-xs text-foreground-muted">{props.message}</Text>
+      <View className="flex-row flex-wrap gap-2">
+        <Button
+          size="compact"
+          tone="secondary"
+          label={gt("Keep editing")}
+          onPress={props.onKeepEditing}
+        />
+        <Button size="compact" tone="danger" label={gt("Discard")} onPress={props.onDiscard} />
       </View>
     </View>
   );

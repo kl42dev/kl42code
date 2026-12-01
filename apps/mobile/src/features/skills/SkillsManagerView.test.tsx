@@ -41,6 +41,7 @@ const { mocks } = vi.hoisted(() => {
       hasCloudPublicConfig: true,
       backListeners,
       alert: vi.fn(),
+      announceForAccessibility: vi.fn(),
       settingsMenu: null as AppBarMenu | null,
       renderedSettingsMenus: [] as readonly AppBarMenu[],
       settingsFilter: {
@@ -88,7 +89,13 @@ vi.mock("gt-react-native", () => ({
 }));
 
 vi.mock("react-native", () => ({
+  AccessibilityInfo: {
+    announceForAccessibility: (...args: unknown[]) => mocks.announceForAccessibility(...args),
+  },
   Alert: { alert: mocks.alert },
+  Platform: {
+    OS: process.env.T3_MOBILE_TEST_PLATFORM === "android" ? "android" : "ios",
+  },
   BackHandler: {
     addEventListener: (_event: string, listener: () => boolean) => {
       mocks.backListeners.add(listener);
@@ -106,13 +113,19 @@ vi.mock("react-native", () => ({
   View: ({
     children,
     accessibilityRole,
+    accessibilityLiveRegion,
     className,
   }: {
     children?: ReactNode;
     accessibilityRole?: string;
+    accessibilityLiveRegion?: "none" | "polite" | "assertive";
     className?: string;
   }) => (
-    <div role={accessibilityRole} data-class={className}>
+    <div
+      role={accessibilityRole}
+      aria-live={accessibilityLiveRegion === "none" ? "off" : accessibilityLiveRegion}
+      data-class={className}
+    >
       {children}
     </div>
   ),
@@ -246,23 +259,29 @@ vi.mock("../../components/ui/AppText", () => ({
     </span>
   ),
   AppTextInput: ({
+    ref,
     accessibilityLabel,
     accessibilityHint,
     value,
     onChangeText,
+    onFocus,
     editable = true,
   }: {
+    ref?: React.Ref<HTMLInputElement>;
     accessibilityLabel?: string;
     accessibilityHint?: string;
     value?: string;
     onChangeText?: (text: string) => void;
+    onFocus?: () => void;
     editable?: boolean;
   }) => (
     <input
+      ref={ref}
       aria-label={accessibilityLabel}
       aria-description={accessibilityHint}
       value={value ?? ""}
       disabled={!editable}
+      onFocus={onFocus}
       onChange={(event) => onChangeText?.(event.target.value)}
     />
   ),
@@ -1111,12 +1130,12 @@ describe("SkillsManagerView model commands, tools return, and native dismissal",
       editScreen.button("Native dismiss Review")!.click();
       editScreen.triggerBack();
     });
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    expect(mocks.alert).not.toHaveBeenCalled();
+    expect(editScreen.container.textContent).toContain("Discard unsaved changes?");
     expect(editScreen.adapter.closeDetail).not.toHaveBeenCalled();
 
     // Choosing Discard clears the draft cleanly so reopening the exact same copy has no stale dirty flag
-    const discardBtn = mocks.alert.mock.calls[0]![2][1].onPress as () => void;
-    act(() => discardBtn());
+    await editScreen.press("Discard");
     expect(editScreen.adapter.closeDetail).toHaveBeenCalledTimes(1);
     act(() => editScreen.publish({ ...skillsManagerFixture.inventory, detail: null }));
     act(() => editScreen.publish(skillsManagerFixture.inventory));
@@ -1683,13 +1702,6 @@ function whenSnapshot(
   return deferred.promise;
 }
 
-function alertPress(callIndex: number, buttonIndex: number) {
-  const fn = mocks.alert.mock.calls[callIndex]?.[2]?.[buttonIndex]?.onPress as
-    | (() => void)
-    | undefined;
-  return act(async () => fn?.());
-}
-
 async function openReadyInventory(adapter: SkillsManagerAdapter) {
   const row = adapter.getSnapshot().rows.find((entry) => entry.ref.kind === "inventory")!;
   await act(async () => {
@@ -1810,8 +1822,9 @@ describe("SkillsManagerView Round C & D regressions", () => {
 
       // Closing the sheet releases the latch and moves to B
       await act(async () => btn("Close Review")!.click());
-      expect(mocks.alert).toHaveBeenCalledTimes(1);
-      await alertPress(0, 1);
+      expect(mocks.alert).not.toHaveBeenCalled();
+      expect(dirtyRoute.container.textContent).toContain("Discard unsaved changes?");
+      await act(async () => btn("Discard")!.click());
       await act(async () => dirtyRoute.rerender());
       expect(dirtySpy).toHaveBeenCalledWith(expect.objectContaining({ environmentId: rcEnvB }));
     } finally {
@@ -1928,7 +1941,8 @@ describe("SkillsManagerView Round C & D regressions", () => {
     await pinOnly.press("Pin after creating");
     expect(pinOnly.button("Pin after creating")?.getAttribute("aria-checked")).toBe("true");
     await pinOnly.press("Cancel");
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    expect(mocks.alert).not.toHaveBeenCalled();
+    expect(pinOnly.container.textContent).toContain("Discard new skill?");
   });
 
   it("Round D P1-3: Save/Create/Add release pending state in finally and sheets can close while a write is in flight", async () => {
@@ -1941,8 +1955,9 @@ describe("SkillsManagerView Round C & D regressions", () => {
     typeValue(inputByLabel(saveScreen, "Skill file content")!, "in-flight-edit");
     await saveScreen.press("Save");
     expect(saveScreen.triggerBack()).toBe(true);
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
-    act(() => (mocks.alert.mock.calls[0]![2][1].onPress as () => void)());
+    expect(mocks.alert).not.toHaveBeenCalled();
+    expect(saveScreen.container.textContent).toContain("Discard unsaved changes?");
+    await saveScreen.press("Discard");
     expect(saveScreen.adapter.closeDetail).toHaveBeenCalledTimes(1);
     await act(async () => pendingSave.resolve({ ok: true, value: undefined }));
 
@@ -1965,8 +1980,9 @@ describe("SkillsManagerView Round C & D regressions", () => {
     typeValue(inputByLabel(createScreen, "Skill name")!, "in-flight-create");
     await createScreen.press("Create skill");
     await createScreen.press("Cancel");
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
-    act(() => (mocks.alert.mock.calls[0]![2][1].onPress as () => void)());
+    expect(mocks.alert).not.toHaveBeenCalled();
+    expect(createScreen.container.textContent).toContain("Discard new skill?");
+    await createScreen.press("Discard");
     expect(inputByLabel(createScreen, "Skill name")).toBeNull();
     await act(async () =>
       pendingCreate.resolve({
@@ -2693,8 +2709,9 @@ describe("SkillsManagerView Round C & D regressions", () => {
 
       // Closing the dirty sheet via Discard restores the unguarded menu and moves to B
       await act(async () => btn("Close Review")!.click());
-      expect(mocks.alert).toHaveBeenCalledTimes(1);
-      await alertPress(0, 1);
+      expect(mocks.alert).not.toHaveBeenCalled();
+      expect(route.container.textContent).toContain("Discard unsaved changes?");
+      await act(async () => btn("Discard")!.click());
       await act(async () => route.rerender());
       expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
       expect(mocks.renderedSettingsMenus[0]).toBe(rawMenu);
@@ -2706,7 +2723,7 @@ describe("SkillsManagerView Round C & D regressions", () => {
       typeValue(inputByLabel(route, "Skill name")!, "dirty-create");
       expect(mocks.renderedSettingsMenus).toEqual([]);
       await act(async () => btn("Close New skill")!.click());
-      await alertPress(1, 1);
+      await act(async () => btn("Discard")!.click());
       expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
     } finally {
       mocks.environments = [];
@@ -2714,54 +2731,51 @@ describe("SkillsManagerView Round C & D regressions", () => {
     }
   });
 
-  it("Round F Item 3 (P1-3 / Ruling 8): double close opens one question, dismissal recovers, and stale Create Discard cannot close replacement sheet", async () => {
+  it("Round F Item 3 (P1-3 / Ruling 8): double close shows one in-sheet question, Keep editing recovers, and replacing the sheet clears confirmation", async () => {
     using screen = mountView(skillsManagerFixture.creationOptions);
     await screen.press("New skill");
     typeValue(inputByLabel(screen, "Skill name")!, "old-create");
 
-    // 1. Separate-turn double close attempts while leave question is open produce only one Alert
+    // 1. Separate-turn double close attempts show ONE in-sheet confirmation and zero native Alerts
     await screen.press("Cancel");
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
-    const oldDiscard = mocks.alert.mock.calls[0]![2][1].onPress as () => void;
-    const oldDismiss = mocks.alert.mock.calls[0]![3]?.onDismiss as (() => void) | undefined;
     expect(screen.triggerBack()).toBe(true);
     await screen.press("Close New skill");
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    expect(mocks.alert).not.toHaveBeenCalled();
+    expect(screen.container.querySelectorAll('[role="alert"][aria-live="assertive"]')).toHaveLength(
+      1,
+    );
 
-    // 2. Native dialog dismissal (Android back / tap outside) recovers so the next close asks again
-    expect(oldDismiss).toBeTypeOf("function");
-    act(() => oldDismiss?.());
+    // 2. Keep editing dismisses the confirmation so the next close asks again, then Discard closes
+    await screen.press("Keep editing");
+    expect(screen.container.textContent).not.toContain("Discard new skill?");
     expect(screen.triggerBack()).toBe(true);
-    expect(mocks.alert).toHaveBeenCalledTimes(2);
-    await alertPress(1, 1);
+    expect(screen.container.textContent).toContain("Discard new skill?");
+    await screen.press("Discard");
     expect(inputByLabel(screen, "Skill name")).toBeNull();
 
-    // 3. Reopening Create and delivering the stale Discard from the unmounted sheet leaves the new draft intact
+    // 3. Reopening Create mounts a fresh sheet with no leftover confirmation
     await screen.press("New skill");
     typeValue(inputByLabel(screen, "Skill name")!, "replacement-create");
-    act(() => oldDiscard());
+    expect(screen.container.textContent).not.toContain("Discard new skill?");
     expect(inputByLabel(screen, "Skill name")?.value).toBe("replacement-create");
 
-    // 4. File detail sheet also enforces one open question at a time and drops stale Discard on replacement
-    mocks.alert.mockClear();
+    // 4. File detail sheet enforces one confirmation and drops it when replaced
     using fileScreen = mountView(skillsManagerFixture.inventory);
     await fileScreen.press("Edit");
     typeValue(inputByLabel(fileScreen, "Skill file content")!, "file-one");
     await fileScreen.press("Close Review");
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
-    const staleFileDiscard = mocks.alert.mock.calls[0]![2][1].onPress as () => void;
     expect(fileScreen.triggerBack()).toBe(true);
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
-    const fileDismiss = mocks.alert.mock.calls[0]![3]?.onDismiss as (() => void) | undefined;
-    act(() => fileDismiss?.());
-    // Replace detail with another copy and ensure stale Discard does nothing
+    expect(
+      fileScreen.container.querySelectorAll('[role="alert"][aria-live="assertive"]'),
+    ).toHaveLength(1);
     act(() => fileScreen.publish({ ...skillsManagerFixture.inventory, detail: null }));
     act(() => fileScreen.publish(skillsManagerFixture.inventory));
+    expect(fileScreen.container.textContent).not.toContain("Discard unsaved changes?");
     await fileScreen.press("Edit");
     typeValue(inputByLabel(fileScreen, "Skill file content")!, "file-two");
-    act(() => staleFileDiscard());
     expect(fileScreen.adapter.closeDetail).not.toHaveBeenCalled();
     expect(inputByLabel(fileScreen, "Skill file content")?.value).toBe("file-two");
+    expect(mocks.alert).not.toHaveBeenCalled();
   });
 
   it("Round F Item 5 (P2-2): chip-less Connect detail places Open Package tools from detail.tools without choose-source prompt", async () => {
@@ -2925,14 +2939,15 @@ describe("SkillsManagerView Round C & D regressions", () => {
     await screen.press("New skill");
     typeValue(inputByLabel(screen, "Skill instructions")!, "  ");
     await screen.press("Close New skill");
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    expect(mocks.alert).not.toHaveBeenCalled();
+    expect(screen.container.textContent).toContain("Discard new skill?");
     expect(inputByLabel(screen, "Skill instructions")?.value).toBe("  ");
-    await alertPress(0, 0);
+    await screen.press("Keep editing");
 
     // Clearing back to the initial empty string makes the form clean again
     typeValue(inputByLabel(screen, "Skill instructions")!, "");
     await screen.press("Close New skill");
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    expect(mocks.alert).not.toHaveBeenCalled();
     expect(inputByLabel(screen, "Skill instructions")).toBeNull();
   });
 
@@ -3073,7 +3088,7 @@ describe("SkillsManagerView Round C & D regressions", () => {
 
         // Releasing the draft applies the latest Settings scope and restores the menu
         await act(async () => btn(kind === "file" ? "Close Review" : "Close New skill")!.click());
-        await alertPress(0, 1);
+        await act(async () => btn("Discard")!.click());
         await act(async () => route.rerender());
         expect(real.adapter.getSnapshot().target.project?.projectId).toBe(alternate);
         expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
@@ -3137,7 +3152,7 @@ describe("SkillsManagerView Round C & D regressions", () => {
 
       // Releasing the draft lets the 2-member group launch context apply
       await act(async () => btn("Close Review")!.click());
-      await alertPress(0, 1);
+      await act(async () => btn("Discard")!.click());
       await act(async () => route.rerender());
       expect(real.adapter.getSnapshot().target.project).toBeNull();
       expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
@@ -3149,6 +3164,154 @@ describe("SkillsManagerView Round C & D regressions", () => {
         selectedProjectKey: null,
         selectedProjectMembers: [],
       };
+    }
+  });
+
+  it("Round H Item 2 (Ruling 8): in-sheet leave confirmation replaces Alert.alert for File and Create with focus return and replacement cleanup", async () => {
+    const rawMenu: AppBarMenu = {
+      title: "Filter",
+      icon: "line.3.horizontal.decrease",
+      items: [],
+    };
+    const triggerBack = () => {
+      let handled = false;
+      act(() => {
+        for (const listener of [...mocks.backListeners].toReversed()) {
+          if (listener()) {
+            handled = true;
+            break;
+          }
+        }
+      });
+      return handled;
+    };
+
+    // 1. File sheet on real Settings route: Close, prevented dismiss, Android Back, Keep editing focus return, Discard, and Cancel edit
+    using real = makeRealAdapter({ ...rcContext(rcEnvA), requestedDriver: undefined });
+    mocks.alert.mockReset();
+    mocks.announceForAccessibility.mockReset();
+    mocks.settingsMenu = rawMenu;
+    mocks.environments = [
+      { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+      { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
+    ];
+    mocks.settingsFilter = {
+      ...mocks.settingsFilter,
+      availableTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+      selectedTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+      selectedProjectKey: null,
+      selectedProjectMembers: [],
+    };
+    using route = mountSettingsRoute(real);
+    document.body.appendChild(route.container);
+    try {
+      await act(async () => route.rerender());
+      await openReadyInventory(real.adapter);
+      const btn = (label: string) =>
+        [...route.container.querySelectorAll("button")].find(
+          (b) => b.getAttribute("aria-label") === label || b.textContent === label,
+        );
+      const alerts = () => [
+        ...route.container.querySelectorAll('[role="alert"][aria-live="assertive"]'),
+      ];
+
+      await act(async () => btn("Edit")!.click());
+      const fileEditor = inputByLabel(route, "Skill file content")!;
+      typeValue(fileEditor, "unsaved file draft");
+      expect(mocks.renderedSettingsMenus).toEqual([]);
+
+      // Repeated close attempts (Close + prevented native dismiss + Android Back) show ONE in-sheet confirmation and never call Alert.alert
+      await act(async () => {
+        btn("Close Review")!.click();
+        btn("Native dismiss Review")!.click();
+      });
+      expect(triggerBack()).toBe(true);
+      expect(mocks.alert).not.toHaveBeenCalled();
+      expect(alerts()).toHaveLength(1);
+      expect(alerts()[0]!.textContent).toContain("Discard unsaved changes?");
+      expect(alerts()[0]!.textContent).toContain("Your edits to this skill have not been saved.");
+      if (process.env.T3_MOBILE_TEST_PLATFORM !== "android") {
+        expect(mocks.announceForAccessibility).toHaveBeenCalledTimes(1);
+      }
+
+      // Keep editing clears confirmation, preserves text & latch, and returns focus to the editor
+      await act(async () => btn("Keep editing")!.click());
+      expect(alerts()).toHaveLength(0);
+      expect(inputByLabel(route, "Skill file content")?.value).toBe("unsaved file draft");
+      expect(mocks.renderedSettingsMenus).toEqual([]);
+      expect(document.activeElement).toBe(inputByLabel(route, "Skill file content"));
+
+      // In-editor Cancel raises the same in-sheet confirmation; Discard exits edit mode without closing sheet and releases latch
+      await act(async () => btn("Cancel")!.click());
+      expect(alerts()).toHaveLength(1);
+      await act(async () => btn("Discard")!.click());
+      expect(alerts()).toHaveLength(0);
+      expect(inputByLabel(route, "Skill file content")).toBeNull();
+      expect(real.adapter.getSnapshot().detail?.kind).toBe("inventory");
+      expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
+
+      // Android Back raises confirmation; Discard closes detail sheet and releases latch
+      await act(async () => btn("Edit")!.click());
+      typeValue(inputByLabel(route, "Skill file content")!, "second file draft");
+      expect(triggerBack()).toBe(true);
+      expect(alerts()).toHaveLength(1);
+      await act(async () => btn("Discard")!.click());
+      expect(real.adapter.getSnapshot().detail).toBeNull();
+      expect(mocks.renderedSettingsMenus).toEqual([rawMenu]);
+      expect(mocks.alert).not.toHaveBeenCalled();
+    } finally {
+      route.container.remove();
+      mocks.environments = [];
+      mocks.settingsMenu = null;
+    }
+
+    // 2. Replacing File detail removes any open confirmation with it
+    using replaceScreen = mountView(skillsManagerFixture.inventory);
+    await replaceScreen.press("Edit");
+    typeValue(inputByLabel(replaceScreen, "Skill file content")!, "before-replace");
+    await replaceScreen.press("Close Review");
+    expect(replaceScreen.container.textContent).toContain("Discard unsaved changes?");
+    act(() => replaceScreen.publish({ ...skillsManagerFixture.inventory, detail: null }));
+    act(() => replaceScreen.publish(skillsManagerFixture.inventory));
+    expect(replaceScreen.container.textContent).not.toContain("Discard unsaved changes?");
+    expect(mocks.alert).not.toHaveBeenCalled();
+
+    // 3. Create sheet: prevented dismiss + Android Back + Keep editing focus return + Discard + replacement cleanup
+    using createScreen = mountView(skillsManagerFixture.creationOptions);
+    document.body.appendChild(createScreen.container);
+    try {
+      mocks.announceForAccessibility.mockReset();
+      await createScreen.press("New skill");
+      typeValue(inputByLabel(createScreen, "Skill instructions")!, "create body text");
+      await createScreen.press("Native dismiss New skill");
+      expect(createScreen.triggerBack()).toBe(true);
+      await createScreen.press("Close New skill");
+      const createAlerts = createScreen.container.querySelectorAll(
+        '[role="alert"][aria-live="assertive"]',
+      );
+      expect(createAlerts).toHaveLength(1);
+      expect(createAlerts[0]!.textContent).toContain("Discard new skill?");
+      expect(createAlerts[0]!.textContent).toContain("Your unsaved text will be lost.");
+      expect(mocks.alert).not.toHaveBeenCalled();
+      if (process.env.T3_MOBILE_TEST_PLATFORM !== "android") {
+        expect(mocks.announceForAccessibility).toHaveBeenCalledTimes(1);
+      }
+
+      await createScreen.press("Keep editing");
+      expect(createScreen.container.textContent).not.toContain("Discard new skill?");
+      expect(inputByLabel(createScreen, "Skill instructions")?.value).toBe("create body text");
+      expect(document.activeElement).toBe(inputByLabel(createScreen, "Skill instructions"));
+
+      expect(createScreen.triggerBack()).toBe(true);
+      await createScreen.press("Discard");
+      expect(inputByLabel(createScreen, "Skill instructions")).toBeNull();
+
+      // Reopening Create starts fresh with no confirmation
+      await createScreen.press("New skill");
+      expect(createScreen.container.textContent).not.toContain("Discard new skill?");
+      expect(mocks.alert).not.toHaveBeenCalled();
+    } finally {
+      createScreen.container.remove();
     }
   });
 });
