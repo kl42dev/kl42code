@@ -197,11 +197,16 @@ export function createManagedRelaySession(
   return session;
 }
 
+/** A "settled" input records the answer while leaving the installed session alone. */
 export function setManagedRelaySession(
   registry: AtomRegistry.AtomRegistry,
-  input: ManagedRelaySessionInput | null,
+  input: ManagedRelaySessionInput | null | "settled",
   options?: { readonly settled?: boolean },
 ): void {
+  if (input === "settled") {
+    registry.set(hostedManagedRelaySessionReadyAtom, true);
+    return;
+  }
   const current = registry.get(managedRelaySessionAtom);
   if (input === null) {
     Atom.batch(() => {

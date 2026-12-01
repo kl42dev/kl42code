@@ -79,6 +79,8 @@ export interface CloudAccountHandlers<S extends CloudAccountSource> {
     readonly accountId: string;
     readonly isCurrent: () => boolean;
   }) => Promise<void>;
+  /** Records a provider answer when the first preparation fails without a sign-out. */
+  readonly settleWithoutSession?: () => void;
   readonly activate: (input: {
     readonly source: S;
     readonly accountId: string;
@@ -159,7 +161,7 @@ export function createCloudAccountService<S extends CloudAccountSource>(
       } catch (error) {
         if (isCurrent()) {
           state = { _tag: "Failed", accountId: step.accountId, step, wasActive };
-          if (!step.isAccountTransition) handlers.deactivate();
+          if (!step.isAccountTransition) handlers.settleWithoutSession?.();
         }
         throw error;
       }

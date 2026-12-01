@@ -122,6 +122,7 @@ function hostedProvider(
   const activated = Promise.withResolvers<string>();
   const service = createCloudAccountService<CloudAccountSource>({
     deactivate: () => setManagedRelaySession(registry, null),
+    settleWithoutSession: () => setManagedRelaySession(registry, "settled"),
     detach: () => setManagedRelaySession(registry, null, { settled: false }),
     cleanUp,
     ...(prepare && { prepare }),
@@ -144,6 +145,14 @@ describe("createManagedRelayQueryManager", () => {
 
   it("distinguishes an unobserved hosted account from a settled sign-out", () => {
     expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(false);
+    const installed = createManagedRelaySession({
+      accountId: "account-1",
+      readClerkToken: async () => null,
+    });
+    registry.set(managedRelaySessionAtom, installed);
+    setManagedRelaySession(registry, "settled");
+    expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(true);
+    expect(registry.get(hostedManagedRelaySessionAtom)).toBe(installed);
     setManagedRelaySession(registry, null);
     expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(true);
     expect(registry.get(hostedManagedRelaySessionAtom)).toBeNull();
