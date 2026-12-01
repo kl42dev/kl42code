@@ -2344,6 +2344,28 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const makeGenerationCurrentCheck = (
+    generationId: string,
+    expiresAt: number,
+    sessionId: AuthSessionId,
+    snapshotId: SkillSnapshotId,
+  ) => {
+    let alive = true;
+    return () => {
+      if (!alive) return false;
+      const currentGeneration = generations.get(generationId);
+      const currentHandle = sessionHandles.get(snapshotId);
+      alive =
+        currentGeneration !== undefined &&
+        currentGeneration.sessions.has(sessionId) &&
+        currentHandle !== undefined &&
+        currentHandle.generationId === generationId &&
+        currentHandle.sessionId === sessionId &&
+        clock.currentTimeMillisUnsafe() < expiresAt;
+      return alive;
+    };
+  };
+
   const readBinding = Effect.fn("SkillInventory.readMutationBinding")(function* (
     context: SkillInventoryRequestContext,
     ref: MutationRef,
@@ -2398,18 +2420,12 @@ const make = Effect.gen(function* () {
       return yield* refuse("missing-evidence");
     const generationId = generation.generationId;
     const expiresAt = generation.expiresAt;
-    const sessionId = handle.sessionId;
-    const snapshotId = ref.snapshotId;
-    let alive = true;
-    const isCurrent = () => {
-      if (!alive) return false;
-      alive =
-        generations.get(generationId) === generation &&
-        generation.sessions.has(sessionId) &&
-        sessionHandles.get(snapshotId) === handle &&
-        clock.currentTimeMillisUnsafe() < expiresAt;
-      return alive;
-    };
+    const isCurrent = makeGenerationCurrentCheck(
+      generationId,
+      expiresAt,
+      handle.sessionId,
+      ref.snapshotId,
+    );
     return {
       ...alias,
       ancestry: alias.ancestry,

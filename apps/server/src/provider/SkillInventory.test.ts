@@ -437,6 +437,22 @@ it.layer(NodeServices.layer)("SkillInventory", (it) => {
         });
         assert.notStrictEqual(freshBinding.generationId, evictBinding.generationId);
         assert.isTrue(freshBinding.isCurrent());
+        assert.isFalse(evictBinding.isCurrent());
+
+        // Exact handle eviction ends that binding even while its generation stays live.
+        const handlePages = [freshPage];
+        for (let i = 0; i < SkillInventory.SKILL_INVENTORY_CACHE_MAX_ENTRIES; i += 1) {
+          handlePages.push(yield* inventory.listInventory({ target }, session));
+        }
+        const newestPage = handlePages.at(-1)!;
+        const newestBinding = yield* SkillInventory.readSkillMutationBinding(session, {
+          snapshotId: newestPage.snapshotId,
+          copyId: newestPage.rows[0]!.copyId,
+          aliasId: newestPage.rows[0]!.aliases[0]!.aliasId,
+        });
+        assert.strictEqual(newestBinding.generationId, freshBinding.generationId);
+        assert.isTrue(newestBinding.isCurrent());
+        assert.isFalse(freshBinding.isCurrent());
       }).pipe(
         Effect.provide(makeSkillInventoryHarness({ root, home, path, projects: evictionProjects })),
       );

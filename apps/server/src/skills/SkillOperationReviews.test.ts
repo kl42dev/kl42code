@@ -15,11 +15,13 @@ import {
 } from "@t3tools/contracts/skillOperations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Scheduler from "effect/Scheduler";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -285,6 +287,34 @@ it.effect("ends immediately on generation eviction or release and never revives"
         (yield* Effect.flip(store.peek(review.reviewId, baseContext()))).reason,
         "generation-ended",
       );
+
+      // Claimed review drops its ended generation binding on the next sweep without keeping it referenced.
+      let claimedAlive = true;
+      let predicateCalls = 0;
+      const claimedReview = yield* store.issue(
+        baseIssue({
+          sourceGeneration: {
+            generationId: "1".repeat(32),
+            expiresAt: now + 60_000,
+            isCurrent: () => {
+              predicateCalls += 1;
+              return claimedAlive;
+            },
+          },
+        }),
+      );
+      yield* store.claim(claimedReview.reviewId, REQ_1, baseContext());
+      const callsAfterClaim = predicateCalls;
+      claimedAlive = false;
+      yield* store.issue(baseIssue());
+      assert.strictEqual(predicateCalls, callsAfterClaim + 1);
+      yield* store.issue(baseIssue());
+      assert.strictEqual(predicateCalls, callsAfterClaim + 1);
+      assert.strictEqual(
+        (yield* Effect.flip(store.claim(claimedReview.reviewId, REQ_1, baseContext()))).reason,
+        "generation-ended",
+      );
+      assert.strictEqual(predicateCalls, callsAfterClaim + 1);
     }),
   ),
 );
@@ -396,18 +426,75 @@ it.effect(
           "consumed",
         );
 
-        // Concurrent claims with distinct request ids settle atomically: one wins, one gets consumed.
-        const raced = yield* store.issue(baseIssue());
-        const [f1, f2] = yield* Effect.all([
-          Effect.forkChild(Effect.result(store.claim(raced.reviewId, REQ_1, baseContext()))),
-          Effect.forkChild(Effect.result(store.claim(raced.reviewId, REQ_2, baseContext()))),
-        ]);
-        const outcomes = [yield* Fiber.join(f1), yield* Fiber.join(f2)];
-        const successes = outcomes.filter((r) => r._tag === "Success");
-        const failures = outcomes.filter((r) => r._tag === "Failure");
-        assert.lengthOf(successes, 1);
-        assert.lengthOf(failures, 1);
-        assert.strictEqual(failures[0]!.failure.reason, "consumed");
+        // Concurrent claims with distinct request ids under tight scheduler yields settle atomically:
+        // exactly one owner with its own request id, the other consumed.
+        for (const opBudget of [2, 1]) {
+          const raced = yield* store.issue(baseIssue());
+          const outcomes = yield* Effect.all(
+            [
+              Effect.result(store.claim(raced.reviewId, REQ_1, baseContext())).pipe(
+                Effect.map((result) => ({ requestId: REQ_1, result })),
+              ),
+              Effect.result(store.claim(raced.reviewId, REQ_2, baseContext())).pipe(
+                Effect.map((result) => ({ requestId: REQ_2, result })),
+              ),
+            ],
+            { concurrency: 2 },
+          ).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, opBudget));
+          const successes = outcomes.filter((o) => o.result._tag === "Success");
+          const failures = outcomes.filter((o) => o.result._tag === "Failure");
+          assert.lengthOf(successes, 1);
+          assert.lengthOf(failures, 1);
+          if (successes[0]!.result._tag === "Success") {
+            assert.strictEqual(
+              successes[0]!.result.success.claimedByRequestId,
+              successes[0]!.requestId,
+            );
+          }
+          if (failures[0]!.result._tag === "Failure") {
+            assert.strictEqual(failures[0]!.result.failure.reason, "consumed");
+          }
+        }
+
+        // Concurrent session release triggered on generation check cannot interleave between check and write.
+        const now = yield* Clock.currentTimeMillis;
+        const checked = yield* Deferred.make<void>();
+        const guarded = yield* store.issue(
+          baseIssue({
+            sourceGeneration: {
+              generationId: "9".repeat(32),
+              expiresAt: now + 60_000,
+              isCurrent: () => {
+                Deferred.doneUnsafe(checked, Exit.void);
+                return true;
+              },
+            },
+          }),
+        );
+        const [preReleasePeek, claimResult] = yield* Effect.all(
+          [
+            Effect.gen(function* () {
+              yield* Deferred.await(checked);
+              const peeked = yield* Effect.result(store.peek(guarded.reviewId, baseContext()));
+              yield* store.release(SESSION_A);
+              return peeked;
+            }),
+            Effect.result(store.claim(guarded.reviewId, REQ_1, baseContext())),
+          ],
+          { concurrency: 2 },
+        ).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 2));
+        if (claimResult._tag === "Success") {
+          assert.strictEqual(preReleasePeek._tag, "Failure");
+          if (preReleasePeek._tag === "Failure") {
+            assert.strictEqual(preReleasePeek.failure.reason, "consumed");
+          }
+        } else {
+          assert.strictEqual(claimResult.failure.reason, "unknown");
+        }
+        assert.strictEqual(
+          (yield* Effect.flip(store.peek(guarded.reviewId, baseContext()))).reason,
+          "unknown",
+        );
 
         // Releasing a session permanently drops its reviews without touching another session.
         const sessionAReview = yield* store.issue(baseIssue({ sessionId: SESSION_A }));
@@ -521,6 +608,17 @@ it.effect("rejects tree bytes and oversized evidence", () =>
         }),
       );
       yield* reject(baseIssue({ action: "" }));
+      yield* reject(baseIssue({ action: "a".repeat(Reviews.SKILL_REVIEW_MAX_EVIDENCE_BYTES + 1) }));
+      yield* reject(
+        baseIssue({
+          action: "a".repeat(20 * 1024),
+          evidence: {
+            targetIdentity: TARGET,
+            version: "v1",
+            metadata: { blob: "x".repeat(16 * 1024) },
+          },
+        }),
+      );
     }),
   ),
 );

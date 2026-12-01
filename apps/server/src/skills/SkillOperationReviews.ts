@@ -21,6 +21,7 @@ export const SKILL_REVIEW_MAX_TOTAL = 128;
 export const SKILL_REVIEW_MAX_EVIDENCE_BYTES = 32 * 1024;
 const TTL_NANOS = BigInt(SKILL_REVIEW_TTL_MS) * 1_000_000n;
 const MAX_RETAINED_INACTIVE = 256;
+// Hard map bound: SKILL_REVIEW_MAX_TOTAL (128 live) + MAX_RETAINED_INACTIVE (256 retained inactive) = 384 entries.
 
 export type SkillReviewGenerationBinding = {
   readonly generationId: string;
@@ -55,12 +56,20 @@ export type ClaimedSkillOperationReview = SkillOperationReview & {
   readonly claimedByRequestId: SkillOperationRequestId;
 };
 
+type RevId = SkillOperationReviewId;
+type ReqId = SkillOperationRequestId;
+type Ctx = SkillOperationReviewContext;
+type Review = SkillOperationReview;
+type IssueOp = Effect.Effect<Review, SkillOperationReviewIssueError>;
+type PeekOp = Effect.Effect<Review, SkillOperationReviewError>;
+type ClaimOp = Effect.Effect<ClaimedSkillOperationReview, SkillOperationReviewError>;
+const { Literals } = Schema;
 /** @public Consumed by S2-C when the operation handlers land. */
 export class SkillOperationReviewIssueError extends Schema.TaggedError<
   SkillOperationReviewIssueError,
   { readonly brand: unique symbol }
 >()("SkillOperationReviewIssueError", {
-  reason: Schema.Literals([
+  reason: Literals([
     "session-capacity",
     "total-capacity",
     "invalid-evidence",
@@ -77,7 +86,7 @@ export class SkillOperationReviewError extends Schema.TaggedError<
   SkillOperationReviewError,
   { readonly brand: unique symbol }
 >()("SkillOperationReviewError", {
-  reason: Schema.Literals(["unknown", "expired", "consumed", "generation-ended", "mismatch"]),
+  reason: Literals(["unknown", "expired", "consumed", "generation-ended", "mismatch"]),
 }) {
   override get message() {
     return `The skill operation review cannot be used (${this.reason}).`;
@@ -87,32 +96,24 @@ export class SkillOperationReviewError extends Schema.TaggedError<
 export class SkillOperationReviews extends Context.Service<
   SkillOperationReviews,
   {
-    readonly issue: (
-      input: SkillOperationReviewIssueInput,
-    ) => Effect.Effect<SkillOperationReview, SkillOperationReviewIssueError>;
-    readonly peek: (
-      reviewId: SkillOperationReviewId,
-      context: SkillOperationReviewContext,
-    ) => Effect.Effect<SkillOperationReview, SkillOperationReviewError>;
-    readonly claim: (
-      reviewId: SkillOperationReviewId,
-      requestId: SkillOperationRequestId,
-      context: SkillOperationReviewContext,
-    ) => Effect.Effect<ClaimedSkillOperationReview, SkillOperationReviewError>;
+    readonly issue: (input: SkillOperationReviewIssueInput) => IssueOp;
+    readonly peek: (reviewId: RevId, context: Ctx) => PeekOp;
+    readonly claim: (reviewId: RevId, requestId: ReqId, context: Ctx) => ClaimOp;
     readonly release: (sessionId: AuthSessionId) => Effect.Effect<void>;
   }
 >()("t3/skills/SkillOperationReviews") {}
 
 type StoredReview = {
-  readonly view: SkillOperationReview;
-  readonly monotonicExpiresAt: bigint;
-  sourceGeneration: SkillReviewGenerationBinding | null;
-  deadReason: "expired" | "generation-ended" | null;
+  readonly view: Review;
+  readonly monoEnd: bigint;
+  src: SkillReviewGenerationBinding | null;
+  dead: "expired" | "generation-ended" | null;
   claimed: ClaimedSkillOperationReview | null;
 };
 
 const normScopes = (s: ReadonlyArray<AuthEnvironmentScope>) =>
   Object.freeze([...new Set(s)].toSorted());
+const newId = () => SkillOperationReviewId.make(NodeCrypto.randomBytes(16).toString("hex"));
 const isPlainJson = (v: unknown, d = 0): boolean => {
   if (d > 8) return false;
   if (v === null || typeof v === "boolean" || typeof v === "string") return true;
@@ -137,20 +138,24 @@ const safeCurrent = (b: SkillReviewGenerationBinding) => {
 };
 const failIssue = (reason: SkillOperationReviewIssueError["reason"]) =>
   new SkillOperationReviewIssueError({ reason });
+const failUse = (reason: SkillOperationReviewError["reason"]) =>
+  Effect.fail(new SkillOperationReviewError({ reason }));
+const copyGen = ({ generationId, expiresAt, isCurrent }: SkillReviewGenerationBinding) =>
+  Object.freeze({ generationId, expiresAt, isCurrent });
 
-function sanitizeEvidence(ev: SkillOperationReviewEvidence): SkillOperationReviewEvidence | null {
-  if (!ev.targetIdentity || !ev.version || (ev.metadata !== undefined && !isPlainJson(ev.metadata)))
+function sanitizeEvidence(action: string, ev: SkillOperationReviewEvidence) {
+  const { targetIdentity, version, metadata } = ev;
+  if (!action || !targetIdentity || !version || (metadata !== undefined && !isPlainJson(metadata)))
     return null;
-  const payload =
-    ev.metadata === undefined
-      ? { targetIdentity: ev.targetIdentity, version: ev.version }
-      : { targetIdentity: ev.targetIdentity, version: ev.version, metadata: ev.metadata };
-  const json = JSON.stringify(payload);
-  return Buffer.byteLength(json, "utf8") > SKILL_REVIEW_MAX_EVIDENCE_BYTES
+  const json = JSON.stringify(
+    metadata === undefined ? { targetIdentity, version } : { targetIdentity, version, metadata },
+  );
+  const bytes = Buffer.byteLength(JSON.stringify(action), "utf8") + Buffer.byteLength(json, "utf8");
+  return bytes > SKILL_REVIEW_MAX_EVIDENCE_BYTES
     ? null
     : freezeTree(JSON.parse(json) as SkillOperationReviewEvidence);
 }
-function matches(v: SkillOperationReview, ctx: SkillOperationReviewContext): boolean {
+function matches(v: Review, ctx: Ctx): boolean {
   if (
     v.environmentId !== ctx.environmentId ||
     v.sessionId !== ctx.sessionId ||
@@ -162,57 +167,55 @@ function matches(v: SkillOperationReview, ctx: SkillOperationReviewContext): boo
   return v.scopes.length === actual.length && v.scopes.every((s, i) => s === actual[i]);
 }
 function lifetimeStatus(e: StoredReview, mono: bigint, epochMs: number) {
-  if (e.deadReason !== null) return e.deadReason;
-  const src = e.sourceGeneration;
+  if (e.dead !== null) return e.dead;
   const reason =
-    mono >= e.monotonicExpiresAt || (src !== null && epochMs >= src.expiresAt)
+    mono >= e.monoEnd || (e.src !== null && epochMs >= e.src.expiresAt)
       ? ("expired" as const)
-      : src !== null && !safeCurrent(src)
+      : e.src !== null && !safeCurrent(e.src)
         ? ("generation-ended" as const)
         : null;
   if (reason !== null) {
-    e.deadReason = reason;
-    e.sourceGeneration = null;
+    e.dead = reason;
+    e.src = null;
   }
   return reason;
 }
 
 const make = Effect.gen(function* () {
   const clock = yield* Clock.Clock;
-  const reviews = new Map<SkillOperationReviewId, StoredReview>();
-  const lookup = Effect.fnUntraced(function* (
-    reviewId: SkillOperationReviewId,
-    ctx: SkillOperationReviewContext,
-    requestId?: SkillOperationRequestId,
-  ) {
-    const entry = reviews.get(reviewId);
-    if (!entry) return yield* new SkillOperationReviewError({ reason: "unknown" });
-    if (!matches(entry.view, ctx))
-      return yield* new SkillOperationReviewError({ reason: "mismatch" });
-    if (entry.claimed !== null && entry.claimed.claimedByRequestId !== requestId)
-      return yield* new SkillOperationReviewError({ reason: "consumed" });
-    const dead = lifetimeStatus(
-      entry,
-      clock.monotonicTimeNanosUnsafe(),
-      clock.currentTimeMillisUnsafe(),
-    );
-    return dead === null ? entry : yield* new SkillOperationReviewError({ reason: dead });
-  });
+  const reviews = new Map<RevId, StoredReview>();
+  const transition = (id: RevId, ctx: Ctx, reqId?: ReqId) =>
+    Effect.suspend(() => {
+      const e = reviews.get(id);
+      if (!e) return failUse("unknown");
+      if (!matches(e.view, ctx)) return failUse("mismatch");
+      if (e.claimed !== null && e.claimed.claimedByRequestId !== reqId) return failUse("consumed");
+      const mono = clock.monotonicTimeNanosUnsafe();
+      const dead = lifetimeStatus(e, mono, clock.currentTimeMillisUnsafe());
+      if (dead !== null) return failUse(dead);
+      if (reqId === undefined) return Effect.succeed(e.view);
+      if (reviews.get(id) !== e) return failUse("unknown");
+      if (e.claimed !== null)
+        return e.claimed.claimedByRequestId === reqId
+          ? Effect.succeed(e.claimed)
+          : failUse("consumed");
+      return Effect.succeed((e.claimed = Object.freeze({ ...e.view, claimedByRequestId: reqId })));
+    });
 
   return SkillOperationReviews.of({
     issue: Effect.fn("SkillOperationReviews.issue")(function* (input) {
-      const evidence = sanitizeEvidence(input.evidence);
-      if (!evidence || !input.action) return yield* failIssue("invalid-evidence");
-      const src = input.sourceGeneration ? Object.freeze({ ...input.sourceGeneration }) : null;
+      const evidence = sanitizeEvidence(input.action, input.evidence);
+      if (!evidence) return yield* failIssue("invalid-evidence");
+      const src = input.sourceGeneration ? copyGen(input.sourceGeneration) : null;
       const mono = clock.monotonicTimeNanosUnsafe();
       const epochMs = clock.currentTimeMillisUnsafe();
       if (src && epochMs >= src.expiresAt) return yield* failIssue("expired");
       if (src && !safeCurrent(src)) return yield* failIssue("generation-ended");
       let liveSession = 0;
       let liveTotal = 0;
-      const inactive: Array<SkillOperationReviewId> = [];
+      const inactive: Array<RevId> = [];
       for (const [id, entry] of reviews) {
-        if (entry.claimed !== null || lifetimeStatus(entry, mono, epochMs) !== null)
+        if (lifetimeStatus(entry, mono, epochMs) !== null || entry.claimed !== null)
           inactive.push(id);
         else {
           liveTotal += 1;
@@ -221,12 +224,13 @@ const make = Effect.gen(function* () {
       }
       if (liveSession >= SKILL_REVIEW_MAX_PER_SESSION) return yield* failIssue("session-capacity");
       if (liveTotal >= SKILL_REVIEW_MAX_TOTAL) return yield* failIssue("total-capacity");
-      let reviewId = SkillOperationReviewId.make(NodeCrypto.randomBytes(16).toString("hex"));
-      while (reviews.has(reviewId))
-        reviewId = SkillOperationReviewId.make(NodeCrypto.randomBytes(16).toString("hex"));
+      for (let i = 0; i < inactive.length - MAX_RETAINED_INACTIVE; i += 1)
+        reviews.delete(inactive[i]!);
+      let reviewId = newId();
+      while (reviews.has(reviewId)) reviewId = newId();
       const { environmentId, sessionId, authority, operationClass, action } = input;
       const ttlEnd = epochMs + SKILL_REVIEW_TTL_MS;
-      const view: SkillOperationReview = Object.freeze({
+      const view: Review = Object.freeze({
         reviewId,
         environmentId,
         sessionId,
@@ -240,24 +244,13 @@ const make = Effect.gen(function* () {
         expiresAt: src ? Math.min(ttlEnd, src.expiresAt) : ttlEnd,
         claimedByRequestId: null,
       });
-      reviews.set(reviewId, {
-        view,
-        monotonicExpiresAt: mono + TTL_NANOS,
-        sourceGeneration: src,
-        deadReason: null,
-        claimed: null,
-      });
-      for (let i = 0; i < inactive.length - MAX_RETAINED_INACTIVE; i += 1)
-        reviews.delete(inactive[i]!);
+      reviews.set(reviewId, { view, monoEnd: mono + TTL_NANOS, src, dead: null, claimed: null });
       return view;
     }),
-    peek: Effect.fn("SkillOperationReviews.peek")(function* (reviewId, context) {
-      return (yield* lookup(reviewId, context)).view;
-    }),
-    claim: Effect.fn("SkillOperationReviews.claim")(function* (reviewId, requestId, context) {
-      const e = yield* lookup(reviewId, context, requestId);
-      return (e.claimed ??= Object.freeze({ ...e.view, claimedByRequestId: requestId }));
-    }),
+    peek: Effect.fn("SkillOperationReviews.peek")((id, ctx) => transition(id, ctx)),
+    claim: Effect.fn("SkillOperationReviews.claim")(
+      (id, reqId, ctx) => transition(id, ctx, reqId) as ClaimOp,
+    ),
     release: Effect.fn("SkillOperationReviews.release")((sessionId) =>
       Effect.sync(() => {
         for (const [id, entry] of reviews)
