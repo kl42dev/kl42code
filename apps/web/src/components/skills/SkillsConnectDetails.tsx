@@ -3,7 +3,6 @@ import type {
   SkillsManagerAdapter,
   SkillsPackageTarget,
 } from "@t3tools/client-runtime/state/skillsManager";
-import type { ConnectRegistryScope } from "@t3tools/contracts/connectRegistry";
 import { useGT } from "gt-react";
 import { useState } from "react";
 
@@ -158,16 +157,12 @@ export function SkillsRelayReview({
 }: SkillsDetailProps<"pull" | "publish">) {
   const gt = useGT();
   const feedback = useSkillsFeedback();
-  const label = (scope: ConnectRegistryScope) =>
-    scope === "private"
-      ? gt("Personal")
-      : (snapshot.teams.find((team) => team.ref.scope === scope)?.displayName ?? gt("WS Connect"));
+  const spaceLabel = useSkillSpaceLabel();
   const { review } = detail;
   const coordinates = detail.kind === "pull" ? detail.review.ref : detail.review;
-  const source =
-    detail.kind === "pull" ? label(detail.review.ref.source.scope) : detail.sourceEnvironmentLabel;
-  const destination =
-    detail.kind === "pull" ? detail.destinationLabel : label(detail.review.destination.scope);
+  const space = spaceLabel(detail.spaceLabel);
+  const source = detail.kind === "pull" ? space : detail.sourceEnvironmentLabel;
+  const destination = detail.kind === "pull" ? detail.destinationLabel : space;
   return (
     <>
       <h3 className="font-medium">

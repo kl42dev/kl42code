@@ -728,6 +728,27 @@ it("keeps package widgets wired to the open detail's tools capability", async ()
   ).toHaveLength(1);
 });
 
+it.each(["pull", "publish"] as const)(
+  "uses the published space label in the %s review",
+  async (key) => {
+    using _focus = mockSkillsFocus();
+    const { update } = setup(key);
+    const { context, detail } = fixtures[key];
+    if (detail?.kind !== "pull" && detail?.kind !== "publish")
+      throw new Error("Missing relay review");
+    update({
+      detail: { ...detail, spaceLabel: { kind: "team", displayName: "Reviewed Team" } },
+      teams: [],
+    });
+    await using screen = await render(<SkillsManager context={context} />);
+    const review = screen.getByRole("region", { name: "Skill details" });
+    expect(review.getByText("Reviewed Team", { exact: true }).elements()).toHaveLength(1);
+    const environment =
+      detail.kind === "pull" ? detail.destinationLabel : detail.sourceEnvironmentLabel;
+    expect(review.getByText(environment, { exact: true }).elements()).toHaveLength(1);
+  },
+);
+
 it("restores keyboard focus to a result, or the Results heading if it has gone", async () => {
   using _focus = mockSkillsFocus();
   const { update } = setup("coalesced");
