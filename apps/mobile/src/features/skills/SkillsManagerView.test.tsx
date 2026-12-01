@@ -3314,4 +3314,171 @@ describe("SkillsManagerView Round C & D regressions", () => {
       createScreen.container.remove();
     }
   });
+
+  it("Round H Item 3 (P2): pending, cleared, and user-cleared exact-package seeds never travel to another machine or project", async () => {
+    const linkFilter = LibraryPackageId.make("example.linked");
+    const emptyLibrary = (name: string) =>
+      name === "list" ? Effect.succeed({ items: [], nextCursor: null }) : undefined;
+    const baseLibraryContext: SkillsLaunchContext = {
+      environmentId: rcEnvA,
+      savedThreadId: null,
+      draftProjectId: rcProject,
+      isScratch: false,
+      requestedTab: "library",
+    };
+
+    // 1. "pending" and "cleared" machine fallback (A -> B) never apply the route filter to B
+    for (const kind of ["pending", "cleared"] as const) {
+      using real = makeRealAdapter(baseLibraryContext, emptyLibrary);
+      if (kind === "pending") {
+        real.setProjects(real.getProjects().filter((project) => project.environmentId !== rcEnvA));
+      }
+      mocks.environments = [
+        { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+        { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
+      ];
+      mocks.settingsFilter = {
+        ...mocks.settingsFilter,
+        availableTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+        selectedTargets: [{ environmentId: rcEnvA }, { environmentId: rcEnvB }],
+        selectedProjectKey: null,
+        selectedProjectMembers: [],
+      };
+      using route = mountSettingsRoute(real, {
+        draftProjectId: rcProject,
+        requestedTab: "library",
+        localPackageFilter: linkFilter,
+      });
+      try {
+        await act(async () => route.rerender());
+        expect(real.adapter.getSnapshot().target.environmentId).toBe(rcEnvA);
+        if (kind === "cleared") {
+          expect(real.adapter.getSnapshot().localPackageFilterEdit?.applied).toBe(linkFilter);
+          const clearBtn = [...route.container.querySelectorAll("button")].find(
+            (b) => b.getAttribute("aria-label") === "Clear filter",
+          )!;
+          await act(async () => clearBtn.click());
+        } else {
+          expect(real.adapter.getSnapshot().localPackageFilterEdit?.apply.enabled).toBe(false);
+        }
+        expect(real.adapter.getSnapshot().localPackageFilterEdit?.applied).toBeNull();
+
+        await act(async () => {
+          mocks.environments = [
+            { environmentId: rcEnvB, label: "Machine B", connection: { phase: "connected" } },
+          ];
+          mocks.settingsFilter = {
+            ...mocks.settingsFilter,
+            availableTargets: [{ environmentId: rcEnvB }],
+            selectedTargets: [{ environmentId: rcEnvB }],
+          };
+          real.setOffline(rcEnvA, true);
+          route.rerender();
+        });
+        expect(real.adapter.getSnapshot().target.environmentId).toBe(rcEnvB);
+        expect(real.adapter.getSnapshot().localPackageFilterEdit?.apply.enabled).toBe(true);
+        expect(real.adapter.getSnapshot().localPackageFilterEdit?.applied).toBeNull();
+      } finally {
+        mocks.environments = [];
+      }
+    }
+
+    // 2. "user-cleared exact seed" project switch (rcProject -> alternate on A) does not re-arm the route filter
+    const alternate = ProjectId.make("rh-library-alternate");
+    using projectReal = makeRealAdapter(baseLibraryContext, emptyLibrary);
+    projectReal.setProjects([
+      ...projectReal.getProjects(),
+      {
+        environmentId: rcEnvA,
+        projectId: alternate,
+        title: "Other",
+        workspaceRoot: "/other-checkout",
+      },
+    ]);
+    mocks.environments = [
+      { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+    ];
+    mocks.settingsFilter = {
+      ...mocks.settingsFilter,
+      availableTargets: [{ environmentId: rcEnvA }],
+      selectedTargets: [{ environmentId: rcEnvA }],
+      selectedProjectKey: "first",
+      selectedProjectMembers: [{ environmentId: rcEnvA, id: rcProject }],
+    };
+    using projectRoute = mountSettingsRoute(
+      projectReal,
+      resolveLibraryDeepLinkParams({ packageId: linkFilter, packageTools: false }),
+    );
+    try {
+      await act(async () => projectRoute.rerender());
+      expect(projectReal.adapter.getSnapshot().localPackageFilterEdit?.applied).toBe(linkFilter);
+      const clearBtn = [...projectRoute.container.querySelectorAll("button")].find(
+        (b) => b.getAttribute("aria-label") === "Clear filter",
+      )!;
+      await act(async () => clearBtn.click());
+      expect(projectReal.adapter.getSnapshot().localPackageFilterEdit?.applied).toBeNull();
+
+      mocks.settingsFilter = {
+        ...mocks.settingsFilter,
+        selectedProjectKey: "other",
+        selectedProjectMembers: [{ environmentId: rcEnvA, id: alternate }],
+      };
+      await act(async () => projectRoute.rerender());
+      expect(projectReal.adapter.getSnapshot().target.project?.projectId).toBe(alternate);
+      expect(projectReal.adapter.getSnapshot().localPackageFilterEdit?.applied).toBeNull();
+    } finally {
+      mocks.environments = [];
+      mocks.settingsFilter = {
+        ...mocks.settingsFilter,
+        selectedProjectKey: null,
+        selectedProjectMembers: [],
+      };
+    }
+
+    // 3. Typing in the exact filter while acceptance is outstanding cancels the link seed
+    const stub = makeStubAdapter(skillsManagerFixture.exactPackageFilterOffered);
+    mocks.createSkillsManager.mockReset().mockReturnValue(stub.adapter);
+    mocks.environments = [
+      { environmentId: rcEnvA, label: "Machine A", connection: { phase: "connected" } },
+    ];
+    mocks.settingsFilter = {
+      ...mocks.settingsFilter,
+      availableTargets: [{ environmentId: rcEnvA }],
+      selectedTargets: [{ environmentId: rcEnvA }],
+    };
+    const registry = AtomRegistry.make();
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const renderStub = () =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <SettingsSkillsRouteScreen
+            route={{
+              params: {
+                draftProjectId: rcProject,
+                requestedTab: "library",
+                localPackageFilter: linkFilter,
+              },
+            }}
+          />
+        </RegistryContext.Provider>,
+      );
+    try {
+      await act(async () => renderStub());
+      expect(stub.adapter.setLocalPackageFilter).toHaveBeenCalledExactlyOnceWith(linkFilter);
+      typeValue(inputByLabel({ container }, "Filter by package ID")!, "typed.manually");
+      stub.adapter.setLocalPackageFilter.mockClear();
+      await act(async () => renderStub());
+      expect(stub.adapter.setLocalPackageFilter).not.toHaveBeenCalled();
+      const applyBtn = [...container.querySelectorAll("button")].find(
+        (b) => b.getAttribute("aria-label") === "Apply filter",
+      )!;
+      await act(async () => applyBtn.click());
+      expect(stub.adapter.setLocalPackageFilter).toHaveBeenCalledExactlyOnceWith("typed.manually");
+    } finally {
+      act(() => root.unmount());
+      registry.dispose();
+      mocks.environments = [];
+    }
+  });
 });

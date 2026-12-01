@@ -209,16 +209,12 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   });
   if (!hasOpened && visibility === "visible") setHasOpened(true);
 
-  const routeSeedKey = [
+  const targetKey = [
     options.context.environmentId,
     options.context.savedThreadId ?? "",
     options.context.draftProjectId ?? "",
     options.context.isScratch ? "1" : "0",
-    options.context.requestedTab ?? "",
-    options.context.packageTools ? "1" : "0",
-    options.context.connectScope ?? "",
-    options.localPackageFilter ?? "",
-    options.teamScope ?? "",
+    (options.groupProjectIds ?? []).join(","),
   ].join("|");
 
   const lastContextRef = useRef(options.context);
@@ -229,8 +225,12 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   const lastVisibilityRef = useRef<SkillsVisibilityState | null>(null);
   const lastFocusedRef = useRef(focused);
   const hasBeenVisibleRef = useRef(false);
-  const seededRouteKeyRef = useRef<string | null>(null);
-  const pendingPackageFilterRef = useRef<{ readonly value: LibraryPackageId | null } | null>(null);
+  const seededFilterRef = useRef<LibraryPackageId | null | undefined>(undefined);
+  const seededTeamScopeRef = useRef<ConnectRegistryScope | undefined>(undefined);
+  const pendingPackageFilterRef = useRef<{
+    readonly value: LibraryPackageId | null;
+    readonly targetKey: string;
+  } | null>(null);
   const cancelPendingPackageFilter = useCallback(() => {
     pendingPackageFilterRef.current = null;
   }, []);
@@ -254,6 +254,21 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
         state.adapter.setContext(options.context);
       }
     };
+
+    if (options.localPackageFilter !== seededFilterRef.current) {
+      if (options.context.environmentId !== "none") {
+        seededFilterRef.current = options.localPackageFilter;
+        pendingPackageFilterRef.current =
+          options.localPackageFilter !== undefined
+            ? { value: options.localPackageFilter, targetKey }
+            : null;
+      }
+    } else if (
+      pendingPackageFilterRef.current !== null &&
+      pendingPackageFilterRef.current.targetKey !== targetKey
+    ) {
+      pendingPackageFilterRef.current = null;
+    }
 
     const prevVisibility = lastVisibilityRef.current;
     const prevFocused = lastFocusedRef.current;
@@ -281,10 +296,8 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
       state.adapter.revalidate();
     }
 
-    if (seededRouteKeyRef.current !== routeSeedKey) {
-      seededRouteKeyRef.current = routeSeedKey;
-      pendingPackageFilterRef.current =
-        options.localPackageFilter !== undefined ? { value: options.localPackageFilter } : null;
+    if (options.teamScope !== seededTeamScopeRef.current) {
+      seededTeamScopeRef.current = options.teamScope;
       if (
         options.teamScope &&
         options.teamScope !== "private" &&
@@ -306,7 +319,7 @@ export function useSkillsManager(options: UseSkillsManagerOptions): {
   }, [
     visibility,
     focused,
-    routeSeedKey,
+    targetKey,
     filterApplyEnabled,
     appliedPackageFilter,
     options.context,
