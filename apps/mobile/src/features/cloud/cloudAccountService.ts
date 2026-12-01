@@ -87,7 +87,7 @@ export const cloudAccountService = createCloudAccountService<ClerkInstance>({
   // lock-screen activities and the persisted registration for the next attach.
   detach: () => {
     releaseAgentAwarenessRelayTokenProvider();
-    setManagedRelaySession(appAtomRegistry, null);
+    setManagedRelaySession(appAtomRegistry, null, { settled: false });
   },
   // A not-yet-presented onboarding request belongs to the account that left.
   onSignOutTransition: clearConnectOnboardingRequest,

@@ -14,6 +14,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, vi } from "vite-plus/test";
 
+import { createCloudAccountService, type CloudAccountSource } from "./cloudAccountService.ts";
 import * as ManagedRelay from "./managedRelay.ts";
 import {
   createManagedRelayQueryManager,
@@ -105,6 +106,39 @@ function clerkToken(expiresAtSeconds: number): string {
   return `${encode({ alg: "RS256" })}.${encode({ exp: expiresAtSeconds })}.c2lnbmF0dXJl`;
 }
 
+function hostedProvider(
+  prepare?: () => Promise<void>,
+  cleanUp: () => Promise<void> = async () => {},
+) {
+  let emit: Parameters<CloudAccountSource["addListener"]>[0] | undefined;
+  const source: CloudAccountSource = {
+    addListener(listener) {
+      emit = listener;
+      return () => {
+        emit = undefined;
+      };
+    },
+  };
+  const activated = Promise.withResolvers<string>();
+  const service = createCloudAccountService<CloudAccountSource>({
+    deactivate: () => setManagedRelaySession(registry, null),
+    detach: () => setManagedRelaySession(registry, null, { settled: false }),
+    cleanUp,
+    ...(prepare && { prepare }),
+    activate: ({ accountId }) => {
+      setManagedRelaySession(registry, { accountId, readClerkToken: async () => null });
+      activated.resolve(accountId);
+    },
+  });
+  return {
+    service,
+    attach: () => service.attach(source),
+    publish: (id: string | null, client = "client_1") =>
+      emit?.({ client: { id: client }, user: id ? { id } : null }),
+    activated: activated.promise,
+  };
+}
+
 describe("createManagedRelayQueryManager", () => {
   afterEach(resetRegistry);
 
@@ -113,6 +147,66 @@ describe("createManagedRelayQueryManager", () => {
     setManagedRelaySession(registry, null);
     expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(true);
     expect(registry.get(hostedManagedRelaySessionAtom)).toBeNull();
+  });
+
+  it("waits for the hosted provider to answer after a Strict Mode detach and reattach", async () => {
+    const hosted = hostedProvider();
+    hosted.attach()();
+    const detach = hosted.attach();
+    expect(hosted.service.getState()).toEqual({ _tag: "Unobserved" });
+    expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(false);
+    expect(registry.get(managedRelaySessionAtom)).toBeNull();
+
+    hosted.publish("account-1");
+    await expect(hosted.activated).resolves.toBe("account-1");
+    expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(true);
+    expect(registry.get(hostedManagedRelaySessionAtom)?.accountId).toBe("account-1");
+    detach();
+    expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(false);
+    expect(registry.get(managedRelaySessionAtom)).toBeNull();
+  });
+
+  it("ignores an offline placeholder and settles a failed first hosted activation", async () => {
+    const failed = Promise.withResolvers<void>();
+    const switching = Promise.withResolvers<void>();
+    let fail = true;
+    const hosted = hostedProvider(
+      async () => {
+        if (fail) {
+          queueMicrotask(failed.resolve);
+          throw new Error("account preparation failed");
+        }
+      },
+      () => switching.promise,
+    );
+    const detach = hosted.attach();
+    hosted.publish(null, "client_init");
+    expect(hosted.service.getState()).toEqual({ _tag: "Unobserved" });
+    expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(false);
+
+    hosted.publish("account-1");
+    await failed.promise;
+    expect(hosted.service.getState()._tag).toBe("Failed");
+    expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(true);
+    expect(registry.get(managedRelaySessionAtom)).toBeNull();
+
+    fail = false;
+    hosted.publish("account-1");
+    await hosted.activated;
+    expect(registry.get(hostedManagedRelaySessionAtom)?.accountId).toBe("account-1");
+    hosted.publish("account-2");
+    expect(hosted.service.getState()).toEqual({ _tag: "Activating", accountId: "account-2" });
+    expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(true);
+    expect(registry.get(managedRelaySessionAtom)).toBeNull();
+    const active = Promise.withResolvers<void>();
+    const stop = registry.subscribe(hostedManagedRelaySessionAtom, (session) => {
+      if (session?.accountId === "account-2") active.resolve();
+    });
+    switching.resolve();
+    await active.promise;
+    expect(registry.get(hostedManagedRelaySessionReadyAtom)).toBe(true);
+    stop();
+    detach();
   });
 
   it.effect("logs a failed device listing once however many readers mount it", () =>

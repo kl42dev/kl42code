@@ -200,13 +200,14 @@ export function createManagedRelaySession(
 export function setManagedRelaySession(
   registry: AtomRegistry.AtomRegistry,
   input: ManagedRelaySessionInput | null,
+  options?: { readonly settled?: boolean },
 ): void {
   const current = registry.get(managedRelaySessionAtom);
   if (input === null) {
-    if (current !== null) {
-      registry.set(managedRelaySessionAtom, null);
-    }
-    registry.set(hostedManagedRelaySessionReadyAtom, true);
+    Atom.batch(() => {
+      if (current !== null) registry.set(managedRelaySessionAtom, null);
+      registry.set(hostedManagedRelaySessionReadyAtom, options?.settled ?? true);
+    });
     return;
   }
   if (current?.kind === "clerk" && current.accountId === input.accountId) {
@@ -215,6 +216,7 @@ export function setManagedRelaySession(
       // Clerk can replace its token reader during routine same-account refreshes.
       // Keep the session stable so those refreshes do not invalidate queries or reconnect leases.
       control.updateReadClerkToken(input.readClerkToken);
+      registry.set(hostedManagedRelaySessionReadyAtom, true);
       return;
     }
   }

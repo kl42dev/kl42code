@@ -157,7 +157,10 @@ export function createCloudAccountService<S extends CloudAccountSource>(
         if (!isCurrent()) return;
         await handlers.prepare?.({ source, accountId: step.accountId, isCurrent });
       } catch (error) {
-        if (isCurrent()) state = { _tag: "Failed", accountId: step.accountId, step, wasActive };
+        if (isCurrent()) {
+          state = { _tag: "Failed", accountId: step.accountId, step, wasActive };
+          if (!step.isAccountTransition) handlers.deactivate();
+        }
         throw error;
       }
       if (!isCurrent()) return;

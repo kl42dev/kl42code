@@ -58,7 +58,7 @@ async function cleanUpManagedRelayAccount(): Promise<void> {
 
 const managedRelayAccountService = createCloudAccountService<ClerkInstance>({
   deactivate: deactivateManagedRelayAuthentication,
-  detach: deactivateManagedRelayAuthentication,
+  detach: () => setManagedRelaySession(appAtomRegistry, null, { settled: false }),
   cleanUp: cleanUpManagedRelayAccount,
   activate: ({ source, accountId }) =>
     activateManagedRelayAuthentication(accountId, clerkTokenReader(source)),
