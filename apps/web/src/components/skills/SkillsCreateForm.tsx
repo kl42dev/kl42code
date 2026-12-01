@@ -21,6 +21,7 @@ import { Textarea } from "../ui/textarea";
 import {
   SkillsAction,
   SkillsDisabledReason,
+  useSkillsCreatedFeedback,
   useSkillsFeedback,
   useSkillsReason,
 } from "./SkillsFeedback";
@@ -46,6 +47,7 @@ export function SkillsCreateForm({
   const gt = useGT();
   const reason = useSkillsReason();
   const feedback = useSkillsFeedback("file");
+  const showCreated = useSkillsCreatedFeedback(adapter);
   const createReasonId = useId();
   const missingInstanceReasonId = useId();
   const pinReasonId = useId();
@@ -62,7 +64,7 @@ export function SkillsCreateForm({
   const instanceId = instance?.instanceId ?? instanceChoice;
   const missingInstance = instanceChoice !== null && instance === undefined;
   const draftProviderReasonId = missingInstance ? missingInstanceReasonId : undefined;
-  const scope = locationChoice ?? (instance?.locations.project.root ? "project" : "user");
+  const scope = locationChoice ?? instance?.defaultLocation ?? "user";
   const location = instance?.locations[scope];
   const create = location?.create ?? controls.createSkill;
   const pinCapability = instance?.pinAfterCreate;
@@ -120,6 +122,7 @@ export function SkillsCreateForm({
           );
           if (result.ok) {
             discard();
+            showCreated(result.value.createdCopy);
           } else if (
             result.error === "target-changed" ||
             (missingInstance && result.error !== "cancelled")

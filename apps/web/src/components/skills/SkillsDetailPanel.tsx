@@ -109,6 +109,7 @@ export function SkillsDetailPanel({ adapter, snapshot, onOpenFile }: DetailProps
 
 const operationLabels = {
   row: null,
+  "created-copy": msg("Open file"),
   pins: msg("Harness pins"),
   instructions: msg("T3 instructions"),
   checkout: msg("Inspect checkout pin"),

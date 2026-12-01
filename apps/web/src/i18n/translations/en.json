@@ -14097,6 +14097,7 @@
   "6cf30f96676dba68": "Skill file deleted",
   "239c1cdac6aadde3": "Skill file was not deleted",
   "609d42d6290066da": "Skill file created",
+  "4573086fb988305f": "Open",
   "9d30f6017f9d6b51": "The skill file is too large.",
   "112cc278dc24dfcd": "The skill was pinned.",
   "a51cb268917e7160": "The pin could not be updated. {reason}",

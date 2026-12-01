@@ -67,6 +67,7 @@ export function skillsTestAdapter(initial: SkillsManagerSnapshot) {
     createSkill: vi.fn<SkillsManagerAdapter["createSkill"]>(
       async () => ({ ok: false, error: "denied" }) as const,
     ),
+    openCreatedSkill: vi.fn<SkillsManagerAdapter["openCreatedSkill"]>(async () => success),
     saveFile: vi.fn<SkillsManagerAdapter["saveFile"]>(async () => success),
     deleteFile: vi.fn<SkillsManagerAdapter["deleteFile"]>(async () => ({
       ok: false,

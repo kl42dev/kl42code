@@ -1,5 +1,6 @@
 import type {
   SkillsCapability,
+  SkillsCreatedCopy,
   SkillsCreationPinSkipReason,
   SkillsFailure,
   SkillsFileReceipt,
@@ -210,12 +211,44 @@ const receiptLabel = {
   created: msg("Skill file created"),
 } satisfies Record<SkillsFileReceipt["kind"], string>;
 
+const createdCopyOpenLabel = msg("Open", { $context: "action for a newly created skill file" });
+
+export function useSkillsCreatedFeedback(adapter: SkillsViewProps["adapter"]) {
+  const resolve = useMessages();
+  const reason = useSkillsReason();
+  const feedback = useSkillsFeedback("file");
+  return (copy: SkillsCreatedCopy) => {
+    const title = resolve(receiptLabel.created);
+    if (copy.kind === "not-discovered-yet") {
+      toastManager.add({ type: "success", title, description: reason("not-discovered") });
+      return;
+    }
+    const id = toastManager.add({
+      type: "success",
+      title,
+      ...(!copy.open.enabled ? { description: reason(copy.open.reason) } : {}),
+      actionProps: {
+        children: resolve(createdCopyOpenLabel),
+        disabled: !copy.open.enabled,
+        onClick: () => {
+          void adapter.openCreatedSkill(copy.ref).then((result) => {
+            feedback(result);
+            if (result.ok) toastManager.close(id);
+          });
+        },
+      },
+    });
+  };
+}
+
 export function SkillsReceipt({ adapter, snapshot }: SkillsViewProps) {
   const gt = useGT();
   const resolve = useMessages();
   const reason = useSkillsReason();
+  const feedback = useSkillsFeedback("file");
   const receipt = snapshot.fileReceipt;
   if (!receipt) return null;
+  const copy = receipt.kind === "created" ? receipt.createdCopy : null;
   let note: string | undefined;
   switch (receipt.kind) {
     case "conflict":
@@ -228,9 +261,12 @@ export function SkillsReceipt({ adapter, snapshot }: SkillsViewProps) {
       if (receipt.pin.kind === "pinned") note = gt("The skill was pinned.");
       if (receipt.pin.kind === "failed")
         note = gt("The pin could not be updated. {reason}", { reason: reason(receipt.pin.reason) });
-      if (receipt.pin.kind === "not-attempted" && receipt.pin.reason !== "not-requested")
+      if (
+        receipt.pin.kind === "not-attempted" &&
+        receipt.pin.reason !== "not-requested" &&
+        receipt.pin.reason !== "not-discovered"
+      )
         note = reason(receipt.pin.reason);
-      if (!note && !receipt.discovered) note = reason("not-discovered");
       break;
     case "deleted":
     case "not-deleted":
@@ -255,16 +291,31 @@ export function SkillsReceipt({ adapter, snapshot }: SkillsViewProps) {
         <p className="text-sm text-muted-foreground">
           {receipt.name} · {receipt.targetLabel}
         </p>
+        {copy?.kind === "not-discovered-yet" ? (
+          <p className="text-sm text-muted-foreground">{reason("not-discovered")}</p>
+        ) : null}
         {note ? <p className="text-sm text-muted-foreground">{note}</p> : null}
       </div>
-      <SkillsAction
-        capability={snapshot.controls.dismissFileReceipt}
-        size="xs"
-        variant="ghost"
-        onClick={adapter.dismissFileReceipt}
-      >
-        {gt("Dismiss")}
-      </SkillsAction>
+      <div className="flex flex-wrap items-start gap-2">
+        {copy?.kind === "discovered" ? (
+          <SkillsAction
+            capability={copy.open}
+            opensDetail
+            size="xs"
+            onClick={() => void adapter.openCreatedSkill(copy.ref).then(feedback)}
+          >
+            {resolve(createdCopyOpenLabel)}
+          </SkillsAction>
+        ) : null}
+        <SkillsAction
+          capability={snapshot.controls.dismissFileReceipt}
+          size="xs"
+          variant="ghost"
+          onClick={adapter.dismissFileReceipt}
+        >
+          {gt("Dismiss")}
+        </SkillsAction>
+      </div>
     </div>
   );
 }

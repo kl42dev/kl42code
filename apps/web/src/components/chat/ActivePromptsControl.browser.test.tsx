@@ -178,7 +178,12 @@ it("resets the create draft and its opt-in pin after success", async () => {
   const { adapter } = setup("creationOptions");
   adapter.createSkill.mockResolvedValueOnce({
     ok: true,
-    value: { name: "test-skill", discovered: true, pinned: false, pinError: "stale" },
+    value: {
+      name: "test-skill",
+      discovered: false,
+      pinned: false,
+      createdCopy: { kind: "not-discovered-yet" },
+    },
   });
   await using screen = await render(<ThreadSkills fixture="creationOptions" />);
   await screen.getByRole("button", { name: "Skills" }).click();

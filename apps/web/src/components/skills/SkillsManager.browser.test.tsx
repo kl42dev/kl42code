@@ -11,6 +11,7 @@ import { page } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { mockSkillsFocus, skillsTestAdapter } from "../../../test/skillsAdapter";
+import { ToastProvider } from "../ui/toast";
 import { skillsReasonLabels } from "./SkillsFeedback";
 import { SkillsManager } from "./SkillsManager";
 
@@ -400,6 +401,78 @@ it("keeps create input and sends the target captured at the first keystroke", as
   );
   expect(body.element()).toHaveValue("Keep these instructions.");
   await expect.element(screen.getByText("The target changed. Your draft was kept.")).toBeVisible();
+});
+
+it("uses the published creation default even when the project has a root", async () => {
+  using _focus = mockSkillsFocus();
+  const { replace } = setup("creationOptions");
+  const snapshot = fixtures.creationOptions;
+  replace({
+    ...snapshot,
+    creatableInstances: [{ ...snapshot.creatableInstances[0]!, defaultLocation: "user" }],
+  });
+  await using screen = await render(<SkillsManager context={snapshot.context} />);
+  await screen.getByText("Create new prompt skill", { exact: true }).click();
+  expect(screen.getByRole("combobox", { name: "Skill location" }).element()).toHaveTextContent(
+    "Personal",
+  );
+});
+
+it("opens the exact created copy from Create feedback and the live receipt", async () => {
+  using _focus = mockSkillsFocus();
+  const { adapter, replace } = setup("creationOptions");
+  const { context } = fixtures.creationOptions;
+  const created = fixtures.discoveredCreateReceipt.fileReceipt;
+  if (created?.kind !== "created" || created.createdCopy.kind !== "discovered")
+    throw new Error("Missing discovered Create receipt");
+  const { createdCopy } = created;
+  adapter.createSkill.mockResolvedValueOnce({
+    ok: true,
+    value: { name: created.name, discovered: true, pinned: false, createdCopy },
+  });
+  await using screen = await render(
+    <ToastProvider timeout={0}>
+      <SkillsManager context={context} />
+    </ToastProvider>,
+  );
+  await screen.getByText("Create new prompt skill", { exact: true }).click();
+  await screen.getByRole("textbox", { name: "Skill name" }).fill(created.name);
+  await screen.getByRole("button", { name: "Create prompt", exact: true }).click();
+
+  const immediateOpen = page.getByRole("button", { name: "Open", exact: true });
+  expect(immediateOpen.elements()).toHaveLength(1);
+  await immediateOpen.click();
+  expect(adapter.openCreatedSkill).toHaveBeenCalledExactlyOnceWith(createdCopy.ref);
+
+  await act(() => replace(fixtures.discoveredCreateReceipt));
+  const receiptOpen = screen.getByRole("button", { name: "Open", exact: true });
+  await receiptOpen.click();
+  expect(adapter.openCreatedSkill).toHaveBeenNthCalledWith(2, createdCopy.ref);
+  await act(() => replace(fixtures.createdCopyDetail));
+  const detail = screen.getByRole("region", { name: "Skill details" });
+  expect(detail.getByRole("heading", { name: created.name }).element()).toBeVisible();
+
+  await act(() => replace(fixtures.createdCopyOtherTarget));
+  expect(receiptOpen.element()).toBeDisabled();
+  expect(receiptOpen.element()).toHaveAccessibleDescription("These details are out of date.");
+
+  const undiscovered = fixtures.undiscoveredCreateReceipt;
+  const incompleteReceipt = undiscovered.fileReceipt;
+  if (incompleteReceipt?.kind !== "created") throw new Error("Missing undiscovered Create receipt");
+  await act(() =>
+    replace({
+      ...undiscovered,
+      fileReceipt: {
+        ...incompleteReceipt,
+        discovered: true,
+        pin: { kind: "not-attempted", reason: "not-requested" },
+      },
+    }),
+  );
+  expect(receiptOpen.elements()).toHaveLength(0);
+  expect(
+    screen.getByText("The provider has not reported this skill yet.", { exact: true }).element(),
+  ).toBeVisible();
 });
 
 it.each([
