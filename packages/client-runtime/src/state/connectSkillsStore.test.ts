@@ -95,6 +95,7 @@ const capabilities = {
     pageSize: 100,
   },
 };
+const richCapabilities = { ...capabilities, skillSummaries: true };
 const inspection = (files: ReadonlyArray<LibraryRevisionFile>): LibraryInspectionView => ({
   summary: { ...summary, componentCount: 0, fileCount: files.length, importedAt: null },
   components: [],
@@ -352,8 +353,17 @@ describe("createConnectSkillsWorkflow", () => {
   const mountSkills = Effect.fnUntraced(function* (
     registry: AtomRegistry.AtomRegistry,
     store: ConnectSkillsStore,
-    connectScope?: ConnectRegistryScope,
-    hasCloudPublicConfig = true,
+    {
+      connectScope,
+      hasCloudPublicConfig = true,
+      packageTools = false,
+      visible = true,
+    }: {
+      readonly connectScope?: ConnectRegistryScope;
+      readonly hasCloudPublicConfig?: boolean;
+      readonly packageTools?: boolean;
+      readonly visible?: boolean;
+    } = {},
   ) {
     const adapter = createSkillsShellAdapter({
       registry,
@@ -365,6 +375,7 @@ describe("createConnectSkillsWorkflow", () => {
         isScratch: false,
         requestedTab: "connect",
         ...(connectScope && { connectScope }),
+        ...(packageTools && { packageTools }),
       },
       held: () => Atom.make({ projects: [] }),
       environment: () => Atom.make({ authorization: null, config: null }),
@@ -372,8 +383,43 @@ describe("createConnectSkillsWorkflow", () => {
       connect: () => store,
     });
     yield* Effect.addFinalizer(() => Effect.sync(() => adapter.dispose()));
-    adapter.setVisible(true);
+    if (visible) adapter.setVisible(true);
     return adapter;
+  });
+
+  const wsOrigin = "https://relay.test";
+  const wsAccount = {
+    userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
+    username: "rowan",
+    role: "admin",
+  };
+  const wsLaunchSession = Effect.fnUntraced(function* (
+    registry: AtomRegistry.AtomRegistry,
+    teams: () => Response | Promise<Response> = () => json(200, { teams: [teamA] }),
+  ) {
+    const token = "T".repeat(43);
+    const session = createWsConnectSessionController({
+      registry,
+      fetch: async (input) => {
+        const path = new URL(String(input)).pathname;
+        if (path === WS_CONNECT_TEAM_PATHS.teams) return teams();
+        if (path === WS_CONNECT_AUTH_PATHS.login || path === WS_CONNECT_AUTH_PATHS.session) {
+          return json(200, {
+            account: wsAccount,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            ...(path === WS_CONNECT_AUTH_PATHS.login && { accessToken: token }),
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+      storage: {
+        load: async () => ({ status: "ready", token }),
+        save: async () => "saved",
+        clear: async () => "saved",
+      },
+    });
+    yield* Effect.addFinalizer(() => Effect.promise(() => session.setOrigin(null)));
+    return session;
   });
 
   it.effect.each([teamAScope, "team", "private"] as const)(
@@ -392,7 +438,7 @@ describe("createConnectSkillsWorkflow", () => {
             [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [teamA] }),
           });
           const store = makeSkillsWorkflow();
-          const adapter = yield* mountSkills(registry, store, scope);
+          const adapter = yield* mountSkills(registry, store, { connectScope: scope });
           const snapshot = adapter.getSnapshot;
           expect(snapshot().connectToolsLaunch).toMatchObject({
             kind: "pending",
@@ -413,7 +459,7 @@ describe("createConnectSkillsWorkflow", () => {
 
           probeReply.resolve(
             json(200, {
-              ...capabilities,
+              ...richCapabilities,
               ...(scope !== "private" && { teamLibrary: true }),
               ...(scope === teamAScope && { teamScopes: true }),
             }),
@@ -449,17 +495,30 @@ describe("createConnectSkillsWorkflow", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const teamsRoute = `GET ${WS_CONNECT_TEAM_PATHS.teams}`;
+        const firstStarted = Promise.withResolvers<void>();
         const firstReply = Promise.withResolvers<Response>();
+        const resumedTokenStarted = Promise.withResolvers<void>();
+        const resumedToken = Promise.withResolvers<string>();
+        let holdToken = false;
         let teamsReads = 0;
-        const { registry, makeSkillsWorkflow, signIn, requests } = yield* harness({
+        const { registry, makeSkillsWorkflow, signIn, requests, behavior } = yield* harness({
           ...readyRoutes,
-          "GET /v1/registry": () => json(200, { ...capabilities, teamScopes: true }),
-          [teamsRoute]: () =>
-            ++teamsReads === 1 ? firstReply.promise : json(200, { teams: [teamA] }),
+          "GET /v1/registry": () => json(200, { ...richCapabilities, teamScopes: true }),
+          [teamsRoute]: () => {
+            if (++teamsReads !== 1) return json(200, { teams: [teamA] });
+            firstStarted.resolve();
+            return firstReply.promise;
+          },
         });
+        behavior.readToken = (accountId) => {
+          if (!holdToken) return Promise.resolve(`token-${accountId}`);
+          resumedTokenStarted.resolve();
+          return resumedToken.promise;
+        };
         signIn("account-1");
         const store = makeSkillsWorkflow();
         const adapter = yield* mountSkills(registry, store);
+        yield* Effect.promise(() => firstStarted.promise);
         yield* Effect.promise(() =>
           waitForSpace(
             store,
@@ -483,6 +542,21 @@ describe("createConnectSkillsWorkflow", () => {
           "ready",
         );
 
+        holdToken = true;
+        adapter.setSuspended(false);
+        yield* Effect.promise(() => resumedTokenStarted.promise);
+        const waiting = adapter.getSnapshot();
+        const readsWhileQueued = teamsReads;
+        adapter.setSuspended(true);
+        const cancelled = store.getSnapshot();
+        holdToken = false;
+        resumedToken.resolve("fixture-resumed-token");
+        expect(readsWhileQueued).toBe(1);
+        expect(waiting).toMatchObject({
+          teamsStatus: "loading",
+          connectToolsLaunch: { kind: "pending", scope: teamAScope, reason: "checking" },
+        });
+        expect(cancelled.teamsStatus).toBe("idle");
         adapter.setSuspended(false);
         const ready = yield* Effect.promise(() =>
           waitForSpace(store, ({ teamsStatus }) => teamsStatus === "ready"),
@@ -503,66 +577,325 @@ describe("createConnectSkillsWorkflow", () => {
     ),
   );
 
-  it.effect("opens a WS Connect named launch after the address and saved session arrive", () =>
+  it.effect.each([teamAScope, "team", "private", "account"] as const)(
+    "opens WS Connect tools for %s after the late address and saved session",
+    (requestedScope) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const scope = requestedScope === "account" ? null : requestedScope;
+          const { registry, makeSkillsWorkflow, requests } = yield* harness(
+            {
+              ...readyRoutes,
+              "GET /v1/registry": () =>
+                json(200, {
+                  ...richCapabilities,
+                  ...(scope !== "private" && { teamLibrary: true }),
+                  ...(scope !== "team" && { teamScopes: true }),
+                }),
+            },
+            true,
+          );
+          const addressReply = Promise.withResolvers<{ override: null; runtimeDefault: null }>();
+          const session = yield* wsLaunchSession(registry);
+          const address = createWsConnectAddressController({
+            registry,
+            session,
+            buildDefault: wsOrigin,
+            storage: { load: () => addressReply.promise, save: async () => {} },
+          });
+          const startup = address.load().then(session.refreshSession);
+          const store = makeSkillsWorkflow();
+          const adapter = yield* mountSkills(registry, store, {
+            hasCloudPublicConfig: false,
+            ...(scope === null ? { packageTools: true } : { connectScope: scope }),
+          });
+          expect(adapter.getSnapshot()).toMatchObject({
+            detail: null,
+            connectToolsLaunch:
+              scope === null ? null : { kind: "rejected", reason: "no-public-config" },
+          });
+          expect(requests).toEqual([]);
+
+          addressReply.resolve({ override: null, runtimeDefault: null });
+          yield* Effect.promise(() => startup);
+          expect(registry.get(wsConnectOriginAtom)).toBe(wsOrigin);
+          const available = yield* Effect.promise(() =>
+            waitForSpace(store, ({ spaces }) =>
+              spaces.some(
+                (space) =>
+                  space.ref.scope === (scope ?? "private") &&
+                  (scope === null || scope === "private" ? space.status === "ready" : true),
+              ),
+            ),
+          );
+          const ref = available.spaces.find(({ ref }) => ref.scope === (scope ?? "private"))!.ref;
+          expect(ref.accountId).toBe(wsAccount.userId);
+          if (scope === "private") expect(ref.generation).toBe(2);
+          expect(adapter.getSnapshot()).toMatchObject({
+            connectToolsLaunch: null,
+            detail: {
+              kind: "package",
+              target: { kind: "connect", scope, source: scope === null ? null : ref },
+            },
+          });
+          const target = adapter.getSnapshot().toolsTarget;
+          if (scope !== null) {
+            yield* Effect.promise(() =>
+              waitForSpace(store, ({ spaces }) =>
+                spaces.some((space) => space.ref === ref && space.status === "ready"),
+              ),
+            );
+          }
+          expect(adapter.getSnapshot().toolsTarget).toBe(target);
+        }),
+      ),
+  );
+
+  it.effect.each(["saved session before mount", "manual sign-in after mount"] as const)(
+    "opens WS Connect Personal on its durable generation with %s",
+    (arrival) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const probeStarted = Promise.withResolvers<void>();
+          const probeReply = Promise.withResolvers<Response>();
+          const { registry, makeSkillsWorkflow } = yield* harness(
+            {
+              ...readyRoutes,
+              "GET /v1/registry": () => {
+                probeStarted.resolve();
+                return probeReply.promise;
+              },
+            },
+            true,
+          );
+          const session = yield* wsLaunchSession(registry);
+          yield* Effect.promise(() => session.setOrigin(wsOrigin));
+          if (arrival === "saved session before mount") {
+            yield* Effect.promise(() => session.refreshSession());
+          }
+          const store = makeSkillsWorkflow();
+          const adapter = yield* mountSkills(registry, store, {
+            connectScope: "private",
+            hasCloudPublicConfig: false,
+          });
+          if (arrival === "manual sign-in after mount") {
+            expect(adapter.getSnapshot().connectToolsLaunch).toMatchObject({
+              kind: "pending",
+              scope: "private",
+              reason: "signed-out",
+            });
+            yield* Effect.promise(() =>
+              session.signIn({ username: wsAccount.username, password: "fixture" }),
+            );
+          }
+          yield* Effect.promise(() => probeStarted.promise);
+          const initialSpace = store
+            .getSnapshot()
+            .spaces.find(({ ref }) => ref.scope === "private");
+          expect(initialSpace).toMatchObject({
+            ref: { origin: wsOrigin, generation: 1 },
+            mode: "base",
+            status: "idle",
+          });
+          const beforeProbe = adapter.getSnapshot();
+
+          probeReply.resolve(json(200, richCapabilities));
+          const ready = yield* Effect.promise(() =>
+            waitForSpace(store, ({ spaces }) =>
+              spaces.some(({ ref, status }) => ref.scope === "private" && status === "ready"),
+            ),
+          );
+          const personal = ready.spaces.find(({ ref }) => ref.scope === "private")!;
+          expect(personal).toMatchObject({ ref: { generation: 2 }, mode: "skills" });
+          expect(adapter.getSnapshot()).toMatchObject({
+            connectToolsLaunch: null,
+            detail: { kind: "package", target: { scope: "private", source: personal.ref } },
+          });
+          expect(beforeProbe).toMatchObject({
+            detail: null,
+            connectToolsLaunch: { kind: "pending", scope: "private", reason: "checking" },
+          });
+        }),
+      ),
+  );
+
+  it.effect.each([teamAScope, "private"] as const)(
+    "reports unavailable for a hosted %s launch after the first probe fails",
+    (scope) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { registry, makeSkillsWorkflow, signIn, requests } = yield* harness({
+            "GET /v1/registry": () => "transport",
+          });
+          const store = makeSkillsWorkflow();
+          const adapter = yield* mountSkills(registry, store, { connectScope: scope });
+          signIn("account-1");
+          const failed = yield* Effect.promise(() =>
+            waitForSpace(store, ({ spaces }) =>
+              spaces.some(({ ref, status }) => ref.scope === "private" && status === "error"),
+            ),
+          );
+          expect(failed.account?.origin).toBe("");
+          expect(requests.map(({ route }) => route)).toEqual(["GET /v1/registry"]);
+          expect(adapter.getSnapshot()).toMatchObject({
+            detail: null,
+            emptyReason: "unavailable",
+            connectToolsLaunch: { kind: "pending", scope, reason: "unavailable" },
+          });
+        }),
+      ),
+  );
+
+  it.effect("keeps a named Team checking while directory repair waits for the WS scheduler", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { registry, makeSkillsWorkflow, requests } = yield* harness(
+        const busyTeams: WsConnectMyTeam[] = [1, 2, 3, 4].map((index) => ({
+          ...teamB,
+          id: "44444444-4444-4444-8444-00000000000" + index,
+          name: "Busy Team " + index,
+        }));
+        const blocked = new Map(
+          busyTeams.map(({ id }) => [
+            connectRegistryTeamScope(id),
+            Promise.withResolvers<Response>(),
+          ]),
+        );
+        const refusedScope = connectRegistryTeamScope(busyTeams[0]!.id);
+        const busyRequestsStarted = Promise.withResolvers<void>();
+        let busyRequests = 0;
+        const { registry, makeSkillsWorkflow } = yield* harness(
           {
             ...readyRoutes,
-            "GET /v1/registry": () => json(200, { ...capabilities, teamScopes: true }),
+            "GET /v1/registry": () => json(200, { ...richCapabilities, teamScopes: true }),
+            "GET /v1/registry/packages": (_body, _url, scope) => {
+              const reply = blocked.get(scope as ConnectRegistryScope);
+              if (!reply) return json(200, { packages: [], nextCursor: null });
+              if (++busyRequests === blocked.size) busyRequestsStarted.resolve();
+              return reply.promise;
+            },
           },
           true,
         );
-        const addressReply = Promise.withResolvers<{ override: null; runtimeDefault: null }>();
-        const accountId = "de77443d-b1c9-49a7-80cd-60a18e01c351";
-        const session = createWsConnectSessionController({
-          registry,
-          fetch: async (input) => {
-            switch (new URL(String(input)).pathname) {
-              case WS_CONNECT_AUTH_PATHS.session:
-                return json(200, {
-                  account: { userId: accountId, username: "rowan", role: "member" },
-                  expiresAt: "2099-01-01T00:00:00.000Z",
-                });
-              case WS_CONNECT_TEAM_PATHS.teams:
-                return json(200, { teams: [teamA] });
-              default:
-                return new Response(null, { status: 404 });
-            }
-          },
-          storage: {
-            load: async () => ({ status: "ready", token: "T".repeat(43) }),
-            save: async () => "saved",
-            clear: async () => "saved",
-          },
-        });
-        yield* Effect.addFinalizer(() => Effect.promise(() => session.setOrigin(null)));
-        const address = createWsConnectAddressController({
-          registry,
-          session,
-          buildDefault: "https://relay.test",
-          storage: { load: () => addressReply.promise, save: async () => {} },
-        });
-        const startup = address.load().then(session.refreshSession);
-        const store = makeSkillsWorkflow();
-        const adapter = yield* mountSkills(registry, store, teamAScope, false);
-        expect(adapter.getSnapshot()).toMatchObject({
-          detail: null,
-          connectToolsLaunch: { kind: "rejected", reason: "no-public-config" },
-        });
-        expect(requests).toEqual([]);
-
-        addressReply.resolve({ override: null, runtimeDefault: null });
-        yield* Effect.promise(() => startup);
-        expect(registry.get(wsConnectOriginAtom)).toBe("https://relay.test");
-        const ready = yield* Effect.promise(() =>
-          waitForSpace(store, ({ teamsStatus }) => teamsStatus === "ready"),
+        let directoryReads = 0;
+        const session = yield* wsLaunchSession(registry, () =>
+          json(200, { teams: ++directoryReads === 1 ? busyTeams : [...busyTeams, teamA] }),
         );
-        const ref = ready.spaces.find(({ ref }) => ref.scope === teamAScope)!.ref;
-        expect(ref.accountId).toBe(accountId);
+        yield* Effect.promise(() => session.setOrigin(wsOrigin));
+        yield* Effect.promise(() => session.refreshSession());
+        const store = makeSkillsWorkflow();
+        const observer = store.observeSkillSummaries({
+          visible: true,
+          scopes: ["private", ...blocked.keys()],
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => observer.dispose()));
+        yield* Effect.promise(() => busyRequestsStarted.promise);
+        yield* Effect.promise(() =>
+          waitForSpace(
+            store,
+            ({ spaces, teamsStatus }) =>
+              teamsStatus === "ready" &&
+              spaces.some(({ ref, status }) => ref.scope === "private" && status === "ready"),
+          ),
+        );
+        const adapter = yield* mountSkills(registry, store, {
+          connectScope: teamAScope,
+          hasCloudPublicConfig: false,
+        });
+        blocked.get(refusedScope)!.resolve(json(403, relayFixture.scopedForbidden));
+        yield* Effect.promise(() =>
+          waitForSpace(store, ({ spaces }) =>
+            spaces.some(({ ref, status }) => ref.scope === refusedScope && status === "denied"),
+          ),
+        );
+        const repairing = adapter.getSnapshot();
+        const directoryReadsWhileQueued = directoryReads;
+        for (const reply of blocked.values())
+          reply.resolve(json(200, { packages: [], nextCursor: null }));
+        yield* Effect.promise(() =>
+          waitForSpace(store, ({ spaces }) => spaces.some(({ ref }) => ref.scope === teamAScope)),
+        );
+        expect(repairing).toMatchObject({
+          teamsStatus: "loading",
+          connectToolsLaunch: { kind: "pending", scope: teamAScope, reason: "checking" },
+        });
+        expect(directoryReadsWhileQueued).toBe(1);
         expect(adapter.getSnapshot()).toMatchObject({
           connectToolsLaunch: null,
-          detail: { kind: "package", target: { scope: teamAScope, source: ref } },
+          detail: { kind: "package", target: { scope: teamAScope } },
+        });
+      }),
+    ),
+  );
+
+  it.effect.each(["before the first show", "in a new suspended context"] as const)(
+    "shows an unevaluated named launch as checking %s for a signed-in user",
+    (when) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { registry, makeSkillsWorkflow, signIn } = yield* harness({
+            ...readyRoutes,
+            "GET /v1/registry": () => json(200, { ...richCapabilities, teamScopes: true }),
+            ["GET " + WS_CONNECT_TEAM_PATHS.teams]: () => json(200, { teams: [teamA] }),
+          });
+          signIn("account-1");
+          const store = makeSkillsWorkflow();
+          const observer = store.observeSkillSummaries({ visible: true, scopes: ["private"] });
+          yield* Effect.addFinalizer(() => Effect.sync(() => observer.dispose()));
+          yield* Effect.promise(() =>
+            waitForSpace(
+              store,
+              ({ spaces, teamsStatus }) =>
+                teamsStatus === "ready" && spaces.some(({ ref }) => ref.scope === teamAScope),
+            ),
+          );
+          const firstShow = when === "before the first show";
+          const adapter = yield* mountSkills(
+            registry,
+            store,
+            firstShow ? { connectScope: teamAScope, visible: false } : {},
+          );
+          if (!firstShow) {
+            adapter.setSuspended(true);
+            adapter.setContext({ ...adapter.getSnapshot().context, connectScope: teamAScope });
+          }
+          expect(adapter.getSnapshot()).toMatchObject({
+            detail: null,
+            connectToolsLaunch: { kind: "pending", scope: teamAScope, reason: "checking" },
+          });
+          if (firstShow) adapter.setVisible(true);
+          else adapter.setSuspended(false);
+          expect(adapter.getSnapshot()).toMatchObject({
+            connectToolsLaunch: null,
+            detail: { kind: "package", target: { scope: teamAScope } },
+          });
+        }),
+      ),
+  );
+
+  it.effect("reports unavailable for a WS Connect Team launch after the registry is disabled", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { registry, makeSkillsWorkflow } = yield* harness(
+          {
+            "GET /v1/registry": () =>
+              json(404, { _tag: "ConnectRegistryDisabledError", code: "registry_disabled" }),
+          },
+          true,
+        );
+        const session = yield* wsLaunchSession(registry);
+        yield* Effect.promise(() => session.setOrigin(wsOrigin));
+        yield* Effect.promise(() => session.refreshSession());
+        const store = makeSkillsWorkflow();
+        const adapter = yield* mountSkills(registry, store, { hasCloudPublicConfig: false });
+        yield* Effect.promise(() =>
+          waitForSpace(store, ({ spaces }) =>
+            spaces.some(({ ref, status }) => ref.scope === "private" && status === "unavailable"),
+          ),
+        );
+        adapter.openConnectTools(teamAScope);
+        expect(adapter.getSnapshot()).toMatchObject({
+          detail: null,
+          connectToolsLaunch: { kind: "pending", scope: teamAScope, reason: "unavailable" },
         });
       }),
     ),
