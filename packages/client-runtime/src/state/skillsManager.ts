@@ -212,7 +212,6 @@ const defaultTab = (context: SkillsManagerLaunchContext): SkillsTab =>
         ? "project"
         : "environment");
 const tabs = ["thread", "project", "environment", "library", "connect"] as const;
-const absentRowTools = { enabled: false, reason: "not-applicable" } as const;
 function tabReason(tab: SkillsTab, launch: SkillsResolvedLaunch) {
   if (tab === "thread" && !launch.thread) return "needs-thread";
   if (tab === "project" && !launch.project && !launch.choices.length) return "needs-project";
@@ -325,7 +324,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
   const suspensionViews = new WeakMap<object, object>();
   const suspendedCapability = skillCapability("suspended");
   function suspendCapabilities(value: unknown): unknown {
-    if (typeof value !== "object" || value === null || value === absentRowTools) return value;
+    if (typeof value !== "object" || value === null) return value;
     const cached = suspensionViews.get(value);
     if (cached) return cached;
     const entries = Object.entries(value);
@@ -336,7 +335,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       "reason" in value &&
       (typeof value.reason === "string" || value.reason === null)
     )
-      return suspendedCapability;
+      return value.reason === "not-applicable" ? value : suspendedCapability;
     let unchanged = true;
     const next = entries.map(([key, child]: [string, unknown]) => {
       const projected = suspendCapabilities(child);
@@ -353,8 +352,9 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
     return projected;
   }
   function groupReason() {
-    if (!view.visible) return view.suspended ? "suspended" : "hidden";
-    return view.context.draftProjectId && view.launch.choices.length > 1 ? null : "not-applicable";
+    if (!view.visible && !view.suspended) return "hidden";
+    if (!view.context.draftProjectId || view.launch.choices.length <= 1) return "not-applicable";
+    return view.suspended ? "suspended" : null;
   }
   function onAuthorityChanged() {
     actions.sourceChanged();
@@ -409,8 +409,7 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         const prior = rowViews.get(row);
         const options = row.ref.kind === "inventory" ? rowPin(entry, prior?.pins) : undefined;
         const open = skillCapability(rowCapabilities.open(row.ref));
-        const reason = rowCapabilities.tools(row.ref, parent?.source);
-        const tools = reason === "not-applicable" ? absentRowTools : skillCapability(reason);
+        const tools = skillCapability(rowCapabilities.tools(row.ref, parent?.source));
         const connectActions = reuseProjectedArray(
           row.chips,
           prior?.value.connectActions,
@@ -480,29 +479,33 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
       connectToolsLaunch: frozen
         ? frozen.connectToolsLaunch
         : reuseUnchanged(previous?.connectToolsLaunch, connectToolsLaunch),
-      controls: reuseUnchanged(previous?.controls, {
-        ...controls,
-        createSkill: create,
-        changeContext: skillCapability(),
-        show: skillCapability(view.visible || view.suspended ? "already-visible" : null),
-        hide: skillCapability(view.visible || view.suspended ? null : "hidden"),
-        suspend: surface,
-        refresh: surface,
-        revalidate: surface,
-        search: skillCapability(view.suspended ? "suspended" : null),
-        setTeams: skillCapability(inactive ?? sources.connectReason()),
-        retryTeams: skillCapability(sources.retryTeamsReason()),
-        setLocalPackageFilter: skillCapability(sources.localFilterReason()),
-        backToFirstResults: skillCapability(
-          inactive ?? (sourceState.window ? null : "no-earlier-results"),
-        ),
-        returnToGroup: skillCapability(groupReason()),
-        dismissFileReceipt: skillCapability(fileReceipt ? null : "no-receipt"),
-      }),
+      controls:
+        frozen?.controls ??
+        reuseUnchanged(previous?.controls, {
+          ...controls,
+          createSkill: create,
+          changeContext: skillCapability(),
+          show: skillCapability(view.visible || view.suspended ? "already-visible" : null),
+          hide: skillCapability(view.visible || view.suspended ? null : "hidden"),
+          suspend: surface,
+          refresh: surface,
+          revalidate: surface,
+          search: skillCapability(view.suspended ? "suspended" : null),
+          setTeams: skillCapability(inactive ?? sources.connectReason()),
+          retryTeams: skillCapability(sources.retryTeamsReason()),
+          setLocalPackageFilter: skillCapability(sources.localFilterReason()),
+          backToFirstResults: skillCapability(
+            inactive ?? (sourceState.window ? null : "no-earlier-results"),
+          ),
+          returnToGroup: skillCapability(groupReason()),
+          dismissFileReceipt: skillCapability(fileReceipt ? null : "no-receipt"),
+        }),
       pinEditors: frozen?.pinEditors ?? reuseUnchanged(previous?.pinEditors, pinEditors),
-      pinEdits: reuseUnchanged(previous?.pinEdits, pinEdits),
+      pinEdits: frozen?.pinEdits ?? reuseUnchanged(previous?.pinEdits, pinEdits),
       filePins: frozen?.filePins ?? reuseUnchanged(previous?.filePins, filePins),
-      localSelectionEdits: reuseUnchanged(previous?.localSelectionEdits, localSelectionEdits),
+      localSelectionEdits:
+        frozen?.localSelectionEdits ??
+        reuseUnchanged(previous?.localSelectionEdits, localSelectionEdits),
       tabs: reuseUnchanged(
         previous?.tabs,
         tabs.map((id) => ({
@@ -538,14 +541,16 @@ export function createSkillsShellAdapter(input: ShellInputs): SkillsManagerAdapt
         localPackageFilterEdit: frozen.localPackageFilterEdit,
         teamDirectoryRetry: frozen.teamDirectoryRetry,
       }),
-      teams: reuseUnchanged(
-        previous?.teams,
-        teams.map((team) => ({
-          ...team,
-          tools: skillCapability(actions.spaceToolsReason(team.ref)),
-          publish: publishTo(team.ref),
-        })),
-      ),
+      teams:
+        frozen?.teams ??
+        reuseUnchanged(
+          previous?.teams,
+          teams.map((team) => ({
+            ...team,
+            tools: skillCapability(actions.spaceToolsReason(team.ref)),
+            publish: publishTo(team.ref),
+          })),
+        ),
       rows: rendered,
       emptyReason: frozen
         ? frozen.emptyReason

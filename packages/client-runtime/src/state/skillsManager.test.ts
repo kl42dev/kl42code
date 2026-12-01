@@ -2152,10 +2152,7 @@ describe("Skills suspension", () => {
       h.adapter.setSuspended(true);
       expect(signal.aborted).toBe(order !== "before suspension");
       expect(h.adapter.getSnapshot()).toMatchObject({ suspended: true, visible: false });
-      expect(h.adapter.getSnapshot().detail).toEqual({
-        ...detail,
-        reread: { enabled: false, reason: "suspended" },
-      });
+      expect(h.adapter.getSnapshot().detail).toEqual(detail);
       if (order === "while suspended") {
         old.resolve({ status: "ready", items: [], nextCursor: null });
         await old.promise;
@@ -2170,10 +2167,7 @@ describe("Skills suspension", () => {
       await expect(h.adapter.saveFile("draft", h.adapter.getSnapshot().target.id)).resolves.toEqual(
         { ok: false, error: "denied" },
       );
-      expect(h.adapter.getSnapshot().detail).toEqual({
-        ...detail,
-        reread: { enabled: false, reason: "suspended" },
-      });
+      expect(h.adapter.getSnapshot().detail).toEqual(detail);
       expect(h.names()).toEqual([
         "listSkillInventory",
         "listLibrarySkillSummaries",
@@ -2589,10 +2583,7 @@ describe("Skills suspension", () => {
       await expect(write).resolves.toEqual(result);
       expect(completed).toHaveBeenCalledExactlyOnceWith(result);
       if (!failed) {
-        expect(h.adapter.getSnapshot().detail).toEqual({
-          ...detail,
-          reread: { enabled: false, reason: "suspended" },
-        });
+        expect(h.adapter.getSnapshot().detail).toEqual(detail);
         expect(h.names()).toEqual([
           "listSkillInventory",
           "listLibrarySkillSummaries",
@@ -2706,6 +2697,7 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   save("inventory", adapter);
   adapter.setSuspended(true);
   save("suspendedFile", adapter);
+  expect(fixture.suspendedFile?.controls.rereadFile.reason).toBe("not-applicable");
   adapter.setSuspended(false);
   await h.when(({ permissions }) => permissions.saveFile);
   using missing = setup({
@@ -2897,6 +2889,9 @@ it("matches every frozen shell fixture entry to a real adapter snapshot", async 
   d.open();
   await d.when(({ rows }) => rows.length > 0);
   save("draft", d.adapter);
+  d.adapter.setSuspended(true);
+  save("suspendedNoGroupReturn", d.adapter);
+  expect(fixture.suspendedNoGroupReturn?.controls.returnToGroup.reason).toBe("not-applicable");
   const scratchProject = { ...held.projects[0]!, isScratch: true } as const;
   using s = setup({
     context: { ...context, isScratch: true },

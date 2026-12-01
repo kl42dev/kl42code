@@ -923,135 +923,116 @@
           },
           "reread": {
             "enabled": false,
-            "reason": "suspended"
+            "reason": "not-applicable"
           }
         }
       ],
       [
-        "/controls",
+        "/controls/openLocalTools",
         {
-          "openLocalTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openConnectTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closePackageTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closeDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openInstructions": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openRegisteredCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "writeLock": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "saveFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "deleteFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "rereadFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "loadPackageHistory": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "confirmRelayReview": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "previewSelection": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setPins": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "createSkill": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "changeContext": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "show": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "hide": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "suspend": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "refresh": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "revalidate": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "search": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setLocalPackageFilter": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "backToFirstResults": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "returnToGroup": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "dismissFileReceipt": {
-            "enabled": false,
-            "reason": "suspended"
-          }
+          "enabled": false,
+          "reason": "suspended"
         }
       ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "not-applicable"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
       [
         "/pinEditors/0/open",
         {
@@ -1155,7 +1136,6 @@
           "reason": "suspended"
         }
       ],
-      ["/teams/0/select/reason", "suspended"],
       [
         "/teams/0/tools",
         {
@@ -2961,130 +2941,111 @@
         }
       ],
       [
-        "/controls",
+        "/controls/openLocalTools",
         {
-          "openLocalTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openConnectTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closePackageTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closeDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openInstructions": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openRegisteredCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "writeLock": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "saveFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "deleteFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "rereadFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "loadPackageHistory": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "confirmRelayReview": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "previewSelection": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setPins": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "createSkill": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "changeContext": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "show": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "hide": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "suspend": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "refresh": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "revalidate": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "search": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setLocalPackageFilter": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "backToFirstResults": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "returnToGroup": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "dismissFileReceipt": {
-            "enabled": false,
-            "reason": "suspended"
-          }
+          "enabled": false,
+          "reason": "suspended"
         }
       ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "suspended"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
       [
         "/pinEditors/0/open",
         {
@@ -3234,7 +3195,6 @@
           "reason": null
         }
       ],
-      ["/teams/0/select/reason", "suspended"],
       [
         "/teams/0/tools",
         {
@@ -6850,130 +6810,111 @@
         }
       ],
       [
-        "/controls",
+        "/controls/openLocalTools",
         {
-          "openLocalTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openConnectTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closePackageTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closeDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openInstructions": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openRegisteredCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "writeLock": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "saveFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "deleteFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "rereadFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "loadPackageHistory": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "confirmRelayReview": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "previewSelection": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setPins": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "createSkill": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "changeContext": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "show": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "hide": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "suspend": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "refresh": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "revalidate": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "search": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setLocalPackageFilter": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "backToFirstResults": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "returnToGroup": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "dismissFileReceipt": {
-            "enabled": false,
-            "reason": "suspended"
-          }
+          "enabled": false,
+          "reason": "suspended"
         }
       ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "suspended"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
       [
         "/pinEditors/0/open",
         {
@@ -7139,7 +7080,6 @@
           "reason": "suspended"
         }
       ],
-      ["/teams/0/select/reason", "suspended"],
       [
         "/teams/0/tools",
         {
@@ -8287,130 +8227,111 @@
         }
       ],
       [
-        "/controls",
+        "/controls/openLocalTools",
         {
-          "openLocalTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openConnectTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closePackageTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closeDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openInstructions": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openRegisteredCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "writeLock": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "saveFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "deleteFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "rereadFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "loadPackageHistory": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "confirmRelayReview": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "previewSelection": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setPins": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "createSkill": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "changeContext": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "show": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "hide": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "suspend": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "refresh": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "revalidate": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "search": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setLocalPackageFilter": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "backToFirstResults": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "returnToGroup": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "dismissFileReceipt": {
-            "enabled": false,
-            "reason": "suspended"
-          }
+          "enabled": false,
+          "reason": "suspended"
         }
       ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "suspended"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
       [
         "/pinEditors/0/open",
         {
@@ -9906,6 +9827,302 @@
       ["/permissions/setActivePrompts", false],
       ["/permissions/readThreadInstructions", false]
     ],
+    "suspendedNoGroupReturn": [
+      ["/context/savedThreadId", null],
+      ["/context/draftProjectId", "project"],
+      ["/launch/instanceId"],
+      ["/launch/thread", null],
+      [
+        "/launch/inventoryTarget",
+        {
+          "kind": "project",
+          "projectId": "project"
+        }
+      ],
+      ["/launch/cwd", "/registered"],
+      ["/launch/checkout", "registered"],
+      ["/launch/kind", "project"],
+      ["/tab", "project"],
+      ["/visible", false],
+      ["/suspended", true],
+      [
+        "/controls/openLocalTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "suspended"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
+      [
+        "/pinEditors/0/open",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/pinEditors/1/open",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/pinEditors/2/open",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/pinEdits/add/reason", "suspended"],
+      ["/pinEdits/turnOff/reason", "suspended"],
+      ["/pinEdits/reset/reason", "suspended"],
+      ["/pinEdits/clear/reason", "suspended"],
+      ["/localSelectionEdits/component/reason", "suspended"],
+      ["/localSelectionEdits/whole/reason", "suspended"],
+      ["/localSelectionEdits/remove-component/reason", "suspended"],
+      ["/localSelectionEdits/remove-package/reason", "suspended"],
+      ["/localSelectionEdits/commit/reason", "suspended"],
+      ["/localSelectionEdits/discard/reason", "suspended"],
+      [
+        "/tabs/0",
+        {
+          "id": "thread",
+          "selected": false,
+          "available": false,
+          "select": {
+            "enabled": false,
+            "reason": "suspended"
+          }
+        }
+      ],
+      ["/tabs/1/selected", true],
+      [
+        "/tabs/1/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/tabs/2/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/tabs/3/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/tabs/4/select",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/target/id",
+        "[\"host\",\"project\",{\"kind\":\"project\",\"projectId\":\"project\"},\"project\",\"/registered\",\"registered\",\"/registered\",null,\"project\",null]"
+      ],
+      [
+        "/target/checkout",
+        {
+          "kind": "registered",
+          "path": "/registered"
+        }
+      ],
+      ["/sources/0/continuation/reason", "suspended"],
+      [
+        "/sources/0/retry",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/sources/1/continuation/reason", "suspended"],
+      [
+        "/sources/1/retry",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/sources/2/status", "unavailable"],
+      ["/sources/2/label", "private"],
+      ["/sources/2/continuation/reason", "suspended"],
+      [
+        "/sources/2/retry",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/teamsStatus", "idle"],
+      ["/teams", []],
+      [
+        "/rows/0/ref/target",
+        {
+          "kind": "project",
+          "projectId": "project"
+        }
+      ],
+      [
+        "/rows/0/open",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/rows/0/pin/toggle",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/pinTarget/scope", "project"],
+      [
+        "/permissions",
+        {
+          "listSkillInventory": false,
+          "readSkillInventoryFile": false,
+          "readActivePromptSkill": false,
+          "writeActivePromptSkill": false,
+          "deleteActivePromptSkill": false,
+          "createActivePromptSkill": false,
+          "setActivePrompts": false,
+          "updateSettings": false,
+          "getProjectHarnessPins": false,
+          "setProjectHarnessPins": false,
+          "readThreadInstructions": false,
+          "listLibrarySkillSummaries": false,
+          "list": false,
+          "readRevision": false,
+          "inspect": false,
+          "import": false,
+          "getSelection": false,
+          "previewSelection": false,
+          "commitSelection": false,
+          "previewExport": false,
+          "exportRevision": false,
+          "importRevision": false,
+          "previewTransfer": false,
+          "transfer": false,
+          "inspectSource": false,
+          "importSource": false,
+          "inspectCheckout": false,
+          "writeCheckoutLock": false,
+          "saveFile": false,
+          "deleteFile": false,
+          "writeLock": false,
+          "confirmPull": false,
+          "confirmPublish": false
+        }
+      ]
+    ],
     "scratch": [
       ["/context/isScratch", true],
       ["/launch/project", null],
@@ -10232,130 +10449,112 @@
       ["/visible", false],
       ["/suspended", true],
       [
-        "/controls",
+        "/controls/openLocalTools",
         {
-          "openLocalTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openConnectTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closePackageTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closeDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openInstructions": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openRegisteredCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "writeLock": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "saveFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "deleteFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "rereadFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "loadPackageHistory": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "confirmRelayReview": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "previewSelection": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setPins": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "createSkill": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "changeContext": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "show": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "hide": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "suspend": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "refresh": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "revalidate": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "search": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setLocalPackageFilter": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "backToFirstResults": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "returnToGroup": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "dismissFileReceipt": {
-            "enabled": false,
-            "reason": "suspended"
-          }
+          "enabled": false,
+          "reason": "suspended"
         }
       ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/openRegisteredCheckout/reason", "suspended"],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "suspended"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
       [
         "/pinEditors/0/open",
         {
@@ -12449,130 +12648,111 @@
       ["/visible", false],
       ["/suspended", true],
       [
-        "/controls",
+        "/controls/openLocalTools",
         {
-          "openLocalTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openConnectTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closePackageTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closeDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openInstructions": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openRegisteredCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "writeLock": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "saveFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "deleteFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "rereadFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "loadPackageHistory": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "confirmRelayReview": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "previewSelection": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setPins": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "createSkill": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "changeContext": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "show": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "hide": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "suspend": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "refresh": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "revalidate": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "search": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setLocalPackageFilter": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "backToFirstResults": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "returnToGroup": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "dismissFileReceipt": {
-            "enabled": false,
-            "reason": "suspended"
-          }
+          "enabled": false,
+          "reason": "suspended"
         }
       ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "suspended"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
       [
         "/pinEditors/0/open",
         {
@@ -12692,7 +12872,7 @@
             "selected": true,
             "select": {
               "enabled": false,
-              "reason": "suspended"
+              "reason": "not-applicable"
             },
             "tools": {
               "enabled": false,
@@ -13424,130 +13604,111 @@
       ["/visible", false],
       ["/suspended", true],
       [
-        "/controls",
+        "/controls/openLocalTools",
         {
-          "openLocalTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openConnectTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closePackageTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closeDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openInstructions": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openRegisteredCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "writeLock": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "saveFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "deleteFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "rereadFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "loadPackageHistory": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "confirmRelayReview": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "previewSelection": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setPins": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "createSkill": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "changeContext": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "show": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "hide": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "suspend": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "refresh": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "revalidate": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "search": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setLocalPackageFilter": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "backToFirstResults": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "returnToGroup": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "dismissFileReceipt": {
-            "enabled": false,
-            "reason": "suspended"
-          }
+          "enabled": false,
+          "reason": "suspended"
         }
       ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "suspended"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
       [
         "/pinEditors",
         [
@@ -18083,130 +18244,111 @@
         }
       ],
       [
-        "/controls",
+        "/controls/openLocalTools",
         {
-          "openLocalTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openConnectTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closePackageTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closeDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openInstructions": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openRegisteredCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "writeLock": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "saveFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "deleteFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "rereadFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "loadPackageHistory": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "confirmRelayReview": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "previewSelection": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setPins": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "createSkill": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "changeContext": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "show": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "hide": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "suspend": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "refresh": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "revalidate": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "search": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setLocalPackageFilter": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "backToFirstResults": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "returnToGroup": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "dismissFileReceipt": {
-            "enabled": false,
-            "reason": "suspended"
-          }
+          "enabled": false,
+          "reason": "suspended"
         }
       ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "suspended"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
       [
         "/pinEditors/0/open",
         {
@@ -18334,7 +18476,7 @@
             "selected": true,
             "select": {
               "enabled": false,
-              "reason": "suspended"
+              "reason": "not-applicable"
             },
             "tools": {
               "enabled": false,
@@ -18573,11 +18715,11 @@
             },
             "turnOff": {
               "enabled": false,
-              "reason": "suspended"
+              "reason": "not-applicable"
             },
             "reset": {
               "enabled": false,
-              "reason": "suspended"
+              "reason": "not-applicable"
             },
             "clear": {
               "enabled": false,
@@ -18587,130 +18729,111 @@
         }
       ],
       [
-        "/controls",
+        "/controls/openLocalTools",
         {
-          "openLocalTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openConnectTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closePackageTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closeDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openInstructions": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openRegisteredCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "writeLock": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "saveFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "deleteFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "rereadFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "loadPackageHistory": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "confirmRelayReview": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "previewSelection": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setPins": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "createSkill": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "changeContext": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "show": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "hide": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "suspend": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "refresh": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "revalidate": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "search": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setLocalPackageFilter": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "backToFirstResults": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "returnToGroup": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "dismissFileReceipt": {
-            "enabled": false,
-            "reason": "suspended"
-          }
+          "enabled": false,
+          "reason": "suspended"
         }
       ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "suspended"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
       [
         "/pinEditors/0/open",
         {
@@ -18733,8 +18856,8 @@
         }
       ],
       ["/pinEdits/add/reason", "suspended"],
-      ["/pinEdits/turnOff/reason", "suspended"],
-      ["/pinEdits/reset/reason", "suspended"],
+      ["/pinEdits/turnOff/reason", "not-applicable"],
+      ["/pinEdits/reset/reason", "not-applicable"],
       ["/pinEdits/clear/reason", "suspended"],
       ["/localSelectionEdits/component/reason", "suspended"],
       ["/localSelectionEdits/whole/reason", "suspended"],
@@ -20170,130 +20293,111 @@
       ["/visible", false],
       ["/suspended", true],
       [
-        "/controls",
+        "/controls/openLocalTools",
         {
-          "openLocalTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openConnectTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closePackageTools": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "closeDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openInstructions": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "openRegisteredCheckout": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "writeLock": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "saveFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "deleteFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "rereadFile": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "loadPackageHistory": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryDetail": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "confirmRelayReview": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "previewSelection": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setPins": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "createSkill": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "changeContext": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "show": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "hide": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "suspend": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "refresh": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "revalidate": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "search": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "retryTeams": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "setLocalPackageFilter": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "backToFirstResults": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "returnToGroup": {
-            "enabled": false,
-            "reason": "suspended"
-          },
-          "dismissFileReceipt": {
-            "enabled": false,
-            "reason": "suspended"
-          }
+          "enabled": false,
+          "reason": "suspended"
         }
       ],
+      [
+        "/controls/openConnectTools",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/closePackageTools/reason", "suspended"],
+      ["/controls/closeDetail/reason", "suspended"],
+      [
+        "/controls/openInstructions",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/openCheckout",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/writeLock/reason", "suspended"],
+      ["/controls/saveFile/reason", "suspended"],
+      ["/controls/deleteFile/reason", "suspended"],
+      ["/controls/rereadFile/reason", "suspended"],
+      ["/controls/loadPackageHistory/reason", "suspended"],
+      ["/controls/retryDetail/reason", "suspended"],
+      ["/controls/confirmRelayReview/reason", "suspended"],
+      ["/controls/previewSelection/reason", "suspended"],
+      ["/controls/setPins/reason", "suspended"],
+      ["/controls/createSkill/reason", "suspended"],
+      [
+        "/controls/changeContext",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/show/reason", "suspended"],
+      [
+        "/controls/hide",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/suspend",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/refresh",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/revalidate",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/search",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/retryTeams",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      [
+        "/controls/setLocalPackageFilter",
+        {
+          "enabled": false,
+          "reason": "suspended"
+        }
+      ],
+      ["/controls/backToFirstResults/reason", "suspended"],
+      ["/controls/dismissFileReceipt/reason", "suspended"],
       [
         "/pinEditors/0/open",
         {

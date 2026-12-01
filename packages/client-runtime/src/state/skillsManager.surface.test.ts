@@ -1013,21 +1013,22 @@ describe("Skills published surface", () => {
         open: { enabled: false, reason: "suspended" },
       })),
     );
-    const collect = (value: unknown): unknown[] => {
+    const collect = (
+      value: unknown,
+      path = "",
+    ): (readonly [string, { readonly reason: unknown }])[] => {
       if (!value || typeof value !== "object") return [];
-      if ("enabled" in value && "reason" in value) return [value];
-      return Object.values(value).flatMap(collect);
+      if ("enabled" in value && "reason" in value) return [[path, value]];
+      return Object.entries(value).flatMap(([key, child]) => collect(child, path + "/" + key));
     };
-    const activeControls = collect({
-      ...snap,
-      rows: snap.rows.map(({ tools, ...row }) =>
-        tools.reason === "not-applicable" ? row : { ...row, tools },
-      ),
-    });
-    expect(activeControls).not.toHaveLength(0);
-    expect(activeControls).toEqual(
-      activeControls.map(() => ({ enabled: false, reason: "suspended" })),
-    );
+    const before = new Map(collect(visible));
+    const suspended = collect(snap);
+    expect(suspended).not.toHaveLength(0);
+    for (const [path, capability] of suspended)
+      expect(capability, path).toEqual({
+        enabled: false,
+        reason: before.get(path)?.reason === "not-applicable" ? "not-applicable" : "suspended",
+      });
     h.counts.length = 0;
     await expect(h.adapter.togglePin(snap.rows[0]!.ref)).resolves.toEqual({
       ok: false,
@@ -1047,6 +1048,37 @@ describe("Skills published surface", () => {
     ).resolves.toEqual({ ok: false, error: "denied" });
     h.adapter.retry("inventory");
     expect(h.counts).toEqual([]);
+  });
+
+  it("keeps not-applicable control placements through suspension", async () => {
+    using h = setup({
+      connect: {
+        account,
+        spaces: [makeSpace("private")],
+        teamsStatus: "ready",
+        evictionGeneration: 0,
+      },
+      replies: { readSkillInventoryFile: fake(inventory.found) },
+    });
+    h.adapter.setVisible(true);
+    const row = (await h.when(({ rows }) => rows.length > 0)).rows[0]!;
+    h.adapter.openDetail(row.ref);
+    await h.when(({ detail }) => detail?.kind === "inventory");
+    const absent = { enabled: false, reason: "not-applicable" };
+    const expectAbsent = () =>
+      expect(h.adapter.getSnapshot()).toMatchObject({
+        controls: { returnToGroup: absent, rereadFile: absent, openRegisteredCheckout: absent },
+        detail: { kind: "inventory", reread: absent },
+        teams: [{ select: absent }],
+      });
+    expectAbsent();
+    h.adapter.setSuspended(true);
+    expectAbsent();
+    expect(h.adapter.getSnapshot().controls.saveFile).toEqual({
+      enabled: false,
+      reason: "suspended",
+    });
+    expect(h.adapter.getSnapshot().rows[0]?.open).toEqual({ enabled: false, reason: "suspended" });
   });
 
   it("drops a seeded tools request when bootstrap settles without authorization or a catalog", () => {
