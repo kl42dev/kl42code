@@ -29,10 +29,10 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { scratchFolderRoot } from "../project/scratchFolderRoot.ts";
-import * as Inventory from "../provider/SkillInventory.ts";
 import { isWithinExactRoot, nativeRealPath } from "../workspace/resolvedPaths.ts";
 import {
   makeResolveSkillCheckoutEvidence,
+  type ResolvedSkillCheckout,
   SKILL_CHECKOUT_MAX_PARENT_STEPS,
   resolvePathBounded,
   resolveSkillPathAncestry,
@@ -40,7 +40,7 @@ import {
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
 import { makeReadSkillGitIndex } from "./skillGitIndex.ts";
 
-class SkillMutationTargetError extends Schema.TaggedError<
+export class SkillMutationTargetError extends Schema.TaggedError<
   SkillMutationTargetError,
   { readonly brand: unique symbol }
 >()("SkillMutationTargetError", {
@@ -69,20 +69,33 @@ class SkillMutationTargetError extends Schema.TaggedError<
   }
 }
 
-type SourceRef = Parameters<typeof Inventory.readSkillMutationBinding>[1];
-type Binding = Effect.Success<ReturnType<typeof Inventory.readSkillMutationBinding>>;
-type Failure =
-  | SkillMutationTargetError
-  | Effect.Error<ReturnType<typeof Inventory.readSkillMutationBinding>>;
-type Session = {
+export type SkillMutationSession = {
   readonly sessionId: AuthSessionId;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly authority: "ordinary" | "peer-link" | TeamHostProfile;
 };
-type Destination =
+export type SkillMutationDestination =
   | { readonly kind: "environment" }
   | { readonly kind: "registered"; readonly projectId: ProjectId }
   | { readonly kind: "checkout"; readonly projectId: ProjectId; readonly threadId: ThreadId };
+type StatIdentity = { readonly dev: bigint; readonly ino: bigint | undefined };
+export type SkillMutationSourceBinding = {
+  readonly lexicalPath: string;
+  readonly ancestry: string;
+  readonly canonicalPath: string;
+  readonly stat: StatIdentity;
+  readonly logicalTargetKey: string;
+  readonly verifiedCheckout: {
+    readonly resolved: { readonly kind: ResolvedSkillCheckout["kind"] };
+    readonly cwd: string;
+    readonly identity: StatIdentity;
+    readonly registration?: {
+      readonly projectId: ProjectId;
+      readonly path: string;
+      readonly stat: StatIdentity;
+    };
+  } | null;
+};
 
 type Identity = { readonly dev: bigint; readonly ino: bigint };
 type Directory = { readonly path: string; readonly identity: Identity };
@@ -126,24 +139,25 @@ export type ProvedSetupParents = {
 export class SkillMutationTarget extends Context.Service<
   SkillMutationTarget,
   {
-    readonly proveSource: (
-      session: Session,
-      ref: SourceRef,
-      checkoutIntent: Destination,
-    ) => Effect.Effect<ProvedTarget, Failure>;
     readonly proveDestination: (
-      session: Session,
-      destination: Destination,
+      session: SkillMutationSession,
+      destination: SkillMutationDestination,
       leaf: string,
       options?: { readonly observeLink: true },
-    ) => Effect.Effect<ProvedTarget, Failure>;
+    ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
     readonly proveSetupParents: (
-      session: Session,
-      destination: Destination,
-    ) => Effect.Effect<ProvedSetupParents, Failure>;
+      session: SkillMutationSession,
+      destination: SkillMutationDestination,
+    ) => Effect.Effect<ProvedSetupParents, SkillMutationTargetError>;
+    /** Lower source proof invoked by SkillMutationSource with a binding read from SkillInventory. */
+    readonly proveSourceBinding: (
+      session: SkillMutationSession,
+      binding: SkillMutationSourceBinding,
+      checkoutIntent: SkillMutationDestination,
+    ) => Effect.Effect<ProvedTarget, SkillMutationTargetError>;
     readonly sameTarget: (
       preview: ProvedTarget,
-      current: ProvedTarget | Result.Result<ProvedTarget, Failure>,
+      current: ProvedTarget | Result.Result<ProvedTarget, unknown>,
     ) => Result.Result<void, SkillMutationTargetError>;
   }
 >()("t3/skills/SkillMutationTarget") {}
@@ -174,8 +188,7 @@ const digest = (value: unknown) =>
       ),
     )
     .digest("hex");
-const sameIdentity = (a: Identity, b: { readonly dev: bigint; readonly ino: bigint | undefined }) =>
-  a.dev === b.dev && a.ino === b.ino;
+const sameIdentity = (a: Identity, b: StatIdentity) => a.dev === b.dev && a.ino === b.ino;
 
 const sameTarget: SkillMutationTarget["Service"]["sameTarget"] = (preview, current) => {
   const proved = "_tag" in current ? (Result.isSuccess(current) ? current.success : null) : current;
@@ -185,7 +198,7 @@ const sameTarget: SkillMutationTarget["Service"]["sameTarget"] = (preview, curre
     : Result.fail(refuse("changed"));
 };
 
-const requireAuthority = (session: Session) => {
+export const requireSkillMutationAuthority = (session: SkillMutationSession) => {
   if (session.authority === "viewer" || session.authority === "trusted-operator")
     return Effect.fail(refuse("team-host"));
   if (session.authority !== "ordinary") return Effect.fail(refuse("route-forbidden"));
@@ -197,7 +210,7 @@ const requireAuthority = (session: Session) => {
   return Effect.void;
 };
 
-const snapshotKey = (intent: Destination) => {
+const snapshotKey = (intent: SkillMutationDestination) => {
   switch (intent.kind) {
     case "environment":
       return "environment";
@@ -216,7 +229,6 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectStore.ProjectStoreV2;
   const threads = yield* ProjectionStore.ProjectionStoreV2;
   const readIndex = yield* makeReadSkillGitIndex;
-  const inventory = yield* Inventory.SkillInventory;
   const resolveCheckout = yield* makeResolveSkillCheckoutEvidence("mutation");
   const bounded = (p: string) =>
     resolvePathBounded(p).pipe(
@@ -258,8 +270,8 @@ const make = Effect.gen(function* () {
   });
 
   const registeredOrCheckout = Effect.fn("SkillMutationTarget.checkout")(function* (
-    intent: Exclude<Destination, { kind: "environment" }>,
-    binding?: Binding,
+    intent: Exclude<SkillMutationDestination, { kind: "environment" }>,
+    binding?: SkillMutationSourceBinding,
   ) {
     let namedCheckout: string | null = null;
     if (intent.kind === "checkout") {
@@ -372,8 +384,8 @@ const make = Effect.gen(function* () {
   });
 
   const locateOwner = Effect.fn("SkillMutationTarget.locateOwner")(function* (
-    intent: Destination,
-    binding?: Binding,
+    intent: SkillMutationDestination,
+    binding?: SkillMutationSourceBinding,
   ) {
     if (intent.kind !== "environment") return yield* registeredOrCheckout(intent, binding);
     return {
@@ -522,8 +534,8 @@ const make = Effect.gen(function* () {
   });
 
   const seal = (
-    session: Session,
-    intent: Destination,
+    session: SkillMutationSession,
+    intent: SkillMutationDestination,
     owner: Effect.Success<ReturnType<typeof locateOwner>>,
     rootKind: RootKind,
     observed: Effect.Success<ReturnType<typeof proveEntry>>,
@@ -584,13 +596,10 @@ const make = Effect.gen(function* () {
       return yield* refuse("alternate-parent");
   });
 
-  const proveSource: SkillMutationTarget["Service"]["proveSource"] = Effect.fn(
-    "SkillMutationTarget.proveSource",
-  )(function* (session, ref, intent) {
-    yield* requireAuthority(session);
-    const binding = yield* Inventory.readSkillMutationBinding(session, ref).pipe(
-      Effect.provideService(Inventory.SkillInventory, inventory),
-    );
+  const proveSourceBinding: SkillMutationTarget["Service"]["proveSourceBinding"] = Effect.fn(
+    "SkillMutationTarget.proveSourceBinding",
+  )(function* (session, binding, intent) {
+    yield* requireSkillMutationAuthority(session);
     if (intent.kind !== "environment" && binding.logicalTargetKey !== snapshotKey(intent))
       return yield* refuse("wrong-checkout");
     const owner = yield* locateOwner(intent, binding);
@@ -655,7 +664,7 @@ const make = Effect.gen(function* () {
   const proveDestination: SkillMutationTarget["Service"]["proveDestination"] = Effect.fn(
     "SkillMutationTarget.proveDestination",
   )(function* (session, destination, leaf, options) {
-    yield* requireAuthority(session);
+    yield* requireSkillMutationAuthority(session);
     if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
     const owner = yield* locateOwner(destination);
     yield* rejectPersonalOverlap(owner, NEUTRAL);
@@ -666,7 +675,7 @@ const make = Effect.gen(function* () {
   const proveSetupParents: SkillMutationTarget["Service"]["proveSetupParents"] = Effect.fn(
     "SkillMutationTarget.proveSetupParents",
   )(function* (session, destination) {
-    yield* requireAuthority(session);
+    yield* requireSkillMutationAuthority(session);
     const owner = yield* locateOwner(destination);
     yield* rejectPersonalOverlap(owner, NEUTRAL);
     const { root, scope, projectId, checkoutKey } = owner;
@@ -679,7 +688,12 @@ const make = Effect.gen(function* () {
       ),
     };
   });
-  return SkillMutationTarget.of({ proveSource, proveDestination, proveSetupParents, sameTarget });
+  return SkillMutationTarget.of({
+    proveDestination,
+    proveSetupParents,
+    proveSourceBinding,
+    sameTarget,
+  });
 });
 
 /** @public Consumed by S2-C when the operation handlers land. */

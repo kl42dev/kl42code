@@ -1,7 +1,11 @@
 import { noExactWork } from "./orchestration-v2/testkit/ProviderSessionManagerFixtures.ts";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthFilesystemReadScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
   DEFAULT_SERVER_SETTINGS,
   ProjectId,
   ProviderInstanceId,
@@ -11,6 +15,8 @@ import {
   type ServerLifecycleStreamEvent,
   ThreadTaskRequestId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { HttpServer } from "effect/http";
@@ -51,7 +57,17 @@ import { ServerActivation } from "./serverActivation.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import { runMigrations } from "./persistence/Migrations.ts";
+import * as ActivePrompts from "./provider/ActivePrompts.ts";
+import * as SkillInventory from "./provider/SkillInventory.ts";
+import { layerLowerSkills, layerUpperSkills } from "./server.ts";
+import * as GitSkillExcludes from "./skills/GitSkillExcludes.ts";
+import * as SkillMutationSource from "./skills/SkillMutationSource.ts";
+import * as SkillMutationTarget from "./skills/SkillMutationTarget.ts";
+import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
+import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
+import * as VcsProcess from "./vcs/VcsProcess.ts";
 
 it.effect.each([
   "disabled-codex",
@@ -449,4 +465,85 @@ it.effect("keeps composer Stop disabled by default and drains admitted work afte
     releaseReceiver();
     yield* Fiber.join(drain);
   }),
+);
+
+it.effect(
+  "builds the lower Skills layer without the upper graph and shares one inventory with source proofs",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-skills-layer-" }),
+      );
+      const home = path.join(root, "home");
+      const baseDir = path.join(root, "t3");
+      const skillDir = path.join(home, ".agents", "skills", "example");
+      yield* fs.makeDirectory(skillDir, { recursive: true });
+      yield* fs.writeFileString(path.join(skillDir, "SKILL.md"), "---\nname: example\n---\nSkill");
+
+      const session = {
+        sessionId: AuthSessionId.make("session-startup"),
+        scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope],
+        authority: "ordinary",
+      } as const;
+      const workerEvents: Array<SkillMutationWorker.SkillMutationWorkerEvent> = [];
+      const sql = Layer.effectDiscard(runMigrations()).pipe(
+        Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
+      );
+      // Only SQL, VCS process, filesystem, config, host process and path — no inventory,
+      // ActivePrompts, GitManager, TaskFolders, ProjectService, orchestration, or environment.
+      const lowerDeps = Layer.mergeAll(
+        sql,
+        ServerConfig.layerTest(root, baseDir),
+        Layer.succeed(HostProcess.HomeDirectory, home),
+        Layer.succeed(HostProcess.Environment, { HOME: home }),
+        Layer.succeed(SkillMutationWorker.SkillMutationWorkerConfig, {
+          onEvent: (event) => workerEvents.push(event),
+        }),
+        Layer.mock(VcsProcess.VcsProcess)({}),
+      );
+      const lower = layerLowerSkills.pipe(Layer.provideMerge(lowerDeps));
+
+      yield* Effect.gen(function* () {
+        const journal = yield* SkillOperationJournal.SkillOperationJournal;
+        const worker = yield* SkillMutationWorker.SkillMutationWorker;
+        const target = yield* SkillMutationTarget.SkillMutationTarget;
+        const excludes = yield* GitSkillExcludes.GitSkillExcludes;
+        assert.isDefined(worker);
+        assert.isDefined(excludes);
+        assert.deepStrictEqual(yield* journal.listHistory({ includePaths: false }), []);
+        const proved = yield* target.proveDestination(session, { kind: "environment" }, "fresh");
+        assert.strictEqual(proved.entry.kind, "absent");
+        assert.lengthOf(workerEvents, 0);
+      }).pipe(Effect.provide(lower));
+
+      const upperDeps = Layer.mergeAll(
+        lower,
+        ProjectStore.layer.pipe(Layer.provide(lowerDeps)),
+        ActivePrompts.layerEmpty,
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("skills-layer-env")),
+        }),
+      );
+      const upper = layerUpperSkills.pipe(Layer.provideMerge(upperDeps));
+
+      yield* Effect.gen(function* () {
+        const inventory = yield* SkillInventory.SkillInventory;
+        const source = yield* SkillMutationSource.SkillMutationSource;
+        const page = yield* inventory.listInventory(
+          { target: { kind: "environment" }, refresh: true },
+          session,
+        );
+        const row = page.rows.find((candidate) => candidate.name === "example");
+        assert.isDefined(row);
+        const proved = yield* source.proveSource(
+          session,
+          { snapshotId: page.snapshotId, copyId: row.copyId, aliasId: row.aliases[0]!.aliasId },
+          { kind: "environment" },
+        );
+        assert.strictEqual(proved.leaf, "example");
+        assert.strictEqual(proved.entry.kind, "present");
+      }).pipe(Effect.provide(upper));
+    }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
 );
