@@ -27,18 +27,35 @@ import {
   migrateThrough,
 } from "./testDatabase.ts";
 
-it.effect.each([false, true])(
-  "builds the PostgreSQL client with explicit TLS files: %s",
-  (withFiles) =>
+it.effect.each([
+  { mode: "verify-full", files: "explicit", tls: true, chainOnly: false },
+  { mode: "verify-ca", files: "explicit", tls: true, chainOnly: true },
+  { mode: "verify-full", files: "system", tls: true, chainOnly: false },
+  { mode: "verify-ca", files: "system", tls: true, chainOnly: true },
+  { mode: "prefer", files: "explicit", tls: true, chainOnly: false },
+  { mode: "allow", files: "explicit", tls: true, chainOnly: false },
+  { mode: "disable", files: "explicit", tls: false, chainOnly: false },
+  { mode: "verify-full", files: "none", tls: false, chainOnly: false },
+  { mode: "verify-ca", files: "none", tls: false, chainOnly: false },
+  { mode: "prefer", files: "none", tls: false, chainOnly: false },
+] as const)(
+  "builds client options lazily with sslmode=$mode and $files TLS files",
+  ({ mode, files, tls, chainOnly }) =>
     Effect.gen(function* () {
       const filesystem = yield* FileSystem.FileSystem;
       const directory = yield* filesystem.makeTempDirectoryScoped();
-      const url = new URL("postgresql://fixture@127.0.0.1/fixture?sslmode=verify-full");
-      const files = { sslrootcert: "ca-fixture", sslcert: "cert-fixture", sslkey: "key-fixture" };
-      if (withFiles) {
-        for (const [option, contents] of Object.entries(files)) {
+      const url = new URL("postgresql://fixture@127.0.0.1:1/fixture");
+      url.searchParams.set("sslmode", mode);
+      const contents = {
+        sslrootcert: "ca-fixture",
+        sslcert: "cert-fixture",
+        sslkey: "key-fixture",
+      };
+      if (files === "system") url.searchParams.set("sslrootcert", "system");
+      if (files === "explicit") {
+        for (const [option, value] of Object.entries(contents)) {
           const path = NodePath.join(directory, option);
-          yield* filesystem.writeFileString(path, contents);
+          yield* filesystem.writeFileString(path, value);
           url.searchParams.set(option, path);
         }
       }
@@ -46,13 +63,21 @@ it.effect.each([false, true])(
         Effect.provide(Database.layer(Redacted.make(url.href))),
       );
       const options = $client.config.ssl;
-      if (withFiles) {
-        expect(typeof options).toBe("object");
-        expect(typeof options === "object" && String(options.ca) === files.sslrootcert).toBe(true);
-        expect(typeof options === "object" && String(options.cert) === files.sslcert).toBe(true);
-        expect(typeof options === "object" && String(options.key) === files.sslkey).toBe(true);
-      } else {
+      if (!tls) {
         expect(options).toBeUndefined();
+        return;
+      }
+      expect(typeof options).toBe("object");
+      if (typeof options !== "object") return;
+      expect(options.ca === (files === "system" ? undefined : contents.sslrootcert)).toBe(true);
+      expect(options.cert === (files === "system" ? undefined : contents.sslcert)).toBe(true);
+      expect(options.key === (files === "system" ? undefined : contents.sslkey)).toBe(true);
+      expect(options.rejectUnauthorized).not.toBe(false);
+      if (chainOnly) {
+        expect(options.checkServerIdentity?.("fixture", {} as never)).toBeUndefined();
+        expect(options.checkServerIdentity).toBeTypeOf("function");
+      } else {
+        expect(options.checkServerIdentity).toBeUndefined();
       }
     }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)),
 );

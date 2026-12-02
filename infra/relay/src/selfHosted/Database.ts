@@ -1,6 +1,5 @@
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as PgClient from "@effect/sql-pg/PgClient";
-import * as PgConnection from "@effect/sql-pg/PgConnection";
 import * as PgDrizzle from "drizzle-orm/effect-postgres";
 import { migrate as drizzleMigrate } from "drizzle-orm/effect-postgres/migrator";
 import { readMigrationFiles, type MigrationMeta } from "drizzle-orm/migrator";
@@ -287,29 +286,27 @@ const makePostgresClient = Effect.fn("wsConnect.database.makePostgresClient")(fu
       idle_in_transaction_session_timeout: "30s",
     },
   } satisfies PgClient.PgPoolConfig;
-  if (sslmode === "disable") return yield* PgClient.make(configuration);
-
-  const ca = yield* readTlsFile(options, "sslrootcert");
-  const cert = yield* readTlsFile(options, "sslcert");
-  const key = yield* readTlsFile(options, "sslkey");
-  if (ca === undefined && cert === undefined && key === undefined) {
+  if (
+    sslmode === "disable" ||
+    !["sslrootcert", "sslcert", "sslkey"].some((option) => options.has(option))
+  ) {
     return yield* PgClient.make(configuration);
   }
-  const ssl = { ca, cert, key };
-  if (sslmode === "prefer" || sslmode === "allow") {
-    // The driver only offers its plaintext fallback for URL modes without explicit TLS options.
-    const negotiated = yield* Effect.scoped(PgConnection.make({ ...configuration, ssl })).pipe(
-      Effect.as(true),
-      Effect.catchIf(
-        (error) =>
-          error.reason._tag === "ConnectionError" &&
-          error.reason.message === "PgConnection: Server refused TLS",
-        () => Effect.succeed(false),
-      ),
-    );
-    if (!negotiated) return yield* PgClient.make({ ...configuration, ssl: false });
-  }
-  return yield* PgClient.make({ ...configuration, ssl });
+  const ca =
+    options.get("sslrootcert") === "system"
+      ? undefined
+      : yield* readTlsFile(options, "sslrootcert");
+  const cert = yield* readTlsFile(options, "sslcert");
+  const key = yield* readTlsFile(options, "sslkey");
+  return yield* PgClient.make({
+    ...configuration,
+    ssl: {
+      ca,
+      cert,
+      key,
+      ...(sslmode === "verify-ca" ? { checkServerIdentity: () => undefined } : {}),
+    },
+  });
 });
 
 export interface QuarantineProof extends DatabaseTarget {
