@@ -815,7 +815,8 @@ it.effect.each(["on a branch", "detached", "unborn"] as const)(
         };
         const warm = { commonDir: 0, worktreeRoot: 0, branch: 0 };
         const branchRead = { ...warm, branch: 1 };
-        const cwd = yield* makeTmpDir();
+        const fs = yield* FileSystem.FileSystem;
+        const cwd = yield* fs.realPath(yield* makeTmpDir());
         if (state === "unborn") {
           yield* git(cwd, ["init", "-b", "main"]);
         } else {
@@ -918,7 +919,8 @@ it.effect("resolves a branch's base once while its refs and branch config are un
       const driver = yield* makeGitVcsDriverCore().pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       );
-      const cwd = yield* makeTmpDir();
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.realPath(yield* makeTmpDir());
       yield* initRepoWithCommit(cwd);
       yield* git(cwd, ["checkout", "-b", "feature/x"]);
       yield* writeTextFile(cwd, "feature.txt", "feature\n");
@@ -975,14 +977,6 @@ it.effect("resolves a branch's base once while its refs and branch config are un
       NodeFS.utimesSync(`${cwd}/.git/refs/heads`, 1_893_456_000, 1_893_456_000);
       yield* driver.statusDetailsLocal(cwd);
       assert.equal(lookups(), 0);
-
-      // A subdirectory of the same worktree shares the worktree's cached base resolution.
-      const subdir = `${cwd}/nested`;
-      yield* (yield* FileSystem.FileSystem).makeDirectory(subdir);
-      yield* driver.statusDetailsLocal(subdir);
-      yield* driver.getReviewDiffPreview({ cwd: subdir, trackedOnly: true });
-      assert.equal(lookups(), 0);
-      yield* (yield* FileSystem.FileSystem).remove(subdir, { recursive: true });
 
       yield* git(cwd, ["config", "branch.feature/x.t3-merge-base-ref", "refs/heads/main"]);
       yield* driver.statusDetailsLocal(cwd);

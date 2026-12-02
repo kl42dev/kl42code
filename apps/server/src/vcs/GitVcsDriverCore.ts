@@ -1811,7 +1811,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     } satisfies GitRepositoryPaths;
   });
 
-  const normalizeRepositoryPathsCacheKey = (cwd: string) => path.normalize(path.resolve(cwd));
   const repositoryPathsCache = yield* Cache.makeWith(
     (cwd: string) => resolveRepositoryPathsUncached(cwd),
     {
@@ -1823,47 +1822,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     },
   );
-  const readCachedWorktreeRootKey = (cacheKey: string) =>
-    Cache.getOption(repositoryPathsCache, cacheKey).pipe(
-      Effect.map((cached) => {
-        const worktreeRoot = Option.getOrNull(cached)?.worktreeRoot;
-        if (worktreeRoot == null) return null;
-        const rootKey = normalizeRepositoryPathsCacheKey(worktreeRoot);
-        return rootKey === cacheKey ? null : rootKey;
-      }),
-      Effect.orElseSucceed(() => null),
-    );
-  // Review and status paths switch from a symlinked or subdirectory cwd to `worktreeRoot`; alias
-  // it so follow-up lookups reuse the cached layout instead of re-running `git rev-parse`.
-  const cacheWorktreeRootPaths = (
-    cacheKey: string,
-    repositoryPaths: GitRepositoryPaths | null,
-    overwrite = false,
-  ) => {
-    if (repositoryPaths?.worktreeRoot == null) return Effect.void;
-    const rootKey = normalizeRepositoryPathsCacheKey(repositoryPaths.worktreeRoot);
-    if (rootKey === cacheKey) return Effect.void;
-    const setRoot = Cache.set(repositoryPathsCache, rootKey, {
-      gitCommonDir: repositoryPaths.gitCommonDir,
-      worktreeRoot: repositoryPaths.worktreeRoot,
-      isAtRepositoryRoot: true,
-    });
-    return overwrite
-      ? setRoot
-      : Cache.has(repositoryPathsCache, rootKey).pipe(
-          Effect.flatMap((present) => (present ? Effect.void : setRoot)),
-        );
-  };
   const repositoryPathsRefreshCache = yield* Cache.makeWith(
     (cwd: string) =>
-      Effect.gen(function* () {
-        const rootKey = yield* readCachedWorktreeRootKey(cwd);
-        yield* Cache.invalidate(repositoryPathsCache, cwd);
-        if (rootKey !== null) yield* Cache.invalidate(repositoryPathsCache, rootKey);
-        const refreshed = yield* Cache.get(repositoryPathsCache, cwd);
-        yield* cacheWorktreeRootPaths(cwd, refreshed, true);
-        return refreshed;
-      }),
+      Cache.invalidate(repositoryPathsCache, cwd).pipe(
+        Effect.andThen(Cache.get(repositoryPathsCache, cwd)),
+      ),
     {
       capacity: REPOSITORY_PATHS_CACHE_CAPACITY,
       timeToLive: Exit.match({
@@ -1875,23 +1838,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     },
   );
-  const invalidateRepositoryPathsCache = Effect.fnUntraced(function* (cwd: string) {
-    const cacheKey = normalizeRepositoryPathsCacheKey(cwd);
-    const rootKey = yield* readCachedWorktreeRootKey(cacheKey);
-    yield* Cache.invalidate(repositoryPathsRefreshCache, cacheKey);
-    yield* Cache.invalidate(repositoryPathsCache, cacheKey);
-    if (rootKey !== null) {
-      yield* Cache.invalidate(repositoryPathsRefreshCache, rootKey);
-      yield* Cache.invalidate(repositoryPathsCache, rootKey);
-    }
-  });
+  const normalizeRepositoryPathsCacheKey = (cwd: string) => path.normalize(path.resolve(cwd));
   const resolveRepositoryPaths = (cwd: string, refresh = false) => {
     const cacheKey = normalizeRepositoryPathsCacheKey(cwd);
-    return Cache.get(refresh ? repositoryPathsRefreshCache : repositoryPathsCache, cacheKey).pipe(
-      Effect.tap((repositoryPaths) =>
-        refresh ? Effect.void : cacheWorktreeRootPaths(cacheKey, repositoryPaths),
-      ),
-    );
+    return Cache.get(refresh ? repositoryPathsRefreshCache : repositoryPathsCache, cacheKey);
   };
 
   const resolveReviewRepository = Effect.fn("resolveReviewRepository")(function* (
@@ -2591,10 +2541,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       refName: string,
       options?: { readonly allowRemoteOfCurrent?: boolean },
     ) {
-      const repositoryPaths = yield* resolveRepositoryPaths(cwd).pipe(
+      const gitCommonDir = (yield* resolveRepositoryPaths(cwd).pipe(
         Effect.orElseSucceed(() => null),
-      );
-      const gitCommonDir = repositoryPaths?.gitCommonDir;
+      ))?.gitCommonDir;
       const inputsStamp =
         gitCommonDir === undefined
           ? null
@@ -2605,7 +2554,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         return yield* findBaseBranchForNoUpstream(cwd, refName, options);
       }
       const key = {
-        cwd: normalizeRepositoryPathsCacheKey(repositoryPaths?.worktreeRoot ?? gitCommonDir ?? cwd),
+        cwd: normalizeRepositoryPathsCacheKey(cwd),
         refName,
         inputsStamp,
       };
@@ -3026,13 +2975,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           currentListRefsGeneration(gitCommonDir) === refsGeneration &&
           !(yield* Cache.has(repositoryPathsCache, cacheKey))
         ) {
-          const entry = {
+          yield* Cache.set(repositoryPathsCache, cacheKey, {
             gitCommonDir,
             worktreeRoot,
             isAtRepositoryRoot,
-          };
-          yield* Cache.set(repositoryPathsCache, cacheKey, entry);
-          yield* cacheWorktreeRootPaths(cacheKey, entry);
+          });
         }
       }
     }
@@ -5679,7 +5626,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         generation: previousGeneration,
       }),
     );
-    yield* invalidateRepositoryPathsCache(cwd);
+    yield* Cache.invalidate(repositoryPathsRefreshCache, repositoryPathsCacheKey);
+    yield* Cache.invalidate(repositoryPathsCache, repositoryPathsCacheKey);
   });
 
   // Single-flight only: concurrent ref lists share one read, and none outlives a checkout.
@@ -7070,7 +7018,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     initRepo(input).pipe(
       Effect.ensuring(
         Effect.gen(function* () {
-          yield* invalidateRepositoryPathsCache(input.cwd);
+          const cacheKey = normalizeRepositoryPathsCacheKey(input.cwd);
+          yield* Cache.invalidate(repositoryPathsRefreshCache, cacheKey);
+          yield* Cache.invalidate(repositoryPathsCache, cacheKey);
           yield* invalidateListRefsSnapshot(input.cwd).pipe(Effect.ignore);
         }),
       ),
@@ -7176,7 +7126,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     initRepo: initRepoWithListRefsInvalidation,
     invalidateRefs: Effect.fn("GitVcsDriver.invalidateRefs")(function* (cwd) {
       // First, so a cached "not a repository" cannot end the ref invalidation early.
-      yield* invalidateRepositoryPathsCache(cwd);
+      const cacheKey = normalizeRepositoryPathsCacheKey(cwd);
+      yield* Cache.invalidate(repositoryPathsRefreshCache, cacheKey);
+      yield* Cache.invalidate(repositoryPathsCache, cacheKey);
       return yield* withListRefsInvalidation(cwd, Effect.void);
     }),
     listLocalBranchNames,
