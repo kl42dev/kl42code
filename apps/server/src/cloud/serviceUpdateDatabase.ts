@@ -19,6 +19,7 @@ import {
   syncFile,
 } from "./serviceFiles.ts";
 import type { PendingServiceUpdate } from "./serviceProtocol.ts";
+import { resolveDatabasePath } from "./serviceUpdateFence.ts";
 
 export const DATABASE_FILE_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
 type DatabaseFileSuffix = (typeof DATABASE_FILE_SUFFIXES)[number];
@@ -51,26 +52,6 @@ const directoryIdentity = (directory: string) => {
   if (!stat.isDirectory()) throw new Error("Expected a state directory.");
   return `${stat.dev}:${stat.ino}`;
 };
-
-function resolveDatabasePath(logicalPath: string): string {
-  let current = logicalPath;
-  for (let hops = 0; hops < 40; hops++) {
-    try {
-      return NodeFS.realpathSync.native(current);
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
-    }
-    const parent = NodeFS.realpathSync.native(NodePath.dirname(current));
-    try {
-      const link = NodeFS.readlinkSync(current);
-      current = NodePath.isAbsolute(link) ? link : `${parent}${NodePath.sep}${link}`;
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
-      return NodePath.join(parent, NodePath.basename(current));
-    }
-  }
-  throw new Error("Could not resolve the database target.");
-}
 
 export function inspectServiceDatabase(
   baseDir: string,
@@ -258,6 +239,13 @@ export async function captureServiceSnapshot(input: {
         await syncFile(destination);
       }
     }
+    const staged = files.map((suffix) => {
+      const path = databaseBackupFile(stagingDir, suffix);
+      const stat = inspectRegularServiceFile(path);
+      if (stat === undefined) throw new Error("A staged database file is missing.");
+      return { path, stat };
+    });
+    const stagedDirectory = directoryIdentity(stagingDir);
     input.assertAdmitted();
     signal.throwIfAborted();
     const imageIdentity = target.imageIdentity ?? (await writeDatabaseImageIdentity(databasePath));
@@ -267,7 +255,17 @@ export async function captureServiceSnapshot(input: {
     );
     input.assertAdmitted(imageIdentity);
     signal.throwIfAborted();
-    await NodeFSP.rename(stagingDir, backupDir);
+    if (
+      !NodeFS.lstatSync(stagingDir).isDirectory() ||
+      directoryIdentity(stagingDir) !== stagedDirectory ||
+      staged.some(({ path, stat }) => {
+        const current = inspectRegularServiceFile(path);
+        return current?.dev !== stat.dev || current.ino !== stat.ino;
+      })
+    ) {
+      throw new Error("The staged snapshot changed.");
+    }
+    NodeFS.renameSync(stagingDir, backupDir);
     await syncDirectory(NodePath.dirname(backupDir));
     return imageIdentity;
   } catch (cause) {

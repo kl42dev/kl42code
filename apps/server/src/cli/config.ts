@@ -279,6 +279,7 @@ const preloadPersistedObservabilitySettings = Effect.fn(
   readonly settingsPath: string;
   readonly createLockIfMissing?: boolean;
   readonly skipSettingsOnMissingLock?: boolean;
+  readonly trialUpdateId?: string | undefined;
 }) {
   return yield* SecretStoreAdmission.withManagedHomeAdmission(
     {
@@ -286,6 +287,7 @@ const preloadPersistedObservabilitySettings = Effect.fn(
       stateDir: input.stateDir,
       mode: "shared",
       busyTimeoutMs: 0,
+      trialUpdateId: input.trialUpdateId,
       createIfMissing: input.createLockIfMissing ?? true,
       onAbsent: Effect.succeed(EMPTY_OBSERVABILITY_SETTINGS),
     },
@@ -314,6 +316,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     readonly createLockIfMissing?: boolean;
     readonly skipSettingsOnMissingLock?: boolean;
     readonly skipSettingsPreload?: boolean;
+    readonly trialUpdateId?: string | undefined;
     readonly selectAutomaticPort?: (
       preferred: number,
     ) => Effect.Effect<number, NetService.NetError | CliError.UserError>;
@@ -393,6 +396,11 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   // An interactive CLI must not start over a discovered server. Lifetime locking
   // and supervisor handoff are separate; this preflight cannot arbitrate two starts.
   if (options?.rejectRunningServer && mode === "web") {
+    yield* SecretStoreAdmission.checkServiceUpdateAdmission(
+      baseDir,
+      derivedPaths.stateDir,
+      options.trialUpdateId,
+    );
     const runtime = yield* readPersistedServerRuntimeState(derivedPaths.serverRuntimeStatePath);
     // A killed container can leave a record with the new server's own PID.
     if (
@@ -418,6 +426,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
           baseDir,
           stateDir: derivedPaths.stateDir,
           settingsPath: derivedPaths.settingsPath,
+          trialUpdateId: options?.trialUpdateId,
           ...(options?.createLockIfMissing === undefined
             ? {}
             : { createLockIfMissing: options.createLockIfMissing }),

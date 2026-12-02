@@ -4,6 +4,18 @@ import * as NodePath from "node:path";
 
 import { acquireLayoutLock, SecretStoreLockError } from "../auth/SecretStoreLock.ts";
 import { classifySecretStoreLayout, resolveStateDirectory } from "../auth/secretStoreLayout.ts";
+import { readServiceUpdateFence, serviceDatabaseDirectories } from "./serviceUpdateFence.ts";
+
+export function serviceUpdateFenceBlocks(stateDir: string, updateId?: string): boolean {
+  try {
+    return serviceDatabaseDirectories(stateDir).some((directory) => {
+      const fence = readServiceUpdateFence(directory);
+      return fence !== undefined && fence.updateId !== updateId;
+    });
+  } catch {
+    return true;
+  }
+}
 
 export function readServiceLayout(stateDir: string) {
   const directory = resolveStateDirectory(stateDir);
@@ -61,11 +73,17 @@ export function acquireServiceLayout(
 }
 
 export function serviceLayoutMessage(reason: string): string {
+  if (reason === "service_update_pending") {
+    return "A service update of this T3 home is in progress. Run `t3 service status --base-dir <home>` to see its state and recovery steps.";
+  }
   return `This T3 home cannot start or change its background service while secret-store admission is blocked (${reason}). Stop T3 Code for this home, resolve the maintenance condition, then restart the service.`;
 }
 
 /** A file-only SQLite alias can point at a second physical state directory. */
 export function acquireLiveServiceLayout(stateDir: string, databasePath: string) {
+  if (serviceUpdateFenceBlocks(stateDir)) {
+    return { ok: false, reason: "service_update_pending" } as const;
+  }
   const logical = acquireServiceLayout(stateDir, "shared", true);
   if (!logical.ok) return logical;
   const resolveDatabaseDirectory = () => {

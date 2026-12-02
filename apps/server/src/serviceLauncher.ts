@@ -53,6 +53,14 @@ import {
   sameServiceDatabase,
   type ServiceDatabaseTarget,
 } from "./cloud/serviceUpdateDatabase.ts";
+import {
+  clearServiceUpdateFence,
+  publishServiceUpdateFence,
+  readServiceUpdateFence,
+  sameServiceUpdateFence,
+  serviceDatabaseDirectories,
+  SERVICE_PREFLIGHT_UPDATE_ID_ENV,
+} from "./cloud/serviceUpdateFence.ts";
 import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 
 import type {
@@ -541,7 +549,7 @@ async function startOnlineDatabaseBackup(
   dbPath: string,
   probe: Partial<BackupSpaceProbe> = {},
   signal?: AbortSignal,
-): Promise<(() => Promise<boolean>) | undefined> {
+): Promise<{ readonly finish: () => Promise<boolean>; readonly release: () => void } | undefined> {
   const { canClone } = { ...filesystemBackupSpaceProbe, ...probe };
   if (await canClone(dbPath, NodePath.dirname(backupDir)).catch(() => true)) return undefined;
   signal?.throwIfAborted();
@@ -583,7 +591,7 @@ async function startOnlineDatabaseBackup(
     await fallBack();
     return undefined;
   }
-  return async () => {
+  const finish = async () => {
     try {
       signal?.throwIfAborted();
       const wal = `${dbPath}-wal`;
@@ -600,6 +608,7 @@ async function startOnlineDatabaseBackup(
       release();
     }
   };
+  return { finish, release };
 }
 
 const databaseRestorePending = (baseDir: string, pending: PendingServiceUpdate) =>
@@ -994,6 +1003,7 @@ type CheckedPendingUpdate = {
   readonly snapshot: ReturnType<typeof inspectServiceSnapshot>;
   readonly candidate: RuntimeProof;
   readonly assertAdmitted: (imageIdentity?: string, restored?: boolean) => void;
+  readonly publishFence: () => Promise<void>;
 };
 
 const stopMarkerPath = (baseDir: string) =>
@@ -1229,21 +1239,39 @@ export class Launcher {
   }
 
   async #writeSelection(next: ServiceState, assertAdmitted: () => void): Promise<void> {
+    const pending = this.#state.update?.status === "pending" ? this.#state.update : undefined;
+    const target =
+      pending === undefined || next.update?.status === "pending"
+        ? undefined
+        : inspectServiceDatabase(this.#baseDir, pending.dbPath);
+    const launcherBaseDir = target === undefined ? undefined : NodeFS.realpathSync(this.#baseDir);
     await writeServiceState(this.#statePath, next, () => {
       this.#stopSignal.signal.throwIfAborted();
       assertAdmitted();
     });
     this.#state = next;
+    if (pending !== undefined && target !== undefined && launcherBaseDir !== undefined) {
+      await clearServiceUpdateFence(NodePath.dirname(target.location.databasePath), {
+        updateId: pending.id,
+        launcherBaseDir,
+      });
+    }
   }
 
   async #probeRuntime(
     version: string,
     databasePath: string,
     stateDir: string,
+    updateId?: string,
   ): Promise<RuntimeProof> {
     const paths = runtimePaths(this.#baseDir, version);
     const { entryPath } = paths;
-    const artifact = { command: entryPath, args: [], entryPath, env: this.#environment };
+    const artifact = {
+      command: entryPath,
+      args: [],
+      entryPath,
+      env: { ...this.#environment, [SERVICE_PREFLIGHT_UPDATE_ID_ENV]: updateId },
+    };
     const signal = this.#stopSignal.signal;
     try {
       const sentinel = readSmallServiceFile(paths.sentinelPath, 1024);
@@ -1383,6 +1411,35 @@ export class Launcher {
       const admitted = { ...facts, selectionMatches, admission, database: target.database };
       if (!admission.ok) return await perform(decidePendingServiceUpdate(admitted));
       try {
+        const directory = NodePath.dirname(target.location.databasePath);
+        const fence = {
+          updateId: pending.id,
+          launcherBaseDir: NodeFS.realpathSync(this.#baseDir),
+        };
+        const assertFenceOwner = () => {
+          for (const candidate of serviceDatabaseDirectories(stateDir)) {
+            const existing = readServiceUpdateFence(candidate);
+            if (existing !== undefined && !sameServiceUpdateFence(existing, fence)) {
+              throw new Error("Another launcher owns the pending update fence.");
+            }
+          }
+        };
+        const publishFence = () =>
+          publishServiceUpdateFence(directory, fence, () => {
+            admission.assertHeld();
+            assertFenceOwner();
+          });
+        try {
+          assertFenceOwner();
+          if (phase !== "accept") await publishFence();
+        } catch {
+          return await perform(
+            decidePendingServiceUpdate({
+              ...admitted,
+              admission: { ok: false, reason: "service_update_pending" },
+            }),
+          );
+        }
         const snapshot = inspectServiceSnapshot(this.#baseDir, pending, target);
         const interrupted =
           snapshot.status === "matches" && snapshot.rollbackIdentity !== undefined;
@@ -1399,18 +1456,28 @@ export class Launcher {
             snapshot.status === "matches"
               ? databaseBackupFile(snapshot.directory)
               : target.location.databasePath;
-          fallback = await this.#probeRuntime(pending.fromVersion, fallbackDatabase, stateDir);
+          fallback = await this.#probeRuntime(
+            pending.fromVersion,
+            fallbackDatabase,
+            stateDir,
+            pending.id,
+          );
           if (fallback.status === "ready" && phase !== "rollback" && !interrupted && !stopped()) {
             candidate = await this.#probeRuntime(
               pending.targetVersion,
               target.location.databasePath,
               stateDir,
+              pending.id,
             );
           }
         }
         const assertAdmitted = (imageIdentity?: string, restored?: boolean) => {
           if (stopped()) throw new Error("The service or update request stopped.");
           admission.assertHeld(imageIdentity, restored);
+          assertFenceOwner();
+          if (!sameServiceUpdateFence(readServiceUpdateFence(directory), fence)) {
+            throw new Error("The pending service update lost its fence.");
+          }
         };
         if (fallback.status === "ready" && !(await fallback.stillInstalled().catch(() => false))) {
           fallback = { status: "blocked" };
@@ -1434,7 +1501,13 @@ export class Launcher {
           fallback: fallback.status,
           candidate: candidate.status,
         });
-        return await perform(decision, { target, snapshot, candidate, assertAdmitted });
+        return await perform(decision, {
+          target,
+          snapshot,
+          candidate,
+          assertAdmitted,
+          publishFence,
+        });
       } finally {
         admission.release();
       }
@@ -1469,7 +1542,10 @@ export class Launcher {
     pending: PendingServiceUpdate,
     phase: "trial" | "rollback",
     failure?: { readonly status: "rolled-back" | "failed"; readonly reason: string },
-    onlineTarget?: ServiceDatabaseTarget,
+    online?: {
+      readonly onlineTarget: ServiceDatabaseTarget;
+      readonly finish: Awaited<ReturnType<typeof startOnlineDatabaseBackup>>;
+    },
   ): Promise<void> {
     if (this.#stopRequested) return;
     const outcome = await this.#withPendingDecision(phase, pending, async (decision, proof) => {
@@ -1480,9 +1556,7 @@ export class Launcher {
       if (proof === undefined || decision.action === "stop") return;
       if (
         decision.action !== "abandon" &&
-        (await this.#deferForDiskSpace(() =>
-          this.#drivePendingUpdate(pending, phase, failure, onlineTarget),
-        ))
+        (await this.#deferForDiskSpace(() => this.#drivePendingUpdate(pending, phase, failure)))
       )
         return;
       switch (decision.action) {
@@ -1491,6 +1565,13 @@ export class Launcher {
           let imageIdentity = proof.target.imageIdentity;
           if (decision.action === "capture") {
             try {
+              const onlineTarget =
+                online !== undefined &&
+                sameServiceDatabase(online.onlineTarget, proof.target) &&
+                (await online.finish?.finish()) === true
+                  ? online.onlineTarget
+                  : undefined;
+              online?.finish?.release();
               imageIdentity = await captureServiceSnapshot({
                 baseDir: this.#baseDir,
                 pending,
@@ -1600,6 +1681,12 @@ export class Launcher {
       }
       const stateDir = NodePath.join(this.#baseDir, "userdata");
       const databasePath = NodePath.join(stateDir, "statev2.sqlite");
+      try {
+        await this.#clearFinishedUpdateFences(stateDir);
+      } catch {
+        await this.#parkForMaintenance("service_update_pending");
+        return false;
+      }
       const lease = acquireLiveServiceLayout(stateDir, databasePath);
       if (!lease.ok) {
         await this.#parkForMaintenance(lease.reason);
@@ -1632,6 +1719,35 @@ export class Launcher {
       release();
     }
     return this.#spawnChild(version, role, update);
+  }
+
+  async #clearFinishedUpdateFences(stateDir: string): Promise<void> {
+    if (this.#state.update?.status === "pending") return;
+    const baseDir = NodeFS.realpathSync(this.#baseDir);
+    for (const directory of serviceDatabaseDirectories(stateDir)) {
+      const fence = readServiceUpdateFence(directory);
+      if (fence?.launcherBaseDir !== baseDir) continue;
+      const databasePath = ["statev2.sqlite", "state.sqlite"]
+        .map((file) => NodePath.join(stateDir, file))
+        .find(
+          (path) =>
+            NodePath.dirname(inspectServiceDatabase(baseDir, path).location.databasePath) ===
+            directory,
+        );
+      if (databasePath === undefined) throw new Error("The update fence has no database.");
+      const admission = await admitServiceDatabase(
+        baseDir,
+        inspectServiceDatabase(baseDir, databasePath),
+        "exclusive",
+      );
+      if (!admission.ok) throw new Error(admission.reason);
+      try {
+        admission.assertHeld();
+        await clearServiceUpdateFence(directory, fence);
+      } finally {
+        admission.release();
+      }
+    }
   }
 
   async #spawnChild(
@@ -1774,6 +1890,7 @@ export class Launcher {
           return false;
         }
         try {
+          await proof.publishFence();
           await this.#writeSelection({ ...this.#state, update: pending }, proof.assertAdmitted);
           return true;
         } catch {
@@ -1820,15 +1937,18 @@ export class Launcher {
                 this.#stopSignal.signal,
               ).catch(() => undefined)
             : undefined;
-        this.#child = null;
-        await this.#terminate(child.process);
-        const captured = await finish?.();
-        return { onlineTarget: captured === true ? proof.target : undefined };
+        return { onlineTarget: proof.target, finish };
       },
       child,
     );
-    if (outcome !== undefined)
-      await this.#drivePendingUpdate(pending, "trial", undefined, outcome.onlineTarget);
+    if (outcome === undefined) return;
+    this.#child = null;
+    try {
+      await this.#terminate(child.process);
+      await this.#drivePendingUpdate(pending, "trial", undefined, outcome);
+    } finally {
+      outcome.finish?.release();
+    }
   }
 
   async #handlePrepared(child: ManagedChild, updateId: string): Promise<void> {

@@ -89,7 +89,9 @@ export const ServiceLauncherHostProcess = Context.Reference<ServiceLauncherProce
   "t3/cloud/serviceLauncherHostProcess",
   {
     defaultValue: () => ({
-      connected: process.connected && process.send !== undefined,
+      get connected() {
+        return process.connected && process.send !== undefined;
+      },
       send: (message, callback) => {
         if (process.send === undefined) return false;
         return callback === undefined ? process.send(message) : process.send(message, callback);
@@ -142,6 +144,15 @@ const resolveStartup = Effect.fn("cloud.service_launcher_client.resolve_startup"
 
     return { host, context, managed };
   },
+);
+
+export const resolveTrialUpdateId = resolveStartup().pipe(
+  Effect.map(({ context }) =>
+    context?.update?.status === "pending" && context.update.targetVersion === context.childVersion
+      ? context.update.id
+      : undefined,
+  ),
+  Effect.orElseSucceed(() => undefined),
 );
 
 export const resolveServiceLauncherMode = Effect.fn("cloud.service_launcher_client.resolve_mode")(

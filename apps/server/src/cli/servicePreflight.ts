@@ -1,9 +1,11 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { Command, Flag } from "effect/cli";
 
 import { runServicePreflight } from "../cloud/servicePreflight.ts";
+import { SERVICE_PREFLIGHT_UPDATE_ID_ENV } from "../cloud/serviceUpdateFence.ts";
 
 export const servicePreflightCommand = Command.make("__service-preflight", {
   databasePath: Flag.String("database-path"),
@@ -11,15 +13,21 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
   launcherProtocol: Flag.Int("launcher-protocol"),
 }).pipe(
   Command.unlisted,
-  Command.withHandler(({ databasePath, launcherProtocol, stateDir }) =>
-    Console.log(
-      JSON.stringify(
-        runServicePreflight({
-          databasePath,
-          launcherProtocol,
-          ...(Option.isNone(stateDir) ? {} : { stateDir: stateDir.value }),
-        }),
-      ),
-    ).pipe(Effect.asVoid),
+  Command.withHandler(
+    Effect.fn(function* ({ databasePath, launcherProtocol, stateDir }) {
+      const environment = yield* HostProcess.Environment;
+      yield* Console.log(
+        yield* Effect.sync(() =>
+          JSON.stringify(
+            runServicePreflight({
+              databasePath,
+              launcherProtocol,
+              updateId: environment[SERVICE_PREFLIGHT_UPDATE_ID_ENV],
+              ...(Option.isNone(stateDir) ? {} : { stateDir: stateDir.value }),
+            }),
+          ),
+        ),
+      );
+    }),
   ),
 );

@@ -33,6 +33,7 @@ import {
   acquireLiveServiceLayout,
   readServiceLayout,
   serviceLayoutMessage,
+  serviceUpdateFenceBlocks,
 } from "./serviceLayoutAdmission.ts";
 import {
   isSupportedLauncherProtocol,
@@ -45,6 +46,7 @@ export function runServicePreflight(input: {
   readonly stateDir?: string;
   readonly launcherProtocol: number;
   readonly version?: string;
+  readonly updateId?: string | undefined;
 }): ServicePreflightResult {
   const version = input.version ?? packageJson.version;
   const { launcherProtocol } = input;
@@ -63,7 +65,11 @@ export function runServicePreflight(input: {
     };
   }
 
-  const layout = readServiceLayout(input.stateDir ?? NodePath.dirname(input.databasePath));
+  const stateDir = input.stateDir ?? NodePath.dirname(input.databasePath);
+  if (serviceUpdateFenceBlocks(stateDir, input.updateId)) {
+    return { status: "blocked", version, reason: serviceLayoutMessage("service_update_pending") };
+  }
+  const layout = readServiceLayout(stateDir);
   if (layout !== "legacy") {
     return { status: "blocked", version, reason: serviceLayoutMessage(layout) };
   }

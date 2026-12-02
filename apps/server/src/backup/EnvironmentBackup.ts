@@ -12,13 +12,10 @@ import type * as Redacted from "effect/Redacted";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 
-import * as HostProcess from "@t3tools/shared/HostProcess";
-
 import packageJson from "../../package.json" with { type: "json" };
 import { DPOP_REPLAY_MARKER_PREFIX } from "../auth/dpop.ts";
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
-import { hostShellWord } from "../cli/invocation.ts";
 import { clearClonedCloudLink } from "../cloud/CliState.ts";
 import { rotateEnvironmentKeyPair } from "../cloud/environmentKeys.ts";
 import { clearCloneServiceCredentials } from "../cloud/serviceEnv.ts";
@@ -34,7 +31,6 @@ import {
   writeDatabaseImageIdentity,
 } from "../cloud/databaseImageIdentity.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
-import { readPendingServiceUpdateState } from "../serviceLauncher.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import {
@@ -72,20 +68,11 @@ class EnvironmentBackupError extends Schema.TaggedError<
     "manifest",
     "target",
     "live",
-    "pending_update",
     "occupied",
     "schema",
     "publish",
     "rollback",
   ]),
-  baseDir: Schema.optional(Schema.String),
-  quotedBaseDir: Schema.optional(Schema.String),
-  pendingUpdateKind: Schema.optional(
-    Schema.Literals(["update_pending", "rollback_pending", "unreadable_state"]),
-  ),
-  pendingUpdateId: Schema.optional(Schema.String),
-  pendingUpdateFromVersion: Schema.optional(Schema.String),
-  pendingUpdateTargetVersion: Schema.optional(Schema.String),
   migrationId: Schema.optional(Schema.Int),
   rollbackPath: Schema.optional(Schema.String),
   cause: Schema.optional(Schema.Defect()),
@@ -102,23 +89,6 @@ class EnvironmentBackupError extends Schema.TaggedError<
         return "Could not prepare the restore target. Check its permissions, disk space, and directory layout.";
       case "live":
         return "A T3 Code server owns this home or its recorded process is still alive. Stop the server before restoring.";
-      case "pending_update": {
-        const baseFlag =
-          this.quotedBaseDir === undefined ? "" : ` --base-dir ${this.quotedBaseDir}`;
-        if (this.pendingUpdateKind === "unreadable_state") {
-          return `Could not read the background service update state under ${this.baseDir ?? "this T3 home"}/runtime. Inspect or repair the service state before restoring.`;
-        }
-        const versionDetail =
-          this.pendingUpdateFromVersion !== undefined &&
-          this.pendingUpdateTargetVersion !== undefined
-            ? ` (${this.pendingUpdateFromVersion} -> ${this.pendingUpdateTargetVersion})`
-            : "";
-        const updateLabel = `update ${this.pendingUpdateId ?? "unknown"}${versionDetail}`;
-        if (this.pendingUpdateKind === "rollback_pending") {
-          return `This T3 home has an unresolved service update rollback for ${updateLabel} that could overwrite a restored database on the next start. Restart the managed service with \`t3 service restart${baseFlag}\` (or start its launcher) so it finishes rolling back, stop the service again, and then retry the restore.`;
-        }
-        return `This T3 home has a pending service update for ${updateLabel} that could snapshot or roll back the database on the next start. Restart the managed service with \`t3 service restart${baseFlag}\` (or start its launcher) so it finishes or rolls back the update, stop the service again, and then retry the restore.`;
-      }
       case "occupied":
         return "This T3 home already contains state. Use --replace to move it into a rollback folder before restoring.";
       case "schema":
@@ -632,6 +602,7 @@ const make = Effect.gen(function* () {
         baseDir,
         undefined,
       ).pipe(Effect.provideContext(dependencies));
+      yield* SecretStoreAdmission.checkServiceUpdateAdmission(baseDir, stateDir);
       // Fail fast on coordination files only if a live server already owns the target.
       if (yield* checkTarget(stateDir, serverRuntimeStatePath)) {
         yield* ServerOwnership.probeExistingOwnershipLock(stateDir).pipe(mapOwnershipError);
@@ -656,6 +627,7 @@ const make = Effect.gen(function* () {
       // before reading or mutating any managed target member or staging on the target volume.
       yield* ensureTargetDirectory(baseDir);
       yield* ensureTargetDirectory(stateDir);
+      yield* SecretStoreAdmission.checkServiceUpdateAdmission(baseDir, stateDir);
       yield* checkTarget(stateDir, serverRuntimeStatePath);
       yield* ServerOwnership.acquireMaintenanceOwnership(serverRuntimeStatePath, {
         fileMode: 0o600,
@@ -674,23 +646,6 @@ const make = Effect.gen(function* () {
         busyTimeoutMs: 250,
         createIfMissing: true,
       });
-      const pendingUpdate = yield* Effect.promise(() => readPendingServiceUpdateState(baseDir));
-      if (pendingUpdate !== undefined) {
-        const platform = yield* HostProcess.Platform;
-        return yield* new EnvironmentBackupError({
-          reason: "pending_update",
-          baseDir,
-          quotedBaseDir: hostShellWord(platform, baseDir),
-          pendingUpdateKind: pendingUpdate.kind,
-          ...(pendingUpdate.kind === "unreadable_state"
-            ? { cause: pendingUpdate.cause }
-            : {
-                pendingUpdateId: pendingUpdate.updateId,
-                pendingUpdateFromVersion: pendingUpdate.fromVersion,
-                pendingUpdateTargetVersion: pendingUpdate.targetVersion,
-              }),
-        });
-      }
       const existing = yield* existingState(baseDir, input.replace);
       const staged = yield* stageOnTargetVolume(stage, baseDir);
       return yield* Effect.gen(function* () {
@@ -705,7 +660,7 @@ const make = Effect.gen(function* () {
         yield* Effect.tryPromise({
           try: () => {
             layoutAdmission.assertHeld(stateDir);
-            // Fence stale launcher backups before the first live database move.
+            // A pre-fence launcher can leave a snapshot that predates an archive restore.
             return writeDatabaseImageIdentity(canonicalDatabase);
           },
           catch: (cause) => new EnvironmentBackupError({ reason: "publish", cause }),

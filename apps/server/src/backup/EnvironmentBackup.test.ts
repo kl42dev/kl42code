@@ -34,7 +34,7 @@ import * as PackageLibrary from "../library/PackageLibrary.ts";
 import { BUILD_MIGRATION_HEAD } from "../persistence/databaseMigrationHead.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "../cloud/serviceProtocol.ts";
-import { hostShellWord } from "../cli/invocation.ts";
+import { publishServiceUpdateFence } from "../cloud/serviceUpdateFence.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import {
   Launcher,
@@ -1439,6 +1439,15 @@ process.exit(command === "serve" ? 79 : 1);
         yield* startAndStop();
         assert.equal(yield* canary(path.join(snapshotDir, "database")), "old launcher image");
 
+        const restore = backup
+          .restore({ ...archive, baseDir: target.baseDir, replace: true, newIdentity: false })
+          .pipe(Effect.provide(target.hostLayer));
+        const refusal = yield* restore.pipe(Effect.flip);
+        assert.propertyVal(refusal, "reason", "service_update_pending");
+        assert.equal(yield* canary(targetDatabase), "old launcher image");
+
+        // A pre-fence launcher can leave a snapshot without reserving the physical home.
+        yield* fs.remove(path.join(target.stateDir, ".service-update-pending"));
         yield* backup
           .restore({ ...archive, baseDir: target.baseDir, replace: true, newIdentity: false })
           .pipe(Effect.provide(target.hostLayer));
@@ -1472,8 +1481,7 @@ process.exit(command === "serve" ? 79 : 1);
         const backupDir = path.join(targetBaseDir, "runtime", "db-backup", "qa2-interrupted");
         const statePath = path.join(targetBaseDir, "runtime", "service-state.json");
         const options = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
-        const platform = yield* HostProcess.Platform;
-        const expectedRestartCommand = `t3 service restart --base-dir ${hostShellWord(platform, targetBaseDir)}`;
+        const statusCommand = `t3 service status --base-dir`;
 
         const putCanary = (dbPath: string, value: string) =>
           Effect.scoped(
@@ -1519,6 +1527,16 @@ process.exit(command === "serve" ? 79 : 1);
             },
           }),
         );
+        yield* Effect.promise(() =>
+          publishServiceUpdateFence(
+            path.dirname(targetDatabase),
+            {
+              updateId: "qa2-interrupted",
+              launcherBaseDir: targetBaseDir,
+            },
+            () => undefined,
+          ),
+        );
 
         const rollbackErr = yield* backup
           .restore({
@@ -1528,12 +1546,9 @@ process.exit(command === "serve" ? 79 : 1);
             newIdentity: false,
           })
           .pipe(Effect.provide(targetFixture.hostLayer), Effect.flip);
-        assert.equal(rollbackErr._tag, "EnvironmentBackupError");
-        assert.propertyVal(rollbackErr, "reason", "pending_update");
-        assert.include(rollbackErr.message, "qa2-interrupted");
-        assert.include(rollbackErr.message, "1.0.0 -> 1.1.0");
-        assert.include(rollbackErr.message, expectedRestartCommand);
-        assert.notInclude(rollbackErr.message, "t3 update");
+        assert.equal(rollbackErr._tag, "SecretStoreAdmissionError");
+        assert.propertyVal(rollbackErr, "reason", "service_update_pending");
+        assert.include(rollbackErr.message, statusCommand);
         assert.equal(yield* readCanary(targetDatabase), "old live");
         assert.equal(
           yield* readCanary(path.join(backupDir, "database")),
@@ -1552,11 +1567,9 @@ process.exit(command === "serve" ? 79 : 1);
             newIdentity: false,
           })
           .pipe(Effect.provide(targetFixture.hostLayer), Effect.flip);
-        assert.equal(pendingErr._tag, "EnvironmentBackupError");
-        assert.propertyVal(pendingErr, "reason", "pending_update");
-        assert.include(pendingErr.message, "qa2-interrupted");
-        assert.include(pendingErr.message, expectedRestartCommand);
-        assert.notInclude(pendingErr.message, "t3 update");
+        assert.equal(pendingErr._tag, "SecretStoreAdmissionError");
+        assert.propertyVal(pendingErr, "reason", "service_update_pending");
+        assert.include(pendingErr.message, statusCommand);
         assert.equal(yield* readCanary(targetDatabase), "old live");
 
         yield* fs.writeFileString(path.join(backupDir, ".restore-pending"), "");
@@ -1612,7 +1625,8 @@ process.exit(command === "serve" ? 79 : 1);
             activeVersion: parked.activeVersion,
           }),
         );
-        // Now restore --replace succeeds and survives a subsequent launcher restart.
+        // Restart reconciles a fence left behind after the terminal selection became durable.
+        yield* runLauncherUntilParked(targetBaseDir, statePath);
         yield* backup
           .restore({
             ...options,

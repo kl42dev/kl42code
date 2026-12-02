@@ -1,4 +1,5 @@
 import { SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -6,6 +7,8 @@ import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 
 import { ensureMinimalStateDirectory } from "../config.ts";
+import { hostShellWord } from "../cli/invocation.ts";
+import { readServiceUpdateFence, serviceDatabaseDirectories } from "../cloud/serviceUpdateFence.ts";
 import { holdServerOwnershipLock } from "../serverOwnership.ts";
 import {
   acquireLayoutLock,
@@ -26,6 +29,7 @@ export const SecretStoreAdmissionReason = Schema.Literals([
   "layout_recovery",
   "unsupported_layout",
   "unsafe_layout",
+  "service_update_pending",
 ]);
 export type SecretStoreAdmissionReason = typeof SecretStoreAdmissionReason.Type;
 
@@ -33,8 +37,11 @@ function formatSecretStoreAdmissionMessage(
   reason: SecretStoreAdmissionReason,
   baseDir: string,
   stateDir: string,
+  launcherBaseDir = baseDir,
 ): string {
   switch (reason) {
+    case "service_update_pending":
+      return `A service update of this T3 home is in progress. Run \`t3 service status --base-dir ${hostShellWord(HostProcess.Platform.defaultValue(), launcherBaseDir)}\` to see its state and recovery steps.`;
     case "busy":
       return `The T3 home at ${baseDir} is busy with maintenance or another exclusive secret-store operation. Wait for it to finish, then retry.`;
     case "restore_journal":
@@ -60,11 +67,17 @@ export class SecretStoreAdmissionError extends Schema.TaggedError<SecretStoreAdm
     reason: SecretStoreAdmissionReason,
     baseDir: Schema.String,
     stateDir: Schema.String,
+    launcherBaseDir: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
-    return formatSecretStoreAdmissionMessage(this.reason, this.baseDir, this.stateDir);
+    return formatSecretStoreAdmissionMessage(
+      this.reason,
+      this.baseDir,
+      this.stateDir,
+      this.launcherBaseDir,
+    );
   }
 }
 
@@ -76,13 +89,19 @@ export class ServerSecretStoreMaintenanceError extends Schema.TaggedError<Server
     reason: SecretStoreAdmissionReason,
     baseDir: Schema.String,
     stateDir: Schema.String,
+    launcherBaseDir: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE;
 
   override get message(): string {
-    return formatSecretStoreAdmissionMessage(this.reason, this.baseDir, this.stateDir);
+    return formatSecretStoreAdmissionMessage(
+      this.reason,
+      this.baseDir,
+      this.stateDir,
+      this.launcherBaseDir,
+    );
   }
 }
 
@@ -93,6 +112,7 @@ export const toServerMaintenanceError = (
     reason: error.reason,
     baseDir: error.baseDir,
     stateDir: error.stateDir,
+    ...(error.launcherBaseDir === undefined ? {} : { launcherBaseDir: error.launcherBaseDir }),
     ...(error.cause === undefined ? {} : { cause: error.cause }),
   });
 
@@ -142,8 +162,41 @@ const checkLegacyClassification = (baseDir: string, canonicalStateDir: string) =
     );
   });
 
+export const checkServiceUpdateAdmission = Effect.fn(
+  "SecretStoreAdmission.checkServiceUpdateAdmission",
+)(function* (baseDir: string, stateDir: string, trialUpdateId?: string) {
+  const directories = yield* Effect.try({
+    try: () => serviceDatabaseDirectories(stateDir),
+    catch: (cause) =>
+      new SecretStoreAdmissionError({ reason: "unsafe_layout", baseDir, stateDir, cause }),
+  });
+  for (const directory of directories) {
+    const fence = yield* Effect.try({
+      try: () => readServiceUpdateFence(directory),
+      catch: (cause) =>
+        new SecretStoreAdmissionError({
+          reason: "service_update_pending",
+          baseDir,
+          stateDir: directory,
+          cause,
+        }),
+    });
+    if (fence !== undefined && fence.updateId !== trialUpdateId) {
+      return yield* new SecretStoreAdmissionError({
+        reason: "service_update_pending",
+        baseDir,
+        stateDir: directory,
+        launcherBaseDir: fence.launcherBaseDir,
+      });
+    }
+  }
+  return directories;
+});
+
 export const checkLegacyLayoutReadOnly = (baseDir: string, stateDir: string) =>
-  checkLegacyClassification(baseDir, stateDir);
+  checkServiceUpdateAdmission(baseDir, stateDir).pipe(
+    Effect.andThen(checkLegacyClassification(baseDir, stateDir)),
+  );
 
 export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLayoutAdmission")(
   function* (input: {
@@ -152,29 +205,52 @@ export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLay
     readonly mode: LayoutLockMode;
     readonly busyTimeoutMs: 0 | 250;
     readonly createIfMissing?: boolean;
+    readonly trialUpdateId?: string | undefined;
   }) {
-    const lease: LayoutLockLease = yield* Effect.acquireRelease(
-      Effect.try({
-        try: () =>
-          acquireLayoutLock(input.stateDir, {
-            mode: input.mode,
-            busyTimeoutMs: input.busyTimeoutMs,
-            ...(input.createIfMissing === undefined
-              ? {}
-              : { createIfMissing: input.createIfMissing }),
-          }),
-        catch: (cause) => mapLockError(cause, input.baseDir, input.stateDir),
-      }),
-      (acquired) => Effect.sync(() => acquired.release()),
+    const directories = yield* checkServiceUpdateAdmission(
+      input.baseDir,
+      input.stateDir,
+      input.trialUpdateId,
     );
-
-    yield* checkLegacyClassification(input.baseDir, lease.stateDir);
+    const acquire = (directory: string) =>
+      Effect.acquireRelease(
+        Effect.try({
+          try: () => acquireLayoutLock(directory, input),
+          catch: (cause) => mapLockError(cause, input.baseDir, directory),
+        }),
+        (lease) => Effect.sync(lease.release),
+      );
+    const logical = yield* acquire(input.stateDir);
+    const leases: LayoutLockLease[] = [logical];
+    for (const directory of directories) {
+      if (directory !== logical.stateDir) leases.push(yield* acquire(directory));
+    }
+    const checked = yield* checkServiceUpdateAdmission(
+      input.baseDir,
+      input.stateDir,
+      input.trialUpdateId,
+    );
+    const assertHeld = (stateDir: string) => {
+      logical.assertHeld(stateDir);
+      if (checked.join("\0") !== serviceDatabaseDirectories(stateDir).join("\0")) {
+        throw new Error("The physical database directory changed.");
+      }
+      for (const lease of leases) lease.assertHeld(lease.stateDir);
+    };
+    if (checked.some((directory) => !leases.some((lease) => lease.stateDir === directory))) {
+      return yield* new SecretStoreAdmissionError({
+        reason: "unsafe_layout",
+        baseDir: input.baseDir,
+        stateDir: input.stateDir,
+      });
+    }
+    for (const lease of leases) yield* checkLegacyClassification(input.baseDir, lease.stateDir);
 
     return {
       baseDir: input.baseDir,
-      stateDir: lease.stateDir,
-      mode: lease.mode,
-      assertHeld: (stateDir: string) => lease.assertHeld(stateDir),
+      stateDir: logical.stateDir,
+      mode: logical.mode,
+      assertHeld,
     } satisfies SecretStoreLayoutLeaseWitness;
   },
 );
@@ -209,6 +285,7 @@ export const withManagedHomeAdmission = Effect.fn("SecretStoreAdmission.withMana
       readonly bootstrapRuntimeStatePath?: string;
       readonly onAbsent?: Effect.Effect<A, E2, R2>;
       readonly onLockMissing?: Effect.Effect<A, E3, R3>;
+      readonly trialUpdateId?: string | undefined;
     },
     use: (lease: SecretStoreLayoutLeaseWitness) => Effect.Effect<A, E, R>,
   ): Effect.fn.Return<
@@ -279,6 +356,7 @@ export const withManagedHomeAdmission = Effect.fn("SecretStoreAdmission.withMana
         stateDir: input.stateDir,
         mode: input.mode ?? "shared",
         busyTimeoutMs: input.busyTimeoutMs,
+        trialUpdateId: input.trialUpdateId,
         ...(input.createIfMissing === undefined ? {} : { createIfMissing: input.createIfMissing }),
       }).pipe(Effect.flatMap(use)),
     ).pipe(

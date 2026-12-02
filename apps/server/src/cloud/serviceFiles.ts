@@ -63,9 +63,16 @@ export function inspectRegularServiceFile(filePath: string) {
   }
 }
 
-export function readSmallServiceFile(filePath: string, limit: number): string | undefined {
-  const stat = inspectRegularServiceFile(filePath);
+export function readSmallServiceFile(
+  filePath: string,
+  limit: number,
+  options?: { readonly allowHardlink: boolean },
+): string | undefined {
+  const stat = options?.allowHardlink
+    ? NodeFS.lstatSync(filePath, { bigint: true, throwIfNoEntry: false })
+    : inspectRegularServiceFile(filePath);
   if (stat === undefined) return undefined;
+  if (!stat.isFile()) throw new Error("Expected a regular service file.");
   const descriptor = NodeFS.openSync(
     filePath,
     NodeFS.constants.O_RDONLY |

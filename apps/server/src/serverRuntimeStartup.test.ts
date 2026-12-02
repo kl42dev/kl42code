@@ -1177,6 +1177,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
               SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
             );
           }
+          yield* fs.remove(`${fixture.stateDir}/environment-restore-journal.json`);
+          yield* fs.writeFileString(
+            `${fixture.stateDir}/.service-update-pending`,
+            JSON.stringify({
+              updateId: "pending-update",
+              launcherBaseDir: fixture.baseDir,
+            }),
+          );
+          const pendingError = yield* Command.runWith(CliServer.serveCommand, {
+            version: "0.0.0-test",
+          })(["--base-dir", fixture.baseDir, "--port", "3773", "--host", "127.0.0.1"]).pipe(
+            Effect.provide(preloadLayer),
+            Effect.flip,
+          );
+          assert.instanceOf(pendingError, SecretStoreAdmission.ServerSecretStoreMaintenanceError);
+          if (pendingError instanceof SecretStoreAdmission.ServerSecretStoreMaintenanceError) {
+            assert.equal(pendingError.reason, "service_update_pending");
+            assert.equal(
+              pendingError[Runtime.errorExitCode],
+              SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
+            );
+          }
           assert.isTrue(yield* fs.exists(files.request));
         }),
     );
