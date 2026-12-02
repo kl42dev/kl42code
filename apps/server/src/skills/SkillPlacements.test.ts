@@ -3074,4 +3074,160 @@ await runSkillMutationWorker({
         }),
       ),
   );
+
+  it.live(
+    "re-reads bound receipt after failed settle finish (lost ack returns terminal receipt) and maps codec/defect/interrupt at every receipt read to storage-error(opId) (R-79 / P2-3)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          for (const cut of [
+            "lost-ack-sql",
+            "lost-ack-defect",
+            "lost-ack-interrupt",
+            "finish-sql",
+            "finish-defect",
+            "finish-interrupt",
+            "decode-before",
+            "read-before-defect",
+            "read-before-interrupt",
+            "decode-after",
+            "read-after-defect",
+            "read-after-interrupt",
+          ] as const) {
+            const fx = yield* createFixture();
+            const reqId = SkillOperationRequestId.make(`req-r79-p2-3-${cut}`);
+            const sqlErr = new SqlError.SqlError({
+              reason: new SqlError.UnknownError({ cause: new Error(`injected ${cut}`) }),
+            });
+            let recoveryFinishes = 0;
+            let readFault = false;
+            let reservedId: string | undefined;
+            const isBeforeReadFault =
+              cut === "decode-before" ||
+              cut === "read-before-defect" ||
+              cut === "read-before-interrupt";
+
+            const layer = fx.buildRuntimeLayer({
+              wrapStore: (real) => ({
+                ...real,
+                insertCopyPlacement: (draft, receipt) =>
+                  Effect.gen(function* () {
+                    yield* real.insertCopyPlacement(draft, receipt);
+                    if (isBeforeReadFault) {
+                      readFault = true;
+                    }
+                    return yield* Effect.fail(sqlErr);
+                  }),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                reserve: (...args) =>
+                  Effect.tap(real.reserve(...args), (result) =>
+                    Effect.sync(() => {
+                      reservedId = result.operation.opId;
+                    }),
+                  ),
+                findByRequest: (...args) =>
+                  Effect.suspend(() => {
+                    if (!readFault) return real.findByRequest(...args);
+                    readFault = false;
+                    if (cut === "read-before-defect" || cut === "read-after-defect") {
+                      return Effect.die(new Error("read defect"));
+                    }
+                    if (cut === "read-before-interrupt" || cut === "read-after-interrupt") {
+                      return Effect.interrupt;
+                    }
+                    return Effect.andThen(
+                      real.prepareStepReceipt({
+                        version: 1,
+                        kind: "tree",
+                        identity: { dev: "x", ino: "1" },
+                        contentModeDigest: "invalid",
+                      }),
+                      real.findByRequest(...args),
+                    );
+                  }),
+                finish: (id, status, details) =>
+                  Effect.suspend(() => {
+                    if (status !== "repair-required") return real.finish(id, status, details);
+                    recoveryFinishes += 1;
+                    if (cut === "finish-sql") return Effect.fail(sqlErr);
+                    if (cut === "finish-defect") return Effect.die(new Error("finish defect"));
+                    if (cut === "finish-interrupt") return Effect.interrupt;
+                    if (cut === "lost-ack-sql") {
+                      return Effect.andThen(real.finish(id, status, details), Effect.fail(sqlErr));
+                    }
+                    if (cut === "lost-ack-defect") {
+                      return Effect.andThen(
+                        real.finish(id, status, details),
+                        Effect.die(new Error("post-commit finish defect")),
+                      );
+                    }
+                    if (cut === "lost-ack-interrupt") {
+                      return Effect.andThen(real.finish(id, status, details), Effect.interrupt);
+                    }
+                    return Effect.tap(real.finish(id, status, details), () =>
+                      Effect.sync(() => {
+                        readFault = true;
+                      }),
+                    );
+                  }),
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              const journal = yield* Journal.SkillOperationJournal;
+              yield* executor.classifyOnStart();
+
+              const ref = yield* fx.importPackage(library, {
+                packageId: `ws-r79-p2-3-${cut}`,
+                componentId: "p23",
+                skillMd: "---\nname: p23\ndescription: R-79 settle read/finish cuts\n---\nBody\n",
+              });
+              const preview = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: `P23-${cut}`,
+                ref,
+              });
+              assert.strictEqual(preview.status, "ready");
+              if (preview.status !== "ready") return;
+
+              const apply = placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: reqId,
+              });
+
+              if (cut.startsWith("lost-ack-")) {
+                const res = yield* apply;
+                assert.strictEqual(res.receipt, "reserved");
+                assert.strictEqual(res.operation.opId, reservedId);
+                assert.strictEqual(res.operation.status, "repair-required");
+                assert.strictEqual(recoveryFinishes, 1);
+              } else {
+                const err = yield* Effect.flip(apply);
+                assert.strictEqual(err.reason, "storage-error", cut);
+                assert.strictEqual(err.opId, reservedId, cut);
+                assert.strictEqual(recoveryFinishes, isBeforeReadFault ? 0 : 1, cut);
+                const persisted = yield* journal.findByRequest(SESSION.sessionId, reqId);
+                const expectedRowStatus =
+                  cut === "decode-after" ||
+                  cut === "read-after-defect" ||
+                  cut === "read-after-interrupt"
+                    ? "repair-required"
+                    : "pending";
+                assert.strictEqual(persisted?.status, expectedRowStatus, cut);
+              }
+            }).pipe(Effect.provide(layer));
+          }
+        }),
+      ),
+  );
 });

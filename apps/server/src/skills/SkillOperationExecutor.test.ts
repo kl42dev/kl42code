@@ -5531,4 +5531,204 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         assert.strictEqual(finishCalls, 1);
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "preserves pending R-59 receipt and settles COMMIT-cut when refresh/finish/reread defects or internally interrupts while keeping external caller cancellation effective (R-79 / P2-3)",
+    () =>
+      Effect.gen(function* () {
+        for (const mode of ["defect", "sync-throw", "internal-interrupt"] as const) {
+          let failFinish = true;
+          let armRefreshFault = false;
+          let replayReads = 0;
+          const h = yield* makeHarness({
+            wrapJournal: (real) => ({
+              ...real,
+              finish: (...args) =>
+                failFinish ? Effect.fail(sqlFailure("outage")) : real.finish(...args),
+              findByRequest: (...args) =>
+                Effect.suspend(() => {
+                  if (armRefreshFault) {
+                    replayReads += 1;
+                    if (replayReads === 2) {
+                      if (mode === "defect") return Effect.die(new Error("refresh defect"));
+                      if (mode === "sync-throw") throw new Error("refresh sync throw");
+                      return Effect.interrupt;
+                    }
+                  }
+                  return real.findByRequest(...args);
+                }),
+            }),
+          });
+          yield* h.executor.classifyOnStart();
+          const rev = yield* issueReview(h.reviews);
+          const reqId = SkillOperationRequestId.make(`req-r79-refresh-${mode}`);
+          const firstErr = yield* Effect.flip(
+            h.executor.execute({
+              session: ordinarySession(),
+              environmentId: ENV_ID,
+              reviewId: rev.reviewId,
+              requestId: reqId,
+              operationClass: "filesystem",
+              direction: "forward",
+              seal: () => Effect.succeed(makeSimplePlan()),
+            }),
+          );
+          assert.strictEqual(firstErr.reason, "storage-error");
+          assert.isDefined(firstErr.opId);
+
+          armRefreshFault = true;
+          const replay = yield* h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: rev.reviewId,
+            requestId: reqId,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          });
+          armRefreshFault = false;
+          assert.strictEqual(replayReads, 2);
+          assert.strictEqual(replay.receipt, "existing");
+          assert.strictEqual(replay.operation.opId, firstErr.opId);
+          assert.strictEqual(replay.operation.status, "pending");
+          failFinish = false;
+        }
+
+        // External caller cancellation while awaiting R-59 refresh still interrupts the caller.
+        let failFinish = true;
+        let armHoldRefresh = false;
+        let holdReads = 0;
+        const enteredRefresh = Deferred.makeUnsafe<void>();
+        const releaseRefresh = yield* makeGate();
+        const hCancel = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            finish: (...args) =>
+              failFinish ? Effect.fail(sqlFailure("outage")) : real.finish(...args),
+            findByRequest: (...args) =>
+              Effect.suspend(() => {
+                if (armHoldRefresh) {
+                  holdReads += 1;
+                  if (holdReads === 2) {
+                    return Deferred.succeed(enteredRefresh, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseRefresh)),
+                      Effect.andThen(real.findByRequest(...args)),
+                    );
+                  }
+                }
+                return real.findByRequest(...args);
+              }),
+          }),
+        });
+        yield* hCancel.executor.classifyOnStart();
+        const revCancel = yield* issueReview(hCancel.reviews);
+        const reqCancel = SkillOperationRequestId.make("req-r79-refresh-cancel");
+        yield* Effect.flip(
+          hCancel.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revCancel.reviewId,
+            requestId: reqCancel,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          }),
+        );
+        armHoldRefresh = true;
+        const caller = yield* Effect.forkScoped(
+          hCancel.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revCancel.reviewId,
+            requestId: reqCancel,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          }),
+        );
+        yield* Deferred.await(enteredRefresh);
+        yield* Fiber.interrupt(caller);
+        const callerExit = yield* Fiber.await(caller);
+        assert.isTrue(Exit.isFailure(callerExit) && Cause.hasInterruptsOnly(callerExit.cause));
+        failFinish = false;
+
+        // Reserve COMMIT-cut: if finish commits then defects, reread returns the terminal row to joiner;
+        // if reread defects/interrupts, joiner still receives the found snapshot without leaking a defect.
+        for (const cut of [
+          "finish-lost-ack-defect",
+          "reread-defect",
+          "reread-interrupt",
+        ] as const) {
+          const reserveCommitted = Deferred.makeUnsafe<void>();
+          const releaseReserve = yield* makeGate();
+          let cutReads = 0;
+          let failNextReread = false;
+          const hCut = yield* makeHarness({
+            wrapJournal: (real) => ({
+              ...real,
+              reserve: (...args) =>
+                Effect.gen(function* () {
+                  yield* real.reserve(...args);
+                  yield* Deferred.succeed(reserveCommitted, undefined);
+                  yield* Deferred.await(releaseReserve);
+                  return yield* Effect.fail(sqlFailure("lost reserve reply"));
+                }),
+              finish: (...args) =>
+                Effect.suspend(() => {
+                  if (cut === "finish-lost-ack-defect") {
+                    return Effect.andThen(
+                      real.finish(...args),
+                      Effect.die(new Error("commit-cut finish defect")),
+                    );
+                  }
+                  return Effect.tap(real.finish(...args), () =>
+                    Effect.sync(() => {
+                      failNextReread = true;
+                    }),
+                  );
+                }),
+              findByRequest: (...args) =>
+                Effect.suspend(() => {
+                  if (failNextReread) {
+                    cutReads += 1;
+                    failNextReread = false;
+                    if (cut === "reread-defect") return Effect.die(new Error("cut reread defect"));
+                    return Effect.interrupt;
+                  }
+                  return real.findByRequest(...args);
+                }),
+            }),
+          });
+          yield* hCut.executor.classifyOnStart();
+          const revCut = yield* issueReview(hCut.reviews);
+          const reqCut = SkillOperationRequestId.make(`req-r79-commit-cut-${cut}`);
+          const makeReq = () => ({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revCut.reviewId,
+            requestId: reqCut,
+            operationClass: "filesystem" as const,
+            direction: "forward" as const,
+            seal: () => Effect.succeed(makeSimplePlan()),
+          });
+          const initiator = yield* Effect.forkScoped(Effect.exit(hCut.executor.execute(makeReq())));
+          yield* Deferred.await(reserveCommitted);
+          const joiner = yield* Effect.forkScoped(hCut.executor.execute(makeReq()), {
+            startImmediately: true,
+          });
+          yield* Deferred.succeed(releaseReserve, undefined);
+
+          const initiatorExit = yield* Fiber.join(initiator);
+          assert.strictEqual(failReason(initiatorExit), "storage-error", cut);
+          const joinerRes = yield* Fiber.join(joiner);
+          assert.strictEqual(joinerRes.receipt, "existing", cut);
+          if (cut === "finish-lost-ack-defect") {
+            assert.strictEqual(joinerRes.operation.status, "conflict", cut);
+          } else {
+            assert.strictEqual(cutReads, 1, cut);
+            assert.strictEqual(joinerRes.operation.status, "pending", cut);
+          }
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
 });
