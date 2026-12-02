@@ -26,7 +26,7 @@ import * as Worker from "./SkillMutationWorker.ts";
 import type * as Journal from "./SkillOperationJournal.ts";
 import {
   SkillOperationExecutorError,
-  observeOperation,
+  observeOperationOutcome,
   type SkillJournalOperation,
 } from "./SkillOperationObservation.ts";
 import type { SkillTreeImage } from "./skillTreeObservation.ts";
@@ -245,11 +245,14 @@ describe("skillCopyRecovery", () => {
           { state: "pending", receipt: null },
           { state: "pending", receipt: null },
         ]);
-        const obsZero = yield* observeOperation(worker, zeroOp, observer);
-        assert.deepStrictEqual(obsZero, [images[0]!.preimage, images[1]!.preimage]);
+        const obsZero = yield* observeOperationOutcome(worker, zeroOp, observer);
+        assert.strictEqual(obsZero.kind, "proved");
+        if (obsZero.kind === "proved") {
+          assert.deepStrictEqual(obsZero.images, [images[0]!.preimage, images[1]!.preimage]);
+        }
         assert.isFalse(observer.isSafePartialPrefix?.(zeroOp, 0, plan));
 
-        // 2. Unmarked exclude write at pending step 0 -> null (repair-required).
+        // 2. Unmarked exclude write at pending step 0 -> inconclusive (repair-required).
         currentExclude = {
           status: "ok",
           blockPresent: true,
@@ -257,31 +260,40 @@ describe("skillCopyRecovery", () => {
           hasReservedSlotRules: true,
           managedLeaves: [],
         };
-        assert.isNull(yield* observeOperation(worker, zeroOp, observer));
+        assert.deepStrictEqual(yield* observeOperationOutcome(worker, zeroOp, observer), {
+          kind: "inconclusive",
+        });
 
         // 3. Marked exclude-only with absent leaf -> [post0, pre1] and safe partial prefix.
         const partialOp = makeOperation(plan, [
           { state: "done", receipt: excludeReceipt },
           { state: "pending", receipt: null },
         ]);
-        const obsPartial = yield* observeOperation(worker, partialOp, observer);
-        assert.deepStrictEqual(obsPartial, [images[0]!.postimage, images[1]!.preimage]);
+        const obsPartial = yield* observeOperationOutcome(worker, partialOp, observer);
+        assert.strictEqual(obsPartial.kind, "proved");
+        if (obsPartial.kind === "proved") {
+          assert.deepStrictEqual(obsPartial.images, [images[0]!.postimage, images[1]!.preimage]);
+        }
         assert.isTrue(observer.isSafePartialPrefix?.(partialOp, 1, plan));
 
-        // 4. Leftover stage slot for this operation -> null (repair-required).
+        // 4. Leftover stage slot for this operation -> inconclusive (repair-required).
         currentLeftovers = [{ operationId: OP_ID, kind: "stage" }];
-        assert.isNull(yield* observeOperation(worker, partialOp, observer));
+        assert.deepStrictEqual(yield* observeOperationOutcome(worker, partialOp, observer), {
+          kind: "inconclusive",
+        });
         currentLeftovers = [];
 
-        // 5. Complete unmarked publish (leaf present while publish-copy is still pending) -> null with 0 worker.observe calls!
+        // 5. Complete unmarked publish (leaf present while publish-copy is still pending) -> inconclusive with 0 worker.observe calls!
         observeCalls = 0;
         currentProved = makeProved({
           entry: { kind: "present", type: "Directory", identity: { dev: 1n, ino: 99n } },
         });
-        assert.isNull(yield* observeOperation(worker, partialOp, observer));
+        assert.deepStrictEqual(yield* observeOperationOutcome(worker, partialOp, observer), {
+          kind: "inconclusive",
+        });
         assert.strictEqual(observeCalls, 0);
 
-        // 6. R-64 wrong-case leaf spelling on done publish-copy -> null with 0 worker.observe calls!
+        // 6. R-64 wrong-case leaf spelling on done publish-copy -> inconclusive with 0 worker.observe calls!
         const doneOp = makeOperation(plan, [
           { state: "done", receipt: excludeReceipt },
           { state: "done", receipt: treeReceipt },
@@ -291,7 +303,9 @@ describe("skillCopyRecovery", () => {
           leaf: "demo-skill",
           entry: { kind: "present", type: "Directory", identity: { dev: 1n, ino: 99n } },
         });
-        assert.isNull(yield* observeOperation(worker, doneOp, observer));
+        assert.deepStrictEqual(yield* observeOperationOutcome(worker, doneOp, observer), {
+          kind: "inconclusive",
+        });
         assert.strictEqual(observeCalls, 0);
 
         // 7. Exact spelling + matching tree image -> [post0, post1] in 1 worker.observe call.
@@ -301,16 +315,21 @@ describe("skillCopyRecovery", () => {
           entry: { kind: "present", type: "Directory", identity: { dev: 1n, ino: 99n } },
         });
         currentObserveResult = sampleTreeImage;
-        const obsDone = yield* observeOperation(worker, doneOp, observer);
-        assert.deepStrictEqual(obsDone, [images[0]!.postimage, images[1]!.postimage]);
+        const obsDone = yield* observeOperationOutcome(worker, doneOp, observer);
+        assert.strictEqual(obsDone.kind, "proved");
+        if (obsDone.kind === "proved") {
+          assert.deepStrictEqual(obsDone.images, [images[0]!.postimage, images[1]!.postimage]);
+        }
         assert.strictEqual(observeCalls, 1);
 
-        // 8. Tampered tree digest inside leaf -> null (repair-required).
+        // 8. Tampered tree digest inside leaf -> inconclusive (repair-required).
         currentObserveResult = {
           ...sampleTreeImage,
           digest: `sha256:${"9".repeat(64)}` as LibraryContentDigest,
         };
-        assert.isNull(yield* observeOperation(worker, doneOp, observer));
+        assert.deepStrictEqual(yield* observeOperationOutcome(worker, doneOp, observer), {
+          kind: "inconclusive",
+        });
 
         // 9. Startup observer classifies a pending op whose final step is marked done as repair-required without reading the tree.
         observeCalls = 0;
@@ -320,7 +339,9 @@ describe("skillCopyRecovery", () => {
           Effect.provideService(Excludes.GitSkillExcludes, excludes),
           Effect.provideService(Worker.SkillMutationWorker, worker),
         );
-        assert.isNull(yield* observeOperation(worker, doneOp, startupObserver));
+        assert.deepStrictEqual(yield* observeOperationOutcome(worker, doneOp, startupObserver), {
+          kind: "inconclusive",
+        });
         assert.strictEqual(observeCalls, 0);
       }),
   );

@@ -119,16 +119,12 @@ const make = Effect.gen(function* () {
     innerPlan?: Schema.Json,
     inspector?: SkillOperationObserver,
   ) {
-    const partialSafety = evaluateSafePartialPrefix(inspector, operation, visibleSteps, innerPlan);
-
-    let status: SkillOps.SkillOperationFinishedStatus;
-    if (visibleSteps === operation.steps.length) {
-      status = "applied";
-    } else if (partialSafety === "safe") {
-      status = "partial";
-    } else {
-      status = "repair-required";
-    }
+    const status: SkillOps.SkillOperationFinishedStatus =
+      visibleSteps === operation.steps.length
+        ? "applied"
+        : evaluateSafePartialPrefix(inspector, operation, visibleSteps, innerPlan) === "safe"
+          ? "partial"
+          : "repair-required";
 
     const preparedDetails = yield* prepareFinishDetails(
       journal,

@@ -244,16 +244,6 @@ export const observeOperationOutcome = Effect.fnUntraced(function* (
   return Exit.isSuccess(exit) ? exit.value : { kind: "inconclusive" };
 });
 
-export const observeOperation = Effect.fnUntraced(function* (
-  worker: Worker.SkillMutationWorker["Service"],
-  operation: SkillJournalOperation,
-  observer?: SkillOperationObserver,
-  decodedPlans?: Map<SkillOps.SkillOperationId, Schema.Json>,
-) {
-  const result = yield* observeOperationOutcome(worker, operation, observer, decodedPlans);
-  return result.kind === "proved" ? result.images : null;
-});
-
 export function proveOperationUnchanged(
   worker: Worker.SkillMutationWorker["Service"],
   operation: SkillJournalOperation,

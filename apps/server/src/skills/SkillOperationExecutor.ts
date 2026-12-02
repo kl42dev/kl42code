@@ -147,7 +147,7 @@ type OwnerSettlement =
 type ActiveOperationOwner = {
   readonly requestKey: string;
   readonly identity: ReplayIdentity;
-  phase: "preparing" | "reserving" | "executing" | "settling" | "done";
+  phase: "preparing" | "reserving" | "executing" | "done";
   fiber: Fiber.Fiber<OwnerSettlement, SkillOperationExecutorError> | null;
   readonly settled: Deferred.Deferred<OwnerSettlement, SkillOperationExecutorError>;
   publishedSettlement: Exit.Exit<OwnerSettlement, SkillOperationExecutorError> | null;
@@ -329,19 +329,19 @@ function withStepDone(
 
 type ForwardDiagnosis = { readonly reason?: string | undefined; readonly unsent: boolean };
 
+type ForwardExit = Exit.Exit<
+  ForwardDiagnosis,
+  | Worker.SkillMutationWorkerError
+  | SkillOperationExecutorError
+  | SkillOperationJournalFailure
+  | SkillOperationSettlementError
+>;
+
 function exitFailureCause(cause: Cause.Cause<unknown>): unknown {
   return Option.getOrUndefined(Cause.findErrorOption(cause)) ?? Cause.squash(cause);
 }
 
-function diagnoseForwardExit(
-  exit: Exit.Exit<
-    ForwardDiagnosis,
-    | Worker.SkillMutationWorkerError
-    | SkillOperationExecutorError
-    | SkillOperationJournalFailure
-    | SkillOperationSettlementError
-  >,
-): ForwardDiagnosis {
+function diagnoseForwardExit(exit: ForwardExit): ForwardDiagnosis {
   if (Exit.isSuccess(exit)) {
     return exit.value;
   }
@@ -451,22 +451,20 @@ const make = Effect.gen(function* () {
     warningMessage: string,
     sqlOnlyWarning: boolean,
   ): Effect.Effect<void, never> =>
-    Effect.exit(
-      Effect.suspend(() => {
-        if (Exit.isSuccess(exit)) {
-          return Effect.void;
-        }
-        const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-        if (error === undefined || (sqlOnlyWarning && !isSqlError(error))) {
-          return Effect.void;
-        }
-        return logSettlementWarning(
-          warningMessage,
-          error as SkillOperationJournalFailure | SkillOperationExecutorError,
-          opId,
-        );
-      }),
-    ).pipe(Effect.asVoid);
+    Exit.isSuccess(exit)
+      ? Effect.void
+      : Effect.exit(
+          Effect.suspend(() => {
+            const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+            return error !== undefined && (!sqlOnlyWarning || isSqlError(error))
+              ? logSettlementWarning(
+                  warningMessage,
+                  error as SkillOperationJournalFailure | SkillOperationExecutorError,
+                  opId,
+                )
+              : Effect.void;
+          }),
+        ).pipe(Effect.asVoid);
 
   const attemptFinish = Effect.fnUntraced(function* (
     opId: SkillOps.SkillOperationId,
@@ -490,16 +488,11 @@ const make = Effect.gen(function* () {
       toReviewRefusal,
     );
 
-  const observerForPlan = (
-    sealedPlan: SkillOperationSealedPlan,
-  ): SkillOperationObserver | undefined =>
-    sealedPlan.observer ?? config.startupInspectors?.[sealedPlan.kind];
-
   const safeObserverForPlan = (
     sealedPlan: SkillOperationSealedPlan,
   ): SkillOperationObserver | undefined => {
     try {
-      return observerForPlan(sealedPlan);
+      return sealedPlan.observer ?? config.startupInspectors?.[sealedPlan.kind];
     } catch {
       return undefined;
     }
@@ -535,13 +528,12 @@ const make = Effect.gen(function* () {
   const executeSteps = Effect.fnUntraced(function* (
     reservedOperation: SkillJournalOperation,
     sealedPlan: SkillOperationSealedPlan,
-    owner: ActiveOperationOwner,
     context: ExecutionRequestContext,
   ) {
     const { opId } = reservedOperation;
 
     const runForward = Effect.fnUntraced(function* () {
-      const observer = observerForPlan(sealedPlan);
+      const observer = sealedPlan.observer ?? config.startupInspectors?.[sealedPlan.kind];
       let currentOperation = reservedOperation;
       for (let ordinal = 0; ordinal < sealedPlan.steps.length; ordinal += 1) {
         if (stopping) {
@@ -581,9 +573,6 @@ const make = Effect.gen(function* () {
               ordinal + 1,
             )
           : undefined;
-        if (isLastStep) {
-          owner.phase = "settling";
-        }
         yield* durable(
           Effect.gen(function* () {
             yield* journal.markStepDone(
@@ -609,13 +598,7 @@ const make = Effect.gen(function* () {
     });
 
     const settleAfterForward = Effect.fnUntraced(function* (
-      forwardExit: Exit.Exit<
-        ForwardDiagnosis,
-        | Worker.SkillMutationWorkerError
-        | SkillOperationExecutorError
-        | SkillOperationJournalFailure
-        | SkillOperationSettlementError
-      >,
+      forwardExit: ForwardExit,
     ): Effect.fn.Return<SkillOperationExecuteResult, SkillOperationExecutorError> {
       yield* warnExit(forwardExit, opId, "Settlement SQL failed", true);
       const diagnosis = diagnoseForwardExit(forwardExit);
@@ -640,7 +623,6 @@ const make = Effect.gen(function* () {
         doneSteps,
         diagnosis.reason,
       );
-      owner.phase = "settling";
       const finishExit = yield* attemptFinish(
         opId,
         observedStatus,
@@ -843,7 +825,7 @@ const make = Effect.gen(function* () {
           return { kind: "result", value: replay } satisfies OwnerSettlement;
         }
         owner.phase = "executing";
-        const executed = yield* executeSteps(reserveResult.operation, sealedPlan, owner, context);
+        const executed = yield* executeSteps(reserveResult.operation, sealedPlan, context);
         return { kind: "result", value: executed } satisfies OwnerSettlement;
       }).pipe(
         // Store the typed settlement under the mask before exiting so a pending stop interrupt at
