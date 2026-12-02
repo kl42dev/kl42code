@@ -288,6 +288,20 @@ Each shared host also needs an approved HTTPS origin reachable by its members, w
 upgrades forwarded to T3. Members exchange relay assertions directly on that host.
 [Share a server in WS Connect](../../docs/user/remote-access.md#share-a-server-in-ws-connect)
 
+### Vault HTTP boundary
+
+Provisioning prepares the keyring and leaves Vault disabled. The installed
+relay responds to the Vault prefix with an empty, no-store 404. Capabilities
+keep the existing response shape.
+
+The gated Vault API requires the configured proxy as the actual TCP peer and
+one `X-Forwarded-Proto: https` header. The proxy must strip incoming forwarded
+headers and add its own HTTPS assertion. Browser requests use exact approved
+origins. A native request may omit Origin under the same proxy check. The
+backup archives `WS_CONNECT_VAULT_ALLOWED_ORIGINS` as public configuration
+when supplied. Use comma-separated canonical HTTPS origins without path
+components.
+
 ### Backup and restore
 
 For backup, `psql` and `pg_dump` must match the server's PostgreSQL major version.

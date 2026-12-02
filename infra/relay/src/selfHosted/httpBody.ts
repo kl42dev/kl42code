@@ -1,3 +1,4 @@
+import { parseUnambiguousJson } from "@t3tools/contracts/library";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
@@ -12,18 +13,33 @@ export const SHORT_BODY_DEADLINE = "2 seconds";
 export const jsonDecoder = <S extends Schema.Decoder<unknown>>(schema: S) =>
   Schema.decodeEffect(Schema.fromJsonString(schema), { onExcessProperty: "error" });
 
+export function strictJsonDecoder<S extends Schema.Decoder<unknown>>(schema: S) {
+  const decode = Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" });
+  return (input: string): Effect.Effect<S["Type"], Schema.SchemaError | LocalAuthError> => {
+    const json = parseUnambiguousJson(input);
+    return json.ok
+      ? decode(json.value)
+      : Effect.fail(new LocalAuthError({ code: "invalid_input" }));
+  };
+}
+
 type BodyReadOptions = {
   readonly limit?: number | undefined;
   readonly allowMissingContentType?: boolean;
+  readonly preserveBom?: boolean;
 };
 
 export const body = Effect.fn("wsConnect.http.jsonBody")(
-  function* <A>(
-    decode: (input: string) => Effect.Effect<A, Schema.SchemaError>,
+  function* <A, E>(
+    decode: (input: string) => Effect.Effect<A, E>,
     _timeout?: Duration.Input,
     options?: BodyReadOptions,
   ) {
-    const { limit = AUTH_BODY_LIMIT, allowMissingContentType = false } = options ?? {};
+    const {
+      limit = AUTH_BODY_LIMIT,
+      allowMissingContentType = false,
+      preserveBom = false,
+    } = options ?? {};
     const request = yield* HttpServerRequest.HttpServerRequest;
     if (Number(request.headers["content-length"]) > limit) {
       return yield* new LocalAuthError({ code: "request_too_large" });
@@ -33,30 +49,34 @@ export const body = Effect.fn("wsConnect.http.jsonBody")(
     if (!/^application\/json(?:\s*;|$)/i.test(contentType)) {
       return yield* new LocalAuthError({ code: "invalid_input" });
     }
-    const { bytes, used } = yield* Stream.runFoldEffect(
-      request.stream,
-      () => ({ bytes: new Uint8Array(limit), used: 0 }),
-      (state, chunk) => {
-        if (state.used + chunk.byteLength > limit) {
-          return Effect.fail(new LocalAuthError({ code: "request_too_large" }));
-        }
-        state.bytes.set(chunk, state.used);
-        state.used += chunk.byteLength;
-        return Effect.succeed(state);
-      },
-    ).pipe(
-      Effect.catchTags({
-        HttpServerError: () => Effect.fail(new LocalAuthError({ code: "invalid_input" })),
-      }),
-    );
-    const text = yield* Effect.try({
-      try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, used)),
-      catch: () => new LocalAuthError({ code: "invalid_input" }),
-    });
-    bytes.fill(0);
-    return yield* decode(text).pipe(
-      Effect.mapError(() => new LocalAuthError({ code: "invalid_input" })),
-    );
+    const bytes = new Uint8Array(limit);
+    return yield* Effect.gen(function* () {
+      const used = yield* Stream.runFoldEffect(
+        request.stream,
+        () => 0,
+        (used, chunk) => {
+          if (used + chunk.byteLength > limit) {
+            return Effect.fail(new LocalAuthError({ code: "request_too_large" }));
+          }
+          bytes.set(chunk, used);
+          return Effect.succeed(used + chunk.byteLength);
+        },
+      ).pipe(
+        Effect.catchTags({
+          HttpServerError: () => Effect.fail(new LocalAuthError({ code: "invalid_input" })),
+        }),
+      );
+      const text = yield* Effect.try({
+        try: () =>
+          new TextDecoder("utf-8", { fatal: true, ignoreBOM: preserveBom }).decode(
+            bytes.subarray(0, used),
+          ),
+        catch: () => new LocalAuthError({ code: "invalid_input" }),
+      });
+      return yield* decode(text).pipe(
+        Effect.mapError(() => new LocalAuthError({ code: "invalid_input" })),
+      );
+    }).pipe(Effect.ensuring(Effect.sync(() => bytes.fill(0))));
   },
   (read, _decode, duration = "10 seconds", _options?: BodyReadOptions) =>
     read.pipe(

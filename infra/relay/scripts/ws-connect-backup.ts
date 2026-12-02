@@ -29,6 +29,7 @@ const relayRoot = NodeURL.fileURLToPath(new URL("../", import.meta.url));
 const issuerVariable = "WS_CONNECT_TEAM_HOST_ISSUER";
 const keyVariable = "WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE";
 const vaultKeyVariable = "WS_CONNECT_VAULT_KEY_FILE";
+const vaultOriginsVariable = "WS_CONNECT_VAULT_ALLOWED_ORIGINS";
 const backupUrlVariable = "WS_CONNECT_BACKUP_DATABASE_URL";
 const restoreUrlVariable = "WS_CONNECT_RESTORE_DATABASE_URL";
 const liveUrlVariable = "WS_CONNECT_DATABASE_URL";
@@ -37,6 +38,7 @@ const configVariables = [
   "WS_CONNECT_HOST",
   "WS_CONNECT_PORT",
   "WS_CONNECT_TRUSTED_PROXY_IP",
+  vaultOriginsVariable,
 ];
 const members = ["database.pgdump", "signing-key.pem", "config.env"] as const;
 const hashPattern = /^[a-f0-9]{64}$/u;
@@ -114,7 +116,10 @@ function configFile(env: NodeJS.ProcessEnv) {
             ? /^\d{1,5}$/u.test(value) && Number(value) <= 65535
             : name === "WS_CONNECT_TRUSTED_PROXY_IP"
               ? NodeNet.isIP(value) !== 0
-              : NodeNet.isIP(value) !== 0 || /^[\p{L}\p{N}_.-]+$/u.test(value);
+              : name === vaultOriginsVariable
+                ? value === "" ||
+                  value.split(",").every((origin) => !origin.includes("'") && isIssuer(origin))
+                : NodeNet.isIP(value) !== 0 || /^[\p{L}\p{N}_.-]+$/u.test(value);
       requireBackup(valid, `Invalid public relay configuration for ${name}.`);
       return [`${name}='${value}'\n`];
     })

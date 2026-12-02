@@ -115,6 +115,20 @@ outcome, size and time checks before it can confirm cancellation.
 - T3 Connect: [`cloud/CloudLink.ts`](apps/server/src/cloud/CloudLink.ts), [`EnvironmentConnector.ts`](infra/relay/src/environments/EnvironmentConnector.ts)
 - Desktop preview isolation: [`preview/WebviewPreferences.ts`](apps/desktop/src/preview/WebviewPreferences.ts)
 
+## Self-hosted WS Connect Vault
+
+The relay ships with the Vault routes dormant. The gated human API uses the
+separate WS Connect account bearer and checks current account admission and
+Private ownership or Team membership in the action transaction. A current
+Team admin can also purge archived items and read Team Vault audit. An
+installation administrator's role grants access to installation Vault audit.
+
+The relay handles clear fields in memory during writes and audited reveals.
+PostgreSQL and its regular backup carry encrypted item envelopes. The relay
+operator keeps keyring escrow separate from the database backup. The Vault
+transport requires a trusted TLS proxy and checks browser origins. A reveal
+returns the field after the audit commits. See the [relay operator guide](infra/relay/README.md#vault-http-boundary).
+
 ## How to audit and triage
 
 - Name the precondition first. If a chain starts with "the attacker holds a

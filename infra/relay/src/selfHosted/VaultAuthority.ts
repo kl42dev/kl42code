@@ -1,8 +1,12 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import * as Effect from "effect/Effect";
 
 import * as RelayDb from "../db.ts";
-import { wsVaultAccounts } from "../persistence/wsConnectVaultSchema.ts";
+import { wsConnectTeamMembers } from "../persistence/wsConnectTeamSchema.ts";
+import { wsVaultAccounts, type wsVaultState } from "../persistence/wsConnectVaultSchema.ts";
+import type { LockedAccount } from "./AdminGuard.ts";
+import { lockActiveMembership } from "./LegacyTeam.ts";
+import type { VaultRing } from "./vaultKeyFiles.ts";
 
 export const resetRestoredAccounts = Effect.fn("wsConnect.vaultAuthority.resetRestoredAccounts")(
   function* () {
@@ -49,4 +53,187 @@ export const replaceAccountAuthority = Effect.fn(
         authEpoch: sql`${wsVaultAccounts.authEpoch} + 1`,
       },
     });
+});
+
+export type VaultAction =
+  | "status"
+  | "list_spaces"
+  | "create"
+  | "list_items"
+  | "get_item"
+  | "edit"
+  | "set_archive"
+  | "purge"
+  | "reveal"
+  | "read_audit"
+  | "read_installation_audit";
+
+export type VaultOwner =
+  | { readonly kind: "private"; readonly ownerUserId: string }
+  | { readonly kind: "team"; readonly teamId: string };
+
+export type VaultAuthorityInput = {
+  readonly state: Pick<typeof wsVaultState.$inferSelect, "lifecycle" | "restoreIncarnation">;
+  readonly mode: typeof wsVaultState.$inferSelect.authorityMode;
+  readonly ringMatches: boolean;
+  readonly actor: Pick<LockedAccount, "userId" | "state" | "enabled" | "role"> | undefined;
+  readonly admittedIncarnation: string | null;
+  readonly action: VaultAction;
+  readonly target:
+    | "unresolved"
+    | Extract<VaultOwner, { kind: "private" }>
+    | (Extract<VaultOwner, { kind: "team" }> & {
+        readonly active: boolean;
+        readonly role: typeof wsConnectTeamMembers.$inferSelect.role | undefined;
+      })
+    | undefined;
+};
+
+type AuthorityRefusal =
+  | "not_found"
+  | "vault_unavailable"
+  | "invalid_session"
+  | "vault_not_admitted"
+  | "forbidden";
+
+export type VaultAuthorityDecision =
+  | VaultOwner
+  | { readonly kind: "resolve_scope" }
+  | { readonly kind: "status"; readonly admitted: boolean }
+  | { readonly kind: "spaces"; readonly actorId: string }
+  | { readonly kind: "installation" }
+  | { readonly kind: "deny"; readonly code: AuthorityRefusal };
+
+const deny = (code: AuthorityRefusal): VaultAuthorityDecision => ({ kind: "deny", code });
+
+export function decideVaultAuthority({
+  state,
+  mode,
+  ringMatches,
+  actor,
+  admittedIncarnation,
+  action,
+  target,
+}: VaultAuthorityInput): VaultAuthorityDecision {
+  const availability = vaultAvailability(state, mode, ringMatches);
+  if (availability !== undefined) return deny(availability);
+  if (actor?.state !== "active" || !actor.enabled) return deny("invalid_session");
+
+  const admitted = admittedIncarnation === state.restoreIncarnation;
+  if (action === "status") return { kind: "status", admitted };
+  if (!admitted) return deny("vault_not_admitted");
+  if (action === "list_spaces") return { kind: "spaces", actorId: actor.userId };
+  if (action === "read_installation_audit") {
+    return actor.role === "admin" ? { kind: "installation" } : deny("forbidden");
+  }
+  if (target === "unresolved") return { kind: "resolve_scope" };
+  if (target?.kind === "private" && target.ownerUserId === actor.userId) return target;
+  if (target?.kind !== "team" || !target.active || target.role === undefined) {
+    return deny("not_found");
+  }
+  if ((action === "purge" || action === "read_audit") && target.role !== "admin") {
+    return deny("forbidden");
+  }
+  return { kind: "team", teamId: target.teamId };
+}
+
+export type VaultSpaceScope = VaultOwner & { readonly spaceId: string };
+
+type VaultState = typeof wsVaultState.$inferSelect;
+type VaultMode = VaultState["authorityMode"];
+
+export interface VaultAuthoritySelection {
+  readonly selectMode?: (stored: VaultMode) => VaultMode;
+  readonly selectAdmission?: (input: {
+    readonly userId: string;
+    readonly restoreIncarnation: string;
+    readonly stored: string | null;
+  }) => string | null;
+}
+
+function selectedMode(selection: VaultAuthoritySelection, state: VaultState): VaultMode {
+  return selection.selectMode?.(state.authorityMode) ?? state.authorityMode;
+}
+
+function vaultAvailability(
+  state: Pick<VaultState, "lifecycle">,
+  mode: VaultMode,
+  ringMatches: boolean,
+): "not_found" | "vault_unavailable" | undefined {
+  if (state.lifecycle !== "ready" || mode !== "exception") return "not_found";
+  return ringMatches ? undefined : "vault_unavailable";
+}
+
+function matchesKeyWitness(state: VaultState, ring: VaultRing) {
+  return (
+    ring.generation === state.kekGeneration &&
+    ring.activeKeyId === state.activeKekId &&
+    ring.keys.has(ring.activeKeyId)
+  );
+}
+
+export function vaultAvailabilityUnderLock(
+  selection: VaultAuthoritySelection,
+  state: VaultState,
+  ring: VaultRing,
+) {
+  return vaultAvailability(state, selectedMode(selection, state), matchesKeyWitness(state, ring));
+}
+
+export const resolveVaultAuthority = Effect.fn("wsConnect.vaultAuthority.resolve")(function* <E, R>(
+  selection: VaultAuthoritySelection,
+  ring: VaultRing,
+  state: VaultState,
+  actor: LockedAccount,
+  action: VaultAction,
+  readOwner: Effect.Effect<VaultOwner | undefined, E, R>,
+) {
+  const db = yield* RelayDb.RelayDb;
+  const [account] = yield* db
+    .select({ admittedIncarnation: wsVaultAccounts.admittedIncarnation })
+    .from(wsVaultAccounts)
+    .where(eq(wsVaultAccounts.userId, actor.userId))
+    .for("share");
+  const stored = account?.admittedIncarnation ?? null;
+  const admittedIncarnation = selection.selectAdmission
+    ? selection.selectAdmission({
+        userId: actor.userId,
+        restoreIncarnation: state.restoreIncarnation,
+        stored,
+      })
+    : stored;
+
+  const facts = {
+    state,
+    actor,
+    action,
+    admittedIncarnation,
+    mode: selectedMode(selection, state),
+    ringMatches: matchesKeyWitness(state, ring),
+  };
+  const preliminary = decideVaultAuthority({ ...facts, target: "unresolved" });
+  if (preliminary.kind !== "resolve_scope") return preliminary;
+
+  const owner = yield* readOwner;
+  if (owner?.kind === "team" && action === "create") {
+    const [membership] = yield* db
+      .select({ role: wsConnectTeamMembers.role })
+      .from(wsConnectTeamMembers)
+      .where(
+        and(
+          eq(wsConnectTeamMembers.teamId, owner.teamId),
+          eq(wsConnectTeamMembers.userId, actor.userId),
+        ),
+      );
+    if (!membership) return decideVaultAuthority({ ...facts, target: undefined });
+  }
+  const membership =
+    owner?.kind === "team"
+      ? yield* lockActiveMembership(db, actor.userId, owner.teamId)
+      : undefined;
+  const target =
+    owner?.kind === "team"
+      ? { ...owner, active: membership !== undefined, role: membership?.role }
+      : owner;
+  return decideVaultAuthority({ ...facts, target });
 });
