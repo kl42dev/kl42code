@@ -36,7 +36,7 @@ import {
   readAllNativeFd,
   withCheckedDirectoryTail,
   writeAllNativeFd,
-} from "../assets/MediaFile.ts";
+} from "../assets/CheckedDirectory.ts";
 import { isSkillTreeNativeError, type SkillTreeNative } from "../skills/skillTreeNative.ts";
 import { isWithinExactRoot, nativeRealPath } from "../workspace/resolvedPaths.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";

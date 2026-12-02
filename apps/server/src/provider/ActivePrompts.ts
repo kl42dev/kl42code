@@ -68,10 +68,12 @@ import * as Semaphore from "effect/Semaphore";
 
 import {
   createExclusiveFileInCheckedDirectory,
+  unlinkInCheckedDirectory,
+} from "../assets/CheckedDirectory.ts";
+import {
   openMediaFile,
   openWritableMediaFile,
   readMediaFileBytes,
-  unlinkInCheckedDirectory,
   type MediaFileIdentity,
 } from "../assets/MediaFile.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";

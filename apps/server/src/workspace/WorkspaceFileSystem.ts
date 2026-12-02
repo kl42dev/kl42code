@@ -22,12 +22,8 @@ import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 
-import {
-  createExclusiveFileInCheckedDirectory,
-  openMediaFile,
-  openWritableMediaFile,
-  readMediaFileHeader,
-} from "../assets/MediaFile.ts";
+import { createExclusiveFileInCheckedDirectory } from "../assets/CheckedDirectory.ts";
+import { openMediaFile, openWritableMediaFile, readMediaFileHeader } from "../assets/MediaFile.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
