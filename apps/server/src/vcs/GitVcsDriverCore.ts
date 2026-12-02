@@ -68,11 +68,7 @@ import {
   parseRemoteNamesInGitOrder,
   parseRemoteRefWithRemoteNames,
 } from "../git/remoteRefs.ts";
-import {
-  captureMediaFileIdentity,
-  openMediaFile,
-  readMediaFileBytes,
-} from "../assets/MediaFile.ts";
+import { openMediaFile, readMediaFileBytes } from "../assets/MediaFile.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
@@ -5102,19 +5098,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return yield* fileError("fs.realPath", `Diff file '${input.newPath}' is not available.`);
     }
 
-    const identity = yield* captureMediaFileIdentity(realTarget).pipe(
-      Effect.mapError((cause) =>
-        fileError("fs.stat", `Could not inspect diff file '${input.newPath}'.`, cause),
-      ),
-    );
-    if (identity === null) {
-      return yield* fileError("fs.stat", `Diff path '${input.newPath}' is not a file.`);
-    }
-
     const bytes = yield* Effect.scoped(
       Effect.gen(function* () {
         const opened = yield* openMediaFile(realTarget, {
-          identity,
           guard: internalPathGuard,
         }).pipe(
           Effect.mapError((cause) =>

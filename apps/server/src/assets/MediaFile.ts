@@ -5,10 +5,12 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import * as NodeStream from "@effect/platform-node/NodeStream";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import type { ProtectedFileIdentity } from "../auth/serverInternalPaths.ts";
+// macOS O_NOFOLLOW_ANY refuses symbolic links in any path component, not only the leaf.
+const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
 
 class MediaFileOpenError extends Schema.TaggedError<MediaFileOpenError>()("MediaFileOpenError", {
   path: Schema.String,
@@ -43,11 +45,7 @@ export interface MediaFileIdentity {
 }
 
 export interface OpenMediaFileGuard {
-  readonly isProtectedPath: (filePath: string) => Effect.Effect<boolean>;
-  readonly isProtectedOpenedFile: (
-    canonicalPath: string,
-    info: ProtectedFileIdentity,
-  ) => Effect.Effect<boolean>;
+  readonly isProtectedCanonicalPath: (canonicalPath: string) => boolean;
 }
 
 export interface OpenMediaFileOptions {
@@ -62,6 +60,7 @@ export interface OpenMediaFile {
 
 export interface OpenWritableMediaFile extends OpenMediaFile {
   readonly created: boolean;
+  readonly readable: boolean;
   readonly canonicalPath: string;
 }
 
@@ -72,6 +71,14 @@ const errnoCodeOf = (cause: unknown): string | undefined =>
 
 const isRefusedOpenErrno = (code: string | undefined): boolean =>
   code === "ELOOP" || code === "ENXIO" || code === "EWOULDBLOCK" || code === "EISDIR";
+
+const isPermissionErrno = (code: string | undefined): boolean =>
+  code === "EACCES" || code === "EPERM";
+
+// macOS XNU rejects O_NOFOLLOW | O_NOFOLLOW_ANY with EINVAL; O_NOFOLLOW_ANY rejects both leaf and ancestor links.
+const noFollowFlagsForPlatform = (platform: NodeJS.Platform): number =>
+  (platform === "darwin" ? DARWIN_O_NOFOLLOW_ANY : (NodeFS.constants.O_NOFOLLOW ?? 0)) |
+  (NodeFS.constants.O_NONBLOCK ?? 0);
 
 const realpathLikeFileSystem = (filePath: string) =>
   new Promise<string>((resolve, reject) => {
@@ -91,67 +98,50 @@ const closeHandleQuietly = (handle: NodeFSP.FileHandle) =>
 const normalizeOpenOptions = (
   identityOrOptions?: MediaFileIdentity | OpenMediaFileOptions,
 ): OpenMediaFileOptions => {
-  if (identityOrOptions === undefined) {
-    return {};
-  }
+  if (identityOrOptions === undefined) return {};
   if ("device" in identityOrOptions && "inode" in identityOrOptions) {
     return { identity: identityOrOptions };
   }
   return identityOrOptions;
 };
 
-/** Captures a regular non-symlink file's `(device, inode)` proof before a checked open. */
-export const captureMediaFileIdentity = Effect.fn("captureMediaFileIdentity")(function* (
-  filePath: string,
-) {
-  return yield* Effect.promise(async (): Promise<MediaFileIdentity | null> => {
-    try {
-      const stat = await NodeFSP.lstat(filePath, { bigint: true });
-      if (!stat.isFile() || stat.ino === 0n) {
-        return null;
-      }
-      return { device: stat.dev.toString(), inode: stat.ino.toString() };
-    } catch {
-      return null;
-    }
-  });
-});
-
-interface VerifiedRawOpen {
-  readonly handle: NodeFSP.FileHandle;
-  readonly info: NodeFS.BigIntStats;
-  readonly nativeCanonical: string;
-}
-
 const verifyOpenedDescriptor = async (
   filePath: string,
   handle: NodeFSP.FileHandle,
-  before: NodeFS.BigIntStats | undefined,
+  platform: NodeJS.Platform,
+  kind: "file" | "directory",
   identity: MediaFileIdentity | undefined,
-): Promise<VerifiedRawOpen | null> => {
+): Promise<OpenMediaFile | null> => {
   let accepted = false;
   try {
+    if (platform === "linux") {
+      let procTarget: string;
+      try {
+        procTarget = await NodeFSP.readlink(`/proc/self/fd/${handle.fd}`);
+      } catch {
+        return null;
+      }
+      if (procTarget !== filePath) {
+        return null;
+      }
+    }
     const info = await handle.stat({ bigint: true });
-    if (!info.isFile() || info.ino === 0n) {
+    const kindOk = kind === "file" ? info.isFile() : info.isDirectory();
+    if (!kindOk || info.ino === 0n || !matchesIdentity(info, identity)) {
       return null;
     }
-    if (before !== undefined && (info.dev !== before.dev || info.ino !== before.ino)) {
-      return null;
-    }
-    if (!matchesIdentity(info, identity)) {
-      return null;
-    }
-    // Match FileSystem.realPath's JS behavior; native realpath expands Windows 8.3 names too.
-    if ((await realpathLikeFileSystem(filePath)) !== filePath) {
-      return null;
-    }
-    const nativeCanonical = await NodeFSP.realpath(filePath);
-    const after = await NodeFSP.lstat(filePath, { bigint: true });
-    if (!after.isFile() || info.dev !== after.dev || info.ino !== after.ino) {
-      return null;
+    if (platform === "win32") {
+      if ((await realpathLikeFileSystem(filePath)) !== filePath) {
+        return null;
+      }
+      const after = await NodeFSP.lstat(filePath, { bigint: true });
+      const afterKindOk = kind === "file" ? after.isFile() : after.isDirectory();
+      if (!afterKindOk || info.dev !== after.dev || info.ino !== after.ino) {
+        return null;
+      }
     }
     accepted = true;
-    return { handle, info, nativeCanonical };
+    return { handle, info };
   } finally {
     if (!accepted) {
       await handle.close().catch(() => undefined);
@@ -159,67 +149,64 @@ const verifyOpenedDescriptor = async (
   }
 };
 
+/**
+ * Opens a canonical regular file without following symbolic links in any component.
+ * Callers must pass a path already resolved once and validated for containment.
+ */
 export const openMediaFile = Effect.fn("openMediaFile")(function* (
   filePath: string,
   identityOrOptions?: MediaFileIdentity | OpenMediaFileOptions,
 ) {
   const { identity, guard } = normalizeOpenOptions(identityOrOptions);
-  if (guard !== undefined && (yield* guard.isProtectedPath(filePath))) {
+  if (guard !== undefined && guard.isProtectedCanonicalPath(filePath)) {
     return null;
   }
+  const platform = yield* HostProcess.Platform;
   return yield* Effect.acquireRelease(
-    Effect.gen(function* () {
-      const opened = yield* Effect.tryPromise({
-        try: async (): Promise<VerifiedRawOpen | null> => {
-          const before = await NodeFSP.lstat(filePath, { bigint: true });
-          if (!before.isFile() || before.ino === 0n) {
-            return null;
-          }
-          if (!matchesIdentity(before, identity)) {
-            return null;
-          }
-
-          // Windows lacks these flags; the descriptor/path identity checks still apply.
-          let handle: NodeFSP.FileHandle;
-          try {
-            handle = await NodeFSP.open(
-              filePath,
-              NodeFS.constants.O_RDONLY |
-                (NodeFS.constants.O_NOFOLLOW ?? 0) |
-                (NodeFS.constants.O_NONBLOCK ?? 0),
-            );
-          } catch (cause) {
-            if (isRefusedOpenErrno(errnoCodeOf(cause))) {
-              return null;
-            }
-            throw cause;
-          }
-          return verifyOpenedDescriptor(filePath, handle, before, identity);
-        },
-        catch: (cause) => new MediaFileOpenError({ path: filePath, cause }),
-      });
-      if (opened === null) {
-        return null;
-      }
-      if (guard !== undefined) {
-        const isProtected = yield* guard
-          .isProtectedOpenedFile(opened.nativeCanonical, opened.info)
-          .pipe(Effect.onInterrupt(() => closeHandleQuietly(opened.handle)));
-        if (isProtected) {
-          yield* closeHandleQuietly(opened.handle);
-          return null;
+    Effect.tryPromise({
+      try: async (): Promise<OpenMediaFile | null> => {
+        let handle: NodeFSP.FileHandle;
+        try {
+          handle = await NodeFSP.open(
+            filePath,
+            NodeFS.constants.O_RDONLY | noFollowFlagsForPlatform(platform),
+          );
+        } catch (cause) {
+          if (isRefusedOpenErrno(errnoCodeOf(cause))) return null;
+          throw cause;
         }
-      }
-      return { handle: opened.handle, info: opened.info } satisfies OpenMediaFile;
+        return verifyOpenedDescriptor(filePath, handle, platform, "file", identity);
+      },
+      catch: (cause) => new MediaFileOpenError({ path: filePath, cause }),
     }),
     (file) => (file ? closeHandleQuietly(file.handle) : Effect.void),
   );
 });
 
+const openExistingWritableHandle = async (
+  filePath: string,
+  noFollowFlags: number,
+): Promise<{ readonly handle: NodeFSP.FileHandle; readonly readable: boolean } | "refused"> => {
+  try {
+    const handle = await NodeFSP.open(filePath, NodeFS.constants.O_RDWR | noFollowFlags);
+    return { handle, readable: true };
+  } catch (cause) {
+    const code = errnoCodeOf(cause);
+    if (isRefusedOpenErrno(code)) return "refused";
+    if (!isPermissionErrno(code)) throw cause;
+  }
+  try {
+    const handle = await NodeFSP.open(filePath, NodeFS.constants.O_WRONLY | noFollowFlags);
+    return { handle, readable: false };
+  } catch (cause) {
+    if (isRefusedOpenErrno(errnoCodeOf(cause))) return "refused";
+    throw cause;
+  }
+};
+
 /**
  * Checked writable descriptor open without pre-check truncation.
- * Existing files open with `O_RDWR | O_NOFOLLOW | O_NONBLOCK` (never `O_TRUNC`) and are proved
- * regular, canonical, and outside protected roots/identities before the caller mutates them.
+ * Falls back from `O_RDWR` to `O_WRONLY` under the same descriptor proof for write-only files.
  */
 export const openWritableMediaFile = Effect.fn("openWritableMediaFile")(function* (
   filePath: string,
@@ -230,113 +217,91 @@ export const openWritableMediaFile = Effect.fn("openWritableMediaFile")(function
   },
 ) {
   const { mode, identity, guard } = options;
-  if (guard !== undefined && (yield* guard.isProtectedPath(filePath))) {
+  if (guard !== undefined && guard.isProtectedCanonicalPath(filePath)) {
     return null;
   }
+  const platform = yield* HostProcess.Platform;
 
   return yield* Effect.acquireRelease(
-    Effect.gen(function* () {
-      const opened = yield* Effect.tryPromise({
-        try: async (): Promise<(VerifiedRawOpen & { readonly created: boolean }) | null> => {
-          const openFlags =
-            NodeFS.constants.O_RDWR |
-            (NodeFS.constants.O_NOFOLLOW ?? 0) |
-            (NodeFS.constants.O_NONBLOCK ?? 0);
+    Effect.tryPromise({
+      try: async (): Promise<OpenWritableMediaFile | null> => {
+        const noFollowFlags = noFollowFlagsForPlatform(platform);
 
-          if (mode === "existing") {
-            const before = await NodeFSP.lstat(filePath, { bigint: true });
-            if (!before.isFile() || before.ino === 0n || !matchesIdentity(before, identity)) {
-              return null;
-            }
-            let handle: NodeFSP.FileHandle;
-            try {
-              handle = await NodeFSP.open(filePath, openFlags);
-            } catch (cause) {
-              if (isRefusedOpenErrno(errnoCodeOf(cause))) {
-                return null;
-              }
-              throw cause;
-            }
-            const verified = await verifyOpenedDescriptor(filePath, handle, before, identity);
-            return verified === null ? null : { ...verified, created: false };
+        if (mode === "existing") {
+          const opened = await openExistingWritableHandle(filePath, noFollowFlags);
+          if (opened === "refused") return null;
+          const verified = await verifyOpenedDescriptor(
+            filePath,
+            opened.handle,
+            platform,
+            "file",
+            identity,
+          );
+          return verified === null
+            ? null
+            : { ...verified, created: false, readable: opened.readable, canonicalPath: filePath };
+        }
+
+        let existing:
+          | { readonly handle: NodeFSP.FileHandle; readonly readable: boolean }
+          | "refused"
+          | "missing";
+        try {
+          existing = await openExistingWritableHandle(filePath, noFollowFlags);
+        } catch (cause) {
+          if (errnoCodeOf(cause) === "ENOENT") {
+            existing = "missing";
+          } else {
+            throw cause;
           }
+        }
 
-          // create-or-overwrite: try existing file first without O_TRUNC so a swapped target is
-          // never truncated before descriptor and canonical-path verification succeeds.
-          let existingHandle: NodeFSP.FileHandle | null = null;
-          try {
-            existingHandle = await NodeFSP.open(filePath, openFlags);
-          } catch (cause) {
-            const code = errnoCodeOf(cause);
-            if (isRefusedOpenErrno(code)) {
-              return null;
-            }
-            if (code !== "ENOENT") {
-              throw cause;
-            }
-          }
+        if (existing === "refused") return null;
+        if (existing !== "missing") {
+          const verified = await verifyOpenedDescriptor(
+            filePath,
+            existing.handle,
+            platform,
+            "file",
+            identity,
+          );
+          return verified === null
+            ? null
+            : { ...verified, created: false, readable: existing.readable, canonicalPath: filePath };
+        }
 
-          if (existingHandle !== null) {
-            const verified = await verifyOpenedDescriptor(
-              filePath,
-              existingHandle,
-              undefined,
-              identity,
-            );
-            return verified === null ? null : { ...verified, created: false };
-          }
-
+        if (platform === "win32") {
           const parentDir = NodePath.dirname(filePath);
           if ((await realpathLikeFileSystem(parentDir)) !== parentDir) {
             return null;
           }
-
-          const createFlags =
-            NodeFS.constants.O_WRONLY |
-            NodeFS.constants.O_CREAT |
-            NodeFS.constants.O_EXCL |
-            (NodeFS.constants.O_NOFOLLOW ?? 0) |
-            (NodeFS.constants.O_NONBLOCK ?? 0);
-          let createdHandle: NodeFSP.FileHandle;
-          try {
-            createdHandle = await NodeFSP.open(filePath, createFlags);
-          } catch (cause) {
-            if (isRefusedOpenErrno(errnoCodeOf(cause))) {
-              return null;
-            }
-            throw cause;
-          }
-          const verified = await verifyOpenedDescriptor(
-            filePath,
-            createdHandle,
-            undefined,
-            identity,
-          );
-          return verified === null ? null : { ...verified, created: true };
-        },
-        catch: (cause) => new MediaFileOpenError({ path: filePath, cause }),
-      });
-
-      if (opened === null) {
-        return null;
-      }
-
-      if (guard !== undefined) {
-        const isProtected = yield* guard
-          .isProtectedOpenedFile(opened.nativeCanonical, opened.info)
-          .pipe(Effect.onInterrupt(() => closeHandleQuietly(opened.handle)));
-        if (isProtected) {
-          yield* closeHandleQuietly(opened.handle);
-          return null;
         }
-      }
 
-      return {
-        handle: opened.handle,
-        info: opened.info,
-        created: opened.created,
-        canonicalPath: opened.nativeCanonical,
-      } satisfies OpenWritableMediaFile;
+        let createdHandle: NodeFSP.FileHandle;
+        try {
+          createdHandle = await NodeFSP.open(
+            filePath,
+            NodeFS.constants.O_WRONLY |
+              NodeFS.constants.O_CREAT |
+              NodeFS.constants.O_EXCL |
+              noFollowFlags,
+          );
+        } catch (cause) {
+          if (isRefusedOpenErrno(errnoCodeOf(cause))) return null;
+          throw cause;
+        }
+        const verified = await verifyOpenedDescriptor(
+          filePath,
+          createdHandle,
+          platform,
+          "file",
+          identity,
+        );
+        return verified === null
+          ? null
+          : { ...verified, created: true, readable: false, canonicalPath: filePath };
+      },
+      catch: (cause) => new MediaFileOpenError({ path: filePath, cause }),
     }),
     (file) => (file ? closeHandleQuietly(file.handle) : Effect.void),
   );
@@ -366,16 +331,12 @@ export const readMediaFileHeader = (filePath: string, file: OpenMediaFile, byteC
 export const readMediaFileBytes = (filePath: string, file: OpenMediaFile, maxBytes: number) =>
   Effect.tryPromise({
     try: async () => {
-      if (maxBytes <= 0) {
-        return new Uint8Array(0);
-      }
+      if (maxBytes <= 0) return new Uint8Array(0);
       const buffer = new Uint8Array(maxBytes);
       let offset = 0;
       while (offset < maxBytes) {
         const { bytesRead } = await file.handle.read(buffer, offset, maxBytes - offset, offset);
-        if (bytesRead <= 0) {
-          break;
-        }
+        if (bytesRead <= 0) break;
         offset += bytesRead;
       }
       return buffer.subarray(0, offset);

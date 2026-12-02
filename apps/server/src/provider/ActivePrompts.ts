@@ -2214,12 +2214,6 @@ export const layer = Layer.effect(
           catch: () => conflict,
         });
         if (
-          internalPathGuard !== undefined &&
-          (yield* internalPathGuard.isProtectedFileIdentity(nativeLstat))
-        ) {
-          return yield* conflict;
-        }
-        if (
           !sameSkillFile(target.info, entry) ||
           (verifiedStats !== undefined &&
             (!sameSkillFileStats(entry, verifiedStats) ||

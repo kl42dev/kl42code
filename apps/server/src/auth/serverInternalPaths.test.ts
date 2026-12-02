@@ -12,12 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { vi } from "vite-plus/test";
 
-import {
-  captureMediaFileIdentity,
-  openMediaFile,
-  openWritableMediaFile,
-  readMediaFileBytes,
-} from "../assets/MediaFile.ts";
+import { openMediaFile, openWritableMediaFile, readMediaFileBytes } from "../assets/MediaFile.ts";
 import * as ServerConfig from "../config.ts";
 import {
   acquireIsolatedHomeFixture,
@@ -263,10 +258,10 @@ it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "
 );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-  "rejects hard-link aliases to protected files and uncertain protected roots, while allowing ordinary hard links",
+  "builds the protected-root view once, checks ordinary files without root discovery or directory reads, and opens hard-linked workspace files directly",
   () =>
     Effect.gen(function* () {
-      const fixture = yield* acquireIsolatedHomeFixture("t3-l2-hardlink-", {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-l2-view-", {
         createStateDir: true,
       });
       const config = yield* makeIsolatedServerConfig(fixture);
@@ -278,70 +273,191 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
 
       const workspace = path.join(fixture.fixtureRoot, "workspace");
       yield* fs.makeDirectory(workspace, { recursive: true });
-
-      // Ordinary hard link inside workspace on the same device as protected roots must still work.
       const ordinarySource = path.join(workspace, "ordinary-a.txt");
       const ordinaryAlias = path.join(workspace, "ordinary-b.txt");
       yield* fs.writeFileString(ordinarySource, "ordinary text");
       yield* fs.link(ordinarySource, ordinaryAlias);
-      const ordinaryStat = NodeFS.lstatSync(ordinaryAlias, { bigint: true });
-      assert.isTrue(ordinaryStat.nlink >= 2n);
-      assert.isFalse(yield* guard.isProtectedFileIdentity(ordinaryStat));
-      const ordinaryIdentity = yield* captureMediaFileIdentity(ordinaryAlias);
-      assert.isNotNull(ordinaryIdentity);
+      const canonicalAlias = yield* Effect.promise(() => NodeFSP.realpath(ordinaryAlias));
+
+      using realpathSpy = vi.spyOn(NodeFSP, "realpath");
+      using lstatSpy = vi.spyOn(NodeFSP, "lstat");
+      using readdirSpy = vi.spyOn(NodeFSP, "readdir");
+      using openSpy = vi.spyOn(NodeFSP, "open");
+      realpathSpy.mockClear();
+      lstatSpy.mockClear();
+      readdirSpy.mockClear();
+      openSpy.mockClear();
+
+      assert.isFalse(guard.isProtectedCanonicalPath(canonicalAlias));
+      assert.isTrue(
+        guard.isProtectedCanonicalPath(path.join(config.stateDir, "secrets", "cred.bin")),
+      );
+      assert.equal(realpathSpy.mock.calls.length, 0);
+      assert.equal(readdirSpy.mock.calls.length, 0);
+
       const ordinaryBytes = yield* Effect.scoped(
         Effect.gen(function* () {
-          const ordinaryOpened = yield* openMediaFile(ordinaryAlias, {
-            identity: ordinaryIdentity,
-            guard,
-          });
-          assert.isNotNull(ordinaryOpened);
-          return yield* readMediaFileBytes(ordinaryAlias, ordinaryOpened, 64);
+          const opened = yield* openMediaFile(canonicalAlias, { guard });
+          assert.isNotNull(opened);
+          return yield* readMediaFileBytes(canonicalAlias, opened, 64);
         }),
       );
       assert.equal(new TextDecoder().decode(ordinaryBytes), "ordinary text");
+      assert.equal(realpathSpy.mock.calls.length, 0);
+      assert.equal(lstatSpy.mock.calls.length, 0);
+      assert.equal(readdirSpy.mock.calls.length, 0);
+      assert.equal(openSpy.mock.calls.length, 1);
+      if (HostProcess.Platform.defaultValue() === "darwin") {
+        const flags = openSpy.mock.calls[0]?.[1];
+        assert.isTrue(typeof flags === "number" && (flags & 0x20000000) !== 0);
+      }
 
-      // Hard-link aliases to files inside each protected tree and direct protected files must fail.
-      const protectedTargets = [
-        path.join(config.stateDir, "secrets", "cred.bin"),
-        path.join(config.stateDir, "secrets-v2", "cred.bin"),
-        path.join(config.stateDir, "secret-request-files", "a".repeat(32)),
-        path.join(config.stateDir, "locks", "lease-note"),
-        path.join(config.stateDir, "secret-store.lock"),
-        path.join(config.stateDir, "secret-store-layout.json"),
-        path.join(config.stateDir, "environment-restore-journal.json"),
-        path.join(config.baseDir, "private-keys", "server-secret-store-key.v1"),
-        path.join(config.baseDir, "backup-rollback-1", "userdata", "secrets", "old.bin"),
-      ];
-      for (const [index, target] of protectedTargets.entries()) {
-        yield* fs.makeDirectory(path.dirname(target), { recursive: true });
-        yield* fs.writeFileString(target, `secret-${index}`);
-        const alias = path.join(workspace, `alias-${index}.txt`);
-        yield* fs.link(target, alias);
-        const aliasStat = NodeFS.lstatSync(alias, { bigint: true });
-        assert.isTrue(
-          yield* guard.isProtectedFileIdentity(aliasStat),
-          `expected hard-link alias to ${target} to be rejected`,
+      // isProtectedPath resolves the candidate once and never re-resolves protected roots.
+      realpathSpy.mockClear();
+      for (const file of [ordinarySource, ordinaryAlias]) {
+        assert.isFalse(yield* guard.isProtectedPath(file));
+      }
+      assert.deepEqual(
+        realpathSpy.mock.calls.map(([target]) => target),
+        [ordinarySource, ordinaryAlias],
+      );
+      assert.equal(readdirSpy.mock.calls.length, 0);
+
+      // Subpath discovery returns empty for ordinary workspaces and lists protected entries for ancestors.
+      const canonicalWorkspace = yield* Effect.promise(() => NodeFSP.realpath(workspace));
+      const canonicalStateDir = yield* Effect.promise(() => NodeFSP.realpath(config.stateDir));
+      const canonicalBaseDir = yield* Effect.promise(() => NodeFSP.realpath(config.baseDir));
+      assert.deepEqual(guard.protectedSubpathsWithin(canonicalWorkspace), []);
+      assert.deepEqual(guard.gitExcludePathspecsWithin(canonicalWorkspace), []);
+      assert.include(guard.protectedSubpathsWithin(canonicalStateDir), "secrets");
+      assert.include(guard.protectedSubpathsWithin(canonicalStateDir), "library/undo");
+      assert.include(guard.protectedSubpathsWithin(canonicalBaseDir), "private-keys");
+      assert.isTrue(
+        guard.gitExcludePathspecsWithin(canonicalStateDir).includes(":(exclude)secrets"),
+      );
+      assert.isTrue(
+        guard
+          .gitExcludePathspecsWithin(canonicalBaseDir)
+          .some((spec) => spec.includes("backup-rollback-*")),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "verifies Linux /proc/self/fd read-back strictly against exact match, swap, deleted suffix, and missing /proc",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-l2-linux-fd-", {
+        createStateDir: true,
+      });
+      const config = yield* makeIsolatedServerConfig(fixture);
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const guard = yield* makeServerInternalPathGuard.pipe(
+        Effect.provideService(ServerConfig.ServerConfig, config),
+      );
+      const workspace = path.join(fixture.fixtureRoot, "workspace");
+      yield* fs.makeDirectory(workspace, { recursive: true });
+      const file = path.join(workspace, "sample.txt");
+      yield* fs.writeFileString(file, "linux-fd-proof");
+      const canonicalFile = yield* Effect.promise(() => NodeFSP.realpath(file));
+
+      let mode: "match" | "swap" | "deleted" | "enoent" = "match";
+      using _readlinkSpy = vi.spyOn(NodeFSP, "readlink").mockImplementation((async (
+        target: string,
+      ) => {
+        if (!target.startsWith("/proc/self/fd/")) {
+          throw Object.assign(new Error("Unexpected readlink"), { code: "EINVAL" });
+        }
+        if (mode === "match") return canonicalFile;
+        if (mode === "swap") return path.join(config.stateDir, "secrets", "key.bin");
+        if (mode === "deleted") return `${canonicalFile} (deleted)`;
+        throw Object.assign(new Error("No /proc"), { code: "ENOENT" });
+      }) as typeof NodeFSP.readlink);
+
+      // Exact match succeeds for both read and write opens.
+      mode = "match";
+      const readMatch = yield* openMediaFile(canonicalFile, { guard }).pipe(Effect.scoped);
+      assert.isNotNull(readMatch);
+      const writeMatch = yield* openWritableMediaFile(canonicalFile, {
+        mode: "existing",
+        guard,
+      }).pipe(Effect.scoped);
+      assert.isNotNull(writeMatch);
+
+      // Mismatch, deleted suffix, and missing /proc are all refused.
+      for (const refusedMode of ["swap", "deleted", "enoent"] as const) {
+        mode = refusedMode;
+        assert.isNull(
+          yield* openMediaFile(canonicalFile, { guard }).pipe(Effect.scoped),
+          `expected openMediaFile to refuse Linux /proc mode=${refusedMode}`,
         );
-        const opened = yield* openMediaFile(alias, { guard }).pipe(Effect.scoped);
-        assert.isNull(opened, `expected openMediaFile to reject hard-link alias to ${target}`);
+        assert.isNull(
+          yield* openWritableMediaFile(canonicalFile, { mode: "existing", guard }).pipe(
+            Effect.scoped,
+          ),
+          `expected openWritableMediaFile to refuse Linux /proc mode=${refusedMode}`,
+        );
       }
+    }).pipe(
+      Effect.provide(
+        Layer.succeed(HostProcess.Platform, "linux").pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
 
-      // Uncertain protected-root proof (symlink replacing a protected root) fails closed for nlink > 1,
-      // while singly linked ordinary workspace files still work.
-      if (symlinksSupported) {
-        const symlinkedRoot = path.join(config.stateDir, ".backup-restore");
-        const externalDir = path.join(fixture.fixtureRoot, "external");
-        yield* fs.makeDirectory(externalDir, { recursive: true });
-        yield* fs.symlink(externalDir, symlinkedRoot);
-        assert.isTrue(yield* guard.isProtectedFileIdentity(ordinaryStat));
-        assert.isNull(yield* openMediaFile(ordinaryAlias, { guard }).pipe(Effect.scoped));
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "opens mode 0200 write-only existing files with O_WRONLY under the same descriptor proof",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-l2-writeonly-", {
+        createStateDir: true,
+      });
+      const config = yield* makeIsolatedServerConfig(fixture);
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const guard = yield* makeServerInternalPathGuard.pipe(
+        Effect.provideService(ServerConfig.ServerConfig, config),
+      );
+      const workspace = path.join(fixture.fixtureRoot, "workspace");
+      yield* fs.makeDirectory(workspace, { recursive: true });
+      const normalFile = path.join(workspace, "normal.txt");
+      const writeOnlyFile = path.join(workspace, "write-only.txt");
+      yield* fs.writeFileString(normalFile, "old");
+      yield* fs.writeFileString(writeOnlyFile, "old content");
+      NodeFS.chmodSync(writeOnlyFile, 0o200);
+      const canonicalNormal = yield* Effect.promise(() => NodeFSP.realpath(normalFile));
+      const canonicalWriteOnly = yield* Effect.promise(() => NodeFSP.realpath(writeOnlyFile));
 
-        const singleLinked = path.join(workspace, "single.txt");
-        yield* fs.writeFileString(singleLinked, "solo");
-        const singleOpened = yield* openMediaFile(singleLinked, { guard }).pipe(Effect.scoped);
-        assert.isNotNull(singleOpened);
-      }
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const openedNormal = yield* openWritableMediaFile(canonicalNormal, {
+            mode: "existing",
+            guard,
+          });
+          assert.isNotNull(openedNormal);
+          assert.isTrue(openedNormal.readable);
+        }),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const openedWriteOnly = yield* openWritableMediaFile(canonicalWriteOnly, {
+            mode: "existing",
+            guard,
+          });
+          assert.isNotNull(openedWriteOnly);
+          assert.isFalse(openedWriteOnly.created);
+          assert.isFalse(openedWriteOnly.readable);
+          yield* Effect.promise(async () => {
+            await openedWriteOnly.handle.truncate(0);
+            await openedWriteOnly.handle.writeFile(new TextEncoder().encode("updated content"));
+          });
+        }),
+      );
+
+      NodeFS.chmodSync(writeOnlyFile, 0o600);
+      assert.equal(yield* fs.readFileString(writeOnlyFile), "updated content");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

@@ -1,7 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - Protected inode proof uses lstat and readdir without following links.
-import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
-
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
@@ -39,10 +35,6 @@ const PROTECTED_STATE_SUBDIRECTORIES = [
   BACKUP_RESTORE_DIRNAME,
 ] as const;
 
-const PROTECTED_STATE_SUBDIRECTORY_SET: ReadonlySet<string> = new Set(
-  PROTECTED_STATE_SUBDIRECTORIES,
-);
-
 const SQLITE_LOCK_SUFFIXES = ["", "-journal", "-wal", "-shm"] as const;
 const PROTECTED_LOCK_FILENAMES: ReadonlySet<string> = new Set([
   ...SQLITE_LOCK_SUFFIXES.map((suffix) => `${SECRET_STORE_LOCK_FILENAME}${suffix}`),
@@ -55,31 +47,30 @@ const PROTECTED_SEGMENT_MARKERS: ReadonlySet<string> = new Set([
   "undo",
 ]);
 
-export interface ProtectedFileIdentity {
-  readonly dev: bigint;
-  readonly ino: bigint;
-  readonly nlink: bigint;
-}
+const STATE_FILE_EXCLUDE_GLOBS = [
+  "*.sqlite*",
+  `${SECRET_STORE_LOCK_FILENAME}*`,
+  `.${SECRET_STORE_LOCK_FILENAME}.*.tmp*`,
+  `${SECRET_STORE_WRITE_LOCK_FILENAME}*`,
+  `.${SECRET_STORE_WRITE_LOCK_FILENAME}.*.tmp*`,
+  `${SECRET_STORE_LAYOUT_JOURNAL_FILENAME}*`,
+  `.${SECRET_STORE_LAYOUT_JOURNAL_FILENAME}.*`,
+  `${ENVIRONMENT_RESTORE_JOURNAL_FILENAME}*`,
+  `.${ENVIRONMENT_RESTORE_JOURNAL_FILENAME}.*`,
+] as const;
 
 export interface ServerInternalPathGuard {
+  /** True when a canonicalized path lies in any protected root or artifact (zero I/O). */
+  readonly isProtectedCanonicalPath: (canonicalPath: string) => boolean;
+  /** True when a pre-resolved path (with missing-tail count) lies in any protected root (zero I/O). */
+  readonly isProtectedResolvedPath: (candidate: ResolvedPath) => boolean;
   /** True when `filePath` (lexically or canonically) falls in any protected root or artifact. */
   readonly isProtectedPath: (filePath: string) => Effect.Effect<boolean>;
-  /**
-   * True when an opened regular file's identity matches any protected file or cannot be proved
-   * disjoint from owned protected trees on the same device.
-   */
-  readonly isProtectedFileIdentity: (info: ProtectedFileIdentity) => Effect.Effect<boolean>;
-  /** Combined proof for a checked descriptor: path and inode must both be outside protected storage. */
-  readonly isProtectedOpenedFile: (
-    canonicalPath: string,
-    info: ProtectedFileIdentity,
-  ) => Effect.Effect<boolean>;
+  /** POSIX relative paths of static protected roots strictly beneath `canonicalRoot` (zero I/O). */
+  readonly protectedSubpathsWithin: (canonicalRoot: string) => ReadonlyArray<string>;
+  /** Git `:(exclude)` pathspecs for protected roots and artifacts beneath `canonicalRoot` (zero I/O). */
+  readonly gitExcludePathspecsWithin: (canonicalRoot: string) => ReadonlyArray<string>;
 }
-
-const errnoCodeOf = (cause: unknown): string | undefined =>
-  cause instanceof Error && "code" in cause && typeof cause.code === "string"
-    ? cause.code
-    : undefined;
 
 const matchesLockInitTempPattern = (name: string): boolean => {
   const baseName = name.endsWith("-journal") ? name.slice(0, -"-journal".length) : name;
@@ -94,22 +85,13 @@ const matchesJournalOrSibling = (name: string, journalName: string): boolean =>
 
 const isProtectedStateFileBasename = (name: string, ignoreCase: boolean): boolean => {
   const candidate = ignoreCase ? name.toLowerCase() : name;
-  if (candidate.includes(".sqlite")) {
-    return true;
-  }
-  if (PROTECTED_LOCK_FILENAMES.has(candidate)) {
-    return true;
-  }
-  if (matchesLockInitTempPattern(candidate)) {
-    return true;
-  }
-  if (matchesJournalOrSibling(candidate, SECRET_STORE_LAYOUT_JOURNAL_FILENAME)) {
-    return true;
-  }
-  if (matchesJournalOrSibling(candidate, ENVIRONMENT_RESTORE_JOURNAL_FILENAME)) {
-    return true;
-  }
-  return false;
+  return (
+    candidate.includes(".sqlite") ||
+    PROTECTED_LOCK_FILENAMES.has(candidate) ||
+    matchesLockInitTempPattern(candidate) ||
+    matchesJournalOrSibling(candidate, SECRET_STORE_LAYOUT_JOURNAL_FILENAME) ||
+    matchesJournalOrSibling(candidate, ENVIRONMENT_RESTORE_JOURNAL_FILENAME)
+  );
 };
 
 const isBackupRollbackBasename = (name: string, ignoreCase: boolean): boolean => {
@@ -124,74 +106,37 @@ const pathComponents = (path: Path.Path, value: string): ReadonlyArray<string> =
   return [anchor, ...value.slice(anchor.length).split(path.sep).filter(Boolean)];
 };
 
-const isDirectChildOfResolvedRoot = (
+const matchesChildOfResolvedRoot = (
   path: Path.Path,
   candidate: ResolvedPath,
   root: ResolvedPath,
   ignoreMissingCase: boolean,
-  matchLeaf: (leaf: string, ignoreCase: boolean) => boolean,
-): boolean => {
-  const candidateParts = pathComponents(path, candidate.path);
-  const rootParts = pathComponents(path, root.path);
-  if (candidateParts.length !== rootParts.length + 1) {
-    return false;
-  }
-  const existing = candidateParts.length - candidate.missing;
-  for (let index = 0; index < rootParts.length; index += 1) {
-    const expected = rootParts[index];
-    const actual = candidateParts[index];
-    if (actual === undefined || expected === undefined) {
-      return false;
-    }
-    const matches =
-      !ignoreMissingCase || index < existing
-        ? actual === expected
-        : actual.toLowerCase() === expected.toLowerCase();
-    if (!matches) {
-      return false;
-    }
-  }
-  const leaf = candidateParts[rootParts.length];
-  if (leaf === undefined) {
-    return false;
-  }
-  const ignoreLeafCase = ignoreMissingCase && candidate.missing > 0;
-  return matchLeaf(leaf, ignoreLeafCase);
-};
-
-const isWithinPrefixChildOfResolvedRoot = (
-  path: Path.Path,
-  candidate: ResolvedPath,
-  root: ResolvedPath,
-  ignoreMissingCase: boolean,
+  directOnly: boolean,
   matchChild: (segment: string, ignoreCase: boolean) => boolean,
 ): boolean => {
   const candidateParts = pathComponents(path, candidate.path);
   const rootParts = pathComponents(path, root.path);
-  if (candidateParts.length < rootParts.length + 1) {
+  if (
+    directOnly
+      ? candidateParts.length !== rootParts.length + 1
+      : candidateParts.length < rootParts.length + 1
+  ) {
     return false;
   }
   const existing = candidateParts.length - candidate.missing;
   for (let index = 0; index < rootParts.length; index += 1) {
     const expected = rootParts[index];
     const actual = candidateParts[index];
-    if (actual === undefined || expected === undefined) {
-      return false;
-    }
+    if (actual === undefined || expected === undefined) return false;
     const matches =
       !ignoreMissingCase || index < existing
         ? actual === expected
         : actual.toLowerCase() === expected.toLowerCase();
-    if (!matches) {
-      return false;
-    }
+    if (!matches) return false;
   }
-  const childSegment = candidateParts[rootParts.length];
-  if (childSegment === undefined) {
-    return false;
-  }
-  const ignoreChildCase = ignoreMissingCase && rootParts.length >= existing;
-  return matchChild(childSegment, ignoreChildCase);
+  const segment = candidateParts[rootParts.length];
+  if (segment === undefined) return false;
+  return matchChild(segment, ignoreMissingCase && rootParts.length >= existing);
 };
 
 const matchesExactProtectedPath = (
@@ -201,13 +146,9 @@ const matchesExactProtectedPath = (
   baseDirPath: string,
   secretsDirPath: string,
 ): boolean => {
-  if (isWithinExactRoot(path, lexicalCandidate, secretsDirPath)) {
-    return true;
-  }
+  if (isWithinExactRoot(path, lexicalCandidate, secretsDirPath)) return true;
   for (const subdir of PROTECTED_STATE_SUBDIRECTORIES) {
-    if (isWithinExactRoot(path, lexicalCandidate, path.join(stateDirPath, subdir))) {
-      return true;
-    }
+    if (isWithinExactRoot(path, lexicalCandidate, path.join(stateDirPath, subdir))) return true;
   }
   if (isWithinExactRoot(path, lexicalCandidate, path.join(stateDirPath, "library", "undo"))) {
     return true;
@@ -229,132 +170,41 @@ const matchesExactProtectedPath = (
     !path.isAbsolute(relativeToBase)
   ) {
     const firstSegment = relativeToBase.split(path.sep)[0];
-    if (firstSegment !== undefined && isBackupRollbackBasename(firstSegment, false)) {
-      return true;
-    }
+    if (firstSegment !== undefined && isBackupRollbackBasename(firstSegment, false)) return true;
   }
   return false;
 };
 
-type ProtectedTreeScanResult = "matched" | "clean" | "uncertain";
-
-async function scanDirectoryForIdentity(
+const relativePosixWithin = (
   path: Path.Path,
-  rootDir: string,
-  target: ProtectedFileIdentity,
-  failOnSymlinkChild: boolean,
-): Promise<ProtectedTreeScanResult> {
-  const stack: Array<string> = [rootDir];
-  while (stack.length > 0) {
-    const currentDir = stack.pop()!;
-    let entries: Array<string>;
-    try {
-      entries = await NodeFSP.readdir(currentDir);
-    } catch (cause) {
-      const code = errnoCodeOf(cause);
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        continue;
-      }
-      return "uncertain";
-    }
-    for (const entryName of entries) {
-      const entryPath = path.join(currentDir, entryName);
-      let stat: NodeFS.BigIntStats;
-      try {
-        stat = await NodeFSP.lstat(entryPath, { bigint: true });
-      } catch (cause) {
-        const code = errnoCodeOf(cause);
-        if (code === "ENOENT" || code === "ENOTDIR") {
-          continue;
-        }
-        return "uncertain";
-      }
-      if (stat.isSymbolicLink()) {
-        if (failOnSymlinkChild) {
-          return "uncertain";
-        }
-        continue;
-      }
-      if (stat.dev === target.dev && stat.ino === target.ino) {
-        return "matched";
-      }
-      if (stat.isDirectory() && stat.dev === target.dev) {
-        stack.push(entryPath);
-      }
-    }
+  canonicalRoot: string,
+  target: string,
+): string | null => {
+  if (target === canonicalRoot) return "";
+  if (!isWithinExactRoot(path, target, canonicalRoot)) return null;
+  const rel = path.relative(canonicalRoot, target);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return null;
   }
-  return "clean";
-}
+  return path.sep === "/" ? rel : rel.split(path.sep).join("/");
+};
 
-async function inspectProtectedRootEntry(
-  path: Path.Path,
-  entryPath: string,
-  target: ProtectedFileIdentity,
-  failOnSymlinkChild: boolean,
-): Promise<ProtectedTreeScanResult> {
-  let stat: NodeFS.BigIntStats;
-  try {
-    stat = await NodeFSP.lstat(entryPath, { bigint: true });
-  } catch (cause) {
-    const code = errnoCodeOf(cause);
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      return "clean";
-    }
-    return "uncertain";
+const deduplicateResolvedRoots = (
+  roots: ReadonlyArray<ResolvedPath>,
+): ReadonlyArray<ResolvedPath> => {
+  const seen = new Set<string>();
+  const unique: Array<ResolvedPath> = [];
+  for (const root of roots) {
+    if (seen.has(root.path)) continue;
+    seen.add(root.path);
+    unique.push(root);
   }
-  if (stat.isSymbolicLink()) {
-    return "uncertain";
-  }
-  if (stat.dev === target.dev && stat.ino === target.ino) {
-    return "matched";
-  }
-  if (stat.isDirectory() && stat.dev === target.dev) {
-    return scanDirectoryForIdentity(path, entryPath, target, failOnSymlinkChild);
-  }
-  return "clean";
-}
-
-async function resolveDirectoryForIdentityScan(
-  directoryPath: string,
-): Promise<
-  | { readonly status: "absent" }
-  | { readonly status: "directory"; readonly canonicalPath: string }
-  | { readonly status: "uncertain" }
-> {
-  try {
-    await NodeFSP.lstat(directoryPath);
-  } catch (cause) {
-    const code = errnoCodeOf(cause);
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      return { status: "absent" };
-    }
-    return { status: "uncertain" };
-  }
-  let canonicalPath: string;
-  try {
-    canonicalPath = await NodeFSP.realpath(directoryPath);
-  } catch (cause) {
-    const code = errnoCodeOf(cause);
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      return { status: "absent" };
-    }
-    return { status: "uncertain" };
-  }
-  try {
-    const stat = await NodeFSP.stat(canonicalPath, { bigint: true });
-    return stat.isDirectory() ? { status: "directory", canonicalPath } : { status: "uncertain" };
-  } catch (cause) {
-    const code = errnoCodeOf(cause);
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      return { status: "absent" };
-    }
-    return { status: "uncertain" };
-  }
-}
+  return unique;
+};
 
 /**
- * Builds the single owner for server-internal protected paths and opened-file identity checks
- * from explicit server directories (used by services that carry `ProviderHostPaths`).
+ * Builds the precomputed protected-root view once from explicit server directories.
+ * Subsequent checks perform zero root discovery and zero directory reads.
  */
 export const makeServerInternalPathGuardForDirs = Effect.fn(
   "ServerInternalPaths.makeServerInternalPathGuardForDirs",
@@ -370,9 +220,7 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
   const resolve = (value: string) =>
     realPathThroughExisting(path, value).pipe(
       Effect.map((resolved): ResolvedPath => {
-        if (resolved !== null) {
-          return resolved;
-        }
+        if (resolved !== null) return resolved;
         const lexical = path.resolve(value);
         return { path: lexical, missing: lexical.split(path.sep).length };
       }),
@@ -381,6 +229,24 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
   const lexicalStateDir = path.resolve(dirs.stateDir);
   const lexicalBaseDir = path.resolve(dirs.baseDir);
   const lexicalSecretsDir = path.resolve(dirs.secretsDir ?? path.join(dirs.stateDir, "secrets"));
+
+  const [stateDir, baseDir, secretsDir, stateSubdirs, skillUndoDir, privateKeysDir] =
+    yield* Effect.all(
+      [
+        resolve(lexicalStateDir),
+        resolve(lexicalBaseDir),
+        resolve(lexicalSecretsDir),
+        Effect.forEach(
+          PROTECTED_STATE_SUBDIRECTORIES,
+          (subdir) => resolve(path.join(lexicalStateDir, subdir)),
+          { concurrency: "unbounded" },
+        ),
+        resolve(path.join(lexicalStateDir, "library", "undo")),
+        resolve(path.join(lexicalBaseDir, PRIVATE_KEYS_DIRNAME)),
+      ],
+      { concurrency: "unbounded" },
+    );
+
   const fileDescriptorRoots: ReadonlyArray<ResolvedPath> = [
     { path: path.resolve("/dev/fd"), missing: 0 },
     ...(platform === "linux"
@@ -391,59 +257,69 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
       : []),
   ];
 
-  const isProtectedResolvedCandidate = (
-    candidate: ResolvedPath,
-    roots: {
-      readonly stateDir: ResolvedPath;
-      readonly baseDir: ResolvedPath;
-      readonly secretsDir: ResolvedPath;
-      readonly stateSubdirs: ReadonlyArray<ResolvedPath>;
-      readonly skillUndoDir: ResolvedPath;
-      readonly privateKeysDir: ResolvedPath;
-    },
-  ): boolean => {
-    if (isWithinResolvedRoot(path, candidate, roots.secretsDir, ignoreMissingCase)) {
-      return true;
-    }
-    for (const subdir of roots.stateSubdirs) {
-      if (isWithinResolvedRoot(path, candidate, subdir, ignoreMissingCase)) {
-        return true;
-      }
-    }
-    if (isWithinResolvedRoot(path, candidate, roots.skillUndoDir, ignoreMissingCase)) {
-      return true;
+  const protectedDirectoryRoots = deduplicateResolvedRoots([
+    secretsDir,
+    ...stateSubdirs,
+    ...PROTECTED_STATE_SUBDIRECTORIES.map((subdir) => ({
+      path: path.join(stateDir.path, subdir),
+      missing: stateDir.missing + 1,
+    })),
+    skillUndoDir,
+    { path: path.join(stateDir.path, "library", "undo"), missing: stateDir.missing + 2 },
+    privateKeysDir,
+    { path: path.join(baseDir.path, PRIVATE_KEYS_DIRNAME), missing: baseDir.missing + 1 },
+  ]);
+
+  const staticRoots = deduplicateResolvedRoots([
+    ...protectedDirectoryRoots,
+    ...fileDescriptorRoots,
+  ]);
+
+  const isProtectedResolvedPath = (candidate: ResolvedPath): boolean => {
+    for (const root of staticRoots) {
+      if (isWithinResolvedRoot(path, candidate, root, ignoreMissingCase)) return true;
     }
     if (
-      isDirectChildOfResolvedRoot(
+      matchesChildOfResolvedRoot(
         path,
         candidate,
-        roots.stateDir,
+        stateDir,
         ignoreMissingCase,
+        true,
         isProtectedStateFileBasename,
       )
     ) {
       return true;
     }
-    if (isWithinResolvedRoot(path, candidate, roots.privateKeysDir, ignoreMissingCase)) {
-      return true;
-    }
     if (
-      isWithinPrefixChildOfResolvedRoot(
+      matchesChildOfResolvedRoot(
         path,
         candidate,
-        roots.baseDir,
+        baseDir,
         ignoreMissingCase,
+        false,
         isBackupRollbackBasename,
       )
     ) {
       return true;
     }
-    for (const fdRoot of fileDescriptorRoots) {
-      if (isWithinResolvedRoot(path, candidate, fdRoot, ignoreMissingCase)) {
-        return true;
-      }
-    }
     return false;
+  };
+
+  const isProtectedCanonicalPath = (canonicalPath: string): boolean => {
+    if (
+      matchesExactProtectedPath(
+        path,
+        canonicalPath,
+        lexicalStateDir,
+        lexicalBaseDir,
+        lexicalSecretsDir,
+      ) ||
+      matchesExactProtectedPath(path, canonicalPath, stateDir.path, baseDir.path, secretsDir.path)
+    ) {
+      return true;
+    }
+    return isProtectedResolvedPath({ path: canonicalPath, missing: 0 });
   };
 
   const isProtectedPath = Effect.fn("ServerInternalPaths.isProtectedPath")(function* (
@@ -451,89 +327,53 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
   ) {
     const lexical = path.resolve(filePath);
     if (
-      matchesExactProtectedPath(path, lexical, lexicalStateDir, lexicalBaseDir, lexicalSecretsDir)
+      matchesExactProtectedPath(
+        path,
+        lexical,
+        lexicalStateDir,
+        lexicalBaseDir,
+        lexicalSecretsDir,
+      ) ||
+      matchesExactProtectedPath(path, lexical, stateDir.path, baseDir.path, secretsDir.path)
     ) {
       return true;
     }
 
-    const [resolvedFile, stateDir, baseDir, secretsDir] = yield* Effect.all(
-      [
-        resolve(filePath),
-        resolve(lexicalStateDir),
-        resolve(lexicalBaseDir),
-        resolve(lexicalSecretsDir),
-      ],
-      { concurrency: "unbounded" },
-    );
+    const resolvedFile = yield* resolve(lexical);
+    if (isProtectedResolvedPath(resolvedFile)) return true;
 
-    if (matchesExactProtectedPath(path, lexical, stateDir.path, baseDir.path, secretsDir.path)) {
-      return true;
-    }
-
-    const stateSubdirs: ReadonlyArray<ResolvedPath> = yield* Effect.forEach(
-      PROTECTED_STATE_SUBDIRECTORIES,
-      (subdir) => resolve(path.join(lexicalStateDir, subdir)),
-      { concurrency: "unbounded" },
-    );
-    const [skillUndoDir, privateKeysDir] = yield* Effect.all(
-      [
-        resolve(path.join(lexicalStateDir, "library", "undo")),
-        resolve(path.join(lexicalBaseDir, PRIVATE_KEYS_DIRNAME)),
-      ],
-      { concurrency: "unbounded" },
-    );
-    const resolvedRoots = {
-      stateDir,
-      baseDir,
-      secretsDir,
-      stateSubdirs,
-      skillUndoDir,
-      privateKeysDir,
-    };
-
-    if (isProtectedResolvedCandidate(resolvedFile, resolvedRoots)) {
-      return true;
-    }
-
-    // Check the path through its canonicalized parent without following the leaf symlink, so a
-    // symlink placed directly inside a protected directory or at a protected direct file is caught
-    // even when reached through a host symlink such as /var -> /private/var.
-    const lexicalParent = path.dirname(lexical);
-    if (lexicalParent !== lexical) {
-      const resolvedParent = yield* resolve(lexicalParent);
-      const leafName = path.basename(lexical);
-      const throughParent = path.join(resolvedParent.path, leafName);
-      if (
-        matchesExactProtectedPath(path, throughParent, stateDir.path, baseDir.path, secretsDir.path)
-      ) {
-        return true;
-      }
-      const parentCandidate: ResolvedPath = {
-        path: throughParent,
-        missing: resolvedParent.missing + 1,
-      };
-      if (
-        isDirectChildOfResolvedRoot(
-          path,
-          parentCandidate,
-          stateDir,
-          false,
-          isProtectedStateFileBasename,
-        )
-      ) {
-        return true;
+    const leafName = path.basename(lexical);
+    if (isProtectedStateFileBasename(leafName, ignoreMissingCase)) {
+      const lexicalParent = path.dirname(lexical);
+      if (lexicalParent !== lexical) {
+        const resolvedParent = yield* resolve(lexicalParent);
+        const throughParent = path.join(resolvedParent.path, leafName);
+        if (
+          matchesExactProtectedPath(
+            path,
+            throughParent,
+            stateDir.path,
+            baseDir.path,
+            secretsDir.path,
+          ) ||
+          matchesChildOfResolvedRoot(
+            path,
+            { path: throughParent, missing: resolvedParent.missing + 1 },
+            stateDir,
+            false,
+            true,
+            isProtectedStateFileBasename,
+          )
+        ) {
+          return true;
+        }
       }
     }
 
-    // If a lexical ancestor matches a protected root name (for example a symlink placed AT
-    // stateDir/secrets or baseDir/private-keys pointing outside), canonicalize the prefix right
-    // before that segment to see whether traversal passed through a protected root.
     const parts = pathComponents(path, lexical);
     for (let index = 1; index < parts.length; index += 1) {
       const segment = parts[index]!;
-      const isCandidateProtectedRootSegment =
-        PROTECTED_SEGMENT_MARKERS.has(segment) || isBackupRollbackBasename(segment, false);
-      if (!isCandidateProtectedRootSegment) {
+      if (!PROTECTED_SEGMENT_MARKERS.has(segment) && !isBackupRollbackBasename(segment, false)) {
         continue;
       }
       const prefix = path.join(parts[0]!, ...parts.slice(1, index));
@@ -549,150 +389,49 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
     return false;
   });
 
-  const isProtectedFileIdentity = Effect.fn("ServerInternalPaths.isProtectedFileIdentity")(
-    function* (info: ProtectedFileIdentity) {
-      if (info.ino === 0n) {
-        return true;
+  const protectedSubpathsWithin = (canonicalRoot: string): ReadonlyArray<string> => {
+    const normalizedRoot = path.resolve(canonicalRoot);
+    const subpaths = new Set<string>();
+    for (const root of protectedDirectoryRoots) {
+      const rel = relativePosixWithin(path, normalizedRoot, root.path);
+      if (rel !== null && rel !== "") {
+        subpaths.add(rel);
       }
-      if (info.nlink <= 1n) {
-        return false;
-      }
-
-      return yield* Effect.promise(async () => {
-        const stateResolution = await resolveDirectoryForIdentityScan(lexicalStateDir);
-        if (stateResolution.status === "uncertain") {
-          return true;
-        }
-        const baseResolution = await resolveDirectoryForIdentityScan(lexicalBaseDir);
-        if (baseResolution.status === "uncertain") {
-          return true;
-        }
-
-        const checkedRoots = new Set<string>();
-
-        if (stateResolution.status === "directory") {
-          const canonicalStateDir = stateResolution.canonicalPath;
-          let stateEntries: Array<string>;
-          try {
-            stateEntries = await NodeFSP.readdir(canonicalStateDir);
-          } catch (cause) {
-            const code = errnoCodeOf(cause);
-            if (code !== "ENOENT" && code !== "ENOTDIR") {
-              return true;
-            }
-            stateEntries = [];
-          }
-
-          for (const entryName of stateEntries) {
-            const lowerName = ignoreMissingCase ? entryName.toLowerCase() : entryName;
-            const entryPath = path.join(canonicalStateDir, entryName);
-
-            if (lowerName === "library") {
-              const undoPath = path.join(entryPath, "undo");
-              checkedRoots.add(undoPath);
-              const scan = await inspectProtectedRootEntry(path, undoPath, info, false);
-              if (scan !== "clean") {
-                return true;
-              }
-              continue;
-            }
-
-            if (PROTECTED_STATE_SUBDIRECTORY_SET.has(lowerName)) {
-              checkedRoots.add(entryPath);
-              const scan = await inspectProtectedRootEntry(path, entryPath, info, false);
-              if (scan !== "clean") {
-                return true;
-              }
-              continue;
-            }
-
-            if (isProtectedStateFileBasename(entryName, ignoreMissingCase)) {
-              const scan = await inspectProtectedRootEntry(path, entryPath, info, false);
-              if (scan !== "clean") {
-                return true;
-              }
-            }
-          }
-        }
-
-        if (baseResolution.status === "directory") {
-          const canonicalBaseDir = baseResolution.canonicalPath;
-          let baseEntries: Array<string>;
-          try {
-            baseEntries = await NodeFSP.readdir(canonicalBaseDir);
-          } catch (cause) {
-            const code = errnoCodeOf(cause);
-            if (code !== "ENOENT" && code !== "ENOTDIR") {
-              return true;
-            }
-            baseEntries = [];
-          }
-
-          for (const entryName of baseEntries) {
-            const lowerName = ignoreMissingCase ? entryName.toLowerCase() : entryName;
-            if (
-              lowerName === PRIVATE_KEYS_DIRNAME ||
-              isBackupRollbackBasename(entryName, ignoreMissingCase)
-            ) {
-              const entryPath = path.join(canonicalBaseDir, entryName);
-              checkedRoots.add(entryPath);
-              const scan = await inspectProtectedRootEntry(path, entryPath, info, false);
-              if (scan !== "clean") {
-                return true;
-              }
-            }
-          }
-        }
-
-        // Also scan secretsDir directly if it was configured outside stateDir/secrets.
-        const defaultSecretsPath = path.join(lexicalStateDir, "secrets");
-        if (lexicalSecretsDir !== defaultSecretsPath) {
-          const secretsResolution = await resolveDirectoryForIdentityScan(lexicalSecretsDir);
-          if (secretsResolution.status === "uncertain") {
-            return true;
-          }
-          if (
-            secretsResolution.status === "directory" &&
-            !checkedRoots.has(secretsResolution.canonicalPath)
-          ) {
-            const scan = await inspectProtectedRootEntry(
-              path,
-              secretsResolution.canonicalPath,
-              info,
-              false,
-            );
-            if (scan !== "clean") {
-              return true;
-            }
-          }
-        }
-
-        return false;
-      });
-    },
-  );
-
-  const isProtectedOpenedFile = Effect.fn("ServerInternalPaths.isProtectedOpenedFile")(function* (
-    canonicalPath: string,
-    info: ProtectedFileIdentity,
-  ) {
-    if (yield* isProtectedPath(canonicalPath)) {
-      return true;
     }
-    return yield* isProtectedFileIdentity(info);
-  });
+    return [...subpaths];
+  };
+
+  const gitExcludePathspecsWithin = (canonicalRoot: string): ReadonlyArray<string> => {
+    const normalizedRoot = path.resolve(canonicalRoot);
+    const specs = new Set<string>();
+    for (const subpath of protectedSubpathsWithin(normalizedRoot)) {
+      specs.add(`:(exclude)${subpath}`);
+    }
+    const relStateDir = relativePosixWithin(path, normalizedRoot, stateDir.path);
+    if (relStateDir !== null) {
+      const prefix = relStateDir === "" ? "" : `${relStateDir}/`;
+      for (const glob of STATE_FILE_EXCLUDE_GLOBS) {
+        specs.add(`:(glob,exclude)${prefix}${glob}`);
+      }
+    }
+    const relBaseDir = relativePosixWithin(path, normalizedRoot, baseDir.path);
+    if (relBaseDir !== null) {
+      const prefix = relBaseDir === "" ? "" : `${relBaseDir}/`;
+      specs.add(`:(glob,exclude)${prefix}${BACKUP_ROLLBACK_PREFIX}*`);
+    }
+    return [...specs];
+  };
 
   return {
+    isProtectedCanonicalPath,
+    isProtectedResolvedPath,
     isProtectedPath,
-    isProtectedFileIdentity,
-    isProtectedOpenedFile,
+    protectedSubpathsWithin,
+    gitExcludePathspecsWithin,
   } satisfies ServerInternalPathGuard;
 });
 
-/**
- * Builds the single owner for server-internal protected paths and opened-file identity checks.
- * Guarded surfaces must call this guard and `MediaFile` rather than duplicating path predicates.
- */
+/** Builds the single owner for server-internal protected paths from `ServerConfig`. */
 export const makeServerInternalPathGuard = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   return yield* makeServerInternalPathGuardForDirs({
