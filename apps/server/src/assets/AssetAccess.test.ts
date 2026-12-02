@@ -19,7 +19,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClientRequest, HttpClientResponse, HttpServerResponse } from "effect/http";
@@ -662,23 +661,24 @@ describe("AssetAccess", () => {
   // Windows user's NTLM credentials to attacker.test.
   it.effect("never resolves a network media path outside the thread's project", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
+      const native = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
       const resolved: Array<string> = [];
-      const recordingFileSystem = FileSystem.FileSystem.of({
-        ...fs,
-        realPath: (requestedPath) => {
-          resolved.push(requestedPath);
-          return Effect.fail(
-            PlatformError.systemError({
-              _tag: "NotFound",
-              module: "FileSystem",
-              method: "realPath",
-              pathOrDescriptor: requestedPath,
-            }),
-          );
-        },
-      });
+      const realpathSpy = vi.mocked(NodeFSP.realpath).mockImplementation((async (
+        requestedPath: Parameters<typeof NodeFSP.realpath>[0],
+      ) => {
+        const text = String(requestedPath);
+        if (text.includes(".test")) {
+          resolved.push(text);
+          throw Object.assign(new Error("Not found"), { code: "ENOENT" });
+        }
+        return native.realpath(requestedPath);
+      }) as typeof NodeFSP.realpath);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => realpathSpy.mockReset().mockImplementation(native.realpath)),
+      );
       const share = "//nas.test/share/project";
       for (const resource of [
         {
@@ -689,10 +689,7 @@ describe("AssetAccess", () => {
         { _tag: "draft-workspace-file", cwd: share, path: "//attacker.test/s/a.png" },
         { _tag: "media-file", threadId: ThreadId.make("thread-1"), path: `${share}/a.png` },
       ] as const) {
-        const error = yield* issueAssetUrl({ resource, workspaceRoot: share }).pipe(
-          Effect.provideService(FileSystem.FileSystem, recordingFileSystem),
-          Effect.flip,
-        );
+        const error = yield* issueAssetUrl({ resource, workspaceRoot: share }).pipe(Effect.flip);
         expect(error._tag).toBe("AssetWorkspaceAssetNotFoundError");
       }
       expect(resolved).toEqual([path.resolve(`${share}/a.png`)]);
@@ -953,35 +950,25 @@ describe("AssetAccess", () => {
           vi.importActual<typeof NodeFSP>("node:fs/promises"),
         );
         const savedDirectory = path.join(root, "saved");
-        const realpathSpy = vi.mocked(NodeFSP.realpath).mockImplementationOnce(async () => {
-          await native.unlink(publicDirectory);
-          await native.rename(savedDirectory, publicDirectory);
-          const canonical = await native.realpath(canonicalPath);
-          await native.rename(publicDirectory, savedDirectory);
-          await native.symlink(privateDirectory, publicDirectory, "junction");
+        let swapped = false;
+        const realpathSpy = vi.mocked(NodeFSP.realpath).mockImplementation((async (
+          requestedPath: Parameters<typeof NodeFSP.realpath>[0],
+        ) => {
+          const canonical = await native.realpath(requestedPath);
+          if (!swapped && String(requestedPath) === canonicalPath) {
+            swapped = true;
+            await native.rename(publicDirectory, savedDirectory);
+            await native.symlink(privateDirectory, publicDirectory, "junction");
+          }
           return canonical;
-        });
+        }) as typeof NodeFSP.realpath);
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => realpathSpy.mockReset().mockImplementation(native.realpath)),
         );
-        const swappingFileSystem = FileSystem.FileSystem.of({
-          ...fs,
-          realPath: Effect.fn(function* (requestedPath) {
-            const canonical = yield* fs.realPath(requestedPath);
-            if (requestedPath === canonicalPath) {
-              yield* fs.rename(publicDirectory, savedDirectory);
-              yield* Effect.promise(() =>
-                NodeFSP.symlink(privateDirectory, publicDirectory, "junction"),
-              );
-            }
-            return canonical;
-          }),
-        });
         expect(
-          yield* resolveAsset(suffix.slice(0, separator), suffix.slice(separator + 1)).pipe(
-            Effect.provideService(FileSystem.FileSystem, swappingFileSystem),
-          ),
+          yield* resolveAsset(suffix.slice(0, separator), suffix.slice(separator + 1)),
         ).toBeNull();
+        expect(swapped).toBe(true);
       }).pipe(Effect.provide(layerTest)),
   );
 

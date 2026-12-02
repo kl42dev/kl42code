@@ -332,15 +332,14 @@ const resolveCanonicalFile = Effect.fn("AssetAccess.resolveCanonicalFile")(funct
   const guard = yield* makeServerInternalPathGuard;
   const path = yield* Path.Path;
   if (guard.isProtectedCanonicalPath(path.resolve(filePath))) return null;
-  const fileSystem = yield* FileSystem.FileSystem;
-  const canonicalFile = yield* ProjectFaviconResolver.optionOnNotFound(
-    fileSystem.realPath(filePath),
-  );
+  const canonicalFile = yield* ProjectFaviconResolver.optionOnNotFound(nativeRealPath(filePath));
   if (Option.isNone(canonicalFile)) return null;
+  if (guard.isProtectedCanonicalPath(canonicalFile.value)) return null;
 
+  const fileSystem = yield* FileSystem.FileSystem;
   const info = yield* ProjectFaviconResolver.optionOnNotFound(fileSystem.stat(canonicalFile.value));
   if (Option.isNone(info) || info.value.type !== "File") return null;
-  return (yield* guard.isProtectedPath(canonicalFile.value)) ? null : canonicalFile.value;
+  return canonicalFile.value;
 });
 
 const openCanonicalFile = Effect.fn("AssetAccess.openCanonicalFile")(function* (
@@ -379,10 +378,11 @@ const resolveCanonicalWorkspaceFile = Effect.fn("AssetAccess.resolveCanonicalWor
     if (guard.isProtectedCanonicalPath(path.resolve(resolved.value.absolutePath))) return null;
 
     const [canonicalRoot, canonicalFile] = yield* Effect.all([
-      ProjectFaviconResolver.optionOnNotFound(fileSystem.realPath(input.workspaceRoot)),
-      ProjectFaviconResolver.optionOnNotFound(fileSystem.realPath(resolved.value.absolutePath)),
+      ProjectFaviconResolver.optionOnNotFound(nativeRealPath(input.workspaceRoot)),
+      ProjectFaviconResolver.optionOnNotFound(nativeRealPath(resolved.value.absolutePath)),
     ]);
     if (Option.isNone(canonicalRoot) || Option.isNone(canonicalFile)) return null;
+    if (guard.isProtectedCanonicalPath(canonicalFile.value)) return null;
 
     const relative = path.relative(canonicalRoot.value, canonicalFile.value);
     if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) return null;
@@ -390,7 +390,7 @@ const resolveCanonicalWorkspaceFile = Effect.fn("AssetAccess.resolveCanonicalWor
     if (input.previewBaseRelativePath !== undefined) {
       // The opened entry's own folder may be hidden; nothing below it, or reached outside it, may.
       const canonicalBase = yield* ProjectFaviconResolver.optionOnNotFound(
-        fileSystem.realPath(path.join(canonicalRoot.value, input.previewBaseRelativePath)),
+        nativeRealPath(path.join(canonicalRoot.value, input.previewBaseRelativePath)),
       );
       const belowBase = Option.isSome(canonicalBase)
         ? path.relative(canonicalBase.value, canonicalFile.value)
@@ -404,7 +404,7 @@ const resolveCanonicalWorkspaceFile = Effect.fn("AssetAccess.resolveCanonicalWor
       fileSystem.stat(canonicalFile.value),
     );
     if (Option.isNone(info) || info.value.type !== "File") return null;
-    return (yield* guard.isProtectedPath(canonicalFile.value)) ? null : canonicalFile.value;
+    return canonicalFile.value;
   },
 );
 
@@ -561,7 +561,6 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
     readonly expiresAt: number;
   }) {
     const path = yield* Path.Path;
-    const fileSystem = yield* FileSystem.FileSystem;
     const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
     const relativePath = path.isAbsolute(input.requestedPath)
       ? path.relative(input.workspaceRoot, input.requestedPath)
@@ -637,7 +636,7 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
         resource: input.resource,
       });
     }
-    const canonicalWorkspaceRoot = yield* fileSystem.realPath(input.workspaceRoot).pipe(
+    const canonicalWorkspaceRoot = yield* nativeRealPath(input.workspaceRoot).pipe(
       Effect.mapError(
         (cause) =>
           new AssetWorkspaceResolutionError({
@@ -688,7 +687,6 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
   /** Where a cloned project's checkout stands, while the clone tracker still knows it. */
   readonly projectCheckout?: "pending" | "cloned";
 }) {
-  const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   let expiresAt = (yield* Clock.currentTimeMillis) + ASSET_TOKEN_TTL_MS;
@@ -817,7 +815,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           ? inlinePreviewMimeTypeForExtension(extension)
           : undefined;
       if (!isGenericFile) {
-        imageDimensions = yield* fileSystem.realPath(attachmentPath).pipe(
+        imageDimensions = yield* nativeRealPath(attachmentPath).pipe(
           Effect.flatMap(readImageDimensionsFromHeader),
           Effect.orElseSucceed(() => null),
         );
@@ -919,7 +917,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           : {
               version: 1,
               kind: "project-favicon",
-              workspaceRoot: yield* fileSystem.realPath(workspaceRoot).pipe(
+              workspaceRoot: yield* nativeRealPath(workspaceRoot).pipe(
                 Effect.mapError(
                   (cause) =>
                     new AssetWorkspaceResolutionError({

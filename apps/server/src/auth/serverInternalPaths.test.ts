@@ -28,7 +28,11 @@ import {
   acquireIsolatedHomeFixture,
   makeIsolatedServerConfig,
 } from "./secretStoreIsolation.testkit.ts";
-import { makeIsServerInternalPath, makeServerInternalPathGuard } from "./serverInternalPaths.ts";
+import {
+  makeIsServerInternalPath,
+  makeServerInternalPathGuard,
+  makeServerInternalPathGuardForDirs,
+} from "./serverInternalPaths.ts";
 
 vi.mock("node:fs/promises", { spy: true });
 
@@ -42,54 +46,170 @@ const createFifo = (fifoPath: string) =>
       ),
   );
 
-it.effect.each(["present", "missing"] as const)(
-  "uses native case for existing paths when the secrets root is %s",
-  (secretsRoot) =>
+it.effect.each(["darwin", "win32"] as const)(
+  "folds case and NFC-normalises every protected family regardless of caller spelling on %s",
+  (platform) =>
     Effect.gen(function* () {
-      const config = yield* ServerConfig.ServerConfig;
       const path = yield* Path.Path;
-      const secrets = config.secretsDir;
-      const sibling = path.join(config.stateDir, "SECRETS");
-      const secretFile = path.join(secrets, "key.json");
-      const siblingFile = path.join(sibling, "public.json");
-      const variant = path.join(config.stateDir, "Secrets");
-      const diskPaths = new Map([
-        [config.stateDir, config.stateDir],
-        [sibling, sibling],
-        [siblingFile, siblingFile],
-      ]);
-      if (secretsRoot === "present") {
-        diskPaths.set(secrets, secrets);
-        diskPaths.set(secretFile, secretFile);
-        diskPaths.set(path.join(variant, "key.json"), secretFile);
+      const nfcBaseDir = path.resolve("/repo/caf\u00e9/.t3");
+      const nfdBaseDir = path.resolve("/repo/cafe\u0301/.t3");
+      const nfcStateDir = path.join(nfcBaseDir, "userdata");
+      const nfdStateDir = path.join(nfdBaseDir, "userdata");
+      const nfcSecretsDir = path.join(nfcStateDir, "custom-secrets");
+      const nfdSecretsDir = path.join(nfdStateDir, "custom-secrets");
+      const guard = yield* makeServerInternalPathGuardForDirs({
+        baseDir: nfcBaseDir,
+        stateDir: nfcStateDir,
+        secretsDir: nfcSecretsDir,
+      });
+
+      const protectedFamilies = [
+        // Custom secretsDir
+        [
+          path.join(nfcStateDir, "CUSTOM-SECRETS", "key.json"),
+          path.join(nfdSecretsDir, "key.json"),
+        ],
+        // Protected state subdirectories
+        [
+          path.join(nfcStateDir, "SECRETS", "cred.bin"),
+          path.join(nfdStateDir, "secrets", "cred.bin"),
+        ],
+        [
+          path.join(nfcStateDir, "SECRETS-V2", "store.bin"),
+          path.join(nfdStateDir, "secrets-v2", "store.bin"),
+        ],
+        [
+          path.join(nfcStateDir, ".SECRET-STORE-TRANSITION", "plan.json"),
+          path.join(nfdStateDir, ".secret-store-transition", "plan.json"),
+        ],
+        [
+          path.join(nfcStateDir, ".SECRET-MIGRATE", "staging.bin"),
+          path.join(nfdStateDir, ".secret-migrate", "staging.bin"),
+        ],
+        [
+          path.join(nfcStateDir, "SECRET-REQUEST-FILES", "req.txt"),
+          path.join(nfdStateDir, "secret-request-files", "req.txt"),
+        ],
+        [
+          path.join(nfcStateDir, "LOCKS", "server.lock"),
+          path.join(nfdStateDir, "locks", "server.lock"),
+        ],
+        [
+          path.join(nfcStateDir, ".BACKUP-RESTORE", "snap.tar"),
+          path.join(nfdStateDir, ".backup-restore", "snap.tar"),
+        ],
+        // Skill undo store
+        [
+          path.join(nfcStateDir, "LIBRARY", "UNDO", "payload"),
+          path.join(nfdStateDir, "library", "undo", "payload"),
+        ],
+        // State files (SQLite, locks, lock temps, journals)
+        [path.join(nfcStateDir, "STATEV2.SQLITE"), path.join(nfdStateDir, "statev2.sqlite")],
+        [
+          path.join(nfcStateDir, "STATEV2.SQLITE-WAL"),
+          path.join(nfdStateDir, "statev2.sqlite-wal"),
+        ],
+        [
+          path.join(nfcStateDir, "SECRET-STORE.LOCK-WAL"),
+          path.join(nfdStateDir, "secret-store.lock-wal"),
+        ],
+        [
+          path.join(nfcStateDir, ".SECRET-STORE.LOCK.12345678-1234-1234-1234-1234567890AB.TMP"),
+          path.join(nfdStateDir, ".secret-store.lock.12345678-1234-1234-1234-1234567890ab.tmp"),
+        ],
+        [
+          path.join(nfcStateDir, "SECRET-STORE-WRITE.LOCK"),
+          path.join(nfdStateDir, "secret-store-write.lock"),
+        ],
+        [
+          path.join(
+            nfcStateDir,
+            ".SECRET-STORE-WRITE.LOCK.12345678-1234-1234-1234-1234567890AB.TMP",
+          ),
+          path.join(
+            nfdStateDir,
+            ".secret-store-write.lock.12345678-1234-1234-1234-1234567890ab.tmp",
+          ),
+        ],
+        [
+          path.join(nfcStateDir, "SECRET-STORE-LAYOUT.JSON"),
+          path.join(nfdStateDir, "secret-store-layout.json"),
+        ],
+        [
+          path.join(nfcStateDir, ".SECRET-STORE-LAYOUT.JSON.TMP"),
+          path.join(nfdStateDir, ".secret-store-layout.json.tmp"),
+        ],
+        [
+          path.join(nfcStateDir, "ENVIRONMENT-RESTORE-JOURNAL.JSON"),
+          path.join(nfdStateDir, "environment-restore-journal.json"),
+        ],
+        [
+          path.join(nfcStateDir, ".ENVIRONMENT-RESTORE-JOURNAL.JSON.TMP"),
+          path.join(nfdStateDir, ".environment-restore-journal.json.tmp"),
+        ],
+        // Private keys and backup rollback directories under baseDir
+        [
+          path.join(nfcBaseDir, "PRIVATE-KEYS", "host.key"),
+          path.join(nfdBaseDir, "private-keys", "host.key"),
+        ],
+        [
+          path.join(nfcBaseDir, "BACKUP-ROLLBACK-ABC123", "userdata", "state.bin"),
+          path.join(nfdBaseDir, "backup-rollback-abc123", "userdata", "state.bin"),
+        ],
+      ] as const;
+
+      for (const [caseVariant, nfdVariant] of protectedFamilies) {
+        assert.isTrue(
+          guard.isProtectedCanonicalPath(caseVariant),
+          `expected case variant to be protected on ${platform}: ${caseVariant}`,
+        );
+        assert.isTrue(
+          guard.isProtectedCanonicalPath(nfdVariant),
+          `expected NFD variant to be protected on ${platform}: ${nfdVariant}`,
+        );
       }
-      using _native = vi.spyOn(NodeFSP, "realpath").mockImplementation((async (target: string) => {
-        const onDisk = diskPaths.get(target);
-        if (onDisk !== undefined) return onDisk;
-        throw Object.assign(new Error("Path does not exist in the fixture"), { code: "ENOENT" });
-      }) as typeof NodeFSP.realpath);
-      const internal = yield* makeIsServerInternalPath;
-      assert.deepEqual(
-        yield* Effect.forEach(
-          [
-            secretFile,
-            path.join(variant, "key.json"),
-            siblingFile,
-            path.join(sibling, "missing.json"),
-            path.join(variant, "missing.json"),
-          ],
-          internal,
-        ),
-        [true, true, false, false, true],
-      );
+
+      // Case-variant and NFD-variant worktree roots still compute protected subpaths and excludes.
+      const upperRepoRoot = path.resolve("/REPO/CAF\u00c9");
+      const nfdRepoRoot = path.resolve("/repo/cafe\u0301");
+      for (const repoVariant of [upperRepoRoot, nfdRepoRoot]) {
+        assert.include(
+          guard.protectedSubpathsWithin(repoVariant),
+          ".t3/userdata/secrets",
+          `expected protected subpaths for ${repoVariant}`,
+        );
+        assert.include(
+          guard.gitExcludePathspecsWithin(repoVariant),
+          ":(exclude,literal).t3/userdata/secrets",
+          `expected git excludes for ${repoVariant}`,
+        );
+      }
     }).pipe(
       Effect.provide(
-        Layer.mergeAll(
-          ServerConfig.layerTest("/repo", { prefix: "t3-internal-paths-" }),
-          Layer.succeed(HostProcess.Platform, "darwin"),
-        ).pipe(Layer.provideMerge(NodeServices.layer)),
+        Layer.succeed(HostProcess.Platform, platform).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),
+);
+
+it.effect("keeps case-distinct sibling directories ordinary on linux", () =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const path = yield* Path.Path;
+    const guard = yield* makeServerInternalPathGuard;
+    assert.isTrue(
+      guard.isProtectedCanonicalPath(path.join(config.stateDir, "secrets", "key.json")),
+    );
+    assert.isFalse(
+      guard.isProtectedCanonicalPath(path.join(config.stateDir, "SECRETS", "public.json")),
+    );
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        ServerConfig.layerTest("/repo", { prefix: "t3-internal-paths-linux-" }),
+        Layer.succeed(HostProcess.Platform, "linux"),
+      ).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  ),
 );
 
 it.effect("blocks the journal store and aliases to it within state", () =>

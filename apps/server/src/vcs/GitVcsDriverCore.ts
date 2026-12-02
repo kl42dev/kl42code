@@ -72,6 +72,7 @@ import { openMediaFile, readMediaFileBytes } from "../assets/MediaFile.ts";
 import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
+import { nativeRealPath } from "../workspace/resolvedPaths.ts";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 /** T3's record of the branch, named as on the host, that a branch was cut from. */
@@ -4869,9 +4870,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ...REVIEW_DIFF_ARGS,
       ...(input.ignoreWhitespace ? ["--ignore-all-space"] : []),
     ];
-    const canonicalCwd = yield* fileSystem
-      .realPath(cwd)
-      .pipe(Effect.orElseSucceed(() => path.resolve(cwd)));
+    const canonicalCwd = yield* nativeRealPath(cwd).pipe(
+      Effect.orElseSucceed(() => path.resolve(cwd)),
+    );
     const protectedExcludes = internalPathGuard.gitExcludePathspecsWithin(canonicalCwd);
     const effectivePathArgs =
       protectedExcludes.length === 0
@@ -5100,8 +5101,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
 
     const [realRepositoryRoot, realTarget] = yield* Effect.all([
-      fileSystem.realPath(repositoryRoot),
-      fileSystem.realPath(requestedPath),
+      nativeRealPath(repositoryRoot),
+      nativeRealPath(requestedPath),
     ]).pipe(
       Effect.mapError((cause) =>
         fileError("fs.realPath", `Could not resolve diff file '${input.newPath}'.`, cause),

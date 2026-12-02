@@ -44,6 +44,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { makeServerInternalPathGuardForConfig } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
+import { nativeRealPath } from "../workspace/resolvedPaths.ts";
 import {
   makeGitVcsDriverCore,
   PATCH_RENDER_PREFIX_ARGS,
@@ -1210,9 +1211,9 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const canonicalCwd =
         internalPathGuard === undefined
           ? undefined
-          : yield* fileSystem
-              .realPath(input.cwd)
-              .pipe(Effect.orElseSucceed(() => path.resolve(input.cwd)));
+          : yield* nativeRealPath(input.cwd).pipe(
+              Effect.orElseSucceed(() => path.resolve(input.cwd)),
+            );
       const protectedSubpaths =
         canonicalCwd === undefined ? [] : internalPathGuard!.protectedSubpathsWithin(canonicalCwd);
       const protectedGlobs =

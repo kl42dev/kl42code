@@ -45,19 +45,27 @@ export const realPathThroughExisting = Effect.fn("ResolvedPaths.realPathThroughE
   },
 );
 
-export function isWithinExactRoot(path: Path.Path, candidate: string, root: string): boolean {
-  return (
-    candidate === root || candidate.startsWith(root.endsWith(path.sep) ? root : root + path.sep)
-  );
+export function isWithinExactRoot(
+  path: Path.Path,
+  candidate: string,
+  root: string,
+  foldCaseAndNfc = false,
+): boolean {
+  const lhs = foldCaseAndNfc ? candidate.normalize("NFC").toLowerCase() : candidate;
+  const rhs = foldCaseAndNfc ? root.normalize("NFC").toLowerCase() : root;
+  return lhs === rhs || lhs.startsWith(rhs.endsWith(path.sep) ? rhs : rhs + path.sep);
 }
 
 export function isWithinResolvedRoot(
   path: Path.Path,
   candidate: ResolvedPath,
   root: ResolvedPath,
-  ignoreMissingCase: boolean,
+  ignoreCase: boolean | "always",
 ): boolean {
-  if (!ignoreMissingCase || (candidate.missing === 0 && root.missing === 0)) {
+  if (ignoreCase === "always") {
+    return isWithinExactRoot(path, candidate.path, root.path, true);
+  }
+  if (!ignoreCase || (candidate.missing === 0 && root.missing === 0)) {
     return isWithinExactRoot(path, candidate.path, root.path);
   }
   const components = (value: string) => {

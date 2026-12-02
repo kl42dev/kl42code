@@ -83,8 +83,11 @@ const matchesLockInitTempPattern = (name: string): boolean => {
 const matchesJournalOrSibling = (name: string, journalName: string): boolean =>
   name === journalName || name.startsWith(`${journalName}.`) || name.startsWith(`.${journalName}.`);
 
-const isProtectedStateFileBasename = (name: string, ignoreCase: boolean): boolean => {
-  const candidate = ignoreCase ? name.toLowerCase() : name;
+const normalizeForComparison = (value: string, foldCaseAndNfc: boolean): string =>
+  foldCaseAndNfc ? value.normalize("NFC").toLowerCase() : value;
+
+const isProtectedStateFileBasename = (name: string, foldCaseAndNfc: boolean): boolean => {
+  const candidate = normalizeForComparison(name, foldCaseAndNfc);
   return (
     candidate.includes(".sqlite") ||
     PROTECTED_LOCK_FILENAMES.has(candidate) ||
@@ -94,8 +97,8 @@ const isProtectedStateFileBasename = (name: string, ignoreCase: boolean): boolea
   );
 };
 
-const isBackupRollbackBasename = (name: string, ignoreCase: boolean): boolean => {
-  const candidate = ignoreCase ? name.toLowerCase() : name;
+const isBackupRollbackBasename = (name: string, foldCaseAndNfc: boolean): boolean => {
+  const candidate = normalizeForComparison(name, foldCaseAndNfc);
   return (
     candidate.startsWith(BACKUP_ROLLBACK_PREFIX) && candidate.length > BACKUP_ROLLBACK_PREFIX.length
   );
@@ -110,9 +113,9 @@ const matchesChildOfResolvedRoot = (
   path: Path.Path,
   candidate: ResolvedPath,
   root: ResolvedPath,
-  ignoreMissingCase: boolean,
+  foldCaseAndNfc: boolean,
   directOnly: boolean,
-  matchChild: (segment: string, ignoreCase: boolean) => boolean,
+  matchChild: (segment: string, foldCaseAndNfc: boolean) => boolean,
 ): boolean => {
   const candidateParts = pathComponents(path, candidate.path);
   const rootParts = pathComponents(path, root.path);
@@ -123,20 +126,20 @@ const matchesChildOfResolvedRoot = (
   ) {
     return false;
   }
-  const existing = candidateParts.length - candidate.missing;
   for (let index = 0; index < rootParts.length; index += 1) {
     const expected = rootParts[index];
     const actual = candidateParts[index];
     if (actual === undefined || expected === undefined) return false;
-    const matches =
-      !ignoreMissingCase || index < existing
-        ? actual === expected
-        : actual.toLowerCase() === expected.toLowerCase();
-    if (!matches) return false;
+    if (
+      normalizeForComparison(actual, foldCaseAndNfc) !==
+      normalizeForComparison(expected, foldCaseAndNfc)
+    ) {
+      return false;
+    }
   }
   const segment = candidateParts[rootParts.length];
   if (segment === undefined) return false;
-  return matchChild(segment, ignoreMissingCase && rootParts.length >= existing);
+  return matchChild(segment, foldCaseAndNfc);
 };
 
 const matchesExactProtectedPath = (
@@ -145,32 +148,57 @@ const matchesExactProtectedPath = (
   stateDirPath: string,
   baseDirPath: string,
   secretsDirPath: string,
+  foldCaseAndNfc: boolean,
 ): boolean => {
-  if (isWithinExactRoot(path, lexicalCandidate, secretsDirPath)) return true;
+  if (isWithinExactRoot(path, lexicalCandidate, secretsDirPath, foldCaseAndNfc)) return true;
   for (const subdir of PROTECTED_STATE_SUBDIRECTORIES) {
-    if (isWithinExactRoot(path, lexicalCandidate, path.join(stateDirPath, subdir))) return true;
-  }
-  if (isWithinExactRoot(path, lexicalCandidate, path.join(stateDirPath, "library", "undo"))) {
-    return true;
+    if (
+      isWithinExactRoot(path, lexicalCandidate, path.join(stateDirPath, subdir), foldCaseAndNfc)
+    ) {
+      return true;
+    }
   }
   if (
-    path.dirname(lexicalCandidate) === stateDirPath &&
-    isProtectedStateFileBasename(path.basename(lexicalCandidate), false)
+    isWithinExactRoot(
+      path,
+      lexicalCandidate,
+      path.join(stateDirPath, "library", "undo"),
+      foldCaseAndNfc,
+    )
   ) {
     return true;
   }
-  if (isWithinExactRoot(path, lexicalCandidate, path.join(baseDirPath, PRIVATE_KEYS_DIRNAME))) {
+  if (
+    normalizeForComparison(path.dirname(lexicalCandidate), foldCaseAndNfc) ===
+      normalizeForComparison(stateDirPath, foldCaseAndNfc) &&
+    isProtectedStateFileBasename(path.basename(lexicalCandidate), foldCaseAndNfc)
+  ) {
     return true;
   }
-  const relativeToBase = path.relative(baseDirPath, lexicalCandidate);
   if (
-    relativeToBase !== "" &&
-    relativeToBase !== ".." &&
-    !relativeToBase.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(relativeToBase)
+    isWithinExactRoot(
+      path,
+      lexicalCandidate,
+      path.join(baseDirPath, PRIVATE_KEYS_DIRNAME),
+      foldCaseAndNfc,
+    )
   ) {
-    const firstSegment = relativeToBase.split(path.sep)[0];
-    if (firstSegment !== undefined && isBackupRollbackBasename(firstSegment, false)) return true;
+    return true;
+  }
+  const candidateParts = pathComponents(path, lexicalCandidate);
+  const baseParts = pathComponents(path, baseDirPath);
+  if (
+    candidateParts.length > baseParts.length &&
+    baseParts.every(
+      (expected, index) =>
+        normalizeForComparison(candidateParts[index] ?? "", foldCaseAndNfc) ===
+        normalizeForComparison(expected, foldCaseAndNfc),
+    )
+  ) {
+    const firstSegment = candidateParts[baseParts.length];
+    if (firstSegment !== undefined && isBackupRollbackBasename(firstSegment, foldCaseAndNfc)) {
+      return true;
+    }
   }
   return false;
 };
@@ -179,14 +207,21 @@ const relativePosixWithin = (
   path: Path.Path,
   canonicalRoot: string,
   target: string,
+  foldCaseAndNfc: boolean,
 ): string | null => {
-  if (target === canonicalRoot) return "";
-  if (!isWithinExactRoot(path, target, canonicalRoot)) return null;
-  const rel = path.relative(canonicalRoot, target);
-  if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-    return null;
+  const rootParts = pathComponents(path, canonicalRoot);
+  const targetParts = pathComponents(path, target);
+  if (targetParts.length < rootParts.length) return null;
+  for (let index = 0; index < rootParts.length; index += 1) {
+    if (
+      normalizeForComparison(targetParts[index]!, foldCaseAndNfc) !==
+      normalizeForComparison(rootParts[index]!, foldCaseAndNfc)
+    ) {
+      return null;
+    }
   }
-  return path.sep === "/" ? rel : rel.split(path.sep).join("/");
+  if (targetParts.length === rootParts.length) return "";
+  return targetParts.slice(rootParts.length).join("/");
 };
 
 const deduplicateResolvedRoots = (
@@ -215,7 +250,9 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
 }) {
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
-  const ignoreMissingCase = platform === "darwin" || platform === "win32";
+  // On Darwin and Windows, fold case and normalize to NFC on every comparison so protection
+  // never depends on caller spelling (case-variant siblings on case-sensitive APFS are over-protected).
+  const foldCaseAndNfc = platform === "darwin" || platform === "win32";
 
   const resolve = (value: string) =>
     realPathThroughExisting(path, value).pipe(
@@ -277,14 +314,16 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
 
   const isProtectedResolvedPath = (candidate: ResolvedPath): boolean => {
     for (const root of staticRoots) {
-      if (isWithinResolvedRoot(path, candidate, root, ignoreMissingCase)) return true;
+      if (isWithinResolvedRoot(path, candidate, root, foldCaseAndNfc ? "always" : false)) {
+        return true;
+      }
     }
     if (
       matchesChildOfResolvedRoot(
         path,
         candidate,
         stateDir,
-        ignoreMissingCase,
+        foldCaseAndNfc,
         true,
         isProtectedStateFileBasename,
       )
@@ -296,7 +335,7 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
         path,
         candidate,
         baseDir,
-        ignoreMissingCase,
+        foldCaseAndNfc,
         false,
         isBackupRollbackBasename,
       )
@@ -314,8 +353,16 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
         lexicalStateDir,
         lexicalBaseDir,
         lexicalSecretsDir,
+        foldCaseAndNfc,
       ) ||
-      matchesExactProtectedPath(path, canonicalPath, stateDir.path, baseDir.path, secretsDir.path)
+      matchesExactProtectedPath(
+        path,
+        canonicalPath,
+        stateDir.path,
+        baseDir.path,
+        secretsDir.path,
+        foldCaseAndNfc,
+      )
     ) {
       return true;
     }
@@ -333,8 +380,16 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
         lexicalStateDir,
         lexicalBaseDir,
         lexicalSecretsDir,
+        foldCaseAndNfc,
       ) ||
-      matchesExactProtectedPath(path, lexical, stateDir.path, baseDir.path, secretsDir.path)
+      matchesExactProtectedPath(
+        path,
+        lexical,
+        stateDir.path,
+        baseDir.path,
+        secretsDir.path,
+        foldCaseAndNfc,
+      )
     ) {
       return true;
     }
@@ -343,7 +398,7 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
     if (isProtectedResolvedPath(resolvedFile)) return true;
 
     const leafName = path.basename(lexical);
-    if (isProtectedStateFileBasename(leafName, ignoreMissingCase)) {
+    if (isProtectedStateFileBasename(leafName, foldCaseAndNfc)) {
       const lexicalParent = path.dirname(lexical);
       if (lexicalParent !== lexical) {
         const resolvedParent = yield* resolve(lexicalParent);
@@ -355,12 +410,13 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
             stateDir.path,
             baseDir.path,
             secretsDir.path,
+            foldCaseAndNfc,
           ) ||
           matchesChildOfResolvedRoot(
             path,
             { path: throughParent, missing: resolvedParent.missing + 1 },
             stateDir,
-            false,
+            foldCaseAndNfc,
             true,
             isProtectedStateFileBasename,
           )
@@ -373,14 +429,25 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
     const parts = pathComponents(path, lexical);
     for (let index = 1; index < parts.length; index += 1) {
       const segment = parts[index]!;
-      if (!PROTECTED_SEGMENT_MARKERS.has(segment) && !isBackupRollbackBasename(segment, false)) {
+      const normalizedSegment = normalizeForComparison(segment, foldCaseAndNfc);
+      if (
+        !PROTECTED_SEGMENT_MARKERS.has(normalizedSegment) &&
+        !isBackupRollbackBasename(segment, foldCaseAndNfc)
+      ) {
         continue;
       }
       const prefix = path.join(parts[0]!, ...parts.slice(1, index));
       const resolvedPrefix = yield* resolve(prefix);
       const throughPrefix = path.join(resolvedPrefix.path, segment);
       if (
-        matchesExactProtectedPath(path, throughPrefix, stateDir.path, baseDir.path, secretsDir.path)
+        matchesExactProtectedPath(
+          path,
+          throughPrefix,
+          stateDir.path,
+          baseDir.path,
+          secretsDir.path,
+          foldCaseAndNfc,
+        )
       ) {
         return true;
       }
@@ -393,7 +460,7 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
     const normalizedRoot = path.resolve(canonicalRoot);
     const subpaths = new Set<string>();
     for (const root of protectedDirectoryRoots) {
-      const rel = relativePosixWithin(path, normalizedRoot, root.path);
+      const rel = relativePosixWithin(path, normalizedRoot, root.path, foldCaseAndNfc);
       if (rel !== null && rel !== "") {
         subpaths.add(rel);
       }
@@ -407,14 +474,14 @@ export const makeServerInternalPathGuardForDirs = Effect.fn(
     for (const subpath of protectedSubpathsWithin(normalizedRoot)) {
       specs.add(`:(exclude,literal)${subpath}`);
     }
-    const relStateDir = relativePosixWithin(path, normalizedRoot, stateDir.path);
+    const relStateDir = relativePosixWithin(path, normalizedRoot, stateDir.path, foldCaseAndNfc);
     if (relStateDir !== null) {
       const prefix = relStateDir === "" ? "" : `${relStateDir}/`;
       for (const glob of STATE_FILE_EXCLUDE_GLOBS) {
         specs.add(`:(glob,exclude)${prefix}${glob}`);
       }
     }
-    const relBaseDir = relativePosixWithin(path, normalizedRoot, baseDir.path);
+    const relBaseDir = relativePosixWithin(path, normalizedRoot, baseDir.path, foldCaseAndNfc);
     if (relBaseDir !== null) {
       const prefix = relBaseDir === "" ? "" : `${relBaseDir}/`;
       specs.add(`:(glob,exclude)${prefix}${BACKUP_ROLLBACK_PREFIX}*`);

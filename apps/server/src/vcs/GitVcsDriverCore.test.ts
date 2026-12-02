@@ -4776,6 +4776,39 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
               .pipe(Effect.flip);
             assert.instanceOf(fifoError, GitCommandError);
           }
+
+          // 5. Case-variant spelling of a protected root inside the work tree returns no bytes (R-L2-I).
+          const nestedBaseDir = pathService.join(cwd, ".t3-live");
+          const nestedConfigLayer = ServerConfig.layerTest(cwd, nestedBaseDir).pipe(
+            Layer.provide(NodeServices.layer),
+          );
+          const nestedConfig = yield* ServerConfig.ServerConfig.pipe(
+            Effect.provide(nestedConfigLayer),
+          );
+          const nestedSecret = pathService.join(nestedConfig.stateDir, "secrets", "cred.bin");
+          yield* fileSystem.makeDirectory(pathService.dirname(nestedSecret), { recursive: true });
+          yield* fileSystem.writeFileString(nestedSecret, "UNIGNORED_WORKTREE_SECRET\n");
+          const nestedDriverLayer = Layer.mergeAll(
+            Layer.fresh(GitVcsDriver.layer),
+            VcsProcess.layer,
+          ).pipe(
+            Layer.provideMerge(Layer.fresh(nestedConfigLayer)),
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          );
+          const caseVariantError = yield* Effect.gen(function* () {
+            const nestedDriver = yield* GitVcsDriver.GitVcsDriver;
+            return yield* nestedDriver
+              .getReviewDiffFileContents(
+                makeReviewDiffFileContentsInput(cwd, {
+                  changeType: "new",
+                  oldPath: ".t3-live/userdata/SECRETS/cred.bin",
+                  newPath: ".t3-live/userdata/SECRETS/cred.bin",
+                }),
+              )
+              .pipe(Effect.flip);
+          }).pipe(Effect.provide(nestedDriverLayer));
+          assert.instanceOf(caseVariantError, GitCommandError);
+          assert.notInclude(caseVariantError.message, "UNIGNORED_WORKTREE_SECRET");
         }),
     );
 
@@ -4810,43 +4843,57 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             Layer.provideMerge(Layer.fresh(nestedConfigLayer)),
             Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
           );
-          const { previewFiles, stagedFiles } = yield* Effect.gen(function* () {
-            const driver = yield* GitVcsDriver.GitVcsDriver;
-            const vcsDriver = yield* GitVcsDriver.makeVcsDriverShape();
+          const upperCwd = pathService.join(
+            pathService.dirname(cwd),
+            pathService.basename(cwd).toUpperCase(),
+          );
+          const hasCaseVariantCwd =
+            upperCwd !== cwd &&
+            (yield* fileSystem.exists(upperCwd).pipe(Effect.orElseSucceed(() => false)));
+          const reviewCwds = hasCaseVariantCwd ? [cwd, upperCwd] : [cwd];
+          for (const targetCwd of reviewCwds) {
+            const { previewFiles, stagedFiles } = yield* Effect.gen(function* () {
+              const driver = yield* GitVcsDriver.GitVcsDriver;
+              const vcsDriver = yield* GitVcsDriver.makeVcsDriverShape();
 
-            // 1. Review preview must exclude protected roots and state files while still showing ordinary files.
-            const preview = yield* driver.getReviewDiffPreview({
-              cwd,
-              sourceKind: "working-tree",
-            });
-            const previewFiles = preview.sources.flatMap((source) =>
-              (source.files ?? []).map((file) => file.path),
+              // 1. Review preview must exclude protected roots and state files while still showing ordinary files.
+              const preview = yield* driver.getReviewDiffPreview({
+                cwd: targetCwd,
+                sourceKind: "working-tree",
+              });
+              const previewFiles = preview.sources.flatMap((source) =>
+                (source.files ?? []).map((file) => file.path),
+              );
+
+              // 2. Checkpoint capture must exclude protected roots and state files while still staging ordinary files.
+              const checkpointRef = CheckpointRef.make(
+                targetCwd === cwd
+                  ? "refs/t3/checkpoints/test-l2-f"
+                  : "refs/t3/checkpoints/test-l2-f-case",
+              );
+              yield* vcsDriver.checkpoints.captureCheckpoint({ cwd: targetCwd, checkpointRef });
+              const stagedFiles = (yield* vcsDriver.execute({
+                operation: "test.lsTree",
+                cwd: targetCwd,
+                args: ["ls-tree", "-r", "--name-only", checkpointRef],
+              })).stdout
+                .trim()
+                .split("\n")
+                .filter(Boolean);
+              return { previewFiles, stagedFiles };
+            }).pipe(Effect.provide(nestedLayer));
+
+            assert.include(previewFiles, "visible.txt");
+            assert.isFalse(
+              previewFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
+              `unexpected protected files in review preview (${targetCwd}): ${previewFiles.join(", ")}`,
             );
-
-            // 2. Checkpoint capture must exclude protected roots and state files while still staging ordinary files.
-            const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/test-l2-f");
-            yield* vcsDriver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
-            const stagedFiles = (yield* vcsDriver.execute({
-              operation: "test.lsTree",
-              cwd,
-              args: ["ls-tree", "-r", "--name-only", checkpointRef],
-            })).stdout
-              .trim()
-              .split("\n")
-              .filter(Boolean);
-            return { previewFiles, stagedFiles };
-          }).pipe(Effect.provide(nestedLayer));
-
-          assert.include(previewFiles, "visible.txt");
-          assert.isFalse(
-            previewFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
-            `unexpected protected files in review preview: ${previewFiles.join(", ")}`,
-          );
-          assert.include(stagedFiles, "visible.txt");
-          assert.isFalse(
-            stagedFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
-            `unexpected protected files in checkpoint tree: ${stagedFiles.join(", ")}`,
-          );
+            assert.include(stagedFiles, "visible.txt");
+            assert.isFalse(
+              stagedFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
+              `unexpected protected files in checkpoint tree (${targetCwd}): ${stagedFiles.join(", ")}`,
+            );
+          }
         }),
     );
 
