@@ -1,0 +1,171 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Shared with the standalone launcher.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
+
+import { parseUnambiguousJson } from "@t3tools/contracts/unambiguousJson";
+
+import type { SupportedLauncherProtocol } from "./serviceProtocol.ts";
+
+export const LAUNCHER_GUARD_ARGS = ["__service-launcher", "--secret-store-capabilities"] as const;
+export const RUNTIME_CAPABILITIES_ARGS = ["secrets-store", "capabilities", "--json"] as const;
+export const SERVICE_PROBE_MAX_BYTES = 16_384;
+export const SERVICE_CAPABILITIES_TIMEOUT_MS = 15_000;
+export const SERVICE_PREFLIGHT_TIMEOUT_MS = 180_000;
+
+export interface ServiceArtifactCommand {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly entryPath: string;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+interface ProbeOutput {
+  readonly stdout: string;
+  readonly code: number | null;
+}
+
+function readProbeObject(stdout: string): Record<string, unknown> | undefined {
+  if (Buffer.byteLength(stdout) > SERVICE_PROBE_MAX_BYTES) return undefined;
+  const parsed = parseUnambiguousJson(stdout);
+  return parsed.ok &&
+    typeof parsed.value === "object" &&
+    parsed.value !== null &&
+    !Array.isArray(parsed.value)
+    ? (parsed.value as Record<string, unknown>)
+    : undefined;
+}
+
+export function readRuntimeCapabilities(result: ProbeOutput) {
+  if (result.code !== 0) return { status: "missing" } as const;
+  const record = readProbeObject(result.stdout);
+  const versions: unknown = record?.secretStoreReadVersions;
+  if (
+    record === undefined ||
+    Object.keys(record).length !== 1 ||
+    !Array.isArray(versions) ||
+    versions.length === 0 ||
+    !versions.every((version) => Number.isSafeInteger(version) && version > 0) ||
+    new Set(versions).size !== versions.length
+  ) {
+    return { status: "invalid" } as const;
+  }
+  return { status: "ready", versions: versions as ReadonlyArray<number> } as const;
+}
+
+export type ServicePreflightResult =
+  | {
+      readonly status: "ready";
+      readonly version: string;
+      readonly launcherProtocol: SupportedLauncherProtocol;
+    }
+  | { readonly status: "blocked"; readonly version: string; readonly reason: string };
+
+export function readServicePreflightResult(
+  result: ProbeOutput,
+  launcherProtocol: SupportedLauncherProtocol,
+  version: string,
+): ServicePreflightResult | undefined {
+  if (result.code !== 0) return undefined;
+  const record = readProbeObject(result.stdout);
+  if (record?.version !== version || Object.keys(record).length !== 3) return undefined;
+  if (record.status === "ready" && record.launcherProtocol === launcherProtocol) {
+    return { status: "ready", version, launcherProtocol };
+  }
+  if (record.status === "blocked" && typeof record.reason === "string") {
+    return { status: "blocked", version, reason: record.reason };
+  }
+  return undefined;
+}
+
+export function servicePreflightArgs(input: {
+  readonly databasePath: string;
+  readonly stateDir: string;
+  readonly launcherProtocol: SupportedLauncherProtocol;
+  readonly supportsStateDir: boolean;
+}): ReadonlyArray<string> {
+  return [
+    "__service-preflight",
+    "--database-path",
+    input.databasePath,
+    "--launcher-protocol",
+    String(input.launcherProtocol),
+    ...(input.supportsStateDir ? ["--state-dir", input.stateDir] : []),
+  ];
+}
+
+export async function inspectServiceExecutable(entryPath: string) {
+  const path = await NodeFSP.realpath(entryPath);
+  const stat = await NodeFSP.stat(path, { bigint: true });
+  if (!stat.isFile()) throw new Error("The service executable is not a regular file.");
+  const identity = [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(":");
+  return { path, identity };
+}
+
+export async function inspectPinnedServiceExecutable(paths: {
+  readonly entryPath: string;
+  readonly versionDir: string;
+}) {
+  if (!(await NodeFSP.lstat(paths.entryPath)).isFile()) {
+    throw new Error("The runtime entry is not a regular file.");
+  }
+  const executable = await inspectServiceExecutable(paths.entryPath);
+  const versionDir = await NodeFSP.realpath(paths.versionDir);
+  if (executable.path !== NodePath.join(versionDir, NodePath.basename(paths.entryPath))) {
+    throw new Error("The runtime entry redirects outside its pinned executable path.");
+  }
+  return executable;
+}
+
+export async function serviceExecutableMatches(
+  entryPath: string,
+  previous: Awaited<ReturnType<typeof inspectServiceExecutable>>,
+): Promise<boolean> {
+  const current = await inspectServiceExecutable(entryPath).catch(() => undefined);
+  return current?.path === previous.path && current.identity === previous.identity;
+}
+
+const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
+
+export async function runServiceArtifactProbe(
+  artifact: ServiceArtifactCommand,
+  args: ReadonlyArray<string>,
+  timeout: number,
+  signal?: AbortSignal,
+): Promise<ProbeOutput> {
+  try {
+    const { stdout } = await execFile(artifact.command, [...artifact.args, ...args], {
+      env: artifact.env,
+      timeout,
+      maxBuffer: SERVICE_PROBE_MAX_BYTES,
+      signal,
+      windowsHide: true,
+    });
+    return { stdout, code: 0 };
+  } catch (cause) {
+    if (typeof (cause as NodeJS.ErrnoException).code === "number") {
+      return { stdout: "", code: Number((cause as NodeJS.ErrnoException).code) };
+    }
+    throw cause;
+  }
+}
+
+export function launcherGuardPath(result: ProbeOutput): string | undefined {
+  if (result.code !== 0) return undefined;
+  const record = readProbeObject(result.stdout);
+  return record !== undefined &&
+    Object.keys(record).length === 2 &&
+    record.secretStoreGuard === 1 &&
+    typeof record.executablePath === "string"
+    ? record.executablePath
+    : undefined;
+}
+
+export async function serviceExecutableDigest(path: string): Promise<string> {
+  const digest = NodeCrypto.createHash("sha256");
+  for await (const chunk of NodeFS.createReadStream(path)) digest.update(chunk);
+  return digest.digest("hex");
+}

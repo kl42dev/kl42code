@@ -1,6 +1,6 @@
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Infers the legacy preflight state directory from its SQLite path.
+import * as NodePath from "node:path";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { BUILD_MIGRATION_HEAD, recordedMigrations } from "../persistence/databaseMigrationHead.ts";
@@ -14,30 +14,35 @@ import {
   PinnedRuntimePreflightBlockedError,
 } from "./pinnedRuntime.ts";
 import {
+  inspectPinnedServiceExecutable,
+  inspectServiceExecutable,
+  launcherGuardPath,
+  LAUNCHER_GUARD_ARGS,
+  type ServiceArtifactCommand,
+  readRuntimeCapabilities,
+  readServicePreflightResult,
+  RUNTIME_CAPABILITIES_ARGS,
+  SERVICE_CAPABILITIES_TIMEOUT_MS,
+  SERVICE_PREFLIGHT_TIMEOUT_MS,
+  SERVICE_PROBE_MAX_BYTES,
+  serviceExecutableMatches,
+  servicePreflightArgs,
+  type ServicePreflightResult,
+} from "./serviceArtifactProbe.ts";
+import {
+  acquireLiveServiceLayout,
+  readServiceLayout,
+  serviceLayoutMessage,
+} from "./serviceLayoutAdmission.ts";
+import {
   isSupportedLauncherProtocol,
   SERVICE_LAUNCHER_PROTOCOL,
   type SupportedLauncherProtocol,
 } from "./serviceProtocol.ts";
 
-// A staged runtime's cold start can take over a minute on a loaded, swapping host.
-const PREFLIGHT_TIMEOUT = Duration.minutes(3);
-const decodePreflightJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
-
-export type ServicePreflightResult =
-  | {
-      readonly status: "ready";
-      readonly version: string;
-      /** The launcher protocol the server named; it accepts no other in reply. */
-      readonly launcherProtocol: SupportedLauncherProtocol;
-    }
-  | {
-      readonly status: "blocked";
-      readonly version: string;
-      readonly reason: string;
-    };
-
 export function runServicePreflight(input: {
   readonly databasePath: string;
+  readonly stateDir?: string;
   readonly launcherProtocol: number;
   readonly version?: string;
 }): ServicePreflightResult {
@@ -56,6 +61,11 @@ export function runServicePreflight(input: {
         "Updating the desktop app does not update this CLI, and `t3 service update` only repairs the service with whichever CLI runs it.",
       ].join(" "),
     };
+  }
+
+  const layout = readServiceLayout(input.stateDir ?? NodePath.dirname(input.databasePath));
+  if (layout !== "legacy") {
+    return { status: "blocked", version, reason: serviceLayoutMessage(layout) };
   }
 
   const recorded = recordedMigrations(input.databasePath);
@@ -92,81 +102,131 @@ export function runServicePreflight(input: {
   return { status: "ready", version, launcherProtocol };
 }
 
-function decodeServicePreflightResult(
-  value: unknown,
-  launcherProtocol: SupportedLauncherProtocol,
-): ServicePreflightResult | undefined {
-  if (typeof value !== "object" || value === null) {
-    return undefined;
-  }
-  const record = value as Record<string, unknown>;
-  if (
-    record.status === "ready" &&
-    record.launcherProtocol === launcherProtocol &&
-    typeof record.version === "string"
-  ) {
-    return { status: "ready", version: record.version, launcherProtocol };
-  }
-  if (
-    record.status === "blocked" &&
-    typeof record.version === "string" &&
-    typeof record.reason === "string"
-  ) {
-    return { status: "blocked", version: record.version, reason: record.reason };
-  }
-  return undefined;
-}
-
-/** Asks a staged runtime whether it can run on this database under this launcher protocol. */
+/** Asks the direct staged runtime about the live layout and the selected SQLite image. */
 export const runStagedServicePreflight = Effect.fn("cloud.service_preflight.run_staged")(
   function* (input: {
     readonly runner: ProcessRunner.ProcessRunner["Service"];
     readonly runtime: PinnedRuntimePaths;
     readonly targetVersion: string;
     readonly databasePath: string;
+    readonly stateDir: string;
     readonly launcherProtocol: SupportedLauncherProtocol;
+    readonly legacyLauncherProtocol?: SupportedLauncherProtocol;
   }) {
     const step = "running the staged service preflight";
+    const blocked = (reason: string) =>
+      new PinnedRuntimePreflightBlockedError({ version: input.targetVersion, reason });
+    const admission = yield* Effect.acquireRelease(
+      Effect.sync(() => acquireLiveServiceLayout(input.stateDir, input.databasePath)),
+      (admission) =>
+        Effect.sync(() => {
+          if (admission.ok) admission.release();
+        }),
+    );
+    if (!admission.ok) return yield* blocked(serviceLayoutMessage(admission.reason));
+
     const command = pinnedRuntimeCommand(input.runtime);
-    const result = yield* input.runner
-      .run({
-        command: command.command,
-        args: [
-          ...command.args,
-          "__service-preflight",
-          "--database-path",
-          input.databasePath,
-          "--launcher-protocol",
-          String(input.launcherProtocol),
-        ],
-        timeout: PREFLIGHT_TIMEOUT,
-      })
-      .pipe(Effect.mapError((cause) => new PinnedRuntimeInstallError({ step, cause })));
+    const executable = yield* Effect.tryPromise({
+      try: () => inspectPinnedServiceExecutable(input.runtime),
+      catch: (cause) => new PinnedRuntimeInstallError({ step, cause }),
+    });
+    const run = (args: ReadonlyArray<string>, timeout: number) =>
+      input.runner
+        .run({
+          command: command.command,
+          args: [...command.args, ...args],
+          maxOutputBytes: SERVICE_PROBE_MAX_BYTES,
+          timeout,
+        })
+        .pipe(Effect.mapError((cause) => new PinnedRuntimeInstallError({ step, cause })));
+
+    const capabilities = readRuntimeCapabilities(
+      yield* run(RUNTIME_CAPABILITIES_ARGS, SERVICE_CAPABILITIES_TIMEOUT_MS),
+    );
+    if (
+      capabilities.status === "invalid" ||
+      (capabilities.status === "ready" && !capabilities.versions.includes(1))
+    ) {
+      return yield* blocked(
+        "The target runtime could not confirm it supports this T3 home's secret-store layout.",
+      );
+    }
+    if (capabilities.status === "ready") {
+      const guard = yield* run(LAUNCHER_GUARD_ARGS, SERVICE_CAPABILITIES_TIMEOUT_MS);
+      if (launcherGuardPath(guard) !== executable.path) {
+        return yield* blocked(
+          "The target runtime did not answer the capability probe from its own executable.",
+        );
+      }
+    }
+    const launcherProtocol =
+      capabilities.status === "missing"
+        ? (input.legacyLauncherProtocol ?? input.launcherProtocol)
+        : input.launcherProtocol;
+    const result = yield* run(
+      servicePreflightArgs({
+        ...input,
+        launcherProtocol,
+        supportsStateDir: capabilities.status === "ready",
+      }),
+      SERVICE_PREFLIGHT_TIMEOUT_MS,
+    );
     if (result.code !== 0) {
       return yield* new PinnedRuntimeInstallError({
         step,
-        exitCode: Number(result.code),
+        ...(result.code === null ? {} : { exitCode: Number(result.code) }),
         stdoutLength: result.stdout.length,
         stderrLength: result.stderr.length,
       });
     }
-    const parsed = yield* decodePreflightJson(result.stdout.trim()).pipe(
-      Effect.mapError(
-        (cause) =>
-          new PinnedRuntimeInstallError({ step: "decoding the staged service preflight", cause }),
-      ),
-    );
-    const preflight = decodeServicePreflightResult(parsed, input.launcherProtocol);
-    if (preflight === undefined || preflight.version !== input.targetVersion) {
+    const preflight = readServicePreflightResult(result, launcherProtocol, input.targetVersion);
+    if (
+      preflight === undefined ||
+      !(yield* Effect.promise(() => serviceExecutableMatches(input.runtime.entryPath, executable)))
+    ) {
       return yield* new PinnedRuntimeInstallError({
         step: "verifying the staged service preflight",
       });
     }
-    if (preflight.status === "blocked") {
-      return yield* new PinnedRuntimePreflightBlockedError({
-        version: input.targetVersion,
-        reason: preflight.reason,
+    yield* Effect.try({
+      try: admission.assertHeld,
+      catch: (cause) =>
+        new PinnedRuntimeInstallError({ step: "verifying the live secret-store layout", cause }),
+    });
+    if (preflight.status === "blocked") return yield* blocked(preflight.reason);
+  },
+  Effect.scoped,
+);
+
+/** Proves the program which answered, independently of any selected runtime. */
+export const probeServiceLauncherCapabilities = Effect.fn("cloud.service_preflight.launcher_guard")(
+  function* (runner: ProcessRunner.ProcessRunner["Service"], artifact: ServiceArtifactCommand) {
+    const failed = () =>
+      new PinnedRuntimeInstallError({
+        step: "proving the service launcher's own executable",
+        instructions:
+          "The service launcher did not prove its own executable. Install a guard-capable launcher for this T3 home.",
       });
-    }
+    const executable = yield* Effect.tryPromise({
+      try: () => inspectServiceExecutable(artifact.entryPath),
+      catch: failed,
+    });
+    const result = yield* runner
+      .run({
+        command: artifact.command,
+        args: [...artifact.args, ...LAUNCHER_GUARD_ARGS],
+        env: artifact.env,
+        maxOutputBytes: SERVICE_PROBE_MAX_BYTES,
+        timeout: SERVICE_CAPABILITIES_TIMEOUT_MS,
+      })
+      .pipe(Effect.mapError(failed));
+    if (
+      launcherGuardPath(result) !== executable.path ||
+      result.stdoutInvalidUtf8 ||
+      result.stdoutTruncated ||
+      !(yield* Effect.promise(() => serviceExecutableMatches(artifact.entryPath, executable)))
+    )
+      return yield* failed();
+    return executable;
   },
 );

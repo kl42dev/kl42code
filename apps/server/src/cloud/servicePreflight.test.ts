@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Runs the real static CLI entry in an isolated child.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -10,6 +14,7 @@ import {
   BUILD_MIGRATION_HEAD,
   databaseMigrationHead,
 } from "../persistence/databaseMigrationHead.ts";
+import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import { migrationManifest } from "../persistence/Migrations.ts";
 
 import { runServicePreflight } from "./servicePreflight.ts";
@@ -48,7 +53,60 @@ it.each([3, SERVICE_LAUNCHER_PROTOCOL])(
   },
 );
 
+it.live("answers both static queries from the real entry without opening the configured home", () =>
+  Effect.gen(function* () {
+    const fixture = yield* acquireIsolatedHomeFixture("t3-guard-entry-");
+    const fs = yield* FileSystem.FileSystem;
+    const entry = NodeURL.fileURLToPath(new URL("../bin.ts", import.meta.url));
+    const canonicalEntry = yield* fs.realPath(entry);
+    const run = (args: ReadonlyArray<string>) =>
+      NodeUtil.promisify(NodeChildProcess.execFile)(process.execPath, [entry, ...args], {
+        env: fixture.childEnv(),
+      });
+
+    const launcher = yield* Effect.promise(() =>
+      run(["__service-launcher", "--secret-store-capabilities"]),
+    );
+    expect(JSON.parse(launcher.stdout)).toEqual({
+      secretStoreGuard: 1,
+      executablePath: canonicalEntry,
+    });
+    const runtime = yield* Effect.promise(() => run(["secrets-store", "capabilities", "--json"]));
+    expect(JSON.parse(runtime.stdout)).toEqual({ secretStoreReadVersions: [1] });
+    expect(yield* fs.exists(fixture.baseDir)).toBe(false);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.layer(NodeServices.layer)("service preflight database", (it) => {
+  it.effect.each([
+    "secrets-v2",
+    "environment-restore-journal.json",
+    "secret-store-layout.json.next",
+  ])("checks the live %s even when SQLite comes from a backup directory", (artifact) =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-guard-live-layout-", {
+        createStateDir: true,
+      });
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const backup = path.join(fixture.fixtureRoot, "backup");
+      yield* fs.makeDirectory(backup);
+      const databasePath = path.join(backup, "database");
+      const database = new NodeSqlite.DatabaseSync(databasePath);
+      database.close();
+
+      const check = () =>
+        runServicePreflight({
+          databasePath,
+          stateDir: fixture.stateDir,
+          launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+        });
+      expect(check().status).toBe("ready");
+      yield* fs.writeFileString(path.join(fixture.stateDir, artifact), "fixture fence");
+      expect(check().status).toBe("blocked");
+    }),
+  );
+
   it.effect("blocks a database that a newer build migrated", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

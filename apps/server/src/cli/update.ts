@@ -289,6 +289,7 @@ export const updateCommand = Command.make("update", {
         baseDir: config.baseDir,
         logsDir: config.logsDir,
         databasePath: config.dbPath,
+        stateDir: config.stateDir,
         serverRuntimeStatePath: config.serverRuntimeStatePath,
         channel: Option.getOrUndefined(flags.channel),
         requestedVersion: Option.getOrUndefined(flags.version),
@@ -355,6 +356,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   readonly baseDir: string;
   readonly logsDir: string;
   readonly databasePath: string;
+  readonly stateDir: string;
   readonly serverRuntimeStatePath: string;
   readonly channel: CliReleaseChannel | undefined;
   readonly requestedVersion: string | undefined;
@@ -526,6 +528,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
         runtime,
         targetVersion,
         databasePath: input.databasePath,
+        stateDir: input.stateDir,
         // The target then runs under its own launcher, so only its database check matters. Older
         // builds may predate protocol 4; every stable release since 0.0.43 accepts 3.
         launcherProtocol:
