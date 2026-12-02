@@ -74,6 +74,8 @@ import * as SkillMutationWorker from "./skills/SkillMutationWorker.ts";
 import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
 import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
 import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
+import * as SkillSetup from "./skills/skillSetup.ts";
+import * as WorkerMain from "./skills/skillMutationWorkerMain.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
@@ -520,12 +522,14 @@ it.effect(
         const reviews = yield* SkillOperationReviews.SkillOperationReviews;
         const worker = yield* SkillMutationWorker.SkillMutationWorker;
         const executor = yield* SkillOperationExecutor.SkillOperationExecutor;
+        const setup = yield* SkillSetup.SkillSetup;
         const readiness = yield* SkillOperationExecutor.SkillOperationReadiness;
         const target = yield* SkillMutationTarget.SkillMutationTarget;
         const excludes = yield* GitSkillExcludes.GitSkillExcludes;
         assert.isDefined(reviews);
         assert.isDefined(worker);
         assert.isDefined(executor);
+        assert.isDefined(setup);
         assert.isDefined(excludes);
         assert.strictEqual(yield* readiness.awaitReady, "ready");
         assert.strictEqual(yield* readiness.current, "ready");
@@ -697,4 +701,90 @@ it.effect(
         assert.strictEqual(new TextDecoder().decode(undo.preimages[0]!), "saved-inverse");
       }).pipe(Effect.provide(SkillOperationJournal.layer.pipe(Layer.provideMerge(baseDeps))));
     }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.live(
+  "registers Setup startup inspector in layerLowerSkills and classifies a pending Setup row on restart",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        const architecture = yield* HostProcess.Architecture;
+        if (!WorkerMain.isSupportedWorkerHost(platform, architecture)) return;
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-skills-setup-boot-" }),
+        );
+        const home = path.join(root, "home");
+        const baseDir = path.join(root, "t3");
+        const dbPath = path.join(root, "statev2.sqlite");
+        yield* fs.makeDirectory(home, { recursive: true });
+        yield* fs.makeDirectory(baseDir, { recursive: true });
+
+        const sqlLayer = Layer.effectDiscard(runMigrations()).pipe(
+          Layer.provideMerge(NodeSqliteClient.layer({ filename: dbPath })),
+        );
+        const deps = Layer.mergeAll(
+          sqlLayer,
+          ServerConfig.layerTest(root, baseDir),
+          Layer.succeed(HostProcess.HomeDirectory, home),
+          Layer.succeed(HostProcess.Environment, { HOME: home }),
+          Layer.mock(VcsProcess.VcsProcess)({}),
+        );
+
+        const session = {
+          sessionId: AuthSessionId.make("session-setup-boot"),
+          scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope, AuthFilesystemWriteScope],
+          authority: "ordinary" as const,
+        };
+
+        // First boot: run a real environment Setup through layerLowerSkills and confirm it applies.
+        const firstLower = layerLowerSkills.pipe(Layer.provideMerge(deps));
+        const appliedOpId = yield* Effect.gen(function* () {
+          const readiness = yield* SkillOperationExecutor.SkillOperationReadiness;
+          const setup = yield* SkillSetup.SkillSetup;
+          assert.strictEqual(yield* readiness.awaitReady, "ready");
+          const preview = yield* setup.previewSetup({
+            session,
+            environmentId: EnvironmentId.make("env-boot"),
+            destination: { kind: "environment" },
+            includeClaudeAlias: false,
+          });
+          assert.strictEqual(preview.status, "ready");
+          if (preview.status !== "ready") {
+            return yield* Effect.die("expected ready Setup preview");
+          }
+          const applied = yield* setup.applySetup({
+            session,
+            environmentId: EnvironmentId.make("env-boot"),
+            reviewId: preview.reviewId,
+            requestId: SkillOperationRequestId.make("req-boot-setup"),
+          });
+          assert.strictEqual(applied.operation.status, "applied");
+          return applied.operation.opId;
+        }).pipe(Effect.provide(firstLower));
+
+        // Simulate a crash right after all steps marked done before finish("applied"): set status back to pending.
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            UPDATE skill_operations
+            SET status = 'pending', finished_at = NULL, finish_details_json = NULL
+            WHERE op_id = ${appliedOpId}
+          `;
+        }).pipe(Effect.provide(sqlLayer));
+
+        // Second boot: layerLowerSkills classifies the pending Setup row via its registered Setup inspector!
+        const secondLower = layerLowerSkills.pipe(Layer.provideMerge(deps));
+        yield* Effect.gen(function* () {
+          const readiness = yield* SkillOperationExecutor.SkillOperationReadiness;
+          const journal = yield* SkillOperationJournal.SkillOperationJournal;
+          assert.strictEqual(yield* readiness.awaitReady, "ready");
+          const settled = yield* journal.findById(appliedOpId, { includePaths: true });
+          assert.strictEqual(settled?.status, "applied");
+        }).pipe(Effect.provide(secondLower));
+      }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+    ),
 );

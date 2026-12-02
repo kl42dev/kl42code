@@ -187,3 +187,27 @@ export function proveOperationUnchanged(
     (observed) => observed !== null && operation.steps.every((step) => step.state === "pending"),
   );
 }
+
+export const classifyObservedLivePrefix = Effect.fnUntraced(function* (
+  worker: Worker.SkillMutationWorker["Service"],
+  operation: SkillJournalOperation,
+  observer?: SkillOperationObserver,
+): Effect.fn.Return<SkillOps.SkillOperationFinishedStatus, never> {
+  const decodedPlans = new Map<SkillOps.SkillOperationId, Schema.Json>();
+  const observed = yield* observeOperation(worker, operation, observer, decodedPlans);
+  if (observed === null) {
+    return "repair-required";
+  }
+  const completedSteps = operation.steps.filter((step) => step.state === "done").length;
+  if (completedSteps === 0) {
+    return "conflict";
+  }
+  const innerPlan = decodedPlans.get(operation.opId);
+  if (
+    innerPlan !== undefined &&
+    observer?.isSafePartialPrefix?.(operation, completedSteps, innerPlan) === true
+  ) {
+    return "partial";
+  }
+  return "repair-required";
+});

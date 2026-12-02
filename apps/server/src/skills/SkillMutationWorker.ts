@@ -21,6 +21,11 @@ import { SkillTreeObservationError, type SkillTreeImage } from "./skillTreeObser
 
 type TreeSvc = SkillMutationTree["Service"];
 type Obs = Effect.Success<ReturnType<TreeSvc["observe"]>>;
+type SetupImageResult = Effect.Success<ReturnType<TreeSvc["createSetupParent"]>>;
+type SetupIdentityResult = Effect.Success<ReturnType<TreeSvc["createSetupClaudeParent"]>>;
+type SetupAliasResult = Effect.Success<ReturnType<TreeSvc["createSetupClaudeAlias"]>>;
+type SetupAbsentResult = Effect.Success<ReturnType<TreeSvc["removeSetupDirectory"]>>;
+type SetupObservationResult = Effect.Success<ReturnType<TreeSvc["observeSetup"]>>;
 type Job = WorkerMain.SkillMutationWorkerJob;
 type Res = WorkerMain.SkillMutationWorkerResult;
 type Err = SkillMutationWorkerError;
@@ -33,6 +38,8 @@ export class SkillMutationWorkerError extends Schema.TaggedError<
 >()("SkillMutationWorkerError", {
   reason: Schema.Literals([...WorkerMain.WORKER_CHILD_ERROR_REASONS, "worker-lost"]),
   cause: Schema.optional(Schema.Union([SkillTreeNativeError, SkillTreeObservationError])),
+  /** True only when the parent refused before sending the job to the child. */
+  unsent: Schema.optional(Schema.Literal(true)),
 }) {
   override get message() {
     return `The skill mutation worker step failed (${this.reason}).`;
@@ -85,6 +92,24 @@ export class SkillMutationWorker extends Context.Service<
   {
     readonly publishCopy: (...args: Parameters<TreeSvc["publishCopy"]>) => WorkerOp<SkillTreeImage>;
     readonly observe: (...args: Parameters<TreeSvc["observe"]>) => WorkerOp<Obs>;
+    readonly createSetupParent: (
+      ...args: Parameters<TreeSvc["createSetupParent"]>
+    ) => WorkerOp<SetupImageResult>;
+    readonly createSetupClaudeParent: (
+      ...args: Parameters<TreeSvc["createSetupClaudeParent"]>
+    ) => WorkerOp<SetupIdentityResult>;
+    readonly createSetupClaudeAlias: (
+      ...args: Parameters<TreeSvc["createSetupClaudeAlias"]>
+    ) => WorkerOp<SetupAliasResult>;
+    readonly removeSetupClaudeAlias: (
+      ...args: Parameters<TreeSvc["removeSetupClaudeAlias"]>
+    ) => WorkerOp<SetupAbsentResult>;
+    readonly removeSetupDirectory: (
+      ...args: Parameters<TreeSvc["removeSetupDirectory"]>
+    ) => WorkerOp<SetupAbsentResult>;
+    readonly observeSetup: (
+      ...args: Parameters<TreeSvc["observeSetup"]>
+    ) => WorkerOp<SetupObservationResult>;
     readonly dispatch: (job: Job) => WorkerOp<Res>;
   }
 >()("t3/skills/SkillMutationWorker") {}
@@ -246,9 +271,10 @@ const make = Effect.gen(function* () {
   );
   const runJob = <A extends Res>(job: Job): WorkerOp<A> => {
     if (!WorkerMain.isSupportedWorkerHost(platform, architecture))
-      return Effect.fail(fail("unsupported"));
+      return Effect.fail(new SkillMutationWorkerError({ reason: "unsupported", unsent: true }));
     const decoded = WorkerMain.decodeWorkerJob(job);
-    if (!decoded.ok) return Effect.fail(fail(decoded.reason));
+    if (!decoded.ok)
+      return Effect.fail(new SkillMutationWorkerError({ reason: decoded.reason, unsent: true }));
     return lock.withPermits(1)(
       Effect.uninterruptible(
         Effect.gen(function* () {
@@ -286,6 +312,32 @@ const make = Effect.gen(function* () {
     ),
     observe: Effect.fn("SkillMutationWorker.observe")((...args: Parameters<TreeSvc["observe"]>) =>
       runJob<Obs>(observeJob(...args)),
+    ),
+    createSetupParent: Effect.fn("SkillMutationWorker.createSetupParent")((proof, expected) =>
+      runJob<SetupImageResult>({ op: "createSetupParent", proof, expected }),
+    ),
+    createSetupClaudeParent: Effect.fn("SkillMutationWorker.createSetupClaudeParent")(
+      (proof, expected) =>
+        runJob<SetupIdentityResult>({ op: "createSetupClaudeParent", proof, expected }),
+    ),
+    createSetupClaudeAlias: Effect.fn("SkillMutationWorker.createSetupClaudeAlias")(
+      (proof, expected, claudeParent) =>
+        runJob<SetupAliasResult>({ op: "createSetupClaudeAlias", proof, expected, claudeParent }),
+    ),
+    removeSetupClaudeAlias: Effect.fn("SkillMutationWorker.removeSetupClaudeAlias")(
+      (proof, claudeParent, expected) =>
+        runJob<SetupAbsentResult>({ op: "removeSetupClaudeAlias", proof, claudeParent, expected }),
+    ),
+    removeSetupDirectory: Effect.fn("SkillMutationWorker.removeSetupDirectory")(
+      (proof, target, expected) =>
+        runJob<SetupAbsentResult>({ op: "removeSetupDirectory", proof, target, expected }),
+    ),
+    observeSetup: Effect.fn("SkillMutationWorker.observeSetup")((proof, options) =>
+      runJob<SetupObservationResult>(
+        options?.includeClaude === undefined
+          ? { op: "observeSetup", proof }
+          : { op: "observeSetup", proof, includeClaude: options.includeClaude },
+      ),
     ),
     dispatch: Effect.fn("SkillMutationWorker.dispatch")(runJob),
   });

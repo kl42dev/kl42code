@@ -38,7 +38,11 @@ import {
   resolveSkillPathAncestry,
 } from "../workspace/SkillCheckoutTarget.ts";
 import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
-import { makeReadSkillGitIndex } from "./skillGitIndex.ts";
+import {
+  makeReadSkillGitCoreSymlinks,
+  makeReadSkillGitHead,
+  makeReadSkillGitIndex,
+} from "./skillGitIndex.ts";
 
 export class SkillMutationTargetError extends Schema.TaggedError<
   SkillMutationTargetError,
@@ -135,6 +139,83 @@ export type ProvedSetupParents = {
   readonly targetIdentity: SkillOperationTargetIdentity;
 };
 
+export type SetupClaudeAliasState =
+  | { readonly kind: "absent" }
+  | {
+      readonly kind: "tracked-match";
+      readonly identity: Identity;
+      readonly target: "../.agents/skills";
+    }
+  | {
+      readonly kind: "untracked-match";
+      readonly identity: Identity;
+      readonly target: "../.agents/skills";
+    }
+  | {
+      readonly kind: "foreign-link";
+      readonly identity: Identity;
+      readonly target: string;
+    }
+  | {
+      readonly kind: "conflict-directory";
+      readonly identity: Identity;
+    }
+  | {
+      readonly kind: "wrong-type";
+      readonly type: FileSystem.File.Info["type"];
+      readonly identity: Identity;
+    }
+  | {
+      readonly kind: "case-conflict";
+      readonly scope: "parent" | "alias";
+      readonly identity: Identity;
+    };
+
+export type SetupClaudeGitState =
+  | { readonly kind: "not-applicable" }
+  | {
+      readonly kind: "checked";
+      readonly coreSymlinks: boolean;
+      readonly indexStatus: "absent" | "matching-alias" | "incompatible";
+      readonly headPresent: boolean;
+    };
+
+export type ProvedSetupClaude = {
+  readonly parent: Directory | null;
+  readonly alias: SetupClaudeAliasState;
+  readonly git: SetupClaudeGitState;
+};
+
+export type ProvedSetupTarget = ProvedSetupParents & {
+  readonly scope: "environment" | "registered" | "worktree";
+  readonly projectId: ProjectId | null;
+  readonly checkoutKey: string | null;
+  readonly workspaceRoot: string | null;
+  readonly git: Git;
+  readonly operationClasses: ReadonlyArray<SkillOperationClass>;
+  readonly observedAt: string;
+  readonly claude: ProvedSetupClaude | null;
+};
+
+export type SetupRecoveryLocator =
+  | {
+      readonly kind: "environment";
+      readonly boundaryIdentity: Identity;
+      readonly targetIdentity: SkillOperationTargetIdentity;
+    }
+  | {
+      readonly kind: "registered";
+      readonly projectId: ProjectId;
+      readonly boundaryIdentity: Identity;
+      readonly targetIdentity: SkillOperationTargetIdentity;
+    };
+
+export type SetupClaudeSpellingCheck = {
+  readonly boundary: Directory;
+  readonly claudeParentIdentity: Identity;
+  readonly claudeAliasIdentity: Identity | null;
+};
+
 /** @public Consumed by S2-C when the operation handlers land. */
 export class SkillMutationTarget extends Context.Service<
   SkillMutationTarget,
@@ -149,6 +230,17 @@ export class SkillMutationTarget extends Context.Service<
       session: SkillMutationSession,
       destination: SkillMutationDestination,
     ) => Effect.Effect<ProvedSetupParents, SkillMutationTargetError>;
+    readonly proveSetup: (
+      session: SkillMutationSession,
+      destination: SkillMutationDestination,
+      options?: { readonly includeClaude?: boolean },
+    ) => Effect.Effect<ProvedSetupTarget, SkillMutationTargetError>;
+    readonly proveSetupRecovery: (
+      locator: SetupRecoveryLocator,
+    ) => Effect.Effect<ProvedSetupParents, SkillMutationTargetError>;
+    readonly proveSetupClaudeSpelling: (
+      input: SetupClaudeSpellingCheck,
+    ) => Effect.Effect<void, SkillMutationTargetError>;
     /** Lower source proof invoked by SkillMutationSource with a binding read from SkillInventory. */
     readonly proveSourceBinding: (
       session: SkillMutationSession,
@@ -229,6 +321,8 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectStore.ProjectStoreV2;
   const threads = yield* ProjectionStore.ProjectionStoreV2;
   const readIndex = yield* makeReadSkillGitIndex;
+  const readHead = yield* makeReadSkillGitHead;
+  const readCoreSymlinks = yield* makeReadSkillGitCoreSymlinks;
   const resolveCheckout = yield* makeResolveSkillCheckoutEvidence("mutation");
   const bounded = (p: string) =>
     resolvePathBounded(p).pipe(
@@ -375,6 +469,7 @@ const make = Effect.gen(function* () {
       scope: checkout.kind,
       projectId: intent.projectId,
       checkoutKey: checkout.kind === "registered" ? "registered" : digest(checkout.cwd),
+      workspaceRoot,
       namedRoot: namedCheckout ?? workspaceRoot,
       root,
       registered,
@@ -392,6 +487,7 @@ const make = Effect.gen(function* () {
       scope: "environment" as const,
       projectId: null,
       checkoutKey: null,
+      workspaceRoot: null,
       namedRoot: home,
       root: yield* rootDirectory(home),
       registered: null,
@@ -507,11 +603,34 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const matchesClaudeAliasIndex = (stdout: string): boolean => {
+    const oid = /^120000 ([0-9a-f]{40}|[0-9a-f]{64}) 0\t\.claude\/skills\0$/u.exec(stdout)?.[1];
+    if (oid === undefined) {
+      return false;
+    }
+    const expectedOid = NodeCrypto.createHash(oid.length === 40 ? "sha1" : "sha256")
+      .update(`blob ${CLAUDE_TARGET.length}\0${CLAUDE_TARGET}`)
+      .digest("hex");
+    return oid === expectedOid;
+  };
+
   const proveClaudeAlias = Effect.fn("SkillMutationTarget.proveClaudeAlias")(function* (
     owner: Effect.Success<ReturnType<typeof locateOwner>>,
     alias: string,
   ) {
     if (owner.git.kind !== "owned") return yield* refuse("symlink");
+    const claudeParent = path.dirname(alias);
+    const canonicalParent = yield* realPath(claudeParent);
+    if (
+      path.dirname(canonicalParent) !== owner.root.path ||
+      path.basename(canonicalParent) !== ".claude"
+    ) {
+      return yield* refuse("symlink");
+    }
+    const parentEntries = yield* fs
+      .readDirectory(canonicalParent)
+      .pipe(Effect.mapError(() => refuse("symlink")));
+    if (!parentEntries.includes("skills")) return yield* refuse("symlink");
     const literal = yield* fs.readLink(alias).pipe(Effect.mapError(() => refuse("symlink")));
     if (literal !== CLAUDE_TARGET) return yield* refuse("symlink");
     const stdout = yield* readIndex(
@@ -522,15 +641,7 @@ const make = Effect.gen(function* () {
       },
       CLAUDE,
     ).pipe(Effect.mapError((e) => refuse(e === "unsafe-index" ? "symlink" : e)));
-    const oid = /^120000 ([0-9a-f]{40}|[0-9a-f]{64}) 0\t\.claude\/skills\0$/u.exec(stdout)?.[1];
-    if (
-      oid === undefined ||
-      oid !==
-        NodeCrypto.createHash(oid.length === 40 ? "sha1" : "sha256")
-          .update(`blob ${literal.length}\0${literal}`)
-          .digest("hex")
-    )
-      return yield* refuse("symlink");
+    if (!matchesClaudeAliasIndex(stdout)) return yield* refuse("symlink");
   });
 
   const seal = (
@@ -688,9 +799,239 @@ const make = Effect.gen(function* () {
       ),
     };
   });
+
+  const proveSetupClaude = Effect.fn("SkillMutationTarget.proveSetupClaude")(function* (
+    owner: Effect.Success<ReturnType<typeof locateOwner>>,
+    statePath: string,
+  ): Effect.fn.Return<ProvedSetupClaude, SkillMutationTargetError> {
+    if (owner.git.kind !== "owned") {
+      return {
+        parent: null,
+        alias: { kind: "absent" },
+        git: { kind: "not-applicable" },
+      };
+    }
+    yield* rejectPersonalOverlap(owner, CLAUDE);
+    const claudePath = path.join(owner.root.path, ".claude");
+    const claudeSkillsPath = path.join(claudePath, "skills");
+    if (
+      isWithinExactRoot(path, claudePath, statePath) ||
+      isWithinExactRoot(path, claudeSkillsPath, statePath)
+    ) {
+      return yield* refuse("protected");
+    }
+    const parent = yield* directory(claudePath).pipe(
+      Effect.catchIf(
+        (error) => error.reason === "parent-missing",
+        () => Effect.succeed(null),
+      ),
+    );
+    if (parent !== null) {
+      yield* rejectNestedRepository(parent.path);
+    }
+
+    const gitLocation = {
+      gitDir: owner.git.gitDir.path,
+      commonDir: owner.git.commonDir.path,
+      repoRoot: owner.root.path,
+    };
+    const coreSymlinks = yield* readCoreSymlinks(gitLocation).pipe(
+      Effect.mapError(() => refuse("unreadable")),
+    );
+    const indexStdout = yield* readIndex(gitLocation, CLAUDE).pipe(
+      Effect.mapError(() => refuse("unreadable")),
+    );
+    const headStdout = yield* readHead(gitLocation, CLAUDE).pipe(
+      Effect.mapError(() => refuse("unreadable")),
+    );
+    const indexStatus =
+      indexStdout === ""
+        ? ("absent" as const)
+        : matchesClaudeAliasIndex(indexStdout)
+          ? ("matching-alias" as const)
+          : ("incompatible" as const);
+    const gitState: SetupClaudeGitState = {
+      kind: "checked",
+      coreSymlinks,
+      indexStatus,
+      headPresent: headStdout !== "",
+    };
+
+    let alias: SetupClaudeAliasState = { kind: "absent" };
+    if (parent !== null) {
+      const canonicalParent = yield* realPath(claudePath);
+      if (path.dirname(canonicalParent) !== owner.root.path) {
+        return yield* refuse("changed");
+      }
+      const canonicalParentStat = yield* lstat(canonicalParent);
+      if (
+        canonicalParentStat?.type !== "Directory" ||
+        !sameIdentity(parent.identity, yield* identity(canonicalParentStat))
+      ) {
+        return yield* refuse("changed");
+      }
+      if (path.basename(canonicalParent) !== ".claude") {
+        alias = { kind: "case-conflict", scope: "parent", identity: parent.identity };
+      } else {
+        const aliasStat = yield* lstat(claudeSkillsPath);
+        if (aliasStat !== null) {
+          const aliasId = yield* identity(aliasStat);
+          const parentEntries = yield* fs
+            .readDirectory(parent.path)
+            .pipe(Effect.mapError(() => refuse("changed")));
+          if (!parentEntries.includes("skills")) {
+            alias = { kind: "case-conflict", scope: "alias", identity: aliasId };
+          } else if (aliasStat.type === "SymbolicLink") {
+            const literal = yield* fs
+              .readLink(claudeSkillsPath)
+              .pipe(Effect.mapError(() => refuse("changed")));
+            const recheck = yield* lstat(claudeSkillsPath);
+            if (
+              recheck?.type !== "SymbolicLink" ||
+              !sameIdentity(aliasId, yield* identity(recheck))
+            ) {
+              return yield* refuse("changed");
+            }
+            if (literal !== CLAUDE_TARGET) {
+              alias = { kind: "foreign-link", identity: aliasId, target: literal };
+            } else if (gitState.kind === "checked" && gitState.indexStatus === "matching-alias") {
+              alias = { kind: "tracked-match", identity: aliasId, target: CLAUDE_TARGET };
+            } else {
+              alias = { kind: "untracked-match", identity: aliasId, target: CLAUDE_TARGET };
+            }
+          } else if (aliasStat.type === "Directory") {
+            alias = { kind: "conflict-directory", identity: aliasId };
+          } else {
+            alias = { kind: "wrong-type", type: aliasStat.type, identity: aliasId };
+          }
+        }
+      }
+    }
+
+    return { parent, alias, git: gitState };
+  });
+
+  const proveSetup: SkillMutationTarget["Service"]["proveSetup"] = Effect.fn(
+    "SkillMutationTarget.proveSetup",
+  )(function* (session, destination, options) {
+    yield* requireSkillMutationAuthority(session);
+    const owner = yield* locateOwner(destination);
+    yield* rejectPersonalOverlap(owner, NEUTRAL);
+    const { root, scope, projectId, checkoutKey, workspaceRoot, git } = owner;
+    const walked = yield* proveParents(root, NEUTRAL, true);
+    const parents: readonly [Directory | null, Directory | null] = [
+      walked.parents[0] ?? null,
+      walked.parents[1] ?? null,
+    ];
+    const isWorktree = destination.kind === "checkout" || scope === "worktree";
+    const operationClasses = isWorktree ? [] : FILESYSTEM;
+    const claude =
+      options?.includeClaude && !isWorktree && destination.kind !== "environment"
+        ? yield* proveSetupClaude(owner, walked.statePath)
+        : null;
+    const targetIdentity = SkillOperationTargetIdentity.make(
+      `skill:v1:${digest([scope, projectId, checkoutKey, NEUTRAL, null])}`,
+    );
+    const observedAt = digest([
+      session.sessionId,
+      session.authority,
+      [...new Set(session.scopes)].sort(),
+      snapshotKey(destination),
+      owner.root,
+      owner.registered,
+      parents,
+      claude,
+      git,
+      operationClasses,
+    ]);
+    return {
+      boundary: root,
+      parents,
+      targetIdentity,
+      scope,
+      projectId,
+      checkoutKey,
+      workspaceRoot,
+      git,
+      operationClasses,
+      observedAt,
+      claude,
+    };
+  });
+
+  const proveSetupRecovery: SkillMutationTarget["Service"]["proveSetupRecovery"] = Effect.fn(
+    "SkillMutationTarget.proveSetupRecovery",
+  )(function* (locator) {
+    const destination: SkillMutationDestination =
+      locator.kind === "environment"
+        ? { kind: "environment" }
+        : { kind: "registered", projectId: locator.projectId };
+    const owner = yield* locateOwner(destination);
+    yield* rejectPersonalOverlap(owner, NEUTRAL);
+    if (!sameIdentity(owner.root.identity, locator.boundaryIdentity)) {
+      return yield* refuse("changed");
+    }
+    const targetIdentity = SkillOperationTargetIdentity.make(
+      `skill:v1:${digest([owner.scope, owner.projectId, owner.checkoutKey, NEUTRAL, null])}`,
+    );
+    if (targetIdentity !== locator.targetIdentity) {
+      return yield* refuse("changed");
+    }
+    const { parents } = yield* proveParents(owner.root, NEUTRAL, true);
+    return {
+      boundary: owner.root,
+      parents: [parents[0] ?? null, parents[1] ?? null],
+      targetIdentity,
+    };
+  });
+
+  const proveSetupClaudeSpelling: SkillMutationTarget["Service"]["proveSetupClaudeSpelling"] =
+    Effect.fn("SkillMutationTarget.proveSetupClaudeSpelling")(function* (input) {
+      const boundaryStat = yield* lstat(input.boundary.path);
+      if (
+        boundaryStat?.type !== "Directory" ||
+        !sameIdentity(input.boundary.identity, yield* identity(boundaryStat))
+      ) {
+        return yield* refuse("changed");
+      }
+      const claudePath = path.join(input.boundary.path, ".claude");
+      const canonicalParent = yield* realPath(claudePath);
+      if (
+        path.dirname(canonicalParent) !== input.boundary.path ||
+        path.basename(canonicalParent) !== ".claude"
+      ) {
+        return yield* refuse("changed");
+      }
+      const canonicalParentStat = yield* lstat(canonicalParent);
+      if (
+        canonicalParentStat?.type !== "Directory" ||
+        !sameIdentity(input.claudeParentIdentity, yield* identity(canonicalParentStat))
+      ) {
+        return yield* refuse("changed");
+      }
+      if (input.claudeAliasIdentity !== null) {
+        const parentEntries = yield* fs
+          .readDirectory(canonicalParent)
+          .pipe(Effect.mapError(() => refuse("changed")));
+        if (!parentEntries.includes("skills")) {
+          return yield* refuse("changed");
+        }
+        const aliasStat = yield* lstat(path.join(canonicalParent, "skills"));
+        if (
+          aliasStat === null ||
+          !sameIdentity(input.claudeAliasIdentity, yield* identity(aliasStat))
+        ) {
+          return yield* refuse("changed");
+        }
+      }
+    });
+
   return SkillMutationTarget.of({
     proveDestination,
     proveSetupParents,
+    proveSetup,
+    proveSetupRecovery,
+    proveSetupClaudeSpelling,
     proveSourceBinding,
     sameTarget,
   });
