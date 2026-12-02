@@ -811,6 +811,23 @@ if (nativePostgresPort !== undefined) {
     expect(result.output).not.toContain("Unexpected HTTP listen attempt");
   }
 
+  it.live("accepts serving logins with quoted PostgreSQL identifiers", () =>
+    Effect.gen(function* () {
+      const { sql, run, role, group, administer } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      for (const suffix of ["Upper", ".dot", " space"]) {
+        const quotedRole = role + suffix;
+        administer(`ALTER ROLE ${role} RENAME TO "${quotedRole}";`);
+        try {
+          expectRefused(run(["serve"], quotedRole), "Vault is unprovisioned");
+        } finally {
+          administer(`ALTER ROLE "${quotedRole}" RENAME TO ${role};`);
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
   it.live("dumps the exported relay snapshot with the serving grants", () =>
     Effect.gen(function* () {
       const { sql, group, role, database, directory } = yield* nativeRelay();

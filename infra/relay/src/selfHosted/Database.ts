@@ -184,7 +184,9 @@ const assertServingRole = Effect.fn("wsConnect.database.assertServingRole")(func
       SELECT * FROM pg_catalog.pg_roles WHERE pg_catalog.pg_has_role(oid, 'MEMBER')
     ), supported_privileges AS (
       SELECT EXISTS (
-        SELECT 1 FROM pg_catalog.aclexplode(pg_catalog.acldefault('r', current_user::regrole))
+        SELECT 1 FROM pg_catalog.aclexplode(pg_catalog.acldefault(
+          'r', (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user)
+        ))
         WHERE privilege_type = 'MAINTAIN'
       ) AS table_maintain
     ), application_schemas AS (
