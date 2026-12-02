@@ -986,3 +986,57 @@ databaseTest("locks Teams before their membership rows when listing spaces", () 
     expect(rosterLock).toBeGreaterThan(teamLock);
   }).pipe(Effect.scoped, withDatabase),
 );
+
+databaseTest("refuses a cursor from another space of the same actor", () =>
+  Effect.gen(function* () {
+    const { db, teams, admin, service } = yield* makeFixture();
+    const token = admin.accessToken;
+    const team = yield* teams.createTeam(token, { name: "Team cursor scope" });
+    yield* service.execute(token, { action: "create", input: createInput });
+    yield* service.execute(token, {
+      action: "create",
+      input: {
+        ...createInput,
+        itemId: secondaryId,
+        space: { kind: "team", teamId: team.id },
+      },
+    });
+    const [teamSpace] = yield* db.$client<{
+      space_id: string;
+    }>`SELECT space_id FROM ws_vault_spaces WHERE team_id = ${team.id}`;
+    const spaceId = yield* privateSpaceId(db, admin.account.userId);
+    const cursor = encodeVaultCursor([
+      admin.account.userId,
+      teamSpace!.space_id,
+      false,
+      "2024-02-29T01:02:03.123456Z",
+      secondaryId,
+    ]);
+    expect(
+      yield* Effect.result(
+        service.execute(token, { action: "list_items", spaceId, query: { cursor } }),
+      ),
+    ).toMatchObject({ failure: { code: "invalid_input" } });
+  }).pipe(Effect.scoped, withDatabase),
+);
+
+databaseTest("refuses an authenticated metadata envelope with an invalid counter", () =>
+  Effect.gen(function* () {
+    const { db, admin, service } = yield* makeFixture();
+    const token = admin.accessToken;
+    yield* service.execute(token, {
+      action: "create",
+      input: { ...createInput, fields: [...createInput.fields, ...createInput.fields] },
+    });
+    const spaceId = yield* privateSpaceId(db, admin.account.userId);
+    yield* db.$client`UPDATE ws_vault_items SET next_field_ordinal = 2 WHERE item_id = ${primaryId}`;
+    const get = yield* Effect.result(
+      service.execute(token, { action: "get_item", spaceId, itemId: primaryId }),
+    );
+    const list = yield* Effect.result(
+      service.execute(token, { action: "list_items", spaceId, query: {} }),
+    );
+    expect(get).toMatchObject({ failure: { code: "vault_unavailable" } });
+    expect(list).toMatchObject({ failure: { code: "vault_unavailable" } });
+  }).pipe(Effect.scoped, withDatabase),
+);

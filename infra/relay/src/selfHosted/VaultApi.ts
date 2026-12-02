@@ -238,7 +238,7 @@ const spaceParams = HttpRouter.schemaPathParams(Schema.Struct({ spaceId: WsConne
 const itemParams = HttpRouter.schemaPathParams(
   Schema.Struct({ spaceId: WsConnectVaultId, itemId: WsConnectVaultId }),
 );
-const readVaultBody = <S extends Schema.Decoder<unknown>>(schema: S) =>
+export const readVaultBody = <S extends Schema.Decoder<unknown>>(schema: S) =>
   body(strictJsonDecoder(schema), SHORT_BODY_DEADLINE, {
     limit: WS_CONNECT_VAULT_LIMITS.bodyBytes,
     preserveBom: true,
