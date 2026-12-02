@@ -1142,6 +1142,88 @@ describe("SkillPlacements (C3 Copy install)", () => {
             assert.strictEqual(persisted?.status, "repair-required");
           }).pipe(Effect.provide(rollbackLayer));
 
+          // R-76: defect and interrupt inside commitApplied (placement hook) roll back SQLite
+          // and settle live via observation to repair-required under the owner mask, never leaving pending.
+          for (const exitKind of ["writer-defect", "writer-interrupted"] as const) {
+            const fxExit = yield* createFixture();
+            let recoveryFinishes = 0;
+            const exitLayer = fxExit.buildRuntimeLayer({
+              wrapStore: (real) => ({
+                ...real,
+                insertCopyPlacement: (draft, receipt) =>
+                  Effect.andThen(
+                    real.insertCopyPlacement(draft, receipt),
+                    exitKind === "writer-defect"
+                      ? Effect.die(new Error("boom inside placement hook"))
+                      : Effect.interrupt,
+                  ),
+              }),
+              wrapJournal: (real) => ({
+                ...real,
+                finish: (opId, status, details) => {
+                  if (status === "repair-required") {
+                    recoveryFinishes += 1;
+                  }
+                  return real.finish(opId, status, details);
+                },
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              const journal = yield* Journal.SkillOperationJournal;
+              const store = yield* SkillPlacementStore;
+              yield* executor.classifyOnStart();
+
+              const ref = yield* fxExit.importPackage(library, {
+                packageId: `ws-r76-${exitKind}`,
+                componentId: "r76",
+                skillMd: "---\nname: r76\ndescription: Writer exit test\n---\nBody\n",
+              });
+              const preview = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: `R76-${exitKind}`,
+                ref,
+              });
+              assert.strictEqual(preview.status, "ready");
+              if (preview.status !== "ready") return yield* Effect.die("expected ready preview");
+
+              const exitReqId = SkillOperationRequestId.make(`req-r76-${exitKind}`);
+              const settled = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: exitReqId,
+              });
+              assert.strictEqual(settled.receipt, "reserved");
+              assert.strictEqual(settled.operation.status, "repair-required");
+              assert.strictEqual(settled.operation.steps.at(-1)?.state, "pending");
+              assert.strictEqual(recoveryFinishes, 1);
+              assert.lengthOf(yield* store.listPlacementsByProject(PROJECT_1), 0);
+              assert.isTrue(
+                NodeFS.existsSync(
+                  fxExit.path.join(fxExit.repo, ".agents", "skills", `R76-${exitKind}`),
+                ),
+              );
+              const persisted = yield* journal.findByRequest(SESSION.sessionId, exitReqId);
+              assert.strictEqual(persisted?.status, "repair-required");
+
+              const replay = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: exitReqId,
+              });
+              assert.strictEqual(replay.receipt, "existing");
+              assert.strictEqual(replay.operation.opId, settled.operation.opId);
+              assert.strictEqual(replay.operation.status, "repair-required");
+            }).pipe(Effect.provide(exitLayer));
+          }
+
           // Persistent SQLite unavailability during fallback settlement returns storage-error naming opId,
           // leaving the op pending until startup settles it to repair-required.
           let failFinish = true;
@@ -1217,7 +1299,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
   );
 
   it.live(
-    "settles worker-lost and result-undeliverable on step 1 publishCopy after exclude step completes to safe partial without resending (P2-8 / R-72)",
+    "settles worker-lost, result-undeliverable, and typed worker io on step 1 publishCopy after exclude step completes by observation without resending (P2-8 / R-72 / R-76)",
     () =>
       withNode(
         Effect.gen(function* () {
@@ -1226,6 +1308,8 @@ describe("SkillPlacements (C3 Copy install)", () => {
             ["worker-lost", false, "partial"],
             ["result-undeliverable", false, "partial"],
             ["result-undeliverable", true, "repair-required"],
+            ["io", false, "partial"],
+            ["io", true, "repair-required"],
           ] as const) {
             const fx = yield* createFixture();
             let publishCalls = 0;

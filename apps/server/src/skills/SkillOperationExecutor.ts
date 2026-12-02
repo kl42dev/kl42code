@@ -499,27 +499,22 @@ const make = Effect.gen(function* () {
         return yield* finishOperation(yield* settlePrefixFailure(false), "stopped");
       }
 
-      const stepResult = yield* Effect.result(sealedPlan.steps[ordinal]!.run(opId, ordinal));
-      if (Result.isFailure(stepResult)) {
-        const error = stepResult.failure;
-        let failureStatus: SkillOps.SkillOperationFinishedStatus = "repair-required";
-        if (error._tag === "SkillMutationWorkerError") {
-          const isDeliveryLost =
-            error.reason === "worker-lost" || error.reason === "result-undeliverable";
-          if (REFUSAL_WORKER_REASONS.has(error.reason)) {
-            failureStatus = yield* settlePrefixFailure(error.unsent === true);
-          } else if (error.reason === "conflict" || (isDeliveryLost && observer !== undefined)) {
-            failureStatus = yield* settlePrefixFailure(false);
-          }
-        }
-        return yield* finishOperation(failureStatus, error.reason);
+      const stepExit = yield* Effect.exit(sealedPlan.steps[ordinal]!.run(opId, ordinal));
+      if (Exit.isFailure(stepExit)) {
+        const error = Option.getOrUndefined(Cause.findErrorOption(stepExit.cause));
+        const isPositivelyUnsent =
+          error?._tag === "SkillMutationWorkerError" &&
+          REFUSAL_WORKER_REASONS.has(error.reason) &&
+          error.unsent === true;
+        const reason =
+          error?.reason ??
+          (Cause.hasInterruptsOnly(stepExit.cause) ? "interrupted" : "step-defect");
+        return yield* finishOperation(yield* settlePrefixFailure(isPositivelyUnsent), reason);
       }
 
-      const stepOutcome = stepResult.success;
+      const stepOutcome = stepExit.value;
       if (stepOutcome.kind !== "done") {
-        const failureStatus: SkillOps.SkillOperationFinishedStatus =
-          stepOutcome.kind === "conflict" ? yield* settlePrefixFailure(false) : "repair-required";
-        return yield* finishOperation(failureStatus, stepOutcome.reason);
+        return yield* finishOperation(yield* settlePrefixFailure(false), stepOutcome.reason);
       }
 
       const preparedReceipt = stepOutcome.receipt
@@ -605,15 +600,17 @@ const make = Effect.gen(function* () {
           yield* journal.recordUndo(sealedPlan.related.opId, opId);
         }
       });
-      const txResult = yield* Effect.result(durable(settlementTransaction));
-      if (Result.isFailure(txResult)) {
-        const txError = txResult.failure;
+      const txExit = yield* Effect.exit(durable(settlementTransaction));
+      if (Exit.isFailure(txExit)) {
+        const txError = Option.getOrUndefined(Cause.findErrorOption(txExit.cause));
         if (terminalStatus === null) {
-          return yield* txError._tag === "SkillOperationSettlementError"
-            ? Effect.fail(executorError("storage-error", txError, opId))
+          return yield* txError === undefined || txError._tag === "SkillOperationSettlementError"
+            ? Effect.fail(
+                executorError("storage-error", txError ?? Cause.squash(txExit.cause), opId),
+              )
             : handleTransactionFailure(txError);
         }
-        if (isSqlError(txError)) {
+        if (txError !== undefined && isSqlError(txError)) {
           yield* logSettlementWarning("Settlement SQL failed", txError, opId);
         }
         const persisted = yield* Effect.orElseSucceed(
@@ -626,7 +623,13 @@ const make = Effect.gen(function* () {
         const observedBase = persisted ?? currentOperation;
         const observedStatus = yield* classifyObservedLivePrefix(worker, observedBase, observer);
         const failureReason =
-          txError._tag === "SkillOperationSettlementError" ? txError.reason : "settlement-failed";
+          txError?._tag === "SkillOperationSettlementError"
+            ? txError.reason
+            : txError === undefined
+              ? Cause.hasInterruptsOnly(txExit.cause)
+                ? "settlement-interrupted"
+                : "settlement-defect"
+              : "settlement-failed";
         const settledDetails = yield* prepareFinishDetails(
           journal,
           buildFinishDetails?.(observedBase, observedStatus, completedSteps, failureReason),

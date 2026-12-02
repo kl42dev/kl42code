@@ -1411,17 +1411,34 @@ describe("SkillOperationExecutor", () => {
         assert.strictEqual(undelivCalls, 1);
         assert.strictEqual(undeliv.operation.status, "repair-required");
 
-        // 4. R-72: worker-lost and result-undeliverable after step 0 is marked done go through
-        // cumulative observation without resending step 1 -> partial when prefix is safe, repair-required if step 1 mutated.
-        for (const [reason, mutateStep1, expectedStatus] of [
+        // 4. R-72 / R-76: every step 1 exit (delivery loss, typed io/repair-required, defect,
+        // interrupt, or non-done outcome) after step 0 is marked done goes through cumulative
+        // observation without resending -> partial when prefix is safe, repair-required if step 1 mutated.
+        type Step1FailureMode =
+          | "worker-lost"
+          | "result-undeliverable"
+          | "io"
+          | "repair-required"
+          | "defect"
+          | "interrupt"
+          | "outcome-repair-required";
+        for (const [mode, mutateStep1, expectedStatus] of [
           ["worker-lost", false, "partial"],
           ["result-undeliverable", false, "partial"],
           ["worker-lost", true, "repair-required"],
-        ] as const) {
+          ["io", false, "partial"],
+          ["io", true, "repair-required"],
+          ["repair-required", false, "partial"],
+          ["defect", false, "partial"],
+          ["defect", true, "repair-required"],
+          ["interrupt", false, "partial"],
+          ["outcome-repair-required", false, "partial"],
+          ["outcome-repair-required", true, "repair-required"],
+        ] as ReadonlyArray<readonly [Step1FailureMode, boolean, "partial" | "repair-required"]>) {
           const hm = yield* makeHarness();
           yield* hm.executor.classifyOnStart();
           const targetId = SkillOperationTargetIdentity.make(
-            `skill:v1:r72-${reason}-${String(mutateStep1)}`,
+            `skill:v1:r76-${mode}-${String(mutateStep1)}`,
           );
           const revMulti = yield* issueReview(hm.reviews, {
             evidence: { targetIdentity: targetId, version: "v1" },
@@ -1433,14 +1450,14 @@ describe("SkillOperationExecutor", () => {
             session: ordinarySession(),
             environmentId: ENV_ID,
             reviewId: revMulti.reviewId,
-            requestId: SkillOperationRequestId.make(`req-r72-${reason}-${String(mutateStep1)}`),
+            requestId: SkillOperationRequestId.make(`req-r76-${mode}-${String(mutateStep1)}`),
             operationClass: "filesystem",
             direction: "forward",
             seal: () =>
               Effect.succeed(
                 makeSimplePlan({
                   targetIdentity: targetId,
-                  claims: [defaultClaim(`r72-${reason}-${String(mutateStep1)}`)],
+                  claims: [defaultClaim(`r76-${mode}-${String(mutateStep1)}`)],
                   observer: {
                     proveTargets: () => Effect.succeed([fakeProof()]),
                     observeSteps: () =>
@@ -1472,9 +1489,19 @@ describe("SkillOperationExecutor", () => {
                             step1Mutated = true;
                           }
                         }).pipe(
-                          Effect.andThen(
-                            Effect.fail(new Worker.SkillMutationWorkerError({ reason })),
-                          ),
+                          Effect.andThen(() => {
+                            if (mode === "defect") return Effect.die(new Error("step boom"));
+                            if (mode === "interrupt") return Effect.interrupt;
+                            if (mode === "outcome-repair-required") {
+                              return Effect.succeed({
+                                kind: "repair-required" as const,
+                                reason: "step-reported-repair",
+                              });
+                            }
+                            return Effect.fail(
+                              new Worker.SkillMutationWorkerError({ reason: mode }),
+                            );
+                          }),
                         ),
                     },
                   ],
@@ -5125,6 +5152,48 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
           SELECT op_id FROM test_commit_applied
         `;
         assert.deepStrictEqual(rowsAfterConflict, [{ op_id: resOk.operation.opId }]);
+
+        // 3b. Rollback path (defect and interrupt inside commitApplied, R-76):
+        // captured under the owner mask, rolls back table write + marker, and settles live to repair-required.
+        for (const exitKind of ["defect", "interrupt"] as const) {
+          const exitTarget = SkillOperationTargetIdentity.make(`skill:v1:commit-${exitKind}`);
+          const revExit = yield* issueReview(h.reviews, {
+            evidence: { targetIdentity: exitTarget, version: "v1" },
+          });
+          const exitReqId = SkillOperationRequestId.make(`req-commit-applied-${exitKind}`);
+          const exitRes = yield* h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revExit.reviewId,
+            requestId: exitReqId,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  targetIdentity: exitTarget,
+                  claims: [defaultClaim(`rollback-${exitKind}`)],
+                  observer: publishedObserver,
+                  commitApplied: (opId) =>
+                    Effect.gen(function* () {
+                      yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
+                      return yield* exitKind === "defect"
+                        ? Effect.die(new Error("commitApplied defect"))
+                        : Effect.interrupt;
+                    }),
+                }),
+              ),
+          });
+          assert.strictEqual(exitRes.receipt, "reserved");
+          assert.strictEqual(exitRes.operation.status, "repair-required");
+          assert.strictEqual(exitRes.operation.steps[0]?.state, "pending");
+          const settledExitRow = yield* h.journal.findByRequest(SESSION_1, exitReqId);
+          assert.strictEqual(settledExitRow?.status, "repair-required");
+          const rowsAfterExit = yield* h.sql<{ readonly op_id: string }>`
+            SELECT op_id FROM test_commit_applied
+          `;
+          assert.deepStrictEqual(rowsAfterExit, [{ op_id: resOk.operation.opId }]);
+        }
 
         // 4. Persistent SQLite unavailability during fallback settlement returns storage-error naming opId.
         let failAllFinishes = false;
