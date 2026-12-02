@@ -1,7 +1,7 @@
 type RuntimeProof = "ready" | "missing" | "blocked";
 
 export interface PendingUpdateFacts {
-  readonly phase: "accept" | "online" | "trial" | "rollback" | "commit";
+  readonly phase: "accept" | "online" | "trial" | "rollback" | "commit" | "operator-abandon";
   readonly stopped: boolean;
   readonly selectionMatches: boolean;
   readonly admission: { readonly ok: true } | { readonly ok: false; readonly reason: string };
@@ -23,6 +23,16 @@ export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUp
   if (facts.stopped) return { action: "stop" };
   if (!facts.selectionMatches) return { action: "park", reason: "selection-changed" };
   if (!facts.admission.ok) return { action: "park", reason: facts.admission.reason };
+  if (facts.phase === "operator-abandon") {
+    if (facts.database === "unsafe" || (facts.database === "missing" && !facts.interrupted)) {
+      return { action: "park", reason: "database-target-unproved" };
+    }
+    if (facts.fallback !== "ready") return { action: "park", reason: "fallback-preflight-blocked" };
+    return {
+      action: facts.snapshot === "matches" ? "restore" : "select-fallback",
+      reason: "update-abandoned",
+    };
+  }
   if (facts.snapshot === "different-image") {
     return { action: "abandon", reason: "database-image-changed" };
   }

@@ -134,6 +134,7 @@ type Snapshot =
       readonly directory: string;
       readonly files: ReadonlyArray<DatabaseFileSuffix>;
       readonly rollbackIdentity: string | undefined;
+      readonly interrupted: boolean;
     };
 
 const SNAPSHOT_METADATA = "database-image.json";
@@ -160,7 +161,27 @@ export function inspectServiceSnapshot(
       return { status: "absent" };
     }
     const contents = readSmallServiceFile(NodePath.join(directory, SNAPSHOT_METADATA), 16_384);
-    if (contents === undefined) return { status: "unproved" };
+    if (contents === undefined) {
+      const marker = readSmallServiceFile(restoreMarkerPath(baseDir, pending.id), 64)?.trim();
+      const rollbackIdentity = isDatabaseImageIdentity(marker) ? marker : undefined;
+      if (marker !== undefined && marker !== "" && rollbackIdentity === undefined) {
+        return { status: "unproved" };
+      }
+      if (target.imageIdentity !== undefined && target.imageIdentity !== rollbackIdentity) {
+        return { status: "different-image" };
+      }
+      const files = DATABASE_FILE_SUFFIXES.filter(
+        (suffix) => inspectRegularServiceFile(databaseBackupFile(directory, suffix)) !== undefined,
+      );
+      if (!files.includes("")) return { status: "unproved" };
+      return {
+        status: "matches",
+        directory,
+        files,
+        rollbackIdentity,
+        interrupted: marker !== undefined,
+      };
+    }
     const parsed = parseUnambiguousJson(contents);
     if (!parsed.ok || typeof parsed.value !== "object" || parsed.value === null) {
       return { status: "unproved" };
@@ -203,7 +224,13 @@ export function inspectServiceSnapshot(
     ) {
       return { status: "different-image" };
     }
-    return { status: "matches", directory, files, rollbackIdentity };
+    return {
+      status: "matches",
+      directory,
+      files,
+      rollbackIdentity,
+      interrupted: marker !== undefined,
+    };
   } catch {
     return { status: "unproved" };
   }

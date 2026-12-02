@@ -239,6 +239,67 @@ const runLauncher = async (root: string) => {
   }
 };
 
+it.effect.each([
+  { label: "adopts a pre-fence snapshot", laterRestore: false, fallback: true },
+  { label: "keeps the later restored image", laterRestore: true, fallback: true },
+  { label: "refuses without a usable previous runtime", laterRestore: true, fallback: false },
+])("abandon-update $label", ({ laterRestore, fallback }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { baseDir, stateDir } = yield* acquireIsolatedHomeFixture("t3-abandon-update-", {
+      createStateDir: true,
+    });
+    const dbPath = path.join(stateDir, "statev2.sqlite");
+    const statePath = path.join(baseDir, "runtime", "service-state.json");
+    const snapshotDir = path.join(baseDir, "runtime", "db-backup", "pending");
+    const snapshot = path.join(snapshotDir, "database");
+    const fence = path.join(stateDir, ".service-update-pending");
+    yield* fs.makeDirectory(snapshotDir, { recursive: true });
+    yield* fs.writeFileString(dbPath, "live image");
+    yield* fs.writeFileString(snapshot, "previous image");
+    if (laterRestore) {
+      yield* fs.writeFileString(dbPath + ".image-id", "05261566-92f7-405b-ad66-4207a3541497\n");
+    }
+    if (fallback) {
+      yield* writeFakeRuntime(
+        fs,
+        path,
+        path.join(baseDir, "runtime", "versions", "1.0.0"),
+        "throw new Error('abandon must never start a child');",
+      );
+    }
+    const pending = {
+      protocol: SERVICE_LAUNCHER_PROTOCOL,
+      activeVersion: "1.0.0",
+      update: {
+        id: "pending",
+        fromVersion: "1.0.0",
+        targetVersion: "1.1.0",
+        dbPath,
+        status: "pending",
+      },
+    } as const;
+    yield* Effect.promise(() => writeServiceState(statePath, pending));
+    const abandon = Effect.tryPromise({
+      try: () => Launcher.abandonStoppedUpdate(baseDir),
+      catch: (cause) => cause as Error,
+    });
+    if (fallback) {
+      assert.equal(yield* abandon, "abandoned");
+    } else {
+      const error = yield* abandon.pipe(Effect.flip);
+      assert.include(error.message, "fallback-preflight-blocked");
+    }
+    assert.equal(yield* fs.readFileString(snapshot), "previous image");
+    assert.equal(yield* fs.readFileString(dbPath), laterRestore ? "live image" : "previous image");
+    assert.equal(yield* fs.exists(fence), !fallback);
+    const selected = yield* Effect.promise(() => readServiceState(statePath));
+    assert.equal(selected.update?.status, fallback ? "failed" : "pending");
+    if (fallback) assert.propertyVal(selected.update, "reason", "update-abandoned");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 const fakeServiceUnit = (
   fs: FileSystem.FileSystem,
   path: Path.Path,

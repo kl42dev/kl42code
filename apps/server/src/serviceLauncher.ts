@@ -1390,7 +1390,10 @@ export class Launcher {
       }
       const stateDir = NodePath.join(this.#baseDir, "userdata");
       const layout = readServiceLayout(stateDir);
-      if (layout !== "legacy" || this.#servingLock === undefined) {
+      if (
+        layout !== "legacy" ||
+        (phase !== "operator-abandon" && this.#servingLock === undefined)
+      ) {
         const reason = layout !== "legacy" ? layout : "service-serving-unproved";
         return await perform(
           decidePendingServiceUpdate({
@@ -1406,7 +1409,10 @@ export class Launcher {
       } catch {
         return await perform(decidePendingServiceUpdate({ ...facts, selectionMatches }));
       }
-      const mode = phase === "trial" || phase === "rollback" ? "exclusive" : "shared";
+      const mode =
+        phase === "trial" || phase === "rollback" || phase === "operator-abandon"
+          ? "exclusive"
+          : "shared";
       const admission = await admitServiceDatabase(this.#baseDir, target, mode);
       const admitted = { ...facts, selectionMatches, admission, database: target.database };
       if (!admission.ok) return await perform(decidePendingServiceUpdate(admitted));
@@ -1441,15 +1447,16 @@ export class Launcher {
           );
         }
         const snapshot = inspectServiceSnapshot(this.#baseDir, pending, target);
-        const interrupted =
-          snapshot.status === "matches" && snapshot.rollbackIdentity !== undefined;
+        const interrupted = snapshot.status === "matches" && snapshot.interrupted;
         const checked = { ...admitted, snapshot: snapshot.status, interrupted };
         let fallback: RuntimeProof = { status: "blocked" };
         let candidate: RuntimeProof = { status: "blocked" };
         if (
           phase !== "commit" &&
           !stopped() &&
-          (snapshot.status === "absent" || snapshot.status === "matches") &&
+          (snapshot.status === "absent" ||
+            snapshot.status === "matches" ||
+            phase === "operator-abandon") &&
           (target.database === "regular" || interrupted)
         ) {
           const fallbackDatabase =
@@ -1462,7 +1469,13 @@ export class Launcher {
             stateDir,
             pending.id,
           );
-          if (fallback.status === "ready" && phase !== "rollback" && !interrupted && !stopped()) {
+          if (
+            fallback.status === "ready" &&
+            phase !== "rollback" &&
+            phase !== "operator-abandon" &&
+            !interrupted &&
+            !stopped()
+          ) {
             candidate = await this.#probeRuntime(
               pending.targetVersion,
               target.location.databasePath,
@@ -1531,11 +1544,109 @@ export class Launcher {
     }
     const started = await this.#startChild(this.#state.activeVersion, "active", update);
     if (started && update !== undefined) {
-      if (update.status !== "failed" || update.reason !== "database-image-changed") {
+      if (
+        update.status !== "failed" ||
+        (update.reason !== "database-image-changed" && update.reason !== "update-abandoned")
+      ) {
         await discardDatabaseBackup(this.#baseDir, update.id).catch(() => undefined);
       }
       await this.#repointServiceUnit(this.#state.activeVersion);
     }
+  }
+
+  static async abandonStoppedUpdate(baseDir: string): Promise<"abandoned" | "none"> {
+    const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
+    if (inspectRegularServiceFile(statePath) === undefined) {
+      if (
+        serviceDatabaseDirectories(NodePath.join(baseDir, "userdata")).some(readServiceUpdateFence)
+      ) {
+        throw new Error(
+          "The service selection is missing. Recover the selection before abandoning the update.",
+        );
+      }
+      return "none";
+    }
+    const lockPath = serviceLauncherLockPath(baseDir);
+    inspectRegularServiceFile(lockPath);
+    const lifetime = await tryAcquireSqliteLock(lockPath);
+    if (lifetime === undefined) {
+      throw new Error("The service launcher is still running. Stop it, then retry abandon-update.");
+    }
+    try {
+      if (await serviceLauncherIsRunning(serviceServingLockPath(baseDir))) {
+        throw new Error(
+          "The service is still serving this home. Stop it, then retry abandon-update.",
+        );
+      }
+      const state = await readServiceState(statePath);
+      const launcher = new Launcher(baseDir, state);
+      const pending = state.update;
+      if (pending?.status !== "pending") {
+        const release = await acquireServiceSelectionLock(statePath);
+        try {
+          if (!sameServiceSelection(await readServiceState(statePath), state)) {
+            throw new Error("The service selection changed. Check service status, then retry.");
+          }
+          await launcher.#clearFinishedUpdateFences(NodePath.join(baseDir, "userdata"));
+        } finally {
+          release();
+        }
+        return "none";
+      }
+      await launcher.#withPendingDecision("operator-abandon", pending, async (decision, proof) => {
+        if (
+          (decision.action !== "restore" && decision.action !== "select-fallback") ||
+          proof === undefined
+        ) {
+          const reason = "reason" in decision ? decision.reason : "database-admission-changed";
+          throw new Error(
+            `The update could not be abandoned (${reason}). Resolve the reported condition, then retry.`,
+          );
+        }
+        await launcher.#executeFallback(
+          pending,
+          decision,
+          proof,
+          {
+            status: "failed",
+            reason: decision.reason,
+          },
+          true,
+        );
+      });
+      return "abandoned";
+    } finally {
+      lifetime.close();
+    }
+  }
+
+  async #executeFallback(
+    pending: PendingServiceUpdate,
+    decision: Extract<PendingUpdateDecision, { readonly reason: string }>,
+    proof: CheckedPendingUpdate,
+    failure: { readonly status: "rolled-back" | "failed"; readonly reason: string },
+    preserveSnapshot = false,
+  ) {
+    let restoredImage: string | undefined;
+    if (decision.action === "restore" && proof.snapshot.status === "matches") {
+      restoredImage = await restoreServiceSnapshot({
+        baseDir: this.#baseDir,
+        pending,
+        target: proof.target,
+        snapshot: proof.snapshot,
+        signal: this.#stopSignal.signal,
+        copy: copyDatabaseFile,
+        assertAdmitted: proof.assertAdmitted,
+      });
+    }
+    const update = terminalUpdate({ pending, ...failure });
+    await this.#writeSelection({ ...this.#state, activeVersion: pending.fromVersion, update }, () =>
+      proof.assertAdmitted(restoredImage, restoredImage !== undefined),
+    );
+    if (!preserveSnapshot) {
+      await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
+    }
+    return update;
   }
 
   async #drivePendingUpdate(
@@ -1608,34 +1719,21 @@ export class Launcher {
         }
         case "restore":
         case "select-fallback": {
-          let restoredImage: string | undefined;
-          if (decision.action === "restore" && proof.snapshot.status === "matches") {
-            try {
-              restoredImage = await restoreServiceSnapshot({
-                baseDir: this.#baseDir,
-                pending,
-                target: proof.target,
-                snapshot: proof.snapshot,
-                signal: this.#stopSignal.signal,
-                copy: copyDatabaseFile,
-                assertAdmitted: proof.assertAdmitted,
-              });
-            } catch {
-              await this.#parkForMaintenance("rollback-copy-failed");
-              return;
-            }
+          try {
+            const update = await this.#executeFallback(
+              pending,
+              decision,
+              proof,
+              failure ?? {
+                status: "failed",
+                reason: decision.reason,
+              },
+            );
+            return { action: "fallback", update } as const;
+          } catch {
+            await this.#parkForMaintenance("rollback-copy-failed");
+            return;
           }
-          const update = terminalUpdate({
-            pending,
-            status: failure?.status ?? "failed",
-            reason: failure?.reason ?? decision.reason,
-          });
-          await this.#writeSelection(
-            { ...this.#state, activeVersion: pending.fromVersion, update },
-            () => proof.assertAdmitted(restoredImage, restoredImage !== undefined),
-          );
-          await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
-          return { action: "fallback", update } as const;
         }
       }
     });

@@ -26,6 +26,7 @@ import {
 import { probeServiceLauncherCapabilities, runStagedServicePreflight } from "./servicePreflight.ts";
 import { replaceFileDurably } from "./serviceFiles.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
+import { readServiceUpdateFence, serviceDatabaseDirectories } from "./serviceUpdateFence.ts";
 import {
   readPendingServiceUpdateState,
   readServiceLauncherParkReason,
@@ -857,6 +858,7 @@ export interface BootServiceStatus {
   readonly otherBaseDir?: string;
   readonly problems?: ReadonlyArray<BootServiceProblem>;
   readonly maintenanceReason?: string;
+  readonly pendingUpdateBaseDir?: string;
   readonly unitPath: string;
   readonly logPath: string;
 }
@@ -1140,9 +1142,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const stateDir = path.join(input.baseDir, "userdata");
   const databasePath = path.join(stateDir, "statev2.sqlite");
   const admissionFailure = (reason: string) => new BootServiceAdmissionError({ reason });
-  const withLayout = <A, E, R>(work: (assertHeld: () => void) => Effect.Effect<A, E, R>) =>
+  const withLayout = <A, E, R>(
+    work: (assertHeld: () => void) => Effect.Effect<A, E, R>,
+    launcherBaseDir?: string,
+  ) =>
     Effect.acquireUseRelease(
-      Effect.sync(() => acquireLiveServiceLayout(stateDir, databasePath)),
+      Effect.sync(() => acquireLiveServiceLayout(stateDir, databasePath, launcherBaseDir)),
       (admission): Effect.Effect<A, E | BootServiceAdmissionError, R> =>
         admission.ok
           ? work(() => {
@@ -1648,44 +1653,52 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     ) {
       return "skipped" as const;
     }
+    const launcherBaseDir = yield* fs
+      .realPath(input.baseDir)
+      .pipe(Effect.orElseSucceed(() => path.resolve(input.baseDir)));
     const preflightRestart = withSelectionLock(
       statePath,
-      withLayout(() =>
-        Effect.gen(function* () {
-          const currentUnit = yield* readUnit();
-          if (currentUnit !== unit.value)
-            return yield* admissionFailure("The service definition changed. Retry the restart.");
-          const selected = yield* Effect.tryPromise({
-            try: () => readServiceState(statePath),
-            catch: () => admissionFailure("The selected service runtime could not be verified."),
-          });
-          const executable = serviceUnitProgramOf(currentUnit);
-          if (executable === undefined || !path.isAbsolute(executable)) {
-            return yield* admissionFailure("The installed service launcher could not be verified.");
-          }
-          yield* Effect.tryPromise({
-            try: () => inspectServiceExecutable(executable),
-            catch: () => admissionFailure("The installed service launcher could not be verified."),
-          });
-          if (selected.update?.status !== "pending") {
-            const runtime = pinnedRuntimePaths(
-              path,
-              input.baseDir,
-              selected.activeVersion,
-              platform,
-            );
-            if (
-              (yield* fs
-                .readFileString(runtime.sentinelPath)
-                .pipe(Effect.orElseSucceed(() => ""))).trim() !== selected.activeVersion
-            ) {
+      withLayout(
+        () =>
+          Effect.gen(function* () {
+            const currentUnit = yield* readUnit();
+            if (currentUnit !== unit.value)
+              return yield* admissionFailure("The service definition changed. Retry the restart.");
+            const selected = yield* Effect.tryPromise({
+              try: () => readServiceState(statePath),
+              catch: () => admissionFailure("The selected service runtime could not be verified."),
+            });
+            const executable = serviceUnitProgramOf(currentUnit);
+            if (executable === undefined || !path.isAbsolute(executable)) {
               return yield* admissionFailure(
-                "The selected service runtime is missing or incomplete.",
+                "The installed service launcher could not be verified.",
               );
             }
-            yield* targetPreflight(runtime, selected.activeVersion);
-          }
-        }),
+            yield* Effect.tryPromise({
+              try: () => inspectServiceExecutable(executable),
+              catch: () =>
+                admissionFailure("The installed service launcher could not be verified."),
+            });
+            if (selected.update?.status !== "pending") {
+              const runtime = pinnedRuntimePaths(
+                path,
+                input.baseDir,
+                selected.activeVersion,
+                platform,
+              );
+              if (
+                (yield* fs
+                  .readFileString(runtime.sentinelPath)
+                  .pipe(Effect.orElseSucceed(() => ""))).trim() !== selected.activeVersion
+              ) {
+                return yield* admissionFailure(
+                  "The selected service runtime is missing or incomplete.",
+                );
+              }
+              yield* targetPreflight(runtime, selected.activeVersion);
+            }
+          }),
+        launcherBaseDir,
       ),
     );
     yield* preflightRestart;
@@ -1693,11 +1706,14 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       yield* handOffRestart(manager.handoff);
       return "queued" as const;
     }
-    yield* withLayout(() => stopForRestart(manager.stop));
+    yield* withLayout(() => stopForRestart(manager.stop), launcherBaseDir);
     yield* preflightRestart;
     yield* runSteps(manager.activate).pipe(
       Effect.tapError(() =>
-        checkLayout.pipe(Effect.andThen(runSteps(manager.restart)), Effect.ignore),
+        withLayout(() => Effect.void, launcherBaseDir).pipe(
+          Effect.andThen(runSteps(manager.restart)),
+          Effect.ignore,
+        ),
       ),
     );
     yield* fs.remove(restartPendingPath, { force: true });
@@ -2004,8 +2020,33 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       try: () => readServiceLauncherParkReason(input.baseDir),
       catch: () => admissionFailure("Could not read the launcher's maintenance status."),
     });
+    const fence = yield* Effect.try({
+      try: () =>
+        serviceDatabaseDirectories(stateDir)
+          .map(readServiceUpdateFence)
+          .find((record) => record !== undefined),
+      catch: () =>
+        admissionFailure(
+          "Could not read the service update fence. Check the home and its permissions.",
+        ),
+    });
+    const pending = yield* Effect.promise(() => readPendingServiceUpdateState(input.baseDir));
+    const pendingUpdateBaseDir =
+      fence?.launcherBaseDir ??
+      (pending !== undefined && pending.kind !== "unreadable_state" ? input.baseDir : undefined);
+    const maintenance = {
+      ...(maintenanceReason === undefined ? {} : { maintenanceReason }),
+      ...(pendingUpdateBaseDir === undefined ? {} : { pendingUpdateBaseDir }),
+    };
     if (manager === undefined) {
-      return { supported: false, installed: false, current: false, unitPath, logPath };
+      return {
+        supported: false,
+        installed: false,
+        current: false,
+        unitPath,
+        logPath,
+        ...maintenance,
+      };
     }
     if (!(yield* fs.exists(unitPath))) {
       return {
@@ -2014,7 +2055,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         current: false,
         unitPath,
         logPath,
-        ...(maintenanceReason === undefined ? {} : { maintenanceReason }),
+        ...maintenance,
       };
     }
     const [unit, runtimeEntryExists, runtimeSentinel, stateText] = yield* Effect.all([
@@ -2049,9 +2090,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       ...(installedBaseDir === undefined ? {} : { installedBaseDir }),
       ...(otherBaseDir === undefined ? {} : { otherBaseDir }),
       problems,
-      ...(maintenanceReason === undefined || otherBaseDir !== undefined
-        ? {}
-        : { maintenanceReason }),
+      ...maintenance,
       current:
         problems.length === 0 &&
         !(manager.kind === "systemd" && systemdUnsafeValue(planForUnit(unit))) &&

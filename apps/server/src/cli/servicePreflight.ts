@@ -7,6 +7,9 @@ import { Command, Flag } from "effect/cli";
 import { runServicePreflight } from "../cloud/servicePreflight.ts";
 import { SERVICE_PREFLIGHT_UPDATE_ID_ENV } from "../cloud/serviceUpdateFence.ts";
 
+const preflightJson = (input: Parameters<typeof runServicePreflight>[0]) =>
+  JSON.stringify(runServicePreflight(input));
+
 export const servicePreflightCommand = Command.make("__service-preflight", {
   databasePath: Flag.String("database-path"),
   stateDir: Flag.String("state-dir").pipe(Flag.optional),
@@ -18,14 +21,12 @@ export const servicePreflightCommand = Command.make("__service-preflight", {
       const environment = yield* HostProcess.Environment;
       yield* Console.log(
         yield* Effect.sync(() =>
-          JSON.stringify(
-            runServicePreflight({
-              databasePath,
-              launcherProtocol,
-              updateId: environment[SERVICE_PREFLIGHT_UPDATE_ID_ENV],
-              ...(Option.isNone(stateDir) ? {} : { stateDir: stateDir.value }),
-            }),
-          ),
+          preflightJson({
+            databasePath,
+            launcherProtocol,
+            updateId: environment[SERVICE_PREFLIGHT_UPDATE_ID_ENV],
+            ...(Option.isNone(stateDir) ? {} : { stateDir: stateDir.value }),
+          }),
         ),
       );
     }),

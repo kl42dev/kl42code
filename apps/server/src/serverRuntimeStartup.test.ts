@@ -1191,8 +1191,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
             Effect.provide(preloadLayer),
             Effect.flip,
           );
-          assert.instanceOf(pendingError, SecretStoreAdmission.ServerSecretStoreMaintenanceError);
-          if (pendingError instanceof SecretStoreAdmission.ServerSecretStoreMaintenanceError) {
+          assert.equal(pendingError._tag, "ServerSecretStoreMaintenanceError");
+          if (pendingError._tag === "ServerSecretStoreMaintenanceError") {
             assert.equal(pendingError.reason, "service_update_pending");
             assert.equal(
               pendingError[Runtime.errorExitCode],

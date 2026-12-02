@@ -66,6 +66,24 @@ function makeTestService(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands", (it) => {
+  it.effect(
+    "abandon-update requires an explicit home and handles a home without a pending update",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-abandon-cli-", {
+          createStateDir: true,
+        });
+        const run = Command.runWith(serviceCommand, { version: packageJson.version });
+        const missing = yield* run(["abandon-update"]).pipe(
+          Effect.provide(fixture.hostLayer),
+          Effect.flip,
+        );
+        expect(missing.message).toContain("--base-dir");
+        yield* run(["abandon-update", "--base-dir", fixture.baseDir]).pipe(
+          Effect.provide(fixture.hostLayer),
+        );
+      }),
+  );
   it.effect.each(
     (["install", "update"] as const).flatMap((command) => [
       {

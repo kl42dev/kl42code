@@ -164,6 +164,20 @@ Start with `t3 service status` on the host. It prints the log path and, on Linux
 checks whether the installed service is running, enabled, and allowed to survive
 logout.
 
+While a service update is pending, the launcher reserves the database. Starting
+another server, restoring a backup, or repairing the database for that same
+state directory has to wait. `t3 service status` shows the update, any reason it
+parked, and the next step. Pass the home named in the refusal if you reached the
+database through a different path.
+
+To give up a pending update, stop its launcher and run
+`t3 service abandon-update --base-dir <path>`. For a managed service, stop it
+from the service manager. For a launcher you started in a terminal, press
+Ctrl+C. Abandoning selects the previous runtime, uses its snapshot when the
+launcher can prove it belongs to the database, and keeps any snapshot for
+recovery. If the previous runtime cannot open the recovery database, the
+command leaves the update pending and reports why.
+
 If it stops when your SSH session closes, check for `linger-disabled`. An
 administrator can enable lingering with:
 
