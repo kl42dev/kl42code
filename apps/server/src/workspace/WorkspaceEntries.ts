@@ -6,6 +6,7 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as RcMap from "effect/RcMap";
 import * as Schema from "effect/Schema";
@@ -30,6 +31,8 @@ import { isExplicitRelativePath, isWindowsAbsolutePath } from "@t3tools/shared/p
 import { normalizeSearchQuery } from "@t3tools/shared/searchRanking";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import { makeServerInternalPathGuardForDirs } from "../auth/serverInternalPaths.ts";
+import * as ServerConfig from "../config.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
@@ -162,6 +165,14 @@ export const make = Effect.gen(function* () {
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const workspaceSearchIndexes = yield* WorkspaceSearchIndex.WorkspaceSearchIndexMap;
   const vcsProcess = yield* VcsProcess.VcsProcess;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const internalPathGuard = Option.isSome(serverConfig)
+    ? yield* makeServerInternalPathGuardForDirs({
+        baseDir: serverConfig.value.baseDir,
+        stateDir: serverConfig.value.stateDir,
+        secretsDir: serverConfig.value.secretsDir,
+      })
+    : undefined;
 
   const normalizeWorkspaceRoot = Effect.fn("WorkspaceEntries.normalizeWorkspaceRoot")(function* (
     cwd: string,
@@ -232,6 +243,28 @@ export const make = Effect.gen(function* () {
       const parentPath = endsWithSeparator ? resolvedInputPath : path.dirname(resolvedInputPath);
       const prefix = endsWithSeparator ? "" : path.basename(resolvedInputPath);
 
+      if (
+        internalPathGuard !== undefined &&
+        (yield* internalPathGuard.isProtectedPath(parentPath))
+      ) {
+        return yield* new WorkspaceEntriesReadDirectoryError({
+          cwd: input.cwd,
+          partialPath: input.partialPath,
+          parentPath,
+          cause: Object.assign(
+            new Error(`ENOENT: no such file or directory, scandir '${parentPath}'`),
+            {
+              code: "ENOENT",
+            },
+          ),
+        });
+      }
+
+      const canonicalParentPath =
+        internalPathGuard === undefined
+          ? parentPath
+          : yield* Effect.promise(() => NodeFSP.realpath(parentPath).catch(() => parentPath));
+
       const dirents = yield* Effect.tryPromise({
         try: () => NodeFSP.readdir(parentPath, { withFileTypes: true }),
         catch: (cause) =>
@@ -257,6 +290,15 @@ export const make = Effect.gen(function* () {
       const lowerPrefix = prefix.normalize("NFC").toLowerCase();
       const entries: Array<FilesystemBrowseEntry> = [];
       for (const dirent of dirents) {
+        if (
+          internalPathGuard !== undefined &&
+          (internalPathGuard.isProtectedCanonicalPath(
+            path.join(canonicalParentPath, dirent.name),
+          ) ||
+            internalPathGuard.isProtectedCanonicalPath(path.join(parentPath, dirent.name)))
+        ) {
+          continue;
+        }
         const kind = dirent.isDirectory()
           ? "directory"
           : includeFiles && dirent.isFile()
@@ -371,7 +413,14 @@ export const make = Effect.gen(function* () {
       Promise.all(
         worktreeRoots.map(async (relativeRoot) => {
           const candidate = `${relativeRoot}/${relativePath}`;
-          const stat = await NodeFSP.stat(path.join(realCwd, candidate)).catch(() => null);
+          const candidateFullPath = path.join(realCwd, candidate);
+          if (
+            internalPathGuard !== undefined &&
+            internalPathGuard.isProtectedCanonicalPath(candidateFullPath)
+          ) {
+            return null;
+          }
+          const stat = await NodeFSP.stat(candidateFullPath).catch(() => null);
           return stat?.isFile() ? candidate : null;
         }),
       ),
@@ -418,6 +467,15 @@ export const make = Effect.gen(function* () {
           try: async () => {
             const root = await NodeFSP.realpath(normalizedCwd);
             const directory = await NodeFSP.realpath(target.absolutePath);
+            if (
+              internalPathGuard !== undefined &&
+              (internalPathGuard.isProtectedCanonicalPath(directory) ||
+                internalPathGuard.isProtectedCanonicalPath(target.absolutePath))
+            ) {
+              throw Object.assign(new Error("ENOENT: no such file or directory"), {
+                code: "ENOENT",
+              });
+            }
             const relative = path.relative(root, directory);
             if (
               relative === ".." ||
@@ -458,7 +516,9 @@ export const make = Effect.gen(function* () {
               if (
                 resolved === undefined ||
                 !isSameOrInside(root, resolved) ||
-                path.relative(root, resolved).split(path.sep).includes(".git")
+                path.relative(root, resolved).split(path.sep).includes(".git") ||
+                (internalPathGuard !== undefined &&
+                  internalPathGuard.isProtectedCanonicalPath(resolved))
               ) {
                 return undefined;
               }
@@ -479,6 +539,12 @@ export const make = Effect.gen(function* () {
                     .slice(offset, offset + SYMLINK_RESOLVE_BATCH_SIZE)
                     .map(async (child): Promise<ProjectEntry["kind"] | undefined> => {
                       if (child.name === ".git") return undefined;
+                      if (
+                        internalPathGuard !== undefined &&
+                        internalPathGuard.isProtectedCanonicalPath(path.join(directory, child.name))
+                      ) {
+                        return undefined;
+                      }
                       if (child.isDirectory()) return "directory";
                       if (child.isFile()) return "file";
                       return child.isSymbolicLink() ? resolveSymlinkKind(child.name) : undefined;

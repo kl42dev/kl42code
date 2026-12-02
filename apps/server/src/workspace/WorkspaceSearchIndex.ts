@@ -35,8 +35,14 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { PROJECT_FAVICON_EXTENSIONS, isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
+import {
+  makeServerInternalPathGuardForDirs,
+  type ServerInternalPathGuard,
+} from "../auth/serverInternalPaths.ts";
+import * as ServerConfig from "../config.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { type IgnoreDecision, type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
+import { nativeRealPath } from "./resolvedPaths.ts";
 
 // fff-node's native library stays external; single-executables require disk packages instead of importing them.
 const requireForFff = NodeModule.createRequire(import.meta.url);
@@ -417,7 +423,18 @@ const scanDirectory = Effect.fn("WorkspaceSearchIndex.scanDirectory")(function* 
   cwd: string,
   root: string,
   directory: string,
+  internalPathGuard: ServerInternalPathGuard | undefined,
 ) {
+  const canonicalDir = directory === "" ? root : path.join(root, directory);
+  if (internalPathGuard !== undefined && internalPathGuard.isProtectedCanonicalPath(canonicalDir)) {
+    return {
+      directory,
+      links: [],
+      linkPaths: [],
+      isRepository: false,
+      ignoreFile: undefined,
+    } satisfies ScannedDirectory;
+  }
   // Effect's readDirectory returns bare names; one lstat per child would cost far more.
   const children = yield* Effect.promise(() =>
     NodeFSP.readdir(path.join(cwd, directory), { withFileTypes: true }).catch(() => []),
@@ -427,6 +444,12 @@ const scanDirectory = Effect.fn("WorkspaceSearchIndex.scanDirectory")(function* 
   let isRepository = false;
   let ignoreFile: string | undefined;
   for (const child of children) {
+    if (
+      internalPathGuard !== undefined &&
+      internalPathGuard.isProtectedCanonicalPath(path.join(canonicalDir, child.name))
+    ) {
+      continue;
+    }
     if (child.name === ".git") isRepository = true;
     if (child.name === ".ignore" && child.isFile()) {
       ignoreFile = yield* fileSystem
@@ -438,10 +461,13 @@ const scanDirectory = Effect.fn("WorkspaceSearchIndex.scanDirectory")(function* 
     linkPaths.push(entryPath);
     const absolutePath = path.join(cwd, entryPath);
     const target = yield* Effect.all([
-      fileSystem.realPath(absolutePath),
+      nativeRealPath(absolutePath),
       fileSystem.stat(absolutePath),
     ]).pipe(Effect.orElseSucceed(() => undefined));
     if (!target) continue;
+    if (internalPathGuard !== undefined && internalPathGuard.isProtectedCanonicalPath(target[0])) {
+      continue;
+    }
     const relative = path.relative(root, target[0]);
     if (
       relative === ".." ||
@@ -588,6 +614,7 @@ const createFinder = Effect.fn("WorkspaceSearchIndex.createFinder")(function* (
         // Content indexing costs CPU/memory; path-only consumers use the lightweight index.
         disableContentIndexing: variant !== "content",
         aiMode: false,
+        followSymlinks: false,
       }),
     catch: (cause) =>
       new WorkspaceSearchIndexCreateFailed({
@@ -634,17 +661,34 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const hostIsWindows = yield* HostProcess.isWindows;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const finder = yield* Effect.acquireRelease(createFinder(cwd, variant), (finder) =>
-    Effect.try({
-      try: () => finder.destroy(),
-      catch: (cause) => new WorkspaceSearchIndexDestroyFailed({ cwd, cause }),
-    }).pipe(Effect.orDie),
-  );
-  let initialScanTimedOut = false;
-  // The content index reads every file, which takes minutes where antivirus scans each open,
-  // so content searches do not wait for it; git grep answers until it is ready.
-  let contentIndexPending = variant === "content";
   const vcsProcess = yield* VcsProcess.VcsProcess;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const internalPathGuard = Option.isSome(serverConfig)
+    ? yield* makeServerInternalPathGuardForDirs({
+        baseDir: serverConfig.value.baseDir,
+        stateDir: serverConfig.value.stateDir,
+        secretsDir: serverConfig.value.secretsDir,
+      })
+    : undefined;
+  const canonicalCwd = yield* Effect.promise(() =>
+    NodeFSP.realpath(cwd).catch(() => path.resolve(cwd)),
+  );
+  if (
+    internalPathGuard !== undefined &&
+    (internalPathGuard.isProtectedCanonicalPath(canonicalCwd) ||
+      (yield* internalPathGuard.isProtectedPath(cwd)))
+  ) {
+    return yield* new WorkspaceSearchIndexCreateFailed({
+      cwd,
+      reason: "Workspace root does not exist.",
+    });
+  }
+  const protectedSubpaths =
+    internalPathGuard === undefined ? [] : internalPathGuard.protectedSubpathsWithin(canonicalCwd);
+  const protectedGitExcludes =
+    internalPathGuard === undefined
+      ? []
+      : internalPathGuard.gitExcludePathspecsWithin(canonicalCwd);
 
   /** The nearest `.ignore` with a pattern matching `relativePath` itself decides. */
   const makeIgnoreFileDecider = () => {
@@ -688,7 +732,35 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }
     return ignored;
   });
-  let ignoredPaths = yield* loadIgnoredPaths();
+
+  // @ff-labs/fff-node@0.11.0 exposes no directory-exclude option on FileFinder.create, so refuse
+  // before spawning the native walker if any protected root beneath cwd is not already gitignored.
+  let preloadedIgnoredPaths: Set<string> | undefined;
+  if (protectedSubpaths.length > 0) {
+    preloadedIgnoredPaths = yield* loadIgnoredPaths();
+    if (
+      protectedSubpaths.some(
+        (subpath) => !isIgnoredPath(preloadedIgnoredPaths!, subpath, hostIsWindows),
+      )
+    ) {
+      return yield* new WorkspaceSearchIndexCreateFailed({
+        cwd,
+        reason: "Cannot index a workspace containing an unignored protected server directory.",
+      });
+    }
+  }
+
+  const finder = yield* Effect.acquireRelease(createFinder(cwd, variant), (finder) =>
+    Effect.try({
+      try: () => finder.destroy(),
+      catch: (cause) => new WorkspaceSearchIndexDestroyFailed({ cwd, cause }),
+    }).pipe(Effect.orDie),
+  );
+  let initialScanTimedOut = false;
+  // The content index reads every file, which takes minutes where antivirus scans each open,
+  // so content searches do not wait for it; git grep answers until it is ready.
+  let contentIndexPending = variant === "content";
+  let ignoredPaths = preloadedIgnoredPaths ?? (yield* loadIgnoredPaths());
   if (variant === "paths") {
     yield* waitForIndexReady(
       cwd,
@@ -762,6 +834,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           options.regexMode ? "-P" : "-F",
           "-e",
           pattern,
+          ...(protectedGitExcludes.length > 0 ? ["--", ".", ...protectedGitExcludes] : []),
         ],
         cwd,
         allowNonZeroExit: true,
@@ -1003,7 +1076,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     const directories = yield* listIndexedDirectories();
     const scanned = yield* Effect.forEach(
       ["", ...directories],
-      (directory) => scanDirectory(fileSystem, path, cwd, root, directory),
+      (directory) => scanDirectory(fileSystem, path, cwd, root, directory, internalPathGuard),
       { concurrency: SYMLINK_SCAN_CONCURRENCY },
     );
     const candidates = scanned.flatMap((directory) => directory.links);

@@ -2,11 +2,15 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+
+import { makeServerInternalPathGuardForDirs } from "../auth/serverInternalPaths.ts";
+import * as ServerConfig from "../config.ts";
 
 export class WorkspaceRootNotExistsError extends Schema.TaggedError<WorkspaceRootNotExistsError>()(
   "WorkspaceRootNotExistsError",
@@ -106,6 +110,14 @@ export class WorkspacePaths extends Context.Service<
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const internalPathGuard = Option.isSome(serverConfig)
+    ? yield* makeServerInternalPathGuardForDirs({
+        baseDir: serverConfig.value.baseDir,
+        stateDir: serverConfig.value.stateDir,
+        secretsDir: serverConfig.value.secretsDir,
+      })
+    : undefined;
 
   const statWorkspaceRoot = Effect.fn("WorkspacePaths.statWorkspaceRoot")(function* (
     workspaceRoot: string,
@@ -136,6 +148,15 @@ const make = Effect.gen(function* () {
     const normalizedWorkspaceRoot = path.resolve(
       expandHomePath(workspaceRoot.trim(), yield* HostProcess.HomeDirectory),
     );
+    if (
+      internalPathGuard !== undefined &&
+      (yield* internalPathGuard.isProtectedPath(normalizedWorkspaceRoot))
+    ) {
+      return yield* new WorkspaceRootNotExistsError({
+        workspaceRoot,
+        normalizedWorkspaceRoot,
+      });
+    }
     let workspaceStat = yield* statWorkspaceRoot(
       workspaceRoot,
       normalizedWorkspaceRoot,

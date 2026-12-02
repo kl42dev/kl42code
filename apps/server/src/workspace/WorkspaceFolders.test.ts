@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -420,5 +421,44 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
         );
       }).pipe(Effect.provide(layerFor({ workspaceRoot: ctx, trackedFolders })));
     }),
+  );
+
+  it.effect(
+    "refuses protected roots and omits protected folders and .code-workspace references",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-folders-guard-" });
+        const configLayer = ServerConfig.layerTest(baseDir, baseDir);
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+        const secretsDir = path.join(config.stateDir, "secrets");
+        const safeRepo = path.join(config.stateDir, "safe-repo");
+        yield* fileSystem.makeDirectory(path.join(secretsDir, ".git"), { recursive: true });
+        yield* fileSystem.makeDirectory(path.join(safeRepo, ".git"), { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(config.stateDir, "dev.code-workspace"),
+          JSON.stringify({
+            folders: [
+              { path: "./secrets", name: "secrets" },
+              { path: "./safe-repo", name: "safe" },
+            ],
+          }),
+        );
+
+        const scanned = yield* Effect.gen(function* () {
+          const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+          const protectedErr = yield* workspaceFolders
+            .scan({ workspaceRoot: secretsDir })
+            .pipe(Effect.flip);
+          assert.equal(protectedErr._tag, "WorkspaceFoldersError");
+          return yield* workspaceFolders.scan({ workspaceRoot: config.stateDir });
+        }).pipe(Effect.provide(layerFor().pipe(Layer.provide(configLayer))));
+
+        assert.deepEqual(
+          scanned.folders.map((folder) => folder.name),
+          ["safe"],
+        );
+      }),
   );
 });

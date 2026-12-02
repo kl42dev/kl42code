@@ -117,16 +117,16 @@ const layerTest = Layer.mergeAll(
       ),
   }),
   layerConfig,
-  WorkspacePaths.layer,
+  WorkspacePaths.layer.pipe(Layer.provide(layerConfig)),
   ProjectFaviconResolver.layer.pipe(
-    Layer.provide(WorkspacePaths.layer),
+    Layer.provide(WorkspacePaths.layer.pipe(Layer.provide(layerConfig))),
     Layer.provide(T3ProjectFileLoader.layer),
   ),
   NativeAppIconResolver.layer.pipe(Layer.provide(layerConfig)),
   AssetSigner.layer.pipe(
     Layer.provideMerge(ServerSecretStore.layer.pipe(Layer.provide(layerConfig))),
   ),
-  WorkspacePreviewRevisions.layer,
+  WorkspacePreviewRevisions.layer.pipe(Layer.provide(layerConfig)),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 describe("AssetAccess", () => {
@@ -1376,6 +1376,29 @@ describe("AssetAccess", () => {
       );
       expect((yield* mint("b.html")).fileRevision).toBeUndefined();
       expect((yield* mint("a.html")).fileRevision).toBe(overlapping[0]?.fileRevision);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("does not stat or track protected files in WorkspacePreviewRevisions", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const revisions = yield* WorkspacePreviewRevisions.WorkspacePreviewRevisions;
+      const secretFile = path.join(config.stateDir, "secrets", "live.txt");
+      yield* fileSystem.makeDirectory(path.dirname(secretFile), { recursive: true });
+      yield* fileSystem.writeFileString(secretFile, "v1");
+      yield* fileSystem.writeFileString(path.join(config.stateDir, "index.html"), "<p>ok</p>");
+
+      const doc = {
+        workspaceRoot: config.stateDir,
+        entryRelativePath: "index.html",
+      };
+      const first = yield* revisions.revision(doc);
+      yield* revisions.observe(doc, "secrets/live.txt");
+      yield* fileSystem.writeFileString(secretFile, "v2-changed-length");
+      const second = yield* revisions.revision(doc);
+      expect(second).toBe(first);
     }).pipe(Effect.provide(layerTest)),
   );
 
