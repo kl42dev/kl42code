@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Real Git and filesystem verification for Copy install fixtures.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeURL from "node:url";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -146,11 +147,13 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
   ) => Excludes.GitSkillExcludes["Service"];
   readonly wrapJournal?: (
     real: Journal.SkillOperationJournal["Service"],
+    sql: SqlClient.SqlClient,
   ) => Journal.SkillOperationJournal["Service"];
   readonly wrapLibrary?: (
     real: PackageLibrary.PackageLibrary["Service"],
   ) => PackageLibrary.PackageLibrary["Service"];
   readonly workerConfig?: {
+    readonly launch?: () => Worker.SkillMutationWorkerLaunchSpec;
     readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
   };
 }) {
@@ -233,6 +236,7 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
       ? never
       : NonNullable<typeof options>["wrapLibrary"];
     readonly workerConfig?: {
+      readonly launch?: () => Worker.SkillMutationWorkerLaunchSpec;
       readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
     };
   }) => {
@@ -286,7 +290,11 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
     const journalLayer = layerOptions?.wrapJournal
       ? Layer.effect(
           Journal.SkillOperationJournal,
-          Effect.map(Journal.SkillOperationJournal, layerOptions.wrapJournal),
+          Effect.gen(function* () {
+            const real = yield* Journal.SkillOperationJournal;
+            const sql = yield* SqlClient.SqlClient;
+            return layerOptions.wrapJournal!(real, sql);
+          }),
         ).pipe(Layer.provide(Journal.layer))
       : Journal.layer;
 
@@ -1878,85 +1886,96 @@ describe("SkillPlacements (C3 Copy install)", () => {
       ),
   );
 
+  it.live("drains an in-flight publishCopy atomically to applied when stop arrives mid-step", () =>
+    withNode(
+      Effect.gen(function* () {
+        if (!(yield* isPosixHost)) return;
+        const fxDrain = yield* createFixture();
+        const reachedPublish = Deferred.makeUnsafe<void>();
+        const releasePublish = Deferred.makeUnsafe<void>();
+        const drainLayer = fxDrain.buildRuntimeLayer({
+          wrapWorker: (real) => ({
+            ...real,
+            publishCopy: (...args) =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(reachedPublish, undefined);
+                yield* Deferred.await(releasePublish);
+                return yield* real.publishCopy(...args);
+              }),
+          }),
+        });
+        yield* Effect.gen(function* () {
+          const placements = yield* SkillPlacements;
+          const library = yield* PackageLibrary.PackageLibrary;
+          const executor = yield* Executor.SkillOperationExecutor;
+          const journal = yield* Journal.SkillOperationJournal;
+          const store = yield* SkillPlacementStore;
+          yield* executor.classifyOnStart();
+
+          const ref = yield* fxDrain.importPackage(library, {
+            packageId: "ws-drain",
+            componentId: "drain",
+            skillMd: "---\nname: drain\ndescription: In-flight drain test\n---\nBody\n",
+          });
+          const preview = yield* placements.previewCopyInstall({
+            session: SESSION,
+            environmentId: ENV_ID,
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "Drain-Leaf",
+            ref,
+          });
+          assert.strictEqual(preview.status, "ready");
+          if (preview.status !== "ready") return;
+          assert.deepStrictEqual(preview.steps, ["ensure-git-exclude", "publish-copy"]);
+
+          const reqId = SkillOperationRequestId.make("req-drain-stop");
+          const runFiber = yield* Effect.forkScoped(
+            placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: preview.reviewId,
+              requestId: reqId,
+            }),
+          );
+          yield* Deferred.await(reachedPublish);
+          const stopFiber = yield* Effect.forkScoped(executor.stop(), { startImmediately: true });
+          yield* Deferred.succeed(releasePublish, undefined);
+          yield* Fiber.await(stopFiber);
+          const result = yield* Fiber.await(runFiber);
+          assert.isTrue(Exit.isSuccess(result));
+          const row = yield* journal.findByRequest(SESSION.sessionId, reqId);
+          assert.strictEqual(row?.status, "applied");
+          assert.lengthOf(yield* store.listPlacementsByProject(PROJECT_1), 1);
+        }).pipe(Effect.provide(drainLayer));
+      }),
+    ),
+  );
+
   it.live(
-    "gates in-flight drain, between-step stop, live stage-cut claim retention, and exclude-only crash independently (P3-4)",
+    "stops cleanly between step 0 commit and step 1 via loop-top check without dispatching publishCopy",
     () =>
       withNode(
         Effect.gen(function* () {
           if (!(yield* isPosixHost)) return;
-
-          // In-flight drain: stop arrives after publishCopy is already executing -> drains atomically to applied.
-          const fxDrain = yield* createFixture();
-          const reachedPublish = Deferred.makeUnsafe<void>();
-          const releasePublish = Deferred.makeUnsafe<void>();
-          const drainLayer = fxDrain.buildRuntimeLayer({
-            wrapWorker: (real) => ({
-              ...real,
-              publishCopy: (...args) =>
-                Effect.gen(function* () {
-                  yield* Deferred.succeed(reachedPublish, undefined);
-                  yield* Deferred.await(releasePublish);
-                  return yield* real.publishCopy(...args);
-                }),
-            }),
-          });
-          yield* Effect.gen(function* () {
-            const placements = yield* SkillPlacements;
-            const library = yield* PackageLibrary.PackageLibrary;
-            const executor = yield* Executor.SkillOperationExecutor;
-            const journal = yield* Journal.SkillOperationJournal;
-            const store = yield* SkillPlacementStore;
-            yield* executor.classifyOnStart();
-
-            const ref = yield* fxDrain.importPackage(library, {
-              packageId: "ws-drain",
-              componentId: "drain",
-              skillMd: "---\nname: drain\ndescription: In-flight drain test\n---\nBody\n",
-            });
-            const preview = yield* placements.previewCopyInstall({
-              session: SESSION,
-              environmentId: ENV_ID,
-              destination: { kind: "registered", projectId: PROJECT_1 },
-              leaf: "Drain-Leaf",
-              ref,
-            });
-            assert.strictEqual(preview.status, "ready");
-            if (preview.status !== "ready") return;
-            assert.deepStrictEqual(preview.steps, ["ensure-git-exclude", "publish-copy"]);
-
-            const reqId = SkillOperationRequestId.make("req-drain-stop");
-            const runFiber = yield* Effect.forkScoped(
-              placements.applyCopyInstall({
-                session: SESSION,
-                environmentId: ENV_ID,
-                reviewId: preview.reviewId,
-                requestId: reqId,
-              }),
-            );
-            yield* Deferred.await(reachedPublish);
-            const stopFiber = yield* Effect.forkScoped(executor.stop());
-            yield* Deferred.succeed(releasePublish, undefined);
-            yield* Fiber.await(stopFiber);
-            const result = yield* Fiber.await(runFiber);
-            assert.isTrue(Exit.isSuccess(result));
-            const row = yield* journal.findByRequest(SESSION.sessionId, reqId);
-            assert.strictEqual(row?.status, "applied");
-            assert.lengthOf(yield* store.listPlacementsByProject(PROJECT_1), 1);
-          }).pipe(Effect.provide(drainLayer));
-
-          // Between-step stop: stop arrives during step 0 (ensure-git-exclude) -> settles partial without dispatching step 1.
           const fxBetween = yield* createFixture();
-          const reachedExclude = Deferred.makeUnsafe<void>();
-          const releaseExclude = Deferred.makeUnsafe<void>();
+          const step0Committed = Deferred.makeUnsafe<void>();
+          const releaseAfterStep0Commit = Deferred.makeUnsafe<void>();
           let betweenPublishCalls = 0;
           const betweenLayer = fxBetween.buildRuntimeLayer({
-            wrapExcludes: (real) => ({
+            wrapJournal: (real, sql) => ({
               ...real,
-              sync: (input) =>
+              markStepDone: (opId, ordinal, receipt) =>
                 Effect.gen(function* () {
-                  yield* Deferred.succeed(reachedExclude, undefined);
-                  yield* Deferred.await(releaseExclude);
-                  return yield* real.sync(input);
+                  const res = yield* real.markStepDone(opId, ordinal, receipt);
+                  if (ordinal === 0) {
+                    yield* sql.afterCommit(
+                      Effect.gen(function* () {
+                        yield* Deferred.succeed(step0Committed, undefined);
+                        yield* Deferred.await(releaseAfterStep0Commit);
+                      }),
+                    );
+                  }
+                  return res;
                 }),
             }),
             wrapWorker: (real) => ({
@@ -2002,9 +2021,17 @@ describe("SkillPlacements (C3 Copy install)", () => {
                 requestId: reqId,
               }),
             );
-            yield* Deferred.await(reachedExclude);
-            const stopFiber = yield* Effect.forkScoped(executor.stop());
-            yield* Deferred.succeed(releaseExclude, undefined);
+            // Gate fires after step 0's durable SQLite transaction has committed and before
+            // the executor enters iteration 1's loop-top stopping check.
+            yield* Deferred.await(step0Committed);
+            const midRow = yield* journal.findByRequest(SESSION.sessionId, reqId);
+            assert.strictEqual(midRow?.status, "pending");
+            assert.strictEqual(midRow?.steps[0]?.state, "done");
+            assert.strictEqual(midRow?.steps[1]?.state, "pending");
+            assert.strictEqual(betweenPublishCalls, 0);
+
+            const stopFiber = yield* Effect.forkScoped(executor.stop(), { startImmediately: true });
+            yield* Deferred.succeed(releaseAfterStep0Commit, undefined);
             yield* Fiber.await(stopFiber);
             const result = yield* Fiber.await(runFiber);
             assert.isTrue(Exit.isSuccess(result));
@@ -2024,39 +2051,87 @@ describe("SkillPlacements (C3 Copy install)", () => {
             `;
             assert.strictEqual(claims[0]?.count, 0);
           }).pipe(Effect.provide(betweenLayer));
+        }),
+      ),
+  );
 
-          // Real stage cut (no rewound row): attributed stage created before crash retains its live claim across restart.
+  it.live(
+    "retains live claims across restart when the worker crashes after writing the native stage and before rename",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
           const fxStage = yield* createFixture();
+          const executable = yield* HostProcess.ExecutablePath;
+          const workerMainUrl = NodeURL.pathToFileURL(
+            NodeURL.fileURLToPath(new URL("./skillMutationWorkerMain.ts", import.meta.url)),
+          ).href;
+          const treeNativeUrl = NodeURL.pathToFileURL(
+            NodeURL.fileURLToPath(new URL("./skillTreeNative.ts", import.meta.url)),
+          ).href;
           let failStageFinish = false;
+          let sawWorkerExit = false;
           const stageLayer = fxStage.buildRuntimeLayer({
+            workerConfig: {
+              launch: () => ({
+                command: executable,
+                args: [
+                  "--input-type=module",
+                  "-e",
+                  `import { runSkillMutationWorker } from ${JSON.stringify(workerMainUrl)};
+import { openSkillTreeNative } from ${JSON.stringify(treeNativeUrl)};
+await runSkillMutationWorker({
+  loadNative: (...args) => {
+    const library = openSkillTreeNative(...args);
+    return {
+      ...library,
+      native: {
+        ...library.native,
+        rename: (srcFd, srcName, dstFd, dstName, mode) => {
+          if (srcName.startsWith(".t3-skill-stage-")) {
+            process.exit(1);
+          }
+          return library.native.rename(srcFd, srcName, dstFd, dstName, mode);
+        },
+      },
+    };
+  },
+});`,
+                ],
+                cwd: "/",
+                env: { ELECTRON_RUN_AS_NODE: "1", PATH: "/usr/bin:/bin" },
+              }),
+              onEvent: (event) => {
+                if (event.type === "exit") {
+                  sawWorkerExit = true;
+                }
+              },
+            },
             wrapWorker: (real) => ({
               ...real,
-              publishCopy: (proof, _expected, opId) =>
-                Effect.suspend(() => {
-                  const stageDir = fxStage.path.join(
-                    proof.boundary.path,
-                    `.t3-skill-stage-${opId}`,
-                  );
-                  NodeFS.mkdirSync(stageDir, { recursive: true });
-                  NodeFS.writeFileSync(fxStage.path.join(stageDir, "SKILL.md"), "partial stage\n");
-                  failStageFinish = true;
-                  return Effect.fail(
-                    new Worker.SkillMutationWorkerError({ reason: "worker-lost" }),
-                  );
-                }),
+              publishCopy: (...args) =>
+                real.publishCopy(...args).pipe(
+                  Effect.tapError(() =>
+                    Effect.sync(() => {
+                      failStageFinish = true;
+                    }),
+                  ),
+                ),
             }),
             wrapJournal: (real) => ({
               ...real,
               finish: (opId, status, details) =>
-                failStageFinish
-                  ? Effect.fail(
-                      new SqlError.SqlError({
-                        reason: new SqlError.UnknownError({
-                          cause: new Error("simulated outage at stage cut"),
+                Effect.suspend(() =>
+                  failStageFinish
+                    ? Effect.fail(
+                        new SqlError.SqlError({
+                          reason: new SqlError.UnknownError({
+                            cause: new Error("simulated outage at native stage cut"),
+                          }),
                         }),
-                      }),
-                    )
-                  : real.finish(opId, status, details),
+                      )
+                    : real.finish(opId, status, details),
+                ),
             }),
           });
           const stageRef = yield* Effect.gen(function* () {
@@ -2091,8 +2166,17 @@ describe("SkillPlacements (C3 Copy install)", () => {
                 requestId: stageReqId,
               }),
             );
+            assert.isTrue(sawWorkerExit);
             assert.strictEqual(crashErr.reason, "storage-error");
             assert.isDefined(crashErr.opId);
+            const realStageDir = fxStage.path.join(
+              fxStage.repo,
+              `.t3-skill-stage-${crashErr.opId!}`,
+            );
+            assert.isTrue(NodeFS.existsSync(fxStage.path.join(realStageDir, "SKILL.md")));
+            assert.isFalse(
+              NodeFS.existsSync(fxStage.path.join(fxStage.repo, ".agents", "skills", "Stage-Leaf")),
+            );
             const pending = yield* journal.findByRequest(SESSION.sessionId, stageReqId);
             assert.strictEqual(pending?.opId, crashErr.opId);
             assert.strictEqual(pending?.status, "pending");
@@ -2103,7 +2187,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
             `;
             assert.isAbove(claimsBeforeRestart[0]?.count ?? 0, 0);
 
-            // Live claim on the pending stage cut blocks a competing install on the same leaf before restart.
+            // Live claim on the pending native stage cut blocks a competing install on the same leaf before restart.
             const competingPreview = yield* placements.previewCopyInstall({
               session: SESSION,
               environmentId: ENV_ID,
@@ -2126,7 +2210,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
             return { opId: crashErr.opId!, ref };
           }).pipe(Effect.provide(stageLayer));
 
-          // Restart classifies the real pending stage cut as repair-required and retains its claim.
+          // Restart classifies the real native stage cut as repair-required and retains its claim.
           yield* Effect.gen(function* () {
             const placements = yield* SkillPlacements;
             const executor = yield* Executor.SkillOperationExecutor;
@@ -2159,24 +2243,29 @@ describe("SkillPlacements (C3 Copy install)", () => {
               assert.strictEqual(blockedAfter.reason, "target-conflict");
             }
           }).pipe(Effect.provide(fxStage.buildRuntimeLayer()));
+        }),
+      ),
+  );
 
-          // Real exclude-only crash cut (no rewound row): step 0 marked done, step 1 untouched, restart settles safe partial and clears claims.
-          const fxSafePartial = yield* createFixture();
-          let failSafeFinish = false;
-          const safePartialLayer = fxSafePartial.buildRuntimeLayer({
-            wrapWorker: (real) => ({
-              ...real,
-              publishCopy: () =>
-                Effect.suspend(() => {
-                  failSafeFinish = true;
-                  return Effect.fail(
-                    new Worker.SkillMutationWorkerError({ reason: "worker-lost" }),
-                  );
-                }),
-            }),
-            wrapJournal: (real) => ({
-              ...real,
-              finish: (opId, status, details) =>
+  it.live("settles an exclude-only crash cut to safe partial on restart and releases claims", () =>
+    withNode(
+      Effect.gen(function* () {
+        if (!(yield* isPosixHost)) return;
+        const fxSafePartial = yield* createFixture();
+        let failSafeFinish = false;
+        const safePartialLayer = fxSafePartial.buildRuntimeLayer({
+          wrapWorker: (real) => ({
+            ...real,
+            publishCopy: () =>
+              Effect.suspend(() => {
+                failSafeFinish = true;
+                return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "worker-lost" }));
+              }),
+          }),
+          wrapJournal: (real) => ({
+            ...real,
+            finish: (opId, status, details) =>
+              Effect.suspend(() =>
                 failSafeFinish
                   ? Effect.fail(
                       new SqlError.SqlError({
@@ -2186,53 +2275,54 @@ describe("SkillPlacements (C3 Copy install)", () => {
                       }),
                     )
                   : real.finish(opId, status, details),
-            }),
-          });
-          const safePartialOpId = yield* Effect.gen(function* () {
-            const placements = yield* SkillPlacements;
-            const library = yield* PackageLibrary.PackageLibrary;
-            const executor = yield* Executor.SkillOperationExecutor;
-            yield* executor.classifyOnStart();
+              ),
+          }),
+        });
+        const safePartialOpId = yield* Effect.gen(function* () {
+          const placements = yield* SkillPlacements;
+          const library = yield* PackageLibrary.PackageLibrary;
+          const executor = yield* Executor.SkillOperationExecutor;
+          yield* executor.classifyOnStart();
 
-            const ref = yield* fxSafePartial.importPackage(library, {
-              packageId: "ws-safe-part",
-              componentId: "sp",
-              skillMd: "---\nname: sp\ndescription: Safe partial\n---\nBody\n",
-            });
-            const preview = yield* placements.previewCopyInstall({
+          const ref = yield* fxSafePartial.importPackage(library, {
+            packageId: "ws-safe-part",
+            componentId: "sp",
+            skillMd: "---\nname: sp\ndescription: Safe partial\n---\nBody\n",
+          });
+          const preview = yield* placements.previewCopyInstall({
+            session: SESSION,
+            environmentId: ENV_ID,
+            destination: { kind: "registered", projectId: PROJECT_1 },
+            leaf: "Safe-Partial-Leaf",
+            ref,
+          });
+          assert.strictEqual(preview.status, "ready");
+          if (preview.status !== "ready") return yield* Effect.die("expected ready");
+          const crashErr = yield* Effect.flip(
+            placements.applyCopyInstall({
               session: SESSION,
               environmentId: ENV_ID,
-              destination: { kind: "registered", projectId: PROJECT_1 },
-              leaf: "Safe-Partial-Leaf",
-              ref,
-            });
-            assert.strictEqual(preview.status, "ready");
-            if (preview.status !== "ready") return yield* Effect.die("expected ready");
-            const crashErr = yield* Effect.flip(
-              placements.applyCopyInstall({
-                session: SESSION,
-                environmentId: ENV_ID,
-                reviewId: preview.reviewId,
-                requestId: SkillOperationRequestId.make("req-safe-partial"),
-              }),
-            );
-            assert.strictEqual(crashErr.reason, "storage-error");
-            assert.isDefined(crashErr.opId);
-            return crashErr.opId!;
-          }).pipe(Effect.provide(safePartialLayer));
+              reviewId: preview.reviewId,
+              requestId: SkillOperationRequestId.make("req-safe-partial"),
+            }),
+          );
+          assert.strictEqual(crashErr.reason, "storage-error");
+          assert.isDefined(crashErr.opId);
+          return crashErr.opId!;
+        }).pipe(Effect.provide(safePartialLayer));
 
-          yield* Effect.gen(function* () {
-            const executor = yield* Executor.SkillOperationExecutor;
-            const sql = yield* SqlClient.SqlClient;
-            const report = yield* executor.classifyOnStart();
-            assert.deepStrictEqual(report.outcomes, [{ opId: safePartialOpId, status: "partial" }]);
-            const claims = yield* sql<{ count: number }>`
-              SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${safePartialOpId}
-            `;
-            assert.strictEqual(claims[0]?.count, 0);
-          }).pipe(Effect.provide(fxSafePartial.buildRuntimeLayer()));
-        }),
-      ),
+        yield* Effect.gen(function* () {
+          const executor = yield* Executor.SkillOperationExecutor;
+          const sql = yield* SqlClient.SqlClient;
+          const report = yield* executor.classifyOnStart();
+          assert.deepStrictEqual(report.outcomes, [{ opId: safePartialOpId, status: "partial" }]);
+          const claims = yield* sql<{ count: number }>`
+            SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${safePartialOpId}
+          `;
+          assert.strictEqual(claims[0]?.count, 0);
+        }).pipe(Effect.provide(fxSafePartial.buildRuntimeLayer()));
+      }),
+    ),
   );
 
   it.live(
@@ -2413,6 +2503,11 @@ describe("SkillPlacements (C3 Copy install)", () => {
             });
             assert.strictEqual(bigPreview.status, "ready");
             if (bigPreview.status !== "ready") return;
+            // C3 Preview states nothing about Undo until C4's encoder lands (A.19).
+            assert.isFalse("undo" in bigPreview);
+            assert.isFalse(
+              Object.keys(bigPreview).some((key) => key.toLowerCase().includes("undo")),
+            );
             const bigApplied = yield* placements.applyCopyInstall({
               session: SESSION,
               environmentId: ENV_ID,

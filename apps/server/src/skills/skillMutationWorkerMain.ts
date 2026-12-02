@@ -24,7 +24,11 @@ import { SKILL_MATERIALIZATION_LIMITS as LIMITS } from "../library/librarySkillM
 import { prepareCopyProvenance, type CopyProvenanceFileInput } from "./skillCopyProvenance.ts";
 import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
 import * as Tree from "./SkillMutationTree.ts";
-import { isSkillTreeNativeError, SkillTreeNativeError } from "./skillTreeNative.ts";
+import {
+  isSkillTreeNativeError,
+  SkillTreeNativeError,
+  type openSkillTreeNative,
+} from "./skillTreeNative.ts";
 import { SkillTreeObservationError } from "./skillTreeObservation.ts";
 
 export const SKILL_WORKER_COMMAND = "__skill-mutation-worker";
@@ -652,6 +656,7 @@ const runJobInChild = (
 export async function runSkillMutationWorker(options?: {
   readonly maxReplyBytes?: number;
   readonly readCopyMask?: () => number;
+  readonly loadNative?: typeof openSkillTreeNative;
 }) {
   if (typeof process.send !== "function") return void (process.exitCode = 1);
   const maxReplyBytes = options?.maxReplyBytes ?? SKILL_WORKER_MAX_REPLY_BYTES;
@@ -665,11 +670,14 @@ export async function runSkillMutationWorker(options?: {
     } catch (caught) {
       maskError = serErr("io", caught);
     }
+    const baseTree = Tree.SkillMutationTree.pipe(
+      Effect.provide(Tree.layer),
+      Effect.provideService(Tree.SkillCopyMask, copyMask),
+    );
     tree = Effect.runSync(
-      Tree.SkillMutationTree.pipe(
-        Effect.provide(Tree.layer),
-        Effect.provideService(Tree.SkillCopyMask, copyMask),
-      ),
+      options?.loadNative === undefined
+        ? baseTree
+        : Effect.provideService(baseTree, Tree.LoadSkillTreeNative, options.loadNative),
     );
   }
   let inFlight = false;
