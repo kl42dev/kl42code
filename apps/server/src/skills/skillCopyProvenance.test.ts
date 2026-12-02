@@ -244,4 +244,52 @@ describe("skillCopyProvenance", () => {
     ]);
     assert.strictEqual(verifiedDup.kind, "unverified");
   });
+
+  it("preserves leading UTF-8 BOM and exact Markdown body bytes on both LF and CRLF inputs (P2-4)", () => {
+    const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    for (const [label, eol] of [
+      ["LF", "\n"],
+      ["CRLF", "\r\n"],
+    ] as const) {
+      const bodyText = `BODY line 1${eol}BODY line 2 — čćžšđ${eol}`;
+      const raw = Buffer.concat([
+        bom,
+        Buffer.from(
+          `---${eol}name: bom-skill${eol}description: BOM ${label}${eol}---${eol}${bodyText}`,
+          "utf8",
+        ),
+      ]);
+      const prepared = prepareCopyProvenance({
+        packageId,
+        revisionId,
+        componentId,
+        files: [{ path: "SKILL.md", bytes: raw, executable: false }],
+      });
+      assert.strictEqual(prepared.ok, true, `${label} should prepare cleanly`);
+      if (!prepared.ok) continue;
+      assert.strictEqual(prepared.provenanceKind, "frontmatter");
+
+      const out = Buffer.from(prepared.skillMdBytes);
+      // Independently scan raw bytes past the opening and closing delimiters to extract the body.
+      const closeNeedle = Buffer.from(`${eol}---${eol}`, "utf8");
+      const closeIndex = out.indexOf(closeNeedle, 3);
+      assert.isAbove(closeIndex, 3, `${label} closing delimiter found`);
+      const actualBody = out.subarray(closeIndex + closeNeedle.byteLength);
+      assert.strictEqual(
+        actualBody.toString("utf8"),
+        bodyText,
+        `${label} body must be byte-identical without stolen delimiter bytes`,
+      );
+      // Preserves exact 3-byte UTF-8 BOM at offset 0.
+      assert.strictEqual(Buffer.compare(out.subarray(0, 3), bom), 0, `${label} keeps BOM`);
+
+      const verified = verifyCopyProvenance([
+        { path: "SKILL.md", bytes: prepared.skillMdBytes, executable: false },
+      ]);
+      assert.strictEqual(verified.kind, "verified", `${label} provenance verifies cleanly`);
+      if (verified.kind === "verified") {
+        assert.strictEqual(verified.portableDigest, prepared.portableDigest);
+      }
+    }
+  });
 });

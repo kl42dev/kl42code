@@ -38,7 +38,12 @@ const RESERVED_PROVENANCE_KEYS: ReadonlySet<string> = new Set([
 const isPackageId = Schema.is(LibraryPackageId);
 const isRevisionId = Schema.is(LibraryRevisionId);
 const isComponentId = Schema.is(LibraryComponentId);
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+
+function hasUtf8Bom(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+}
 
 export interface CopyProvenanceFileInput {
   readonly path: string;
@@ -130,6 +135,7 @@ function isValidSpaceHint(value: string): boolean {
 }
 
 interface ParsedFrontmatterSlice {
+  readonly bomByteLength: 0 | 3;
   readonly openEol: "\n" | "\r\n";
   readonly openPrefixBytes: number;
   readonly yamlBody: string;
@@ -140,9 +146,10 @@ interface ParsedFrontmatterSlice {
 }
 
 function parseFrontmatterSlice(skillMdBytes: Uint8Array): ParsedFrontmatterSlice | null {
+  const bomByteLength: 0 | 3 = hasUtf8Bom(skillMdBytes) ? 3 : 0;
   let text: string;
   try {
-    text = utf8Decoder.decode(skillMdBytes);
+    text = utf8Decoder.decode(skillMdBytes.subarray(bomByteLength));
   } catch {
     return null;
   }
@@ -153,14 +160,15 @@ function parseFrontmatterSlice(skillMdBytes: Uint8Array): ParsedFrontmatterSlice
   const openEol = match[1] === "\r\n" ? "\r\n" : "\n";
   const yamlBody = match[2] ?? "";
   const trailingAfterClose = match[4] ?? "";
-  const openPrefixBytes = Buffer.byteLength(`---${openEol}`, "utf8");
-  const headerByteLength = Buffer.byteLength(match[0], "utf8");
+  const openPrefixBytes = bomByteLength + Buffer.byteLength(`---${openEol}`, "utf8");
+  const headerByteLength = bomByteLength + Buffer.byteLength(match[0], "utf8");
   const bodyBytes = skillMdBytes.subarray(headerByteLength);
   const document = YAML.parseDocument(yamlBody, { uniqueKeys: true });
   if (document.errors.length > 0 || !YAML.isMap(document.contents)) {
     return null;
   }
   return {
+    bomByteLength,
     openEol,
     openPrefixBytes,
     yamlBody,
@@ -471,11 +479,12 @@ export function prepareCopyProvenance(
     ? renderedYamlRaw.slice(0, -1)
     : renderedYamlRaw;
   const normalizedYaml = trimmedYaml.replaceAll("\r\n", "\n").replaceAll("\n", slice.openEol);
+  const bomPrefix = slice.bomByteLength === 3 ? UTF8_BOM : Buffer.alloc(0);
   const placeholderHeader = Buffer.from(
     `---${slice.openEol}${normalizedYaml}${slice.openEol}---${slice.trailingAfterClose}`,
     "utf8",
   );
-  const placeholderSkillMdBytes = Buffer.concat([placeholderHeader, slice.bodyBytes]);
+  const placeholderSkillMdBytes = Buffer.concat([bomPrefix, placeholderHeader, slice.bodyBytes]);
 
   const placeholderSlice = parseFrontmatterSlice(placeholderSkillMdBytes);
   if (placeholderSlice === null) {
@@ -514,8 +523,9 @@ export function prepareCopyProvenance(
   const finalSlice = parseFrontmatterSlice(finalSkillMdBytes);
   if (
     finalSlice === null ||
+    finalSlice.bomByteLength !== slice.bomByteLength ||
     Buffer.compare(finalSlice.bodyBytes, slice.bodyBytes) !== 0 ||
-    !parseFrontmatter(utf8Decoder.decode(finalSkillMdBytes)).ok
+    !parseFrontmatter(utf8Decoder.decode(finalSkillMdBytes.subarray(finalSlice.bomByteLength))).ok
   ) {
     return {
       ok: false,
