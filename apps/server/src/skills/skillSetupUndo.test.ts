@@ -1,0 +1,408 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous filesystem mutations for Undo ownership and race fixtures.
+import * as NodeFS from "node:fs";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import {
+  SkillOperationId,
+  SkillOperationRequestId,
+  SkillOperationTargetIdentity,
+} from "@t3tools/contracts/skillOperations";
+import * as Effect from "effect/Effect";
+
+import type { SkillJournalOperation } from "./SkillOperationObservation.ts";
+import {
+  applyFreshSetup,
+  isSupportedPosixHost,
+  makeSetupHarness,
+  ordinarySession,
+  PRIMARY_PROJECT_ID,
+  PRIMARY_SESSION_ID,
+  runFixtureGit,
+  TEST_ENVIRONMENT_ID,
+} from "./skillSetup.fixture.ts";
+import { forwardStepImages, type SetupForwardPlan } from "./skillSetupRecovery.ts";
+import { extractOwnedComponents, type SkillSetupUndoRefusalReason } from "./skillSetupUndo.ts";
+
+describe("skillSetupUndo", () => {
+  it("extractOwnedComponents shares the strict receipt-prefix interpreter and rejects malformed first receipts", () => {
+    const boundaryIdentity = { dev: "1", ino: "100" };
+    const agentsIdentity = { dev: "1", ino: "101" };
+    const skillsIdentity = { dev: "1", ino: "102" };
+    const forwardPlan: SetupForwardPlan = {
+      setupVersion: 1,
+      mode: "forward",
+      destination: { kind: "registered", projectId: PRIMARY_PROJECT_ID },
+      boundaryIdentity,
+      includeClaudeAlias: false,
+      initial: { agents: null, agentsSkills: null, claude: null, claudeSkills: null },
+      steps: ["create-agents", "create-agents-skills"],
+    };
+    const step0Images = forwardStepImages(boundaryIdentity, forwardPlan.initial, "create-agents");
+    const step1Images = forwardStepImages(
+      boundaryIdentity,
+      forwardPlan.initial,
+      "create-agents-skills",
+    );
+
+    const baseOperation: SkillJournalOperation = {
+      opId: SkillOperationId.make("c".repeat(32)),
+      issuerSessionId: PRIMARY_SESSION_ID,
+      requestId: SkillOperationRequestId.make("req-owned-check"),
+      targetIdentity: SkillOperationTargetIdentity.make("skill:v1:owned-check"),
+      kind: "setup",
+      preconditionDigest: "1".repeat(64),
+      schemaVersion: 1,
+      status: "partial",
+      planJson: JSON.stringify({
+        executorVersion: 1,
+        reviewIdDigest: `sha256:${"2".repeat(64)}`,
+        direction: "forward",
+        operationClass: "filesystem",
+        action: "setup",
+        plan: forwardPlan,
+      }),
+      preimageRef: null,
+      reservedBytes: 0,
+      createdAt: 1000,
+      finishedAt: 2000,
+      projectId: PRIMARY_PROJECT_ID,
+      undoOfOpId: null,
+      repairsOpId: null,
+      undoneByOpId: null,
+      finishDetails: null,
+      steps: [
+        {
+          ordinal: 0,
+          preimage: step0Images.preimage,
+          postimage: step0Images.postimage,
+          undo: null,
+          state: "done",
+          receipt: { version: 1, kind: "setup", parents: [agentsIdentity, null], alias: null },
+        },
+        {
+          ordinal: 1,
+          preimage: step1Images.preimage,
+          postimage: step1Images.postimage,
+          undo: null,
+          state: "pending",
+          receipt: null,
+        },
+      ],
+    };
+
+    const validOwned = extractOwnedComponents(baseOperation);
+    assert.isNotNull(validOwned);
+    assert.deepStrictEqual(validOwned?.ownedAgents, agentsIdentity);
+    assert.isNull(validOwned?.ownedAgentsSkills);
+
+    // Malformed first receipt with non-null second parent must fail closed, matching recovery.
+    const malformedOperation: SkillJournalOperation = {
+      ...baseOperation,
+      steps: [
+        {
+          ...baseOperation.steps[0]!,
+          receipt: {
+            version: 1,
+            kind: "setup",
+            parents: [agentsIdentity, skillsIdentity],
+            alias: null,
+          },
+        },
+        baseOperation.steps[1]!,
+      ],
+    };
+    assert.isNull(extractOwnedComponents(malformedOperation));
+  });
+
+  it.effect(
+    "table-tests Undo refusals for used directories, Git-tracked alias, changed parents, and removed ownership",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isSupportedPosixHost)) return;
+        const session = ordinarySession();
+        const registeredDestination = {
+          kind: "registered",
+          projectId: PRIMARY_PROJECT_ID,
+        } as const;
+
+        type UndoRefusalCase = {
+          readonly name: string;
+          readonly mutateAfterSetup: (repository: string) => void;
+          readonly expectedReason: SkillSetupUndoRefusalReason;
+          readonly verifyPreserved?: (repository: string) => void;
+        };
+
+        const refusalTable: ReadonlyArray<UndoRefusalCase> = [
+          {
+            name: "used-agents-skills",
+            mutateAfterSetup: (repository) => {
+              NodeFS.writeFileSync(`${repository}/.agents/skills/my-skill.md`, "important");
+            },
+            expectedReason: "directory-not-empty",
+            verifyPreserved: (repository) => {
+              assert.strictEqual(
+                NodeFS.readFileSync(`${repository}/.agents/skills/my-skill.md`, "utf8"),
+                "important",
+              );
+            },
+          },
+          {
+            name: "used-agents-sibling",
+            mutateAfterSetup: (repository) => {
+              NodeFS.writeFileSync(`${repository}/.agents/notes.txt`, "keep");
+            },
+            expectedReason: "directory-not-empty",
+            verifyPreserved: (repository) => {
+              assert.strictEqual(
+                NodeFS.readFileSync(`${repository}/.agents/notes.txt`, "utf8"),
+                "keep",
+              );
+            },
+          },
+          {
+            name: "used-claude-sibling",
+            mutateAfterSetup: (repository) => {
+              NodeFS.writeFileSync(`${repository}/.claude/settings.json`, "{}");
+            },
+            expectedReason: "directory-not-empty",
+            verifyPreserved: (repository) => {
+              assert.strictEqual(
+                NodeFS.readFileSync(`${repository}/.claude/settings.json`, "utf8"),
+                "{}",
+              );
+            },
+          },
+          {
+            name: "staged-claude-alias",
+            mutateAfterSetup: (repository) => {
+              runFixtureGit(repository, "add", "--", ".claude/skills");
+            },
+            expectedReason: "alias-tracked-in-git",
+            verifyPreserved: (repository) => {
+              assert.strictEqual(
+                NodeFS.readlinkSync(`${repository}/.claude/skills`),
+                "../.agents/skills",
+              );
+            },
+          },
+          {
+            name: "committed-claude-alias",
+            mutateAfterSetup: (repository) => {
+              runFixtureGit(repository, "add", "--", ".claude/skills");
+              runFixtureGit(repository, "commit", "-qm", "Commit alias");
+            },
+            expectedReason: "alias-tracked-in-git",
+            verifyPreserved: (repository) => {
+              assert.strictEqual(
+                NodeFS.readlinkSync(`${repository}/.claude/skills`),
+                "../.agents/skills",
+              );
+            },
+          },
+          {
+            name: "deleted-owned-alias",
+            mutateAfterSetup: (repository) => {
+              NodeFS.unlinkSync(`${repository}/.claude/skills`);
+            },
+            expectedReason: "ownership-removed",
+          },
+          {
+            name: "replaced-owned-alias-new-inode",
+            mutateAfterSetup: (repository) => {
+              NodeFS.unlinkSync(`${repository}/.claude/skills`);
+              NodeFS.symlinkSync("../.agents/skills", `${repository}/.claude/skills`);
+            },
+            expectedReason: "ownership-removed",
+          },
+        ];
+
+        for (const row of refusalTable) {
+          const fixture = yield* makeSetupHarness({ initGit: true });
+          const { applied } = yield* applyFreshSetup(fixture, {
+            session,
+            destination: registeredDestination,
+            includeClaudeAlias: true,
+            requestId: `req-undo-table-${row.name}`,
+          });
+          row.mutateAfterSetup(fixture.repository);
+          const preview = yield* fixture.setup.previewUndoSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            opId: applied.operation.opId,
+          });
+          assert.deepStrictEqual(
+            preview,
+            { status: "refused", reason: row.expectedReason },
+            row.name,
+          );
+          row.verifyPreserved?.(fixture.repository);
+        }
+
+        // Changed pre-existing parent (.agents pre-existed, Setup created .agents/skills, then .agents was replaced).
+        const parentChangedFixture = yield* makeSetupHarness({ initGit: true });
+        NodeFS.mkdirSync(
+          parentChangedFixture.path.join(parentChangedFixture.repository, ".agents"),
+        );
+        const { preview: neutralOnlyPreview, applied: neutralOnlyApplied } = yield* applyFreshSetup(
+          parentChangedFixture,
+          {
+            session,
+            destination: registeredDestination,
+            includeClaudeAlias: false,
+            requestId: "req-preexisting-agents",
+          },
+        );
+        assert.deepStrictEqual(neutralOnlyPreview.steps, ["create-agents-skills"]);
+
+        const movedAgentsPath = parentChangedFixture.path.join(
+          parentChangedFixture.repository,
+          ".agents-old",
+        );
+        NodeFS.renameSync(
+          parentChangedFixture.path.join(parentChangedFixture.repository, ".agents"),
+          movedAgentsPath,
+        );
+        NodeFS.mkdirSync(
+          parentChangedFixture.path.join(parentChangedFixture.repository, ".agents"),
+        );
+        NodeFS.renameSync(
+          parentChangedFixture.path.join(movedAgentsPath, "skills"),
+          parentChangedFixture.path.join(parentChangedFixture.repository, ".agents", "skills"),
+        );
+        NodeFS.rmdirSync(movedAgentsPath);
+
+        assert.deepStrictEqual(
+          yield* parentChangedFixture.setup.previewUndoSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            opId: neutralOnlyApplied.operation.opId,
+          }),
+          { status: "refused", reason: "parent-changed" },
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "preserves pre-existing populated .agents/skills on Claude-only Undo and settles partial on a late used-dir race",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isSupportedPosixHost)) return;
+        const session = ordinarySession();
+        const registeredDestination = {
+          kind: "registered",
+          projectId: PRIMARY_PROJECT_ID,
+        } as const;
+
+        // 1. Claude-only Setup and Undo preserve pre-existing populated .agents/skills.
+        const claudeOnlyFixture = yield* makeSetupHarness({ initGit: true });
+        const skillsDirectory = claudeOnlyFixture.path.join(
+          claudeOnlyFixture.repository,
+          ".agents",
+          "skills",
+        );
+        NodeFS.mkdirSync(skillsDirectory, { recursive: true });
+        NodeFS.writeFileSync(
+          claudeOnlyFixture.path.join(skillsDirectory, "existing.md"),
+          "existing-skill",
+        );
+
+        const { preview: claudeOnlyPreview, applied: claudeOnlyApplied } = yield* applyFreshSetup(
+          claudeOnlyFixture,
+          {
+            session,
+            destination: registeredDestination,
+            includeClaudeAlias: true,
+            requestId: "req-claude-only-setup",
+          },
+        );
+        assert.deepStrictEqual(claudeOnlyPreview.steps, ["create-claude", "create-claude-skills"]);
+
+        const claudeOnlyUndoPreview = yield* claudeOnlyFixture.setup.previewUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          opId: claudeOnlyApplied.operation.opId,
+        });
+        assert.strictEqual(claudeOnlyUndoPreview.status, "ready");
+        if (claudeOnlyUndoPreview.status !== "ready") return;
+        assert.deepStrictEqual(claudeOnlyUndoPreview.steps, [
+          "remove-claude-skills",
+          "remove-claude",
+        ]);
+
+        const claudeOnlyUndone = yield* claudeOnlyFixture.setup.applyUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: claudeOnlyUndoPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-claude-only-undo"),
+        });
+        assert.strictEqual(claudeOnlyUndone.operation.status, "applied");
+        assert.isFalse(
+          NodeFS.existsSync(claudeOnlyFixture.path.join(claudeOnlyFixture.repository, ".claude")),
+        );
+        assert.strictEqual(
+          NodeFS.readFileSync(claudeOnlyFixture.path.join(skillsDirectory, "existing.md"), "utf8"),
+          "existing-skill",
+        );
+
+        // 2. Late used-dir race during Undo closes partial, preserves the raced file, and leaves undoneByOpId null.
+        let injectRacedFile = false;
+        let racedRepositoryPath = "";
+        const raceFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapWorker: (base) => ({
+            ...base,
+            removeSetupDirectory: (proof, target, expected) => {
+              if (injectRacedFile && target === "agents-skills") {
+                NodeFS.writeFileSync(
+                  `${racedRepositoryPath}/.agents/skills/raced.txt`,
+                  "keep-raced",
+                );
+              }
+              return base.removeSetupDirectory(proof, target, expected);
+            },
+          }),
+        });
+        racedRepositoryPath = raceFixture.repository;
+
+        const { applied: raceApplied } = yield* applyFreshSetup(raceFixture, {
+          session,
+          destination: registeredDestination,
+          includeClaudeAlias: true,
+          requestId: "req-setup-late-race",
+        });
+        const raceUndoPreview = yield* raceFixture.setup.previewUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          opId: raceApplied.operation.opId,
+        });
+        assert.strictEqual(raceUndoPreview.status, "ready");
+        if (raceUndoPreview.status !== "ready") return;
+
+        injectRacedFile = true;
+        const raceUndoResult = yield* raceFixture.setup.applyUndoSetup({
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          reviewId: raceUndoPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-undo-late-race"),
+        });
+        assert.strictEqual(raceUndoResult.operation.status, "partial");
+        assert.strictEqual(
+          raceUndoResult.operation.steps.filter((step) => step.state === "done").length,
+          2,
+        );
+        assert.isFalse(NodeFS.existsSync(raceFixture.path.join(raceFixture.repository, ".claude")));
+        assert.strictEqual(
+          NodeFS.readFileSync(
+            raceFixture.path.join(raceFixture.repository, ".agents", "skills", "raced.txt"),
+            "utf8",
+          ),
+          "keep-raced",
+        );
+        const originalAfterRace = yield* raceFixture.journal.findById(raceApplied.operation.opId, {
+          includePaths: true,
+        });
+        assert.isNull(originalAfterRace?.undoneByOpId);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});

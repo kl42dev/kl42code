@@ -247,6 +247,7 @@ import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
 import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
 import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
 import * as SkillSetup from "./skills/skillSetup.ts";
+import * as SkillSetupRecovery from "./skills/skillSetupRecovery.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
@@ -465,7 +466,7 @@ const layerLowerSkillsConfig = Layer.effect(
   SkillOperationStartup.SkillOperationExecutorConfig,
   Effect.gen(function* () {
     const existing = yield* SkillOperationStartup.SkillOperationExecutorConfig;
-    const setupObserver = yield* SkillSetup.makeSetupStartupObserver;
+    const setupObserver = yield* SkillSetupRecovery.makeSetupStartupObserver;
     return {
       ...existing,
       startupInspectors: {
