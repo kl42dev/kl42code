@@ -2259,6 +2259,24 @@ it.effect(
         capabilities: { apiProvider: "firstParty", tokenSource: "none" },
       });
       expect(qualifyClaudeContextPolicy(pathScopedSubpath, pathScopedVerified)).toBeUndefined();
+      for (const nonEquivalentPathBase of [
+        "https://proxy.example.test/anthropic//",
+        "https://proxy.example.test/anthropic?",
+        "https://proxy.example.test/anthropic#",
+        "https://proxy.example.test/anthropic\\",
+      ]) {
+        const snapshot = yield* produceSnapshot({
+          homeSettingsJson: {
+            apiKeyHelper: "/bin/true",
+            env: { ANTHROPIC_BASE_URL: nonEquivalentPathBase },
+          },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        });
+        expect(
+          qualifyClaudeContextPolicy(snapshot, pathScopedVerified),
+          nonEquivalentPathBase,
+        ).toBeUndefined();
+      }
 
       const customRejectedCases: ReadonlyArray<{
         readonly name: string;
@@ -2267,6 +2285,26 @@ it.effect(
         readonly env?: NodeJS.ProcessEnv;
         readonly capabilities: Partial<ClaudeCapabilitiesProbe>;
       }> = [
+        {
+          name: "custom endpoint double trailing slash",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "https://proxy.example.test//" } },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint empty query delimiter",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "https://proxy.example.test?" } },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint empty fragment delimiter",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "https://proxy.example.test#" } },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        },
+        {
+          name: "custom endpoint trailing backslash",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "https://proxy.example.test\\" } },
+          capabilities: { apiProvider: "firstParty", tokenSource: "none" },
+        },
         {
           name: "custom endpoint prefix/subpath mismatch",
           homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "https://proxy.example.test/v1" } },

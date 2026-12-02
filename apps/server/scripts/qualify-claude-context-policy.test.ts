@@ -294,6 +294,55 @@ describe("qualify-claude-context-policy probe", () => {
       },
     },
     {
+      name: "base URL with double trailing slash",
+      extraEnv: {
+        T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test//",
+        T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/printf secret-helper-cmd",
+      },
+    },
+    {
+      name: "path-scoped base URL with double trailing slash",
+      extraEnv: {
+        T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test/anthropic//",
+        T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/printf secret-helper-cmd",
+      },
+    },
+    {
+      name: "base URL with empty query delimiter",
+      extraEnv: {
+        T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test?",
+        T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/printf secret-helper-cmd",
+      },
+    },
+    {
+      name: "base URL with empty fragment delimiter",
+      extraEnv: {
+        T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test#",
+        T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/printf secret-helper-cmd",
+      },
+    },
+    {
+      name: "path-scoped base URL with empty query delimiter",
+      extraEnv: {
+        T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test/anthropic?",
+        T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/printf secret-helper-cmd",
+      },
+    },
+    {
+      name: "path-scoped base URL with empty fragment delimiter",
+      extraEnv: {
+        T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test/anthropic#",
+        T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/printf secret-helper-cmd",
+      },
+    },
+    {
+      name: "base URL with trailing backslash",
+      extraEnv: {
+        T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test\\",
+        T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/printf secret-helper-cmd",
+      },
+    },
+    {
       name: "non-http base URL",
       extraEnv: {
         T3_CLAUDE_QUALIFICATION_BASE_URL: "ftp://proxy.example.test",

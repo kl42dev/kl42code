@@ -24,6 +24,10 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { parse as parseToml } from "smol-toml";
 import {
+  CLAUDE_FIRST_PARTY_ENDPOINT,
+  normalizeClaudeApiEndpoint,
+} from "./claudeEndpointNormalization.ts";
+import {
   codexExecLaunchArgs,
   resolveCodexInstanceEndpoint,
   resolveCodexLaunchArgs,
@@ -40,7 +44,7 @@ import {
   endpointCredentialValue,
 } from "./providerProcessEnvironment.ts";
 
-export const CLAUDE_FIRST_PARTY_ENDPOINT = "https://api.anthropic.com";
+export { CLAUDE_FIRST_PARTY_ENDPOINT };
 
 export const ClaudeBypassSettings = Schema.StructWithRest(
   Schema.Struct({
@@ -248,32 +252,6 @@ export function isClaudeEnvTruthy(value: unknown): boolean {
   return (
     typeof value === "string" && ["1", "true", "yes", "on"].includes(value.trim().toLowerCase())
   );
-}
-
-/**
- * Full normalized effective endpoint (`scheme://host[:port][/path]`) without credentials,
- * query string, or fragment. Unset/empty resolves to Anthropic's default endpoint; invalid
- * URLs, non-http(s) schemes, or URLs with userinfo/query/fragment return `null`.
- */
-function normalizeClaudeApiEndpoint(baseUrl: unknown): string | null {
-  if (baseUrl === undefined) return CLAUDE_FIRST_PARTY_ENDPOINT;
-  if (typeof baseUrl !== "string") return null;
-  const trimmed = baseUrl.trim();
-  if (trimmed.length === 0) return CLAUDE_FIRST_PARTY_ENDPOINT;
-  const url = URL.parse(trimmed);
-  if (
-    url === null ||
-    (url.protocol !== "http:" && url.protocol !== "https:") ||
-    url.hostname.length === 0 ||
-    url.username.length > 0 ||
-    url.password.length > 0 ||
-    url.search.length > 0 ||
-    url.hash.length > 0
-  ) {
-    return null;
-  }
-  const pathname = url.pathname.replace(/\/+$/, "");
-  return `${url.protocol}//${url.host}${pathname}`;
 }
 
 function buildClaudeContextPolicyRoute(input: {
@@ -509,11 +487,7 @@ export const findClaudeCustomEndpointPinBlocker = Effect.fn("findClaudeCustomEnd
     readonly launchSettings?: ClaudeSdkSettings | undefined;
     readonly providerFlagSettings?: ClaudeRouteFlagSettings | undefined;
     readonly managedEnv: Readonly<Record<string, unknown>> | undefined;
-  }): Effect.fn.Return<
-    string | undefined,
-    never,
-    FileSystem.FileSystem | Path.Path | HostProcess.HomeDirectory | HostProcess.Platform
-  > {
+  }) {
     const parsedFlags = parseCliArgs(input.config.launchArgs, claudeLaunchArgParseOptions).flags;
     for (const flag of CLAUDE_IRRECONCILABLE_PIN_LAUNCH_FLAGS) {
       if (flag in parsedFlags) return `--${flag}`;

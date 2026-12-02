@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 import * as NodeUtil from "node:util";
 import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { normalizeClaudeApiEndpoint } from "../src/provider/claudeEndpointNormalization.ts";
 
 const reserveTokens = 33_000;
 const defaultPromptTurns = 2;
@@ -29,25 +30,6 @@ const acknowledgement = "Reply with exactly OK.";
 // @effect-diagnostics-next-line extendsNativeError:off -- This diagnostic stays in the standalone CLI's Promise boundary.
 class QualificationError extends Error {}
 
-function normalizeClaudeApiEndpoint(baseUrl: string): string | null {
-  const trimmed = baseUrl.trim();
-  if (trimmed.length === 0) return null;
-  const url = URL.parse(trimmed);
-  if (
-    url === null ||
-    (url.protocol !== "http:" && url.protocol !== "https:") ||
-    url.hostname.length === 0 ||
-    url.username.length > 0 ||
-    url.password.length > 0 ||
-    url.search.length > 0 ||
-    url.hash.length > 0
-  ) {
-    return null;
-  }
-  const pathname = url.pathname.replace(/\/+$/, "");
-  return `${url.protocol}//${url.host}${pathname}`;
-}
-
 function resolveCustomEndpoint(
   env: NodeJS.ProcessEnv,
 ): { readonly normalizedEndpoint: string; readonly apiKeyHelper: string } | undefined {
@@ -59,11 +41,13 @@ function resolveCustomEndpoint(
       "Set both T3_CLAUDE_QUALIFICATION_BASE_URL and T3_CLAUDE_QUALIFICATION_API_KEY_HELPER together, or leave both unset.",
     );
   }
-  const normalizedEndpoint = normalizeClaudeApiEndpoint(rawBaseUrl);
+  const trimmedBaseUrl = rawBaseUrl.trim();
+  const normalizedEndpoint =
+    trimmedBaseUrl.length === 0 ? null : normalizeClaudeApiEndpoint(trimmedBaseUrl);
   const apiKeyHelper = rawApiKeyHelper.trim();
   if (normalizedEndpoint === null || apiKeyHelper.length === 0) {
     throw new QualificationError(
-      "T3_CLAUDE_QUALIFICATION_BASE_URL must be a valid http(s) URL without credentials, query, or fragment, and T3_CLAUDE_QUALIFICATION_API_KEY_HELPER must be non-empty.",
+      "T3_CLAUDE_QUALIFICATION_BASE_URL must be a valid request-equivalent http(s) URL without credentials, query, fragment, or extra trailing slashes, and T3_CLAUDE_QUALIFICATION_API_KEY_HELPER must be non-empty.",
     );
   }
   return { normalizedEndpoint, apiKeyHelper };
