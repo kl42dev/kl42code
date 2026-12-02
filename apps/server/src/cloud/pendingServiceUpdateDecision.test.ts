@@ -142,6 +142,27 @@ it.each([
     { phase: "operator-abandon", snapshot: "different-image", fallback: "blocked" },
     { action: "park", reason: "fallback-preflight-blocked" },
   ],
+  [
+    "operator abandon offers an assertion only after the previous runtime rejects the live database",
+    {
+      phase: "operator-abandon",
+      snapshot: "unproved",
+      fallback: "blocked",
+      unprovedSnapshotReady: true,
+    },
+    { action: "park", reason: "snapshot-unproved", acceptUnprovedSnapshot: true },
+  ],
+  [
+    "operator abandon restores an unproved snapshot with the explicit assertion",
+    {
+      phase: "operator-abandon",
+      snapshot: "unproved",
+      fallback: "blocked",
+      unprovedSnapshotReady: true,
+      acceptUnprovedSnapshot: true,
+    },
+    { action: "restore", reason: "update-abandoned" },
+  ],
 ] satisfies ReadonlyArray<
   readonly [string, Partial<PendingUpdateFacts>, ReturnType<typeof decidePendingServiceUpdate>]
 >)("decides %s", (_label, facts, expected) => {

@@ -866,6 +866,7 @@ export interface BootServiceStatus {
   readonly problems?: ReadonlyArray<BootServiceProblem>;
   readonly maintenanceReason?: string;
   readonly pendingUpdateBaseDir?: string;
+  readonly acceptUnprovedSnapshot?: true;
   readonly unitPath: string;
   readonly logPath: string;
 }
@@ -2185,15 +2186,31 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           "Could not read the service update fence. Check the home and its permissions.",
         ),
     }).pipe(Effect.result);
+    const fenceRecord = fence._tag === "Success" ? fence.success : undefined;
+    const pending = yield* Effect.promise(() =>
+      readPendingServiceUpdateState(
+        fenceRecord?.launcherBaseDir ?? input.baseDir,
+        fenceRecord?.updateId,
+      ),
+    );
+    const acceptUnprovedSnapshot =
+      fenceRecord !== undefined &&
+      pending?.kind !== "unreadable_state" &&
+      pending?.acceptUnprovedSnapshot === true;
     const maintenanceReason =
-      parkReason ?? (fence._tag === "Failure" ? "update-fence-unreadable" : undefined);
-    const pending = yield* Effect.promise(() => readPendingServiceUpdateState(input.baseDir));
+      parkReason ??
+      (fence._tag === "Failure"
+        ? "update-fence-unreadable"
+        : acceptUnprovedSnapshot
+          ? "snapshot-unproved"
+          : undefined);
     const pendingUpdateBaseDir =
-      (fence._tag === "Success" ? fence.success?.launcherBaseDir : undefined) ??
+      fenceRecord?.launcherBaseDir ??
       (pending !== undefined && pending.kind !== "unreadable_state" ? input.baseDir : undefined);
     const maintenance = {
       ...(maintenanceReason === undefined ? {} : { maintenanceReason }),
       ...(pendingUpdateBaseDir === undefined ? {} : { pendingUpdateBaseDir }),
+      ...(acceptUnprovedSnapshot ? { acceptUnprovedSnapshot: true as const } : {}),
     };
     if (manager === undefined) {
       return {

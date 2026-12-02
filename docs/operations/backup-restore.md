@@ -168,8 +168,8 @@ Before copying or replacing SQLite during a service trial, the launcher checks
 the live layout and both journals and checks the exact candidate and fallback
 builds against the database each would use. An admitted archive restore changes
 the physical database image identity, even when it preserves the environment
-identity. A leftover trial snapshot from before the restore cannot replace the
-restored image.
+identity. The launcher refuses a trial snapshot from a different image,
+including when you pass `--accept-unproved-snapshot`.
 
 While a service update is pending, the launcher reserves the physical state
 directory, including for restores addressed through another T3 home. Run

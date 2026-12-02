@@ -127,15 +127,17 @@ export function samePendingServiceUpdate(value: unknown, pending: PendingService
   );
 }
 
+interface SnapshotFiles {
+  readonly directory: string;
+  readonly files: ReadonlyArray<DatabaseFileSuffix>;
+  readonly rollbackIdentity: string | undefined;
+  readonly interrupted: boolean;
+}
+
 type Snapshot =
-  | { readonly status: "absent" | "unproved" | "different-image" }
-  | {
-      readonly status: "matches";
-      readonly directory: string;
-      readonly files: ReadonlyArray<DatabaseFileSuffix>;
-      readonly rollbackIdentity: string | undefined;
-      readonly interrupted: boolean;
-    };
+  | { readonly status: "absent" | "different-image" }
+  | { readonly status: "unproved"; readonly legacy?: SnapshotFiles }
+  | ({ readonly status: "matches" } & SnapshotFiles);
 
 const SNAPSHOT_METADATA = "database-image.json";
 
@@ -164,22 +166,19 @@ export function inspectServiceSnapshot(
     if (contents === undefined) {
       const marker = readSmallServiceFile(restoreMarkerPath(baseDir, pending.id), 64)?.trim();
       const rollbackIdentity = isDatabaseImageIdentity(marker) ? marker : undefined;
-      if (marker !== undefined && marker !== "" && rollbackIdentity === undefined) {
-        return { status: "unproved" };
-      }
       if (target.imageIdentity !== undefined && target.imageIdentity !== rollbackIdentity) {
         return { status: "different-image" };
+      }
+      if (marker !== undefined && marker !== "" && rollbackIdentity === undefined) {
+        return { status: "unproved" };
       }
       const files = DATABASE_FILE_SUFFIXES.filter(
         (suffix) => inspectRegularServiceFile(databaseBackupFile(directory, suffix)) !== undefined,
       );
       if (!files.includes("")) return { status: "unproved" };
       return {
-        status: "matches",
-        directory,
-        files,
-        rollbackIdentity,
-        interrupted: marker !== undefined,
+        status: "unproved",
+        legacy: { directory, files, rollbackIdentity, interrupted: marker !== undefined },
       };
     }
     const parsed = parseUnambiguousJson(contents);
@@ -313,7 +312,7 @@ export async function restoreServiceSnapshot(input: {
   readonly baseDir: string;
   readonly pending: PendingServiceUpdate;
   readonly target: ServiceDatabaseTarget;
-  readonly snapshot: Extract<Snapshot, { readonly status: "matches" }>;
+  readonly snapshot: SnapshotFiles;
   readonly signal: AbortSignal;
   readonly copy: CopyDatabase;
   readonly assertAdmitted: (imageIdentity?: string) => void;

@@ -174,10 +174,13 @@ the database through a different path.
 To give up a pending update, stop its launcher and run
 `t3 service abandon-update --base-dir <path>`. For a managed service, stop it
 from the service manager. For a launcher you started in a terminal, press
-Ctrl+C. Abandoning selects the previous runtime, uses its snapshot when the
-launcher can prove it belongs to the database, and keeps any snapshot for
-recovery. If the previous runtime cannot open the recovery database, the
-command leaves the update pending and reports why.
+Ctrl+C. Abandoning keeps the snapshot for recovery. With a proved snapshot, it
+restores that snapshot and selects the previous runtime. When a snapshot lacks
+image metadata, the previous runtime uses the live database if it can read it.
+If it can read only the snapshot, check that the snapshot belongs to this
+database, then run `t3 service abandon-update --base-dir <path> --accept-unproved-snapshot`
+to replace the live database. A snapshot from a different database image, a
+missing snapshot, or an irregular snapshot cannot be accepted with this flag.
 
 If it stops when your SSH session closes, check for `linger-disabled`. An
 administrator can enable lingering with:

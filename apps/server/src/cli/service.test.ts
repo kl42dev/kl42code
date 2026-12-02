@@ -82,6 +82,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
         yield* run(["abandon-update", "--base-dir", fixture.baseDir]).pipe(
           Effect.provide(fixture.hostLayer),
         );
+        const noPending = yield* run([
+          "abandon-update",
+          "--base-dir",
+          fixture.baseDir,
+          "--accept-unproved-snapshot",
+        ]).pipe(Effect.provide(fixture.hostLayer), Effect.flip);
+        expect(noPending.message).toContain("no pending service update");
       }),
   );
   it.effect.each(

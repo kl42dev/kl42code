@@ -678,16 +678,11 @@ export async function readServiceState(filePath: string): Promise<ServiceState> 
 
 type PendingServiceUpdateState =
   | {
-      readonly kind: "update_pending";
+      readonly kind: "update_pending" | "rollback_pending";
       readonly updateId: string;
       readonly fromVersion: string;
       readonly targetVersion: string;
-    }
-  | {
-      readonly kind: "rollback_pending";
-      readonly updateId: string;
-      readonly fromVersion: string;
-      readonly targetVersion: string;
+      readonly acceptUnprovedSnapshot?: true;
     }
   | {
       readonly kind: "unreadable_state";
@@ -738,6 +733,9 @@ export async function readPendingServiceUpdateState(
     updateId: pending.id,
     fromVersion: pending.fromVersion,
     targetVersion: pending.targetVersion,
+    ...(readParkMarker(baseDir)?.snapshotUpdateId === pending.id
+      ? { acceptUnprovedSnapshot: true }
+      : {}),
   };
 }
 
@@ -1062,7 +1060,7 @@ type OnlineSnapshot = {
   readonly copy: Awaited<ReturnType<typeof startOnlineDatabaseBackup>>;
 };
 type PendingExecution =
-  | { readonly action: "park"; readonly reason: string }
+  | Extract<PendingUpdateDecision, { readonly action: "park" }>
   | { readonly action: "handoff"; readonly online: OnlineSnapshot }
   | { readonly action: "fallback"; readonly update: ReturnType<typeof terminalUpdate> }
   | { readonly action: "accepted" | "trial" | "committed" };
@@ -1070,6 +1068,7 @@ type PendingExecutionOptions = {
   readonly phase: PendingUpdateFacts["phase"];
   readonly online?: OnlineSnapshot | undefined;
   readonly expiresAt?: number;
+  readonly acceptUnprovedSnapshot?: boolean;
   readonly failure?:
     | { readonly status: "rolled-back" | "failed"; readonly reason: string }
     | undefined;
@@ -1105,14 +1104,21 @@ const stopMarkerPath = (baseDir: string) =>
 const maintenanceParkPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", ".service-maintenance-parked");
 
+function readParkMarker(baseDir: string) {
+  try {
+    const marker = readSmallServiceFile(maintenanceParkPath(baseDir), 256)?.trim();
+    if (marker === undefined) return undefined;
+    const snapshotUpdateId = /^snapshot-unproved ([a-zA-Z0-9_-]{1,128})$/.exec(marker)?.[1];
+    if (snapshotUpdateId !== undefined) return { reason: "snapshot-unproved", snapshotUpdateId };
+    return { reason: /^[a-z0-9_-]+$/.test(marker) ? marker : "maintenance-parked" };
+  } catch {
+    return { reason: "maintenance-parked" };
+  }
+}
+
 export async function readServiceLauncherParkReason(baseDir: string): Promise<string | undefined> {
   if (!(await serviceLauncherIsRunning(serviceLauncherLockPath(baseDir)))) return undefined;
-  try {
-    const marker = readSmallServiceFile(maintenanceParkPath(baseDir), 128)?.trim();
-    return marker === undefined || /^[a-z0-9_-]+$/.test(marker) ? marker : "maintenance-parked";
-  } catch {
-    return "maintenance-parked";
-  }
+  return readParkMarker(baseDir)?.reason;
 }
 
 const restartPendingPath = (baseDir: string) =>
@@ -1452,12 +1458,13 @@ export class Launcher {
   }
 
   async #withPendingDecision<A>(
-    phase: PendingUpdateFacts["phase"],
+    options: PendingExecutionOptions,
     pending: PendingServiceUpdate,
     perform: (decision: PendingUpdateDecision, proof?: CheckedPendingUpdate) => Promise<A>,
     child?: ManagedChild,
     signal = this.#stopSignal.signal,
   ): Promise<A> {
+    const { phase, acceptUnprovedSnapshot } = options;
     const stopped = () =>
       this.#stopRequested ||
       (child !== undefined &&
@@ -1467,6 +1474,7 @@ export class Launcher {
           child.process.signalCode !== null));
     const facts: PendingUpdateFacts = {
       phase,
+      ...(acceptUnprovedSnapshot === undefined ? {} : { acceptUnprovedSnapshot }),
       stopped: stopped(),
       selectionMatches: false,
       admission: { ok: false, reason: "database-target-unproved" },
@@ -1585,6 +1593,7 @@ export class Launcher {
         const checked = { ...admitted, snapshot: snapshot.status, interrupted };
         let fallback: RuntimeProof = { status: "blocked" };
         let candidate: RuntimeProof = { status: "blocked" };
+        let unprovedFallback: RuntimeProof | undefined;
         if (phase === "accept") {
           fallback = {
             status: "ready",
@@ -1599,6 +1608,7 @@ export class Launcher {
           !stopped() &&
           (snapshot.status === "absent" ||
             snapshot.status === "matches" ||
+            (snapshot.status === "unproved" && snapshot.legacy !== undefined) ||
             phase === "operator-abandon") &&
           (target.database === "regular" || interrupted)
         ) {
@@ -1615,7 +1625,21 @@ export class Launcher {
             pending.id,
           );
           if (
+            snapshot.status === "unproved" &&
+            snapshot.legacy !== undefined &&
+            fallback.status === "blocked" &&
+            !stopped()
+          ) {
+            unprovedFallback = await this.#probeRuntime(
+              pending.fromVersion,
+              databaseBackupFile(snapshot.legacy.directory),
+              directory,
+              pending.id,
+            );
+          }
+          if (
             fallback.status === "ready" &&
+            snapshot.status !== "unproved" &&
             phase !== "rollback" &&
             phase !== "operator-abandon" &&
             !interrupted &&
@@ -1682,13 +1706,22 @@ export class Launcher {
           stopped: stopped(),
           fallback: fallback.status,
           candidate: candidate.status,
+          unprovedSnapshotReady:
+            unprovedFallback !== undefined &&
+            (await this.#recheckRuntime(unprovedFallback)) === "ready",
         } satisfies PendingUpdateFacts;
-        return await perform(decidePendingServiceUpdate(finalFacts), {
+        const decision = decidePendingServiceUpdate(finalFacts);
+        return await perform(decision, {
           facts: finalFacts,
           target,
           snapshot,
           candidate,
-          fallback,
+          fallback:
+            decision.action === "restore" &&
+            snapshot.status === "unproved" &&
+            unprovedFallback !== undefined
+              ? unprovedFallback
+              : fallback,
           assertAdmitted,
           publishFence,
           clearUnselectedFence,
@@ -1718,8 +1751,16 @@ export class Launcher {
     if (started && update !== undefined) await this.#repointServiceUnit(this.#state.activeVersion);
   }
 
-  static async abandonStoppedUpdate(baseDir: string): Promise<"abandoned" | "none"> {
+  static async abandonStoppedUpdate(
+    baseDir: string,
+    options: { readonly acceptUnprovedSnapshot?: boolean } = {},
+  ): Promise<"abandoned" | "none"> {
     const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
+    const acceptUnprovedSnapshot = options.acceptUnprovedSnapshot ?? false;
+    const noPending = () => {
+      if (acceptUnprovedSnapshot) throw new Error("This T3 home has no pending service update.");
+      return "none" as const;
+    };
     const explainUnavailableSelection = (cause?: unknown) => {
       const directory = serviceDatabaseDirectories(NodePath.join(baseDir, "userdata")).find(
         readServiceUpdateFence,
@@ -1740,7 +1781,7 @@ export class Launcher {
     }
     if (selection === undefined) {
       explainUnavailableSelection();
-      return "none";
+      return noPending();
     }
 
     const lockPath = serviceLauncherLockPath(baseDir);
@@ -1762,6 +1803,7 @@ export class Launcher {
       const launcher = new Launcher(baseDir, state);
       const pending = state.update;
       if (pending?.status !== "pending") {
+        if (acceptUnprovedSnapshot) return noPending();
         const release = await acquireServiceSelectionLock(statePath);
         try {
           if (!sameServiceSelection(await readServiceState(statePath), state)) {
@@ -1773,12 +1815,21 @@ export class Launcher {
         }
         return "none";
       }
-      const outcome = await launcher.#runPendingDecision(pending, { phase: "operator-abandon" });
+      const outcome = await launcher.#runPendingDecision(pending, {
+        phase: "operator-abandon",
+        acceptUnprovedSnapshot,
+      });
       if (outcome?.action !== "fallback") {
         const reason = outcome?.action === "park" ? outcome.reason : "database-admission-changed";
-        throw new Error(
-          `The update could not be abandoned (${reason}). Resolve the reported condition, then retry.`,
-        );
+        const recovery =
+          outcome?.action === "park" && outcome.acceptUnprovedSnapshot
+            ? "The previous runtime can read the snapshot, but it cannot read the live database. If you have checked that the snapshot belongs to this database, retry with --accept-unproved-snapshot to replace it."
+            : reason === "live-database-compatible"
+              ? "The previous runtime can read the live database. Run abandon-update without the flag to keep it."
+              : reason === "snapshot-not-eligible"
+                ? "This requires a regular snapshot without image metadata that the previous runtime can read."
+                : "Resolve the reported condition, then retry.";
+        throw new Error(`The update could not be abandoned (${reason}). ${recovery}`);
       }
       return "abandoned";
     } finally {
@@ -1793,7 +1844,7 @@ export class Launcher {
   ): Promise<PendingExecution | undefined> {
     try {
       return await this.#withPendingDecision(
-        options.phase,
+        options,
         pending,
         (decision, proof) => this.#executePendingDecision(pending, options, decision, proof),
         child,
@@ -1847,7 +1898,7 @@ export class Launcher {
     restoredImage?: string,
   ): Promise<PendingExecution | undefined> {
     if (decision.action === "stop") return;
-    if (decision.action === "park") return { action: "park", reason: decision.reason };
+    if (decision.action === "park") return decision;
     if (proof === undefined) throw new PendingUpdateBlocked("database-target-unproved");
     const { phase } = options;
     switch (decision.action) {
@@ -1953,15 +2004,20 @@ export class Launcher {
         return { action: "park", reason: decision.reason };
       }
       case "restore": {
-        if (proof.snapshot.status !== "matches")
-          throw new PendingUpdateBlocked("snapshot-unproved");
+        const snapshot =
+          proof.snapshot.status === "matches"
+            ? proof.snapshot
+            : proof.snapshot.status === "unproved" && options.acceptUnprovedSnapshot
+              ? proof.snapshot.legacy
+              : undefined;
+        if (snapshot === undefined) throw new PendingUpdateBlocked("snapshot-unproved");
         let imageIdentity: string;
         try {
           imageIdentity = await restoreServiceSnapshot({
             baseDir: this.#baseDir,
             pending,
             target: proof.target,
-            snapshot: proof.snapshot,
+            snapshot,
             signal: this.#stopSignal.signal,
             copy: copyDatabaseFile,
             assertAdmitted: proof.assertAdmitted,
@@ -2040,7 +2096,10 @@ export class Launcher {
         const retry = () => this.#drivePendingUpdate(pending, phase, failure);
         if (!(await this.#deferForDiskSpace(retry))) await retry();
       } else {
-        await this.#parkForMaintenance(outcome.reason);
+        await this.#parkForMaintenance(
+          outcome.reason,
+          outcome.acceptUnprovedSnapshot ? pending.id : undefined,
+        );
       }
     } else if (outcome.action === "trial") {
       try {
@@ -2563,8 +2622,9 @@ export class Launcher {
     else await this.#startChild(this.#state.activeVersion, update);
   }
 
-  async #recordParkReason(reason: string): Promise<void> {
-    await replaceFileDurably(maintenanceParkPath(this.#baseDir), `${reason}\n`).catch(
+  async #recordParkReason(reason: string, snapshotUpdateId?: string): Promise<void> {
+    const marker = snapshotUpdateId === undefined ? reason : `${reason} ${snapshotUpdateId}`;
+    await replaceFileDurably(maintenanceParkPath(this.#baseDir), `${marker}\n`).catch(
       () => undefined,
     );
   }
@@ -2573,9 +2633,9 @@ export class Launcher {
     await NodeFSP.rm(maintenanceParkPath(this.#baseDir), { force: true }).catch(() => undefined);
   }
 
-  async #parkForMaintenance(reason: string): Promise<void> {
+  async #parkForMaintenance(reason: string, snapshotUpdateId?: string): Promise<void> {
     if (this.#stopRequested) return;
-    await this.#recordParkReason(reason);
+    await this.#recordParkReason(reason, snapshotUpdateId);
     if (this.#stopRequested) return;
     this.#clearTimer();
     this.#releaseServing();

@@ -18,13 +18,16 @@ export interface PendingUpdateFacts {
   readonly interrupted: boolean;
   readonly candidate: RuntimeProof;
   readonly fallback: RuntimeProof;
+  readonly unprovedSnapshotReady?: boolean;
+  readonly acceptUnprovedSnapshot?: boolean;
   readonly operationFailure?: string;
 }
 
 export type PendingUpdateDecision =
   | { readonly action: "stop" | "accept" | "capture" | "resume" | "commit" }
+  | { readonly action: "park"; readonly reason: string; readonly acceptUnprovedSnapshot?: true }
   | {
-      readonly action: "park" | "abandon" | "restore" | "select-fallback";
+      readonly action: "abandon" | "restore" | "select-fallback";
       readonly reason: string;
     };
 
@@ -46,10 +49,35 @@ export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUp
       ? { action: "select-fallback", reason: "restored-snapshot" }
       : { action: "park", reason: "fallback-preflight-blocked" };
   }
+  const unprovedSnapshotCanBeAccepted =
+    facts.snapshot === "unproved" &&
+    facts.fallback !== "ready" &&
+    facts.unprovedSnapshotReady === true;
+  const snapshotUnproved = {
+    action: "park",
+    reason: "snapshot-unproved",
+    ...(unprovedSnapshotCanBeAccepted ? { acceptUnprovedSnapshot: true as const } : {}),
+  } as const;
   if (facts.phase === "operator-abandon") {
     if (facts.database === "unsafe" || (facts.database === "missing" && !facts.interrupted)) {
       return { action: "park", reason: "database-target-unproved" };
     }
+    if (facts.acceptUnprovedSnapshot) {
+      if (facts.snapshot === "different-image") {
+        return { action: "park", reason: "database-image-changed" };
+      }
+      if (facts.snapshot !== "unproved" || !unprovedSnapshotCanBeAccepted) {
+        return {
+          action: "park",
+          reason:
+            facts.fallback === "ready" && facts.snapshot === "unproved"
+              ? "live-database-compatible"
+              : "snapshot-not-eligible",
+        };
+      }
+      return { action: "restore", reason: "update-abandoned" };
+    }
+    if (unprovedSnapshotCanBeAccepted) return snapshotUnproved;
     if (facts.fallback !== "ready") return { action: "park", reason: "fallback-preflight-blocked" };
     return {
       action: facts.snapshot === "matches" ? "restore" : "select-fallback",
@@ -66,7 +94,7 @@ export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUp
     return { action: "park", reason: "database-target-unproved" };
   }
   if (facts.snapshot === "unproved" || (facts.interrupted && facts.snapshot !== "matches")) {
-    return { action: "park", reason: "snapshot-unproved" };
+    return snapshotUnproved;
   }
   if (facts.phase === "commit") {
     return facts.snapshot === "matches" && !facts.interrupted

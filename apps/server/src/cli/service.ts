@@ -255,7 +255,9 @@ function formatServiceMaintenance(
       case "layout_recovery":
         return "Read the log and finish the maintenance it names.";
       case "snapshot-unproved":
-        return "Inspect the update snapshot or use the abandon command below.";
+        return status.acceptUnprovedSnapshot
+          ? "The previous runtime could read the snapshot but refused the live database."
+          : "Inspect the update snapshot or use the abandon command below.";
       default:
         return "Resolve the condition in the log.";
     }
@@ -276,7 +278,11 @@ function formatServiceMaintenance(
         : [`  Next: ${recovery} Then run \`${next}\`.`]),
     ...(commands.abandon === undefined
       ? []
-      : [`  To give up the update, stop its launcher and run \`${commands.abandon}\`.`]),
+      : status.acceptUnprovedSnapshot
+        ? [
+            `  To replace the live database, verify the snapshot belongs to it, stop the launcher, and run \`${commands.abandon} --accept-unproved-snapshot\`.`,
+          ]
+        : [`  To give up the update, stop its launcher and run \`${commands.abandon}\`.`]),
   ];
 }
 
@@ -395,7 +401,15 @@ const serviceRestartCommand = Command.make("restart", projectLocationFlags).pipe
   ),
 );
 
-const serviceAbandonUpdateCommand = Command.make("abandon-update", projectLocationFlags).pipe(
+const serviceAbandonUpdateCommand = Command.make("abandon-update", {
+  ...projectLocationFlags,
+  acceptUnprovedSnapshot: Flag.Boolean("accept-unproved-snapshot").pipe(
+    Flag.withDescription(
+      "Replace an unreadable live database with a snapshot you have verified belongs to it.",
+    ),
+    Flag.withDefault(false),
+  ),
+}).pipe(
   Command.withDescription("Give up a pending update while its launcher is stopped."),
   Command.withHandler(
     Effect.fn("cli.service.abandon_update")(function* (flags) {
@@ -406,7 +420,10 @@ const serviceAbandonUpdateCommand = Command.make("abandon-update", projectLocati
       }
       const config = yield* resolveCliLocationConfig(flags, yield* GlobalFlag.LogLevel);
       const result = yield* Effect.tryPromise({
-        try: () => Launcher.abandonStoppedUpdate(config.baseDir),
+        try: () =>
+          Launcher.abandonStoppedUpdate(config.baseDir, {
+            acceptUnprovedSnapshot: flags.acceptUnprovedSnapshot,
+          }),
         catch: (cause) => userError(cause instanceof Error ? cause.message : String(cause)),
       });
       yield* Console.log(
