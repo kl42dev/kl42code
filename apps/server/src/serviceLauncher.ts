@@ -7,6 +7,8 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
+import { acquireLayoutLock, SecretStoreLockError } from "./auth/SecretStoreLock.ts";
+import { classifySecretStoreLayout } from "./auth/secretStoreLayout.ts";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 
@@ -59,9 +61,12 @@ const DISK_SPACE_RETRY_MS = 30_000;
 // A replacement started by a handoff waits up to two minutes for the stopping launcher.
 const LOCK_RETRY_MS = 500;
 const LOCK_ATTEMPTS = 240;
-// Match contracts' SERVER_EXIT_CODE_STATE_DIR_OWNED without depending on Effect.
+// Match contracts' SERVER_EXIT_CODE_STATE_DIR_OWNED and SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE without depending on Effect.
 const STATE_DIR_OWNED_EXIT_CODE = 78;
+const SECRET_STORE_MAINTENANCE_EXIT_CODE = 79;
 const STATE_DIR_OWNER_POLL_MS = 30_000;
+const MAINTENANCE_PARK_KEEPALIVE_MS = 60 * 60_000;
+const DATABASE_REPLACEMENT_LAYOUT_BUSY_TIMEOUT_MS = 250;
 
 type TerminalStatus = "committed" | "rolled-back" | "failed";
 type ChildRole = "active" | "trial";
@@ -651,31 +656,39 @@ async function restoreTarget(path: string): Promise<string> {
 async function restoreDatabaseBackup(
   baseDir: string,
   pending: PendingServiceUpdate,
-): Promise<void> {
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
   const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (!(await pathExists(backupDir))) return;
+  if (!(await pathExists(backupDir))) return { ok: true };
 
-  await markDatabaseRestorePending(backupDir);
-  const directories = new Set([NodePath.dirname(pending.dbPath)]);
-  // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
-  const mainTarget = await restoreTarget(pending.dbPath);
-  for (const suffix of DB_FILE_SUFFIXES) {
-    const livePath = suffix === "" ? pending.dbPath : `${mainTarget}${suffix}`;
-    if (livePath !== `${pending.dbPath}${suffix}`) {
-      await NodeFSP.rm(`${pending.dbPath}${suffix}`, { force: true });
+  const admission = await acquireDatabaseReplacementAdmission(baseDir);
+  if (!admission.ok) return admission;
+
+  try {
+    await markDatabaseRestorePending(backupDir);
+    const directories = new Set([NodePath.dirname(pending.dbPath)]);
+    // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
+    const mainTarget = await restoreTarget(pending.dbPath);
+    for (const suffix of DB_FILE_SUFFIXES) {
+      const livePath = suffix === "" ? pending.dbPath : `${mainTarget}${suffix}`;
+      if (livePath !== `${pending.dbPath}${suffix}`) {
+        await NodeFSP.rm(`${pending.dbPath}${suffix}`, { force: true });
+      }
+      const source = databaseBackupFile(backupDir, suffix);
+      if (await pathExists(source)) {
+        // Restore into the symlink target; cloning would replace the link.
+        const target = await restoreTarget(livePath);
+        await copyDatabaseFile(source, target);
+        await syncFile(target);
+        directories.add(NodePath.dirname(target));
+      } else {
+        await NodeFSP.rm(livePath, { force: true });
+      }
     }
-    const source = databaseBackupFile(backupDir, suffix);
-    if (await pathExists(source)) {
-      // Restore into the symlink target; cloning would replace the link.
-      const target = await restoreTarget(livePath);
-      await copyDatabaseFile(source, target);
-      await syncFile(target);
-      directories.add(NodePath.dirname(target));
-    } else {
-      await NodeFSP.rm(livePath, { force: true });
-    }
+    for (const directory of directories) await syncDirectory(directory);
+    return { ok: true };
+  } finally {
+    admission.release();
   }
-  for (const directory of directories) await syncDirectory(directory);
 }
 
 async function discardDatabaseBackup(baseDir: string, updateId: string): Promise<void> {
@@ -864,16 +877,7 @@ export async function waitForServiceLauncherExit(
   }
 }
 
-// Mirror acquireServerOwnership: the lock, then a live pre-lock server-runtime.json owner;
-// leave other failures for server startup to report.
-export async function stateDirOwned(baseDir: string): Promise<boolean> {
-  const stateDir = NodePath.join(baseDir, "userdata");
-  const lock = await tryAcquireSqliteLock(NodePath.join(stateDir, "server-owner.sqlite")).catch(
-    () => null,
-  );
-  if (lock === null) return false;
-  if (lock === undefined) return true;
-  lock.close();
+async function hasLiveLegacyRuntimeOwner(stateDir: string): Promise<boolean> {
   let record: unknown;
   try {
     record = JSON.parse(
@@ -906,6 +910,127 @@ export async function stateDirOwned(baseDir: string): Promise<boolean> {
     ),
   );
   return legacyOwnerStartedBeforeRecord(output, recordedAt, platform);
+}
+
+// Mirror acquireServerOwnership: the lock, then a live pre-lock server-runtime.json owner;
+// leave other failures for server startup to report.
+export async function stateDirOwned(baseDir: string): Promise<boolean> {
+  const rawStateDir = NodePath.join(baseDir, "userdata");
+  const stateDir = await NodeFSP.realpath(rawStateDir).catch(() => rawStateDir);
+  const lock = await tryAcquireSqliteLock(NodePath.join(stateDir, "server-owner.sqlite")).catch(
+    () => null,
+  );
+  if (lock === null) return false;
+  if (lock === undefined) return true;
+  lock.close();
+  return hasLiveLegacyRuntimeOwner(stateDir);
+}
+
+// Prove home ownership first, then exclusive secret-store layout, before replacing any database file.
+async function acquireDatabaseReplacementAdmission(
+  baseDir: string,
+): Promise<
+  | { readonly ok: true; readonly release: () => void }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const rawStateDir = NodePath.join(baseDir, "userdata");
+  let canonicalStateDir: string;
+  try {
+    canonicalStateDir = await NodeFSP.realpath(rawStateDir);
+    const stat = await NodeFSP.stat(canonicalStateDir);
+    if (!stat.isDirectory()) {
+      return { ok: false, reason: `T3 state directory ${rawStateDir} is not a directory.` };
+    }
+  } catch (cause) {
+    return {
+      ok: false,
+      reason: `Could not resolve T3 state directory ${rawStateDir}: ${cause instanceof Error ? cause.message : String(cause)}`,
+    };
+  }
+
+  let ownerLock: { readonly close: () => void } | undefined;
+  try {
+    ownerLock = await tryAcquireSqliteLock(
+      NodePath.join(canonicalStateDir, "server-owner.sqlite"),
+      0,
+    );
+  } catch (cause) {
+    return {
+      ok: false,
+      reason: `Could not acquire home owner lock: ${cause instanceof Error ? cause.message : String(cause)}`,
+    };
+  }
+  if (ownerLock === undefined) {
+    return { ok: false, reason: "Another T3 Code server owns this T3 home." };
+  }
+
+  let layoutLease: { readonly stateDir: string; readonly release: () => void } | undefined;
+  try {
+    if (await hasLiveLegacyRuntimeOwner(canonicalStateDir)) {
+      ownerLock.close();
+      return { ok: false, reason: "Another T3 Code server owns this T3 home." };
+    }
+
+    try {
+      layoutLease = acquireLayoutLock(canonicalStateDir, {
+        mode: "exclusive",
+        busyTimeoutMs: DATABASE_REPLACEMENT_LAYOUT_BUSY_TIMEOUT_MS,
+        createIfMissing: false,
+      });
+    } catch (cause) {
+      if (cause instanceof SecretStoreLockError && cause.reason === "lock_missing") {
+        // Check for a fence before publishing a missing coordination file.
+        const initialClassification = classifySecretStoreLayout(canonicalStateDir);
+        if (initialClassification.status !== "legacy") {
+          ownerLock.close();
+          return {
+            ok: false,
+            reason: `This T3 home has layout status ${initialClassification.status} and cannot have its database replaced.`,
+          };
+        }
+        layoutLease = acquireLayoutLock(canonicalStateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: DATABASE_REPLACEMENT_LAYOUT_BUSY_TIMEOUT_MS,
+          createIfMissing: true,
+        });
+      } else {
+        throw cause;
+      }
+    }
+
+    const classification = classifySecretStoreLayout(layoutLease.stateDir);
+    if (classification.status !== "legacy") {
+      layoutLease.release();
+      ownerLock.close();
+      return {
+        ok: false,
+        reason: `This T3 home has layout status ${classification.status} and cannot have its database replaced.`,
+      };
+    }
+
+    const activeLayoutLease = layoutLease;
+    const activeOwnerLock = ownerLock;
+    return {
+      ok: true,
+      release: () => {
+        try {
+          activeLayoutLease.release();
+        } finally {
+          activeOwnerLock.close();
+        }
+      },
+    };
+  } catch (cause) {
+    try {
+      layoutLease?.release();
+    } finally {
+      ownerLock.close();
+    }
+    return {
+      ok: false,
+      reason: `Could not admit database replacement: ${cause instanceof Error ? cause.message : String(cause)}`,
+    };
+  }
 }
 
 const stopMarkerPath = (baseDir: string) =>
@@ -1478,6 +1603,12 @@ export class Launcher {
       await this.#idleWhileStateDirOwned();
       return;
     }
+    if (code === SECRET_STORE_MAINTENANCE_EXIT_CODE) {
+      this.#parkForMaintenance(
+        "The server refused to start because this T3 home is blocked by maintenance or an unsupported secret-store layout.",
+      );
+      return;
+    }
     if (child.role === "trial") {
       this.#clearTimer();
       const pending = this.#state.update;
@@ -1561,6 +1692,16 @@ export class Launcher {
     else await this.#startChild(this.#state.activeVersion, "active", update);
   }
 
+  #parkForMaintenance(reason: string): void {
+    this.#clearTimer();
+    this.#releaseServing();
+    this.#log(
+      `[service-launcher] ${reason} Parking without changing the database or update state until the service is stopped or restarted.\n`,
+    );
+    // The interval keeps Node alive while parked: signal listeners alone do not.
+    this.#timer = setInterval(() => undefined, MAINTENANCE_PARK_KEEPALIVE_MS);
+  }
+
   async #returnToPrevious(
     pending: PendingServiceUpdate,
     status: "rolled-back" | "failed",
@@ -1573,7 +1714,11 @@ export class Launcher {
     }
     if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
       return;
-    await restoreDatabaseBackup(this.#baseDir, pending);
+    const restored = await restoreDatabaseBackup(this.#baseDir, pending);
+    if (!restored.ok) {
+      this.#parkForMaintenance(restored.reason);
+      return;
+    }
     const outcome = terminalUpdate({ pending, status, reason });
     const next: ServiceState = {
       ...this.#state,
