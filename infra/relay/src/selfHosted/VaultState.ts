@@ -197,6 +197,52 @@ interface RecoveryReceipt {
   readonly revision: string;
 }
 
+type KeyState = Pick<RecoveryState, "kekGeneration" | "activeKekId">;
+
+export function matchesKeyWitness(state: KeyState, ring: VaultRing): boolean {
+  return (
+    ring.generation === state.kekGeneration &&
+    ring.activeKeyId === state.activeKekId &&
+    ring.keys.has(ring.activeKeyId)
+  );
+}
+
+export type VaultModeCommand = "enable" | "disable";
+
+export function decideVaultModeTransition({
+  command,
+  state,
+  ring,
+  receipt,
+}: {
+  readonly command: VaultModeCommand;
+  readonly state: Omit<RecoveryState, "revision">;
+  readonly ring: VaultRing | undefined;
+  readonly receipt: Pick<RecoveryReceipt, "restoreIncarnation" | "kekGeneration"> | undefined;
+}) {
+  if (state.lifecycle !== "ready") return { kind: "refuse", reason: "not_ready" } as const;
+  const enable = command === "enable";
+  if (state.authorityMode !== (enable ? "disabled" : "exception")) {
+    return { kind: "refuse", reason: "wrong_mode" } as const;
+  }
+  if (!ring || !matchesKeyWitness(state, ring)) {
+    return { kind: "refuse", reason: "ring_mismatch" } as const;
+  }
+  if (
+    receipt &&
+    (receipt.restoreIncarnation !== state.restoreIncarnation ||
+      receipt.kekGeneration !== state.kekGeneration)
+  ) {
+    return { kind: "refuse", reason: "invalid_receipt" } as const;
+  }
+  return {
+    kind: "change",
+    mode: enable ? "exception" : "disabled",
+    revokeCredentials: "sessions_and_resets",
+    audit: enable ? "authority_enable" : "authority_disable",
+  } as const;
+}
+
 export function decideRecoveryExit(input: {
   readonly state: RecoveryState;
   readonly receipt: RecoveryReceipt | undefined;
@@ -233,12 +279,7 @@ export function decideRecoveryExit(input: {
       ? ({ ok: true, lifecycle: "unprovisioned" } as const)
       : ({ ok: false, reason: "not_empty" } as const);
   }
-  if (
-    !ring ||
-    ring.generation !== state.kekGeneration ||
-    ring.activeKeyId !== state.activeKekId ||
-    !ring.keys.has(ring.activeKeyId)
-  ) {
+  if (!ring || !matchesKeyWitness(state, ring)) {
     return { ok: false, reason: "ring_mismatch" } as const;
   }
   if (

@@ -158,6 +158,80 @@ const keyId = "00000000-0000-4000-a000-000000000029";
 const historicalKeyId = "00000000-0000-4000-a000-000000000030";
 const omittedId = "00000000-0000-4000-a000-000000000031";
 const futureClosureId = "00000000-0000-4000-a000-000000000032";
+
+describe("Vault mode transition", () => {
+  const ready = {
+    lifecycle: "ready",
+    authorityMode: "disabled",
+    restoreIncarnation: previousIncarnation,
+    kekGeneration: 1n,
+    activeKekId: keyId,
+  } as const;
+  const enabled = { ...ready, authorityMode: "exception" } as const;
+  const ring = {
+    generation: 1n,
+    activeKeyId: keyId,
+    keys: new Map([[keyId, NodeCrypto.createSecretKey(Buffer.alloc(32, 1))]]),
+  };
+  const receipt = { restoreIncarnation: previousIncarnation, kekGeneration: 1n };
+  const enable = { command: "enable", state: ready, ring, receipt: undefined } as const;
+  const disable = { ...enable, command: "disable", state: enabled } as const;
+  const enabledChange = {
+    kind: "change",
+    mode: "exception",
+    revokeCredentials: "sessions_and_resets",
+    audit: "authority_enable",
+  };
+  it.each([
+    ["first enable", enable, enabledChange],
+    ["enable after reconciled exit", { ...enable, receipt }, enabledChange],
+    [
+      "disable",
+      disable,
+      {
+        kind: "change",
+        mode: "disabled",
+        revokeCredentials: "sessions_and_resets",
+        audit: "authority_disable",
+      },
+    ],
+    [
+      "recovering before wrong mode, key or receipt",
+      { ...disable, state: { ...ready, lifecycle: "recovery" }, ring: undefined },
+      { kind: "refuse", reason: "not_ready" },
+    ],
+    [
+      "unprovisioned",
+      { ...enable, state: { ...ready, lifecycle: "unprovisioned" } },
+      { kind: "refuse", reason: "not_ready" },
+    ],
+    [
+      "already enabled before missing key",
+      { ...enable, state: enabled, ring: undefined },
+      { kind: "refuse", reason: "wrong_mode" },
+    ],
+    ["already disabled", { ...disable, state: ready }, { kind: "refuse", reason: "wrong_mode" }],
+    ["missing key", { ...enable, ring: undefined }, { kind: "refuse", reason: "ring_mismatch" }],
+    [
+      "wrong key before stale receipt",
+      { ...disable, ring: { ...ring, generation: 2n }, receipt: { ...receipt, kekGeneration: 2n } },
+      { kind: "refuse", reason: "ring_mismatch" },
+    ],
+    [
+      "previous incarnation",
+      { ...enable, receipt: { ...receipt, restoreIncarnation: userId } },
+      { kind: "refuse", reason: "invalid_receipt" },
+    ],
+    [
+      "previous generation",
+      { ...disable, receipt: { ...receipt, kekGeneration: 0n } },
+      { kind: "refuse", reason: "invalid_receipt" },
+    ],
+  ] as const)("%s", (_name, input, expected) => {
+    expect(VaultState.decideVaultModeTransition(input)).toEqual(expected);
+  });
+});
+
 const retained = { spaceId, itemId, version: 2 };
 const adminEntry = { userId, role: "admin" } as const;
 const memberEntry = { userId: memberId, role: "member" } as const;

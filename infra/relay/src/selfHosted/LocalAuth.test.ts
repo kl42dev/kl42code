@@ -11,6 +11,7 @@ import * as Statement from "effect/sql/Statement";
 import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
 import * as LocalAuth from "./LocalAuth.ts";
+import * as VaultAuthority from "./VaultAuthority.ts";
 import * as VaultRecovery from "./VaultRecovery.ts";
 import { adminPasswordRecoveryMessage } from "./adminPasswordRecoveryMessage.ts";
 import { activateTestUser } from "./testAccounts.ts";
@@ -30,6 +31,69 @@ const withDatabase = <A, E, R>(test: Effect.Effect<A, E, R>) =>
   );
 
 const makeAuth = Effect.service(LocalAuth.LocalAuth).pipe(Effect.provide(LocalAuth.layer));
+
+const modeStates = {
+  ordinary: { lifecycle: "ready", authorityMode: "disabled" },
+  unprovisioned: { lifecycle: "unprovisioned", authorityMode: "disabled" },
+  enabled: { lifecycle: "ready", authorityMode: "exception" },
+  recovery: { lifecycle: "recovery", authorityMode: "disabled" },
+} as const;
+
+describe("remote invitation policy", () => {
+  it.each([
+    ["issue", "invitation_not_applicable"],
+    ["redeem", "invalid_invitation"],
+    ["ticket_precheck", "invalid_activation_ticket"],
+    ["completion_precheck", "invalid_activation_ticket"],
+    ["completion_commit", "invalid_activation_ticket"],
+  ] as const)("uses the existing refusal at %s", (stage, refusal) => {
+    for (const state of [modeStates.enabled, modeStates.recovery]) {
+      expect(VaultAuthority.decideRemoteInvitation(state, "reset", stage)).toBe(refusal);
+    }
+    for (const state of [modeStates.ordinary, modeStates.unprovisioned]) {
+      expect(VaultAuthority.decideRemoteInvitation(state, "reset", stage)).toBe("allow");
+    }
+    expect(VaultAuthority.decideRemoteInvitation(modeStates.enabled, "activate", stage)).toBe(
+      "allow",
+    );
+    expect(VaultAuthority.decideRemoteInvitation(modeStates.recovery, "activate", stage)).toBe(
+      refusal,
+    );
+  });
+});
+
+describe("remote Team roster policy", () => {
+  it.each([
+    ["ordinary", "precheck", "admin", "installation"],
+    ["unprovisioned", "precheck", "admin", "installation"],
+    ["ordinary", "precheck", "member", "require_team_admin"],
+    ["enabled", "precheck", "admin", "require_team_admin"],
+    ["enabled", "precheck", "member", "require_team_admin"],
+    ["recovery", "precheck", "admin", "require_team_admin"],
+    ["ordinary", "recover", "admin", "installation"],
+    ["ordinary", "recover", "member", "admin_required"],
+    ["enabled", "recover", "admin", "team_admin_required"],
+    ["enabled", "recover", "member", "admin_required"],
+    ["recovery", "recover", "admin", "team_admin_required"],
+  ] as const)("%s %s by %s", (state, kind, role, expected) => {
+    expect(VaultAuthority.decideRosterWrite(role, { kind, state: modeStates[state] })).toBe(
+      expected,
+    );
+  });
+
+  it.each([
+    ["admin", "admin", "allow"],
+    ["member", "admin", "allow"],
+    ["admin", "member", "team_admin_required"],
+    ["member", "member", "team_admin_required"],
+    ["admin", undefined, "team_admin_required"],
+    ["member", undefined, "team_not_found"],
+  ] as const)("matches ordinary Team-admin scope for %s / %s", (role, teamRole, expected) => {
+    expect(VaultAuthority.decideRosterWrite(role, { kind: "team_role", role: teamRole })).toBe(
+      expected,
+    );
+  });
+});
 
 describe("LocalAuth", () => {
   if (realPostgres) {

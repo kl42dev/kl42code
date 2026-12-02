@@ -7,6 +7,7 @@ import { wsVaultAccounts, type wsVaultState } from "../persistence/wsConnectVaul
 import type { LockedAccount } from "./AdminGuard.ts";
 import { lockActiveMembership } from "./LegacyTeam.ts";
 import type { VaultRing } from "./vaultKeyFiles.ts";
+import { matchesKeyWitness } from "./VaultState.ts";
 
 export const resetRestoredAccounts = Effect.fn("wsConnect.vaultAuthority.resetRestoredAccounts")(
   function* () {
@@ -141,6 +142,57 @@ export type VaultSpaceScope = VaultOwner & { readonly spaceId: string };
 
 type VaultState = typeof wsVaultState.$inferSelect;
 type VaultMode = VaultState["authorityMode"];
+type AuthorityState = Pick<VaultState, "lifecycle" | "authorityMode">;
+
+export function isExceptionMode(state: AuthorityState): boolean {
+  return state.lifecycle === "ready" && state.authorityMode === "exception";
+}
+
+function restrictsRemoteRecovery(state: AuthorityState): boolean {
+  return state.lifecycle === "recovery" || isExceptionMode(state);
+}
+
+export type InvitationStage =
+  | "issue"
+  | "redeem"
+  | "ticket_precheck"
+  | "completion_precheck"
+  | "completion_commit";
+
+export function decideRemoteInvitation(
+  state: AuthorityState,
+  purpose: "activate" | "reset",
+  stage: InvitationStage,
+) {
+  if (state.lifecycle !== "recovery" && (purpose !== "reset" || !restrictsRemoteRecovery(state))) {
+    return "allow";
+  }
+  if (stage === "issue") return "invitation_not_applicable";
+  return stage === "redeem" ? "invalid_invitation" : "invalid_activation_ticket";
+}
+
+type RosterCheck =
+  | { readonly kind: "precheck" | "recover"; readonly state: AuthorityState }
+  | {
+      readonly kind: "team_role";
+      readonly role: typeof wsConnectTeamMembers.$inferSelect.role | undefined;
+    };
+
+export function decideRosterWrite(actorRole: LockedAccount["role"], check: RosterCheck) {
+  if (check.kind === "team_role") {
+    if (check.role === "admin") return "allow";
+    return check.role === undefined && actorRole !== "admin"
+      ? "team_not_found"
+      : "team_admin_required";
+  }
+  if (check.kind === "precheck") {
+    return actorRole === "admin" && !restrictsRemoteRecovery(check.state)
+      ? "installation"
+      : "require_team_admin";
+  }
+  if (actorRole !== "admin") return "admin_required";
+  return restrictsRemoteRecovery(check.state) ? "team_admin_required" : "installation";
+}
 
 export interface VaultAuthoritySelection {
   readonly selectMode?: (stored: VaultMode) => VaultMode;
@@ -160,16 +212,8 @@ function vaultAvailability(
   mode: VaultMode,
   ringMatches: boolean,
 ): "not_found" | "vault_unavailable" | undefined {
-  if (state.lifecycle !== "ready" || mode !== "exception") return "not_found";
+  if (!isExceptionMode({ lifecycle: state.lifecycle, authorityMode: mode })) return "not_found";
   return ringMatches ? undefined : "vault_unavailable";
-}
-
-function matchesKeyWitness(state: VaultState, ring: VaultRing) {
-  return (
-    ring.generation === state.kekGeneration &&
-    ring.activeKeyId === state.activeKekId &&
-    ring.keys.has(ring.activeKeyId)
-  );
 }
 
 export function vaultAvailabilityUnderLock(
