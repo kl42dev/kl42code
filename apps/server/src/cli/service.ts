@@ -237,6 +237,19 @@ function formatServiceMaintenance(
     status.maintenanceManaged ?? (status.installed && status.otherBaseDir === undefined);
   const next = managed ? commands.restart : commands.launcher;
   const reason = status.maintenanceReason;
+  const heading = [
+    reason === undefined
+      ? "  Status: service update in progress"
+      : `  Status: parked for maintenance (${reason})`,
+    `  Logs: ${status.logPath}`,
+  ];
+  const snapshotCommand =
+    status.acceptUnprovedSnapshot && commands.abandon !== undefined
+      ? `verify the snapshot belongs to this database, stop the launcher, and run \`${commands.abandon} --accept-unproved-snapshot\`.`
+      : undefined;
+  if (status.restorePending && snapshotCommand !== undefined) {
+    return [...heading, `  To finish the interrupted restore, ${snapshotCommand}`];
+  }
   const recovery = (() => {
     switch (reason) {
       case "fallback-preflight-blocked":
@@ -256,18 +269,19 @@ function formatServiceMaintenance(
       case "layout_recovery":
         return "Read the log and finish the maintenance it names.";
       case "snapshot-unproved":
+        if (status.restorePending)
+          return "Check the snapshot and the previous runtime before retrying the restore.";
         return status.acceptUnprovedSnapshot
           ? "The previous runtime could read the snapshot but refused the live database."
           : "Inspect the update snapshot or use the abandon command below.";
+      case "rollback-interrupted":
+        return "Finish the interrupted restore.";
       default:
         return "Resolve the condition in the log.";
     }
   })();
   return [
-    reason === undefined
-      ? "  Status: service update in progress"
-      : `  Status: parked for maintenance (${reason})`,
-    `  Logs: ${status.logPath}`,
+    ...heading,
     ...(reason === "waiting-disk-space"
       ? [
           "  Next: Free disk space on the home and database volumes. The launcher retries automatically.",
@@ -277,13 +291,11 @@ function formatServiceMaintenance(
             `  Next: Wait for the update, or run \`${next}\` to resume it if the launcher is stopped.`,
           ]
         : [`  Next: ${recovery} Then run \`${next}\`.`]),
-    ...(commands.abandon === undefined
-      ? []
-      : status.acceptUnprovedSnapshot
-        ? [
-            `  To replace the live database, verify the snapshot belongs to it, stop the launcher, and run \`${commands.abandon} --accept-unproved-snapshot\`.`,
-          ]
-        : [`  To give up the update, stop its launcher and run \`${commands.abandon}\`.`]),
+    ...(snapshotCommand !== undefined
+      ? [`  To replace the live database, ${snapshotCommand}`]
+      : commands.abandon !== undefined && !status.restorePending
+        ? [`  To give up the update, stop its launcher and run \`${commands.abandon}\`.`]
+        : []),
   ];
 }
 
@@ -406,7 +418,7 @@ const serviceAbandonUpdateCommand = Command.make("abandon-update", {
   ...projectLocationFlags,
   acceptUnprovedSnapshot: Flag.Boolean("accept-unproved-snapshot").pipe(
     Flag.withDescription(
-      "Replace an unreadable live database with a snapshot you have verified belongs to it.",
+      "Use a snapshot you have verified for this database to finish an interrupted restore or replace an unreadable live database.",
     ),
     Flag.withDefault(false),
   ),

@@ -1615,7 +1615,7 @@ export class Launcher {
           );
         }
         const snapshot = inspectServiceSnapshot(this.#baseDir, pending, target);
-        const interrupted = snapshot.status === "matches" && snapshot.interrupted;
+        const { interrupted } = snapshot;
         const checked = { ...admitted, snapshot: snapshot.status, interrupted };
         let fallback: RuntimeProof = { status: "blocked" };
         let candidate: RuntimeProof = { status: "blocked" };
@@ -1643,17 +1643,21 @@ export class Launcher {
           const fallbackDatabase =
             snapshot.status === "matches"
               ? databaseBackupFile(snapshot.directory)
-              : target.location.databasePath;
-          fallback = await this.#probeRuntime(
-            pending.fromVersion,
-            fallbackDatabase,
-            directory,
-            pending.id,
-          );
+              : !interrupted && target.database === "regular"
+                ? target.location.databasePath
+                : undefined;
+          if (fallbackDatabase !== undefined) {
+            fallback = await this.#probeRuntime(
+              pending.fromVersion,
+              fallbackDatabase,
+              directory,
+              pending.id,
+            );
+          }
           if (
             snapshot.status === "unproved" &&
             snapshot.legacy !== undefined &&
-            fallback.status === "blocked" &&
+            (fallback.status === "blocked" || interrupted) &&
             !stopped()
           ) {
             unprovedFallback = await this.#probeRuntime(
@@ -1851,14 +1855,18 @@ export class Launcher {
         const reason = outcome?.action === "park" ? outcome.reason : "database-admission-changed";
         const recovery =
           outcome?.action === "park" && outcome.acceptUnprovedSnapshot
-            ? "The previous runtime can read the snapshot, but it cannot read the live database. If you have checked that the snapshot belongs to this database, retry with --accept-unproved-snapshot to replace it."
+            ? "The previous runtime can read the snapshot. If you have checked that the snapshot belongs to this database, retry with --accept-unproved-snapshot to finish recovery."
             : reason === "live-database-compatible"
               ? "The previous runtime can read the live database. Run abandon-update without the flag to keep it."
               : reason === "snapshot-not-eligible"
                 ? "This requires a regular snapshot without image metadata that the previous runtime can read."
-                : outcome?.action === "park" && outcome.path !== undefined
-                  ? `Check the permissions and contents of ${outcome.path}, then retry.`
-                  : "Resolve the reported condition, then retry.";
+                : reason === "snapshot-unproved"
+                  ? "Check the snapshot and the previous runtime before retrying the restore."
+                  : reason === "database-image-changed"
+                    ? "Check that the snapshot belongs to this database before retrying recovery."
+                    : outcome?.action === "park" && outcome.path !== undefined
+                      ? `Check the permissions and contents of ${outcome.path}, then retry.`
+                      : "Resolve the reported condition, then retry.";
         throw new Error(`The update could not be abandoned (${reason}). ${recovery}`);
       }
       return "abandoned";
@@ -2013,7 +2021,7 @@ export class Launcher {
           phase: "post-capture",
           stopped: this.#stopRequested,
           snapshot: snapshot.status,
-          interrupted: snapshot.status === "matches" && snapshot.interrupted,
+          interrupted: snapshot.interrupted,
           candidate: await this.#recheckRuntime(proof.candidate),
           ...((await this.#serviceStartDiskSpaceBlocker()) === undefined
             ? {}
@@ -2691,8 +2699,14 @@ export class Launcher {
     this.#clearTimer();
     this.#releaseServing();
     const detail = path === undefined ? "" : ` Check the permissions and contents of ${path}.`;
+    const recovery =
+      snapshotUpdateId !== undefined
+        ? " Verify the snapshot, stop the launcher, and retry abandon-update with --accept-unproved-snapshot."
+        : reason === "snapshot-unproved"
+          ? " Check the update snapshot and previous runtime before restarting."
+          : "";
     this.#log(
-      `[service-launcher] The launcher for ${this.#baseDir} is parked for maintenance (${reason}).${detail} Parking without changing the database until the service is stopped or restarted.\n`,
+      `[service-launcher] The launcher for ${this.#baseDir} is parked for maintenance (${reason}).${detail}${recovery} Parking without changing the database until the service is stopped or restarted.\n`,
     );
     // The interval keeps Node alive while parked: signal listeners alone do not.
     this.#timer = setInterval(() => undefined, MAINTENANCE_PARK_KEEPALIVE_MS);

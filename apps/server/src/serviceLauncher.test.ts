@@ -647,6 +647,121 @@ it.effect.each([
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect.each([
+  "truncated",
+  "main-before-wal",
+  "missing-empty-marker",
+  "missing-identity-marker",
+] as const)("finishes the same unproved restore after a crash (%s)", (crash) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { baseDir, stateDir } = yield* acquireIsolatedHomeFixture("t3-interrupted-unproved-", {
+      createStateDir: true,
+    });
+    const dbPath = path.join(stateDir, "statev2.sqlite");
+    const statePath = path.join(baseDir, "runtime", "service-state.json");
+    const snapshotDir = path.join(baseDir, "runtime", "db-backup", "recover");
+    const snapshot = path.join(snapshotDir, "database");
+    const marker = path.join(snapshotDir, ".restore-pending");
+    const fence = path.join(stateDir, ".service-update-pending");
+    const probeLog = path.join(baseDir, "probed-databases");
+    const image = "11111111-1111-4111-8111-111111111111";
+    const markerContents = crash === "missing-empty-marker" ? "" : `${image}\n`;
+    const withWal = crash === "main-before-wal";
+    yield* fs.makeDirectory(snapshotDir, { recursive: true });
+    yield* Effect.sync(() => {
+      const source = withWal ? path.join(baseDir, "source.sqlite") : snapshot;
+      using writer = new NodeSqlite.DatabaseSync(source);
+      if (withWal) writer.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+      writer.exec("CREATE TABLE canary (value TEXT); INSERT INTO canary VALUES ('original');");
+      if (!withWal) return;
+      writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      writer.exec("INSERT INTO canary VALUES ('committed in WAL');");
+      NodeFS.copyFileSync(source, snapshot);
+      NodeFS.copyFileSync(source + "-wal", snapshot + "-wal");
+      NodeFS.copyFileSync(snapshot, dbPath);
+      NodeFS.writeFileSync(dbPath + "-wal", "stale trial WAL");
+      NodeFS.writeFileSync(dbPath + "-shm", "stale trial SHM");
+    });
+    if (crash === "truncated") yield* fs.writeFileString(dbPath, "");
+    yield* fs.writeFileString(marker, markerContents);
+    if (markerContents !== "") yield* fs.writeFileString(dbPath + ".image-id", markerContents);
+    yield* fs.writeFileString(
+      fence,
+      JSON.stringify({ launcherBaseDir: baseDir, updateId: "recover" }),
+    );
+    yield* writeFakeRuntime(
+      fs,
+      path,
+      path.join(baseDir, "runtime", "versions", "1.0.0"),
+      "process.exit(79);",
+      `require("node:fs").appendFileSync(${JSON.stringify(probeLog)}, process.argv[process.argv.indexOf("--database-path") + 1] + "\\n");`,
+    );
+    const pending = {
+      protocol: SERVICE_LAUNCHER_PROTOCOL,
+      activeVersion: "1.0.0",
+      update: {
+        status: "pending",
+        id: "recover",
+        fromVersion: "1.0.0",
+        targetVersion: "1.1.0",
+        dbPath,
+      },
+    } as const;
+    yield* Effect.promise(() => writeServiceState(statePath, pending));
+
+    const abandon = (acceptUnprovedSnapshot: boolean) =>
+      Effect.tryPromise({
+        try: () => Launcher.abandonStoppedUpdate(baseDir, { acceptUnprovedSnapshot }),
+        catch: (cause) => String(cause),
+      });
+    const log = yield* parkLauncher(baseDir, "snapshot-unproved");
+    const plain = yield* abandon(false).pipe(Effect.result);
+    assert.include(log, "--accept-unproved-snapshot");
+    assert.deepInclude(yield* Effect.promise(() => readPendingServiceUpdateState(baseDir)), {
+      kind: "rollback_pending",
+      acceptUnprovedSnapshot: true,
+    });
+    if (plain._tag === "Success") assert.fail("Plain abandon selected a partial restore.");
+    assert.include(plain.failure, "--accept-unproved-snapshot");
+    assert.notInclude(plain.failure, "without the flag");
+    assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pending);
+    assert.equal(yield* fs.readFileString(marker), markerContents);
+    assert.isTrue(yield* fs.exists(fence));
+    if (crash === "truncated") assert.equal(yield* fs.readFileString(dbPath), "");
+    else if (withWal) assert.equal(yield* fs.readFileString(dbPath + "-wal"), "stale trial WAL");
+    else assert.isFalse(yield* fs.exists(dbPath));
+
+    assert.equal(yield* abandon(true), "abandoned");
+    assert.isFalse(yield* fs.exists(fence));
+    assert.isFalse(yield* fs.exists(dbPath + "-shm"));
+    assert.deepEqual((yield* fs.readFileString(probeLog)).trim().split("\n"), [
+      snapshot,
+      snapshot,
+      snapshot,
+    ]);
+    yield* Effect.sync(() => {
+      using restored = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+      assert.deepEqual(
+        restored
+          .prepare("SELECT value FROM canary ORDER BY rowid")
+          .all()
+          .map((row) => row.value),
+        withWal ? ["original", "committed in WAL"] : ["original"],
+      );
+    });
+    assert.deepInclude(
+      (yield* Effect.promise(() => readServiceState(statePath))).update as object,
+      {
+        status: "failed",
+        reason: "update-abandoned",
+      },
+    );
+    assert.isTrue(yield* fs.exists(snapshot));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 const fakeServiceUnit = (
   fs: FileSystem.FileSystem,
   path: Path.Path,

@@ -61,13 +61,16 @@ export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUp
   }
   const unprovedSnapshotCanBeAccepted =
     facts.snapshot === "unproved" &&
-    facts.fallback !== "ready" &&
+    (facts.fallback !== "ready" || facts.interrupted) &&
     facts.unprovedSnapshotReady === true;
   const snapshotUnproved = {
     action: "park",
     reason: "snapshot-unproved",
     ...(unprovedSnapshotCanBeAccepted ? { acceptUnprovedSnapshot: true as const } : {}),
   } as const;
+  if (facts.interrupted && facts.snapshot === "different-image") {
+    return { action: "park", reason: "database-image-changed" };
+  }
   if (facts.phase === "operator-abandon") {
     if (facts.database === "unsafe" || (facts.database === "missing" && !facts.interrupted)) {
       return { action: "park", reason: "database-target-unproved" };
@@ -76,18 +79,19 @@ export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUp
       if (facts.snapshot === "different-image") {
         return { action: "park", reason: "database-image-changed" };
       }
-      if (facts.snapshot !== "unproved" || !unprovedSnapshotCanBeAccepted) {
+      if (!unprovedSnapshotCanBeAccepted) {
         return {
           action: "park",
           reason:
-            facts.fallback === "ready" && facts.snapshot === "unproved"
+            !facts.interrupted && facts.fallback === "ready" && facts.snapshot === "unproved"
               ? "live-database-compatible"
               : "snapshot-not-eligible",
         };
       }
       return { action: "restore", reason: "update-abandoned" };
     }
-    if (unprovedSnapshotCanBeAccepted) return snapshotUnproved;
+    if (unprovedSnapshotCanBeAccepted || (facts.interrupted && facts.snapshot !== "matches"))
+      return snapshotUnproved;
     if (facts.fallback !== "ready") return { action: "park", reason: "fallback-preflight-blocked" };
     return {
       action: facts.snapshot === "matches" ? "restore" : "select-fallback",
@@ -97,10 +101,7 @@ export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUp
   if (facts.snapshot === "different-image") {
     return { action: "abandon", reason: "database-image-changed" };
   }
-  if (
-    facts.database !== "regular" &&
-    !(facts.database === "missing" && facts.interrupted && facts.snapshot === "matches")
-  ) {
+  if (facts.database !== "regular" && !(facts.database === "missing" && facts.interrupted)) {
     return { action: "park", reason: "database-target-unproved" };
   }
   if (facts.snapshot === "unproved" || (facts.interrupted && facts.snapshot !== "matches")) {

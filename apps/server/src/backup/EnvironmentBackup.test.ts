@@ -1484,10 +1484,12 @@ process.exit(command === "serve" ? 79 : 1);
         assert.equal(yield* canary(targetDatabase), "verified archive");
         assert.equal(yield* canary(path.join(snapshotDir, "database")), "old launcher image");
         const state = yield* Effect.promise(() => readServiceState(statePath));
-        assert.deepInclude(state.update as object, {
-          status: "failed",
-          reason: "database-image-changed",
-        });
+        assert.deepEqual(state, pending);
+        assert.equal(
+          yield* fs.readFileString(path.join(snapshotDir, ".restore-pending")),
+          priorImage,
+        );
+        assert.isTrue(yield* fs.exists(path.join(target.stateDir, ".service-update-pending")));
       }),
   );
 
@@ -1517,10 +1519,15 @@ process.exit(command === "serve" ? 79 : 1);
             `When the background service is installed for the launcher home, run \`t3 service restart --base-dir ${quotedBase}\``,
           );
           assert.include(message, `t3 service status --base-dir ${quotedBase}`);
-          assert.include(
-            message,
-            `stop the launcher and run \`t3 service abandon-update --base-dir ${quotedBase}\``,
-          );
+          if (phase === "trial") {
+            assert.include(
+              message,
+              `stop the launcher and run \`t3 service abandon-update --base-dir ${quotedBase}\``,
+            );
+          } else {
+            assert.include(message, "must finish rolling back that update");
+            assert.notInclude(message, "abandon-update");
+          }
           assert.include(message, "separate empty base directory");
           assert.notInclude(message, "t3 update");
         };

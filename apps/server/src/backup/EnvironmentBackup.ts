@@ -137,7 +137,7 @@ const explainRestoreUpdateFence = Effect.fn("EnvironmentBackup.explainRestoreUpd
     const abandon = `To abandon the update, stop the launcher and run \`t3 service abandon-update ${baseFlag}\`.`;
     if (update?.kind === "unreadable_state") {
       return yield* refuse(
-        `Could not read the background service update state at ${update.statePath}. Inspect or repair that service state before restoring here. ${status} ${abandon} ${separateHome}`,
+        `Could not read the background service update state at ${update.statePath}. Inspect or repair that service state before restoring here. ${status} ${separateHome}`,
       );
     }
 
@@ -155,8 +155,15 @@ const explainRestoreUpdateFence = Effect.fn("EnvironmentBackup.explainRestoreUpd
       update?.kind === "rollback_pending"
         ? "finish rolling back that update"
         : "finish or roll back that update";
+    const restart = `When the background service is installed for the launcher home, run \`t3 service restart ${baseFlag}\` to ${finish}, then stop it again and retry the restore.`;
+    const recovery =
+      update?.kind === "rollback_pending"
+        ? update.acceptUnprovedSnapshot
+          ? `To finish the interrupted restore, verify the snapshot belongs to this database, stop the launcher, and run \`t3 service abandon-update ${baseFlag} --accept-unproved-snapshot\`.`
+          : restart
+        : `${restart} ${abandon}`;
     return yield* refuse(
-      `${description} The background service or launcher for ${launcherBaseDir} must ${finish} before restoring here. ${status} When the background service is installed for the launcher home, run \`t3 service restart ${baseFlag}\` to ${finish}, then stop it again and retry the restore. ${abandon} ${separateHome}`,
+      `${description} The background service or launcher for ${launcherBaseDir} must ${finish} before restoring here. ${status} ${recovery} ${separateHome}`,
     );
   },
 );

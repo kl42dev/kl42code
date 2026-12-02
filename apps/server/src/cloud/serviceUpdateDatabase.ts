@@ -131,13 +131,13 @@ interface SnapshotFiles {
   readonly directory: string;
   readonly files: ReadonlyArray<DatabaseFileSuffix>;
   readonly rollbackIdentity: string | undefined;
-  readonly interrupted: boolean;
 }
 
-type Snapshot =
+type Snapshot = { readonly interrupted: boolean } & (
   | { readonly status: "absent" | "different-image" }
   | { readonly status: "unproved"; readonly legacy?: SnapshotFiles }
-  | ({ readonly status: "matches" } & SnapshotFiles);
+  | ({ readonly status: "matches" } & SnapshotFiles)
+);
 
 const SNAPSHOT_METADATA = "database-image.json";
 
@@ -158,32 +158,35 @@ export function inspectServiceSnapshot(
   target: ServiceDatabaseTarget,
 ): Snapshot {
   const directory = databaseBackupDir(baseDir, pending.id);
+  let interrupted = true;
   try {
     if (!isDirectoryOrAbsent(NodePath.dirname(directory)) || !isDirectoryOrAbsent(directory)) {
-      return { status: "absent" };
+      return { status: "absent", interrupted: false };
     }
+    const marker = readSmallServiceFile(restoreMarkerPath(baseDir, pending.id), 64)?.trim();
+    interrupted = marker !== undefined;
     const contents = readSmallServiceFile(NodePath.join(directory, SNAPSHOT_METADATA), 16_384);
     if (contents === undefined) {
-      const marker = readSmallServiceFile(restoreMarkerPath(baseDir, pending.id), 64)?.trim();
       const rollbackIdentity = isDatabaseImageIdentity(marker) ? marker : undefined;
       if (target.imageIdentity !== undefined && target.imageIdentity !== rollbackIdentity) {
-        return { status: "different-image" };
+        return { status: "different-image", interrupted };
       }
       if (marker !== undefined && marker !== "" && rollbackIdentity === undefined) {
-        return { status: "unproved" };
+        return { status: "unproved", interrupted };
       }
       const files = DATABASE_FILE_SUFFIXES.filter(
         (suffix) => inspectRegularServiceFile(databaseBackupFile(directory, suffix)) !== undefined,
       );
-      if (!files.includes("")) return { status: "unproved" };
+      if (!files.includes("")) return { status: "unproved", interrupted };
       return {
         status: "unproved",
-        legacy: { directory, files, rollbackIdentity, interrupted: marker !== undefined },
+        interrupted,
+        legacy: { directory, files, rollbackIdentity },
       };
     }
     const parsed = parseUnambiguousJson(contents);
     if (!parsed.ok || typeof parsed.value !== "object" || parsed.value === null) {
-      return { status: "unproved" };
+      return { status: "unproved", interrupted };
     }
     const { imageIdentity, fileIdentity, location, selection, files } = parsed.value as Record<
       string,
@@ -202,36 +205,36 @@ export function inspectServiceSnapshot(
         (suffix) => inspectRegularServiceFile(databaseBackupFile(directory, suffix)) === undefined,
       )
     ) {
-      return { status: "unproved" };
+      return { status: "unproved", interrupted };
     }
-    if (!matchesLocation(location, target.location)) return { status: "different-image" };
-    const marker = readSmallServiceFile(restoreMarkerPath(baseDir, pending.id), 64);
-    const rollbackIdentity = marker?.trim();
+    if (!matchesLocation(location, target.location))
+      return { status: "different-image", interrupted };
+    const rollbackIdentity = marker;
     if (rollbackIdentity !== undefined && !isDatabaseImageIdentity(rollbackIdentity)) {
-      return { status: "unproved" };
+      return { status: "unproved", interrupted };
     }
     if (
       target.imageIdentity === undefined ||
       (target.imageIdentity !== imageIdentity && target.imageIdentity !== rollbackIdentity)
     ) {
-      return { status: "different-image" };
+      return { status: "different-image", interrupted };
     }
     if (
       target.imageIdentity !== rollbackIdentity &&
       target.database === "regular" &&
       target.fileIdentity !== fileIdentity
     ) {
-      return { status: "different-image" };
+      return { status: "different-image", interrupted };
     }
     return {
       status: "matches",
       directory,
       files,
       rollbackIdentity,
-      interrupted: marker !== undefined,
+      interrupted,
     };
   } catch {
-    return { status: "unproved" };
+    return { status: "unproved", interrupted };
   }
 }
 

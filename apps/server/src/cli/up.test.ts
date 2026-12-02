@@ -319,7 +319,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
     },
     {
       label:
-        "status names the snapshot assertion only when the previous runtime refused the live database",
+        "status names the snapshot assertion after the previous runtime refused the live database",
       installed: true,
       reportStatus: true,
       status: {
@@ -355,6 +355,45 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
       },
       env: "",
       args: ["--json"],
+      installs: 0,
+      restarts: 0,
+      envAfter: "",
+    },
+    {
+      label: "status gives the snapshot assertion to finish an interrupted restore",
+      installed: true,
+      reportStatus: true,
+      status: {
+        maintenanceReason: "snapshot-unproved",
+        pendingUpdateBaseDir: "/srv/t3 home",
+        restorePending: true,
+        acceptUnprovedSnapshot: true,
+      },
+      prints: [
+        "To finish the interrupted restore",
+        "service abandon-update --base-dir '/srv/t3 home' --accept-unproved-snapshot",
+      ],
+      omits: "refused the live database",
+      env: "",
+      args: [],
+      installs: 0,
+      restarts: 0,
+      envAfter: "",
+    },
+    {
+      label:
+        "status gives a restart to finish an interrupted restore without the snapshot assertion",
+      installed: true,
+      reportStatus: true,
+      status: {
+        maintenanceReason: "rollback-interrupted",
+        restorePending: true,
+        pendingUpdateBaseDir: "/srv/t3 home",
+      },
+      prints: ["Finish the interrupted restore", "service restart --base-dir '/srv/t3 home'"],
+      omits: "abandon-update",
+      env: "",
+      args: [],
       installs: 0,
       restarts: 0,
       envAfter: "",

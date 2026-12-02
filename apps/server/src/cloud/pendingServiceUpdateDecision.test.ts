@@ -56,8 +56,45 @@ it.each([
   ],
   [
     "a restore replaced the captured image",
-    { snapshot: "different-image", interrupted: true },
+    { snapshot: "different-image" },
     { action: "abandon", reason: "database-image-changed" },
+  ],
+  [
+    "an interrupted restore whose image no longer matches",
+    { snapshot: "different-image", interrupted: true },
+    { action: "park", reason: "database-image-changed" },
+  ],
+  [
+    "cold interrupted unproved restore with a missing target",
+    { database: "missing", snapshot: "unproved", interrupted: true, unprovedSnapshotReady: true },
+    { action: "park", reason: "snapshot-unproved", acceptUnprovedSnapshot: true },
+  ],
+  [
+    "plain abandon with an interrupted unproved restore",
+    {
+      phase: "operator-abandon",
+      snapshot: "unproved",
+      interrupted: true,
+      unprovedSnapshotReady: true,
+    },
+    { action: "park", reason: "snapshot-unproved", acceptUnprovedSnapshot: true },
+  ],
+  [
+    "explicit abandon finishes an interrupted unproved restore",
+    {
+      phase: "operator-abandon",
+      database: "missing",
+      snapshot: "unproved",
+      interrupted: true,
+      unprovedSnapshotReady: true,
+      acceptUnprovedSnapshot: true,
+    },
+    { action: "restore", reason: "update-abandoned" },
+  ],
+  [
+    "plain abandon with an interrupted restore and no usable snapshot",
+    { phase: "operator-abandon", snapshot: "unproved", interrupted: true },
+    { action: "park", reason: "snapshot-unproved" },
   ],
   [
     "a fenced candidate",

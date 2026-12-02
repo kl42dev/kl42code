@@ -874,6 +874,7 @@ export interface BootServiceStatus {
   readonly maintenancePath?: string;
   readonly maintenanceManaged?: boolean;
   readonly pendingUpdateBaseDir?: string;
+  readonly restorePending?: true;
   readonly acceptUnprovedSnapshot?: true;
   readonly unitPath: string;
   readonly logPath: string;
@@ -2214,6 +2215,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const pending = yield* Effect.promise(() =>
       readPendingServiceUpdateState(maintenanceBaseDir, fenceRecord?.updateId),
     );
+    const restorePending = pending?.kind === "rollback_pending";
     const acceptUnprovedSnapshot =
       fenceRecord !== undefined &&
       pending?.kind !== "unreadable_state" &&
@@ -2225,7 +2227,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const maintenanceReason =
       fence._tag === "Failure"
         ? (unreadableFence?.reason ?? "database-target-unproved")
-        : (parkReason ?? (acceptUnprovedSnapshot ? "snapshot-unproved" : undefined));
+        : (parkReason ??
+          (acceptUnprovedSnapshot
+            ? "snapshot-unproved"
+            : restorePending
+              ? "rollback-interrupted"
+              : undefined));
     const pendingUpdateBaseDir =
       fenceRecord?.launcherBaseDir ??
       (pending !== undefined && pending.kind !== "unreadable_state" ? input.baseDir : undefined);
@@ -2233,6 +2240,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       ...(maintenanceReason === undefined ? {} : { maintenanceReason }),
       ...(unreadableFence === undefined ? {} : { maintenancePath: unreadableFence.path }),
       ...(pendingUpdateBaseDir === undefined ? {} : { pendingUpdateBaseDir }),
+      ...(restorePending ? { restorePending: true as const } : {}),
       ...(acceptUnprovedSnapshot ? { acceptUnprovedSnapshot: true as const } : {}),
     };
     const ownerLogPath =
