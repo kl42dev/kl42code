@@ -710,6 +710,14 @@ it.effect(
       // 4. Array entries like ["null"] are untouched.
       yield* callTool("t3_thread_configure", { activePromptSkills: ["null"] });
 
+      // 5. Only the argument that failed is retried: a valid literal "null" beside it keeps its text.
+      yield* callTool("t3_project_update", {
+        projectId: "project-1",
+        faviconPath: "null",
+        projectIcon: "null",
+      });
+      yield* callTool("t3_thread_configure", { threadId: "null", contextPolicy: "null" });
+
       expect(calls).toStrictEqual([
         { activePromptSkills: null },
         { contextPolicy: null },
@@ -717,6 +725,8 @@ it.effect(
         { threadId: "thread-null-string", message: "null" },
         { task: "Inspect", title: "null" },
         { activePromptSkills: ["null"] },
+        { projectId: "project-1", faviconPath: "null", projectIcon: null },
+        { threadId: "null", contextPolicy: null },
       ]);
 
       // 3. Arguments accepting neither "null" nor null fail with the first error, byte for byte.
@@ -772,7 +782,7 @@ it.effect(
         }
       }
 
-      expect(calls).toHaveLength(6);
+      expect(calls).toHaveLength(8);
     }).pipe(Effect.provide(layerRecordingTools(calls)));
   },
 );

@@ -4,6 +4,7 @@ import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SchemaGetter from "effect/SchemaGetter";
+import type * as SchemaIssue from "effect/SchemaIssue";
 import { Tool } from "effect/ai";
 
 type Json = unknown;
@@ -177,19 +178,45 @@ const advertisedArgumentsOnly = (tool: Tool.Any) => {
   );
 };
 
-const replaceTopLevelNullStrings = (
+/** The top-level argument names a decode failure points at. */
+const failingArguments = (
+  issue: SchemaIssue.Issue,
+  names = new Set<PropertyKey>(),
+): Set<PropertyKey> => {
+  switch (issue._tag) {
+    case "Pointer":
+      if (issue.path.length > 0) names.add(issue.path[0]!);
+      return names;
+    case "Composite":
+    case "AnyOf":
+      for (const inner of issue.issues) failingArguments(inner, names);
+      return names;
+    case "Filter":
+    case "Encoding":
+      return failingArguments(issue.issue, names);
+    default:
+      return names;
+  }
+};
+
+// Only arguments that failed are rewritten: a string argument may legitimately hold the text "null".
+const replaceFailedNullStrings = (
   input: Readonly<Record<string, unknown>>,
+  failed: ReadonlySet<PropertyKey>,
 ): Record<string, unknown> | undefined => {
   const entries = Object.entries(input);
-  if (!entries.some(([, value]) => value === "null")) return undefined;
+  const rewrite = (key: string, value: unknown) => value === "null" && failed.has(key);
+  if (!entries.some(([key, value]) => rewrite(key, value))) return undefined;
   // Object.fromEntries defines own properties even for "__proto__", keeping unknown-key checks intact.
-  return Object.fromEntries(entries.map(([key, value]) => [key, value === "null" ? null : value]));
+  return Object.fromEntries(
+    entries.map(([key, value]) => [key, rewrite(key, value) ? null : value]),
+  );
 };
 
 /**
  * Decodes tool arguments against the advertised top-level keys and the tool's JSON codec.
- * When decoding fails and one or more top-level values are the exact string `"null"`, retries
- * once with those values replaced by JSON `null`; if the retry also fails, returns the first failure.
+ * When decoding fails on top-level arguments whose value is the exact string `"null"`, retries
+ * once with those arguments as JSON `null`; if the retry also fails, returns the first failure.
  */
 export const advertisedParametersSchema = (tool: Tool.Any) => {
   const parametersSchema = tool.parametersSchema as Schema.Codec<unknown, unknown>;
@@ -204,14 +231,23 @@ export const advertisedParametersSchema = (tool: Tool.Any) => {
         Effect.result(decodeBase(input, options)).pipe(
           Effect.flatMap((first) => {
             if (Result.isSuccess(first)) return Effect.succeed(first.success);
-            const rewritten = replaceTopLevelNullStrings(input);
-            if (rewritten === undefined) return Effect.fail(first.failure.issue);
-            return Effect.result(decodeBase(rewritten, options)).pipe(
-              Effect.flatMap((second) =>
-                Result.isSuccess(second)
-                  ? Effect.succeed(second.success)
-                  : Effect.fail(first.failure.issue),
-              ),
+            const firstIssue = first.failure.issue;
+            if (!Object.values(input).includes("null")) return Effect.fail(firstIssue);
+            // The first failure may stop at one argument; the retry needs every argument that failed.
+            return Effect.result(decodeBase(input, { ...options, errors: "all" })).pipe(
+              Effect.flatMap((every) => {
+                const rewritten = Result.isSuccess(every)
+                  ? undefined
+                  : replaceFailedNullStrings(input, failingArguments(every.failure.issue));
+                if (rewritten === undefined) return Effect.fail(firstIssue);
+                return Effect.result(decodeBase(rewritten, options)).pipe(
+                  Effect.flatMap((second) =>
+                    Result.isSuccess(second)
+                      ? Effect.succeed(second.success)
+                      : Effect.fail(firstIssue),
+                  ),
+                );
+              }),
             );
           }),
         ),
