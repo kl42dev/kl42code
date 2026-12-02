@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - realpathSync.native resolves Windows 8.3 short names, which the Effect realPath does not.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
@@ -57,6 +58,8 @@ import { autoPullProjects } from "../serverRuntimeStartup.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import { gitConfigEnv } from "./VcsProcess.ts";
+
+vi.mock("node:fs/promises", { spy: true });
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
 const decodeVcsRef = Schema.decodeUnknownSync(VcsRef);
@@ -4660,6 +4663,118 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           newContents: "",
         });
       }),
+    );
+
+    it.effect.skipIf(!symlinksSupported)(
+      "refuses raced protected working-tree paths, protected hard-link aliases, and FIFOs while allowing ordinary hard links",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const pathService = yield* Path.Path;
+          const platform = yield* HostProcess.Platform;
+
+          // 1. Ordinary hard-linked working-tree file continues to expand cleanly.
+          const ordinarySrc = pathService.join(cwd, "ordinary-a.txt");
+          const ordinaryAlias = pathService.join(cwd, "ordinary-b.txt");
+          yield* fileSystem.writeFileString(ordinarySrc, "ordinary working tree content\n");
+          yield* fileSystem.link(ordinarySrc, ordinaryAlias);
+          const ordinaryDiff = yield* driver.getReviewDiffFileContents(
+            makeReviewDiffFileContentsInput(cwd, {
+              changeType: "new",
+              oldPath: "ordinary-b.txt",
+              newPath: "ordinary-b.txt",
+            }),
+          );
+          assert.strictEqual(ordinaryDiff.newContents, "ordinary working tree content\n");
+
+          // 2. Hard-link alias to a protected file inside the working tree must yield no diff contents.
+          const protectedDir = pathService.join(config.stateDir, "secret-request-files");
+          yield* fileSystem.makeDirectory(protectedDir, { recursive: true });
+          const protectedSecret = pathService.join(protectedDir, "secret.txt");
+          yield* fileSystem.writeFileString(protectedSecret, "TOP_SECRET_DIFF_VALUE\n");
+          const aliasedPath = pathService.join(cwd, "aliased.txt");
+          yield* fileSystem.link(protectedSecret, aliasedPath);
+          const aliasError = yield* driver
+            .getReviewDiffFileContents(
+              makeReviewDiffFileContentsInput(cwd, {
+                changeType: "new",
+                oldPath: "aliased.txt",
+                newPath: "aliased.txt",
+              }),
+            )
+            .pipe(Effect.flip);
+          assert.instanceOf(aliasError, GitCommandError);
+          assert.notInclude(aliasError.message, "TOP_SECRET_DIFF_VALUE");
+
+          // 3. Deterministic ancestor swap right before NodeFSP.open supplies no diff contents.
+          const subDir = pathService.join(cwd, "sub");
+          const parkedDir = pathService.join(cwd, "sub-parked");
+          const safeFile = pathService.join(subDir, "secret.txt");
+          yield* fileSystem.makeDirectory(subDir, { recursive: true });
+          yield* fileSystem.writeFileString(safeFile, "safe working tree\n");
+          const canonicalSafeFile = yield* fileSystem.realPath(safeFile);
+
+          const nativeFsp = yield* Effect.promise(() =>
+            vi.importActual<typeof NodeFSP>("node:fs/promises"),
+          );
+          let swapped = false;
+          const openSpy = vi.spyOn(NodeFSP, "open").mockImplementation(async (target, ...rest) => {
+            if (!swapped && String(target) === canonicalSafeFile) {
+              swapped = true;
+              await nativeFsp.rename(subDir, parkedDir);
+              await nativeFsp.symlink(protectedDir, subDir, "junction");
+            }
+            return nativeFsp.open(target, ...rest);
+          });
+          const cleanupSwap = Effect.suspend(() =>
+            Effect.gen(function* () {
+              openSpy.mockRestore();
+              if (swapped) {
+                yield* fileSystem.remove(subDir, { force: true }).pipe(Effect.ignore);
+                yield* fileSystem.rename(parkedDir, subDir).pipe(Effect.ignore);
+              }
+            }),
+          );
+          const raceError = yield* driver
+            .getReviewDiffFileContents(
+              makeReviewDiffFileContentsInput(cwd, {
+                changeType: "new",
+                oldPath: "sub/secret.txt",
+                newPath: "sub/secret.txt",
+              }),
+            )
+            .pipe(Effect.flip, Effect.ensuring(cleanupSwap));
+          assert.isTrue(swapped);
+          assert.instanceOf(raceError, GitCommandError);
+          assert.notInclude(raceError.message, "TOP_SECRET_DIFF_VALUE");
+
+          // 4. FIFO in working tree is refused without hanging.
+          if (platform !== "win32") {
+            const fifoPath = pathService.join(cwd, "pipe.txt");
+            yield* Effect.promise(
+              () =>
+                new Promise<void>((resolve, reject) =>
+                  NodeChildProcess.execFile("mkfifo", [fifoPath], (error) =>
+                    error ? reject(error) : resolve(),
+                  ),
+                ),
+            );
+            const fifoError = yield* driver
+              .getReviewDiffFileContents(
+                makeReviewDiffFileContentsInput(cwd, {
+                  changeType: "new",
+                  oldPath: "pipe.txt",
+                  newPath: "pipe.txt",
+                }),
+              )
+              .pipe(Effect.flip);
+            assert.instanceOf(fifoError, GitCommandError);
+          }
+        }),
     );
 
     it.effect("loads merge-base and disk contents for Changes expansion", () =>

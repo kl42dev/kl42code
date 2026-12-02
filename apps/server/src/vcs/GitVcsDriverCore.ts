@@ -68,7 +68,12 @@ import {
   parseRemoteNamesInGitOrder,
   parseRemoteRefWithRemoteNames,
 } from "../git/remoteRefs.ts";
-import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import {
+  captureMediaFileIdentity,
+  openMediaFile,
+  readMediaFileBytes,
+} from "../assets/MediaFile.ts";
+import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 
@@ -1071,7 +1076,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
-  const isServerInternalPath = yield* makeIsServerInternalPath;
+  const internalPathGuard = yield* makeServerInternalPathGuard;
   const digest = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
   const hostPlatform = yield* HostProcess.Platform;
@@ -5075,6 +5080,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     }
 
+    if (yield* internalPathGuard.isProtectedPath(requestedPath)) {
+      return yield* fileError("fs.realPath", `Diff file '${input.newPath}' is not available.`);
+    }
+
     const [realRepositoryRoot, realTarget] = yield* Effect.all([
       fileSystem.realPath(repositoryRoot),
       fileSystem.realPath(requestedPath),
@@ -5089,34 +5098,45 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         `Diff file '${input.newPath}' resolves outside the review workspace.`,
       );
     }
-    if (yield* isServerInternalPath(realTarget)) {
+    if (yield* internalPathGuard.isProtectedPath(realTarget)) {
       return yield* fileError("fs.realPath", `Diff file '${input.newPath}' is not available.`);
     }
 
-    const info = yield* fileSystem
-      .stat(realTarget)
-      .pipe(
-        Effect.mapError((cause) =>
-          fileError("fs.stat", `Could not inspect diff file '${input.newPath}'.`, cause),
-        ),
-      );
-    if (info.type !== "File") {
+    const identity = yield* captureMediaFileIdentity(realTarget).pipe(
+      Effect.mapError((cause) =>
+        fileError("fs.stat", `Could not inspect diff file '${input.newPath}'.`, cause),
+      ),
+    );
+    if (identity === null) {
       return yield* fileError("fs.stat", `Diff path '${input.newPath}' is not a file.`);
     }
-    if (info.size > BigInt(REVIEW_DIFF_FILE_MAX_OUTPUT_BYTES)) {
-      return yield* fileError(
-        "fs.stat",
-        `Diff file '${input.newPath}' exceeds the 1 MB expansion limit.`,
-      );
-    }
 
-    const bytes = yield* fileSystem
-      .readFile(realTarget)
-      .pipe(
-        Effect.mapError((cause) =>
-          fileError("fs.readFile", `Could not read diff file '${input.newPath}'.`, cause),
-        ),
-      );
+    const bytes = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const opened = yield* openMediaFile(realTarget, {
+          identity,
+          guard: internalPathGuard,
+        }).pipe(
+          Effect.mapError((cause) =>
+            fileError("fs.open", `Could not open diff file '${input.newPath}'.`, cause),
+          ),
+        );
+        if (opened === null) {
+          return yield* fileError("fs.open", `Diff file '${input.newPath}' is not available.`);
+        }
+        if (opened.info.size > BigInt(REVIEW_DIFF_FILE_MAX_OUTPUT_BYTES)) {
+          return yield* fileError(
+            "fs.stat",
+            `Diff file '${input.newPath}' exceeds the 1 MB expansion limit.`,
+          );
+        }
+        return yield* readMediaFileBytes(realTarget, opened, Number(opened.info.size)).pipe(
+          Effect.mapError((cause) =>
+            fileError("fs.readFile", `Could not read diff file '${input.newPath}'.`, cause),
+          ),
+        );
+      }),
+    );
     if (bytes.includes(0)) {
       return yield* fileError("fs.readFile", `Cannot expand binary file '${input.newPath}'.`);
     }
