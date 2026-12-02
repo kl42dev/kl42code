@@ -68,6 +68,7 @@ export class SecretStoreAdmissionError extends Schema.TaggedError<SecretStoreAdm
     baseDir: Schema.String,
     stateDir: Schema.String,
     launcherBaseDir: Schema.optional(Schema.String),
+    pendingUpdateId: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
@@ -187,6 +188,7 @@ export const checkServiceUpdateAdmission = Effect.fn(
         baseDir,
         stateDir: directory,
         launcherBaseDir: fence.launcherBaseDir,
+        pendingUpdateId: fence.updateId,
       });
     }
   }

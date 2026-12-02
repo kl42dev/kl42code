@@ -8,7 +8,8 @@ import { parseUnambiguousJson } from "@t3tools/contracts/unambiguousJson";
 
 import { readSmallServiceFile, syncDirectory } from "./serviceFiles.ts";
 
-const fencePath = (directory: string) => NodePath.join(directory, ".service-update-pending");
+export const serviceUpdateFencePath = (directory: string) =>
+  NodePath.join(directory, ".service-update-pending");
 export const SERVICE_PREFLIGHT_UPDATE_ID_ENV = "T3CODE_SERVICE_PREFLIGHT_UPDATE_ID";
 
 export interface ServiceUpdateFence {
@@ -17,7 +18,9 @@ export interface ServiceUpdateFence {
 }
 
 export function readServiceUpdateFence(directory: string): ServiceUpdateFence | undefined {
-  const raw = readSmallServiceFile(fencePath(directory), 8192, { allowHardlink: true });
+  const raw = readSmallServiceFile(serviceUpdateFencePath(directory), 8192, {
+    allowHardlink: true,
+  });
   if (raw === undefined) return undefined;
   const parsed = parseUnambiguousJson(raw);
   const value = parsed.ok ? parsed.value : undefined;
@@ -54,7 +57,7 @@ export async function publishServiceUpdateFence(
     await syncDirectory(directory);
     return;
   }
-  const path = fencePath(directory);
+  const path = serviceUpdateFencePath(directory);
   const staged = `${path}.${NodeCrypto.randomUUID()}.staging`;
   try {
     const handle = await NodeFSP.open(staged, "wx", 0o600);
@@ -84,7 +87,7 @@ export async function publishServiceUpdateFence(
 
 export async function clearServiceUpdateFence(directory: string, fence: ServiceUpdateFence) {
   if (!sameServiceUpdateFence(readServiceUpdateFence(directory), fence)) return;
-  NodeFS.unlinkSync(fencePath(directory));
+  NodeFS.unlinkSync(serviceUpdateFencePath(directory));
   await syncDirectory(directory);
 }
 

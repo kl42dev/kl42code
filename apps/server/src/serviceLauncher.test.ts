@@ -2464,6 +2464,7 @@ process.send("trial-started");
         const previousStarted = path.join(baseDir, "fallback-started");
         yield* fs.symlink("actual.sqlite", databasePath);
         yield* fs.writeFileString(databaseFile, "pre-trial image");
+        const environment = fixture.childEnv();
         yield* writeFakeRuntime(
           fs,
           path,
@@ -2506,7 +2507,7 @@ process.exit(79);
         );
         const start = () => {
           parked = Promise.withResolvers<void>();
-          const launcher = new Launcher(baseDir, state, { environment: fixture.childEnv() });
+          const launcher = new Launcher(baseDir, state, { environment });
           const running = launcher.run();
           return { launcher, running };
         };

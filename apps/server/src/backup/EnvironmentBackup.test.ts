@@ -27,6 +27,7 @@ import {
 import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { hostShellWord } from "../cli/invocation.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { getOrCreateEnvironmentKeyPairFromSecretStore } from "../cloud/environmentKeys.ts";
 import * as ServerConfig from "../config.ts";
@@ -1460,6 +1461,11 @@ process.exit(command === "serve" ? 79 : 1);
           .pipe(Effect.provide(target.hostLayer));
         const refusal = yield* restore.pipe(Effect.flip);
         assert.propertyVal(refusal, "reason", "service_update_pending");
+        const platform = yield* HostProcess.Platform;
+        const launcherHome = hostShellWord(platform, yield* fs.realPath(launcherBase));
+        assert.include(refusal.message, "trial for update external-update (1.0.0 -> 1.1.0)");
+        assert.include(refusal.message, `t3 service status --base-dir ${launcherHome}`);
+        assert.include(refusal.message, `t3 service abandon-update --base-dir ${launcherHome}`);
         assert.equal(yield* canary(targetDatabase), "old launcher image");
 
         // A pre-fence launcher can leave a snapshot without reserving the physical home.
@@ -1501,7 +1507,23 @@ process.exit(command === "serve" ? 79 : 1);
         const backupDir = path.join(targetBaseDir, "runtime", "db-backup", "qa2-interrupted");
         const statePath = path.join(targetBaseDir, "runtime", "service-state.json");
         const options = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
-        const statusCommand = `t3 service status --base-dir`;
+        const platform = yield* HostProcess.Platform;
+        const quotedBase = hostShellWord(platform, targetBaseDir);
+        const assertRefusal = (message: string, phase: "trial" | "rollback") => {
+          assert.include(message, `${phase} for update qa2-interrupted (1.0.0 -> 1.1.0)`);
+          assert.include(message, "before restoring here");
+          assert.include(
+            message,
+            `When the background service is installed for the launcher home, run \`t3 service restart --base-dir ${quotedBase}\``,
+          );
+          assert.include(message, `t3 service status --base-dir ${quotedBase}`);
+          assert.include(
+            message,
+            `stop the launcher and run \`t3 service abandon-update --base-dir ${quotedBase}\``,
+          );
+          assert.include(message, "separate empty base directory");
+          assert.notInclude(message, "t3 update");
+        };
 
         const putCanary = (dbPath: string, value: string) =>
           Effect.scoped(
@@ -1566,9 +1588,9 @@ process.exit(command === "serve" ? 79 : 1);
             newIdentity: false,
           })
           .pipe(Effect.provide(targetFixture.hostLayer), Effect.flip);
-        assert.equal(rollbackErr._tag, "SecretStoreAdmissionError");
+        assertRefusal(rollbackErr.message, "rollback");
+        assert.equal(rollbackErr._tag, "EnvironmentBackupError");
         assert.propertyVal(rollbackErr, "reason", "service_update_pending");
-        assert.include(rollbackErr.message, statusCommand);
         assert.equal(yield* readCanary(targetDatabase), "old live");
         assert.equal(
           yield* readCanary(path.join(backupDir, "database")),
@@ -1577,6 +1599,20 @@ process.exit(command === "serve" ? 79 : 1);
         assert.isTrue(yield* fs.exists(path.join(backupDir, ".restore-pending")));
         const stateAfterRefusal = yield* Effect.promise(() => readServiceState(statePath));
         assert.equal(stateAfterRefusal.update?.status, "pending");
+
+        const separateEmptyBaseDir = path.join(targetFixture.fixtureRoot, "separate-empty-home");
+        yield* backup
+          .restore({
+            ...options,
+            baseDir: separateEmptyBaseDir,
+            replace: false,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(targetFixture.hostLayer));
+        assert.equal(
+          yield* readCanary(path.join(separateEmptyBaseDir, BACKUP_DATABASE)),
+          "from verified archive",
+        );
 
         yield* fs.remove(path.join(backupDir, ".restore-pending"));
         const pendingErr = yield* backup
@@ -1587,9 +1623,9 @@ process.exit(command === "serve" ? 79 : 1);
             newIdentity: false,
           })
           .pipe(Effect.provide(targetFixture.hostLayer), Effect.flip);
-        assert.equal(pendingErr._tag, "SecretStoreAdmissionError");
+        assertRefusal(pendingErr.message, "trial");
+        assert.equal(pendingErr._tag, "EnvironmentBackupError");
         assert.propertyVal(pendingErr, "reason", "service_update_pending");
-        assert.include(pendingErr.message, statusCommand);
         assert.equal(yield* readCanary(targetDatabase), "old live");
 
         yield* fs.writeFileString(path.join(backupDir, ".restore-pending"), "");
@@ -1660,7 +1696,6 @@ process.exit(command === "serve" ? 79 : 1);
         yield* runLauncherUntilParked(targetBaseDir, statePath);
         assert.equal(yield* readCanary(targetDatabase), "from verified archive");
 
-        // Orphan rollback marker left behind after a terminal install selection must not block restore.
         const orphanFixture = yield* acquireIsolatedHomeFixture("t3-backup-orphan-marker-", {
           createStateDir: true,
         });
@@ -1701,8 +1736,6 @@ process.exit(command === "serve" ? 79 : 1);
           .pipe(Effect.provide(orphanFixture.hostLayer));
         assert.equal(yield* readCanary(orphanDb), "from verified archive");
 
-        // Pending-state matrix: only service-state.json's pending update (and its own marker) or
-        // an unreadable service-state.json refuses; orphans, plain files, and inert markers never do.
         const matrixFixture = yield* acquireIsolatedHomeFixture("t3-backup-pending-matrix-", {
           createBaseDir: true,
         });
@@ -1771,14 +1804,70 @@ process.exit(command === "serve" ? 79 : 1);
             },
           }),
         );
-        assert.deepEqual(yield* inspectMatrix, {
-          kind: "update_pending",
-          updateId: "ordinary-file",
-          fromVersion: "1.0.0",
-          targetVersion: "1.1.0",
-        });
+        const enotdirState = yield* inspectMatrix;
+        const blockedMarkerPath = path.join(matrixBackupRoot, "ordinary-file", ".restore-pending");
+        assert.equal(enotdirState?.kind, "unreadable_state");
+        assert.equal(
+          enotdirState?.kind === "unreadable_state" ? enotdirState.statePath : undefined,
+          blockedMarkerPath,
+        );
+        const restoreMatrixHome = backup
+          .restore({
+            ...options,
+            baseDir: matrixFixture.baseDir,
+            replace: true,
+            newIdentity: false,
+          })
+          .pipe(Effect.provide(matrixFixture.hostLayer));
+        yield* restoreMatrixHome;
+        assert.equal(
+          yield* readCanary(path.join(matrixFixture.baseDir, BACKUP_DATABASE)),
+          "from verified archive",
+        );
+        yield* Effect.promise(() =>
+          publishServiceUpdateFence(
+            matrixFixture.stateDir,
+            { updateId: "ordinary-file", launcherBaseDir: matrixFixture.baseDir },
+            () => undefined,
+          ),
+        );
+        const enotdirErr = yield* restoreMatrixHome.pipe(Effect.flip);
+        assert.equal(enotdirErr._tag, "EnvironmentBackupError");
+        assert.propertyVal(enotdirErr, "reason", "service_update_pending");
+        assert.include(enotdirErr.message, blockedMarkerPath);
+        assert.include(enotdirErr.message, "separate empty base directory");
+
         yield* fs.writeFileString(matrixStatePath, "{bad-json");
-        assert.propertyVal(yield* inspectMatrix, "kind", "unreadable_state");
+        const badJsonState = yield* inspectMatrix;
+        assert.equal(badJsonState?.kind, "unreadable_state");
+        assert.equal(
+          badJsonState?.kind === "unreadable_state" ? badJsonState.statePath : undefined,
+          matrixStatePath,
+        );
+        const badJsonErr = yield* restoreMatrixHome.pipe(Effect.flip);
+        assert.equal(badJsonErr._tag, "EnvironmentBackupError");
+        assert.propertyVal(badJsonErr, "reason", "service_update_pending");
+        assert.include(badJsonErr.message, matrixStatePath);
+        assert.include(badJsonErr.message, "separate empty base directory");
+
+        yield* Effect.promise(() =>
+          writeServiceState(matrixStatePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.1.0",
+            update: {
+              id: "another-update",
+              dbPath: path.join(matrixFixture.baseDir, BACKUP_DATABASE),
+              fromVersion: "1.1.0",
+              targetVersion: "1.2.0",
+              status: "pending",
+            },
+          }),
+        );
+        const unmatchedErr = yield* restoreMatrixHome.pipe(Effect.flip);
+        assert.propertyVal(unmatchedErr, "reason", "service_update_pending");
+        assert.include(unmatchedErr.message, "reserved this database for update ordinary-file");
+        assert.notInclude(unmatchedErr.message, "another-update");
+        assert.notInclude(unmatchedErr.message, "1.1.0 -> 1.2.0");
       }),
   );
 });

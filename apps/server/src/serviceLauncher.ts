@@ -701,6 +701,7 @@ type PendingServiceUpdateState =
  */
 export async function readPendingServiceUpdateState(
   baseDir: string,
+  expectedUpdateId?: string,
 ): Promise<PendingServiceUpdateState | undefined> {
   const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
   let state: ServiceState;
@@ -713,7 +714,10 @@ export async function readPendingServiceUpdateState(
     return { kind: "unreadable_state", statePath, cause };
   }
 
-  if (state.update?.status !== "pending") {
+  if (
+    state.update?.status !== "pending" ||
+    (expectedUpdateId !== undefined && state.update.id !== expectedUpdateId)
+  ) {
     return undefined;
   }
 
@@ -722,14 +726,11 @@ export async function readPendingServiceUpdateState(
   try {
     restorePending = await databaseRestorePending(baseDir, pending);
   } catch (cause) {
-    const code = cause instanceof Error && "code" in cause ? cause.code : undefined;
-    if (code !== "ENOTDIR") {
-      return {
-        kind: "unreadable_state",
-        statePath: restoreMarkerPath(baseDir, pending.id),
-        cause,
-      };
-    }
+    return {
+      kind: "unreadable_state",
+      statePath: restoreMarkerPath(baseDir, pending.id),
+      cause,
+    };
   }
   return {
     kind: restorePending ? "rollback_pending" : "update_pending",

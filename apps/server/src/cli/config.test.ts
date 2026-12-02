@@ -39,6 +39,7 @@ import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.
 import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
 import {
   acquireIsolatedHomeFixture,
+  buildSanitizedChildEnv,
   makeIsolatedServerConfig,
 } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerConfig from "../config.ts";
@@ -1405,8 +1406,6 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           }
         };
 
-        // Final childEnv rejects deleted required paths, overlapping paths, reintroduced manager/bus
-        // selectors, and trace overrides outside the fixture.
         expect(isForbiddenEnv({ HOME: undefined, T3CODE_HOME: undefined })).toBe(true);
         expect(isForbiddenEnv({ HOME: fixture.baseDir })).toBe(true);
         expect(isForbiddenEnv({ TMPDIR: NodePath.join(fixture.homeDir, "nested-tmp") })).toBe(true);
@@ -1424,13 +1423,11 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           }),
         ).toBe(false);
 
-        // makeIsolatedServerConfig rejects writable path overrides outside the fixture (e.g. trace).
         const escapedTraceConfig = yield* makeIsolatedServerConfig(fixture, {
           serverTracePath: NodePath.join(outsideBase, "server.trace.ndjson"),
         }).pipe(Effect.exit);
         expect(Exit.isFailure(escapedTraceConfig)).toBe(true);
 
-        // ServerConfig.layerTest rejects invalid temp prefixes BEFORE allocating a directory.
         let mkTempCalled = false;
         const spyTempFs = FileSystem.make({
           ...fs,
@@ -1448,12 +1445,10 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         expect(Exit.isFailure(badPrefixExit)).toBe(true);
 
         if (HostProcess.Platform.defaultValue() !== "win32") {
-          // Derived stateDir symlink escaping the fixture fails makeIsolatedServerConfig.
           yield* fs.symlink(outsideBase, fixture.stateDir);
           const escapedDerivedConfig = yield* makeIsolatedServerConfig(fixture).pipe(Effect.exit);
           expect(Exit.isFailure(escapedDerivedConfig)).toBe(true);
 
-          // ServerConfig.layerTest refuses an escaping stateDir symlink BEFORE any mkdir.
           let mkdirCalled = false;
           const noWriteFs = FileSystem.make({
             ...fs,
@@ -1472,7 +1467,6 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           expect(mkdirCalled).toBe(false);
           expect(Exit.isFailure(escapedLayerTest)).toBe(true);
 
-          // Dangling stateDir symlink pointing outside the fixture is also rejected before mkdir.
           const danglingFixture = yield* acquireIsolatedHomeFixture("vault-p2-3-dangling-", {
             createBaseDir: true,
           });
@@ -1491,8 +1485,6 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           expect(mkdirCalled).toBe(false);
           expect(Exit.isFailure(danglingLayerTest)).toBe(true);
 
-          // Link followed by parent component (hop/../raw-trace) and chained relative dangling
-          // links must be refused without predicting link resolution textually.
           const linkFixture = yield* acquireIsolatedHomeFixture("vault-p2-3-links-", {
             createBaseDir: true,
           });
@@ -1525,7 +1517,6 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           expect(yield* fs.exists(NodePath.join(outsideBase, "raw-trace"))).toBe(false);
           expect(yield* fs.exists(NodePath.join(outsideBase, "new-target"))).toBe(false);
 
-          // Case-insensitive directory aliases share an inode and must fail disjointness.
           const caseAlias = NodePath.join(linkFixture.fixtureRoot, "BASE");
           if (
             NodeFS.existsSync(caseAlias) &&
@@ -1534,7 +1525,6 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
             expect(() => linkFixture.childEnv({ HOME: caseAlias })).toThrow("must be disjoint");
           }
 
-          // Positive controls: a symlinked temp parent and a symlinked userdata inside the fixture stay allowed.
           const safeTempAlias = NodePath.join(linkFixture.fixtureRoot, "safe-temp-alias");
           yield* fs.symlink(linkFixture.tmpDir, safeTempAlias);
           const aliasedTempConfig = yield* Effect.acquireUseRelease(
@@ -1561,7 +1551,64 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           yield* fs.symlink(internalStateTarget, linkFixture.stateDir);
           const internalLinkConfig = yield* makeIsolatedServerConfig(linkFixture);
           expect(internalLinkConfig.stateDir).toBe(linkFixture.stateDir);
+          expect(linkFixture.childEnv().T3CODE_HOME).toBe(linkFixture.baseDir);
+
+          expect(() => fixture.childEnv()).toThrow();
+          expect(() => danglingFixture.childEnv()).toThrow();
+
+          const escapedHomeLink = NodePath.join(linkFixture.fixtureRoot, "escaped-home-link");
+          yield* fs.symlink(outsideBase, escapedHomeLink);
+          expect(() => linkFixture.childEnv({ T3CODE_HOME: `${escapedHomeLink} ` })).toThrow();
+          expect(() => linkFixture.childEnv({ T3CODE_HOME: ` ${linkFixture.baseDir}` })).toThrow();
+          expect(() =>
+            linkFixture.childEnv({
+              T3CODE_TRACE_FILE: `${NodePath.join(linkFixture.fixtureRoot, "allowed.trace.ndjson")} `,
+            }),
+          ).toThrow();
+          expect(() => linkFixture.childEnv({ HOME: `${linkFixture.homeDir} ` })).toThrow();
         }
+      }),
+  );
+
+  it.effect(
+    "refuses malformed raw paths in public isolation validators before filesystem canonicalization",
+    () =>
+      Effect.gen(function* () {
+        using canonicalize = vi.spyOn(NodeFS.realpathSync, "native");
+
+        expect(() =>
+          ServerConfig.assertDisposableCanonicalPath("/tmp/t3-invalid/../escape", "baseDir"),
+        ).toThrow("must be normalized");
+        expect(() =>
+          ServerConfig.assertDisposableCanonicalPath("relative/baseDir", "baseDir"),
+        ).toThrow("must be absolute");
+        expect(() =>
+          ServerConfig.assertIsolatedCanonicalPath(
+            "/tmp/t3-valid-root",
+            "/tmp/t3-valid-root/../escape",
+          ),
+        ).toThrow("must be normalized");
+        expect(() =>
+          ServerConfig.assertIsolatedCanonicalPath("/tmp/t3-valid-root", "relative/candidate"),
+        ).toThrow("must be absolute");
+        expect(() =>
+          buildSanitizedChildEnv({
+            fixtureRoot: "/tmp/t3-valid-root",
+            extra: { T3CODE_HOME: "/tmp/t3-valid-root/base " },
+          }),
+        ).toThrow();
+        expect(() =>
+          buildSanitizedChildEnv({
+            fixtureRoot: "/tmp/t3-valid-root",
+            extra: { T3CODE_HOME: "/tmp/t3-valid-root/../escape" },
+          }),
+        ).toThrow("must be normalized");
+        const badConfigExit = yield* makeIsolatedServerConfig(
+          { fixtureRoot: "/tmp/t3-valid-root", baseDir: "/tmp/t3-valid-root/base" },
+          { serverTracePath: "/tmp/t3-valid-root/../escape" },
+        ).pipe(Effect.exit);
+        expect(Exit.isFailure(badConfigExit)).toBe(true);
+        expect(canonicalize).not.toHaveBeenCalled();
       }),
   );
 });

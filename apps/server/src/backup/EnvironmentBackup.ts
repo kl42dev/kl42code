@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Signature from "effect/crypto/Signature";
@@ -16,10 +17,12 @@ import packageJson from "../../package.json" with { type: "json" };
 import { DPOP_REPLAY_MARKER_PREFIX } from "../auth/dpop.ts";
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { hostShellWord } from "../cli/invocation.ts";
 import { clearClonedCloudLink } from "../cloud/CliState.ts";
 import { rotateEnvironmentKeyPair } from "../cloud/environmentKeys.ts";
 import { clearCloneServiceCredentials } from "../cloud/serviceEnv.ts";
 import { SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
+import { serviceUpdateFencePath } from "../cloud/serviceUpdateFence.ts";
 import { deriveServerPaths } from "../config.ts";
 import { BUILD_MIGRATION_HEAD, knownMigrationName } from "../persistence/databaseMigrationHead.ts";
 import { skippedV2MigrationEntries } from "../persistence/Migrations.ts";
@@ -31,6 +34,7 @@ import {
   writeDatabaseImageIdentity,
 } from "../cloud/databaseImageIdentity.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
+import { readPendingServiceUpdateState } from "../serviceLauncher.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import {
@@ -68,11 +72,13 @@ class EnvironmentBackupError extends Schema.TaggedError<
     "manifest",
     "target",
     "live",
+    "service_update_pending",
     "occupied",
     "schema",
     "publish",
     "rollback",
   ]),
+  serviceUpdateMessage: Schema.optional(Schema.String),
   migrationId: Schema.optional(Schema.Int),
   rollbackPath: Schema.optional(Schema.String),
   cause: Schema.optional(Schema.Defect()),
@@ -89,6 +95,11 @@ class EnvironmentBackupError extends Schema.TaggedError<
         return "Could not prepare the restore target. Check its permissions, disk space, and directory layout.";
       case "live":
         return "A T3 Code server owns this home or its recorded process is still alive. Stop the server before restoring.";
+      case "service_update_pending":
+        return (
+          this.serviceUpdateMessage ??
+          "A service update is in progress. Restore into a separate empty base directory with `--base-dir`."
+        );
       case "occupied":
         return "This T3 home already contains state. Use --replace to move it into a rollback folder before restoring.";
       case "schema":
@@ -102,6 +113,53 @@ class EnvironmentBackupError extends Schema.TaggedError<
     }
   }
 }
+
+const explainRestoreUpdateFence = Effect.fn("EnvironmentBackup.explainRestoreUpdateFence")(
+  function* (cause: SecretStoreAdmission.SecretStoreAdmissionError) {
+    const platform = yield* HostProcess.Platform;
+    const { launcherBaseDir, pendingUpdateId } = cause;
+    const baseFlag = `--base-dir ${hostShellWord(platform, launcherBaseDir ?? cause.baseDir)}`;
+    const status = `Run \`t3 service status ${baseFlag}\` to see the service update state.`;
+    const separateHome =
+      "You can also restore into a separate empty base directory with `--base-dir`.";
+    const refuse = (serviceUpdateMessage: string) =>
+      new EnvironmentBackupError({ reason: "service_update_pending", serviceUpdateMessage, cause });
+    if (launcherBaseDir === undefined || pendingUpdateId === undefined) {
+      return yield* refuse(
+        `Could not read the service update fence at ${serviceUpdateFencePath(cause.stateDir)}. Repair the fence before restoring here. ${status} Once the owning launcher is known and stopped, run \`t3 service abandon-update --base-dir <launcher-home>\` to abandon the update. ${separateHome}`,
+      );
+    }
+
+    // The fence has already refused admission. This read only describes its owner's update.
+    const update = yield* Effect.promise(() =>
+      readPendingServiceUpdateState(launcherBaseDir, pendingUpdateId),
+    );
+    const abandon = `To abandon the update, stop the launcher and run \`t3 service abandon-update ${baseFlag}\`.`;
+    if (update?.kind === "unreadable_state") {
+      return yield* refuse(
+        `Could not read the background service update state at ${update.statePath}. Inspect or repair that service state before restoring here. ${status} ${abandon} ${separateHome}`,
+      );
+    }
+
+    const label =
+      update === undefined
+        ? `update ${pendingUpdateId}`
+        : `update ${update.updateId} (${update.fromVersion} -> ${update.targetVersion})`;
+    const description =
+      update === undefined
+        ? `The launcher at ${launcherBaseDir} reserved this database for ${label}.`
+        : update.kind === "rollback_pending"
+          ? `This T3 home has an unresolved service update rollback for ${label}.`
+          : `This T3 home has a pending service update trial for ${label}.`;
+    const finish =
+      update?.kind === "rollback_pending"
+        ? "finish rolling back that update"
+        : "finish or roll back that update";
+    return yield* refuse(
+      `${description} The background service or launcher for ${launcherBaseDir} must ${finish} before restoring here. ${status} When the background service is installed for the launcher home, run \`t3 service restart ${baseFlag}\` to ${finish}, then stop it again and retry the restore. ${abandon} ${separateHome}`,
+    );
+  },
+);
 
 type BackupFailure =
   | EnvironmentBackupError
@@ -685,6 +743,12 @@ const make = Effect.gen(function* () {
       PlatformError: (cause) => new EnvironmentBackupError({ reason: "target", cause }),
     }),
     Effect.scoped,
+    Effect.catchTags({
+      SecretStoreAdmissionError: (cause) =>
+        cause.reason === "service_update_pending"
+          ? explainRestoreUpdateFence(cause)
+          : Effect.fail(cause),
+    }),
   );
 
   return EnvironmentBackup.of({ create, verify, restore });
