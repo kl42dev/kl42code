@@ -4813,7 +4813,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
     );
 
     it.effect(
-      "excludes protected roots lying inside a work tree from review preview, checkpoint capture, prepareCommitContext, and stage-all commit",
+      "excludes protected roots lying inside a work tree from review preview, checkpoint capture, prepareCommitContext, stage-all, and selected-files commits",
       () =>
         Effect.gen(function* () {
           const cwd = yield* makeTmpDir();
@@ -4919,6 +4919,92 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           assert.isFalse(
             committedFiles.some((file) => file.includes("secrets") || file.includes(".sqlite")),
             `unexpected protected files in committed tree: ${committedFiles.join(", ")}`,
+          );
+
+          // 4b. Selected-files commit (--pathspec-from-file form) with the exact statusDetails
+          // selection (including an untracked parent directory ".t3-live/") must exclude protected
+          // roots while committing ordinary files.
+          yield* fileSystem.writeFileString(pathService.join(cwd, "visible3.txt"), "visible3\n");
+          const selectedFromFileResult = yield* Effect.gen(function* () {
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            const status = yield* driver.statusDetails(cwd);
+            const statusPaths = status.workingTree.files.map((file) => file.path);
+            const selectedContext = yield* driver.prepareCommitContext(cwd, statusPaths);
+            yield* driver.commit(cwd, "feat: selected files via pathspec-from-file", "", {
+              stage: { filePaths: statusPaths },
+            });
+            const tree = (yield* git(cwd, ["ls-tree", "-r", "--name-only", "HEAD"]))
+              .trim()
+              .split("\n")
+              .filter(Boolean);
+            const onlyProtectedDirError = yield* driver
+              .commit(cwd, "feat: protected folder only", "", {
+                stage: { filePaths: [".t3-live/"] },
+              })
+              .pipe(Effect.flip);
+            return { statusPaths, selectedContext, tree, onlyProtectedDirError };
+          }).pipe(Effect.provide(nestedLayer));
+          assert.include(selectedFromFileResult.statusPaths, ".t3-live/");
+          assert.include(selectedFromFileResult.statusPaths, "visible3.txt");
+          assert.isNotNull(selectedFromFileResult.selectedContext);
+          assert.include(selectedFromFileResult.selectedContext!.stagedSummary, "visible3.txt");
+          assert.notInclude(
+            selectedFromFileResult.selectedContext!.stagedPatch,
+            "UNIGNORED_WORKTREE_SECRET",
+          );
+          assert.include(selectedFromFileResult.tree, "visible3.txt");
+          assert.isFalse(
+            selectedFromFileResult.tree.some(
+              (file) => file.includes("secrets") || file.includes(".sqlite"),
+            ),
+            `unexpected protected files in selected (--pathspec-from-file) commit: ${selectedFromFileResult.tree.join(", ")}`,
+          );
+          assert.instanceOf(
+            selectedFromFileResult.onlyProtectedDirError,
+            GitVcsDriver.GitNothingToCommitError,
+          );
+
+          // 4c. Selected-files commit (argv form, Git < 2.25) with the exact statusDetails
+          // selection must also exclude protected roots while committing ordinary files.
+          yield* fileSystem.writeFileString(pathService.join(cwd, "visible4.txt"), "visible4\n");
+          const selectedArgvResult = yield* Effect.gen(function* () {
+            const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const oldGitSpawner = ChildProcessSpawner.make((command) => {
+              if (!ChildProcess.isStandardCommand(command)) {
+                return Effect.die("expected a standard Git command");
+              }
+              if (command.args.at(-1) === "version") {
+                return Effect.succeed(makeSuccessfulHandle("git version 2.24.4\n"));
+              }
+              if (command.args.some((arg) => String(arg).startsWith("--pathspec-from-file"))) {
+                return Effect.succeed(
+                  makeFailedHandle("error: unknown option `pathspec-from-file=-'"),
+                );
+              }
+              return delegate.spawn(command);
+            });
+            const argvDriver = yield* makeGitVcsDriverCore().pipe(
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, oldGitSpawner),
+            );
+            const status = yield* argvDriver.statusDetails(cwd);
+            const statusPaths = status.workingTree.files.map((file) => file.path);
+            yield* argvDriver.commit(cwd, "feat: selected files via argv", "", {
+              stage: { filePaths: statusPaths },
+            });
+            const tree = (yield* git(cwd, ["ls-tree", "-r", "--name-only", "HEAD"]))
+              .trim()
+              .split("\n")
+              .filter(Boolean);
+            return { statusPaths, tree };
+          }).pipe(Effect.provide(nestedLayer));
+          assert.include(selectedArgvResult.statusPaths, ".t3-live/");
+          assert.include(selectedArgvResult.statusPaths, "visible4.txt");
+          assert.include(selectedArgvResult.tree, "visible4.txt");
+          assert.isFalse(
+            selectedArgvResult.tree.some(
+              (file) => file.includes("secrets") || file.includes(".sqlite"),
+            ),
+            `unexpected protected files in selected (argv) commit: ${selectedArgvResult.tree.join(", ")}`,
           );
 
           // 5. Same stage-all prepareCommitContext, commit, and checkpoint capture succeed cleanly when .t3-live/ is gitignored.

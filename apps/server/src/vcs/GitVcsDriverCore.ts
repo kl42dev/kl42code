@@ -3328,16 +3328,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }
       // Status paths are repository-relative, while cwd can be a subdirectory.
       const pathspecs = effectiveFilePaths.map((file) => `:(top,literal)${file}`);
+      const addPathspecs =
+        protectedExcludes.addExcludes.length === 0
+          ? pathspecs
+          : [...pathspecs, ...protectedExcludes.addExcludes];
       const fromStdin = yield* supportsPathspecFromFile(cwd);
       yield* runGit(
         "GitVcsDriver.commit.addSelected",
         cwd,
         fromStdin
           ? [...config, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]
-          : [...config, "add", "-A", "--", ...pathspecs],
+          : [...config, "add", "-A", "--", ...addPathspecs],
         {
           ...(env ? { env } : {}),
-          ...(fromStdin ? { stdin: pathspecs.map((pathspec) => `${pathspec}\0`).join("") } : {}),
+          ...(fromStdin ? { stdin: addPathspecs.map((pathspec) => `${pathspec}\0`).join("") } : {}),
         },
       );
     } else {
@@ -3443,7 +3447,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     }
     return preserveUnselectedConflicts && effectiveFilePaths
-      ? effectiveFilePaths.map((file) => `:(top,literal)${file}`)
+      ? [
+          ...effectiveFilePaths.map((file) => `:(top,literal)${file}`),
+          ...protectedExcludes.addExcludes,
+        ]
       : undefined;
   });
 
