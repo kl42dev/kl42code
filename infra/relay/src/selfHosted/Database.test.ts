@@ -1004,6 +1004,10 @@ if (nativePostgresPort !== undefined) {
       success(["restore-fence", "--quarantine-database", quarantine]);
 
       fixture.administer(`GRANT CONNECT ON DATABASE ${quarantine} TO ${fixture.group}`);
+      expectRefused(
+        run(["reset-admin-password", "fixture-admin", "--password-stdin"]),
+        "Another PostgreSQL login has effective CONNECT",
+      );
       expectRefused(run(offlineAdmin), "Another PostgreSQL login has effective CONNECT");
       expectRefused(run(exit), "Another PostgreSQL login has effective CONNECT");
       fixture.administer(`REVOKE CONNECT ON DATABASE ${quarantine} FROM ${fixture.group}`);

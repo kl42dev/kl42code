@@ -636,6 +636,20 @@ describe("LocalAuth", () => {
     ),
   );
 
+  it.effect("reports the missing quarantine target for a reset in recovery", () =>
+    withDatabase(
+      Effect.gen(function* () {
+        const auth = yield* makeAuth;
+        yield* auth.bootstrapAdmin(admin);
+        yield* VaultRecovery.fenceRestoredAuthority();
+        const result = yield* Effect.result(auth.resetAdminPassword({ ...admin, password: reset }));
+        expect(Result.isFailure(result) && adminPasswordRecoveryMessage(result.failure)).toBe(
+          "Reset inside recovery requires the quarantine database login.",
+        );
+      }),
+    ),
+  );
+
   it.effect("blocks base credentials in recovery and keeps ready auth statement counts", () =>
     withDatabase(
       Effect.gen(function* () {
