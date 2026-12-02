@@ -39,6 +39,7 @@ import {
   serviceLauncherIsRunning,
   serviceLauncherIsServing,
   serviceLauncherLockPath,
+  serviceServingLockPath,
   stateDirOwned,
   writeServiceState,
 } from "./serviceLauncher.ts";
@@ -59,15 +60,9 @@ const spawnHook = vi.hoisted(() => ({
   current: undefined as ((child: NodeChildProcess.ChildProcess) => void) | undefined,
 }));
 
-const failRm = vi.hoisted(() => ({ path: undefined as string | undefined }));
-
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFSP>();
-  const rm: typeof actual.rm = (path, options) =>
-    path === failRm.path
-      ? Promise.reject(Object.assign(new Error("EACCES"), { code: "EACCES" }))
-      : actual.rm(path, options);
-  return { ...actual, rm };
+  return { ...actual };
 });
 
 vi.mock("node:child_process", async (importOriginal) => {
@@ -239,6 +234,60 @@ const runLauncher = async (root: string) => {
   }
 };
 
+const parkLauncher = (baseDir: string, reason: string) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const parked = Promise.withResolvers<void>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+            if (String(chunk).includes(reason)) parked.resolve();
+            return true;
+          }),
+        ),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      );
+      const launcher = new Launcher(baseDir, undefined);
+      const running = launcher.run();
+      yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
+      yield* Effect.promise(() => Promise.race([parked.promise, running]));
+      assert.equal(yield* Effect.promise(() => readServiceLauncherParkReason(baseDir)), reason);
+      yield* Effect.promise(() => launcher.stop("SIGTERM"));
+      yield* Effect.promise(() => running);
+    }),
+  );
+
+it.effect.each(["selection-locked", "service-serving-unproved"] as const)(
+  "parks active startup for %s without spawning",
+  (reason) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { baseDir } = yield* acquireIsolatedHomeFixture("t3-active-park-", {
+        createStateDir: true,
+      });
+      const statePath = path.join(baseDir, "runtime", "service-state.json");
+      yield* Effect.promise(() =>
+        writeServiceState(statePath, {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+        }),
+      );
+      if (reason === "selection-locked") {
+        yield* fs.writeFileString(statePath + ".selection-lock", "unreadable lock");
+      }
+      const serving =
+        reason === "service-serving-unproved"
+          ? new NodeSqlite.DatabaseSync(serviceServingLockPath(baseDir))
+          : undefined;
+      yield* Effect.addFinalizer(() => Effect.sync(() => serving?.close()));
+      serving?.exec("BEGIN EXCLUSIVE;");
+      const childrenBefore = spawnedChildren.length;
+      yield* parkLauncher(baseDir, reason);
+      assert.equal(spawnedChildren.length, childrenBefore);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect.each([
   { label: "adopts a pre-fence snapshot", laterRestore: false, fallback: true },
   { label: "keeps the later restored image", laterRestore: true, fallback: true },
@@ -281,15 +330,17 @@ it.effect.each([
       },
     } as const;
     yield* Effect.promise(() => writeServiceState(statePath, pending));
-    const abandon = Effect.tryPromise({
-      try: () => Launcher.abandonStoppedUpdate(baseDir),
-      catch: (cause) => cause as Error,
-    });
+    const abandon = Effect.promise(() =>
+      Launcher.abandonStoppedUpdate(baseDir).then(
+        (outcome) => ({ outcome }),
+        (cause: unknown) => ({ reason: cause instanceof Error ? cause.message : String(cause) }),
+      ),
+    );
     if (fallback) {
-      assert.equal(yield* abandon, "abandoned");
+      assert.deepEqual(yield* abandon, { outcome: "abandoned" });
     } else {
-      const error = yield* abandon.pipe(Effect.flip);
-      assert.include(error.message, "fallback-preflight-blocked");
+      const error = yield* abandon;
+      assert.include("reason" in error ? error.reason : "", "fallback-preflight-blocked");
     }
     assert.equal(yield* fs.readFileString(snapshot), "previous image");
     assert.equal(yield* fs.readFileString(dbPath), laterRestore ? "live image" : "previous image");
@@ -851,9 +902,7 @@ process.exit(0);
         "{ invalid JSON",
       ]) {
         yield* fs.writeFileString(statePath, contents);
-        yield* Effect.promise(() =>
-          expect(runLauncher(root)).rejects.toThrow("Service state is invalid or unsupported."),
-        );
+        yield* parkLauncher(root, "selection-unreadable");
         assert.equal(yield* fs.readFileString(statePath), contents);
         assert.equal(spawnedChildren.length, childCount);
       }
@@ -871,11 +920,7 @@ process.exit(0);
       yield* fs.writeFileString(statePath, contents);
       const childCount = spawnedChildren.length;
 
-      yield* Effect.promise(() =>
-        expect(runLauncher(root)).rejects.toThrow(
-          "Selected t3@1.0.0 runtime is missing or incomplete.",
-        ),
-      );
+      yield* parkLauncher(root, "active-preflight-missing");
       assert.equal(yield* fs.readFileString(statePath), contents);
       assert.equal(spawnedChildren.length, childCount);
     }),
@@ -1192,7 +1237,7 @@ process.exit(0);
       }),
   );
 
-  it.effect("parks a pending update when its backup cannot be dropped after exit 78", () =>
+  it.effect("parks without dropping the pending update snapshot after exit 78", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -1231,20 +1276,12 @@ process.exit(0);
       yield* Effect.acquireRelease(
         Effect.sync(() =>
           vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
-            if (String(chunk).includes("state-dir-owned")) refused.resolve();
+            if (/state-dir-owned|Another T3 Code server owns/.test(String(chunk)))
+              refused.resolve();
             return true;
           }),
         ),
         (spy) => Effect.sync(() => spy.mockRestore()),
-      );
-      yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          failRm.path = path.join(root, "runtime", "db-backup", "update-1");
-        }),
-        () =>
-          Effect.sync(() => {
-            failRm.path = undefined;
-          }),
       );
       const launcher = new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)));
       const running = launcher.run();
@@ -1256,6 +1293,10 @@ process.exit(0);
       const state = yield* Effect.promise(() => readServiceState(statePath));
       assert.strictEqual(state.activeVersion, "1.0.0");
       assert.strictEqual(state.update?.status, "pending");
+      assert.equal(
+        yield* fs.readFileString(path.join(root, "runtime", "db-backup", "update-1", "database")),
+        "before update",
+      );
     }),
   );
 

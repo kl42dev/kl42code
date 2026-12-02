@@ -1,7 +1,15 @@
 type RuntimeProof = "ready" | "missing" | "blocked";
 
 export interface PendingUpdateFacts {
-  readonly phase: "accept" | "online" | "trial" | "rollback" | "commit" | "operator-abandon";
+  readonly phase:
+    | "accept"
+    | "online"
+    | "trial"
+    | "rollback"
+    | "commit"
+    | "operator-abandon"
+    | "post-capture"
+    | "post-restore";
   readonly stopped: boolean;
   readonly selectionMatches: boolean;
   readonly admission: { readonly ok: true } | { readonly ok: false; readonly reason: string };
@@ -10,6 +18,7 @@ export interface PendingUpdateFacts {
   readonly interrupted: boolean;
   readonly candidate: RuntimeProof;
   readonly fallback: RuntimeProof;
+  readonly operationFailure?: string;
 }
 
 export type PendingUpdateDecision =
@@ -23,6 +32,20 @@ export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUp
   if (facts.stopped) return { action: "stop" };
   if (!facts.selectionMatches) return { action: "park", reason: "selection-changed" };
   if (!facts.admission.ok) return { action: "park", reason: facts.admission.reason };
+  if (facts.operationFailure !== undefined)
+    return { action: "park", reason: facts.operationFailure };
+  if (facts.phase === "post-capture") {
+    if (facts.snapshot !== "matches" || facts.interrupted)
+      return { action: "park", reason: "snapshot-unproved" };
+    return facts.candidate === "ready"
+      ? { action: "resume" }
+      : { action: "park", reason: "candidate-runtime-changed" };
+  }
+  if (facts.phase === "post-restore") {
+    return facts.fallback === "ready" && facts.database === "regular"
+      ? { action: "select-fallback", reason: "restored-snapshot" }
+      : { action: "park", reason: "fallback-preflight-blocked" };
+  }
   if (facts.phase === "operator-abandon") {
     if (facts.database === "unsafe" || (facts.database === "missing" && !facts.interrupted)) {
       return { action: "park", reason: "database-target-unproved" };
