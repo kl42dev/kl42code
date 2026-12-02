@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
@@ -113,6 +114,17 @@ export const ServiceLauncherHostProcess = Context.Reference<ServiceLauncherProce
   },
 );
 
+export const ServiceLauncherStartupContext = Context.Reference<string | undefined>(
+  "t3/cloud/serviceLauncherStartupContext",
+  { defaultValue: () => undefined },
+);
+
+export function takeServiceLauncherContext(environment: NodeJS.ProcessEnv): string | undefined {
+  const context = environment[SERVICE_LAUNCHER_CONTEXT_ENV];
+  delete environment[SERVICE_LAUNCHER_CONTEXT_ENV];
+  return context;
+}
+
 export class ServiceLauncherClient extends Context.Service<
   ServiceLauncherClient,
   {
@@ -134,10 +146,9 @@ export class ServiceLauncherClient extends Context.Service<
 const resolveStartup = Effect.fn("cloud.service_launcher_client.resolve_startup")(
   function* (options?: { readonly currentVersion?: string }) {
     const host = yield* ServiceLauncherHostProcess;
-    const environment = yield* HostProcess.Environment;
     const currentVersion = options?.currentVersion ?? packageJson.version;
     // IPC channels are not inherited; without one, launcher context belongs to an ancestor.
-    const rawContext = host.connected ? environment[SERVICE_LAUNCHER_CONTEXT_ENV] : undefined;
+    const rawContext = host.connected ? yield* ServiceLauncherStartupContext : undefined;
     const context = rawContext === undefined ? undefined : decodeServiceLauncherContext(rawContext);
 
     if (rawContext !== undefined && context === undefined) {
@@ -153,12 +164,25 @@ const resolveStartup = Effect.fn("cloud.service_launcher_client.resolve_startup"
   },
 );
 
-export const resolveTrialUpdateId = resolveStartup().pipe(
-  Effect.map(({ context }) =>
-    context?.update?.status === "pending" && context.update.targetVersion === context.childVersion
-      ? context.update.id
-      : undefined,
-  ),
+export const resolveTrialUpdateId = Effect.fn("cloud.service_launcher_client.trial_update_id")(
+  function* (baseDir: string) {
+    const { context } = yield* resolveStartup();
+    if (
+      context?.update?.status !== "pending" ||
+      context.update.targetVersion !== context.childVersion
+    ) {
+      return undefined;
+    }
+    const { update } = context;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const contextPath = context.updateStatePath ?? update.dbPath;
+    if (!path.isAbsolute(contextPath)) return undefined;
+    const launcherHome = path.dirname(path.dirname(contextPath));
+    const selected = yield* fs.realPath(baseDir);
+    const owning = yield* fs.realPath(launcherHome);
+    return selected === owning ? update.id : undefined;
+  },
   Effect.orElseSucceed(() => undefined),
 );
 
@@ -426,4 +450,3 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
 });
 
 export const layer = Layer.effect(ServiceLauncherClient, make());
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";

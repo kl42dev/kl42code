@@ -1105,7 +1105,7 @@ const layerMakeServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const fs = yield* FileSystem.FileSystem;
-    const trialUpdateId = yield* ServiceLauncherClient.resolveTrialUpdateId;
+    const trialUpdateId = yield* ServiceLauncherClient.resolveTrialUpdateId(config.baseDir);
     yield* SecretStoreAdmission.checkServiceUpdateAdmission(
       config.baseDir,
       config.stateDir,

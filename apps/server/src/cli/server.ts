@@ -12,7 +12,6 @@ import { Command, GlobalFlag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
-import { resolveTrialUpdateId } from "../cloud/serviceLauncherClient.ts";
 import { awaitServiceLauncherStop } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { awaitLauncherLoss } from "../launcherWatch.ts";
@@ -168,7 +167,6 @@ const runServerCommand = Effect.fn("server.runServerCommand")(function* (
   const config = yield* resolveServerConfig(flags, logLevel, {
     ...options,
     selectAutomaticPort,
-    trialUpdateId: yield* resolveTrialUpdateId,
   }).pipe(
     Effect.catchTags({
       SecretStoreAdmissionError: (error) =>

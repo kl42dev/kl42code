@@ -24,7 +24,10 @@ import * as CliError from "effect/cli/CliError";
 
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import { readBootstrapEnvelope } from "../bootstrap.ts";
-import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
+import {
+  resolveServiceLauncherMode,
+  resolveTrialUpdateId,
+} from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
@@ -316,7 +319,6 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     readonly createLockIfMissing?: boolean;
     readonly skipSettingsOnMissingLock?: boolean;
     readonly skipSettingsPreload?: boolean;
-    readonly trialUpdateId?: string | undefined;
     readonly selectAutomaticPort?: (
       preferred: number,
     ) => Effect.Effect<number, NetService.NetError | CliError.UserError>;
@@ -393,13 +395,14 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const derivedPaths = yield* ServerConfig.deriveServerPaths(baseDir, devUrl, {
     baseDirIsExplicit: Option.isSome(explicitBaseDir),
   });
+  const trialUpdateId = yield* resolveTrialUpdateId(baseDir);
   // An interactive CLI must not start over a discovered server. Lifetime locking
   // and supervisor handoff are separate; this preflight cannot arbitrate two starts.
   if (options?.rejectRunningServer && mode === "web") {
     yield* SecretStoreAdmission.checkServiceUpdateAdmission(
       baseDir,
       derivedPaths.stateDir,
-      options.trialUpdateId,
+      trialUpdateId,
     );
     const runtime = yield* readPersistedServerRuntimeState(derivedPaths.serverRuntimeStatePath);
     // A killed container can leave a record with the new server's own PID.
@@ -426,7 +429,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
           baseDir,
           stateDir: derivedPaths.stateDir,
           settingsPath: derivedPaths.settingsPath,
-          trialUpdateId: options?.trialUpdateId,
+          trialUpdateId,
           ...(options?.createLockIfMissing === undefined
             ? {}
             : { createLockIfMissing: options.createLockIfMissing }),

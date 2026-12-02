@@ -18,6 +18,10 @@ import { appCommand } from "./cli/app.ts";
 import { browserCommand } from "./cli/browser.ts";
 import { pairCommand } from "./cli/pair.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
+import {
+  ServiceLauncherStartupContext,
+  takeServiceLauncherContext,
+} from "./cloud/serviceLauncherClient.ts";
 import { extendConnectionAttemptTimeout, keepOutboundFetchOnHttp1 } from "./outboundHttp.ts";
 import { sharedServerCommandFlags } from "./cli/config.ts";
 import { projectCommand } from "./cli/project.ts";
@@ -122,6 +126,7 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
 export const cli = makeCli();
 
 export function runCli() {
+  const launcherContext = takeServiceLauncherContext(process.env);
   extendConnectionAttemptTimeout();
   keepOutboundFetchOnHttp1();
   offerCliInstall({
@@ -142,6 +147,7 @@ export function runCli() {
     ),
     Effect.scoped,
     Effect.provide(layerCliRuntime),
+    Effect.provideService(ServiceLauncherStartupContext, launcherContext),
     NodeRuntime.runMain,
   );
 }

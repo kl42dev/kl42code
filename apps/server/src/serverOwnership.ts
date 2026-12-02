@@ -22,9 +22,11 @@ import {
   resolveInstalledBootServiceUnitPath,
   withLinuxUserManagerEnv,
 } from "./cloud/bootService.ts";
-import { ServiceLauncherHostProcess } from "./cloud/serviceLauncherClient.ts";
 import {
-  SERVICE_LAUNCHER_CONTEXT_ENV,
+  ServiceLauncherHostProcess,
+  ServiceLauncherStartupContext,
+} from "./cloud/serviceLauncherClient.ts";
+import {
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STATE_FILE,
   compareExactServiceVersions,
@@ -109,7 +111,7 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
   function* (stateDir: string) {
     if (
       (yield* ServiceLauncherHostProcess).connected &&
-      (yield* HostProcess.Environment)[SERVICE_LAUNCHER_CONTEXT_ENV] !== undefined
+      (yield* ServiceLauncherStartupContext) !== undefined
     ) {
       return undefined;
     }
