@@ -14,6 +14,10 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
+import type {
+  PrepareCopyProvenanceInput,
+  PrepareCopyProvenanceResult,
+} from "./skillCopyProvenance.ts";
 import type { SkillMutationTree } from "./SkillMutationTree.ts";
 import * as WorkerMain from "./skillMutationWorkerMain.ts";
 import { SkillTreeNativeError } from "./skillTreeNative.ts";
@@ -90,6 +94,9 @@ export function resolveSkillMutationWorkerLaunch(input: {
 export class SkillMutationWorker extends Context.Service<
   SkillMutationWorker,
   {
+    readonly prepareCopy: (
+      input: PrepareCopyProvenanceInput,
+    ) => WorkerOp<PrepareCopyProvenanceResult>;
     readonly publishCopy: (...args: Parameters<TreeSvc["publishCopy"]>) => WorkerOp<SkillTreeImage>;
     readonly observe: (...args: Parameters<TreeSvc["observe"]>) => WorkerOp<Obs>;
     readonly createSetupParent: (
@@ -306,6 +313,9 @@ const make = Effect.gen(function* () {
       : { op: "observe", proof, slot: slot as WorkerMain.WorkerRootSlot };
 
   return SkillMutationWorker.of({
+    prepareCopy: Effect.fn("SkillMutationWorker.prepareCopy")((input) =>
+      runJob<PrepareCopyProvenanceResult>({ op: "prepareCopy", input }),
+    ),
     publishCopy: Effect.fn("SkillMutationWorker.publishCopy")(
       (proof, expected, operationId, plan) =>
         runJob<SkillTreeImage>({ op: "publishCopy", proof, expected, operationId, plan }),

@@ -215,6 +215,8 @@ const makeHarness = Effect.fn("SkillOperationExecutor.testHarness")(function* (
   const fakeWorkerLayer = Layer.succeed(
     Worker.SkillMutationWorker,
     Worker.SkillMutationWorker.of({
+      prepareCopy: () =>
+        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       publishCopy: () =>
         Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       observe: (...args) => {
@@ -4923,6 +4925,75 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
             assert.isTrue(dispatchedHarness.dispatches.some((job) => job.op === "listLeftovers"));
           }
         }
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "runs commitApplied inside the final settlement durable transaction and rolls back marker, finish, and rows together on SQL error",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        yield* h.executor.classifyOnStart();
+
+        // 1. Success path: commitApplied commits atomically with final markStepDone and finish("applied").
+        yield* h.sql`CREATE TABLE test_commit_applied (op_id TEXT PRIMARY KEY)`;
+        const revOk = yield* issueReview(h.reviews);
+        const resOk = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revOk.reviewId,
+          requestId: SkillOperationRequestId.make("req-commit-applied-ok"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                commitApplied: (opId) =>
+                  Effect.asVoid(h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`),
+              }),
+            ),
+        });
+        assert.strictEqual(resOk.operation.status, "applied");
+        assert.strictEqual(resOk.operation.steps[0]?.state, "done");
+        const committedRows = yield* h.sql<{ readonly op_id: string }>`
+          SELECT op_id FROM test_commit_applied
+        `;
+        assert.deepStrictEqual(committedRows, [{ op_id: resOk.operation.opId }]);
+
+        // 2. Rollback path: a SQL failure inside commitApplied rolls back markStepDone, finish, and table write together.
+        const revRollback = yield* issueReview(h.reviews);
+        const rollbackReqId = SkillOperationRequestId.make("req-commit-applied-rollback");
+        const err = yield* Effect.flip(
+          h.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revRollback.reviewId,
+            requestId: rollbackReqId,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  commitApplied: (opId) =>
+                    Effect.gen(function* () {
+                      yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
+                      // Trigger a real SQLite constraint error inside the same durable transaction.
+                      yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
+                    }),
+                }),
+              ),
+          }),
+        );
+        assert.strictEqual(err.reason, "storage-error");
+
+        const pendingRow = yield* h.journal.findByRequest(SESSION_1, rollbackReqId);
+        assert.isDefined(pendingRow);
+        assert.strictEqual(pendingRow?.status, "pending");
+        assert.strictEqual(pendingRow?.steps[0]?.state, "pending");
+        const rowsAfterRollback = yield* h.sql<{ readonly op_id: string }>`
+          SELECT op_id FROM test_commit_applied
+        `;
+        assert.deepStrictEqual(rowsAfterRollback, [{ op_id: resOk.operation.opId }]);
       }).pipe(Effect.provide(runLayer)),
   );
 });

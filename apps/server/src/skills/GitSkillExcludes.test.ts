@@ -1518,4 +1518,75 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         ).toEqual({ status: "unavailable", changed: false, stage: "platform" });
       }).pipe(Effect.provide(serviceLayer)),
   );
+
+  it.effect(
+    "inspects exclude state read-only without creating info directory or taking write flock",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* repoFixture();
+        const excludes = yield* Excludes.GitSkillExcludes;
+
+        // 1. no-git-directory passes through read-only.
+        expect(
+          yield* excludes.inspect({
+            target: {
+              boundary: fx.registeredTarget().boundary,
+              git: { kind: "none", reason: "no-repository" },
+            },
+            environmentId: ENV_A,
+          }),
+        ).toEqual({ status: "no-git-directory", reason: "no-repository" });
+
+        // 2. Missing info directory returns blockPresent: false without creating info/.
+        NodeFS.rmSync(fx.infoDir, { recursive: true, force: true });
+        expect(NodeFS.existsSync(fx.infoDir)).toBe(false);
+        const missingInfo = yield* excludes.inspect({
+          target: fx.registeredTarget(),
+          environmentId: ENV_A,
+        });
+        expect(missingInfo).toEqual({
+          status: "ok",
+          blockPresent: false,
+          blockDigest: null,
+          hasReservedSlotRules: false,
+          managedLeaves: [],
+        });
+        expect(NodeFS.existsSync(fx.infoDir)).toBe(false);
+
+        // 3. After sync, inspect returns matching digest, reserved-slot flag, managed leaves, and effective verification.
+        const synced = yield* excludes.sync({
+          target: fx.registeredTarget(),
+          environmentId: ENV_A,
+          rules: { managedLinkLeaves: ["review", "my skill"], slotsInUse: true },
+          verifyPaths: [STAGE_SLOT],
+        });
+        expect(synced.status).toBe("effective");
+        if (synced.status !== "effective") return;
+
+        const mtimeBefore = NodeFS.statSync(fx.excludeFile).mtimeMs;
+        const inspected = yield* excludes.inspect({
+          target: fx.registeredTarget(),
+          environmentId: ENV_A,
+          verifyPaths: [STAGE_SLOT],
+        });
+        expect(inspected).toEqual({
+          status: "ok",
+          blockPresent: true,
+          blockDigest: synced.blockDigest,
+          hasReservedSlotRules: true,
+          managedLeaves: ["my skill", "review"],
+          verification: { status: "effective" },
+        });
+        expect(NodeFS.statSync(fx.excludeFile).mtimeMs).toBe(mtimeBefore);
+
+        // 4. Malformed block reports unavailable stage parse without editing exclude.
+        NodeFS.writeFileSync(fx.excludeFile, `# BEGIN T3-SKILLS ${ENV_A}\n/.t3-skill-stage-*\n`);
+        expect(
+          yield* excludes.inspect({
+            target: fx.registeredTarget(),
+            environmentId: ENV_A,
+          }),
+        ).toEqual({ status: "unavailable", stage: "parse" });
+      }).pipe(Effect.provide(serviceLayer)),
+  );
 });

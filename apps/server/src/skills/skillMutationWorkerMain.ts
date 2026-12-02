@@ -1,5 +1,10 @@
 // oxlint-disable t3code/no-global-process-runtime -- Dedicated child IPC entrypoint outside the server layer.
-import { LibraryContentDigest as Digest } from "@t3tools/contracts/library";
+import {
+  LibraryComponentId,
+  LibraryContentDigest as Digest,
+  LibraryPackageId,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
 import {
   SkillOperationId as OpId,
   SkillOperationTargetIdentity,
@@ -11,6 +16,11 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { SKILL_MATERIALIZATION_LIMITS as LIMITS } from "../library/librarySkillMaterializationPlan.ts";
+import {
+  prepareCopyProvenance,
+  type PrepareCopyProvenanceInput,
+  type PrepareCopyProvenanceResult,
+} from "./skillCopyProvenance.ts";
 import type { ProvedSetupParents, ProvedTarget } from "./SkillMutationTarget.ts";
 import * as Tree from "./SkillMutationTree.ts";
 import { isSkillTreeNativeError, SkillTreeNativeError } from "./skillTreeNative.ts";
@@ -117,8 +127,38 @@ const CopyPlanS = Struct({
   descriptorDigest: Digest,
   files: Arr(Struct({ path: Str, bytes: Schema.Uint8Array, executable: Schema.Boolean })),
 });
+const PrepareCopyInputS = Struct({
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+  componentId: LibraryComponentId,
+  spaceHint: opt(Str),
+  files: Arr(Struct({ path: Str, bytes: Schema.Uint8Array, executable: Schema.Boolean })),
+});
+const PrepareCopyFailureReasonS = Lits([
+  "invalid-input",
+  "invalid-frontmatter",
+  "unsupported-layout",
+  "limit",
+]);
+const PrepareCopyResultS = Union([
+  Struct({
+    ok: Lit(true),
+    provenanceKind: Lits(["frontmatter", "db-only"]),
+    portableDigest: NullOr(Str),
+    descriptorDigest: Digest,
+    skillMdBytes: Schema.Uint8Array,
+    fileCount: NonNeg,
+    totalBytes: NonNeg,
+  }),
+  Struct({
+    ok: Lit(false),
+    reason: PrepareCopyFailureReasonS,
+    detail: Str,
+  }),
+]);
 const TargetOp = { proof: TargetProofS, operationId: OpId };
 const JobS = Union([
+  Struct({ op: Lit("prepareCopy"), input: PrepareCopyInputS }),
   Struct({ op: Lit("publishCopy"), ...TargetOp, expected: AbsentS, plan: CopyPlanS }),
   Struct({ op: Lit("observe"), proof: TargetProofS, slot: opt(SlotS) }),
   Struct({ op: Lit("observe"), proof: SetupProofS, slot: RootSlotS }),
@@ -194,12 +234,14 @@ export type SkillMutationWorkerResult =
   | ReadonlyArray<typeof SlotS.Type>
   | typeof SetupImageS.Type
   | typeof IdS.Type
-  | typeof SetupObservationS.Type;
+  | typeof SetupObservationS.Type
+  | PrepareCopyProvenanceResult;
 
 const decodeJobS = dec(JobS);
 const decodeEnvS = dec(EnvelopeS);
 const decodeTree = dec(TreeImageS);
 const RESULT_DECODERS = {
+  prepareCopy: dec(PrepareCopyResultS),
   publishCopy: decodeTree,
   quarantine: decodeTree,
   restore: decodeTree,
@@ -237,7 +279,13 @@ function measureBytes(v: unknown, limit: number, stage = -1, depth = 0): number 
   let total = 16;
   for (const [k, val] of Array.isArray(v) ? v.entries() : Object.entries(v)) {
     const next =
-      stage === 0 && k === "plan" ? 1 : stage === 1 && k === "files" ? 2 : stage === 2 ? 3 : -1;
+      stage === 0 && (k === "plan" || k === "input")
+        ? 1
+        : stage === 1 && k === "files"
+          ? 2
+          : stage === 2
+            ? 3
+            : -1;
     const len =
       (typeof k === "string" ? Buffer.byteLength(k, "utf8") + 8 : 0) +
       (stage === 3 && k === "bytes" && val instanceof Uint8Array
@@ -266,10 +314,31 @@ export function decodeWorkerJob(
 ): { readonly ok: true; readonly job: SkillMutationWorkerJob } | typeof TOO_LARGE | typeof BAD_JOB {
   if (!isRec(raw) || typeof raw.op !== "string") return BAD_JOB;
   const maxMeta = SKILL_WORKER_MAX_METADATA_BYTES;
-  if (measureBytes(raw, maxMeta, raw.op === "publishCopy" ? 0 : -1) > maxMeta) return TOO_LARGE;
+  if (
+    measureBytes(raw, maxMeta, raw.op === "publishCopy" || raw.op === "prepareCopy" ? 0 : -1) >
+    maxMeta
+  )
+    return TOO_LARGE;
   const decoded = decodeJobS(raw);
   if (Option.isNone(decoded)) return BAD_JOB;
   const job = decoded.value;
+  if (job.op === "prepareCopy") {
+    const { files, spaceHint } = job.input;
+    if (files.length > LIMITS.maxFiles || (spaceHint !== undefined && tooLong(spaceHint))) {
+      return TOO_LARGE;
+    }
+    let total = 0;
+    for (const f of files) {
+      const n = f.bytes.byteLength;
+      if (tooLong(f.path) || n > LIMITS.maxFileBytes || (total += n) > LIMITS.maxTotalBytes)
+        return TOO_LARGE;
+    }
+    const input: PrepareCopyProvenanceInput = {
+      ...job.input,
+      files: files.map((f) => ({ ...f, bytes: unpool(f.bytes) })),
+    };
+    return { ok: true, job: { op: "prepareCopy", input } };
+  }
   const p = job.proof;
   if (
     tooLong(p.boundary.path) ||
@@ -331,6 +400,7 @@ const send = (message: SkillMutationWorkerMessage, onSent?: () => void) => {
   }
 };
 const runJobInChild = (t: TreeSvc, j: Job): Effect.Effect<SkillMutationWorkerResult, TreeErr> => {
+  if (j.op === "prepareCopy") return Effect.succeed(prepareCopyProvenance(j.input));
   if (j.op === "publishCopy") return t.publishCopy(toT(j.proof), j.expected, j.operationId, j.plan);
   if (j.op === "quarantine") return t.quarantine(toT(j.proof), j.expected, j.operationId);
   if (j.op === "restore") return t.restore(toT(j.proof), j.expected, j.operationId, j.quarantined);

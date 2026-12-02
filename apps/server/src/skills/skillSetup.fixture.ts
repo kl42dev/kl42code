@@ -203,6 +203,8 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
           : Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }));
 
       const service: Worker.SkillMutationWorker["Service"] = {
+        prepareCopy: () =>
+          Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
         publishCopy: (proof, expected, operationId, plan) =>
           ensureHost(tree.publishCopy(proof, expected, operationId, plan)),
         observe: (...args) => ensureHost(tree.observe(...args)),
@@ -223,6 +225,8 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
           }
           const validJob = decoded.job;
           switch (validJob.op) {
+            case "prepareCopy":
+              return service.prepareCopy(validJob.input);
             case "publishCopy":
               return service.publishCopy(
                 validJob.proof as never,

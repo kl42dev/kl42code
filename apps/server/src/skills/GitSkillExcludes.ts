@@ -11,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import { sha256Digest } from "../library/libraryRevision.ts";
 import {
   makeCheckSkillGitIgnore,
   makeListSkillGitTrackedPaths,
@@ -23,10 +24,13 @@ import {
   isValidExcludeEnvironmentId,
   isValidExcludeVerifyPath,
   isValidManagedLinkLeaf,
+  parseSkillExcludeFile,
   planSkillExcludeEdit,
+  renderManagedLinkExcludeRule,
   SKILL_EXCLUDE_MAX_BYTES,
   SKILL_EXCLUDE_TEMP_PREFIX,
   SKILL_NEUTRAL_ROOT,
+  SKILL_RESERVED_EXCLUDE_LINES,
   SKILL_RESERVED_INDEX_GLOBS,
   type SkillExcludeRules,
 } from "./skillGitPaths.ts";
@@ -64,6 +68,36 @@ export type GitSkillExcludeSyncInput = {
   readonly rules: SkillExcludeRules;
   readonly verifyPaths: ReadonlyArray<string>;
 };
+
+export type GitSkillExcludeInspectInput = {
+  readonly target: GitSkillExcludeTarget;
+  readonly environmentId: EnvironmentId;
+  readonly verifyPaths?: ReadonlyArray<string>;
+};
+
+export type GitSkillExcludeInspection =
+  | {
+      readonly status: "no-git-directory";
+      readonly reason: Extract<ProvedTarget["git"], { readonly kind: "none" }>["reason"];
+    }
+  | {
+      readonly status: "ok";
+      readonly blockPresent: boolean;
+      readonly blockDigest: string | null;
+      readonly hasReservedSlotRules: boolean;
+      readonly managedLeaves: ReadonlyArray<string>;
+      readonly verification?:
+        | { readonly status: "effective" }
+        | {
+            readonly status: "ineffective";
+            readonly name: string;
+            readonly obstruction: GitSkillExcludeObstruction;
+          };
+    }
+  | {
+      readonly status: "unavailable";
+      readonly stage: GitSkillExcludeUnavailableStage;
+    };
 
 export type GitSkillExcludeObstruction = "negated" | "tracked" | "not-ignored";
 
@@ -121,6 +155,9 @@ export class GitSkillExcludes extends Context.Service<
     readonly sync: (
       input: GitSkillExcludeSyncInput,
     ) => Effect.Effect<GitSkillExcludeOutcome, GitSkillExcludeInvalidRuleError>;
+    readonly inspect: (
+      input: GitSkillExcludeInspectInput,
+    ) => Effect.Effect<GitSkillExcludeInspection, GitSkillExcludeInvalidRuleError>;
   }
 >()("t3/skills/GitSkillExcludes") {}
 
@@ -464,6 +501,137 @@ type UnderLockResult =
       readonly stage: GitSkillExcludeUnavailableStage;
     };
 
+type InspectReadResult =
+  | {
+      readonly status: "ok";
+      readonly blockPresent: boolean;
+      readonly blockDigest: string | null;
+      readonly hasReservedSlotRules: boolean;
+      readonly managedLeaves: ReadonlyArray<string>;
+    }
+  | {
+      readonly status: "unavailable";
+      readonly stage: GitSkillExcludeUnavailableStage;
+    };
+
+function extractManagedLeavesFromRules(
+  ruleLines: ReadonlyArray<string>,
+): ReadonlyArray<string> | null {
+  const reservedSet = new Set<string>(SKILL_RESERVED_EXCLUDE_LINES);
+  const prefix = `/${SKILL_NEUTRAL_ROOT}/`;
+  const leaves = new Set<string>();
+  for (const line of ruleLines) {
+    if (reservedSet.has(line)) {
+      continue;
+    }
+    if (!line.startsWith(prefix)) {
+      return null;
+    }
+    const rawSegment = line.slice(prefix.length);
+    const unescaped = rawSegment.replace(/\\([\\*?[\]!# ])/gu, "$1");
+    if (!isValidManagedLinkLeaf(unescaped) || renderManagedLinkExcludeRule(unescaped) !== line) {
+      return null;
+    }
+    leaves.add(unescaped);
+  }
+  return [...leaves].toSorted((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+}
+
+function readBlockReadOnly(params: {
+  readonly load: typeof openSkillTreeNative;
+  readonly platform: NodeJS.Platform;
+  readonly architecture: NodeJS.Architecture;
+  readonly target: OwnedGitTarget;
+  readonly environmentId: EnvironmentId;
+  readonly path: Path.Path;
+}): InspectReadResult {
+  let stage: GitSkillExcludeUnavailableStage = "platform";
+  try {
+    using scope = new DisposableStack();
+    const { native } = scope.use(params.load(params.platform, params.architecture));
+
+    stage = "proof";
+    const held = holdProofDirectories(native, params.target, params.path, scope);
+
+    stage = "info-dir";
+    let infoFd: number;
+    try {
+      infoFd = holdDescriptor(native, native.openDirectory(held.commonDirFd, "info"), scope);
+    } catch (error) {
+      if (isSkillTreeNativeError(error) && error.reason === "missing") {
+        return {
+          status: "ok",
+          blockPresent: false,
+          blockDigest: null,
+          hasReservedSlotRules: false,
+          managedLeaves: [],
+        };
+      }
+      throw new StageFailure({ stage: "info-dir" });
+    }
+    const infoStat = native.stat(infoFd);
+    const namedInfo = native.statAt(held.commonDirFd, "info");
+    if (
+      infoStat.kind !== "directory" ||
+      infoStat.dev !== held.commonStat.dev ||
+      namedInfo === null ||
+      namedInfo.kind !== "directory" ||
+      !sameIdentity(namedInfo, infoStat) ||
+      !recheckProofAndInfo(native, params.target, held, infoStat)
+    ) {
+      throw new StageFailure({ stage: "info-dir" });
+    }
+
+    stage = "exclude-file";
+    const { existingBytes } = readExcludeFile(native, infoFd, infoStat);
+
+    stage = "parse";
+    const parsed = parseSkillExcludeFile(existingBytes ?? new Uint8Array(0), params.environmentId);
+    if (!parsed.ok) {
+      throw new StageFailure({ stage: "parse" });
+    }
+    if (parsed.block === null) {
+      return {
+        status: "ok",
+        blockPresent: false,
+        blockDigest: null,
+        hasReservedSlotRules: false,
+        managedLeaves: [],
+      };
+    }
+    if (parsed.block.ruleLines === null) {
+      throw new StageFailure({ stage: "parse" });
+    }
+    const managedLeaves = extractManagedLeavesFromRules(parsed.block.ruleLines);
+    if (managedLeaves === null) {
+      throw new StageFailure({ stage: "parse" });
+    }
+    const hasReservedSlotRules = SKILL_RESERVED_EXCLUDE_LINES.every((rule) =>
+      parsed.block!.ruleLines!.includes(rule),
+    );
+    const blockDigest = sha256Digest(
+      [
+        `# BEGIN T3-SKILLS ${params.environmentId}`,
+        ...parsed.block.ruleLines,
+        `# END T3-SKILLS ${params.environmentId}`,
+      ].join("\n") + "\n",
+    );
+    return {
+      status: "ok",
+      blockPresent: true,
+      blockDigest,
+      hasReservedSlotRules,
+      managedLeaves,
+    };
+  } catch (caught) {
+    const error = caught instanceof SuppressedError ? (caught.error as unknown) : caught;
+    if (isStageFailure(error)) {
+      return { status: "unavailable", stage: error.stage };
+    }
+    return { status: "unavailable", stage };
+  }
+}
+
 function applyUnderLock(params: {
   readonly load: typeof openSkillTreeNative;
   readonly platform: NodeJS.Platform;
@@ -786,7 +954,58 @@ const make = Effect.gen(function* () {
     },
   );
 
-  return GitSkillExcludes.of({ sync });
+  const inspect: GitSkillExcludes["Service"]["inspect"] = Effect.fn("GitSkillExcludes.inspect")(
+    function* (input) {
+      if (input.target.git.kind === "none") {
+        return { status: "no-git-directory", reason: input.target.git.reason };
+      }
+      if (!isValidExcludeEnvironmentId(input.environmentId)) {
+        return yield* new GitSkillExcludeInvalidRuleError({ field: "environment-id" });
+      }
+      const verifyPaths = input.verifyPaths ?? [];
+      for (const verifyPath of verifyPaths) {
+        if (!isValidExcludeVerifyPath(verifyPath)) {
+          return yield* new GitSkillExcludeInvalidRuleError({ field: "verify-path" });
+        }
+      }
+
+      const load = yield* LoadSkillTreeNative;
+      const ownedTarget: OwnedGitTarget = {
+        boundary: input.target.boundary,
+        git: input.target.git,
+      };
+      const read = readBlockReadOnly({
+        load,
+        platform,
+        architecture,
+        target: ownedTarget,
+        environmentId: input.environmentId,
+        path,
+      });
+      if (read.status !== "ok") {
+        return read;
+      }
+      if (input.verifyPaths === undefined) {
+        return read;
+      }
+
+      const verified = yield* verifyWithGit({
+        target: ownedTarget,
+        checkReservedGlobs: true,
+        managedLeaves: read.managedLeaves,
+        verifyPaths,
+      });
+      if (verified.status === "unavailable") {
+        return { status: "unavailable", stage: "verify" };
+      }
+      return {
+        ...read,
+        verification: verified,
+      };
+    },
+  );
+
+  return GitSkillExcludes.of({ sync, inspect });
 });
 
 /** @public Consumed by S2-C when the operation handlers land. */

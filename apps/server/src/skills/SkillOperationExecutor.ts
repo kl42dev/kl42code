@@ -88,6 +88,11 @@ export type SkillOperationSealedPlan = {
   readonly steps: readonly SkillOperationStep[];
   readonly checkLive?: Effect.Effect<boolean, SqlError.SqlError>;
   readonly observer?: SkillOperationObserver;
+  /** Runs inside the final settlement durable transaction after markStepDone and before finish("applied"). */
+  readonly commitApplied?: (
+    opId: SkillOps.SkillOperationId,
+    operation: SkillJournalOperation,
+  ) => Effect.Effect<void, SqlError.SqlError | SkillOperationExecutorError>;
 };
 
 export type SkillOperationExecuteRequest = {
@@ -446,12 +451,14 @@ const make = Effect.gen(function* () {
         ? Effect.succeed("conflict")
         : classifyObservedLivePrefix(worker, currentOperation, observer);
 
-    const handleTransactionFailure = (error: SkillOperationJournalFailure) =>
+    const handleTransactionFailure = (
+      error: SkillOperationJournalFailure | SkillOperationExecutorError,
+    ) =>
       Effect.andThen(
         isSqlError(error)
           ? logSettlementWarning("Settlement SQL failed", error, opId)
           : Effect.void,
-        Effect.fail(toJournalRefusal(error)),
+        Effect.fail(error._tag === "SkillOperationExecutorError" ? error : toJournalRefusal(error)),
       );
 
     const asReservedResult = (persisted?: SkillJournalOperation): SkillOperationExecuteResult => ({
@@ -576,6 +583,9 @@ const make = Effect.gen(function* () {
         );
         if (terminalStatus === null) {
           return;
+        }
+        if (terminalStatus === "applied" && sealedPlan.commitApplied !== undefined) {
+          yield* sealedPlan.commitApplied(opId, candidateOperation);
         }
         yield* journal.finish(
           opId,

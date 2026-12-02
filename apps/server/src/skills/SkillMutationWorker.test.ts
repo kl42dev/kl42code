@@ -1446,4 +1446,77 @@ describe("SkillMutationWorker", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
   );
+
+  it.live(
+    "prepares max 512-file / 32 MiB Copy provenance off-loop in the child worker without probing copy mask",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const events: Array<Worker.SkillMutationWorkerEvent> = [];
+          const payloadSize = 64 * 1024;
+          const skillMdText = `---\nname: max-copy\ndescription: "Ünicode 🚀 max Copy"\n---\n# Max Copy\n`;
+          const files = [
+            { path: "SKILL.md", bytes: Buffer.from(skillMdText, "utf8"), executable: false },
+            ...Array.from({ length: LIMITS.maxFiles - 1 }, (_, index) => ({
+              path: `data/file-${String(index).padStart(3, "0")}.bin`,
+              bytes: Buffer.alloc(payloadSize - (index === 0 ? 4096 : 0), (index % 251) + 1),
+              executable: index % 17 === 0,
+            })),
+          ];
+
+          let loopTurns = 0;
+          let loopHandle: ReturnType<typeof setImmediate> | null = null;
+          const pumpLoop = () => {
+            loopTurns += 1;
+            loopHandle = setImmediate(pumpLoop);
+          };
+          const stopLoop = () => {
+            if (loopHandle !== null) {
+              clearImmediate(loopHandle);
+              loopHandle = null;
+            }
+          };
+
+          const workerScope = yield* Scope.make();
+          const workerContext = yield* Layer.buildWithScope(
+            Layer.fresh(Worker.layer).pipe(
+              Layer.provide(
+                Layer.succeed(Worker.SkillMutationWorkerConfig, {
+                  onEvent: (event) => {
+                    events.push(event);
+                    if (event.type === "started" && event.id === 1) {
+                      loopHandle = setImmediate(pumpLoop);
+                    } else if (event.type === "settled" && event.id === 1) {
+                      stopLoop();
+                    }
+                  },
+                }),
+              ),
+            ),
+            workerScope,
+          );
+          const worker = Context.get(workerContext, Worker.SkillMutationWorker);
+
+          const prepared = yield* worker
+            .prepareCopy({
+              packageId: "ws-max" as never,
+              revisionId: `sha256:${"a".repeat(64)}` as never,
+              componentId: "max-copy" as never,
+              files,
+            })
+            .pipe(
+              Effect.ensuring(Effect.sync(stopLoop)),
+              Effect.ensuring(Scope.close(workerScope, Exit.void)),
+            );
+
+          assert.strictEqual(prepared.ok, true);
+          if (!prepared.ok) return;
+          assert.strictEqual(prepared.provenanceKind, "frontmatter");
+          assert.match(prepared.portableDigest ?? "", /^[0-9a-f]{64}$/u);
+          assert.strictEqual(prepared.fileCount, LIMITS.maxFiles);
+          assert.isAbove(loopTurns, 0);
+        }),
+      ),
+  );
 });

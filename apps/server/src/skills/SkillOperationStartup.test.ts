@@ -179,6 +179,8 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
   const fakeWorkerLayer = Layer.succeed(
     Worker.SkillMutationWorker,
     Worker.SkillMutationWorker.of({
+      prepareCopy: () =>
+        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       publishCopy: () =>
         Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       observe: (...args) => {
