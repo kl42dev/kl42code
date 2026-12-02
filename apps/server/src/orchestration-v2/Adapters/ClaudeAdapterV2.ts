@@ -14276,6 +14276,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ) {
               return { identity, resolution: { status: "parked", reason: "managedRestriction" } };
             }
+            const isClaudeDriver = CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent;
             const turnRoute = yield* readClaudeContextPolicyRoute({
               config: adapterOptions.settings,
               environment,
@@ -14283,6 +14284,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               launchSettings,
               providerFlagSettings,
               managedEnv: managed.env,
+              strictCustomEndpoint: isClaudeDriver,
             }).pipe(
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.provideService(Path.Path, path),
@@ -14297,9 +14299,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ) {
               return { identity, resolution: { status: "parked", reason: "unsupportedThreshold" } };
             }
-            const isCustomEndpoint = qualification.endpoint !== CLAUDE_FIRST_PARTY_ENDPOINT;
+            const isCustomEndpoint =
+              isClaudeDriver && qualification.endpoint !== CLAUDE_FIRST_PARTY_ENDPOINT;
             let observedApiProvider: string | undefined;
-            if (CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent) {
+            if (isClaudeDriver) {
               if (isCustomEndpoint) {
                 const pinBlocker = yield* findClaudeCustomEndpointPinBlocker({
                   config: adapterOptions.settings,
@@ -14388,7 +14391,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               identity,
               resolution,
               ...(observedApiProvider === undefined ? {} : { observedApiProvider }),
-              verifiedEndpoint: qualification.endpoint,
+              ...(isClaudeDriver ? { verifiedEndpoint: qualification.endpoint } : {}),
               qualification: {
                 cliVersion: qualification.cliVersion,
                 reserveTokens: qualification.reserveTokens,

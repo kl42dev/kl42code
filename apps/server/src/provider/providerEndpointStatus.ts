@@ -254,13 +254,50 @@ export function isClaudeEnvTruthy(value: unknown): boolean {
   );
 }
 
+function normalizeLegacyClaudeApiEndpoint(baseUrl: unknown): string | null {
+  if (baseUrl === undefined) return CLAUDE_FIRST_PARTY_ENDPOINT;
+  if (typeof baseUrl !== "string") return null;
+  const trimmed = baseUrl.trim();
+  if (trimmed.length === 0) return CLAUDE_FIRST_PARTY_ENDPOINT;
+  const url = URL.parse(trimmed);
+  if (
+    url === null ||
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.hostname.length === 0 ||
+    url.username.length > 0 ||
+    url.password.length > 0 ||
+    url.search.length > 0 ||
+    url.hash.length > 0
+  ) {
+    return null;
+  }
+  const pathname = url.pathname.replace(/\/+$/, "");
+  return `${url.protocol}//${url.host}${pathname}`;
+}
+
+function normalizeClaudeRouteEndpoint(
+  baseUrl: unknown,
+  strictCustomEndpoint: boolean,
+): string | null {
+  const legacy = normalizeLegacyClaudeApiEndpoint(baseUrl);
+  // Keep the base normalizer for first-party routes and non-Claude drivers (e.g. oMLX).
+  if (!strictCustomEndpoint || legacy === CLAUDE_FIRST_PARTY_ENDPOINT) {
+    return legacy;
+  }
+  return normalizeClaudeApiEndpoint(baseUrl);
+}
+
 function buildClaudeContextPolicyRoute(input: {
   readonly baseUrl: unknown;
   readonly apiProvider?: string | undefined;
   readonly nonFirstPartyBackendFlags?: ReadonlyArray<unknown>;
+  readonly strictCustomEndpoint?: boolean;
 }): ProviderContextPolicyRoute {
   return {
-    normalizedEndpoint: normalizeClaudeApiEndpoint(input.baseUrl),
+    normalizedEndpoint: normalizeClaudeRouteEndpoint(
+      input.baseUrl,
+      input.strictCustomEndpoint ?? true,
+    ),
     ...(input.apiProvider === undefined ? {} : { apiProvider: input.apiProvider }),
     usesCloudBackendEnv: (input.nonFirstPartyBackendFlags ?? []).some(isClaudeEnvTruthy),
   };
@@ -379,6 +416,7 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
     readonly providerFlagSettings?: ClaudeRouteFlagSettings | undefined;
     readonly managedEnv?: Readonly<Record<string, unknown>> | undefined;
     readonly resolveSettings?: ClaudeResolveSettings | undefined;
+    readonly strictCustomEndpoint?: boolean | undefined;
   }) {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -466,6 +504,9 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
         baseUrl: effective("ANTHROPIC_BASE_URL"),
         ...(input.apiProvider === undefined ? {} : { apiProvider: input.apiProvider }),
         nonFirstPartyBackendFlags: CLAUDE_NON_FIRST_PARTY_BACKEND_ENV_VARS.map(effective),
+        ...(input.strictCustomEndpoint === undefined
+          ? {}
+          : { strictCustomEndpoint: input.strictCustomEndpoint }),
       }),
       ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
       ...(launchSettingsDigest === undefined ? {} : { launchSettingsDigest }),

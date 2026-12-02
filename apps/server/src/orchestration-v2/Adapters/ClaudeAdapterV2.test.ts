@@ -5064,6 +5064,50 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.provide(services)),
     );
 
+    it.effect(
+      "keeps a qualified oMLX row with an unsuccessful readback on base behavior without Claude custom-route pinning",
+      () =>
+        Effect.gen(function* () {
+          const modelSelection = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "fixture-omlx",
+            options: [],
+          };
+          const endpoint = "http://omlx.invalid:8000";
+          const rawFlagEndpoint = `${endpoint}/`;
+          const harness = yield* makeWakeHarnessWithOptions({
+            driver: T3_INSTRUCTION_DRIVERS.omlx,
+            modelCatalog: Effect.succeed({ models: [] }),
+            pinTierModelsToSelected: true,
+            providerFlagSettings: { env: { ANTHROPIC_BASE_URL: rawFlagEndpoint } },
+            contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+            readContextPolicy: () =>
+              Effect.succeed(enabled(modelSelection.model, 133_000, 117_000)),
+          });
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              yield* DateTime.now,
+              1,
+              policy(1, fixed(100_000), {
+                modelSelection,
+                windowTokens: 200_000,
+              }),
+            ),
+          );
+          yield* result(harness, 1);
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.lengthOf(harness.offeredMessages, 1);
+          assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+          // Claude custom-route pinning must not overwrite oMLX's providerFlagSettings endpoint.
+          assert.equal(pinnedBaseUrl(harness.getOpenedOptions()), rawFlagEndpoint);
+          assert.deepEqual(binding(harness)?.result, {
+            status: "failed",
+            reason: "bindingFailed",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
     it.effect("keeps same-instance launch flags scoped to the native conversation", () =>
       Effect.gen(function* () {
         const harness = yield* makeWakeHarnessWithOptions({

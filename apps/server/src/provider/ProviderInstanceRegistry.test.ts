@@ -1940,6 +1940,29 @@ it.effect(
         expect(qualifyClaudeContextPolicy(instanceApiKey, verified)).toBeDefined();
       }
 
+      // First-party route preserves base a86ff9b0e0 normalization (extra trailing slash and empty
+      // query delimiter still match the first-party row; strict request-equivalent normalization
+      // applies to custom routes only).
+      for (const legacyFirstPartyUrl of [
+        "https://api.anthropic.com//",
+        "https://api.anthropic.com?",
+      ]) {
+        const legacyFirstPartySnapshot = yield* produceSnapshot({
+          homeSettingsJson: {
+            env: { ANTHROPIC_BASE_URL: legacyFirstPartyUrl },
+          },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        });
+        expect(
+          qualifyClaudeContextPolicy(legacyFirstPartySnapshot, verified),
+          legacyFirstPartyUrl,
+        ).toBeDefined();
+      }
+
       const rejectedCases: ReadonlyArray<{
         readonly name: string;
         readonly settings?: Partial<ClaudeSettings>;
