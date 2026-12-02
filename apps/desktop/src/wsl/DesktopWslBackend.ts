@@ -133,6 +133,18 @@ export const layer = Layer.effect(
                 ),
               ),
             ),
+          onSecretStoreMaintenance: (failure) =>
+            Ref.set(ownershipRefusedRef, Option.some(targetId)).pipe(
+              Effect.andThen(
+                Ref.set(
+                  preflightErrorRef,
+                  Option.some(
+                    failure.output.trim() ||
+                      "This distro's T3 home is being maintained or has an unfinished maintenance step. Wait for maintenance to finish, then retry.",
+                  ),
+                ),
+              ),
+            ),
           onReady: () =>
             Ref.set(ownershipRefusedRef, Option.none()).pipe(
               Effect.andThen(Ref.set(preflightErrorRef, Option.none())),

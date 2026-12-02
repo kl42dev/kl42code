@@ -8,6 +8,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopState from "./DesktopState.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
@@ -89,6 +90,17 @@ describe("resolveStartupRecoveryOffer", () => {
     expect(
       resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "0.1.2", true),
     ).toEqual({ _tag: "ManagedPolicy" });
+  });
+
+  it("offers Retry for secret-store maintenance even when an update is available", () => {
+    expect(
+      resolveStartupRecoveryOffer(
+        updateState({ status: "available", availableVersion: "0.1.4" }),
+        "0.1.2",
+        false,
+        true,
+      ),
+    ).toEqual({ _tag: "SecretStoreMaintenance" });
   });
 
   it("falls back to the releases page when this version never started", () => {
@@ -307,4 +319,99 @@ it.effect("installs the build the update action downloaded, not the one it offer
       expect(yield* Deferred.await(installed)).toBe("0.1.5");
     }),
   ).pipe(Effect.provide(DesktopState.layer)),
+);
+
+it.effect(
+  "renders the maintenance recovery view with Retry for exit 79 and restarts the primary backend on Retry",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const shown = yield* Deferred.make<void>();
+        const retried = yield* Deferred.make<void>();
+        const loaded: string[] = [];
+        let updateCheckCalls = 0;
+        let navigate: ((event: { preventDefault: () => void }, url: string) => void) | undefined;
+        const recovery = {
+          isDestroyed: () => false,
+          loadURL: (url: string) => {
+            loaded.push(url);
+            Deferred.doneUnsafe(shown, Effect.void);
+            return Promise.resolve();
+          },
+          once: () => {},
+          webContents: {
+            setWindowOpenHandler: () => {},
+            on: (_event: string, listener: typeof navigate) => {
+              navigate = listener;
+            },
+          },
+        } as unknown as Electron.BrowserWindow;
+        const primaryStub = {
+          start: Deferred.succeed(retried, undefined).pipe(Effect.asVoid),
+        } as unknown as DesktopBackendPool.DesktopBackendInstance;
+        const state = yield* DesktopState.DesktopState;
+        yield* listen.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              FileSystem.layerNoop({ readFileString: () => Effect.succeed("0.1.3") }),
+              Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+                appVersion: "0.1.3",
+                stateDir: "/task/state",
+                logDir: "/task/logs",
+                path: { join: (...parts: string[]) => parts.join("/") },
+              } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+              Layer.succeed(ElectronApp.ElectronApp, {
+                on: () => Effect.void,
+              } as unknown as ElectronApp.ElectronApp["Service"]),
+              Layer.succeed(
+                ElectronShell.ElectronShell,
+                {} as ElectronShell.ElectronShell["Service"],
+              ),
+              Layer.succeed(ElectronTheme.ElectronTheme, {
+                shouldUseDarkColors: Effect.succeed(false),
+              } as ElectronTheme.ElectronTheme["Service"]),
+              Layer.succeed(ElectronWindow.ElectronWindow, {
+                main: Effect.succeedNone,
+                create: () => Effect.succeed(recovery),
+              } as unknown as ElectronWindow.ElectronWindow["Service"]),
+              Layer.succeed(DesktopUpdates.DesktopUpdates, {
+                subscribe: Effect.succeed({
+                  latest: updateState({ status: "available", availableVersion: "0.1.4" }),
+                  changes: Stream.empty,
+                }),
+                check: () =>
+                  Effect.sync(() => {
+                    updateCheckCalls += 1;
+                  }),
+              } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
+              Layer.succeed(DesktopBackendPool.DesktopBackendPool, {
+                primary: Effect.succeed(primaryStub),
+              } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]),
+            ),
+          ),
+        );
+        yield* SubscriptionRef.set(state.primaryBackendStartup, {
+          _tag: "Failing",
+          reason: "The server could not start (code=79).",
+          managedPolicy: false,
+          secretStoreMaintenance: true,
+          output: "The T3 home at /home/user/.t3 is busy with maintenance.",
+        } as DesktopState.PrimaryBackendStartup);
+        yield* Deferred.await(shown);
+        expect(loaded.length).toBe(1);
+        const html = decodeURIComponent(loaded[0]!);
+        expect(html).toContain("This T3 home is being maintained");
+        expect(html).toContain("https://startup-recovery.invalid/retry");
+        expect(html).toContain("Retry");
+        expect(html).toContain("The T3 home at /home/user/.t3 is busy with maintenance.");
+        expect(html).toContain("T3 Code will wait until you retry.");
+        expect(html).not.toContain("code=79");
+        expect(html).not.toContain("tries again in the background");
+        expect(updateCheckCalls).toBe(0);
+
+        navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/retry");
+        yield* Deferred.await(retried);
+        expect((yield* SubscriptionRef.get(state.primaryBackendStartup))._tag).toBe("Starting");
+      }),
+    ).pipe(Effect.provide(DesktopState.layer)),
 );
