@@ -78,16 +78,43 @@ dependencies represented at their boundary rather than mocking internal behavior
 
 The Node runtime serves local accounts and the Connect registry against a dedicated PostgreSQL
 database. Set `WS_CONNECT_DATABASE_URL` in the process environment to an explicit PostgreSQL URL
-with a host, database and username. The database user needs permission to apply the relay
-migrations. Run these commands from `infra/relay`.
+with a host, database and username. Run commands from `infra/relay`.
+
+Stop the relay and hold ingress before upgrading. Run the migration using the non-superuser
+maintenance role that owns the database and relay objects.
 
 ```sh
 vp run self-hosted:migrate
+```
+
+Use a separate login for serving. It must lack ownership, membership in the maintenance role,
+and `CREATE` privileges. For a dedicated database named `ws_connect` and a serving role named
+`ws_connect_runtime`, apply these grants as the database and object owner after migration.
+
+```sql
+REVOKE ALL ON DATABASE ws_connect FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public, drizzle FROM PUBLIC;
+GRANT CONNECT ON DATABASE ws_connect TO ws_connect_runtime;
+GRANT USAGE ON SCHEMA public, drizzle TO ws_connect_runtime;
+GRANT SELECT ON drizzle.__drizzle_migrations TO ws_connect_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ws_connect_runtime;
+GRANT USAGE, SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq TO ws_connect_runtime;
+```
+
+Check grants inherited from group roles as well. Use `WS_CONNECT_DATABASE_URL` for the serving
+login when bootstrapping or resetting an administrator, provisioning Vault, verifying the key,
+or serving. The administrator commands require a fully migrated database.
+
+Set `WS_CONNECT_VAULT_KEY_FILE` to the absolute path where the relay OS user will keep the
+Vault keyring. Follow the [first-key escrow procedure](../../docs/operations/backup-restore.md#provision-the-first-vault-key)
+before starting the relay.
+
+```sh
+vp run self-hosted:vault-verify
 vp run self-hosted:serve
 ```
 
-Serving also applies pending migrations before accepting connections. Run upgrades and migrations
-with the relay stopped so transactional schema and index changes do not contend with live traffic.
+Serving requires the exact migration ledger and a verified Vault keyring in `ready/disabled`.
 The default listener is `127.0.0.1:8788`. Set `WS_CONNECT_HOST` or `WS_CONNECT_PORT` to change it.
 Use an HTTPS origin for client connections outside loopback. Health is available at `GET /health`.
 

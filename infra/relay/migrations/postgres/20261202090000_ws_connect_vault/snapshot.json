@@ -1,0 +1,2074 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "6af33906-9101-412c-a1ba-5468885541e8",
+  "prevIds": ["c7a93170-4b3f-40bd-8183-eb63b587baa3"],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_vault_accounts"],
+      "writes": [
+        "s|tbl|public.ws_vault_accounts",
+        "n|tbl|public.ws_vault_accounts",
+        "e|tbl|public.ws_vault_accounts",
+        "n|rel|public.ws_vault_accounts",
+        "n|type|public.ws_vault_accounts",
+        "n|rel|public.ws_vault_accounts_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_vault_audit_events"],
+      "writes": [
+        "s|tbl|public.ws_vault_audit_events",
+        "n|tbl|public.ws_vault_audit_events",
+        "e|tbl|public.ws_vault_audit_events",
+        "n|rel|public.ws_vault_audit_events",
+        "n|type|public.ws_vault_audit_events",
+        "n|rel|public.ws_vault_audit_events_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_vault_item_ids"],
+      "writes": [
+        "s|tbl|public.ws_vault_item_ids",
+        "n|tbl|public.ws_vault_item_ids",
+        "e|tbl|public.ws_vault_item_ids",
+        "n|rel|public.ws_vault_item_ids",
+        "n|type|public.ws_vault_item_ids",
+        "n|rel|public.ws_vault_item_ids_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_vault_items"],
+      "writes": [
+        "s|tbl|public.ws_vault_items",
+        "n|tbl|public.ws_vault_items",
+        "e|tbl|public.ws_vault_items",
+        "n|rel|public.ws_vault_items",
+        "n|type|public.ws_vault_items",
+        "n|rel|public.ws_vault_items_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_vault_kek_canaries"],
+      "writes": [
+        "s|tbl|public.ws_vault_kek_canaries",
+        "n|tbl|public.ws_vault_kek_canaries",
+        "e|tbl|public.ws_vault_kek_canaries",
+        "n|rel|public.ws_vault_kek_canaries",
+        "n|type|public.ws_vault_kek_canaries",
+        "n|rel|public.ws_vault_kek_canaries_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_vault_recovery_receipts"],
+      "writes": [
+        "s|tbl|public.ws_vault_recovery_receipts",
+        "n|tbl|public.ws_vault_recovery_receipts",
+        "e|tbl|public.ws_vault_recovery_receipts",
+        "n|rel|public.ws_vault_recovery_receipts",
+        "n|type|public.ws_vault_recovery_receipts",
+        "n|rel|public.ws_vault_recovery_receipts_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_vault_spaces"],
+      "writes": [
+        "s|tbl|public.ws_vault_spaces",
+        "n|tbl|public.ws_vault_spaces",
+        "e|tbl|public.ws_vault_spaces",
+        "n|rel|public.ws_vault_spaces",
+        "n|type|public.ws_vault_spaces",
+        "n|rel|public.ws_vault_spaces_pkey",
+        "n|rel|public.ws_vault_spaces_owner_user_id_key",
+        "n|rel|public.ws_vault_spaces_team_id_key"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_vault_state"],
+      "writes": [
+        "s|tbl|public.ws_vault_state",
+        "n|tbl|public.ws_vault_state",
+        "e|tbl|public.ws_vault_state",
+        "n|rel|public.ws_vault_state",
+        "n|type|public.ws_vault_state",
+        "n|rel|public.ws_vault_state_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_vault_audit_events",
+        "ws_vault_audit_private_page"
+      ],
+      "writes": [
+        "s|idx|public.ws_vault_audit_private_page",
+        "n|idx|public.ws_vault_audit_private_page",
+        "e|idx|public.ws_vault_audit_private_page",
+        "n|rel|public.ws_vault_audit_private_page"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_audit_events",
+        "n|sch|public",
+        "n|col|public.ws_vault_audit_events.owner_user_id",
+        "n|col|public.ws_vault_audit_events.space_id",
+        "n|col|public.ws_vault_audit_events.event_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "public", "ws_vault_audit_events", "ws_vault_audit_team_page"],
+      "writes": [
+        "s|idx|public.ws_vault_audit_team_page",
+        "n|idx|public.ws_vault_audit_team_page",
+        "e|idx|public.ws_vault_audit_team_page",
+        "n|rel|public.ws_vault_audit_team_page"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_audit_events",
+        "n|sch|public",
+        "n|col|public.ws_vault_audit_events.team_id",
+        "n|col|public.ws_vault_audit_events.space_id",
+        "n|col|public.ws_vault_audit_events.event_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_vault_audit_events",
+        "ws_vault_audit_install_page"
+      ],
+      "writes": [
+        "s|idx|public.ws_vault_audit_install_page",
+        "n|idx|public.ws_vault_audit_install_page",
+        "e|idx|public.ws_vault_audit_install_page",
+        "n|rel|public.ws_vault_audit_install_page"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_audit_events",
+        "n|sch|public",
+        "n|col|public.ws_vault_audit_events.event_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "public", "ws_vault_audit_events", "ws_vault_audit_retention"],
+      "writes": [
+        "s|idx|public.ws_vault_audit_retention",
+        "n|idx|public.ws_vault_audit_retention",
+        "e|idx|public.ws_vault_audit_retention",
+        "n|rel|public.ws_vault_audit_retention"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_audit_events",
+        "n|sch|public",
+        "n|col|public.ws_vault_audit_events.occurred_at",
+        "n|col|public.ws_vault_audit_events.event_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "public", "ws_vault_items", "ws_vault_items_space_page"],
+      "writes": [
+        "s|idx|public.ws_vault_items_space_page",
+        "n|idx|public.ws_vault_items_space_page",
+        "e|idx|public.ws_vault_items_space_page",
+        "n|rel|public.ws_vault_items_space_page"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_items",
+        "n|sch|public",
+        "n|col|public.ws_vault_items.space_id",
+        "n|col|public.ws_vault_items.updated_at",
+        "n|col|public.ws_vault_items.item_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "public", "ws_vault_items", "ws_vault_items_kek"],
+      "writes": [
+        "s|idx|public.ws_vault_items_kek",
+        "n|idx|public.ws_vault_items_kek",
+        "e|idx|public.ws_vault_items_kek",
+        "n|rel|public.ws_vault_items_kek"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_items",
+        "n|sch|public",
+        "n|col|public.ws_vault_items.kek_id",
+        "n|col|public.ws_vault_items.item_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_vault_accounts"],
+      "writes": [
+        "s|fk|public.ws_vault_accounts.ws_vault_accounts_user_id_ws_connect_users_user_id_fkey",
+        "n|fk|public.ws_vault_accounts.ws_vault_accounts_user_id_ws_connect_users_user_id_fkey",
+        "e|fk|public.ws_vault_accounts.ws_vault_accounts_user_id_ws_connect_users_user_id_fkey",
+        "n|con|public.ws_vault_accounts.ws_vault_accounts_user_id_ws_connect_users_user_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_accounts",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "n|col|public.ws_vault_accounts.user_id",
+        "n|col|public.ws_connect_users.user_id",
+        "e|uniqueness|public.ws_connect_users.user_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_vault_items"],
+      "writes": [
+        "s|fk|public.ws_vault_items.ws_vault_items_item_id_ws_vault_item_ids_item_id_fkey",
+        "n|fk|public.ws_vault_items.ws_vault_items_item_id_ws_vault_item_ids_item_id_fkey",
+        "e|fk|public.ws_vault_items.ws_vault_items_item_id_ws_vault_item_ids_item_id_fkey",
+        "n|con|public.ws_vault_items.ws_vault_items_item_id_ws_vault_item_ids_item_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_items",
+        "n|sch|public",
+        "n|tbl|public.ws_vault_item_ids",
+        "n|sch|public",
+        "n|col|public.ws_vault_items.item_id",
+        "n|col|public.ws_vault_item_ids.item_id",
+        "e|uniqueness|public.ws_vault_item_ids.item_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_vault_items"],
+      "writes": [
+        "s|fk|public.ws_vault_items.ws_vault_items_space_id_ws_vault_spaces_space_id_fkey",
+        "n|fk|public.ws_vault_items.ws_vault_items_space_id_ws_vault_spaces_space_id_fkey",
+        "e|fk|public.ws_vault_items.ws_vault_items_space_id_ws_vault_spaces_space_id_fkey",
+        "n|con|public.ws_vault_items.ws_vault_items_space_id_ws_vault_spaces_space_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_items",
+        "n|sch|public",
+        "n|tbl|public.ws_vault_spaces",
+        "n|sch|public",
+        "n|col|public.ws_vault_items.space_id",
+        "n|col|public.ws_vault_spaces.space_id",
+        "e|uniqueness|public.ws_vault_spaces.space_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_vault_items"],
+      "writes": [
+        "s|fk|public.ws_vault_items.ws_vault_items_kek_id_ws_vault_kek_canaries_kek_id_fkey",
+        "n|fk|public.ws_vault_items.ws_vault_items_kek_id_ws_vault_kek_canaries_kek_id_fkey",
+        "e|fk|public.ws_vault_items.ws_vault_items_kek_id_ws_vault_kek_canaries_kek_id_fkey",
+        "n|con|public.ws_vault_items.ws_vault_items_kek_id_ws_vault_kek_canaries_kek_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_items",
+        "n|sch|public",
+        "n|tbl|public.ws_vault_kek_canaries",
+        "n|sch|public",
+        "n|col|public.ws_vault_items.kek_id",
+        "n|col|public.ws_vault_kek_canaries.kek_id",
+        "e|uniqueness|public.ws_vault_kek_canaries.kek_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_vault_spaces"],
+      "writes": [
+        "s|fk|public.ws_vault_spaces.ws_vault_spaces_owner_user_id_ws_connect_users_user_id_fkey",
+        "n|fk|public.ws_vault_spaces.ws_vault_spaces_owner_user_id_ws_connect_users_user_id_fkey",
+        "e|fk|public.ws_vault_spaces.ws_vault_spaces_owner_user_id_ws_connect_users_user_id_fkey",
+        "n|con|public.ws_vault_spaces.ws_vault_spaces_owner_user_id_ws_connect_users_user_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_spaces",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "n|col|public.ws_vault_spaces.owner_user_id",
+        "n|col|public.ws_connect_users.user_id",
+        "e|uniqueness|public.ws_connect_users.user_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_vault_spaces"],
+      "writes": [
+        "s|fk|public.ws_vault_spaces.ws_vault_spaces_team_id_ws_connect_teams_id_fkey",
+        "n|fk|public.ws_vault_spaces.ws_vault_spaces_team_id_ws_connect_teams_id_fkey",
+        "e|fk|public.ws_vault_spaces.ws_vault_spaces_team_id_ws_connect_teams_id_fkey",
+        "n|con|public.ws_vault_spaces.ws_vault_spaces_team_id_ws_connect_teams_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_spaces",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_teams",
+        "n|sch|public",
+        "n|col|public.ws_vault_spaces.team_id",
+        "n|col|public.ws_connect_teams.id",
+        "e|uniqueness|public.ws_connect_teams.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_vault_state"],
+      "writes": [
+        "s|fk|public.ws_vault_state.ws_vault_active_canary_fk",
+        "n|fk|public.ws_vault_state.ws_vault_active_canary_fk",
+        "e|fk|public.ws_vault_state.ws_vault_active_canary_fk",
+        "n|con|public.ws_vault_state.ws_vault_active_canary_fk"
+      ],
+      "reads": [
+        "n|tbl|public.ws_vault_state",
+        "n|sch|public",
+        "n|tbl|public.ws_vault_kek_canaries",
+        "n|sch|public",
+        "n|col|public.ws_vault_state.active_kek_id",
+        "n|col|public.ws_vault_kek_canaries.kek_id",
+        "e|uniqueness|public.ws_vault_kek_canaries.kek_id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_vault_accounts",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_vault_audit_events",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_vault_item_ids",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_vault_items",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_vault_kek_canaries",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_vault_recovery_receipts",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_vault_spaces",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_vault_state",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_accounts",
+        "name": "user_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_accounts",
+        "name": "admitted_incarnation",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_accounts",
+        "name": "recovered_incarnation",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_accounts",
+        "name": "auth_epoch",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "1",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "event_id",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": {
+          "type": "always",
+          "name": "ws_vault_audit_events_event_id_seq",
+          "increment": "1",
+          "startWith": "1",
+          "minValue": "1",
+          "maxValue": "9223372036854775807",
+          "cache": 1,
+          "cycle": false
+        },
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "occurred_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "statement_timestamp()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "visibility",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "space_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "owner_user_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "team_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "actor_user_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "subject_user_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "operator_label",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "action",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "item_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "version",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_item_ids",
+        "name": "item_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "item_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "space_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "kind",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "version",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "field_count",
+        "type": "smallint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "next_field_ordinal",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "archived_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "created_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "statement_timestamp()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "updated_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "statement_timestamp()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "kek_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "dek_nonce",
+        "type": "bytea",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "wrapped_dek",
+        "type": "bytea",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "meta_nonce",
+        "type": "bytea",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "meta_ciphertext",
+        "type": "bytea",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "value_nonce",
+        "type": "bytea",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "value_ciphertext",
+        "type": "bytea",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_kek_canaries",
+        "name": "kek_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_kek_canaries",
+        "name": "nonce",
+        "type": "bytea",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_kek_canaries",
+        "name": "ciphertext",
+        "type": "bytea",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_kek_canaries",
+        "name": "created_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "statement_timestamp()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_recovery_receipts",
+        "name": "restore_incarnation",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_recovery_receipts",
+        "name": "evidence_digest",
+        "type": "bytea",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_recovery_receipts",
+        "name": "kek_generation",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_recovery_receipts",
+        "name": "operator_label",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_recovery_receipts",
+        "name": "reconciled_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "statement_timestamp()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "space_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "gen_random_uuid()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "kind",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "owner_user_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "team_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "created_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "statement_timestamp()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "singleton",
+        "type": "smallint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "lifecycle",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "authority_mode",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "active_kek_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "kek_generation",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "restore_incarnation",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "updated_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "statement_timestamp()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_private_page",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "owner_user_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "space_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "event_id",
+            "isExpression": false,
+            "asc": false,
+            "nullsFirst": true,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": "\"visibility\" = 'private'",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_team_page",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "team_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "space_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "event_id",
+            "isExpression": false,
+            "asc": false,
+            "nullsFirst": true,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": "\"visibility\" = 'team'",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_install_page",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "event_id",
+            "isExpression": false,
+            "asc": false,
+            "nullsFirst": true,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": "\"visibility\" = 'installation'",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_retention",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "occurred_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "event_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_items_space_page",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "space_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "(\"archived_at\" IS NOT NULL)",
+            "isExpression": true,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "updated_at",
+            "isExpression": false,
+            "asc": false,
+            "nullsFirst": true,
+            "opclass": null
+          },
+          {
+            "value": "item_id",
+            "isExpression": false,
+            "asc": false,
+            "nullsFirst": true,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_items_kek",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "kek_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "item_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_accounts",
+        "name": "ws_vault_accounts_user_id_ws_connect_users_user_id_fkey",
+        "nameExplicit": false,
+        "columns": ["user_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_users",
+        "columnsTo": ["user_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_items_item_id_ws_vault_item_ids_item_id_fkey",
+        "nameExplicit": false,
+        "columns": ["item_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_vault_item_ids",
+        "columnsTo": ["item_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_items_space_id_ws_vault_spaces_space_id_fkey",
+        "nameExplicit": false,
+        "columns": ["space_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_vault_spaces",
+        "columnsTo": ["space_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_items_kek_id_ws_vault_kek_canaries_kek_id_fkey",
+        "nameExplicit": false,
+        "columns": ["kek_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_vault_kek_canaries",
+        "columnsTo": ["kek_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "ws_vault_spaces_owner_user_id_ws_connect_users_user_id_fkey",
+        "nameExplicit": false,
+        "columns": ["owner_user_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_users",
+        "columnsTo": ["user_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "ws_vault_spaces_team_id_ws_connect_teams_id_fkey",
+        "nameExplicit": false,
+        "columns": ["team_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_teams",
+        "columnsTo": ["id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "ws_vault_active_canary_fk",
+        "nameExplicit": true,
+        "columns": ["active_kek_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_vault_kek_canaries",
+        "columnsTo": ["kek_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_accounts",
+        "name": "ws_vault_accounts_pkey",
+        "columns": ["user_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_events_pkey",
+        "columns": ["event_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_item_ids",
+        "name": "ws_vault_item_ids_pkey",
+        "columns": ["item_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_items_pkey",
+        "columns": ["item_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_kek_canaries",
+        "name": "ws_vault_kek_canaries_pkey",
+        "columns": ["kek_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_recovery_receipts",
+        "name": "ws_vault_recovery_receipts_pkey",
+        "columns": ["restore_incarnation"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "ws_vault_spaces_pkey",
+        "columns": ["space_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "ws_vault_state_pkey",
+        "columns": ["singleton"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "ws_vault_spaces_owner_user_id_key",
+        "nameExplicit": false,
+        "columns": ["owner_user_id"],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "ws_vault_spaces_team_id_key",
+        "nameExplicit": false,
+        "columns": ["team_id"],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_accounts",
+        "name": "ws_vault_account_epoch",
+        "value": "\"auth_epoch\" > 0",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_visibility",
+        "value": "\"visibility\" IN ('private', 'team', 'installation')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_action",
+        "value": "\"action\" IN ('create', 'edit', 'archive', 'restore', 'delete', 'reveal', 'admit_account', 'recover_account', 'recovery_fence', 'recovery_reconcile', 'recovery_exit', 'key_activate', 'key_retire', 'authority_enable', 'authority_disable', 'team_recover')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_version",
+        "value": "\"version\" > 0",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_operator_length",
+        "value": "octet_length(\"operator_label\") BETWEEN 1 AND 64",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_scope",
+        "value": "(\"visibility\" = 'private' AND \"space_id\" IS NOT NULL\n          AND \"owner_user_id\" IS NOT NULL AND \"team_id\" IS NULL AND \"actor_user_id\" IS NOT NULL)\n        OR (\"visibility\" = 'team' AND \"space_id\" IS NOT NULL\n          AND \"owner_user_id\" IS NULL AND \"team_id\" IS NOT NULL AND \"actor_user_id\" IS NOT NULL)\n        OR (\"visibility\" = 'installation' AND \"space_id\" IS NULL\n          AND \"owner_user_id\" IS NULL AND \"item_id\" IS NULL\n          AND ((\"action\" = 'team_recover' AND \"team_id\" IS NOT NULL)\n            OR (\"action\" <> 'team_recover' AND \"team_id\" IS NULL)))",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_item_version",
+        "value": "(\"item_id\" IS NULL) = (\"version\" IS NULL)",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_actor",
+        "value": "(\"actor_user_id\" IS NULL) <> (\"operator_label\" IS NULL)",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_audit_events",
+        "name": "ws_vault_audit_subject",
+        "value": "\"visibility\" = 'installation' OR \"subject_user_id\" IS NULL",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_item_kind",
+        "value": "\"kind\" IN ('password', 'api_key', 'token', 'note', 'mcp_credential')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_item_version",
+        "value": "\"version\" > 0",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_item_field_count",
+        "value": "\"field_count\" BETWEEN 1 AND 16",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_item_next_ordinal",
+        "value": "\"next_field_ordinal\" BETWEEN 2 AND 9007199254740991",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_item_dek_nonce_length",
+        "value": "octet_length(\"dek_nonce\") = 12",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_item_wrapped_dek_length",
+        "value": "octet_length(\"wrapped_dek\") = 48",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_item_meta_nonce_length",
+        "value": "octet_length(\"meta_nonce\") = 12",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_item_meta_ciphertext_length",
+        "value": "octet_length(\"meta_ciphertext\") BETWEEN 17 AND 8208",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_item_value_nonce_length",
+        "value": "octet_length(\"value_nonce\") = 12",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_items",
+        "name": "ws_vault_item_value_ciphertext_length",
+        "value": "octet_length(\"value_ciphertext\") BETWEEN 17 AND 131088",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_kek_canaries",
+        "name": "ws_vault_canary_nonce_length",
+        "value": "octet_length(\"nonce\") = 12",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_kek_canaries",
+        "name": "ws_vault_canary_ciphertext_length",
+        "value": "octet_length(\"ciphertext\") = 48",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_recovery_receipts",
+        "name": "ws_vault_receipt_digest_length",
+        "value": "octet_length(\"evidence_digest\") = 32",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_recovery_receipts",
+        "name": "ws_vault_receipt_generation",
+        "value": "\"kek_generation\" >= 0",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_recovery_receipts",
+        "name": "ws_vault_receipt_operator_length",
+        "value": "octet_length(\"operator_label\") BETWEEN 1 AND 64",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "ws_vault_space_kind",
+        "value": "\"kind\" IN ('private', 'team')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_spaces",
+        "name": "ws_vault_space_scope",
+        "value": "(\"kind\" = 'private' AND \"owner_user_id\" IS NOT NULL AND \"team_id\" IS NULL)\n        OR (\"kind\" = 'team' AND \"team_id\" IS NOT NULL AND \"owner_user_id\" IS NULL)",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "ws_vault_state_singleton",
+        "value": "\"singleton\" = 1",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "ws_vault_state_lifecycle",
+        "value": "\"lifecycle\" IN ('unprovisioned', 'ready', 'recovery')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "ws_vault_state_authority",
+        "value": "\"authority_mode\" IN ('disabled', 'exception')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "ws_vault_state_generation",
+        "value": "\"kek_generation\" >= 0",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "ws_vault_state_active_generation",
+        "value": "(\"active_kek_id\" IS NULL) = (\"kek_generation\" = 0)",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "ws_vault_state_unprovisioned",
+        "value": "\"lifecycle\" <> 'unprovisioned' OR\n          (\"authority_mode\" = 'disabled' AND \"active_kek_id\" IS NULL)",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "ws_vault_state_ready",
+        "value": "\"lifecycle\" <> 'ready' OR \"active_kek_id\" IS NOT NULL",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_vault_state",
+        "name": "ws_vault_state_recovery",
+        "value": "\"lifecycle\" <> 'recovery' OR \"authority_mode\" = 'disabled'",
+        "entityType": "checks"
+      }
+    }
+  ]
+}

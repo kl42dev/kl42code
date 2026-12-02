@@ -28,10 +28,15 @@ import * as TeamHostSigning from "../team-hosts/TeamHostSigning.ts";
 import * as Database from "./Database.ts";
 import { startSelfHostedServer } from "./http.ts";
 import * as LocalAuth from "./LocalAuth.ts";
+import * as VaultKeyring from "./VaultKeyring.ts";
 import { adminPasswordRecoveryMessage } from "./adminPasswordRecoveryMessage.ts";
 
-const usage =
-  "Usage: serve | migrate | {bootstrap-admin|reset-admin-password} <username> --password-stdin";
+const usage = [
+  "Usage: serve | migrate | {bootstrap-admin|reset-admin-password} <username> --password-stdin",
+  "vault-provision prepare --out-ring FILE --out-canary FILE",
+  "vault-provision activate --ring-file FILE --canary-file FILE --operator LABEL",
+  "vault-verify",
+].join("\n");
 const stdinContract = "Pass one UTF-8 password line on stdin from a pipe or redirected input.";
 const databaseUrlError =
   "Set WS_CONNECT_DATABASE_URL to an explicit postgres:// or postgresql:// URL.";
@@ -62,15 +67,59 @@ const databaseUrl = Effect.gen(function* () {
   return secret;
 });
 
-const migrate = Database.migrate.pipe(
+const migrate = Database.migrateAsOwner.pipe(
   Effect.mapError(
-    () =>
+    (error) =>
       new CommandError({
         message:
-          "WS Connect database migration failed. Check the database connection, permissions and migration history.",
+          error._tag === "DatabasePreflightError"
+            ? error.message
+            : "WS Connect database migration failed. Check the database connection, permissions and migration history.",
       }),
   ),
 );
+
+function databasePreflightError(error: { readonly _tag: string; readonly message?: string }) {
+  return new CommandError({
+    message:
+      error._tag === "DatabasePreflightError" && error.message
+        ? error.message
+        : "WS Connect could not verify the relay database. Check the connection and migration files.",
+  });
+}
+
+const checkServingDatabase = Database.assertServingDatabase().pipe(
+  Effect.mapError(databasePreflightError),
+);
+
+const vaultPaths = Effect.gen(function* () {
+  const liveFile = yield* Config.option(Config.String("WS_CONNECT_VAULT_KEY_FILE"));
+  const signerFile = yield* Config.option(Config.String("WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE"));
+  return {
+    liveFile: Option.getOrUndefined(liveFile),
+    signerFile: Option.getOrUndefined(signerFile),
+  };
+});
+
+function vaultCommandError(error: { readonly _tag: string; readonly message?: string }) {
+  const known =
+    error._tag === "VaultKeyringError" ||
+    error._tag === "VaultStateError" ||
+    error._tag === "VaultAuditError";
+  return new CommandError({
+    message:
+      known && error.message
+        ? error.message
+        : "WS Connect could not verify or update Vault state. Check the database and retry.",
+  });
+}
+
+const verifyVaultKey = Effect.gen(function* () {
+  const paths = yield* vaultPaths;
+  return yield* VaultKeyring.verify(paths.liveFile, paths.signerFile).pipe(
+    Effect.mapError(vaultCommandError),
+  );
+});
 
 const readAdminPassword = Effect.fn("wsConnect.cli.readAdminPassword")(function* () {
   const stdio = yield* Stdio.Stdio;
@@ -116,7 +165,8 @@ const manageAdmin = Effect.fn("wsConnect.cli.manageAdmin")(function* (
   const url = yield* databaseUrl;
   const password = yield* readAdminPassword();
   const bootstrap = action === "bootstrap-admin";
-  yield* migrate.pipe(
+  yield* Database.assertMigrationLedger().pipe(
+    Effect.mapError(databasePreflightError),
     Effect.andThen(
       Effect.gen(function* () {
         const auth = yield* LocalAuth.LocalAuth;
@@ -180,21 +230,22 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
     },
     { host, port },
   );
-  const teamHostSigning = yield* TeamHostSigning.config.pipe(
-    Effect.mapError(
-      (error) =>
-        new CommandError({
-          message:
-            error._tag === "TeamHostSigningConfigError"
-              ? error.message
-              : "WS Connect could not load Team Host signing configuration.",
-        }),
-    ),
-  );
-  return yield* migrate.pipe(
+  return yield* checkServingDatabase.pipe(
     Effect.andThen(
       Effect.scoped(
         Effect.gen(function* () {
+          yield* verifyVaultKey;
+          const teamHostSigning = yield* TeamHostSigning.config.pipe(
+            Effect.mapError(
+              (error) =>
+                new CommandError({
+                  message:
+                    error._tag === "TeamHostSigningConfigError"
+                      ? error.message
+                      : "WS Connect could not load Team Host signing configuration.",
+                }),
+            ),
+          );
           const auth = yield* LocalAuth.LocalAuth;
           yield* startSelfHostedServer(http, {
             teamHostRoutes: teamHostSigning && TeamHostAccessApi.layerConfigured(teamHostSigning),
@@ -223,6 +274,55 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
   );
 });
 
+function exactFlags(args: readonly string[], names: readonly string[]) {
+  if (args.length !== names.length * 2) return undefined;
+  const values = new Map<string, string>();
+  for (let index = 0; index < args.length; index += 2) {
+    const name = args[index]!;
+    const value = args[index + 1]!;
+    if (!names.includes(name) || values.has(name) || !value || value.startsWith("--"))
+      return undefined;
+    values.set(name, value);
+  }
+  return values;
+}
+
+const provision = Effect.fn("wsConnect.cli.provisionVault")(function* (args: readonly string[]) {
+  const [phase, ...rest] = args;
+  if (phase === "prepare") {
+    const flags = exactFlags(rest, ["--out-ring", "--out-canary"]);
+    if (flags) {
+      const paths = yield* vaultPaths;
+      const status = yield* VaultKeyring.prepare({
+        ...paths,
+        ringFile: flags.get("--out-ring")!,
+        canaryFile: flags.get("--out-canary")!,
+      }).pipe(Effect.mapError(vaultCommandError));
+      return yield* Effect.logInfo("WS Connect Vault key prepared", status);
+    }
+  }
+  if (phase === "activate") {
+    const flags = exactFlags(rest, ["--ring-file", "--canary-file", "--operator"]);
+    if (flags) {
+      const paths = yield* vaultPaths;
+      const url = yield* databaseUrl;
+      const status = yield* checkServingDatabase.pipe(
+        Effect.andThen(
+          VaultKeyring.activate({
+            ...paths,
+            ringFile: flags.get("--ring-file")!,
+            canaryFile: flags.get("--canary-file")!,
+            operatorLabel: flags.get("--operator")!,
+          }).pipe(Effect.mapError(vaultCommandError)),
+        ),
+        Effect.provide(Database.layer(url)),
+      );
+      return yield* Effect.logInfo("WS Connect Vault key activated", status);
+    }
+  }
+  return yield* new CommandError({ message: usage });
+});
+
 const command = Effect.gen(function* () {
   const stdio = yield* Stdio.Stdio;
   const args = yield* stdio.args;
@@ -233,11 +333,20 @@ const command = Effect.gen(function* () {
     return yield* Effect.logInfo("WS Connect database migrations applied");
   }
   const action = args[0];
-  const adminArgs = args[1] === "--" ? args.slice(2) : args.slice(1);
-  const [username, passwordFlag] = adminArgs;
+  const commandArgs = args[1] === "--" ? args.slice(2) : args.slice(1);
+  if (action === "vault-provision") return yield* provision(commandArgs);
+  if (action === "vault-verify" && commandArgs.length === 0) {
+    const url = yield* databaseUrl;
+    const status = yield* checkServingDatabase.pipe(
+      Effect.andThen(verifyVaultKey),
+      Effect.provide(Database.layer(url)),
+    );
+    return yield* Effect.logInfo("WS Connect Vault key verified", status);
+  }
+  const [username, passwordFlag] = commandArgs;
   if (
     (action === "bootstrap-admin" || action === "reset-admin-password") &&
-    adminArgs.length === 2 &&
+    commandArgs.length === 2 &&
     username &&
     passwordFlag === "--password-stdin"
   ) {
