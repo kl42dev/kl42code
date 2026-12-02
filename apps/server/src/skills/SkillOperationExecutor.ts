@@ -508,7 +508,7 @@ const make = Effect.gen(function* () {
             error.reason === "worker-lost" || error.reason === "result-undeliverable";
           if (REFUSAL_WORKER_REASONS.has(error.reason)) {
             failureStatus = yield* settlePrefixFailure(error.unsent === true);
-          } else if (error.reason === "conflict" || (isDeliveryLost && completedSteps === 0)) {
+          } else if (error.reason === "conflict" || (isDeliveryLost && observer !== undefined)) {
             failureStatus = yield* settlePrefixFailure(false);
           }
         }

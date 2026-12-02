@@ -1214,6 +1214,79 @@ describe("SkillPlacements (C3 Copy install)", () => {
   );
 
   it.live(
+    "settles worker-lost and result-undeliverable on step 1 publishCopy after exclude step completes to safe partial without resending (P2-8 / R-72)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          for (const [reason, runPublishFirst, expectedStatus] of [
+            ["worker-lost", false, "partial"],
+            ["result-undeliverable", false, "partial"],
+            ["result-undeliverable", true, "repair-required"],
+          ] as const) {
+            const fx = yield* createFixture();
+            let publishCalls = 0;
+            const lostLayer = fx.buildRuntimeLayer({
+              wrapWorker: (real) => ({
+                ...real,
+                publishCopy: (...args) =>
+                  Effect.suspend(() => {
+                    publishCalls += 1;
+                    const failDelivery = Effect.fail(
+                      new Worker.SkillMutationWorkerError({ reason }),
+                    );
+                    return runPublishFirst
+                      ? Effect.andThen(real.publishCopy(...args), failDelivery)
+                      : failDelivery;
+                  }),
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const placements = yield* SkillPlacements;
+              const library = yield* PackageLibrary.PackageLibrary;
+              const executor = yield* Executor.SkillOperationExecutor;
+              yield* executor.classifyOnStart();
+
+              const ref = yield* fx.importPackage(library, {
+                packageId: `ws-r72-${reason}-${String(runPublishFirst)}`,
+                componentId: "r72",
+                skillMd: "---\nname: r72\ndescription: Delivery loss after step 0\n---\nBody\n",
+              });
+              const preview = yield* placements.previewCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                destination: { kind: "registered", projectId: PROJECT_1 },
+                leaf: "Delivery-Loss",
+                ref,
+              });
+              assert.strictEqual(preview.status, "ready");
+              if (preview.status !== "ready") return;
+              assert.deepStrictEqual(preview.steps, ["ensure-git-exclude", "publish-copy"]);
+
+              const applied = yield* placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: SkillOperationRequestId.make(
+                  `req-r72-${reason}-${String(runPublishFirst)}`,
+                ),
+              });
+              assert.strictEqual(publishCalls, 1);
+              assert.strictEqual(applied.operation.status, expectedStatus);
+              assert.strictEqual(applied.operation.steps[0]?.state, "done");
+              assert.strictEqual(applied.operation.steps[1]?.state, "pending");
+              assert.strictEqual(
+                NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "Delivery-Loss")),
+                runPublishFirst,
+              );
+            }).pipe(Effect.provide(lostLayer));
+          }
+        }),
+      ),
+  );
+
+  it.live(
     "handles physical collision across aliased project registrations, case-folded leaf collision, unlinked non-blocking (R-25), and never adopts existing leaves",
     () =>
       withNode(

@@ -1410,6 +1410,83 @@ describe("SkillOperationExecutor", () => {
         });
         assert.strictEqual(undelivCalls, 1);
         assert.strictEqual(undeliv.operation.status, "repair-required");
+
+        // 4. R-72: worker-lost and result-undeliverable after step 0 is marked done go through
+        // cumulative observation without resending step 1 -> partial when prefix is safe, repair-required if step 1 mutated.
+        for (const [reason, mutateStep1, expectedStatus] of [
+          ["worker-lost", false, "partial"],
+          ["result-undeliverable", false, "partial"],
+          ["worker-lost", true, "repair-required"],
+        ] as const) {
+          const hm = yield* makeHarness();
+          yield* hm.executor.classifyOnStart();
+          const targetId = SkillOperationTargetIdentity.make(
+            `skill:v1:r72-${reason}-${String(mutateStep1)}`,
+          );
+          const revMulti = yield* issueReview(hm.reviews, {
+            evidence: { targetIdentity: targetId, version: "v1" },
+          });
+          let step0Done = false;
+          let step1Mutated = false;
+          let step1Calls = 0;
+          const resMulti = yield* hm.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revMulti.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r72-${reason}-${String(mutateStep1)}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  targetIdentity: targetId,
+                  claims: [defaultClaim(`r72-${reason}-${String(mutateStep1)}`)],
+                  observer: {
+                    proveTargets: () => Effect.succeed([fakeProof()]),
+                    observeSteps: () =>
+                      Effect.succeed([
+                        step0Done ? "post-0" : "pre-0",
+                        step1Mutated ? "post-1" : "pre-1",
+                      ]),
+                    isSafePartialPrefix: (operation, done) =>
+                      done === 1 && operation.steps[0]?.state === "done",
+                  },
+                  steps: [
+                    {
+                      preimage: "pre-0",
+                      postimage: "post-0",
+                      undo: null,
+                      run: () =>
+                        Effect.sync(() => {
+                          step0Done = true;
+                        }).pipe(Effect.as({ kind: "done" as const, receipt: absentReceipt })),
+                    },
+                    {
+                      preimage: "pre-1",
+                      postimage: "post-1",
+                      undo: null,
+                      run: () =>
+                        Effect.sync(() => {
+                          step1Calls += 1;
+                          if (mutateStep1) {
+                            step1Mutated = true;
+                          }
+                        }).pipe(
+                          Effect.andThen(
+                            Effect.fail(new Worker.SkillMutationWorkerError({ reason })),
+                          ),
+                        ),
+                    },
+                  ],
+                }),
+              ),
+          });
+          assert.strictEqual(step1Calls, 1);
+          assert.strictEqual(resMulti.operation.status, expectedStatus);
+          assert.strictEqual(resMulti.operation.steps[0]?.state, "done");
+          assert.strictEqual(resMulti.operation.steps[1]?.state, "pending");
+          assert.isTrue(hm.dispatches.some((d) => d.op === "listLeftovers"));
+        }
       }).pipe(Effect.provide(runLayer)),
   );
 
