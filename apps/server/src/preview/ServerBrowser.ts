@@ -369,6 +369,8 @@ interface ServerTab {
   readonly openerTabId: string | undefined;
 
   readonly downloads: Array<ServerDownload>;
+  uploadStageDir: string | null;
+  uploadStageCleanup: Promise<void>;
   fileChooser: {
     readonly id: string;
     readonly chooser: FileChooser;
@@ -800,6 +802,7 @@ const make = Effect.gen(function* () {
       tab.page.url() !== url
     )
       return;
+    await tab.uploadStageCleanup;
     report(tab, {
       _tag: "Success",
       url: ServerBrowserPage.withoutDataPayload(url).slice(0, 2048),
@@ -1064,9 +1067,15 @@ const make = Effect.gen(function* () {
     }
     void tab.recording?.encoder.close().catch(constVoid);
     void NodeFSP.rm(downloadDir(tab), { recursive: true, force: true }).catch(constVoid);
+    const stageRemoved = clearUploadStage(tab);
     reportLiveTabs();
     if (closeSession) {
-      runFork(manager.close({ threadId: tab.threadId, tabId: tab.tabId }).pipe(Effect.ignore));
+      runFork(
+        Effect.promise(() => stageRemoved).pipe(
+          Effect.andThen(manager.close({ threadId: tab.threadId, tabId: tab.tabId })),
+          Effect.ignore,
+        ),
+      );
     }
   };
 
@@ -1202,6 +1211,8 @@ const make = Effect.gen(function* () {
       profileId: snapshot.profileId,
       openerTabId: adopted?.openerTabId,
       downloads: [],
+      uploadStageDir: null,
+      uploadStageCleanup: Promise.resolve(),
       fileChooser: null,
       dialog: null,
       setting: snapshot.viewport ?? FILL_PREVIEW_VIEWPORT,
@@ -1311,8 +1322,11 @@ const make = Effect.gen(function* () {
           if (!current && tab.fileChooser?.chooser === open.chooser) closeFileChooser(tab);
         });
       }
-      // Same-document navigations (SPA routes) fire no load event.
-      if (frame === page.mainFrame() && !tab.loading) void reportLoaded(tab);
+      if (frame === page.mainFrame()) {
+        void clearUploadStage(tab);
+        // Same-document navigations (SPA routes) fire no load event.
+        if (!tab.loading) void reportLoaded(tab);
+      }
       if (!desktop) void recordFrameCopies(tab, frame);
     });
     // An adopted popup's frames may have loaded before the tab listened.
@@ -1428,6 +1442,7 @@ const make = Effect.gen(function* () {
   };
 
   const downloadsRoot = NodePath.join(config.stateDir, "server-browser", "downloads");
+  const uploadStageRoot = NodePath.join(config.stateDir, "server-browser", "upload-stage");
   // Saved downloads are indexed in memory, so an earlier run's files can never be opened again.
   yield* Effect.tryPromise({
     try: () => NodeFSP.rm(downloadsRoot, { recursive: true, force: true }),
@@ -1437,6 +1452,33 @@ const make = Effect.gen(function* () {
       Effect.logWarning("server preview could not clear earlier downloads", { cause }),
     ),
   );
+  // Staged upload copies belong to live pages only; clear any left behind by an earlier run.
+  yield* Effect.tryPromise({
+    try: () => NodeFSP.rm(uploadStageRoot, { recursive: true, force: true }),
+    catch: (cause) => new ServerBrowserDownloadsCleanupError({ cause }),
+  }).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("server preview could not clear earlier upload staging", { cause }),
+    ),
+  );
+  const pendingUploadStageRemovals = new Set<Promise<void>>();
+  const removeUploadStageDir = (dir: string | null): Promise<void> => {
+    if (dir === null) return Promise.resolve();
+    const removal = NodeFSP.rm(dir, { recursive: true, force: true })
+      .catch(constVoid)
+      .finally(() => {
+        pendingUploadStageRemovals.delete(removal);
+      });
+    pendingUploadStageRemovals.add(removal);
+    return removal;
+  };
+  const clearUploadStage = (tab: ServerTab): Promise<void> => {
+    const dir = tab.uploadStageDir;
+    tab.uploadStageDir = null;
+    const removal = removeUploadStageDir(dir);
+    tab.uploadStageCleanup = tab.uploadStageCleanup.then(() => removal);
+    return removal;
+  };
   // Tab ids are opaque server strings; hashing keeps them out of the path.
   const downloadDir = (tab: ServerTab) =>
     NodePath.join(
@@ -1614,7 +1656,6 @@ const make = Effect.gen(function* () {
     if (tab.fileChooser === open) closeFileChooser(tab);
     return true;
   };
-  const uploadStageRoot = NodePath.join(config.stateDir, "server-browser", "upload-stage");
   const stageVerifiedUploadFiles = Effect.fn("ServerBrowser.stageVerifiedUploadFiles")(function* (
     paths: ReadonlyArray<string>,
     batchStageDir: string,
@@ -1715,7 +1756,10 @@ const make = Effect.gen(function* () {
         message: `Upload paths must be absolute: ${relative}`,
       });
     if (input.paths.length === 0) {
-      if (await ServerBrowserPage.setInputFiles(tab.page, input, [])) return undefined;
+      if (await ServerBrowserPage.setInputFiles(tab.page, input, [])) {
+        await clearUploadStage(tab);
+        return undefined;
+      }
       const open = tab.fileChooser;
       if (!open)
         throw new ServerBrowserPage.ServerBrowserOperationError({
@@ -1724,9 +1768,11 @@ const make = Effect.gen(function* () {
             "No file picker is open. Click the page's upload control first, or pass the file input's locator.",
         });
       if (tab.fileChooser === open) closeFileChooser(tab);
+      await clearUploadStage(tab);
       return undefined;
     }
     const batchStageDir = NodePath.join(uploadStageRoot, NodeCrypto.randomUUID());
+    let adopted = false;
     try {
       const stagedResult = await runPromise(
         Effect.result(stageVerifiedUploadFiles(input.paths, batchStageDir)),
@@ -1735,7 +1781,22 @@ const make = Effect.gen(function* () {
         throw stagedResult.failure;
       }
       const stagedPaths = stagedResult.success;
-      if (await ServerBrowserPage.setInputFiles(tab.page, input, stagedPaths)) return undefined;
+      const adoptBatch = async () => {
+        if (tab.closing) {
+          await removeUploadStageDir(batchStageDir);
+          return;
+        }
+        const previousStageDir = tab.uploadStageDir;
+        tab.uploadStageDir = batchStageDir;
+        adopted = true;
+        if (previousStageDir !== null) {
+          await removeUploadStageDir(previousStageDir);
+        }
+      };
+      if (await ServerBrowserPage.setInputFiles(tab.page, input, stagedPaths)) {
+        await adoptBatch();
+        return undefined;
+      }
       const open = tab.fileChooser;
       if (!open)
         throw new ServerBrowserPage.ServerBrowserOperationError({
@@ -1752,9 +1813,12 @@ const make = Effect.gen(function* () {
         timeout: input.timeoutMs ?? NAVIGATION_TIMEOUT_MS,
       });
       if (tab.fileChooser === open) closeFileChooser(tab);
+      await adoptBatch();
       return undefined;
     } finally {
-      await NodeFSP.rm(batchStageDir, { recursive: true, force: true }).catch(constVoid);
+      if (!adopted) {
+        await removeUploadStageDir(batchStageDir);
+      }
     }
   };
 
@@ -3695,7 +3759,10 @@ const make = Effect.gen(function* () {
   );
   yield* Effect.addFinalizer(() =>
     Effect.promise(async () => {
+      for (const tab of tabs.values()) void clearUploadStage(tab);
       await contexts.close();
+      await Promise.all(pendingUploadStageRemovals);
+      await NodeFSP.rm(uploadStageRoot, { recursive: true, force: true }).catch(constVoid);
     }),
   );
 

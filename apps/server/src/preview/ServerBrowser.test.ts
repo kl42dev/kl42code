@@ -1,4 +1,6 @@
 import * as NodeEvents from "node:events";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Real-browser upload test runs a loopback HTTP receiver.
+import * as NodeHttp from "node:http";
 import * as NodeVM from "node:vm";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Playwright download mocks perform real file operations outside the Effect runtime.
 import * as NodeFSP from "node:fs/promises";
@@ -2752,15 +2754,19 @@ it.effect("a restarted server removes the previous run's downloads and keeps its
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const previousTab = path.join(stateDir, "server-browser", "downloads", "previous-tab");
+      const staleUploadStage = path.join(stateDir, "server-browser", "upload-stage", "stale-batch");
       const profile = path.join(stateDir, "server-browser", "profiles", "default");
       yield* fs.makeDirectory(previousTab, { recursive: true });
+      yield* fs.makeDirectory(staleUploadStage, { recursive: true });
       yield* fs.makeDirectory(profile, { recursive: true });
       yield* fs.writeFileString(path.join(previousTab, "report.csv"), "a,b");
+      yield* fs.writeFileString(path.join(staleUploadStage, "leftover.txt"), "stale");
       yield* fs.writeFileString(path.join(profile, "Preferences"), "{}");
 
       yield* Layer.build(ServerBrowser.layer);
 
       expect(yield* fs.exists(previousTab)).toBe(false);
+      expect(yield* fs.exists(staleUploadStage)).toBe(false);
       expect(yield* fs.readFileString(path.join(profile, "Preferences"))).toBe("{}");
     }),
   ).pipe(Effect.provide(dependencies)),
@@ -2936,10 +2942,11 @@ it.effect(
         const stageRoot = path.join(config.stateDir, "server-browser", "upload-stage");
         for (const staged of firstBatch.paths) {
           expect(staged.startsWith(`${stageRoot}${path.sep}`)).toBe(true);
-          expect(yield* fs.exists(staged)).toBe(false);
+          // Staged files stay alive for the page after the tool returns.
+          expect(yield* fs.exists(staged)).toBe(true);
         }
 
-        // Staging is also removed when Playwright throws during setFiles.
+        // A failed upload cleans up its own staging directory immediately and leaves the previous batch intact.
         failNextSetFiles = true;
         emitPicker();
         const failedUploadExit = yield* broker
@@ -2955,6 +2962,21 @@ it.effect(
         for (const staged of observedUploads[1]!.paths) {
           expect(yield* fs.exists(staged)).toBe(false);
         }
+        expect(yield* fs.exists(firstBatch.paths[0]!)).toBe(true);
+
+        // A subsequent successful upload replaces and removes the previous batch's staging directory.
+        emitPicker();
+        yield* broker.invoke({
+          scope,
+          tabId,
+          operation: "upload",
+          input: { paths: [secondPath] },
+        });
+        expect(observedUploads).toHaveLength(3);
+        for (const staged of firstBatch.paths) {
+          expect(yield* fs.exists(staged)).toBe(false);
+        }
+        expect(yield* fs.exists(observedUploads[2]!.paths[0]!)).toBe(true);
       }),
     ).pipe(Effect.provide(layer)),
 );
@@ -4656,4 +4678,195 @@ it.live("a page's title change without navigation reaches its session", () =>
       });
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.scoped),
+);
+
+it.live(
+  "real browser upload keeps staged bytes readable via FileReader and fetch(FormData) until replaced, navigated away, or closed",
+  () =>
+    Effect.gen(function* () {
+      let receivedUploadBody = "";
+      const server = yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<{ readonly server: NodeHttp.Server; readonly port: number }>(
+              (resolve, reject) => {
+                const httpServer = NodeHttp.createServer((req, res) => {
+                  if (req.method === "POST" && req.url === "/receive") {
+                    const chunks: Array<Buffer> = [];
+                    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+                    req.on("end", () => {
+                      receivedUploadBody = Buffer.concat(chunks).toString("utf8");
+                      res.writeHead(200, { "content-type": "text/plain" });
+                      res.end("ok");
+                    });
+                    return;
+                  }
+                  const title = req.url === "/away" ? "Away Page" : "Upload Page";
+                  res.writeHead(200, { "content-type": "text/html" });
+                  res.end(
+                    `<!doctype html><title>${title}</title><input id="upload" type="file" />`,
+                  );
+                });
+                httpServer.on("error", reject);
+                httpServer.listen(0, "127.0.0.1", () => {
+                  const address = httpServer.address();
+                  if (!address || typeof address === "string") {
+                    reject(new Error("Expected numeric loopback address"));
+                    return;
+                  }
+                  resolve({ server: httpServer, port: address.port });
+                });
+              },
+            ),
+        ),
+        ({ server: httpServer }) =>
+          Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                httpServer.close(() => resolve());
+              }),
+          ),
+      );
+
+      const native = yield* Effect.acquireRelease(
+        Effect.promise(() => chromium.launch({ headless: true })),
+        (browser) => Effect.promise(() => browser.close()),
+      );
+      const context = yield* Effect.promise(() => native.newContext());
+      realContextOverride = context;
+
+      yield* Effect.gen(function* () {
+        yield* ServerBrowser.ServerBrowser;
+        const manager = yield* Manager.PreviewManager;
+        const broker = yield* Broker.PreviewAutomationBroker;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+
+        const uploadDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-real-browser-upload-" });
+        const file1 = path.join(uploadDir, "payload-1.txt");
+        const file2 = path.join(uploadDir, "payload-2.txt");
+        yield* fs.writeFileString(file1, "REAL_BROWSER_UPLOAD_PAYLOAD_42");
+        yield* fs.writeFileString(file2, "SECOND_UPLOAD_PAYLOAD_99");
+
+        const events = yield* manager.subscribeEvents;
+        const opened = yield* manager.open({
+          threadId: scope.thread.threadId,
+          runtime: "server",
+          url: `http://127.0.0.1:${server.port}/`,
+        });
+        const waitNavigated = Effect.fn(function* (expectedTitle: string) {
+          for (;;) {
+            const event = yield* PubSub.take(events);
+            if (
+              event.type === "navigated" &&
+              event.snapshot.navStatus._tag === "Success" &&
+              event.snapshot.navStatus.title === expectedTitle
+            ) {
+              return event.snapshot.navStatus;
+            }
+          }
+        });
+        yield* waitNavigated("Upload Page");
+        const page = context.pages()[0]!;
+        const stageRoot = path.join(config.stateDir, "server-browser", "upload-stage");
+
+        // 1. Upload via preview_act upload tool; tool returns; page reads via FileReader AND fetch(FormData).
+        yield* broker.invoke({
+          scope,
+          tabId: opened.tabId,
+          operation: "upload",
+          input: { selector: "#upload", paths: [file1] },
+        });
+
+        const fileReaderText = yield* Effect.promise(() =>
+          page.evaluate<string>(`(async () => {
+            const input = document.querySelector("#upload");
+            const file = input?.files?.[0];
+            if (!file) throw new Error("No file selected");
+            return await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result ?? ""));
+              reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"));
+              reader.readAsText(file);
+            });
+          })()`),
+        );
+        expect(fileReaderText).toBe("REAL_BROWSER_UPLOAD_PAYLOAD_42");
+
+        const fetchStatus = yield* Effect.promise(() =>
+          page.evaluate<number>(`(async () => {
+            const input = document.querySelector("#upload");
+            const file = input?.files?.[0];
+            if (!file) throw new Error("No file selected");
+            const form = new FormData();
+            form.append("doc", file);
+            const response = await fetch("/receive", { method: "POST", body: form });
+            return response.status;
+          })()`),
+        );
+        expect(fetchStatus).toBe(200);
+        expect(receivedUploadBody).toContain("REAL_BROWSER_UPLOAD_PAYLOAD_42");
+
+        const stageDirsAfterFirst = yield* Effect.promise(() =>
+          NodeFSP.readdir(stageRoot).catch(() => [] as Array<string>),
+        );
+        expect(stageDirsAfterFirst).toHaveLength(1);
+        const stageDir1 = path.join(stageRoot, stageDirsAfterFirst[0]!);
+
+        // 2. A second upload removes the first staging directory and serves the new bytes.
+        yield* broker.invoke({
+          scope,
+          tabId: opened.tabId,
+          operation: "upload",
+          input: { selector: "#upload", paths: [file2] },
+        });
+        expect(yield* fs.exists(stageDir1)).toBe(false);
+        const stageDirsAfterSecond = yield* Effect.promise(() =>
+          NodeFSP.readdir(stageRoot).catch(() => [] as Array<string>),
+        );
+        expect(stageDirsAfterSecond).toHaveLength(1);
+        const stageDir2 = path.join(stageRoot, stageDirsAfterSecond[0]!);
+        const secondReaderText = yield* Effect.promise(() =>
+          page.evaluate<string>(`(async () => {
+            const input = document.querySelector("#upload");
+            const file = input?.files?.[0];
+            if (!file) throw new Error("No file selected");
+            return await file.text();
+          })()`),
+        );
+        expect(secondReaderText).toBe("SECOND_UPLOAD_PAYLOAD_99");
+
+        // 3. Navigating away removes the previous page's staging directory.
+        yield* broker.invoke({
+          scope,
+          tabId: opened.tabId,
+          operation: "navigate",
+          input: { url: `http://127.0.0.1:${server.port}/away` },
+        });
+        yield* waitNavigated("Away Page");
+        expect(yield* fs.exists(stageDir2)).toBe(false);
+
+        // 4. Upload on the new page, then close the page -> staging directory is removed.
+        yield* broker.invoke({
+          scope,
+          tabId: opened.tabId,
+          operation: "upload",
+          input: { selector: "#upload", paths: [file1] },
+        });
+        const stageDirsBeforeClose = yield* Effect.promise(() =>
+          NodeFSP.readdir(stageRoot).catch(() => [] as Array<string>),
+        );
+        expect(stageDirsBeforeClose).toHaveLength(1);
+        const stageDir3 = path.join(stageRoot, stageDirsBeforeClose[0]!);
+        expect(yield* fs.exists(stageDir3)).toBe(true);
+
+        yield* Effect.promise(() => page.close());
+        for (;;) {
+          const event = yield* PubSub.take(events);
+          if (event.type === "closed" && event.tabId === opened.tabId) break;
+        }
+        expect(yield* fs.exists(stageDir3)).toBe(false);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped),
 );
