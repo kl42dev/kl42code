@@ -5576,6 +5576,7 @@ interface ActiveClaudeTurnContext {
   unansweredRequestSince?: DateTime.Utc | undefined;
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
   readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
+  readonly claudeLaunch?: { readonly modelSelection: ModelSelection | null };
   autoCompactWindow: string;
   contextPolicyThresholdTokens?: number;
   contextPolicyWindowTokens?: number;
@@ -6266,12 +6267,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   let modelCatalog = yield* loadModelCatalog;
   // Results report the window Claude Code compacts against; outside the catalog it is the only source.
   const reportedContextWindows = new Map<string, number>();
-  const claudeContextWindow = (modelSelection: ModelSelection): number | null =>
-    resolveClaudeCatalogContextWindowTokens(modelCatalog, modelSelection) ??
-    reportedContextWindows.get(
-      compileClaudeModelSelection(modelSelection, modelCatalog).apiModelId,
-    ) ??
-    null;
+  const claudeContextWindow = (modelSelection: ModelSelection | null): number | null =>
+    modelSelection === null
+      ? null
+      : (resolveClaudeCatalogContextWindowTokens(modelCatalog, modelSelection) ??
+        reportedContextWindows.get(
+          compileClaudeModelSelection(modelSelection, modelCatalog).apiModelId,
+        ) ??
+        null);
   const continuationRequests = adapterOptions.continuationRequests ?? {
     offer: () => Effect.void,
   };
@@ -7344,7 +7347,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // arrives after generation, so it leaves the cache expiry unknown.
           if (requestStarted && context.streamUsage !== null) context.streamUsage.requestedAt = now;
           const maxTokens =
-            context.contextPolicyWindowTokens ?? claudeContextWindow(context.input.modelSelection);
+            context.contextPolicyWindowTokens ??
+            claudeContextWindow(
+              context.claudeLaunch === undefined
+                ? context.input.modelSelection
+                : context.claudeLaunch.modelSelection,
+            );
           const boundThreshold =
             context.contextPolicyThresholdTokens !== undefined &&
             (maxTokens === null || context.contextPolicyThresholdTokens < maxTokens)
@@ -7415,12 +7423,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ) {
               return false;
             }
-            const windowTokens = claudeObservedModelWindow({
-              driver: CLAUDE_PROVIDER,
-              apiModelId: model,
-              rootModels: turn.rootModels,
-              modelUsage: result.modelUsage,
-            });
+            const windowTokens =
+              live.claudeLaunch.modelSelection === null
+                ? undefined
+                : claudeObservedModelWindow({
+                    driver: CLAUDE_PROVIDER,
+                    apiModelId: model,
+                    rootModels: turn.rootModels,
+                    modelUsage: result.modelUsage,
+                  });
             if (windowTokens !== undefined && Number.isSafeInteger(windowTokens)) {
               live.contextPolicyWindow = { model, tokens: windowTokens };
               turn.contextPolicyWindowTokens = windowTokens;
@@ -14696,6 +14707,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               delete launch.proof;
               delete live.contextPolicyWindow;
               launch.modelSelection = null;
+              if (live.lastTurn !== null) {
+                delete live.lastTurn.contextPolicyWindowTokens;
+                live.lastTurn.executedModel = undefined;
+              }
               const binding = live.contextPolicyBinding;
               if (binding !== undefined) {
                 yield* updateClaudeLaunchBinding(live, {
@@ -15910,12 +15925,24 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             yield* applySessionTitle(querySession.query, nativeThreadId, turnInput.appThread.title);
             const liveBinding = querySession.contextPolicyBinding;
-            const contextPolicyWindowTokens =
+            const launch = querySession.claudeLaunch;
+            let contextPolicyWindowTokens: number | undefined;
+            if (launch !== undefined) {
+              const observed = querySession.contextPolicyWindow;
+              if (launch.modelSelection !== null) {
+                contextPolicyWindowTokens =
+                  observed?.model === querySession.selection.apiModelId
+                    ? observed.tokens
+                    : launch.proof?.applied.basis.windowTokens;
+              }
+            } else if (
               liveBinding !== undefined &&
               modelSelectionsEqual(liveBinding.basis.modelSelection, turnInput.modelSelection)
-                ? (liveBinding.basis.windowTokens ??
-                  previousClaudeThreshold(liveBinding)?.basis.windowTokens)
-                : undefined;
+            ) {
+              contextPolicyWindowTokens =
+                liveBinding.basis.windowTokens ??
+                previousClaudeThreshold(liveBinding)?.basis.windowTokens;
+            }
             const previousTarget = previousClaudeThreshold(liveBinding)?.target;
             const boundThreshold =
               querySession.claudeLaunch === undefined &&
@@ -15931,11 +15958,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     querySession.launchArgSettings,
                   )
                 : "";
+            // Routing still needs a model when the live selection cannot yet be reported.
+            const turnModelSelection =
+              launch === undefined
+                ? turnInput.modelSelection
+                : (launch.modelSelection ??
+                  querySession.lastTurn?.input.modelSelection ?? {
+                    instanceId: adapterOptions.instanceId,
+                    model: querySession.selection.apiModelId,
+                  });
             const context: ActiveClaudeTurnContext = {
               input:
-                acceptedModelSelection != null
-                  ? { ...turnInput, modelSelection: acceptedModelSelection }
-                  : turnInput,
+                turnModelSelection === turnInput.modelSelection
+                  ? turnInput
+                  : { ...turnInput, modelSelection: turnModelSelection },
+              ...(launch === undefined ? {} : { claudeLaunch: launch }),
               autoCompactWindow,
               ...(boundThreshold === undefined
                 ? {}

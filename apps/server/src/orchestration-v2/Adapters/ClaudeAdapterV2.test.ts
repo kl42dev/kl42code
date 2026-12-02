@@ -5096,6 +5096,29 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.provide(services)),
     );
 
+    const readStreamingContext = Effect.fnUntraced(function* (harness: Harness) {
+      const inputTokens = 37_939;
+      const reading = () =>
+        harness.events.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.tokenUsage?.inputTokens === inputTokens,
+        );
+      yield* harness.offerAndWait(
+        usageStreamFrame({
+          type: "message_start",
+          message: {
+            id: "launch-context-usage",
+            usage: { ...zeroUsage, input_tokens: inputTokens },
+          },
+        }),
+      );
+      yield* harness.until(() => reading() !== undefined);
+      const event = reading();
+      assert(event?.type === "provider_turn.updated");
+      return event.providerTurn;
+    });
+
     it.effect("keeps the accepted effort and window for a live-incompatible held follow-up", () =>
       Effect.gen(function* () {
         const harness = yield* makeWakeHarnessWithOptions({
@@ -5113,9 +5136,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* result(harness, 1);
         const incompatible = policy(1, first.policy, {
           modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
-          windowTokens: 200_000,
+          windowTokens: 1_000_000,
         });
         yield* harness.runtime.startTurn(turn(harness, now, 2, incompatible));
+        const usage = yield* readStreamingContext(harness);
+        assert.equal(usage.tokenUsage?.maxTokens, 200_000);
         yield* result(harness, 2);
         assert.deepEqual(harness.offeredQueryIndices, [0, 0]);
         assert.deepEqual(harness.modelWrites, []);
@@ -5131,6 +5156,94 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert("providerSession" in request);
         assert.deepEqual(request.modelSelection, selected);
       }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each(["failed follow-up", "failed steer", "incompatible steer"] as const)(
+      "reports only accepted Claude selection and capacity after a %s",
+      (trigger) =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            setModel: () =>
+              Effect.fail(
+                new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                  method: "setModel",
+                  cause: "The fixture rejects a model write.",
+                }),
+              ),
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          const now = yield* DateTime.now;
+          const incompatible = trigger === "incompatible steer";
+          const basis = {
+            modelSelection: incompatible
+              ? CLAUDE_TEST_MODEL_SELECTION
+              : {
+                  ...CLAUDE_TEST_MODEL_SELECTION,
+                  options: [{ id: "effort", value: "medium" }],
+                },
+            windowTokens: 200_000,
+          };
+          const first = turn(harness, now, 1, policy(1, fixed(100_000), basis));
+          yield* harness.runtime.startTurn(first);
+          const proposed = incompatible
+            ? CLAUDE_TEST_RESTART_MODEL_SELECTION
+            : {
+                ...first.modelSelection,
+                model: "fixture-unlisted",
+                options: [{ id: "effort", value: "high" }],
+              };
+          if (trigger === "failed follow-up") {
+            yield* harness.offerAndWait(wakeTaskStarted);
+            yield* result(harness, 1);
+            yield* harness.runtime.startTurn(
+              turn(
+                harness,
+                now,
+                2,
+                policy(1, fixed(100_000), {
+                  modelSelection: proposed,
+                  windowTokens: 1_000_000,
+                }),
+              ),
+            );
+          } else {
+            const allocator = yield* IdAllocator.IdAllocatorV2;
+            yield* harness.runtime.steerTurn({
+              threadId: first.threadId,
+              runId: first.runId,
+              providerThread: first.providerThread,
+              providerTurnId: allocator.derive.providerTurn({
+                driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+                nativeTurnId: `turn:${first.attemptId}`,
+              }),
+              modelSelection: proposed,
+              message: {
+                ...first.message,
+                messageId: MessageId.make("held-steer-selection"),
+                text: "Steer.",
+              },
+            });
+            assert.equal(
+              harness.offeredMessages[1]?.message.content,
+              incompatible ? "Ultrathink:\nSteer." : "Steer.",
+            );
+          }
+          assert.deepEqual(
+            harness.modelWrites,
+            incompatible ? [] : [{ queryIndex: 0, model: proposed.model }],
+          );
+          assert.deepEqual(harness.offeredQueryIndices, [0, 0]);
+          if (!incompatible)
+            yield* harness.until(() => binding(harness)?.claudeLaunch?.modelSelection === null);
+          assert.deepEqual(
+            binding(harness)?.claudeLaunch?.modelSelection,
+            incompatible ? first.modelSelection : null,
+          );
+          const usage = yield* readStreamingContext(harness);
+          assert.equal(usage.tokenUsage?.maxTokens, incompatible ? 200_000 : null);
+          assert.isUndefined(usage.model);
+        }).pipe(Effect.provide(services)),
     );
 
     it.effect.each(["timeout", "restore"] as const)(
