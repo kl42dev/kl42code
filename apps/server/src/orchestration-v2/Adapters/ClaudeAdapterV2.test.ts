@@ -4506,6 +4506,52 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     });
 
     it.effect.each([
+      "ordinary flag setup",
+      "qualified read-back",
+      "installation gate exit",
+    ] as const)("closes an unpublished Claude query when Stop interrupts %s", (stage) =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const blocked = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never));
+        let closes = 0;
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: (queue) =>
+            Effect.sync(() => {
+              closes += 1;
+            }).pipe(Effect.andThen(Queue.shutdown(queue))),
+          ...(stage === "ordinary flag setup"
+            ? {
+                providerFlagSettings: { env: {}, secretEnv: { FIXTURE_CLAUDE_FLAG: "fixture" } },
+                applyFlagSettings: () => blocked,
+              }
+            : stage === "qualified read-back"
+              ? {
+                  contextPolicyQualification: Effect.succeed(qualification),
+                  readContextPolicy: () => blocked,
+                }
+              : {
+                  installationGate: ProviderInstallationGate.ProviderInstallationGate.of({
+                    execute: (_instanceId, effect) => effect.pipe(Effect.tap(() => blocked)),
+                    executeSharedRoot: (_rootKey, effect) => effect,
+                    update: (_instanceIds, effect) => effect,
+                    updateSharedRoot: (_input, effect) => effect,
+                  }),
+                }),
+        });
+        const now = yield* DateTime.now;
+        const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+        const input = turn(harness, now, 1, policy(1, fixed(100_000), basis));
+        const start = yield* harness.runtime.startTurn(input).pipe(Effect.forkScoped);
+        yield* Deferred.await(entered);
+        assert.lengthOf(harness.openedQueries, 1);
+        yield* Fiber.interrupt(start);
+        assert.equal(closes, 1);
+        assert.deepEqual(harness.offeredQueryIndices, []);
+        assert.isUndefined(binding(harness));
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each([
       {
         name: "minimum",
         saved: fixed(67_000),

@@ -15507,7 +15507,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 queryOptions = buildQueryOptions(undefined, undefined);
               }
             }
-            return yield* queryRunner.open({
+            const open = queryRunner.open({
               threadId: turnInput.threadId,
               providerSessionId: input.providerSessionId,
               options: queryOptions,
@@ -15534,6 +15534,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 }),
               ...(turnInput.resume ? { resume: true } : {}),
             });
+            return yield* Effect.acquireRelease(
+              open,
+              (query) =>
+                Effect.suspend(() =>
+                  openedQuery === null ? query.close.pipe(Effect.ignore) : Effect.void,
+                ),
+              { interruptible: true },
+            );
           });
           // The SDK spawns the CLI per turn, so only the open waits for a provider update.
           const querySession = yield* adapterOptions.installationGate === undefined
@@ -15555,10 +15563,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 };
           const flagEnvironment = secretFlagEnvironment ?? openedFlagEnvironment;
           if (secretFlagEnvironment !== undefined) {
-            yield* querySession.applyFlagSettings({ env: secretFlagEnvironment }).pipe(
-              Effect.mapError(providerSettingsRejected),
-              Effect.tapError(() => querySession.close.pipe(Effect.ignore)),
-            );
+            yield* querySession
+              .applyFlagSettings({ env: secretFlagEnvironment })
+              .pipe(Effect.mapError(providerSettingsRejected));
           }
           // Mark only successful opens; retries must not resume sessions that failed to create.
           yield* Ref.update(openedNativeThreads, (current) => {
@@ -15666,8 +15673,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
                 status: "active",
               });
-              yield* Ref.set(queryContext, context);
-              openedQuery = context;
+              yield* Ref.update(queryContext, () => {
+                openedQuery = context;
+                return context;
+              });
               if (context.claudeLaunch !== undefined) yield* publishClaudeLaunchBinding(context);
             }).pipe(queryTransitionLock.withPermits(1)),
           );
