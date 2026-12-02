@@ -129,7 +129,13 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
     Effect.result,
   );
   assert.includeMembers(
-    ["launchctl print", "launchctl print-disabled", "systemctl is-active", "systemctl is-enabled"],
+    [
+      "busctl get-property",
+      "launchctl print",
+      "launchctl print-disabled",
+      "systemctl is-active",
+      "systemctl is-enabled",
+    ],
     probes,
   );
   return { result, t3Home };

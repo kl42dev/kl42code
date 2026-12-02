@@ -16,10 +16,11 @@ import * as Schema from "effect/Schema";
 
 import {
   BOOT_SERVICE_LAUNCHD_LABEL,
-  BOOT_SERVICE_PLIST_FILE,
   BOOT_SERVICE_UNIT_FILE,
   StoppedBootService,
   bootServiceBaseDirOf,
+  resolveInstalledBootServiceUnitPath,
+  withLinuxUserManagerEnv,
 } from "./cloud/bootService.ts";
 import { ServiceLauncherHostProcess } from "./cloud/serviceLauncherClient.ts";
 import {
@@ -117,12 +118,24 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
     if (platform !== "linux" && (platform !== "darwin" || uid === undefined)) return undefined;
 
     const homeDir = yield* HostProcess.HomeDirectory;
+    const env = yield* HostProcess.Environment;
     const fs = yield* FileSystem.FileSystem;
-    const runner = yield* ProcessRunner.ProcessRunner;
-    const unitPath =
-      platform === "darwin"
-        ? NodePath.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE)
-        : NodePath.join(homeDir, ".config", "systemd", "user", BOOT_SERVICE_UNIT_FILE);
+    const rawRunner = yield* ProcessRunner.ProcessRunner;
+    const runner = withLinuxUserManagerEnv(rawRunner, {
+      platform,
+      uid,
+      xdgRuntimeDir: env.XDG_RUNTIME_DIR ?? "",
+      rootUnderSudo: uid === 0 && (env.SUDO_USER ?? "") !== "",
+    });
+    const unitPath = yield* resolveInstalledBootServiceUnitPath({
+      path: NodePath,
+      platform,
+      homeDir,
+      uid,
+      env,
+      runner,
+    });
+    if (unitPath === undefined) return undefined;
     const baseDir = bootServiceBaseDirOf(yield* fs.readFileString(unitPath));
     const canonicalStateDir = yield* fs.realPath(stateDir);
     if (

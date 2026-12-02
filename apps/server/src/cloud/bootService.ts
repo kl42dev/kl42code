@@ -63,7 +63,7 @@ export const BOOT_SERVICE_UNIT_FILE = `${BOOT_SERVICE_NAME}.service`;
 // `.service` suffix keeps the label distinct from the desktop app's bundle id
 // (com.t3tools.t3code), so launchd and TCC records never collide.
 export const BOOT_SERVICE_LAUNCHD_LABEL = "com.t3tools.t3code.service";
-export const BOOT_SERVICE_PLIST_FILE = `${BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
+const BOOT_SERVICE_PLIST_FILE = `${BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
 export const BOOT_SERVICE_LOG_FILE = "boot-service.log";
 /** `schtasks /Query /HRESULT` exits with this when the task is not registered. */
 const WINDOWS_TASK_NOT_FOUND = 0x80070002;
@@ -305,17 +305,21 @@ export interface BootServiceManager {
   readonly finalize: ReadonlyArray<BootServiceStep>;
 }
 
-const defaultSystemdUnitDir = (path: Path.Path, homeDir: string, xdgConfigHome: string) =>
+const defaultSystemdUnitDir = (
+  path: Pick<Path.Path, "join" | "isAbsolute">,
+  homeDir: string,
+  xdgConfigHome: string,
+) =>
   path.join(
     path.isAbsolute(xdgConfigHome) ? xdgConfigHome : path.join(homeDir, ".config"),
     "systemd",
     "user",
   );
 
-const scheduledTaskPath = (path: Path.Path, localAppData: string) =>
+const scheduledTaskPath = (path: Pick<Path.Path, "join">, localAppData: string) =>
   path.join(localAppData, "t3code", BOOT_SERVICE_TASK_FILE);
 
-const launchdPlistPath = (path: Path.Path, homeDir: string) =>
+const launchdPlistPath = (path: Pick<Path.Path, "join">, homeDir: string) =>
   path.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE);
 
 function systemdManager(input: {
@@ -602,22 +606,69 @@ const readSystemdUnitDirectory = Effect.fn("cloud.boot_service.read_systemd_unit
   Effect.orElseSucceed(() => undefined),
 );
 
+export function withLinuxUserManagerEnv(
+  runner: ProcessRunner.ProcessRunner["Service"],
+  input: {
+    readonly platform: string;
+    readonly uid: number | undefined;
+    readonly xdgRuntimeDir: string;
+    readonly rootUnderSudo: boolean;
+  },
+): ProcessRunner.ProcessRunner["Service"] {
+  if (
+    input.platform !== "linux" ||
+    input.xdgRuntimeDir !== "" ||
+    input.uid === undefined ||
+    input.rootUnderSudo
+  ) {
+    return runner;
+  }
+  const userManagerEnv = { XDG_RUNTIME_DIR: `/run/user/${input.uid}` };
+  return {
+    run: (request) => runner.run({ ...request, env: { ...userManagerEnv, ...request.env } }),
+  };
+}
+
+/** Resolve the unit path the manager uses, shared by `BootService` and `olderBootServiceHome`. */
+export const resolveInstalledBootServiceUnitPath = Effect.fn(
+  "cloud.boot_service.resolve_installed_unit_path",
+)(function* (input: {
+  readonly path: Pick<Path.Path, "join" | "isAbsolute">;
+  readonly platform: string;
+  readonly homeDir: string;
+  readonly uid: number | undefined;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly runner: ProcessRunner.ProcessRunner["Service"];
+}) {
+  if (input.homeDir === "") return undefined;
+  if (input.platform === "darwin") return launchdPlistPath(input.path, input.homeDir);
+  if (input.platform === "win32") {
+    const localAppData = input.env.LOCALAPPDATA ?? "";
+    return localAppData === "" ? undefined : scheduledTaskPath(input.path, localAppData);
+  }
+  if (input.platform !== "linux") return undefined;
+  const effectiveRunner = withLinuxUserManagerEnv(input.runner, {
+    platform: input.platform,
+    uid: input.uid,
+    xdgRuntimeDir: input.env.XDG_RUNTIME_DIR ?? "",
+    rootUnderSudo: input.uid === 0 && (input.env.SUDO_USER ?? "") !== "",
+  });
+  const unitDir =
+    (yield* readSystemdUnitDirectory(effectiveRunner)) ??
+    defaultSystemdUnitDir(input.path, input.homeDir, input.env.XDG_CONFIG_HOME ?? "");
+  return input.path.join(unitDir, BOOT_SERVICE_UNIT_FILE);
+});
+
 /** Where this platform's service manager keeps the unit, whether or not one is installed. */
 export const bootServiceUnitPath = Effect.fn("cloud.boot_service.unit_path")(function* () {
-  const path = yield* Path.Path;
-  const platform = yield* HostProcess.Platform;
-  const homeDir = yield* HostProcess.HomeDirectory;
-  if (homeDir === "") return undefined;
-  if (platform === "darwin") return launchdPlistPath(path, homeDir);
-  if (platform === "win32") {
-    const localAppData = (yield* HostProcess.Environment).LOCALAPPDATA ?? "";
-    return localAppData === "" ? undefined : scheduledTaskPath(path, localAppData);
-  }
-  if (platform !== "linux") return undefined;
-  const unitDir =
-    (yield* readSystemdUnitDirectory(yield* ProcessRunner.ProcessRunner)) ??
-    defaultSystemdUnitDir(path, homeDir, (yield* HostProcess.Environment).XDG_CONFIG_HOME ?? "");
-  return path.join(unitDir, BOOT_SERVICE_UNIT_FILE);
+  return yield* resolveInstalledBootServiceUnitPath({
+    path: yield* Path.Path,
+    platform: yield* HostProcess.Platform,
+    homeDir: yield* HostProcess.HomeDirectory,
+    uid: yield* HostProcess.UserId,
+    env: yield* HostProcess.Environment,
+    runner: yield* ProcessRunner.ProcessRunner,
+  });
 });
 
 export class BootServiceUnsupportedError extends Schema.TaggedError<BootServiceUnsupportedError>()(
@@ -858,17 +909,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   // Without a login session nothing sets this, so `--user` commands cannot find the user bus.
   // The directory only appears once lingering starts the manager, so it need not exist yet.
-  const userManagerEnv =
-    platform === "linux" && xdgRuntimeDir === "" && uid !== undefined && !rootUnderSudo
-      ? { XDG_RUNTIME_DIR: `/run/user/${uid}` }
-      : undefined;
-  const runner: ProcessRunner.ProcessRunner["Service"] =
-    userManagerEnv === undefined
-      ? processRunner
-      : {
-          run: (request) =>
-            processRunner.run({ ...request, env: { ...userManagerEnv, ...request.env } }),
-        };
+  const runner = withLinuxUserManagerEnv(processRunner, {
+    platform,
+    uid,
+    xdgRuntimeDir,
+    rootUnderSudo,
+  });
   const host = input.host ?? { execPath: hostExecPath };
   const runtimePaths = pinnedRuntimePaths(path, input.baseDir, input.cliVersion, platform);
   const versionsDir = pinnedRuntimeVersionsDir(path, input.baseDir);
@@ -1619,16 +1665,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       managerKind: manager.kind,
     };
 
+    const requiredStopSteps = manager.stop.map((entry) => ({ ...entry, optional: false }));
+
     return yield* Effect.acquireUseRelease(
-      // Require every stop before repair when restoring, so the server releases the database.
-      // Otherwise stops are best-effort; launchd rejects bootout of an unloaded job.
-      // A failed stop may still stop the service, so restoration runs either way.
+      // Require every stop step to succeed on the loaded branch so quiescence is proved before maintenance.
+      // On the unloaded branch, accept only a proved stopped or unloaded outcome for the witness.
       Effect.gen(function* () {
         if (restore) {
-          const stopped = yield* runSteps(manager.stop).pipe(Effect.exit);
+          const stopped = yield* runSteps(requiredStopSteps).pipe(Effect.exit);
           return { stopped, verifiedQuiescent: Exit.isSuccess(stopped) };
         }
-        const bestEffortStop = yield* runSteps(manager.stop).pipe(Effect.exit);
+        const bestEffortStop = yield* runSteps(requiredStopSteps).pipe(Effect.exit);
         const verifiedQuiescent =
           manager.kind === "systemd"
             ? Exit.isSuccess(bestEffortStop) && alreadyVerifiedQuiescent
