@@ -8,12 +8,17 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
-import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts";
+import {
+  SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
+  SERVER_EXIT_CODE_STATE_DIR_OWNED,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { vi } from "vite-plus/test";
+
+import { acquireLayoutLock } from "./auth/SecretStoreLock.ts";
 
 import {
   renderBootServicePlist,
@@ -1969,5 +1974,306 @@ setInterval(() => {}, 1_000);
       assert.include(blocker ?? "", "10.8 GB needed, 8.0 GB free");
       assert.include(blocker ?? "", "The server was not stopped");
     }),
+  );
+
+  it.effect(
+    "parks on exit 79 without applying or discarding a pending snapshot or starting the previous binary",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-exit79-" });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const stateDir = path.join(root, "userdata");
+        const databasePath = path.join(stateDir, "statev2.sqlite");
+        const backupDir = path.join(root, "runtime", "db-backup", "update-79");
+        const backupFile = path.join(backupDir, "database");
+        const previousStartedMarker = path.join(root, "previous-started");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.makeDirectory(backupDir, { recursive: true });
+        yield* fs.writeFileString(databasePath, "current live db");
+        yield* fs.writeFileString(backupFile, "before trial");
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.0.0"),
+          `require("node:fs").writeFileSync(${JSON.stringify(previousStartedMarker)}, "started");\nprocess.exit(0);\n`,
+        );
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.1.0"),
+          `process.exit(${SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE});\n`,
+        );
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+            update: {
+              id: "update-79",
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              dbPath: databasePath,
+              status: "pending",
+            },
+          }),
+        );
+        const parked = Promise.withResolvers<void>();
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+              if (String(chunk).includes("Parking without changing the database")) {
+                parked.resolve();
+              }
+              return true;
+            }),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+        const spawnsBefore = spawnedChildren.length;
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+        );
+        let completed = false;
+        const running = launcher.run().finally(() => {
+          completed = true;
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            await launcher.stop("SIGTERM");
+            await running.catch(() => undefined);
+          }),
+        );
+
+        yield* Effect.promise(() => Promise.race([parked.promise, running]));
+        assert.isFalse(completed);
+        assert.isFalse(yield* Effect.promise(() => serviceLauncherIsServing(root)));
+        assert.strictEqual(spawnedChildren.length - spawnsBefore, 1);
+        assert.isFalse(yield* fs.exists(previousStartedMarker));
+        assert.strictEqual(yield* fs.readFileString(databasePath), "current live db");
+        assert.strictEqual(yield* fs.readFileString(backupFile), "before trial");
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.strictEqual(state.activeVersion, "1.0.0");
+        assert.strictEqual(state.update?.status, "pending");
+
+        yield* Effect.promise(() => launcher.stop("SIGTERM"));
+        yield* Effect.promise(() => running);
+      }),
+  );
+
+  it.effect.each(["owned", "layout-busy", "restore-journal"] as const)(
+    "refuses trial rollback DB replacement when the home is %s",
+    (blocker) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: `t3-service-gate-${blocker}-` });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const stateDir = path.join(root, "userdata");
+        const databasePath = path.join(stateDir, "statev2.sqlite");
+        const backupDir = path.join(root, "runtime", "db-backup", "update-gate");
+        const backupFile = path.join(backupDir, "database");
+        const previousStartedMarker = path.join(root, "previous-started");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.makeDirectory(backupDir, { recursive: true });
+        yield* fs.writeFileString(databasePath, "current live db");
+        yield* fs.writeFileString(backupFile, "before trial");
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.0.0"),
+          `require("node:fs").writeFileSync(${JSON.stringify(previousStartedMarker)}, "started");\nprocess.exit(0);\n`,
+        );
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.1.0"),
+          "process.exit(1);\n",
+        );
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+            update: {
+              id: "update-gate",
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              dbPath: databasePath,
+              status: "pending",
+            },
+          }),
+        );
+
+        let ownerHandle: NodeSqlite.DatabaseSync | undefined;
+        let layoutLease: { readonly release: () => void } | undefined;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            layoutLease?.release();
+            ownerHandle?.close();
+          }),
+        );
+        if (blocker === "owned") {
+          ownerHandle = new NodeSqlite.DatabaseSync(path.join(stateDir, "server-owner.sqlite"));
+          ownerHandle.exec("BEGIN EXCLUSIVE;");
+        } else if (blocker === "layout-busy") {
+          layoutLease = acquireLayoutLock(stateDir, {
+            mode: "shared",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+        } else {
+          yield* fs.writeFileString(
+            path.join(stateDir, "environment-restore-journal.json"),
+            '{"version":1}\n',
+          );
+        }
+
+        const parked = Promise.withResolvers<void>();
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+              if (String(chunk).includes("Parking without changing the database")) {
+                parked.resolve();
+              }
+              return true;
+            }),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+        const spawnsBefore = spawnedChildren.length;
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+        );
+        let completed = false;
+        const running = launcher.run().finally(() => {
+          completed = true;
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            await launcher.stop("SIGTERM");
+            await running.catch(() => undefined);
+          }),
+        );
+
+        yield* Effect.promise(() => Promise.race([parked.promise, running]));
+        assert.isFalse(completed);
+        assert.strictEqual(spawnedChildren.length - spawnsBefore, 1);
+        assert.isFalse(yield* fs.exists(previousStartedMarker));
+        assert.isFalse(yield* fs.exists(path.join(backupDir, ".restore-pending")));
+        assert.strictEqual(yield* fs.readFileString(databasePath), "current live db");
+        assert.strictEqual(yield* fs.readFileString(backupFile), "before trial");
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.strictEqual(state.activeVersion, "1.0.0");
+        assert.strictEqual(state.update?.status, "pending");
+
+        yield* Effect.promise(() => launcher.stop("SIGTERM"));
+        yield* Effect.promise(() => running);
+      }),
+  );
+
+  it.effect.each(["resumed-rollback", "target-runtime-missing"] as const)(
+    "refuses pre-child recovery DB replacement during %s when the home is fenced or locked",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: `t3-service-recover-gate-${scenario}-`,
+        });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const stateDir = path.join(root, "userdata");
+        const databasePath = path.join(stateDir, "statev2.sqlite");
+        const backupDir = path.join(root, "runtime", "db-backup", "update-recover");
+        const backupFile = path.join(backupDir, "database");
+        const restoreMarker = path.join(backupDir, ".restore-pending");
+        const previousStartedMarker = path.join(root, "previous-started");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.makeDirectory(backupDir, { recursive: true });
+        yield* fs.writeFileString(databasePath, "current live db");
+        yield* fs.writeFileString(backupFile, "before trial");
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.0.0"),
+          `require("node:fs").writeFileSync(${JSON.stringify(previousStartedMarker)}, "started");\nprocess.exit(0);\n`,
+        );
+
+        let layoutLease: { readonly release: () => void } | undefined;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            layoutLease?.release();
+          }),
+        );
+        if (scenario === "resumed-rollback") {
+          yield* fs.writeFileString(restoreMarker, "");
+          yield* fs.writeFileString(
+            path.join(stateDir, "environment-restore-journal.json"),
+            '{"version":1}\n',
+          );
+        } else {
+          layoutLease = acquireLayoutLock(stateDir, {
+            mode: "shared",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+        }
+
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+            update: {
+              id: "update-recover",
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              dbPath: databasePath,
+              status: "pending",
+            },
+          }),
+        );
+        const parked = Promise.withResolvers<void>();
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+              if (String(chunk).includes("Parking without changing the database")) {
+                parked.resolve();
+              }
+              return true;
+            }),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+        const spawnsBefore = spawnedChildren.length;
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+        );
+        let completed = false;
+        const running = launcher.run().finally(() => {
+          completed = true;
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            await launcher.stop("SIGTERM");
+            await running.catch(() => undefined);
+          }),
+        );
+
+        yield* Effect.promise(() => Promise.race([parked.promise, running]));
+        assert.isFalse(completed);
+        assert.strictEqual(spawnedChildren.length, spawnsBefore);
+        assert.isFalse(yield* fs.exists(previousStartedMarker));
+        assert.strictEqual(yield* fs.readFileString(databasePath), "current live db");
+        assert.strictEqual(yield* fs.readFileString(backupFile), "before trial");
+        assert.strictEqual(yield* fs.exists(restoreMarker), scenario === "resumed-rollback");
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.strictEqual(state.activeVersion, "1.0.0");
+        assert.strictEqual(state.update?.status, "pending");
+
+        yield* Effect.promise(() => launcher.stop("SIGTERM"));
+        yield* Effect.promise(() => running);
+      }),
   );
 });

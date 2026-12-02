@@ -150,6 +150,12 @@ after use and sign in again with the new password.
 For interactive commands and service control on an installed server, use
 [Running T3 Code in the background](../user/background-service.md#back-up-and-restore-an-environment).
 
+Destructive maintenance (`t3 backup restore`, `t3 doctor --fix`) coordinates
+through the home's owner and layout locks, which older binaries predating the
+layout lock ignore. Before running destructive maintenance, stop the background
+service and desktop app for that home and use the same build for the CLI, the
+backup command, and the service launcher.
+
 - **Move or recover the original.** Restore without `--new-identity` to keep the
   environment ID, link keys, and access state. The restored copy is the original
   environment. Keep the old copy stopped from cutover onward. Start at most one

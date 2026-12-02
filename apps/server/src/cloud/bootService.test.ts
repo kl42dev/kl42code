@@ -12,13 +12,16 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { CliError } from "effect/cli";
 import { HttpClient } from "effect/http";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
 
+import { buildSanitizedChildEnv } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as ServerOwnership from "../serverOwnership.ts";
 import { serviceLauncherLockPath } from "../serviceLauncher.ts";
 import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
@@ -429,6 +432,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     markersAtPreparation,
     control,
     runtime,
+    runner,
   };
 });
 
@@ -1061,7 +1065,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     "serializes a local install with another process reconciling an older unit snapshot",
     () =>
       Effect.gen(function* () {
-        const { service, fs, statePath, makeService, runtime } = yield* makeHarness();
+        const { service, fs, home, statePath, makeService, runtime } = yield* makeHarness();
         const path = yield* Path.Path;
         const plan = yield* service.install();
         const unit = yield* fs.readFileString(plan.unitPath);
@@ -1148,6 +1152,10 @@ process.disconnect();
             NodeChildProcess.fork(script, [], {
               execArgv: [],
               stdio: ["ignore", "inherit", "inherit", "ipc"],
+              env: buildSanitizedChildEnv({
+                fixtureRoot: home,
+                baseDir: plan.baseDir,
+              }),
             }),
           ),
           (child) =>
@@ -1856,5 +1864,258 @@ process.disconnect();
       expect(yield* fs.exists(markerPath)).toBe(false);
       expect((yield* service.status).current).toBe(true);
     }),
+  );
+
+  it.effect(
+    "withStopped authorizes older-service bypass only on verified same-home stop and withholds it on other-base, missing-unit, no-manager, and unverifiable-stop branches",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, statePath, control, makeService, runner } =
+          yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        const stateDir = path.join(baseDir, "userdata");
+        const runtimePath = path.join(stateDir, "server-runtime.json");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* service.install();
+        // Downgrade recorded active version to pre-lock 0.0.9 while unit remains enabled.
+        yield* fs.writeFileString(
+          statePath,
+          `${JSON.stringify({ version: 1, activeVersion: "0.0.9" }, null, 2)}\n`,
+        );
+
+        const ownershipEnvLayer = Layer.mergeAll(
+          Layer.succeed(ProcessRunner.ProcessRunner, runner),
+          Layer.succeed(HostProcess.Platform, "linux"),
+          Layer.succeed(HostProcess.UserId, 501),
+          Layer.succeed(HostProcess.HomeDirectory, home),
+          Layer.succeed(HostProcess.Environment, {}),
+        );
+
+        // Outside withStopped, enabled older service refuses maintenance ownership.
+        const outsideErr = yield* Effect.scoped(
+          ServerOwnership.acquireMaintenanceOwnership(runtimePath),
+        ).pipe(Effect.provide(ownershipEnvLayer), Effect.flip);
+        expect(outsideErr._tag).toBe("OlderBootServiceError");
+
+        // 1. Verified same-home stop bypasses enabled-while-stopped inference for the matching unit.
+        const insideOk = yield* service.withStopped(
+          Effect.scoped(
+            ServerOwnership.acquireMaintenanceOwnership(runtimePath).pipe(Effect.as("admitted")),
+          ).pipe(Effect.provide(ownershipEnvLayer)),
+        );
+        expect(insideOk).toBe("admitted");
+        expect(control.active).toBe(true);
+        expect(control.enabled).toBe(true);
+
+        // 2. Canonical symlink alias of baseDir still verifies as the same home.
+        const aliasBase = path.join(home, "t3-home-alias");
+        yield* fs.symlink(baseDir, aliasBase);
+        const aliasService = yield* makeService(undefined, "1.2.3", aliasBase);
+        const aliasOk = yield* aliasService.withStopped(
+          Effect.scoped(
+            ServerOwnership.acquireMaintenanceOwnership(runtimePath).pipe(
+              Effect.as("admitted-alias"),
+            ),
+          ).pipe(Effect.provide(ownershipEnvLayer)),
+        );
+        expect(aliasOk).toBe("admitted-alias");
+
+        // 3. Other-base branch supplies NO witness; older-service check still refuses.
+        const otherBase = path.join(home, "other-home");
+        yield* fs.makeDirectory(path.join(otherBase, "userdata"), { recursive: true });
+        const otherService = yield* makeService(undefined, "1.2.3", otherBase);
+        const otherErr = yield* otherService
+          .withStopped(
+            Effect.scoped(ServerOwnership.acquireMaintenanceOwnership(runtimePath)).pipe(
+              Effect.provide(ownershipEnvLayer),
+            ),
+          )
+          .pipe(Effect.flip);
+        expect(otherErr._tag).toBe("OlderBootServiceError");
+
+        // 4. Unverifiable stop (disabled + inactive, systemctl stop fails) supplies NO witness.
+        control.active = false;
+        control.enabled = false;
+        control.failCommand = "systemctl --user stop t3code.service";
+        const unverifiableErr = yield* service
+          .withStopped(
+            Effect.gen(function* () {
+              // Simulate enabled re-appearing or check directly once StoppedBootService is checked.
+              control.enabled = true;
+              return yield* Effect.scoped(
+                ServerOwnership.acquireMaintenanceOwnership(runtimePath),
+              ).pipe(Effect.provide(ownershipEnvLayer));
+            }),
+          )
+          .pipe(Effect.flip);
+        control.failCommand = undefined;
+        expect(unverifiableErr._tag).toBe("OlderBootServiceError");
+
+        // 5. Missing/unparseable unit and no-manager branches supply NO witness.
+        const noManagerService = yield* BootService.make({
+          baseDir,
+          logsDir: path.join(stateDir, "logs"),
+          cliVersion: "1.2.3",
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(ProcessRunner.ProcessRunner, runner),
+              Layer.succeed(HostProcess.Platform, "linux"),
+              Layer.succeed(HostProcess.UserId, 501),
+              Layer.succeed(
+                HttpClient.HttpClient,
+                HttpClient.make(() => Effect.die("unused")),
+              ),
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: { HOME: "" } })),
+            ),
+          ),
+        );
+        const noManagerErr = yield* noManagerService
+          .withStopped(
+            Effect.scoped(ServerOwnership.acquireMaintenanceOwnership(runtimePath)).pipe(
+              Effect.provide(ownershipEnvLayer),
+            ),
+          )
+          .pipe(Effect.flip);
+        expect(noManagerErr._tag).toBe("OlderBootServiceError");
+      }),
+  );
+
+  it.effect(
+    "fails withStopped without running maintenance or granting witness when stopping a loaded launchd agent fails",
+    () =>
+      Effect.gen(function* () {
+        const { service, control } = yield* makeHarness("darwin");
+        yield* service.install();
+        control.failCommand = "launchctl bootout --wait gui/501/com.t3tools.t3code.service";
+
+        let maintenanceRan = false;
+        let sawWitness = false;
+        const result = yield* service
+          .withStopped(
+            Effect.gen(function* () {
+              maintenanceRan = true;
+              sawWitness = Option.isSome(
+                yield* Effect.serviceOption(BootService.StoppedBootService),
+              );
+            }),
+          )
+          .pipe(Effect.result);
+
+        expect(maintenanceRan).toBe(false);
+        expect(sawWitness).toBe(false);
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure") {
+          expect(result.failure._tag).toBe("BootServiceCommandError");
+        }
+      }),
+  );
+
+  it.effect(
+    "withholds StoppedBootService on darwin when launchctl print fails unexpectedly and bootout fails",
+    () =>
+      Effect.gen(function* () {
+        const { service, runner, fs, baseDir, makeService } = yield* makeHarness("darwin");
+        yield* service.install();
+        const failingRunner = ProcessRunner.ProcessRunner.of({
+          run: (input) => {
+            if (
+              input.command === "launchctl" &&
+              (input.args[0] === "print" || input.args[0] === "bootout")
+            ) {
+              return Effect.succeed({
+                stdout: "",
+                stderr: "Operation not permitted",
+                code: ChildProcessSpawner.ExitCode(1),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              });
+            }
+            return runner.run(input);
+          },
+        });
+        const checkedService = yield* BootService.make({
+          baseDir,
+          logsDir: `${baseDir}/userdata/logs`,
+          cliVersion: "1.2.3",
+          host: { execPath: "/usr/bin/t3" },
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(ProcessRunner.ProcessRunner, failingRunner),
+              Layer.succeed(HostProcess.Platform, "darwin"),
+              Layer.succeed(HostProcess.UserId, 501),
+              Layer.succeed(
+                HttpClient.HttpClient,
+                HttpClient.make(() => Effect.die("unused")),
+              ),
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: { HOME: `${baseDir}/..` } })),
+            ),
+          ),
+        );
+        // Ensure the plist really exists under HOME before probing.
+        expect(
+          yield* fs.exists(`${baseDir}/../Library/LaunchAgents/com.t3tools.t3code.service.plist`),
+        ).toBe(true);
+        void makeService;
+
+        let sawWitness = true;
+        yield* checkedService.withStopped(
+          Effect.gen(function* () {
+            sawWitness = Option.isSome(yield* Effect.serviceOption(BootService.StoppedBootService));
+          }),
+        );
+        expect(sawWitness).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "resolves the same non-default Linux systemd unit directory in both withStopped witness and olderBootServiceHome",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const xdgRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-boot-custom-xdg-" });
+        const { service, home, baseDir, statePath, runner } = yield* makeHarness(
+          "linux",
+          macInstallerPath,
+          xdgRoot,
+        );
+        const stateDir = path.join(baseDir, "userdata");
+        const runtimePath = path.join(stateDir, "server-runtime.json");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        const plan = yield* service.install();
+        expect(plan.unitPath).toBe(path.join(xdgRoot, "systemd", "user", "t3code.service"));
+        expect(
+          yield* fs.exists(path.join(home, ".config", "systemd", "user", "t3code.service")),
+        ).toBe(false);
+        yield* fs.writeFileString(
+          statePath,
+          `${JSON.stringify({ version: 1, activeVersion: "0.0.9" }, null, 2)}\n`,
+        );
+
+        const ownershipEnvLayer = Layer.mergeAll(
+          Layer.succeed(ProcessRunner.ProcessRunner, runner),
+          Layer.succeed(HostProcess.Platform, "linux"),
+          Layer.succeed(HostProcess.UserId, 501),
+          Layer.succeed(HostProcess.HomeDirectory, home),
+          Layer.succeed(HostProcess.Environment, { XDG_CONFIG_HOME: xdgRoot }),
+        );
+
+        const outsideErr = yield* Effect.scoped(
+          ServerOwnership.acquireMaintenanceOwnership(runtimePath),
+        ).pipe(Effect.provide(ownershipEnvLayer), Effect.flip);
+        expect(outsideErr._tag).toBe("OlderBootServiceError");
+
+        const insideOk = yield* service.withStopped(
+          Effect.scoped(
+            ServerOwnership.acquireMaintenanceOwnership(runtimePath).pipe(Effect.as("admitted")),
+          ).pipe(Effect.provide(ownershipEnvLayer)),
+        );
+        expect(insideOk).toBe("admitted");
+      }),
   );
 });

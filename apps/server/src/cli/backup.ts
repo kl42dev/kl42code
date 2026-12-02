@@ -136,8 +136,14 @@ const restoreCommand = Command.make("restore", {
   Command.withDescription("Restore a backup to a stopped T3 Code environment."),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
+      const explicitBaseDir = Option.filter(flags.baseDir, (raw) => raw.trim().length > 0);
+      if (Option.isNone(explicitBaseDir)) {
+        return yield* cliError(
+          "Refusing to restore without an explicit --base-dir. Pass --base-dir <path> to run `t3 backup restore`.",
+        );
+      }
+      const baseDir = yield* resolveBaseDir(explicitBaseDir.value);
       const input = yield* archiveInput(flags);
-      const baseDir = yield* resolveBackupBaseDir(flags.baseDir);
       const Backup = yield* Effect.promise(() => import("../backup/EnvironmentBackup.ts"));
       const restored = yield* Backup.EnvironmentBackup.use((backup) =>
         backup.restore({

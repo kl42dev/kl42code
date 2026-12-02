@@ -17,6 +17,7 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { m } from "../i18n/messages.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import type { BackendStartupFailure } from "../backend/DesktopBackendManager.ts";
+import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
 import * as DesktopState from "./DesktopState.ts";
@@ -37,7 +38,8 @@ export type StartupRecoveryOffer =
   | { readonly _tag: "Downloading"; readonly version: string; readonly percent: number | null }
   | { readonly _tag: "Reinstall"; readonly version: string }
   | { readonly _tag: "Releases" }
-  | { readonly _tag: "ManagedPolicy" };
+  | { readonly _tag: "ManagedPolicy" }
+  | { readonly _tag: "SecretStoreMaintenance" };
 
 export function desktopRecoveryReleaseUrl(currentVersion: string, version?: string): string {
   const ws = isWsReleaseVersion(currentVersion);
@@ -45,7 +47,14 @@ export function desktopRecoveryReleaseUrl(currentVersion: string, version?: stri
   return version === undefined ? base : `${base}/tag/${ws ? "" : "v"}${version}`;
 }
 
-const STARTUP_RECOVERY_ACTIONS = ["update", "reinstall", "releases", "copy", "quit"] as const;
+const STARTUP_RECOVERY_ACTIONS = [
+  "retry",
+  "update",
+  "reinstall",
+  "releases",
+  "copy",
+  "quit",
+] as const;
 type StartupRecoveryAction = (typeof STARTUP_RECOVERY_ACTIONS)[number];
 
 /** Prefer a newer build, then the last build that started on this machine, then the releases page. */
@@ -53,7 +62,9 @@ export function resolveStartupRecoveryOffer(
   update: DesktopUpdateState,
   lastStartedVersion: string | null,
   managedPolicy = false,
+  secretStoreMaintenance = false,
 ): StartupRecoveryOffer {
+  if (secretStoreMaintenance) return { _tag: "SecretStoreMaintenance" };
   const ws = isWsReleaseVersion(update.currentVersion);
   const sameDistribution = (version: string) => ws === isWsReleaseVersion(version);
   if (
@@ -160,6 +171,15 @@ function describeOffer(offer: StartupRecoveryOffer): { text: string; action: str
         ),
         action: "",
       };
+    case "SecretStoreMaintenance":
+      return {
+        text: m(
+          msg(
+            "This T3 home is being maintained or has an unfinished maintenance step. Wait for maintenance to finish, or follow the details below, then retry.",
+          ),
+        ),
+        action: actionLink("retry", m(msg("Retry")), true),
+      };
   }
 }
 
@@ -171,7 +191,20 @@ function buildStartupRecoveryHtml(input: {
 }): string {
   const offer = describeOffer(input.offer);
   const output = input.failure.output.trim();
-  const title = escapeHtml(m(msg("T3 Code could not start")));
+  const isMaintenance = input.offer._tag === "SecretStoreMaintenance";
+  const title = escapeHtml(
+    isMaintenance ? m(msg("This T3 home is being maintained")) : m(msg("T3 Code could not start")),
+  );
+  const reasonParagraph = isMaintenance ? "" : `<p>${escapeHtml(input.failure.reason)}</p>\n`;
+  const footer = isMaintenance
+    ? m(msg("Version {version}. T3 Code will wait until you retry. Logs: {logDir}"), {
+        version: input.appVersion,
+        logDir: input.logDir,
+      })
+    : m(msg("Version {version}. T3 Code tries again in the background. Logs: {logDir}"), {
+        version: input.appVersion,
+        logDir: input.logDir,
+      });
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${title}</title><style>
 :root{color-scheme:light dark;--bg:#fff;--fg:#111;--muted:#666;--line:#ddd;--code:#f4f4f4}
 @media (prefers-color-scheme:dark){:root{--bg:#000;--fg:#fff;--muted:#999;--line:#333;--code:#111}}
@@ -184,11 +217,10 @@ h1{font-size:18px;margin:0}p{margin:0}.muted{color:var(--muted)}
 pre{flex:1;min-height:60px;margin:0;overflow:auto;background:var(--code);border:1px solid var(--line);border-radius:6px;padding:10px;font:11px/1.4 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
 </style></head><body>
 <h1>${title}</h1>
-<p>${escapeHtml(input.failure.reason)}</p>
-<p>${escapeHtml(offer.text)}</p>
+${reasonParagraph}<p>${escapeHtml(offer.text)}</p>
 <div class="actions">${offer.action}${actionLink("copy", m(msg("Copy details")))}${actionLink("quit", m(msg("Quit", { $context: "button, quits the app" })))}</div>
 <pre>${escapeHtml(output.length > 0 ? output : m(msg("The server wrote no output.")))}</pre>
-<p class="muted">${escapeHtml(m(msg("Version {version}. T3 Code tries again in the background. Logs: {logDir}"), { version: input.appVersion, logDir: input.logDir }))}</p>
+<p class="muted">${escapeHtml(footer)}</p>
 </body></html>`;
 }
 
@@ -214,6 +246,7 @@ export const listen: Effect.Effect<
   const electronTheme = yield* ElectronTheme.ElectronTheme;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
   const fileSystem = yield* FileSystem.FileSystem;
+  const backendPool = yield* Effect.serviceOption(DesktopBackendPool.DesktopBackendPool);
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
 
   const lastStartedVersionPath = environment.path.join(
@@ -230,6 +263,7 @@ export const listen: Effect.Effect<
   const failureRef = yield* Ref.make(Option.none<BackendStartupFailure>());
   const renderedHtmlRef = yield* Ref.make("");
   const checkedRef = yield* Ref.make(false);
+  const maintenanceRetryPendingRef = yield* Ref.make(false);
   let backendHasStarted = false;
   const { latest, changes: updateChanges } = yield* updates.subscribe;
   const updateStateRef = yield* Ref.make(latest);
@@ -240,6 +274,7 @@ export const listen: Effect.Effect<
         state,
         lastStartedVersion,
         Option.exists(failure, ({ managedPolicy }) => managedPolicy),
+        Option.exists(failure, ({ secretStoreMaintenance }) => secretStoreMaintenance === true),
       ),
     ),
   );
@@ -264,6 +299,15 @@ export const listen: Effect.Effect<
     yield* logInfo("startup recovery action", { action });
     const current = yield* offer;
     switch (action) {
+      case "retry": {
+        if (current._tag !== "SecretStoreMaintenance" || Option.isNone(backendPool)) return;
+        yield* Ref.set(maintenanceRetryPendingRef, true);
+        yield* Ref.set(failureRef, Option.none());
+        yield* SubscriptionRef.set(primaryBackendStartup, { _tag: "Starting" });
+        const primary = yield* backendPool.value.primary;
+        yield* primary.start;
+        return;
+      }
       case "update": {
         if (current._tag !== "Update") return;
         let { downloadedVersion } = yield* updates.getState;
@@ -304,9 +348,15 @@ export const listen: Effect.Effect<
   const show = Effect.fn("desktop.startupRecovery.show")(
     function* () {
       if (yield* Ref.get(quitting)) return;
-      // A visible boot shell still needs recovery if the backend has never started.
+      const isMaintenance = Option.exists(
+        yield* Ref.get(failureRef),
+        ({ secretStoreMaintenance }) => secretStoreMaintenance === true,
+      );
+      // A visible boot shell still needs recovery if the backend has never started, and a parked
+      // maintenance refusal (exit 79) always needs to surface Retry even over a ready main window.
       const main = yield* electronWindow.main;
       if (
+        !isMaintenance &&
         backendHasStarted &&
         Option.isSome(main) &&
         !main.value.isDestroyed() &&
@@ -315,6 +365,14 @@ export const listen: Effect.Effect<
         return;
       const existing = yield* Ref.get(windowRef);
       if (Option.isSome(existing) && !existing.value.isDestroyed()) {
+        if (typeof existing.value.setTitle === "function") {
+          existing.value.setTitle(
+            isMaintenance
+              ? m(msg("This T3 home is being maintained"))
+              : m(msg("T3 Code could not start")),
+          );
+        }
+        yield* render;
         yield* electronWindow.reveal(existing.value);
         return;
       }
@@ -326,7 +384,9 @@ export const listen: Effect.Effect<
           minWidth: 420,
           minHeight: 320,
           show: false,
-          title: m(msg("T3 Code could not start")),
+          title: isMaintenance
+            ? m(msg("This T3 home is being maintained"))
+            : m(msg("T3 Code could not start")),
           autoHideMenuBar: true,
           backgroundColor: shouldUseDarkColors ? "#000000" : "#ffffff",
           webPreferences: {
@@ -363,6 +423,7 @@ export const listen: Effect.Effect<
 
   const close = Effect.gen(function* () {
     const window = yield* Ref.getAndSet(windowRef, Option.none());
+    yield* Ref.set(renderedHtmlRef, "");
     if (Option.isSome(window) && !window.value.isDestroyed()) window.value.close();
   });
 
@@ -399,18 +460,31 @@ export const listen: Effect.Effect<
         if (startup._tag === "Ready") {
           backendHasStarted = true;
           yield* Ref.set(failureRef, Option.none());
-          yield* closeWhenMainReady;
+          const fromMaintenanceRetry = yield* Ref.getAndSet(maintenanceRetryPendingRef, false);
+          if (fromMaintenanceRetry) {
+            yield* close;
+            const main = yield* electronWindow.main;
+            if (Option.isSome(main) && !main.value.isDestroyed()) {
+              yield* electronWindow.reveal(main.value);
+            }
+          } else {
+            yield* closeWhenMainReady;
+          }
           yield* rememberStartedVersion;
           return;
         }
         if (startup._tag !== "Failing") return;
-        if (Option.isSome(yield* Ref.get(failureRef))) return;
+        yield* Ref.set(maintenanceRetryPendingRef, false);
+        const currentFailure = yield* Ref.get(failureRef);
+        // Keep the first generic failure stable across retries, but always let maintenance (exit 79)
+        // supersede a generic view or refresh an existing maintenance view.
+        if (Option.isSome(currentFailure) && startup.secretStoreMaintenance !== true) return;
         const { _tag, ...failure } = startup;
         yield* Ref.set(failureRef, Option.some(failure));
         // The backend manager already logs each failure's reason.
         yield* logWarning("primary backend failing to start");
         yield* show();
-        if (!(yield* Ref.getAndSet(checkedRef, true))) {
+        if (failure.secretStoreMaintenance !== true && !(yield* Ref.getAndSet(checkedRef, true))) {
           yield* updates.check("startup-recovery").pipe(Effect.forkScoped);
         }
       }),

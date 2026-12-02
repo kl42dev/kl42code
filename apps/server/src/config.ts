@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off - Real-home guard checks OS user info for test fixtures.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
@@ -5,7 +10,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as LogLevel from "effect/LogLevel";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
@@ -183,6 +190,47 @@ export const deriveServerPaths = Effect.fn(function* (
   };
 });
 
+/**
+ * Create only the checked state directory with owner-only permissions before home admission.
+ * Does not create logs, attachments, worktrees, or run attachment sweeps.
+ */
+export const ensureMinimalStateDirectory = Effect.fn("ServerConfig.ensureMinimalStateDirectory")(
+  function* (stateDir: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const existing = yield* fs.lstat(stateDir).pipe(
+      Effect.asSome,
+      Effect.catchIf(
+        (cause) => cause.reason._tag === "NotFound",
+        () => Effect.succeedNone,
+      ),
+    );
+    if (Option.isNone(existing)) {
+      yield* fs.makeDirectory(stateDir, { recursive: true, mode: 0o700 });
+      yield* fs
+        .chmod(stateDir, 0o700)
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not restrict state directory permissions.", { cause }),
+          ),
+        );
+      return;
+    }
+    const resolvedStat = yield* fs.realPath(stateDir).pipe(
+      Effect.flatMap((canonicalPath) => fs.stat(canonicalPath)),
+      Effect.option,
+    );
+    if (Option.isNone(resolvedStat) || resolvedStat.value.type !== "Directory") {
+      return yield* PlatformError.systemError({
+        _tag: "Unknown",
+        module: "FileSystem",
+        method: "makeDirectory",
+        pathOrDescriptor: stateDir,
+        description: `State directory path ${stateDir} exists and is not a directory.`,
+      });
+    }
+  },
+);
+
 export const ensureServerDirectories = Effect.fn(function* (derivedPaths: ServerDerivedPaths) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -226,19 +274,198 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   }
 });
 
+export const SERVER_WRITABLE_PATH_KEYS = [
+  "stateDir",
+  "dbPath",
+  "keybindingsConfigPath",
+  "settingsPath",
+  "environmentThemesDir",
+  "providerStatusCacheDir",
+  "worktreesDir",
+  "worktreeCheckoutCacheDir",
+  "attachmentsDir",
+  "browserArtifactsDir",
+  "logsDir",
+  "serverTracePath",
+  "providerLogsDir",
+  "providerEventLogPath",
+  "terminalLogsDir",
+  "anonymousIdPath",
+  "environmentIdPath",
+  "serverRuntimeStatePath",
+  "secretsDir",
+] as const satisfies ReadonlyArray<keyof ServerDerivedPaths>;
+
+const isSameOrContainedPath = (parent: string, candidate: string): boolean => {
+  const relative = NodePath.relative(parent, candidate);
+  return (
+    relative === "" ||
+    (relative !== ".." &&
+      !relative.startsWith(`..${NodePath.sep}`) &&
+      !NodePath.isAbsolute(relative))
+  );
+};
+
+const tryStatIdentity = (
+  targetPath: string,
+): { readonly dev: bigint; readonly ino: bigint } | undefined => {
+  try {
+    const stat = NodeFS.statSync(targetPath, { bigint: true });
+    return { dev: stat.dev, ino: stat.ino };
+  } catch (cause) {
+    const code =
+      cause instanceof Error && "code" in cause && typeof cause.code === "string"
+        ? cause.code
+        : undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return undefined;
+    }
+    throw cause;
+  }
+};
+
+export const arePathsSameOrOverlapping = (pathA: string, pathB: string): boolean => {
+  if (isSameOrContainedPath(pathA, pathB) || isSameOrContainedPath(pathB, pathA)) {
+    return true;
+  }
+  const statA = tryStatIdentity(pathA);
+  const statB = tryStatIdentity(pathB);
+  return (
+    statA !== undefined && statB !== undefined && statA.dev === statB.dev && statA.ino === statB.ino
+  );
+};
+
+const assertNormalizedAbsolutePath = (targetPath: string, label: string): void => {
+  if (targetPath.length === 0 || targetPath.includes("\0") || !NodePath.isAbsolute(targetPath)) {
+    throw new Error(`Disposable ${label} path must be absolute: ${targetPath}`);
+  }
+  const { root } = NodePath.parse(targetPath);
+  const remainder = targetPath.slice(root.length);
+  if (remainder.length === 0) {
+    return;
+  }
+  const separatorPattern = NodePath.sep === "\\" ? /[\\/]/ : /\//;
+  for (const segment of remainder.split(separatorPattern)) {
+    if (segment === "" || segment === "." || segment === "..") {
+      throw new Error(
+        `Disposable ${label} path must be normalized without '.', '..', or empty segments: ${targetPath}`,
+      );
+    }
+  }
+};
+
+const canonicalizeExistingAncestor = (targetPath: string, label: string): string => {
+  assertNormalizedAbsolutePath(targetPath, label);
+  const missingTail: Array<string> = [];
+  let current = targetPath;
+  while (true) {
+    try {
+      const canonicalAncestor = NodeFS.realpathSync.native(current);
+      return missingTail.length === 0
+        ? canonicalAncestor
+        : NodePath.join(canonicalAncestor, ...missingTail.toReversed());
+    } catch (cause) {
+      const code =
+        cause instanceof Error && "code" in cause && typeof cause.code === "string"
+          ? cause.code
+          : undefined;
+      const parent = NodePath.dirname(current);
+      if (code !== "ENOENT" || parent === current) {
+        throw cause;
+      }
+      // Refuse any component that does not resolve yet exists as a dangling symlink instead of
+      // predicting link resolution textually.
+      let isDanglingLink = false;
+      try {
+        isDanglingLink = NodeFS.lstatSync(current).isSymbolicLink();
+      } catch (lstatCause) {
+        const lstatCode =
+          lstatCause instanceof Error && "code" in lstatCause && typeof lstatCause.code === "string"
+            ? lstatCause.code
+            : undefined;
+        if (lstatCode !== "ENOENT") {
+          throw lstatCause;
+        }
+      }
+      if (isDanglingLink) {
+        throw new Error(
+          `Refusing dangling symbolic link at ${current} while validating ${label}.`,
+          {
+            cause,
+          },
+        );
+      }
+      missingTail.push(NodePath.basename(current));
+      current = parent;
+    }
+  }
+};
+
+export const assertValidTempPrefix = (prefix: string): void => {
+  if (
+    prefix.length === 0 ||
+    prefix.includes("/") ||
+    prefix.includes("\\") ||
+    prefix.includes("..") ||
+    prefix.includes("\0")
+  ) {
+    throw new Error(`Invalid temporary directory prefix: ${prefix}`);
+  }
+};
+
+export const assertDisposableCanonicalPath = (targetPath: string, label: string): string => {
+  const realHomeT3 = canonicalizeExistingAncestor(
+    NodePath.join(NodeOS.userInfo().homedir, ".t3"),
+    "liveHomeT3",
+  );
+  const candidate = canonicalizeExistingAncestor(targetPath, label);
+  if (arePathsSameOrOverlapping(realHomeT3, candidate)) {
+    throw new Error(
+      `Test isolation refuses live T3 home path for ${label} (touching live home ${realHomeT3}): ${candidate}`,
+    );
+  }
+  return candidate;
+};
+
+export const assertIsolatedCanonicalPath = (
+  fixtureRoot: string,
+  candidatePath: string,
+  label = "baseDir",
+): {
+  readonly canonicalRoot: string;
+  readonly canonicalCandidate: string;
+} => {
+  const canonicalRoot = assertDisposableCanonicalPath(fixtureRoot, "fixtureRoot");
+  const canonicalCandidate = assertDisposableCanonicalPath(candidatePath, label);
+  if (!isSameOrContainedPath(canonicalRoot, canonicalCandidate)) {
+    throw new Error(`${label} ${canonicalCandidate} escapes fixture root ${canonicalRoot}`);
+  }
+  return { canonicalRoot, canonicalCandidate };
+};
+
 const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
   cwd: string,
   baseDirOrPrefix: string | { readonly prefix: string },
 ) {
   const devUrl = undefined;
   const fs = yield* FileSystem.FileSystem;
+  if (typeof baseDirOrPrefix === "string") {
+    assertDisposableCanonicalPath(baseDirOrPrefix, "baseDir");
+  } else {
+    assertValidTempPrefix(baseDirOrPrefix.prefix);
+    assertDisposableCanonicalPath(NodeOS.tmpdir(), "TMPDIR");
+  }
   const baseDir =
     typeof baseDirOrPrefix === "string"
       ? baseDirOrPrefix
       : // macOS temp dirs live under the /var -> /private/var symlink; storage cleanup's
         // symlink guards compare resolved paths, so generated test dirs must be real paths.
         yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: baseDirOrPrefix.prefix }));
+  const canonicalBaseDir = assertDisposableCanonicalPath(baseDir, "baseDir");
   const derivedPaths = yield* deriveServerPaths(baseDir, devUrl);
+  for (const key of SERVER_WRITABLE_PATH_KEYS) {
+    assertIsolatedCanonicalPath(canonicalBaseDir, derivedPaths[key], key);
+  }
   yield* ensureServerDirectories(derivedPaths);
 
   return ServerConfig.of({

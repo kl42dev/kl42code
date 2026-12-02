@@ -63,7 +63,7 @@ export const BOOT_SERVICE_UNIT_FILE = `${BOOT_SERVICE_NAME}.service`;
 // `.service` suffix keeps the label distinct from the desktop app's bundle id
 // (com.t3tools.t3code), so launchd and TCC records never collide.
 export const BOOT_SERVICE_LAUNCHD_LABEL = "com.t3tools.t3code.service";
-export const BOOT_SERVICE_PLIST_FILE = `${BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
+const BOOT_SERVICE_PLIST_FILE = `${BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
 export const BOOT_SERVICE_LOG_FILE = "boot-service.log";
 /** `schtasks /Query /HRESULT` exits with this when the task is not registered. */
 const WINDOWS_TASK_NOT_FOUND = 0x80070002;
@@ -305,17 +305,21 @@ export interface BootServiceManager {
   readonly finalize: ReadonlyArray<BootServiceStep>;
 }
 
-const defaultSystemdUnitDir = (path: Path.Path, homeDir: string, xdgConfigHome: string) =>
+const defaultSystemdUnitDir = (
+  path: Pick<Path.Path, "join" | "isAbsolute">,
+  homeDir: string,
+  xdgConfigHome: string,
+) =>
   path.join(
     path.isAbsolute(xdgConfigHome) ? xdgConfigHome : path.join(homeDir, ".config"),
     "systemd",
     "user",
   );
 
-const scheduledTaskPath = (path: Path.Path, localAppData: string) =>
+const scheduledTaskPath = (path: Pick<Path.Path, "join">, localAppData: string) =>
   path.join(localAppData, "t3code", BOOT_SERVICE_TASK_FILE);
 
-const launchdPlistPath = (path: Path.Path, homeDir: string) =>
+const launchdPlistPath = (path: Pick<Path.Path, "join">, homeDir: string) =>
   path.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE);
 
 function systemdManager(input: {
@@ -602,22 +606,69 @@ const readSystemdUnitDirectory = Effect.fn("cloud.boot_service.read_systemd_unit
   Effect.orElseSucceed(() => undefined),
 );
 
+export function withLinuxUserManagerEnv(
+  runner: ProcessRunner.ProcessRunner["Service"],
+  input: {
+    readonly platform: string;
+    readonly uid: number | undefined;
+    readonly xdgRuntimeDir: string;
+    readonly rootUnderSudo: boolean;
+  },
+): ProcessRunner.ProcessRunner["Service"] {
+  if (
+    input.platform !== "linux" ||
+    input.xdgRuntimeDir !== "" ||
+    input.uid === undefined ||
+    input.rootUnderSudo
+  ) {
+    return runner;
+  }
+  const userManagerEnv = { XDG_RUNTIME_DIR: `/run/user/${input.uid}` };
+  return {
+    run: (request) => runner.run({ ...request, env: { ...userManagerEnv, ...request.env } }),
+  };
+}
+
+/** Resolve the unit path the manager uses, shared by `BootService` and `olderBootServiceHome`. */
+export const resolveInstalledBootServiceUnitPath = Effect.fn(
+  "cloud.boot_service.resolve_installed_unit_path",
+)(function* (input: {
+  readonly path: Pick<Path.Path, "join" | "isAbsolute">;
+  readonly platform: string;
+  readonly homeDir: string;
+  readonly uid: number | undefined;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly runner: ProcessRunner.ProcessRunner["Service"];
+}) {
+  if (input.homeDir === "") return undefined;
+  if (input.platform === "darwin") return launchdPlistPath(input.path, input.homeDir);
+  if (input.platform === "win32") {
+    const localAppData = input.env.LOCALAPPDATA ?? "";
+    return localAppData === "" ? undefined : scheduledTaskPath(input.path, localAppData);
+  }
+  if (input.platform !== "linux") return undefined;
+  const effectiveRunner = withLinuxUserManagerEnv(input.runner, {
+    platform: input.platform,
+    uid: input.uid,
+    xdgRuntimeDir: input.env.XDG_RUNTIME_DIR ?? "",
+    rootUnderSudo: input.uid === 0 && (input.env.SUDO_USER ?? "") !== "",
+  });
+  const unitDir =
+    (yield* readSystemdUnitDirectory(effectiveRunner)) ??
+    defaultSystemdUnitDir(input.path, input.homeDir, input.env.XDG_CONFIG_HOME ?? "");
+  return input.path.join(unitDir, BOOT_SERVICE_UNIT_FILE);
+});
+
 /** Where this platform's service manager keeps the unit, whether or not one is installed. */
 export const bootServiceUnitPath = Effect.fn("cloud.boot_service.unit_path")(function* () {
-  const path = yield* Path.Path;
-  const platform = yield* HostProcess.Platform;
-  const homeDir = yield* HostProcess.HomeDirectory;
-  if (homeDir === "") return undefined;
-  if (platform === "darwin") return launchdPlistPath(path, homeDir);
-  if (platform === "win32") {
-    const localAppData = (yield* HostProcess.Environment).LOCALAPPDATA ?? "";
-    return localAppData === "" ? undefined : scheduledTaskPath(path, localAppData);
-  }
-  if (platform !== "linux") return undefined;
-  const unitDir =
-    (yield* readSystemdUnitDirectory(yield* ProcessRunner.ProcessRunner)) ??
-    defaultSystemdUnitDir(path, homeDir, (yield* HostProcess.Environment).XDG_CONFIG_HOME ?? "");
-  return path.join(unitDir, BOOT_SERVICE_UNIT_FILE);
+  return yield* resolveInstalledBootServiceUnitPath({
+    path: yield* Path.Path,
+    platform: yield* HostProcess.Platform,
+    homeDir: yield* HostProcess.HomeDirectory,
+    uid: yield* HostProcess.UserId,
+    env: yield* HostProcess.Environment,
+    runner: yield* ProcessRunner.ProcessRunner,
+  });
 });
 
 export class BootServiceUnsupportedError extends Schema.TaggedError<BootServiceUnsupportedError>()(
@@ -777,6 +828,22 @@ export interface BootServiceStatus {
   readonly logPath: string;
 }
 
+export interface StoppedBootServiceWitness {
+  readonly canonicalBaseDir: string;
+  readonly canonicalStateDir: string;
+  readonly canonicalUnitPath: string;
+  readonly managerKind: "systemd" | "launchd" | "schtasks";
+}
+
+/**
+ * Scoped witness provided by `BootService.withStopped` only on the verified
+ * same-home branch after confirmed manager quiescence.
+ */
+export class StoppedBootService extends Context.Service<
+  StoppedBootService,
+  StoppedBootServiceWitness
+>()("t3/cloud/bootService/StoppedBootService") {}
+
 export class BootService extends Context.Service<
   BootService,
   {
@@ -842,17 +909,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   // Without a login session nothing sets this, so `--user` commands cannot find the user bus.
   // The directory only appears once lingering starts the manager, so it need not exist yet.
-  const userManagerEnv =
-    platform === "linux" && xdgRuntimeDir === "" && uid !== undefined && !rootUnderSudo
-      ? { XDG_RUNTIME_DIR: `/run/user/${uid}` }
-      : undefined;
-  const runner: ProcessRunner.ProcessRunner["Service"] =
-    userManagerEnv === undefined
-      ? processRunner
-      : {
-          run: (request) =>
-            processRunner.run({ ...request, env: { ...userManagerEnv, ...request.env } }),
-        };
+  const runner = withLinuxUserManagerEnv(processRunner, {
+    platform,
+    uid,
+    xdgRuntimeDir,
+    rootUnderSudo,
+  });
   const host = input.host ?? { execPath: hostExecPath };
   const runtimePaths = pinnedRuntimePaths(path, input.baseDir, input.cliVersion, platform);
   const versionsDir = pinnedRuntimeVersionsDir(path, input.baseDir);
@@ -1526,6 +1588,21 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     Effect.withSpan("cloud.boot_service.restart"),
   );
 
+  const canonicalizePath = (target: string) =>
+    fs.realPath(target).pipe(
+      Effect.catch(() =>
+        fs.realPath(path.dirname(target)).pipe(
+          Effect.map((parent) => path.join(parent, path.basename(target))),
+          Effect.orElseSucceed(() => path.resolve(target)),
+        ),
+      ),
+    );
+
+  const launchdVerifiedUnloaded = (result: Option.Option<ProcessRunner.ProcessRunOutput>) =>
+    Option.isSome(result) &&
+    (result.value.code === 113 ||
+      /could not find service/i.test(`${result.value.stderr}\n${result.value.stdout}`));
+
   const withStopped = Effect.fn("cloud.boot_service.with_stopped")(function* <A, E, R>(
     operation: Effect.Effect<A, E, R>,
   ): Effect.fn.Return<A, E | BootServiceError, R> {
@@ -1534,44 +1611,83 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const unit = yield* readUnit().pipe(Effect.option);
     if (Option.isNone(unit)) return yield* operation;
     const installedBaseDir = bootServiceBaseDirOf(unit.value);
-    if (
-      installedBaseDir === undefined ||
-      path.resolve(installedBaseDir) !== path.resolve(input.baseDir)
-    ) {
+    if (installedBaseDir === undefined) {
+      return yield* operation;
+    }
+    const [canonicalInstalledBase, canonicalSelectedBase] = yield* Effect.all([
+      canonicalizePath(installedBaseDir),
+      canonicalizePath(input.baseDir),
+    ]);
+    if (canonicalInstalledBase !== canonicalSelectedBase) {
       return yield* operation;
     }
     // `is-active` misses crash-looping systemd units; launchd can be loaded without a pid.
     // Always stop; restore only if previously active, enabled, or loaded,
     // so disabled crash loops stay stopped.
-    const restore =
-      manager.kind === "systemd"
-        ? yield* Effect.map(
-            Effect.all(
-              [
-                probe("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]),
-                probe("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]),
-              ],
-              { concurrency: "unbounded" },
-            ),
-            ([enabled, active]) => succeeded(active) || succeeded(enabled),
-          )
-        : manager.kind === "schtasks"
-          ? // A task disabled while its launcher runs was left that way by an interrupted stop.
-            yield* Effect.map(
-              readSchtasksProblems(unit),
-              (problems) =>
-                !problems.includes("service-disabled") || !problems.includes("service-stopped"),
-            )
-          : succeeded(
-              yield* probe("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`]),
-            );
+    let restore = false;
+    let alreadyVerifiedQuiescent = false;
+    if (manager.kind === "systemd") {
+      const [enabled, active] = yield* Effect.all(
+        [
+          probe("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]),
+          probe("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]),
+        ],
+        { concurrency: "unbounded" },
+      );
+      restore = succeeded(active) || succeeded(enabled);
+      alreadyVerifiedQuiescent =
+        !restore &&
+        Option.isSome(active) &&
+        !succeeded(active) &&
+        active.value.stdout.trim() !== "activating";
+    } else if (manager.kind === "schtasks") {
+      // A task disabled while its launcher runs was left that way by an interrupted stop.
+      const problems = yield* readSchtasksProblems(unit);
+      restore = !problems.includes("service-disabled") || !problems.includes("service-stopped");
+      alreadyVerifiedQuiescent = !restore;
+    } else {
+      const launchdPrint = yield* probe("launchctl", [
+        "print",
+        `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`,
+      ]);
+      restore = succeeded(launchdPrint);
+      alreadyVerifiedQuiescent = !restore && launchdVerifiedUnloaded(launchdPrint);
+    }
+
+    const [canonicalStateDir, canonicalUnitPath] = yield* Effect.all([
+      canonicalizePath(path.join(canonicalSelectedBase, "userdata")),
+      canonicalizePath(unitPath),
+    ]);
+    const witness: StoppedBootServiceWitness = {
+      canonicalBaseDir: canonicalSelectedBase,
+      canonicalStateDir,
+      canonicalUnitPath,
+      managerKind: manager.kind,
+    };
+
+    const requiredStopSteps = manager.stop.map((entry) => ({ ...entry, optional: false }));
+
     return yield* Effect.acquireUseRelease(
-      // Require every stop before repair when restoring, so the server releases the database.
-      // Otherwise stops are best-effort; launchd rejects bootout of an unloaded job.
-      // A failed stop may still stop the service, so restoration runs either way.
-      runSteps(manager.stop.map((step) => ({ ...step, optional: !restore }))).pipe(Effect.exit),
-      (stopped): Effect.Effect<A, E | BootServiceError, R> =>
-        Exit.isSuccess(stopped) ? operation : Effect.failCause(stopped.cause),
+      // Require every stop step to succeed on the loaded branch so quiescence is proved before maintenance.
+      // On the unloaded branch, accept only a proved stopped or unloaded outcome for the witness.
+      Effect.gen(function* () {
+        if (restore) {
+          const stopped = yield* runSteps(requiredStopSteps).pipe(Effect.exit);
+          return { stopped, verifiedQuiescent: Exit.isSuccess(stopped) };
+        }
+        const bestEffortStop = yield* runSteps(requiredStopSteps).pipe(Effect.exit);
+        const verifiedQuiescent =
+          manager.kind === "systemd"
+            ? Exit.isSuccess(bestEffortStop) && alreadyVerifiedQuiescent
+            : Exit.isSuccess(bestEffortStop) || alreadyVerifiedQuiescent;
+        return { stopped: Exit.void, verifiedQuiescent };
+      }),
+      ({ stopped, verifiedQuiescent }): Effect.Effect<A, E | BootServiceError, R> => {
+        if (Exit.isFailure(stopped)) return Effect.failCause(stopped.cause);
+        return verifiedQuiescent
+          ? operation.pipe(Effect.provideService(StoppedBootService, witness))
+          : operation;
+      },
       (_, exit) => {
         if (!restore) return Effect.void;
         // Start only: `activate` would also enable a unit the user disabled.

@@ -15,6 +15,8 @@ import * as NetService from "@t3tools/shared/Net";
 import { afterEach, expect, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { posixLauncherScript } from "../cloud/pinnedRuntime.ts";
 import {
@@ -136,6 +138,71 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
       assert.deepStrictEqual(uninstalls, []);
       assert.include(output, "--base-dir '/home/me/.t3'");
     }),
+  );
+
+  it.effect.each(["exclusive-lock", "restore-journal"] as const)(
+    "allows top-level uninstall while layout has %s",
+    (blocker) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* acquireIsolatedHomeFixture(`t3-uninstall-stop-${blocker}-`, {
+          createStateDir: true,
+        });
+        let exclusiveLease: { readonly release: () => void } | undefined;
+        yield* Effect.addFinalizer(() => Effect.sync(() => exclusiveLease?.release()));
+        if (blocker === "exclusive-lock") {
+          exclusiveLease = acquireLayoutLock(fixture.stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+        } else {
+          yield* fs.writeFileString(
+            `${fixture.stateDir}/environment-restore-journal.json`,
+            '{"version":1}\n',
+          );
+        }
+
+        const uninstalls: Array<true> = [];
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(
+            BootService.BootService,
+            BootService.BootService.of({
+              status: Effect.succeed({
+                supported: true,
+                installed: true,
+                current: true,
+                installedBaseDir: fixture.baseDir,
+                unitPath: `${fixture.fixtureRoot}/t3code.service`,
+                logPath: `${fixture.stateDir}/logs/boot-service.log`,
+              }),
+              withStopped: (operation) => operation,
+              restart: Effect.die("unexpected restart"),
+              install: () => Effect.die("unexpected install"),
+              uninstall: Effect.sync(() => {
+                uninstalls.push(true);
+                return true;
+              }),
+            }),
+          ),
+        );
+
+        const output = yield* Command.runWith(uninstallCommand, {
+          version: packageJson.version,
+        })(["--base-dir", fixture.baseDir, "--yes"]).pipe(
+          Effect.andThen(TestConsole.logLines),
+          Effect.map((lines) => lines.join("\n")),
+          Effect.provide(
+            Layer.mergeAll(
+              fixture.hostLayer,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+        );
+        expect(uninstalls).toEqual([true]);
+        expect(output).toContain("Removed the background service.");
+      }),
   );
 });
 

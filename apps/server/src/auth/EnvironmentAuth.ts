@@ -42,6 +42,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import type * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
@@ -2008,10 +2009,18 @@ export const layer = Layer.effect(EnvironmentAuth, make).pipe(
   Layer.provideMerge(EnvironmentAuthPolicy.layer),
 );
 
-const layerStorage = Layer.mergeAll(ServerSecretStore.layer, SqlitePersistence.layerCliConfig);
+const layerRuntimeWithStorage = <E, R>(
+  storage: Layer.Layer<SqlClient.SqlClient | ServerSecretStore.ServerSecretStore, E, R>,
+) =>
+  layer.pipe(
+    Layer.provideMerge(ManagedPolicy.layer),
+    Layer.provideMerge(ServerEnvironment.layerIdentity),
+    // Storage admission runs outermost (first built, last released) before identity or auth touch disk.
+    Layer.provideMerge(storage),
+  );
 
-export const layerRuntime = layer.pipe(
-  Layer.provideMerge(ManagedPolicy.layer),
-  Layer.provideMerge(layerStorage),
-  Layer.provideMerge(ServerEnvironment.layerIdentity),
-);
+export const layerRuntime = layerRuntimeWithStorage(SqlitePersistence.layerCliStorage("ordinary"));
+
+export const layerLiveRuntime = layerRuntimeWithStorage(SqlitePersistence.layerCliStorage("live"));
+
+export const layerOwnedRuntime = layerRuntimeWithStorage(SqlitePersistence.layerOwnedCliStorage);

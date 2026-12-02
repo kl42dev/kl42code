@@ -6,7 +6,10 @@ import {
   DATABASE_MIGRATIONS_FINISHED_MESSAGE,
   DATABASE_MIGRATIONS_STARTED_MESSAGE,
 } from "@t3tools/shared/databaseMigrationLog";
-import { reconcileV2PreviewMigration } from "./reconcileV2PreviewMigration.ts";
+import {
+  reconciledV2PreviewHistory,
+  reconcileV2PreviewMigration,
+} from "./reconcileV2PreviewMigration.ts";
 
 import Migration0001 from "./Migrations/001_OrchestrationEvents.ts";
 import Migration0002 from "./Migrations/002_OrchestrationCommandReceipts.ts";
@@ -317,8 +320,58 @@ const assertV2MigrationsCanRun = Effect.fn("assertV2MigrationsCanRun")(function*
 
 const latestMigrationId = Math.max(...migrationEntries.map(([id]) => id));
 
+export type MigrationLedgerRow = { readonly id: number; readonly name: string };
+
+type RecordedMigrationHistoryStatus =
+  | { readonly status: "current" }
+  | { readonly status: "pending" }
+  | { readonly status: "incompatible"; readonly message: string };
+
+export function classifyRecordedMigrationHistory(
+  recorded: ReadonlyArray<MigrationLedgerRow>,
+  throughId?: number,
+): RecordedMigrationHistoryStatus {
+  if (recorded.length === 0) {
+    return { status: "pending" };
+  }
+  const includesV2 = throughId === undefined || throughId >= FIRST_V2_MIGRATION_ID;
+  const hasPreviewRows = recorded.some(
+    (row) => row.name === "OrchestrationV2" && (row.id === 53 || row.id === 54),
+  );
+  let effective = recorded;
+  if (includesV2 && hasPreviewRows) {
+    const reconciled = reconciledV2PreviewHistory(recorded);
+    if (reconciled === null) {
+      return {
+        status: "incompatible",
+        message: "Cannot upgrade V2 preview with unexpected later migrations.",
+      };
+    }
+    effective = reconciled;
+  }
+  if (includesV2) {
+    const skipped = skippedV2Migrations(effective, throughId);
+    if (skipped.length > 0) {
+      const latestRecordedId = Math.max(0, ...effective.map((row) => row.id));
+      return {
+        status: "incompatible",
+        message: `This database's migration history would skip required schema migrations: ${skipped.join(", ")}. The migrator skips every id up to the highest recorded id (${latestRecordedId}), regardless of name. It was probably written by a different build. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
+      };
+    }
+  }
+  const targetMaxId =
+    throughId === undefined
+      ? latestMigrationId
+      : Math.max(0, ...migrationEntries.filter(([id]) => id <= throughId).map(([id]) => id));
+  const latestRecordedId = Math.max(0, ...recorded.map((row) => row.id));
+  if (latestRecordedId < targetMaxId || (includesV2 && hasPreviewRows)) {
+    return { status: "pending" };
+  }
+  return { status: "current" };
+}
+
 // Mirrors the Migrator, which runs only ids above the highest recorded, plus the V2-preview reconciliation.
-export const hasPendingMigrations = Effect.fn("hasPendingMigrations")(function* () {
+const hasPendingMigrations = Effect.fn("hasPendingMigrations")(function* () {
   const sql = yield* SqlClient.SqlClient;
   const tables = yield* sql`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'

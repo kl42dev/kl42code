@@ -24,6 +24,9 @@ import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command, CliError } from "effect/cli";
 
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
+import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import { cli } from "../binCli.ts";
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
@@ -400,6 +403,218 @@ describe("t3 pair", () => {
         );
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "refuses --tailscale on a fenced or exclusively locked home before invoking tailscale serve",
+    () =>
+      withDescriptorServer((origin) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fixture = yield* acquireIsolatedHomeFixture("t3-pair-tailscale-admit-", {
+              createStateDir: true,
+            });
+            yield* persistServerRuntimeState({
+              path: NodePath.join(fixture.stateDir, "server-runtime.json"),
+              state: yield* makePersistedServerRuntimeState({
+                config: { host: "127.0.0.1", devUrl: undefined },
+                port: Number(new URL(origin).port),
+              }),
+            });
+
+            // 1. Fenced home refuses with SecretStoreAdmissionError before tailscale runs.
+            const journalPath = NodePath.join(fixture.stateDir, "environment-restore-journal.json");
+            NodeFS.writeFileSync(journalPath, '{"version":1}\n');
+            const fencedError = yield* provideCliTestLayers(
+              runCli(["pair", "--base-dir", fixture.baseDir, "--tailscale"]).pipe(
+                Effect.provide(fixture.hostLayer),
+                Effect.provideService(
+                  ChildProcessSpawner.ChildProcessSpawner,
+                  ChildProcessSpawner.make(() => Effect.die("tailscale must not run")),
+                ),
+                Effect.flip,
+              ),
+            );
+            assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(fencedError));
+            if (SecretStoreAdmission.isSecretStoreAdmissionError(fencedError)) {
+              assert.equal(fencedError.reason, "restore_journal");
+            }
+            NodeFS.unlinkSync(journalPath);
+
+            // 2. Exclusively locked home refuses with busy before tailscale runs.
+            const exclusive = acquireLayoutLock(fixture.stateDir, {
+              mode: "exclusive",
+              busyTimeoutMs: 0,
+              createIfMissing: true,
+            });
+            try {
+              const busyError = yield* provideCliTestLayers(
+                runCli(["pair", "--base-dir", fixture.baseDir, "--tailscale"]).pipe(
+                  Effect.provide(fixture.hostLayer),
+                  Effect.provideService(
+                    ChildProcessSpawner.ChildProcessSpawner,
+                    ChildProcessSpawner.make(() => Effect.die("tailscale must not run")),
+                  ),
+                  Effect.flip,
+                ),
+              );
+              assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(busyError));
+              if (SecretStoreAdmission.isSecretStoreAdmissionError(busyError)) {
+                assert.equal(busyError.reason, "busy");
+              }
+            } finally {
+              exclusive.release();
+            }
+          }),
+        ),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "never configures Tailscale Serve when a maintenance fence appears during read-only Tailscale checks, and keeps subprocesses outside the layout lease",
+    () =>
+      provideCliTestLayers(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fixture = yield* acquireIsolatedHomeFixture("t3-pair-tailscale-late-fence-", {
+              createStateDir: true,
+            });
+            const state = yield* makePersistedServerRuntimeState({
+              config: { host: "127.0.0.1", devUrl: undefined },
+              port: 3773,
+            });
+            yield* persistServerRuntimeState({
+              path: NodePath.join(fixture.stateDir, "server-runtime.json"),
+              state,
+            });
+
+            // 1. A restore journal appearing during `tailscale status` must cause minting to
+            // refuse before `tailscale serve` ever runs.
+            let configured = false;
+            const spawner = ChildProcessSpawner.make((command) =>
+              Effect.sync(() => {
+                const { args } = command as unknown as { readonly args: ReadonlyArray<string> };
+                if (args[0] === "status") {
+                  const lease = acquireLayoutLock(fixture.stateDir, {
+                    mode: "exclusive",
+                    busyTimeoutMs: 0,
+                    createIfMissing: false,
+                  });
+                  try {
+                    NodeFS.writeFileSync(
+                      NodePath.join(fixture.stateDir, "environment-restore-journal.json"),
+                      '{"version":1}\n',
+                    );
+                  } finally {
+                    lease.release();
+                  }
+                } else if (args[0] === "serve" && args[1] !== "status") {
+                  configured = true;
+                }
+                return ChildProcessSpawner.makeHandle({
+                  pid: ChildProcessSpawner.ProcessId(1),
+                  exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                  isRunning: Effect.succeed(false),
+                  kill: () => Effect.void,
+                  unref: Effect.succeed(Effect.void),
+                  stdin: Sink.drain,
+                  stdout: Stream.make(
+                    new TextEncoder().encode(
+                      args[0] === "status"
+                        ? '{"Self":{"DNSName":"pair-late-fence.invalid."}}'
+                        : "{}",
+                    ),
+                  ),
+                  stderr: Stream.empty,
+                  all: Stream.empty,
+                  getInputFd: () => Sink.drain,
+                  getOutputFd: () => Stream.empty,
+                });
+              }),
+            );
+
+            const error = yield* runCli([
+              "pair",
+              "--base-dir",
+              fixture.baseDir,
+              "--tailscale",
+            ]).pipe(
+              Effect.provide(fixture.hostLayer),
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              Effect.provideService(FetchHttpClient.Fetch, async (input) =>
+                String(input).startsWith("http://127.0.0.1:3773/") || configured
+                  ? Response.json(testDescriptor)
+                  : new Response(null, { status: 503 }),
+              ),
+              Effect.flip,
+            );
+            assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(error));
+            if (SecretStoreAdmission.isSecretStoreAdmissionError(error)) {
+              assert.equal(error.reason, "restore_journal");
+            }
+            assert.isFalse(
+              configured,
+              "persistent Serve route must not be configured when storage admission refuses",
+            );
+
+            // 2. When the fence is cleared, pairing mints before `tailscale serve` and releases
+            // the layout lease before spawning `tailscale serve`.
+            NodeFS.unlinkSync(NodePath.join(fixture.stateDir, "environment-restore-journal.json"));
+            let serveSawExclusiveAvailable = false;
+            const successSpawner = ChildProcessSpawner.make((command) =>
+              Effect.sync(() => {
+                const { args } = command as unknown as { readonly args: ReadonlyArray<string> };
+                if (args[0] === "serve" && args[1] !== "status") {
+                  const lease = acquireLayoutLock(fixture.stateDir, {
+                    mode: "exclusive",
+                    busyTimeoutMs: 0,
+                    createIfMissing: false,
+                  });
+                  try {
+                    serveSawExclusiveAvailable = true;
+                  } finally {
+                    lease.release();
+                  }
+                  configured = true;
+                }
+                return ChildProcessSpawner.makeHandle({
+                  pid: ChildProcessSpawner.ProcessId(1),
+                  exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                  isRunning: Effect.succeed(false),
+                  kill: () => Effect.void,
+                  unref: Effect.succeed(Effect.void),
+                  stdin: Sink.drain,
+                  stdout: Stream.make(
+                    new TextEncoder().encode(
+                      args[0] === "status"
+                        ? '{"Self":{"DNSName":"pair-late-fence.invalid."}}'
+                        : "{}",
+                    ),
+                  ),
+                  stderr: Stream.empty,
+                  all: Stream.empty,
+                  getInputFd: () => Sink.drain,
+                  getOutputFd: () => Stream.empty,
+                });
+              }),
+            );
+            const output = yield* captureStdout(
+              runCli(["pair", "--base-dir", fixture.baseDir, "--tailscale"]).pipe(
+                Effect.provide(fixture.hostLayer),
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, successSpawner),
+                Effect.provideService(FetchHttpClient.Fetch, async (input) =>
+                  String(input).startsWith("http://127.0.0.1:3773/") || configured
+                    ? Response.json(testDescriptor)
+                    : new Response(null, { status: 503 }),
+                ),
+              ),
+            );
+            assert.isTrue(configured);
+            assert.isTrue(serveSawExclusiveAvailable);
+            assert.include(output, "Pairing URL: https://pair-late-fence.invalid/pair#token=");
+          }),
+        ),
+      ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect("ignores runtime state whose recorded pid is no longer alive", () =>
@@ -973,17 +1188,17 @@ describe("scripted auth output", () => {
       ["auth", "session", "list", "--json"],
       ["auth", "pairing", "list", "--json"],
     ].map((command) => ({ command, label: command.join(" ") })),
-  )("prints only the result for $label after removing an abandoned upload", ({ command }) =>
+  )("prints only the result for $label without running server attachment sweeps", ({ command }) =>
     Effect.gen(function* () {
       const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cli-quiet-test-"));
       const attachmentsDir = NodePath.join(baseDir, "userdata", "attachments");
       NodeFS.mkdirSync(attachmentsDir, { recursive: true });
-      // An abandoned upload makes config resolution log that it removed it.
+      // CLI config resolution and DB opens do not run the server's attachment sweep.
       const abandoned = NodePath.join(attachmentsDir, "abandoned.part");
       NodeFS.writeFileSync(abandoned, "");
       const jan2020Seconds = 1_577_836_800;
       NodeFS.utimesSync(abandoned, jan2020Seconds, jan2020Seconds);
-      // The sweep reads Clock, so a week past the upload's mtime makes it expired.
+      // The sweep reads Clock, so a week past the upload's mtime would have expired it if run.
       yield* TestClock.setTime((jan2020Seconds + 7 * 24 * 60 * 60) * 1000);
 
       const lines = yield* provideCliTestLayers(
@@ -993,7 +1208,7 @@ describe("scripted auth output", () => {
         }),
       );
 
-      assert.isFalse(NodeFS.existsSync(abandoned));
+      assert.isTrue(NodeFS.existsSync(abandoned));
       assert.lengthOf(lines, 1);
       const output = String(lines[0]);
       if (command.includes("--json")) {
