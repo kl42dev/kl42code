@@ -234,11 +234,34 @@ export function assertVaultFileTarget(target: VaultFileTarget): void {
   }
 }
 
+type VaultFileIdentity = Pick<NodeFS.BigIntStats, "dev" | "ino">;
+
+export function sameVaultFileIdentity(left: VaultFileIdentity, right: VaultFileIdentity): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function vaultComparisonPath(path: string): string {
+  const resolved = NodePath.resolve(path);
+  try {
+    return NodePath.join(
+      NodeFS.realpathSync(NodePath.dirname(resolved)),
+      NodePath.basename(resolved),
+    );
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return resolved;
+    throw error;
+  }
+}
+
 export function vaultPathsOverlap(left: string, right: string): boolean {
-  // An absent destination has no inode to compare on case-insensitive, Unicode-normalizing filesystems.
+  const leftPath = vaultComparisonPath(left);
+  const rightPath = vaultComparisonPath(right);
+  if (leftPath.normalize("NFD").toLowerCase() === rightPath.normalize("NFD").toLowerCase())
+    return true;
+  const leftFile = NodeFS.statSync(leftPath, { bigint: true, throwIfNoEntry: false });
+  const rightFile = NodeFS.statSync(rightPath, { bigint: true, throwIfNoEntry: false });
   return (
-    NodePath.resolve(left).normalize("NFD").toLowerCase() ===
-    NodePath.resolve(right).normalize("NFD").toLowerCase()
+    leftFile !== undefined && rightFile !== undefined && sameVaultFileIdentity(leftFile, rightFile)
   );
 }
 

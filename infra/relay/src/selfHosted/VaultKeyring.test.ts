@@ -60,7 +60,7 @@ describe("first Vault key", () => {
     Effect.gen(function* () {
       const fixture = yield* fixturePaths();
       const entryPoint = NodeURL.fileURLToPath(new URL("./main.ts", import.meta.url));
-      function prepare(outRing: string) {
+      function prepare(outRing: string, livePath = fixture.live) {
         const child = NodeChildProcess.spawnSync(
           process.execPath,
           [
@@ -74,7 +74,7 @@ describe("first Vault key", () => {
           ],
           {
             cwd: fixture.root,
-            env: fixture.env,
+            env: { ...fixture.env, WS_CONNECT_VAULT_KEY_FILE: livePath },
             encoding: "utf8",
             stdio: ["ignore", "pipe", "pipe"],
           },
@@ -87,6 +87,16 @@ describe("first Vault key", () => {
       expect(prepare(NodePath.join(NodePath.dirname(fixture.live), "KEYRING.JSON")).status).toBe(1);
       expect(NodeFS.existsSync(fixture.live)).toBe(false);
       expect(NodeFS.existsSync(fixture.canary)).toBe(false);
+      const alias = NodePath.join(fixture.root, "live-alias");
+      NodeFS.symlinkSync(NodePath.dirname(fixture.live), alias);
+      expect(prepare(fixture.live, NodePath.join(alias, "keyring.json")).status).toBe(1);
+      expect(NodeFS.existsSync(fixture.live)).toBe(false);
+      const reserved = NodePath.join(fixture.root, "reserved");
+      NodeFS.writeFileSync(reserved, "fixture", { mode: 0o600 });
+      NodeFS.linkSync(reserved, fixture.ring);
+      expect(prepare(fixture.ring, reserved).output).toContain("at separate paths");
+      NodeFS.unlinkSync(fixture.ring);
+
       expect(prepare(fixture.ring).status).toBe(0);
       expect(NodeFS.statSync(fixture.ring).mode & 0o777).toBe(0o600);
       expect(NodeFS.statSync(fixture.canary).mode & 0o777).toBe(0o600);

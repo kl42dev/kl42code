@@ -16,6 +16,7 @@ import {
   parseVaultGeneration,
   publishVaultFile,
   readVaultFile,
+  sameVaultFileIdentity,
   verifyVaultPair,
   vaultPathsOverlap,
   VaultKeyFileError,
@@ -164,24 +165,25 @@ export function verifyVaultKeyTar(archive: Buffer) {
   return { ring, ringBytes };
 }
 
-function readRegularFile(path: string, limit: number, message: string): Buffer {
+function readRegularFile(path: string, limit: number, message: string) {
   try {
     const file = NodeFS.openSync(
       path,
       NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
     );
     try {
-      const stat = NodeFS.fstatSync(file);
-      if (!stat.isFile() || stat.size < 1 || stat.size > limit) throw new EscrowError(message);
-      const bytes = Buffer.alloc(stat.size + 1);
+      const stat = NodeFS.fstatSync(file, { bigint: true });
+      if (!stat.isFile() || stat.size < 1n || stat.size > BigInt(limit))
+        throw new EscrowError(message);
+      const bytes = Buffer.alloc(Number(stat.size) + 1);
       let length = 0;
       while (length < bytes.length) {
         const read = NodeFS.readSync(file, bytes, length, bytes.length - length, length);
         if (read === 0) break;
         length += read;
       }
-      if (length !== stat.size) throw new EscrowError(message);
-      return bytes.subarray(0, length);
+      if (length !== Number(stat.size)) throw new EscrowError(message);
+      return { bytes: bytes.subarray(0, length), identity: stat };
     } finally {
       NodeFS.closeSync(file);
     }
@@ -191,9 +193,11 @@ function readRegularFile(path: string, limit: number, message: string): Buffer {
 }
 
 function recipientLines(file: string) {
-  const text = readRegularFile(file, 64 * 1024, "Supply a readable age recipient file.").toString(
-    "utf8",
-  );
+  const text = readRegularFile(
+    file,
+    64 * 1024,
+    "Supply a readable age recipient file.",
+  ).bytes.toString("utf8");
   return text
     .split(/\r?\n/u)
     .map((line) => line.trim())
@@ -353,7 +357,10 @@ function openArchive(command: string, action: "verify" | "restore", args: string
     maximumArchiveBytes,
     "Supply a readable Vault archive.",
   );
-  const tar = runAge(command, "decrypt", identity.path, encrypted);
+  if (target?.file && sameVaultFileIdentity(target.file, encrypted.identity)) {
+    throw new EscrowError("Choose a separate Vault keyring target.");
+  }
+  const tar = runAge(command, "decrypt", identity.path, encrypted.bytes);
   try {
     assertVaultFileTarget(identity);
     const { ring, ringBytes } = verifyVaultKeyTar(tar);

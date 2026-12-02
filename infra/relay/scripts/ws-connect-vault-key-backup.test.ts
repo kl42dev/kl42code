@@ -185,6 +185,29 @@ process.exit(result.status ?? 92);
       ).status,
     ).toBe(1);
 
+    const custodyAlias = NodePath.join(root, "custody-alias");
+    NodeFS.symlinkSync(custody, custodyAlias);
+    const archiveLink = NodePath.join(restore, "archive-link");
+    NodeFS.linkSync(archiveCopy, archiveLink);
+    for (const [source, destination] of [
+      [NodePath.join(custodyAlias, NodePath.basename(archiveCopy)), archiveCopy],
+      [archiveCopy, archiveLink],
+    ] as const) {
+      expect(
+        run(
+          "restore",
+          source,
+          "--identity-file",
+          vault.file,
+          "--target-file",
+          destination,
+          "--force",
+        ).status,
+      ).toBe(1);
+    }
+    expect(NodeFS.statSync(archiveLink).ino).toBe(NodeFS.statSync(archiveCopy).ino);
+    NodeFS.unlinkSync(archiveLink);
+
     const target = NodePath.join(restore, "keyring.json");
     const restoreArgs = [
       "restore",
