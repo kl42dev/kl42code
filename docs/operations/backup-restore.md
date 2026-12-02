@@ -20,6 +20,66 @@ pin that key and issuer. If you lose the key, the database can still contain acc
 and Library data, but Team Host access has to be rebuilt. Disable the old
 enrollments, unenroll the hosts locally, enroll them again, and recreate grants.
 
+### Provision the first Vault key
+
+Prepare the staged pair and verify its escrow before the maintenance window. Set `WS_CONNECT_VAULT_KEY_FILE` to a new absolute file path in a directory owned by the relay
+OS user with mode `0700`. Keep it separate from the Team Host signer. Set `staged_ring` and
+`staged_canary` to two unused absolute paths in a separate directory with the same ownership
+and mode. Use their real paths so that a directory symlink cannot redirect a write.
+
+```sh
+vp run self-hosted:vault-provision -- prepare --out-ring "$staged_ring" --out-canary "$staged_canary"
+```
+
+Save the reported generation and key ID as `vault_generation` and `vault_key_id`. Ask the
+Vault custodian for a single public X25519 age recipient in `vault_recipient`. Verify that it
+belongs to a separate identity from the regular relay backup. When the regular backup uses
+age recipients, pass its recipient file for the distinct-recipient check. Keep the Vault age
+identity off the relay host.
+
+```sh
+./scripts/ws-connect-vault-key-backup.sh backup \
+  --key-file "$staged_ring" --canary-file "$staged_canary" \
+  --recipient-file "$vault_recipient" --forbid-recipient-file "$relay_recipients" \
+  --output-dir "$vault_backups"
+```
+
+`vault_backups` is an existing owned directory with mode `0700`. The output directory defaults
+to the staged keyring's parent. For passphrase-encrypted regular backups, omit
+`--forbid-recipient-file`. Send the encrypted archive to the custodian for independent
+verification. The custodian uses their private identity file in an owned `0700` directory,
+with mode `0600` on the file.
+
+```sh
+./scripts/ws-connect-vault-key-backup.sh verify "$vault_archive" --identity-file "$vault_identity" \
+  --expected-generation "$vault_generation" --expected-active-key-id "$vault_key_id"
+```
+
+After the custodian confirms the match, stop the relay and hold ingress. Apply the
+migration as the maintenance owner and switch to the
+[restricted serving login](../../infra/relay/README.md#database-roles-and-startup).
+Activate the exact staged pair using a nonsecret operator label, then verify the
+database and live keyring together.
+
+```sh
+vp run self-hosted:vault-provision -- activate --ring-file "$staged_ring" \
+  --canary-file "$staged_canary" --operator "$operator_label"
+vp run self-hosted:vault-verify
+```
+
+If activation is interrupted, keep the relay stopped and retry with the same staged files.
+If prepare itself leaves only one staged file, choose two new unused staged paths. After
+successful activation and verification, retire the clear staged copies and preserve the
+verified archive with the generation, key ID and its associated database backups.
+
+To replace a missing or damaged Vault keyring, keep ingress held and verify the matching
+archive with the custodian first. Use `restore` with that archive, its identity file and the
+absolute `--target-file` in an owned `0700` staging directory separate from the live
+keyring and Team Host signer directories. Use `--force` only to replace an existing
+private staging file. With ingress still held, install the verified recovery copy as the
+relay OS user's mode-`0600` live keyring, then run `vp run self-hosted:vault-verify`
+before restarting.
+
 ### Schedule backups
 
 Run relay commands from `infra/relay` in a checkout with the relay migrations and
@@ -63,6 +123,9 @@ successful run. Backup can run while the relay serves traffic. The script uses
 private plaintext scratch files under `TMPDIR` for the dump and signing key and
 publishes a mode-`0600` encrypted archive.
 
+The database archive and the Vault key escrow are kept separately. Preserve the escrow
+verified for each database snapshot's key generation.
+
 ### Verify offline
 
 Set `relay_archive` to the archive path and `relay_identity` to the matching
@@ -78,6 +141,10 @@ unavailable, use the backup host's version records to choose the PostgreSQL majo
 ```
 
 ### Restore on the same or a replacement host
+
+Use the following procedure with matching pre-Vault relay code and a pre-Vault database
+archive. Keep databases with the Vault migration offline pending the fenced database
+recovery procedure. Recovering a Vault keyring alone does not reconcile restored authority.
 
 1. Verify a trusted archive offline. Stop the relay and keep traffic away from the
    destination while you restore and reconcile access. On a replacement host,
@@ -139,8 +206,8 @@ characters and at most 256 bytes.
 vp run self-hosted:reset-admin-password -- "$admin_username" --password-stdin < "$admin_password_file"
 ```
 
-The command applies pending relay migrations before checking the account. An
-enabled installation administrator with an active account can recover access.
+Use the serving login and apply migrations separately before running this command.
+An enabled installation administrator with an active account can recover access.
 The command changes the password, revokes the administrator's sessions, and
 records the recovery in one transaction. Remove the temporary password file
 after use and sign in again with the new password.
@@ -278,4 +345,6 @@ The environment procedure was checked with the source CLI on macOS. Windows,
 the packaged single-file executable, and restores across volumes remain
 unverified. Keep `TMPDIR` and the destination T3 home on the same filesystem for
 the environment drill. Relay archives cover the current database and signing key.
-Vault escrow-key backup and recovery will need a separate procedure when the vault ships.
+The [first Vault key procedure](#provision-the-first-vault-key) covers escrow backup, verification,
+and keyring restore. The escrow tool was exercised on macOS with real age identities.
+Linux x86_64 filesystem qualification is pending.

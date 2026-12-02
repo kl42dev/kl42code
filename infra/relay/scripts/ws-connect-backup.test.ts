@@ -634,7 +634,7 @@ if (available.length > 0) {
             command("initdb", [
               "-D",
               cluster,
-              "--username=relay_fixture",
+              "--username=relay_cluster_fixture",
               "--auth=trust",
               "--encoding=UTF8",
               "--locale=C",
@@ -651,6 +651,24 @@ if (available.length > 0) {
               }),
           );
           yield* Effect.promise(() => postgres.ready);
+          output(
+            command("psql", [
+              "-X",
+              "-w",
+              "-q",
+              "-v",
+              "ON_ERROR_STOP=1",
+              "-h",
+              directory,
+              "-U",
+              "relay_cluster_fixture",
+              "-d",
+              "postgres",
+              "-c",
+              "CREATE ROLE relay_fixture LOGIN CREATEDB",
+            ]),
+            "create fixture database owner",
+          );
         }
 
         const host = fixturePort === undefined ? directory : "127.0.0.1";
@@ -728,6 +746,7 @@ if (available.length > 0) {
             `,
           );
         } else {
+          output(command(process.execPath, [relayCli, "migrate"], sourceEnv), "migrate fixture");
           output(
             command(
               process.execPath,
