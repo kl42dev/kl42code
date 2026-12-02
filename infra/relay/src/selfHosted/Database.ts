@@ -380,10 +380,10 @@ export function quarantineRefusal(
 }
 
 export const assertQuarantineDatabase = Effect.fn("wsConnect.database.assertQuarantineDatabase")(
-  function* (target: DatabaseTarget) {
+  function* (target: DatabaseTarget, requireEmpty = false) {
     const { $client: sql } = yield* RelayDb.RelayDb;
     const [proof] = yield* sql.unsafe<QuarantineProof>(quarantineProofSql);
-    const refusal = quarantineRefusal(proof, target);
+    const refusal = quarantineRefusal(proof, target, requireEmpty);
     if (refusal) return yield* new DatabasePreflightError({ message: refusal });
   },
 );

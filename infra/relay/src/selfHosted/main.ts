@@ -90,7 +90,7 @@ function databasePreflightError(error: { readonly _tag: string; readonly message
 }
 
 const quarantineCommand = Effect.fn("wsConnect.cli.quarantineCommand")(function* (
-  action: "migrate" | "restore-fence",
+  action: "migrate" | "restore-fence" | "check-quarantine",
   database: string,
 ) {
   const url = yield* databaseUrl;
@@ -105,7 +105,9 @@ const quarantineCommand = Effect.fn("wsConnect.cli.quarantineCommand")(function*
   yield* (
     action === "migrate"
       ? Database.migrateQuarantine(target)
-      : VaultRecovery.fenceQuarantine(target)
+      : action === "restore-fence"
+        ? VaultRecovery.fenceQuarantine(target)
+        : Database.assertQuarantineDatabase(target, true)
   ).pipe(Effect.mapError(databasePreflightError), Effect.provide(Database.layer(url, 1)));
 });
 
@@ -356,7 +358,7 @@ const command = Effect.gen(function* () {
   const action = args[0];
   const commandArgs = args[1] === "--" ? args.slice(2) : args.slice(1);
   if (
-    (action === "migrate" || action === "restore-fence") &&
+    (action === "migrate" || action === "restore-fence" || action === "check-quarantine") &&
     commandArgs.length === 2 &&
     commandArgs[0] === "--quarantine-database" &&
     commandArgs[1]

@@ -1423,6 +1423,54 @@ exec "${psql}" "$@"
     }),
   );
 
+  it.live.each(["Node connection failure", "non-empty target"] as const)(
+    "refuses %s before archive decryption",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fixture = yield* nativeArchiveFixture(recipientCase);
+        const archive = fixture.runBackup(fixture.archiveDirectory);
+        const database = yield* fixture.createDatabase("preflight");
+        const tools = NodePath.join(fixture.directory, "preflight-tools");
+        NodeFS.mkdirSync(tools, { mode: 0o700 });
+        const decrypted = NodePath.join(tools, "decrypted");
+        writeFixtureExecutable(
+          tools,
+          "age",
+          `
+const { spawnSync } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+writeFileSync(${JSON.stringify(decrypted)}, "");
+const result = spawnSync(${JSON.stringify(fixtureExecutable("age"))}, process.argv.slice(2), { stdio: "inherit" });
+process.exitCode = result.status ?? 1;
+`,
+        );
+        const url = new URL(fixture.databaseUrl(database));
+        const connectionFailure = scenario === "Node connection failure";
+        if (connectionFailure) {
+          url.searchParams.set("sslmode", "prefer");
+          url.searchParams.set("sslrootcert", NodePath.join(tools, "missing-ca"));
+        } else {
+          fixture.sql(database, "CREATE TABLE public.preflight_probe (value text)");
+        }
+        const result = fixture.restore(archive, {
+          ...fixture.targetEnv,
+          PATH: `${tools}:${fixture.environment.PATH}`,
+          WS_CONNECT_RESTORE_DATABASE_URL: url.href,
+        });
+        expect(result.status).toBe(1);
+        expect(NodeFS.existsSync(decrypted)).toBe(false);
+        expect(result.stderr).toContain(
+          connectionFailure
+            ? "Could not read the PostgreSQL sslrootcert file."
+            : "The quarantine database already contains objects.",
+        );
+        expect(result.stderr).toContain("The target signing key was left untouched.");
+        expect(fixture.sql(database, "SELECT to_regnamespace('drizzle') IS NULL")).toBe("t");
+        expect(NodeFS.existsSync(fixture.targetKey)).toBe(false);
+        expect(NodeFS.readdirSync(fixture.scratch)).toEqual([]);
+      }),
+  );
+
   it.live("keeps a guessed unrestrict key from escaping the import stream", () =>
     Effect.gen(function* () {
       const fixture = yield* nativeArchiveFixture(recipientCase);
@@ -1496,7 +1544,7 @@ const isDatabaseTool = (tool === "pg_dump" || tool === "psql") && args[0] !== "-
 const urls = names.filter((name) => name.startsWith("WS_CONNECT_") && name.endsWith("DATABASE_URL")).sort();
 const expectedUrls = action === "backup" || action === "check-postgres" && args[2] === "backup"
   ? ["WS_CONNECT_BACKUP_DATABASE_URL"]
-  : action === "restore" || action === "check-postgres" && args[2] === "restore"
+  : action === "restore" || action === "check-quarantine" || action === "check-postgres" && args[2] === "restore"
   ? ["WS_CONNECT_DATABASE_URL", "WS_CONNECT_RESTORE_DATABASE_URL"]
   : [];
 if (isDatabaseTool

@@ -167,7 +167,7 @@ backup_command() {
     check-signer)
       export WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE WS_CONNECT_VAULT_KEY_FILE
       ;;
-    check-postgres)
+    check-postgres|check-quarantine)
       if [[ "$2" == backup ]]; then
         export WS_CONNECT_BACKUP_DATABASE_URL
       else
@@ -224,6 +224,7 @@ if [[ "$operation" != verify ]]; then
 fi
 if [[ "$operation" == restore ]]; then
   backup_helper check-signer "$force"
+  backup_helper check-quarantine restore
 fi
 work=$(backup_command make-work "$tmp_root")
 [[ -n "$work" ]] || die "Could not create a private temporary work directory."

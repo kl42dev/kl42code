@@ -419,6 +419,7 @@ function startCommand(
   failure: string,
   env: NodeJS.ProcessEnv,
   preserveSuccessfulExit = false,
+  diagnoseFailure?: (error: unknown) => string | undefined,
 ) {
   requireBackup(!interrupted, failure);
   const result = execFile(program, args, { env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
@@ -428,8 +429,8 @@ function startCommand(
       requireBackup(preserveSuccessfulExit || !interrupted, failure);
       return stdout.trim();
     },
-    () => {
-      throw new BackupError(failure);
+    (error: unknown) => {
+      throw new BackupError(diagnoseFailure?.(error) ?? failure);
     },
   );
   activeChildren.add(child);
@@ -800,7 +801,27 @@ async function importDump(dump: string, target: ConnectionTarget, env: NodeJS.Pr
   }
 }
 
-async function runMaintenance(action: "migrate" | "restore-fence", target: ConnectionTarget) {
+function quarantineCheckDiagnostic(error: unknown) {
+  if (!isRecord(error) || typeof error.stdout !== "string") return undefined;
+  try {
+    const log: unknown = JSON.parse(error.stdout);
+    if (isRecord(log) && log.level === "ERROR" && typeof log.message === "string") {
+      return log.message;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+async function runMaintenance(
+  action: "migrate" | "restore-fence" | "check-quarantine",
+  target: ConnectionTarget,
+) {
+  const failure = {
+    migrate: "Quarantine database migration failed.",
+    "restore-fence": "Quarantine authority fencing failed.",
+    "check-quarantine": "Could not verify the quarantine database with the relay client.",
+  }[action];
   const { child, done } = startCommand(
     process.execPath,
     [
@@ -809,11 +830,10 @@ async function runMaintenance(action: "migrate" | "restore-fence", target: Conne
       "--quarantine-database",
       target.database,
     ],
-    action === "migrate"
-      ? "Quarantine database migration failed."
-      : "Quarantine authority fencing failed.",
+    failure,
     { ...ordinaryEnvironment(), [liveUrlVariable]: target.raw },
     action === "restore-fence",
+    action === "check-quarantine" ? quarantineCheckDiagnostic : undefined,
   );
   child.stdin!.end();
   await done;
@@ -1010,6 +1030,9 @@ if (import.meta.main) {
       case "verify":
         await verifyArchive(directory, true);
         break;
+      case "check-quarantine":
+        await runMaintenance("check-quarantine", databaseTarget("restore"));
+        break;
       case "check-signer":
         await signingKeyTarget(directory === "true");
         break;
@@ -1039,7 +1062,11 @@ if (import.meta.main) {
         : "Could not read or write the backup files.";
     if (!interrupted || (error instanceof BackupError && error.reportOnStop)) {
       process.stderr.write(message + "\n");
-      if (action === "check-signer" || (action === "check-postgres" && directory === "restore")) {
+      if (
+        action === "check-signer" ||
+        action === "check-quarantine" ||
+        (action === "check-postgres" && directory === "restore")
+      ) {
         process.stderr.write("The target signing key was left untouched.\n");
       }
     }
