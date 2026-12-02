@@ -1520,15 +1520,28 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
   );
 
   it.effect(
-    "inspects exclude state read-only without creating info directory or taking write flock",
+    "inspects exclude state read-only without creating info directory or attempting flock",
     () =>
       Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
         const fx = yield* repoFixture();
         const excludes = yield* Excludes.GitSkillExcludes;
+        const platform = yield* HostProcess.Platform;
+        const architecture = yield* HostProcess.Architecture;
 
-        // 1. no-git-directory passes through read-only.
+        const failOnFlock = nativeProbe((call, run) => {
+          if (call.funcName === "flock") {
+            throw new Error("inspect must never attempt flock");
+          }
+          return run();
+        });
+        const inspectReadOnly = (input: Parameters<typeof excludes.inspect>[0]) =>
+          excludes
+            .inspect(input)
+            .pipe(Effect.provideService(Excludes.LoadSkillTreeNative, failOnFlock));
+
         expect(
-          yield* excludes.inspect({
+          yield* inspectReadOnly({
             target: {
               boundary: fx.registeredTarget().boundary,
               git: { kind: "none", reason: "no-repository" },
@@ -1537,10 +1550,10 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
           }),
         ).toEqual({ status: "no-git-directory", reason: "no-repository" });
 
-        // 2. Missing info directory returns blockPresent: false without creating info/.
+        // Missing info directory returns blockPresent: false without creating info/.
         NodeFS.rmSync(fx.infoDir, { recursive: true, force: true });
         expect(NodeFS.existsSync(fx.infoDir)).toBe(false);
-        const missingInfo = yield* excludes.inspect({
+        const missingInfo = yield* inspectReadOnly({
           target: fx.registeredTarget(),
           environmentId: ENV_A,
         });
@@ -1553,7 +1566,6 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         });
         expect(NodeFS.existsSync(fx.infoDir)).toBe(false);
 
-        // 3. After sync, inspect returns matching digest, reserved-slot flag, managed leaves, and effective verification.
         const synced = yield* excludes.sync({
           target: fx.registeredTarget(),
           environmentId: ENV_A,
@@ -1563,26 +1575,35 @@ it.layer(baseLayer)("GitSkillExcludes", (it) => {
         expect(synced.status).toBe("effective");
         if (synced.status !== "effective") return;
 
+        // Hold an exclusive flock on info/ from an independent descriptor while inspecting read-only.
         const mtimeBefore = NodeFS.statSync(fx.excludeFile).mtimeMs;
-        const inspected = yield* excludes.inspect({
-          target: fx.registeredTarget(),
-          environmentId: ENV_A,
-          verifyPaths: [STAGE_SLOT],
-        });
-        expect(inspected).toEqual({
-          status: "ok",
-          blockPresent: true,
-          blockDigest: synced.blockDigest,
-          hasReservedSlotRules: true,
-          managedLeaves: ["my skill", "review"],
-          verification: { status: "effective" },
-        });
+        using holder = openSkillTreeNative(platform, architecture);
+        const infoFd = holder.native.openRoot(fx.infoDir);
+        try {
+          holder.native.flock(infoFd, "exclusive-nonblocking");
+          const inspected = yield* inspectReadOnly({
+            target: fx.registeredTarget(),
+            environmentId: ENV_A,
+            verifyPaths: [STAGE_SLOT],
+          });
+          expect(inspected).toEqual({
+            status: "ok",
+            blockPresent: true,
+            blockDigest: synced.blockDigest,
+            hasReservedSlotRules: true,
+            managedLeaves: ["my skill", "review"],
+            verification: { status: "effective" },
+          });
+        } finally {
+          holder.native.flock(infoFd, "unlock");
+          holder.native.close(infoFd);
+        }
         expect(NodeFS.statSync(fx.excludeFile).mtimeMs).toBe(mtimeBefore);
 
-        // 4. Malformed block reports unavailable stage parse without editing exclude.
+        // Malformed block reports unavailable stage parse without editing exclude or locking.
         NodeFS.writeFileSync(fx.excludeFile, `# BEGIN T3-SKILLS ${ENV_A}\n/.t3-skill-stage-*\n`);
         expect(
-          yield* excludes.inspect({
+          yield* inspectReadOnly({
             target: fx.registeredTarget(),
             environmentId: ENV_A,
           }),
