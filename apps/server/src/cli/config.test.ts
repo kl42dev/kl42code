@@ -36,6 +36,7 @@ import {
   SERVICE_UNIT_ENV,
 } from "../cloud/serviceProtocol.ts";
 import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
+import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
 import {
   acquireIsolatedHomeFixture,
   makeIsolatedServerConfig,
@@ -1174,7 +1175,9 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
             name: "layout-migrate-dir",
             expectedReason: "layout_recovery",
             setup: (stateDir: string) =>
-              fs.makeDirectory(path.join(stateDir, ".secret-migrate"), { recursive: true }),
+              fs.makeDirectory(path.join(stateDir, SECRET_STORE_TRANSITION_DIR), {
+                recursive: true,
+              }),
           },
           {
             name: "layout-next-file",

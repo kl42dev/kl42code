@@ -19,6 +19,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { Command, GlobalFlag } from "effect/cli";
 
 import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
+import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { doctorCommand, runDoctor } from "./doctor.ts";
@@ -494,7 +495,7 @@ it.effect(
 
       // 4. Fenced home refuses doctor before inspect or withStopped.
       yield* fs.remove(serverRuntimeStatePath);
-      yield* fs.writeFileString(path.join(fixture.stateDir, ".secret-migrate"), "");
+      yield* fs.writeFileString(path.join(fixture.stateDir, SECRET_STORE_TRANSITION_DIR), "");
       events.length = 0;
       const fencedErr = yield* runDoctor(
         { baseDir: fixture.baseDir, stateDir: fixture.stateDir, dbPath, serverRuntimeStatePath },

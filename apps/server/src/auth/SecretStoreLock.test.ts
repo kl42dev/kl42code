@@ -27,7 +27,11 @@ import {
   SecretStoreLockError,
   secretStoreLockPath,
 } from "./SecretStoreLock.ts";
-import { classifySecretStoreLayout, probeStateDirectoryStatus } from "./secretStoreLayout.ts";
+import {
+  classifySecretStoreLayout,
+  probeStateDirectoryStatus,
+  SECRET_STORE_TRANSITION_DIR,
+} from "./secretStoreLayout.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import {
   acquireIsolatedHomeFixture,
@@ -613,7 +617,7 @@ it.effect(
       );
       assert.equal(
         (yield* withState((stateDir) => {
-          NodeFS.mkdirSync(NodePath.join(stateDir, ".secret-migrate"));
+          NodeFS.mkdirSync(NodePath.join(stateDir, SECRET_STORE_TRANSITION_DIR));
         })).status,
         "layout_recovery",
       );

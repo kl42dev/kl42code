@@ -7,7 +7,7 @@ import { parseUnambiguousJson } from "@t3tools/contracts/unambiguousJson";
 const RESTORE_JOURNAL_FILENAME = "environment-restore-journal.json";
 const SECRET_STORE_LAYOUT_FILENAME = "secret-store-layout.json";
 const SECRET_STORE_LAYOUT_NEXT_FILENAME = "secret-store-layout.json.next";
-const SECRET_STORE_MIGRATE_DIRNAME = ".secret-migrate";
+export const SECRET_STORE_TRANSITION_DIR = ".secret-migrate";
 const LEGACY_SECRETS_DIRNAME = "secrets";
 const V2_SECRETS_DIRNAME = "secrets-v2";
 
@@ -196,7 +196,7 @@ export function classifySecretStoreLayout(stateDir: string): SecretStoreLayoutCl
 
   // Transitional layout sibling files/directories yield layout_recovery.
   const layoutNext = probePath(NodePath.join(canonicalStateDir, SECRET_STORE_LAYOUT_NEXT_FILENAME));
-  const migrateDir = probePath(NodePath.join(canonicalStateDir, SECRET_STORE_MIGRATE_DIRNAME));
+  const migrateDir = probePath(NodePath.join(canonicalStateDir, SECRET_STORE_TRANSITION_DIR));
   if (layoutNext.kind === "error" || migrateDir.kind === "error") {
     return { status: "unsafe_layout" };
   }

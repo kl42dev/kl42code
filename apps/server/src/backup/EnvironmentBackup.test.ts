@@ -24,6 +24,7 @@ import {
   SecretStoreLockError,
   secretStoreLockPath,
 } from "../auth/SecretStoreLock.ts";
+import { SECRET_STORE_TRANSITION_DIR } from "../auth/secretStoreLayout.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -1079,7 +1080,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         assert.equal((yield* backup.verify(archive)).environmentId, fixtureIdentity);
         yield* fs.remove(fencedJournalPath);
 
-        const migratePath = path.join(sourceStateDir, ".secret-migrate");
+        const migratePath = path.join(sourceStateDir, SECRET_STORE_TRANSITION_DIR);
         yield* fs.writeFileString(migratePath, "");
         const migrateErr = yield* backup
           .create({
