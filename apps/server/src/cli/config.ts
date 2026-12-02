@@ -313,6 +313,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     readonly rejectRunningServer?: boolean;
     readonly createLockIfMissing?: boolean;
     readonly skipSettingsOnMissingLock?: boolean;
+    readonly skipSettingsPreload?: boolean;
     readonly selectAutomaticPort?: (
       preferred: number,
     ) => Effect.Effect<number, NetService.NetError | CliError.UserError>;
@@ -410,17 +411,20 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
       });
     }
   }
-  const persistedObservabilitySettings = yield* preloadPersistedObservabilitySettings({
-    baseDir,
-    stateDir: derivedPaths.stateDir,
-    settingsPath: derivedPaths.settingsPath,
-    ...(options?.createLockIfMissing === undefined
-      ? {}
-      : { createLockIfMissing: options.createLockIfMissing }),
-    ...(options?.skipSettingsOnMissingLock === undefined
-      ? {}
-      : { skipSettingsOnMissingLock: options.skipSettingsOnMissingLock }),
-  });
+  const persistedObservabilitySettings =
+    options?.skipSettingsPreload === true
+      ? { otlpTracesUrl: undefined, otlpMetricsUrl: undefined, otlpLogsUrl: undefined }
+      : yield* preloadPersistedObservabilitySettings({
+          baseDir,
+          stateDir: derivedPaths.stateDir,
+          settingsPath: derivedPaths.settingsPath,
+          ...(options?.createLockIfMissing === undefined
+            ? {}
+            : { createLockIfMissing: options.createLockIfMissing }),
+          ...(options?.skipSettingsOnMissingLock === undefined
+            ? {}
+            : { skipSettingsOnMissingLock: options.skipSettingsOnMissingLock }),
+        });
   const serverTracePath = env.traceFile ?? derivedPaths.serverTracePath;
   const startupPresentation = options?.startupPresentation ?? "browser";
   const isHeadlessStartup = startupPresentation === "headless";
@@ -595,6 +599,7 @@ export const resolveCliAuthConfig = (
     readonly quietLogs?: boolean;
     readonly createLockIfMissing?: boolean;
     readonly skipSettingsOnMissingLock?: boolean;
+    readonly skipSettingsPreload?: boolean;
   },
 ) => {
   const resolved = resolveServerConfig(
@@ -621,6 +626,9 @@ export const resolveCliAuthConfig = (
       ...(options?.skipSettingsOnMissingLock === undefined
         ? {}
         : { skipSettingsOnMissingLock: options.skipSettingsOnMissingLock }),
+      ...(options?.skipSettingsPreload === undefined
+        ? {}
+        : { skipSettingsPreload: options.skipSettingsPreload }),
     },
   );
   // Logs go to stdout, where --json and --token-only print, and resolving can
@@ -629,6 +637,12 @@ export const resolveCliAuthConfig = (
     ? resolved.pipe(Effect.provideService(References.MinimumLogLevel, "Error"))
     : resolved;
 };
+
+/** Resolve T3 home paths without preloading managed settings or taking layout admission. */
+export const resolveCliLocationConfig = (
+  flags: CliAuthLocationFlags,
+  cliLogLevel: Option.Option<LogLevel.LogLevel>,
+) => resolveCliAuthConfig(flags, cliLogLevel, { skipSettingsPreload: true });
 
 const DurationShorthandPattern = /^(?<value>\d+)(?<unit>ms|s|m|h|d|w)$/i;
 

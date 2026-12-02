@@ -6,6 +6,8 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 import { afterEach, vi } from "vite-plus/test";
@@ -14,6 +16,8 @@ import packageJson from "../../package.json" with { type: "json" };
 import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as BootService from "../cloud/bootService.ts";
+import * as ServiceProtection from "../cloud/serviceProtection.ts";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { resolveHostCliCommand } from "./invocation.ts";
 import { serviceCommand } from "./service.ts";
 
@@ -422,6 +426,101 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
         );
         expect(exclusiveDuringInstall).toBe(true);
         expect(yield* fs.readFileString(serviceEnv)).toBe("T3CODE_LAN=false\n");
+      }),
+  );
+
+  it.effect.each(["exclusive-lock", "restore-journal"] as const)(
+    "allows service status, service uninstall, and service protect --undo while layout has %s",
+    (blocker) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* acquireIsolatedHomeFixture(`t3-service-stop-${blocker}-`, {
+          createStateDir: true,
+        });
+        let exclusiveLease: { readonly release: () => void } | undefined;
+        yield* Effect.addFinalizer(() => Effect.sync(() => exclusiveLease?.release()));
+        if (blocker === "exclusive-lock") {
+          exclusiveLease = acquireLayoutLock(fixture.stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+        } else {
+          yield* fs.writeFileString(
+            `${fixture.stateDir}/environment-restore-journal.json`,
+            '{"version":1}\n',
+          );
+        }
+
+        const unitDir = `${fixture.root}/systemd-user`;
+        yield* fs.makeDirectory(unitDir, { recursive: true });
+        const { service, uninstalls } = makeTestService({
+          ...status,
+          installedBaseDir: fixture.baseDir,
+          unitPath: `${unitDir}/t3code.service`,
+        });
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(BootService.BootService, service),
+        );
+        vi.spyOn(ServiceProtection, "readProtection").mockReturnValue(Effect.succeed(undefined));
+        vi.spyOn(ServiceProtection, "installedProtection").mockReturnValue(
+          Effect.succeed(undefined),
+        );
+
+        const fakeSpawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(123),
+              stdout: Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.empty,
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void),
+            }),
+          ),
+        );
+
+        const envLayer = Layer.mergeAll(
+          fixture.hostLayer,
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, fakeSpawner),
+          ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+          Layer.fresh(TestConsole.layer),
+        );
+
+        const statusOutput = yield* Command.runWith(serviceCommand, {
+          version: packageJson.version,
+        })(["status", "--base-dir", fixture.baseDir]).pipe(
+          Effect.andThen(TestConsole.logLines),
+          Effect.map((lines) => lines.join("\n")),
+          Effect.provide(envLayer),
+        );
+        expect(statusOutput).toContain("T3 Code service");
+
+        const protectUndoOutput = yield* Command.runWith(serviceCommand, {
+          version: packageJson.version,
+        })(["protect", "--undo", "--yes", "--base-dir", fixture.baseDir]).pipe(
+          Effect.andThen(TestConsole.logLines),
+          Effect.map((lines) => lines.join("\n")),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.UserId, 501),
+          Effect.provide(envLayer),
+        );
+        expect(protectUndoOutput).toContain("not set up");
+
+        const uninstallOutput = yield* Command.runWith(serviceCommand, {
+          version: packageJson.version,
+        })(["uninstall", "--base-dir", fixture.baseDir]).pipe(
+          Effect.andThen(TestConsole.logLines),
+          Effect.map((lines) => lines.join("\n")),
+          Effect.provide(envLayer),
+        );
+        expect(uninstalls).toEqual([true]);
+        expect(uninstallOutput).toContain("Removed");
       }),
   );
 });

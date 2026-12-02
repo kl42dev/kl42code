@@ -17,7 +17,7 @@ import * as ServiceProtection from "../cloud/serviceProtection.ts";
 import { compareExactServiceVersions, SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import { projectLocationFlags, resolveCliAuthConfig, resolveCliLocationConfig } from "./config.ts";
 import { resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
 
 export const layer = (config: ServerConfig.ServerConfig["Service"]) =>
@@ -228,9 +228,13 @@ function formatServiceStatus(
 const runServiceCommand = Effect.fn("cli.service.run")(function* <A, E, R>(
   flags: { readonly baseDir: Parameters<typeof resolveCliAuthConfig>[0]["baseDir"] },
   run: Effect.Effect<A, E, R>,
+  options?: { readonly locationOnly?: boolean },
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
-  const config = yield* resolveCliAuthConfig(flags, logLevel);
+  const config =
+    options?.locationOnly === true
+      ? yield* resolveCliLocationConfig(flags, logLevel)
+      : yield* resolveCliAuthConfig(flags, logLevel);
   return yield* run.pipe(Effect.provide(Layer.merge(layer(config), ServerConfig.layer(config))));
 });
 
@@ -345,6 +349,7 @@ const serviceUninstallCommand = Command.make("uninstall", projectLocationFlags).
           removed ? "Removed the T3 Code service." : "T3 Code service is not installed.",
         );
       }),
+      { locationOnly: true },
     ),
   ),
 );
@@ -373,6 +378,7 @@ const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
         };
         yield* Console.log(formatServiceStatus(status, packageJson.version, commands, protection));
       }),
+      { locationOnly: true },
     ),
   ),
 );
@@ -487,6 +493,7 @@ const serviceProtectCommand = Command.make("protect", {
               : "Protected T3 Code's OOM score; the server takes it after `t3 service restart`. Memory protection applies once the kernel's memory controller is enabled. Undo with `t3 service protect --undo`.",
           );
         }).pipe(Effect.provide(ProcessRunner.layer)),
+        { locationOnly: flags.undo },
       );
     }),
   ),
