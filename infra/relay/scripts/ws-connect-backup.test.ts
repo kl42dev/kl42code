@@ -582,22 +582,66 @@ IFS= read -r ignored
   expect(NodeFS.readdirSync(archives)).toEqual([]);
 });
 
-function startPostgres(cluster: string, directory: string) {
+it("reports a bounded PostgreSQL stderr tail if the local fixture exits before readiness", async () => {
+  const directory = NodeFS.mkdtempSync(
+    NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "ws-connect-startup-diagnostic-"),
+  );
+  try {
+    writeFixtureExecutable(
+      directory,
+      "postgres",
+      `
+process.stderr.write("old diagnostic\\n".repeat(1024));
+process.stderr.write("Unix socket path is too long\\n");
+process.exitCode = 1;
+`,
+    );
+    const fixture = startPostgres(directory, directory, {
+      ...fixtureEnv,
+      PATH: `${directory}:${fixtureEnv.PATH}`,
+    });
+    try {
+      const error: unknown = await fixture.ready.catch((failure: unknown) => failure);
+      if (!(error instanceof Error))
+        throw new Error("Expected the fixture to fail before readiness.");
+      expect(error.message).toContain("Unix socket path is too long");
+      expect(error.message.length).toBeLessThan(4300);
+    } finally {
+      await fixture.stopped;
+    }
+  } finally {
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+function startPostgres(cluster: string, directory: string, environment = fixtureEnv) {
   const server = NodeChildProcess.spawn(
     "postgres",
     ["-D", cluster, "-c", "listen_addresses=", "-c", `unix_socket_directories=${directory}`],
-    { env: { ...fixtureEnv, LC_ALL: "C" }, stdio: ["ignore", "ignore", "pipe"] },
+    { env: { ...environment, LC_ALL: "C" }, stdio: ["ignore", "ignore", "pipe"] },
   );
   const stopped = new Promise<void>((resolve) => {
     server.once("close", () => resolve());
   });
   const ready = new Promise<void>((resolve, reject) => {
+    const maximumStderrLength = 4096;
+    let stderrTail = "";
+    server.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-maximumStderrLength);
+    });
     const lines = NodeReadline.createInterface({ input: server.stderr });
     lines.on("line", (line) => {
       if (line.includes("database system is ready to accept connections")) resolve();
     });
     server.once("error", () => reject(new Error("Could not start disposable PostgreSQL.")));
-    server.once("close", () => reject(new Error("Disposable PostgreSQL exited before readiness.")));
+    server.once("close", () => {
+      const diagnostic = stderrTail.trim();
+      reject(
+        new Error(
+          `Disposable PostgreSQL exited before readiness.${diagnostic ? `\n${diagnostic}` : ""}`,
+        ),
+      );
+    });
   });
   return { server, ready, stopped };
 }
