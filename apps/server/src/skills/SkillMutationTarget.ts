@@ -795,6 +795,13 @@ const make = Effect.gen(function* () {
     owner: Effect.Success<ReturnType<typeof locateOwner>>,
     statePath: string,
   ): Effect.fn.Return<ProvedSetupClaude, SkillMutationTargetError> {
+    if (owner.git.kind !== "owned") {
+      return {
+        parent: null,
+        alias: { kind: "absent" },
+        git: { kind: "not-applicable" },
+      };
+    }
     yield* rejectPersonalOverlap(owner, CLAUDE);
     const claudePath = path.join(owner.root.path, ".claude");
     const claudeSkillsPath = path.join(claudePath, "skills");
@@ -814,35 +821,32 @@ const make = Effect.gen(function* () {
       yield* rejectNestedRepository(parent.path);
     }
 
-    let gitState: SetupClaudeGitState = { kind: "not-applicable" };
-    if (owner.git.kind === "owned") {
-      const gitLocation = {
-        gitDir: owner.git.gitDir.path,
-        commonDir: owner.git.commonDir.path,
-        repoRoot: owner.root.path,
-      };
-      const coreSymlinks = yield* readCoreSymlinks(gitLocation).pipe(
-        Effect.mapError(() => refuse("unreadable")),
-      );
-      const indexStdout = yield* readIndex(gitLocation, CLAUDE).pipe(
-        Effect.mapError(() => refuse("unreadable")),
-      );
-      const headStdout = yield* readHead(gitLocation, CLAUDE).pipe(
-        Effect.mapError(() => refuse("unreadable")),
-      );
-      const indexStatus =
-        indexStdout === ""
-          ? ("absent" as const)
-          : matchesClaudeAliasIndex(indexStdout)
-            ? ("matching-alias" as const)
-            : ("incompatible" as const);
-      gitState = {
-        kind: "checked",
-        coreSymlinks,
-        indexStatus,
-        headPresent: headStdout !== "",
-      };
-    }
+    const gitLocation = {
+      gitDir: owner.git.gitDir.path,
+      commonDir: owner.git.commonDir.path,
+      repoRoot: owner.root.path,
+    };
+    const coreSymlinks = yield* readCoreSymlinks(gitLocation).pipe(
+      Effect.mapError(() => refuse("unreadable")),
+    );
+    const indexStdout = yield* readIndex(gitLocation, CLAUDE).pipe(
+      Effect.mapError(() => refuse("unreadable")),
+    );
+    const headStdout = yield* readHead(gitLocation, CLAUDE).pipe(
+      Effect.mapError(() => refuse("unreadable")),
+    );
+    const indexStatus =
+      indexStdout === ""
+        ? ("absent" as const)
+        : matchesClaudeAliasIndex(indexStdout)
+          ? ("matching-alias" as const)
+          : ("incompatible" as const);
+    const gitState: SetupClaudeGitState = {
+      kind: "checked",
+      coreSymlinks,
+      indexStatus,
+      headPresent: headStdout !== "",
+    };
 
     let alias: SetupClaudeAliasState = { kind: "absent" };
     if (parent !== null) {
@@ -910,9 +914,12 @@ const make = Effect.gen(function* () {
       walked.parents[0] ?? null,
       walked.parents[1] ?? null,
     ];
-    const claude = options?.includeClaude ? yield* proveSetupClaude(owner, walked.statePath) : null;
-    const operationClasses =
-      destination.kind === "checkout" || scope === "worktree" ? [] : FILESYSTEM;
+    const isWorktree = destination.kind === "checkout" || scope === "worktree";
+    const operationClasses = isWorktree ? [] : FILESYSTEM;
+    const claude =
+      options?.includeClaude && !isWorktree && destination.kind !== "environment"
+        ? yield* proveSetupClaude(owner, walked.statePath)
+        : null;
     const targetIdentity = SkillOperationTargetIdentity.make(
       `skill:v1:${digest([scope, projectId, checkoutKey, NEUTRAL, null])}`,
     );

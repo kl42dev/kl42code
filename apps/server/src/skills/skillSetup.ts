@@ -83,7 +83,7 @@ const make = Effect.gen(function* () {
 
     const provedResult = yield* Effect.result(
       target.proveSetup(input.session, input.destination, {
-        includeClaude: input.includeClaudeAlias,
+        includeClaude: input.includeClaudeAlias && input.destination.kind === "registered",
       }),
     );
     if (Result.isFailure(provedResult)) {

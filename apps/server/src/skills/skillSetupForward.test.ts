@@ -65,39 +65,49 @@ describe("skillSetupForward", () => {
           assert.strictEqual(destinationError.reason, "parent-missing");
         }
 
-        const worktreeMissingPreview = yield* fixture.setup.previewSetup({
-          session,
-          environmentId: TEST_ENVIRONMENT_ID,
-          destination: {
-            kind: "checkout",
-            projectId: PRIMARY_PROJECT_ID,
-            threadId: PRIMARY_THREAD_ID,
-          },
-          includeClaudeAlias: false,
-        });
-        assert.deepStrictEqual(worktreeMissingPreview, {
-          status: "refused",
-          reason: "parent-missing",
-          guidance: WORKTREE_PARENT_MISSING_GUIDANCE,
-        });
+        // Worktree eligibility must be decided on neutral proof before optional Claude qualification (zero Git calls).
+        NodeFS.writeFileSync(fixture.path.join(worktreePath, ".claude"), "not a directory");
+        const gitCallsBeforeWorktree = gitCalls.length;
+        for (const includeClaudeAlias of [false, true]) {
+          const worktreeMissingPreview = yield* fixture.setup.previewSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            destination: {
+              kind: "checkout",
+              projectId: PRIMARY_PROJECT_ID,
+              threadId: PRIMARY_THREAD_ID,
+            },
+            includeClaudeAlias,
+          });
+          assert.deepStrictEqual(worktreeMissingPreview, {
+            status: "refused",
+            reason: "parent-missing",
+            guidance: WORKTREE_PARENT_MISSING_GUIDANCE,
+          });
+          assert.strictEqual(gitCalls.length, gitCallsBeforeWorktree);
+        }
 
         NodeFS.mkdirSync(fixture.path.join(worktreePath, ".agents", "skills"), { recursive: true });
-        const worktreePresentPreview = yield* fixture.setup.previewSetup({
-          session,
-          environmentId: TEST_ENVIRONMENT_ID,
-          destination: {
-            kind: "checkout",
-            projectId: PRIMARY_PROJECT_ID,
-            threadId: PRIMARY_THREAD_ID,
-          },
-          includeClaudeAlias: false,
-        });
-        assert.deepStrictEqual(worktreePresentPreview, {
-          status: "refused",
-          reason: "worktree-setup-unsupported",
-          guidance: WORKTREE_SETUP_UNSUPPORTED_GUIDANCE,
-        });
+        for (const includeClaudeAlias of [false, true]) {
+          const worktreePresentPreview = yield* fixture.setup.previewSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            destination: {
+              kind: "checkout",
+              projectId: PRIMARY_PROJECT_ID,
+              threadId: PRIMARY_THREAD_ID,
+            },
+            includeClaudeAlias,
+          });
+          assert.deepStrictEqual(worktreePresentPreview, {
+            status: "refused",
+            reason: "worktree-setup-unsupported",
+            guidance: WORKTREE_SETUP_UNSUPPORTED_GUIDANCE,
+          });
+          assert.strictEqual(gitCalls.length, gitCallsBeforeWorktree);
+        }
 
+        NodeFS.writeFileSync(fixture.path.join(fixture.home, ".claude"), "not a directory");
         const personalClaudePreview = yield* fixture.setup.previewSetup({
           session,
           environmentId: TEST_ENVIRONMENT_ID,
@@ -111,6 +121,7 @@ describe("skillSetupForward", () => {
 
         const subdirectoryPath = fixture.path.join(fixture.repository, "packages", "sub-project");
         NodeFS.mkdirSync(subdirectoryPath, { recursive: true });
+        NodeFS.writeFileSync(fixture.path.join(subdirectoryPath, ".claude"), "not a directory");
         yield* fixture.upsertProject(SECONDARY_PROJECT_ID, subdirectoryPath);
         const gitCallsBefore = gitCalls.length;
         const subdirectoryClaudePreview = yield* fixture.setup.previewSetup({

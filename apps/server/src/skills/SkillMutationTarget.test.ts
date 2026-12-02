@@ -1227,14 +1227,22 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               "incompatible",
             );
 
-            // Worktree checkout has empty operationClasses (no worktree Setup action).
+            // Worktree checkout has empty operationClasses and skips Claude/Git proof even if .claude is a file.
             const worktree = fx.path.join(fx.root, "wt-setup");
             git(fx.repo, "worktree", "add", "-q", "-b", "wt-setup-branch", worktree);
+            yield* fx.fs.remove(fx.path.join(worktree, ".claude"), {
+              recursive: true,
+              force: true,
+            });
+            yield* fx.fs.writeFileString(fx.path.join(worktree, ".claude"), "not a directory");
             fx.rows.thread = { ...fx.rows.thread!, worktreePath: worktree };
-            const wtProof = yield* proofs.proveSetup(SESSION, CHECKOUT);
+            const gitCallsBeforeWorktree = gitCalls.length;
+            const wtProof = yield* proofs.proveSetup(SESSION, CHECKOUT, { includeClaude: true });
             assert.strictEqual(wtProof.scope, "worktree");
             assert.deepStrictEqual(wtProof.operationClasses, []);
             assert.deepStrictEqual(wtProof.parents, [null, null]);
+            assert.isNull(wtProof.claude);
+            assert.strictEqual(gitCalls.length, gitCallsBeforeWorktree);
 
             // Registered subdirectory of an outer repo has git: none and never invokes Git.
             const sub = fx.path.join(fx.repo, "packages", "sub");
