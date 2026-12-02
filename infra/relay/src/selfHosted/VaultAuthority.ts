@@ -113,8 +113,8 @@ export function decideVaultAuthority({
   action,
   target,
 }: VaultAuthorityInput): VaultAuthorityDecision {
-  if (state.lifecycle !== "ready" || mode !== "exception") return deny("not_found");
-  if (!ringMatches) return deny("vault_unavailable");
+  const availability = vaultAvailability(state, mode, ringMatches);
+  if (availability !== undefined) return deny(availability);
   if (actor?.state !== "active" || !actor.enabled) return deny("invalid_session");
 
   const admitted = admittedIncarnation === state.restoreIncarnation;
@@ -152,8 +152,27 @@ function selectedMode(selection: VaultAuthoritySelection, state: VaultState): Va
   return selection.selectMode?.(state.authorityMode) ?? state.authorityMode;
 }
 
-export function servesVault(selection: VaultAuthoritySelection, state: VaultState) {
-  return state.lifecycle === "ready" && selectedMode(selection, state) === "exception";
+function vaultAvailability(
+  state: Pick<VaultState, "lifecycle">,
+  mode: VaultMode,
+  ringMatches: boolean,
+) {
+  if (state.lifecycle !== "ready" || mode !== "exception") return "not_found";
+  return ringMatches ? undefined : "vault_unavailable";
+}
+
+export function vaultAvailabilityUnderLock(
+  selection: VaultAuthoritySelection,
+  state: VaultState,
+  ring: VaultRing,
+) {
+  return vaultAvailability(
+    state,
+    selectedMode(selection, state),
+    ring.generation === state.kekGeneration &&
+      ring.activeKeyId === state.activeKekId &&
+      ring.keys.has(ring.activeKeyId),
+  );
 }
 
 export const resolveVaultAuthority = Effect.fn("wsConnect.vaultAuthority.resolve")(function* <E, R>(

@@ -21,10 +21,12 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as Semaphore from "effect/Semaphore";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerError from "effect/http/HttpServerError";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as NetAddress from "effect/net/NetAddress";
@@ -59,7 +61,7 @@ type TransportDecision =
   | { readonly kind: "serve"; readonly origin: string | undefined; readonly preflight: boolean }
   | {
       readonly kind: "deny";
-      readonly code: "vault_unavailable" | "forbidden" | "not_found";
+      readonly code: "vault_unavailable" | "forbidden";
       readonly origin: string | undefined;
     };
 
@@ -115,7 +117,6 @@ export function decideVaultTransport(input: VaultTransportInput): TransportDecis
     }
     return { kind: "serve", origin, preflight: true };
   }
-  if (!isVaultMethod(method)) return { kind: "deny", code: "not_found", origin };
   return { kind: "serve", origin, preflight: false };
 }
 
@@ -183,7 +184,8 @@ const isServiceError = Schema.is(VaultServiceError);
 const isIdentityError = Schema.is(LocalAuth.LocalAuthError);
 
 function mapVaultError(error: unknown) {
-  if (isServiceError(error)) return Effect.succeed(vaultError(error.code));
+  if (isServiceError(error))
+    return Effect.succeed(error.absent ? absentVault : vaultError(error.code));
   if (isIdentityError(error)) {
     switch (error.code) {
       case "invalid_session":
@@ -255,9 +257,11 @@ const makeVaultHandler = Effect.fn("wsConnect.vaultApi.routes")(function* (
       method,
       path,
       Effect.gen(function* () {
-        const token = yield* readBearer;
-        if (method !== "GET") yield* auth.session(token);
-        const result = yield* service.execute(token, yield* command);
+        const token = yield* readBearer.pipe(Effect.orElseSucceed(() => Redacted.make("")));
+        const precheck = method === "GET" ? undefined : yield* Effect.result(auth.session(token));
+        const result = yield* precheck?._tag === "Failure"
+          ? service.executeRequest(token, Effect.fail(precheck.failure), precheck.failure)
+          : service.executeRequest(token, command);
         return result === undefined
           ? HttpServerResponse.empty({ status: 204 })
           : HttpServerResponse.jsonUnsafe(result, { status });
@@ -354,10 +358,16 @@ const makeVaultHandler = Effect.fn("wsConnect.vaultApi.routes")(function* (
       auditQuery.pipe(Effect.map((query) => ({ action: "read_installation_audit", query }))),
     ),
   ]);
+  const withoutAction = (response: HttpServerResponse.HttpServerResponse) =>
+    service.checkAvailability.pipe(
+      Effect.map((code) =>
+        code === "not_found" ? absentVault : code === undefined ? response : vaultError(code),
+      ),
+    );
   for (const [path, methods] of routeMethods) {
     yield* router.add("OPTIONS", path, (request) => {
       const method = request.headers["access-control-request-method"];
-      return Effect.succeed(
+      return withoutAction(
         method !== undefined && isVaultMethod(method) && methods.includes(method)
           ? HttpServerResponse.empty({
               status: 204,
@@ -370,13 +380,18 @@ const makeVaultHandler = Effect.fn("wsConnect.vaultApi.routes")(function* (
       );
     });
   }
-  yield* router.add("*", "/*", vaultError("not_found"));
+  yield* router.add("*", "/*", withoutAction(vaultError("not_found")));
   const handle = Effect.catch(
     // @effect-diagnostics-next-line anyUnknownInErrorContext:off -- The router erases its registered error types.
     router.asHttpEffect(),
-    mapVaultError,
+    (error) =>
+      HttpServerError.isHttpServerError(error) && error.reason._tag === "RouteNotFound"
+        ? withoutAction(vaultError("not_found"))
+        : mapVaultError(error),
   );
-  return { handle, isMounted: service.isMounted };
+  return Effect.flatMap(HttpServerRequest.HttpServerRequest, ({ method }) =>
+    method === "OPTIONS" || isVaultMethod(method) ? handle : withoutAction(vaultError("not_found")),
+  );
 });
 
 export const makeVaultApi = Effect.fn("wsConnect.vaultApi.make")(function* (
@@ -397,15 +412,14 @@ export const makeVaultApi = Effect.fn("wsConnect.vaultApi.make")(function* (
     });
 
     const complete = (response: HttpServerResponse.HttpServerResponse) => {
+      if (response === absentVault) return response;
       const secured = vaultResponse(response, admission.origin);
       return response.status >= 400 && request.method !== "GET" && request.method !== "OPTIONS"
         ? HttpServerResponse.setHeader(secured, "connection", "close")
         : secured;
     };
     if (admission.kind === "deny") return Effect.succeed(complete(vaultError(admission.code)));
-    const admitted = Effect.gen(function* () {
-      return (yield* vault.isMounted) ? complete(yield* vault.handle) : absentVault;
-    });
+    const admitted = vault.pipe(Effect.map(complete));
     return permits
       .withPermitsIfAvailable(1)(admitted)
       .pipe(

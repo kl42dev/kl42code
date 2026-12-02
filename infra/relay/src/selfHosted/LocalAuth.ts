@@ -60,6 +60,7 @@ import { wsTeamHostGrants } from "../persistence/wsTeamHostSchema.ts";
 import { revokeTeamHostGrants } from "../team-hosts/revokeTeamHostGrants.ts";
 import {
   type LockedAccount,
+  lockAccounts,
   lockInstallation,
   requireAccountCanLoseAdminAccess,
   requireInstallationAdmin,
@@ -164,6 +165,7 @@ export class LocalAuth extends Context.Service<
       token: Secret,
       options: AccountLock,
       use: (accounts: LockedSessionAccounts) => Effect.Effect<A, E, R>,
+      beforeSession?: (state: LockedSessionAccounts["vaultState"]) => Effect.Effect<void, E, R>,
     ) => Effect.Effect<A, E | Failure, R>;
     readonly logout: (token: Secret) => Effect.Effect<void, Failure>;
     readonly logoutAll: (token: Secret) => Effect.Effect<void, Failure>;
@@ -483,7 +485,35 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     token: Secret,
     options: AccountLock,
     use: (accounts: LockedSessionAccounts) => Effect.Effect<A, E, R>,
+    beforeSession?: (state: LockedSessionAccounts["vaultState"]) => Effect.Effect<void, E, R>,
   ) {
+    if (beforeSession !== undefined) {
+      return yield* db.$client
+        .withTransaction(
+          Effect.gen(function* () {
+            const vaultState = yield* VaultState.lockState("share").pipe(
+              Effect.provideService(RelayDb.RelayDb, db),
+              persisted("accountSession"),
+            );
+            yield* beforeSession(vaultState);
+            const identity = yield* authenticate(token).pipe(persisted("accountSession"));
+            const [candidate] = yield* lockAccounts(db, [identity.account.userId], "share").pipe(
+              persisted("accountSession"),
+            );
+            const actor = yield* requireSessionForAccount(candidate, identity.digest).pipe(
+              persisted("accountSession"),
+            );
+            return yield* use({ actor, subject: undefined, vaultState });
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            isSqlError(cause)
+              ? new LocalAuthSystemError({ operation: "accountSession", cause })
+              : cause,
+          ),
+        );
+    }
     const identity = yield* authenticate(token).pipe(persisted("accountSession"));
     return yield* withLockedAccounts(identity, options, use);
   });

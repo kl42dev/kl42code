@@ -1523,13 +1523,54 @@ describe("WS Connect Vault loopback HTTP", () => {
           ]) {
             const reply = yield* sendLoopback(port, path, {
               method: "OPTIONS",
-              headers: vaultHeader,
+              headers: { ...vaultHeader, "access-control-request-method": "GET" },
             });
             expect(reply.status).toBe(404);
             expect(reply.headers["access-control-allow-origin"]).toBeUndefined();
           }
         }
       }).pipe(Effect.scoped, withDatabase),
+  );
+
+  it.live("answers absence for a disabled Vault and a fence after the mutation precheck", () =>
+    Effect.gen(function* () {
+      const { auth, db, vault, authorization } = yield* makeVaultHttpFixture();
+      const disabled = yield* startLoopback({ trustedProxy, vault: { ...vault, authority: {} } });
+      const invalid = yield* sendLoopback(disabled, vaultPaths.status, {
+        headers: { ...vaultHeader, authorization: "Bearer invalid" },
+      });
+      expect([invalid.status, invalid.body, invalid.headers["cache-control"]]).toEqual([
+        404,
+        "",
+        "no-store",
+      ]);
+      const fencedAuth = LocalAuth.LocalAuth.of({
+        ...auth,
+        session: (token) =>
+          auth
+            .session(token)
+            .pipe(
+              Effect.tap(() =>
+                db.$client`UPDATE ws_vault_state SET lifecycle = 'recovery'`.pipe(Effect.orDie),
+              ),
+            ),
+      });
+      const port = yield* startLoopback({ trustedProxy, vault }).pipe(
+        Effect.provideService(LocalAuth.LocalAuth, fencedAuth),
+      );
+      const response = yield* sendLoopback(port, vaultPaths.createItem, {
+        method: "POST",
+        headers: { ...bodyHeaders, authorization },
+        body: JSON.stringify(vaultCreate),
+      });
+      expect([response.status, response.body, response.headers["cache-control"]]).toEqual([
+        404,
+        "",
+        "no-store",
+      ]);
+      expect(response.headers.vary).toBeUndefined();
+      expect(response.headers["access-control-allow-origin"]).toBeUndefined();
+    }).pipe(Effect.scoped, withDatabase),
   );
 
   it.live("uses socket header occurrences and the actual peer for methods and preflights", () =>

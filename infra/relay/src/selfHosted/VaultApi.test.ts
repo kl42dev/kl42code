@@ -157,7 +157,7 @@ describe("Vault transport admission", () => {
     [
       "unsupported actual method",
       { method: "DELETE" },
-      { kind: "deny", code: "not_found", origin },
+      { kind: "serve", origin, preflight: false },
     ],
   ] satisfies ReadonlyArray<readonly [string, Partial<VaultTransportInput>, unknown]>)(
     "%s",
@@ -716,7 +716,7 @@ if (native) {
           }),
         ),
         (statement) =>
-          statement.includes('"locked_vault_state"') && statement.includes("for share"),
+          statement.includes('from "ws_connect_users"') && statement.endsWith("for share"),
       );
       yield* reveal.release;
       yield* removal.release;
@@ -725,6 +725,41 @@ if (native) {
       expect(yield* db.$client`SELECT action FROM ws_vault_audit_events ORDER BY event_id`).toEqual(
         [{ action: "create" }],
       );
+    }).pipe(Effect.scoped, withDatabase),
+  );
+
+  it.live("returns absence when a recovery fence wins against reveal", () =>
+    Effect.gen(function* () {
+      const { db, admin, service } = yield* makeFixture();
+      const token = admin.accessToken;
+      yield* service.execute(token, { action: "create", input: createInput });
+      const spaceId = yield* privateSpaceId(db, admin.account.userId);
+      const fence = yield* atStatement(
+        VaultState.withLockedState(
+          "update",
+          () => db.$client`UPDATE ws_vault_state SET lifecycle = 'recovery'`,
+        ),
+        (statement) => statement.includes("UPDATE ws_vault_state"),
+      );
+      const reveal = yield* atStatement(
+        Effect.result(
+          service.execute(token, {
+            action: "reveal",
+            spaceId,
+            itemId: primaryId,
+            input: { expectedVersion: 1, fieldId: "f_1" },
+          }),
+        ),
+        (statement) =>
+          statement.includes('from "ws_vault_state"') && statement.endsWith("for share"),
+      );
+      yield* reveal.release;
+      yield* fence.release;
+      yield* fence.done;
+      expect(yield* reveal.done).toMatchObject({ failure: { code: "not_found", absent: true } });
+      expect(yield* db.$client`SELECT action FROM ws_vault_audit_events`).toEqual([
+        { action: "create" },
+      ]);
     }).pipe(Effect.scoped, withDatabase),
   );
 
@@ -798,3 +833,16 @@ if (native) {
     }).pipe(Effect.scoped, withDatabase),
   );
 }
+
+databaseTest("decides lifecycle and key witness before credential refusal", () =>
+  Effect.gen(function* () {
+    const { db, service } = yield* makeFixture();
+    const status = (token = Redacted.make("invalid")) =>
+      Effect.result(service.execute(token, { action: "status" }));
+    expect(yield* status()).toMatchObject({ failure: { code: "invalid_session" } });
+    yield* db.$client`UPDATE ws_vault_state SET kek_generation = kek_generation + 1`;
+    expect(yield* status()).toMatchObject({ failure: { code: "vault_unavailable" } });
+    yield* db.$client`UPDATE ws_vault_state SET lifecycle = 'recovery'`;
+    expect(yield* status()).toMatchObject({ failure: { code: "not_found", absent: true } });
+  }).pipe(Effect.scoped, withDatabase),
+);

@@ -22,6 +22,7 @@ import {
 import { and, eq, exists, gt, inArray, isNull, or } from "drizzle-orm";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
@@ -35,7 +36,7 @@ import * as LocalAuth from "./LocalAuth.ts";
 import * as VaultAudit from "./VaultAudit.ts";
 import {
   resolveVaultAuthority,
-  servesVault,
+  vaultAvailabilityUnderLock,
   type VaultAuthoritySelection,
   type VaultOwner,
   type VaultSpaceScope,
@@ -52,7 +53,10 @@ import * as VaultState from "./VaultState.ts";
 export class VaultServiceError extends Schema.TaggedError<
   VaultServiceError,
   { readonly brand: unique symbol }
->()("VaultServiceError", WsConnectVaultError.fields) {}
+>()("VaultServiceError", {
+  ...WsConnectVaultError.fields,
+  absent: Schema.optionalKey(Schema.Boolean),
+}) {}
 
 export interface VaultServiceOptions {
   readonly authority: VaultAuthoritySelection;
@@ -309,85 +313,103 @@ export const makeVaultService = Effect.fn("wsConnect.vaultService.make")(functio
   const auth = yield* LocalAuth.LocalAuth;
   const pruner = yield* VaultAudit.makeVaultAuditPruner(db);
 
-  const isMounted = VaultState.withLockedState("share", (state) =>
-    Effect.succeed(servesVault(authority, state)),
+  const checkAvailability = VaultState.withLockedState("share", (state) =>
+    Effect.succeed(vaultAvailabilityUnderLock(authority, state, ring)),
   ).pipe(Effect.provideService(RelayDb.RelayDb, db));
 
-  const execute = Effect.fn("wsConnect.vaultService.execute")(
-    function* (token: Redacted.Redacted<string>, input: VaultCommand) {
-      const command = yield* prepareCommand(input);
+  const transact = Effect.fn("wsConnect.vaultService.execute")(
+    function* <E>(
+      token: Redacted.Redacted<string>,
+      prepared: Result.Result<Effect.Success<ReturnType<typeof prepareCommand>>, E>,
+      precheckError?: LocalAuth.Failure,
+    ) {
       return yield* auth
-        .withAccountSession(token, { lock: "share" }, ({ actor, vaultState }) =>
-          Effect.gen(function* () {
-            const owner =
-              command.action === "create"
-                ? Effect.succeed(
-                    command.input.space.kind === "private"
-                      ? { kind: "private" as const, ownerUserId: actor.userId }
-                      : command.input.space,
-                  )
-                : "spaceId" in command
-                  ? findSpaceOwner(db, command.spaceId)
-                  : Effect.undefined;
-            const scope = yield* resolveVaultAuthority(
-              authority,
-              ring,
-              vaultState,
-              actor,
-              command.action,
-              owner,
-            );
-            if (scope.kind === "deny") return yield* new VaultServiceError({ code: scope.code });
-            if (scope.kind === "status")
-              return { mode: "exception", admitted: scope.admitted } as const;
-            if (scope.kind === "spaces" && command.action === "list_spaces") {
-              return yield* readSpaces(db, scope.actorId, command.limit, command.cursor);
-            }
-            if (scope.kind === "installation" && command.action === "read_installation_audit") {
-              return yield* readAudit(scope, actor.userId, command.limit, command.cursor);
-            }
-            if (scope.kind !== "private" && scope.kind !== "team") {
-              return yield* Effect.die("Invalid Vault authority scope.");
-            }
-            if (command.action !== "create" && !("spaceId" in command)) {
-              return yield* Effect.die("Missing Vault action target.");
-            }
+        .withAccountSession(
+          token,
+          { lock: "share" },
+          ({ actor, vaultState }) =>
+            Effect.gen(function* () {
+              const command = yield* Effect.fromResult(prepared);
+              const owner =
+                command.action === "create"
+                  ? Effect.succeed(
+                      command.input.space.kind === "private"
+                        ? { kind: "private" as const, ownerUserId: actor.userId }
+                        : command.input.space,
+                    )
+                  : "spaceId" in command
+                    ? findSpaceOwner(db, command.spaceId)
+                    : Effect.undefined;
+              const scope = yield* resolveVaultAuthority(
+                authority,
+                ring,
+                vaultState,
+                actor,
+                command.action,
+                owner,
+              );
+              if (scope.kind === "deny") return yield* new VaultServiceError({ code: scope.code });
+              if (scope.kind === "status")
+                return { mode: "exception", admitted: scope.admitted } as const;
+              if (scope.kind === "spaces" && command.action === "list_spaces") {
+                return yield* readSpaces(db, scope.actorId, command.limit, command.cursor);
+              }
+              if (scope.kind === "installation" && command.action === "read_installation_audit") {
+                return yield* readAudit(scope, actor.userId, command.limit, command.cursor);
+              }
+              if (scope.kind !== "private" && scope.kind !== "team") {
+                return yield* Effect.die("Invalid Vault authority scope.");
+              }
+              if (command.action !== "create" && !("spaceId" in command)) {
+                return yield* Effect.die("Missing Vault action target.");
+              }
 
-            const space = yield* lockSpace(
-              db,
-              scope,
-              command.action === "create" ? undefined : command.spaceId,
-            );
-            switch (command.action) {
-              case "get_item": {
-                const item = yield* readVaultItem(space.spaceId, command.itemId, ring);
-                if (!item) return yield* notFound();
-                return item;
+              const space = yield* lockSpace(
+                db,
+                scope,
+                command.action === "create" ? undefined : command.spaceId,
+              );
+              switch (command.action) {
+                case "get_item": {
+                  const item = yield* readVaultItem(space.spaceId, command.itemId, ring);
+                  if (!item) return yield* notFound();
+                  return item;
+                }
+                case "list_items":
+                  return yield* readItems(
+                    ring,
+                    actor.userId,
+                    space.spaceId,
+                    command.archived,
+                    command.limit,
+                    command.cursor,
+                  );
+                case "read_audit":
+                  return yield* readAudit(space, actor.userId, command.limit, command.cursor);
+                default: {
+                  const change = yield* applyVaultItemChange(space.spaceId, ring, command);
+                  if (change.kind === "deny")
+                    return yield* new VaultServiceError({ code: change.code });
+                  yield* VaultAudit.appendItemEvent(space, actor.userId, {
+                    action: change.audit,
+                    itemId: change.itemId,
+                    version: change.version,
+                  });
+                  return change.result;
+                }
               }
-              case "list_items":
-                return yield* readItems(
-                  ring,
-                  actor.userId,
-                  space.spaceId,
-                  command.archived,
-                  command.limit,
-                  command.cursor,
-                );
-              case "read_audit":
-                return yield* readAudit(space, actor.userId, command.limit, command.cursor);
-              default: {
-                const change = yield* applyVaultItemChange(space.spaceId, ring, command);
-                if (change.kind === "deny")
-                  return yield* new VaultServiceError({ code: change.code });
-                yield* VaultAudit.appendItemEvent(space, actor.userId, {
-                  action: change.audit,
-                  itemId: change.itemId,
-                  version: change.version,
+            }),
+          (state) =>
+            Effect.gen(function* () {
+              const unavailable = vaultAvailabilityUnderLock(authority, state, ring);
+              if (unavailable !== undefined) {
+                return yield* new VaultServiceError({
+                  code: unavailable,
+                  ...(unavailable === "not_found" ? { absent: true } : {}),
                 });
-                return change.result;
               }
-            }
-          }),
+              if (precheckError !== undefined) return yield* precheckError;
+            }),
         )
         .pipe(
           Effect.catchTags({
@@ -400,5 +422,19 @@ export const makeVaultService = Effect.fn("wsConnect.vaultService.make")(functio
     Effect.tap(() => pruner.start()),
   );
 
-  return { isMounted, execute };
+  const execute = (token: Redacted.Redacted<string>, command: VaultCommand) =>
+    prepareCommand(command).pipe(
+      Effect.flatMap((prepared) => transact(token, Result.succeed(prepared))),
+    );
+
+  const executeRequest = Effect.fn("wsConnect.vaultService.executeRequest")(function* <E, R>(
+    token: Redacted.Redacted<string>,
+    input: Effect.Effect<VaultCommand, E, R>,
+    precheckError?: LocalAuth.Failure,
+  ) {
+    const prepared = yield* input.pipe(Effect.flatMap(prepareCommand), Effect.result);
+    return yield* transact(token, prepared, precheckError);
+  });
+
+  return { checkAvailability, execute, executeRequest };
 });
