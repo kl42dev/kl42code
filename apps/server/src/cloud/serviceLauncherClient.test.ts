@@ -7,6 +7,9 @@ import { assert, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
+import packageJson from "../../package.json" with { type: "json" };
+import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
@@ -20,12 +23,14 @@ import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 class FakeLauncherProcess {
   readonly connected: boolean;
   readonly env: Record<string, string | undefined>;
+  readonly startupContext: string | undefined;
   readonly sent: ServiceLauncherChildMessage[] = [];
   readonly #listeners = new Map<string, Set<(...args: ReadonlyArray<unknown>) => void>>();
 
   constructor(context: unknown, connected = true) {
     this.connected = connected;
     this.env = { [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify(context) };
+    this.startupContext = ServiceLauncherClient.takeServiceLauncherContext(this.env);
   }
 
   send = (message: ServiceLauncherChildMessage, callback?: (error: Error | null) => void) => {
@@ -52,9 +57,63 @@ class FakeLauncherProcess {
 const makeClient = (host: FakeLauncherProcess, currentVersion: string) =>
   ServiceLauncherClient.make({ currentVersion }).pipe(
     Effect.provideService(ServiceLauncherClient.ServiceLauncherHostProcess, host),
+    Effect.provideService(ServiceLauncherClient.ServiceLauncherStartupContext, host.startupContext),
     Effect.provideService(HostProcess.Environment, host.env),
     Effect.provide(NodeServices.layer),
   );
+
+it.effect.each([
+  { connected: true, home: "matching", expected: "trial-id" },
+  { connected: true, home: "alias", expected: "trial-id" },
+  { connected: true, home: "different", expected: undefined },
+  { connected: false, home: "matching", expected: undefined },
+] as const)(
+  "admits only a connected trial for its own home ($connected, $home)",
+  ({ connected, home, expected }) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const caller = yield* acquireIsolatedHomeFixture("t3-trial-caller-", {
+        createStateDir: true,
+      });
+      let ownerDir = caller.baseDir;
+      if (home === "different") {
+        ownerDir = (yield* acquireIsolatedHomeFixture("t3-trial-owner-", { createStateDir: true }))
+          .baseDir;
+      } else if (home === "alias") {
+        ownerDir = path.join(caller.fixtureRoot, "owner-alias");
+        yield* fs.symlink(caller.baseDir, ownerDir);
+      }
+      const host = new FakeLauncherProcess(
+        {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          childVersion: packageJson.version,
+          ...(home === "matching"
+            ? {}
+            : {
+                updateStatePath: path.join(ownerDir, "runtime", "service-state.json"),
+              }),
+          update: {
+            id: "trial-id",
+            status: "pending",
+            fromVersion: "0.0.1",
+            targetVersion: packageJson.version,
+            dbPath: path.join(ownerDir, "userdata", "statev2.sqlite"),
+          },
+        },
+        connected,
+      );
+      expect(host.env).not.toHaveProperty(SERVICE_LAUNCHER_CONTEXT_ENV);
+      const trialUpdateId = yield* ServiceLauncherClient.resolveTrialUpdateId(caller.baseDir).pipe(
+        Effect.provideService(ServiceLauncherClient.ServiceLauncherHostProcess, host),
+        Effect.provideService(
+          ServiceLauncherClient.ServiceLauncherStartupContext,
+          host.startupContext,
+        ),
+      );
+      expect(trialUpdateId).toBe(expected);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 // regression: #34502 a remote update never replaces the launcher, so an installed one stays protocol 3
 it.effect.each([3, SERVICE_LAUNCHER_PROTOCOL])(
@@ -157,6 +216,60 @@ it.effect("preserves a launcher rejection as a distinct error", () =>
   }),
 );
 
+it.effect.each([true, false])(
+  "reads the durable deadline decision when acceptance is %s and no reply arrives",
+  (accepted) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-decision-" });
+      const updateStatePath = path.join(root, "service-state.json");
+      const dbPath = path.join(root, "statev2.sqlite");
+      const host = new FakeLauncherProcess({
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        childVersion: "1.0.0",
+        updateStatePath,
+      });
+      const sent = Promise.withResolvers<ServiceLauncherChildMessage>();
+      const send = host.send;
+      host.send = (message, callback) => {
+        sent.resolve(message);
+        return send(message, callback);
+      };
+      const client = yield* makeClient(host, "1.0.0");
+      const request = yield* Effect.forkChild(
+        client.requestUpdate({ targetVersion: "1.1.0", dbPath }),
+      );
+      const message = yield* Effect.promise(() => sent.promise);
+      assert.equal(message.type, "request-update");
+      if (message.type !== "request-update" || message.deadline === undefined) {
+        return yield* Effect.die("Missing request deadline");
+      }
+      const { requestId } = message.deadline;
+      yield* fs.writeFileString(
+        updateStatePath,
+        JSON.stringify({
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          ...(accepted
+            ? {
+                update: {
+                  id: requestId,
+                  status: "pending",
+                  fromVersion: "1.0.0",
+                  targetVersion: "1.1.0",
+                  dbPath,
+                },
+              }
+            : {}),
+        }),
+      );
+      yield* TestClock.adjust("30 seconds");
+      if (accepted) assert.equal(yield* Fiber.join(request), requestId);
+      else assert.propertyVal(yield* Fiber.join(request).pipe(Effect.flip), "operation", "timeout");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("stops the server when the launcher asks over IPC", () =>
   Effect.gen(function* () {
     const host = new FakeLauncherProcess({
@@ -166,7 +279,10 @@ it.effect("stops the server when the launcher asks over IPC", () =>
     const stopped = yield* Effect.forkChild(
       ServiceLauncherClient.awaitServiceLauncherStop({ currentVersion: "1.0.0" }).pipe(
         Effect.provideService(ServiceLauncherClient.ServiceLauncherHostProcess, host),
-        Effect.provideService(HostProcess.Environment, host.env),
+        Effect.provideService(
+          ServiceLauncherClient.ServiceLauncherStartupContext,
+          host.startupContext,
+        ),
       ),
       { startImmediately: true },
     );

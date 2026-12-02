@@ -5,8 +5,9 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
+import { CliError, Command, Flag, GlobalFlag, Prompt } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -17,6 +18,7 @@ import * as ServiceProtection from "../cloud/serviceProtection.ts";
 import { compareExactServiceVersions, SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { Launcher } from "../serviceLauncher.ts";
 import { projectLocationFlags, resolveCliAuthConfig, resolveCliLocationConfig } from "./config.ts";
 import { resolveEntryPath, resolveHostCliHint } from "./invocation.ts";
 
@@ -225,6 +227,96 @@ function formatServiceStatus(
   ].join("\n");
 }
 
+function formatServiceMaintenance(
+  status: BootService.BootServiceStatus,
+  commands: { readonly restart: string; readonly launcher: string; readonly abandon?: string },
+): ReadonlyArray<string> {
+  if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
+    return [];
+  const managed =
+    status.maintenanceManaged ?? (status.installed && status.otherBaseDir === undefined);
+  const next = managed ? commands.restart : commands.launcher;
+  const reason = status.maintenanceReason;
+  const heading = [
+    reason === undefined
+      ? "  Status: service update in progress"
+      : `  Status: parked for maintenance (${reason})`,
+    `  Logs: ${status.logPath}`,
+  ];
+  const snapshotCommand =
+    status.acceptUnprovedSnapshot && commands.abandon !== undefined
+      ? `verify the snapshot belongs to this database, stop the launcher, and run \`${commands.abandon} --accept-unproved-snapshot\`.`
+      : undefined;
+  if (status.restorePending && snapshotCommand !== undefined) {
+    return [...heading, `  To finish the interrupted restore, ${snapshotCommand}`];
+  }
+  const recovery = (() => {
+    switch (reason) {
+      case "fallback-preflight-blocked":
+        return "Repair the previous runtime so it can read the database.";
+      case "candidate-preflight-blocked":
+      case "candidate-runtime-changed":
+        return "Repair the staged runtime, or abandon the update.";
+      case "state-dir-owned":
+      case "home-owned":
+        return "Stop the other T3 Code server for this database.";
+      case "selection-unreadable":
+        return "Restore a valid runtime/service-state.json from the service installation or a backup.";
+      case "update-fence-unreadable":
+        return `Stop the launcher and check the permissions and contents of ${status.maintenancePath ?? ".service-update-pending beside the database"}.`;
+      case "child-exit-79":
+      case "restore_journal":
+      case "layout_recovery":
+        return "Read the log and finish the maintenance it names.";
+      case "snapshot-unproved":
+        if (status.restorePending)
+          return "Check the snapshot and the previous runtime before retrying the restore.";
+        return status.acceptUnprovedSnapshot
+          ? "The previous runtime could read the snapshot but refused the live database."
+          : "Inspect the update snapshot or use the abandon command below.";
+      case "rollback-interrupted":
+        return "Finish the interrupted restore.";
+      default:
+        return "Resolve the condition in the log.";
+    }
+  })();
+  return [
+    ...heading,
+    ...(reason === "waiting-disk-space"
+      ? [
+          "  Next: Free disk space on the home and database volumes. The launcher retries automatically.",
+        ]
+      : reason === undefined
+        ? [
+            `  Next: Wait for the update, or run \`${next}\` to resume it if the launcher is stopped.`,
+          ]
+        : [`  Next: ${recovery} Then run \`${next}\`.`]),
+    ...(snapshotCommand !== undefined
+      ? [`  To replace the live database, ${snapshotCommand}`]
+      : commands.abandon !== undefined && !status.restorePending
+        ? [`  To give up the update, stop its launcher and run \`${commands.abandon}\`.`]
+        : []),
+  ];
+}
+
+export const serviceMaintenanceLines = Effect.fn("cli.service.maintenance_lines")(function* (
+  status: BootService.BootServiceStatus,
+  baseDir: string,
+) {
+  if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
+    return [];
+  const launcherBase = Option.some(status.pendingUpdateBaseDir ?? baseDir);
+  return formatServiceMaintenance(status, {
+    restart: yield* resolveHostCliHint("service restart", launcherBase),
+    launcher: yield* resolveHostCliHint("__service-launcher", launcherBase),
+    ...(status.pendingUpdateBaseDir === undefined
+      ? {}
+      : {
+          abandon: yield* resolveHostCliHint("service abandon-update", launcherBase),
+        }),
+  });
+});
+
 const runServiceCommand = Effect.fn("cli.service.run")(function* <A, E, R>(
   flags: { readonly baseDir: Parameters<typeof resolveCliAuthConfig>[0]["baseDir"] },
   run: Effect.Effect<A, E, R>,
@@ -317,7 +409,42 @@ const serviceRestartCommand = Command.make("restart", projectLocationFlags).pipe
                 : "T3 Code service is not installed.",
         );
       }),
+      { locationOnly: true },
     ),
+  ),
+);
+
+const serviceAbandonUpdateCommand = Command.make("abandon-update", {
+  ...projectLocationFlags,
+  acceptUnprovedSnapshot: Flag.Boolean("accept-unproved-snapshot").pipe(
+    Flag.withDescription(
+      "Use a snapshot you have verified for this database to finish an interrupted restore or replace an unreadable live database.",
+    ),
+    Flag.withDefault(false),
+  ),
+}).pipe(
+  Command.withDescription("Give up a pending update while its launcher is stopped."),
+  Command.withHandler(
+    Effect.fn("cli.service.abandon_update")(function* (flags) {
+      const userError = (reason: string) =>
+        new CliError.UserError({ cause: reason, userMessage: reason });
+      if (Option.isNone(flags.baseDir)) {
+        return yield* userError("Pass --base-dir explicitly to abandon a service update.");
+      }
+      const config = yield* resolveCliLocationConfig(flags, yield* GlobalFlag.LogLevel);
+      const result = yield* Effect.tryPromise({
+        try: () =>
+          Launcher.abandonStoppedUpdate(config.baseDir, {
+            acceptUnprovedSnapshot: flags.acceptUnprovedSnapshot,
+          }),
+        catch: (cause) => userError(cause instanceof Error ? cause.message : String(cause)),
+      });
+      yield* Console.log(
+        result === "abandoned"
+          ? "Abandoned the service update. The previous runtime is selected and any update snapshot was kept."
+          : "This T3 home has no pending service update.",
+      );
+    }),
   ),
 );
 
@@ -363,6 +490,12 @@ const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
         const service = yield* BootService.BootService;
         const path = yield* Path.Path;
         const status = yield* service.status;
+        const { baseDir } = yield* ServerConfig.ServerConfig;
+        const maintenance = yield* serviceMaintenanceLines(status, baseDir);
+        if (maintenance.length > 0) {
+          yield* Console.log(["T3 Code service", ...maintenance].join("\n"));
+          return;
+        }
         const protection =
           status.installed && (yield* HostProcess.Platform) === "linux"
             ? yield* ServiceProtection.readProtection(path.dirname(status.unitPath)).pipe(
@@ -504,6 +637,7 @@ export const serviceCommand = Command.make("service").pipe(
   Command.withSubcommands([
     serviceInstallCommand,
     serviceRestartCommand,
+    serviceAbandonUpdateCommand,
     serviceUninstallCommand,
     serviceStatusCommand,
     serviceProtectCommand,

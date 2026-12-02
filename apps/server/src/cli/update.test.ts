@@ -133,6 +133,7 @@ it.layer(NodeServices.layer)("t3 update under a managed policy", (it) => {
       baseDir: "/unused",
       logsDir: "/unused",
       databasePath: "/unused",
+      stateDir: "/unused",
       serverRuntimeStatePath: "/unused",
       channel: input.channel,
       requestedVersion: input.requestedVersion,
@@ -604,13 +605,20 @@ it.layer(NodeServices.layer)("t3 update with a background service", (it) => {
                   }),
                 })),
               )
-            : unrelatedLsof.run(input),
+            : input.args[0] === "secrets-store"
+              ? unrelatedLsof
+                  .run(input)
+                  .pipe(
+                    Effect.map((result) => ({ ...result, code: ChildProcessSpawner.ExitCode(1) })),
+                  )
+              : unrelatedLsof.run(input),
       });
 
       const output = yield* runUpdate({
         baseDir,
         logsDir: baseDir,
         databasePath: path.join(baseDir, "statev2.sqlite"),
+        stateDir: baseDir,
         serverRuntimeStatePath: path.join(baseDir, "server-runtime.json"),
         channel: undefined,
         requestedVersion: version,
@@ -686,7 +694,8 @@ it.layer(NodeServices.layer)("t3 update checks the database before switching", (
     },
     {
       // Newer builds keep accepting the current launcher protocol, which may drop 3.
-      name: "checks a newer target with the current launcher protocol",
+      name: "checks a capable newer target with the current launcher protocol and explicit state directory",
+      capable: true,
       targetVersion: "99.0.0",
       launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
       preflight: preflightOutput(
@@ -698,12 +707,13 @@ it.layer(NodeServices.layer)("t3 update checks the database before switching", (
       ),
       failure: undefined,
     },
-  ])("$name", ({ targetVersion, launcherProtocol, preflight, failure }) =>
+  ])("$name", ({ targetVersion, launcherProtocol, preflight, failure, capable }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
-      const databasePath = path.join(baseDir, "userdata", "statev2.sqlite");
+      const stateDir = path.join(baseDir, "userdata");
+      const databasePath = path.join(stateDir, "statev2.sqlite");
       const runtime = pinnedRuntimePaths(path, baseDir, targetVersion, "linux");
       yield* fs.makeDirectory(runtime.versionDir, { recursive: true });
       yield* fs.writeFileString(runtime.entryPath, "");
@@ -720,8 +730,23 @@ it.layer(NodeServices.layer)("t3 update checks the database before switching", (
       const preflightArgs: Array<ReadonlyArray<string>> = [];
       const runner = ProcessRunner.ProcessRunner.of({
         run: (input) => {
+          if (input.args.includes("--secret-store-capabilities")) {
+            return fs.realPath(input.command).pipe(
+              Effect.orDie,
+              Effect.map((executablePath) =>
+                preflightOutput(JSON.stringify({ secretStoreGuard: 1, executablePath })),
+              ),
+            );
+          }
+          if (input.args[0] === "secrets-store") {
+            return Effect.succeed(
+              capable ? preflightOutput('{"secretStoreReadVersions":[1]}') : preflightOutput("", 1),
+            );
+          }
           if (input.args?.includes("__service-preflight") === true) {
             preflightArgs.push(input.args);
+            if (!capable && input.args.includes("--state-dir"))
+              return Effect.succeed(preflightOutput("", 2));
             return Effect.succeed(preflight);
           }
           // A target's --version always answers, whatever its database support.
@@ -735,6 +760,7 @@ it.layer(NodeServices.layer)("t3 update checks the database before switching", (
         baseDir,
         logsDir: baseDir,
         databasePath,
+        stateDir,
         serverRuntimeStatePath: path.join(baseDir, "server-runtime.json"),
         channel: undefined,
         requestedVersion: targetVersion,
@@ -766,6 +792,7 @@ it.layer(NodeServices.layer)("t3 update checks the database before switching", (
           databasePath,
           "--launcher-protocol",
           String(launcherProtocol),
+          ...(capable ? ["--state-dir", stateDir] : []),
         ],
       ]);
     }).pipe(

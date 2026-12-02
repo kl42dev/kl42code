@@ -1105,6 +1105,12 @@ const layerMakeServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const fs = yield* FileSystem.FileSystem;
+    const trialUpdateId = yield* ServiceLauncherClient.resolveTrialUpdateId(config.baseDir);
+    yield* SecretStoreAdmission.checkServiceUpdateAdmission(
+      config.baseDir,
+      config.stateDir,
+      trialUpdateId,
+    ).pipe(Effect.mapError(SecretStoreAdmission.toServerMaintenanceError));
     yield* ServerConfig.ensureMinimalStateDirectory(config.stateDir).pipe(
       Effect.mapError(
         (cause) =>
@@ -1124,6 +1130,7 @@ const layerMakeServer = Layer.unwrap(
       mode: "shared",
       busyTimeoutMs: 0,
       createIfMissing: true,
+      trialUpdateId,
     }).pipe(Effect.mapError(SecretStoreAdmission.toServerMaintenanceError));
     yield* ServerConfig.ensureServerDirectories(config);
     yield* fs.makeDirectory(config.cwd, { recursive: true });

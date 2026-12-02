@@ -26,6 +26,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { isExactServiceVersion, parseServiceState, SERVICE_STATE_FILE } from "./serviceProtocol.ts";
+import { serviceLauncherPaths } from "./wsServiceLauncher.ts";
 import { downloadWsReleaseAsset, usesWsReleaseSource } from "./wsReleaseSource.ts";
 
 const PINNED_RUNTIME_DIR = "runtime";
@@ -899,6 +900,12 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
   // Without a process list, a runtime in use would look unused.
   if (Option.isNone(executables)) return pruned;
   const platform = yield* HostProcess.Platform;
+  if (platform === "darwin") {
+    const version = (yield* fs
+      .readFileString(serviceLauncherPaths(path, input.baseDir).versionPath)
+      .pipe(Effect.orElseSucceed(() => ""))).trim();
+    if (isExactServiceVersion(version)) keep.add(version);
+  }
   // Windows paths are case-insensitive, and shims and process lists need not agree on case.
   const foldCase = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
   const references = [

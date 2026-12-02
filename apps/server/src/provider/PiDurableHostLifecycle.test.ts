@@ -50,7 +50,7 @@ import { parseNativeBindingId } from "../../../../packages/provider-pi-durable/s
 import { openFixtureSession } from "../../../../packages/provider-pi-durable/src/testkit/adapterFixture.ts";
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
-import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
+import { ServiceLauncherStartupContext } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
@@ -140,8 +140,6 @@ function hostFixture(executable: string, entry = fixtureEntry, args: string[] = 
     },
   };
 }
-
-const managedEnvironment = { [SERVICE_LAUNCHER_CONTEXT_ENV]: "fixture" };
 
 const runtimeConfig = (
   { cwd, baseDir }: ProviderHost.ProviderHostPaths,
@@ -509,7 +507,8 @@ live("requires a shared independent scope to launch a managed Linux host", () =>
         paths,
       } as ProviderHost.ProviderHost["Service"]),
       Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(HostProcess.Environment, managedEnvironment),
+      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(ServiceLauncherStartupContext, "fixture"),
       Effect.provideService(AgentScope, {
         ...AgentScope.defaultValue(),
         wrap: ({ shared, command, args }) =>
@@ -762,7 +761,8 @@ live("attaches to a running Linux host without preparing a scope", () =>
         paths,
       } as ProviderHost.ProviderHost["Service"]),
       Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(HostProcess.Environment, managedEnvironment),
+      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(ServiceLauncherStartupContext, "fixture"),
       Effect.provideService(AgentScope, {
         ...AgentScope.defaultValue(),
         wrap: ({ command, args }) =>

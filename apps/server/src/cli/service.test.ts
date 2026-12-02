@@ -66,6 +66,31 @@ function makeTestService(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands", (it) => {
+  it.effect(
+    "abandon-update requires an explicit home and handles a home without a pending update",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-abandon-cli-", {
+          createStateDir: true,
+        });
+        const run = Command.runWith(serviceCommand, { version: packageJson.version });
+        const missing = yield* run(["abandon-update"]).pipe(
+          Effect.provide(fixture.hostLayer),
+          Effect.flip,
+        );
+        expect(missing.message).toContain("--base-dir");
+        yield* run(["abandon-update", "--base-dir", fixture.baseDir]).pipe(
+          Effect.provide(fixture.hostLayer),
+        );
+        const noPending = yield* run([
+          "abandon-update",
+          "--base-dir",
+          fixture.baseDir,
+          "--accept-unproved-snapshot",
+        ]).pipe(Effect.provide(fixture.hostLayer), Effect.flip);
+        expect(noPending.message).toContain("no pending service update");
+      }),
+  );
   it.effect.each(
     (["install", "update"] as const).flatMap((command) => [
       {
@@ -254,6 +279,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
       hint: "service restart",
       args: [],
     },
+    {
+      label: "a parked launcher",
+      status: { ...status, current: false, maintenanceReason: "database-image-changed" },
+      hint: "service restart",
+      args: [],
+    },
+    {
+      label: "a parked standalone launcher without a service manager",
+      status: {
+        ...status,
+        supported: false,
+        installed: false,
+        current: false,
+        maintenanceReason: "database-image-changed",
+      },
+      hint: "__service-launcher",
+      args: [],
+    },
   ])("status of $label names its next step with --base-dir", (input) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -279,7 +322,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
           ),
         ),
       );
-      expect(lines.join("\n")).toContain(`\`${next.command}\``);
+      const output = lines.join("\n");
+      expect(output).toContain(`\`${next.command}\``);
+      if ("maintenanceReason" in input.status) {
+        expect(output).toContain("Status: parked for maintenance (database-image-changed)");
+        expect(output).not.toContain("needs an update or repair");
+      }
     }),
   );
 

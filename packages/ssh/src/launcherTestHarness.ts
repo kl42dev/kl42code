@@ -77,6 +77,8 @@ export function runLauncher(
     readonly initialPort?: number;
     // A boot service between two servers holds the home with no runtime record yet.
     readonly serviceServing?: boolean;
+    readonly parkMarker?: boolean;
+    readonly launcherRunning?: boolean;
     readonly allowFailure?: boolean;
     // The desktop publishes runtime and removes the marker right after the first runtime read.
     readonly publishAfterFirstRuntimeRead?: boolean;
@@ -89,6 +91,12 @@ export function runLauncher(
     const runtime = NodePath.join(home, ".t3/runtime");
     NodeFS.mkdirSync(bin);
     NodeFS.mkdirSync(runtime, { recursive: true });
+    if (options.parkMarker) {
+      NodeFS.writeFileSync(
+        NodePath.join(runtime, ".service-maintenance-parked"),
+        "snapshot-unproved\n",
+      );
+    }
     const markerPath = NodePath.join(runtime, "desktop-update-in-progress");
     if (options.marker)
       NodeFS.writeFileSync(
@@ -213,6 +221,9 @@ esac
     }
     using _serving = options.serviceServing
       ? holdLock(NodePath.join(runtime, "service-serving.lock"))
+      : undefined;
+    using _launcher = options.launcherRunning
+      ? holdLock(NodePath.join(runtime, "service-launcher.lock"))
       : undefined;
     const result = NodeChildProcess.spawnSync("/bin/sh", ["-s", "--", "test-target"], {
       input: `kill() {

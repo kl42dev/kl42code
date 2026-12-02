@@ -418,6 +418,22 @@ it.effect(
           ),
       });
 
+      const updateRecord = path.join(fixture.stateDir, ".service-update-pending");
+      yield* fs.writeFileString(
+        updateRecord,
+        JSON.stringify({
+          updateId: "pending-update",
+          launcherBaseDir: fixture.baseDir,
+        }),
+      );
+      const fix = runDoctor(
+        { baseDir: fixture.baseDir, stateDir: fixture.stateDir, dbPath, serverRuntimeStatePath },
+        { fix: true, dryRun: false, explicitBaseDir: true },
+      ).pipe(Effect.provide(Layer.mergeAll(maintenanceLayer, bootLayer)));
+      assert.propertyVal(yield* fix.pipe(Effect.flip), "reason", "service_update_pending");
+      assert.deepEqual(events, []);
+      yield* fs.remove(updateRecord);
+
       // 1. Prompt cancellation closes shared inspection before prompting and never stops service.
       yield* runDoctor(
         { baseDir: fixture.baseDir, stateDir: fixture.stateDir, dbPath, serverRuntimeStatePath },

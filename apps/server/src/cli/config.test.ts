@@ -29,7 +29,10 @@ import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import packageJson from "../../package.json" with { type: "json" };
-import { ServiceLauncherHostProcess } from "../cloud/serviceLauncherClient.ts";
+import {
+  ServiceLauncherHostProcess,
+  ServiceLauncherStartupContext,
+} from "../cloud/serviceLauncherClient.ts";
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
@@ -1026,12 +1029,14 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
               NetService.layer,
             ),
           ),
-          Effect.provideService(HostProcess.Environment, {
-            [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify({
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(
+            ServiceLauncherStartupContext,
+            JSON.stringify({
               protocol: SERVICE_LAUNCHER_PROTOCOL,
               childVersion: packageJson.version,
             }),
-          }),
+          ),
           Effect.provideService(ServiceLauncherHostProcess, {
             connected: input.connected,
             send: () => false,

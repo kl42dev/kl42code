@@ -746,6 +746,33 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           ]).pipe(Effect.provide(fencedFixture.hostLayer), Effect.flip);
           assert.isTrue(Predicate.isTagged(fencedErr, "SecretStoreAdmissionError"));
           assert.isFalse(yield* fs.exists(NodePath.join(fencedFixture.stateDir, "statev2.sqlite")));
+          yield* fs.remove(
+            NodePath.join(fencedFixture.stateDir, "environment-restore-journal.json"),
+          );
+          const updateRecord = NodePath.join(fencedFixture.stateDir, ".service-update-pending");
+          yield* fs.writeFileString(
+            updateRecord,
+            JSON.stringify({
+              updateId: "pending-update",
+              launcherBaseDir: fencedFixture.baseDir,
+            }),
+          );
+          const addProject = runCli([
+            "project",
+            "add",
+            fencedWorkspace,
+            "--base-dir",
+            fencedFixture.baseDir,
+          ]).pipe(Effect.provide(fencedFixture.hostLayer));
+          assert.propertyVal(
+            yield* addProject.pipe(Effect.flip),
+            "reason",
+            "service_update_pending",
+          );
+          assert.isFalse(yield* fs.exists(NodePath.join(fencedFixture.stateDir, "statev2.sqlite")));
+          yield* fs.remove(updateRecord);
+          yield* addProject;
+          assert.equal((yield* readProjects(fencedFixture.baseDir)).projects.length, 1);
         }),
     );
 
