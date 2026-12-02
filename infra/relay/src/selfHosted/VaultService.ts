@@ -333,11 +333,21 @@ export const makeVaultService = Effect.fn("wsConnect.vaultService.make")(functio
     Effect.succeed(vaultAvailabilityUnderLock(authority, state, ring)),
   ).pipe(Effect.provideService(RelayDb.RelayDb, db));
 
+  const requireServed = (state: Parameters<typeof vaultAvailabilityUnderLock>[1]) => {
+    const code = vaultAvailabilityUnderLock(authority, state, ring);
+    if (code === undefined) return Effect.void;
+    return Effect.fail(
+      new VaultServiceError({
+        code,
+        ...(code === "not_found" ? { absent: true } : {}),
+      }),
+    );
+  };
+
   const transact = Effect.fn("wsConnect.vaultService.execute")(
     function* <E>(
       token: Redacted.Redacted<string>,
       prepared: Result.Result<Effect.Success<ReturnType<typeof prepareCommand>>, E>,
-      precheckError?: LocalAuth.Failure,
     ) {
       return yield* auth
         .withAccountSession(
@@ -415,17 +425,7 @@ export const makeVaultService = Effect.fn("wsConnect.vaultService.make")(functio
                 }
               }
             }),
-          (state) =>
-            Effect.gen(function* () {
-              const unavailable = vaultAvailabilityUnderLock(authority, state, ring);
-              if (unavailable !== undefined) {
-                return yield* new VaultServiceError({
-                  code: unavailable,
-                  ...(unavailable === "not_found" ? { absent: true } : {}),
-                });
-              }
-              if (precheckError !== undefined) return yield* precheckError;
-            }),
+          requireServed,
         )
         .pipe(
           Effect.catchIf(isVaultItemsError, () =>
@@ -445,10 +445,15 @@ export const makeVaultService = Effect.fn("wsConnect.vaultService.make")(functio
   const executeRequest = Effect.fn("wsConnect.vaultService.executeRequest")(function* <E, R>(
     token: Redacted.Redacted<string>,
     input: Effect.Effect<VaultCommand, E, R>,
-    precheckError?: LocalAuth.Failure,
+    { mutation }: { readonly mutation: boolean },
   ) {
+    if (mutation) {
+      yield* VaultState.withLockedState("share", (state) =>
+        requireServed(state).pipe(Effect.andThen(auth.session(token))),
+      ).pipe(Effect.provideService(RelayDb.RelayDb, db));
+    }
     const prepared = yield* input.pipe(Effect.flatMap(prepareCommand), Effect.result);
-    return yield* transact(token, prepared, precheckError);
+    return yield* transact(token, prepared);
   });
 
   return { checkAvailability, execute, executeRequest };

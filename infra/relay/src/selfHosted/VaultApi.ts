@@ -365,7 +365,6 @@ function matchVaultRoute(target: string | undefined, method: string) {
 const makeVaultHandler = Effect.fn("wsConnect.vaultApi.routes")(function* (
   options: VaultApiOptions,
 ) {
-  const auth = yield* LocalAuth.LocalAuth;
   const service = yield* makeVaultService(options);
   const withoutAction = (response: HttpServerResponse.HttpServerResponse) =>
     service.checkAvailability.pipe(
@@ -393,10 +392,9 @@ const makeVaultHandler = Effect.fn("wsConnect.vaultApi.routes")(function* (
       );
     }
     const token = yield* readBearer.pipe(Effect.orElseSucceed(() => Redacted.make("")));
-    const precheck = method === "GET" ? undefined : yield* Effect.result(auth.session(token));
-    const result = yield* precheck?._tag === "Failure"
-      ? service.executeRequest(token, Effect.fail(precheck.failure), precheck.failure)
-      : service.executeRequest(token, selected.read());
+    const result = yield* service.executeRequest(token, selected.read(), {
+      mutation: method !== "GET",
+    });
     return result === undefined
       ? HttpServerResponse.empty({ status: 204 })
       : HttpServerResponse.jsonUnsafe(result, { status: selected.status });

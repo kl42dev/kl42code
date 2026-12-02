@@ -1575,7 +1575,7 @@ describe("WS Connect Vault loopback HTTP", () => {
 
   it.live("answers absence for a disabled Vault and a fence after the mutation precheck", () =>
     Effect.gen(function* () {
-      const { auth, db, vault, authorization } = yield* makeVaultHttpFixture();
+      const { db, vault, authorization } = yield* makeVaultHttpFixture();
       const disabled = yield* startLoopback({ trustedProxy, vault: { ...vault, authority: {} } });
       const invalid = yield* sendLoopback(disabled, vaultPaths.status, {
         headers: { ...vaultHeader, authorization: "Bearer invalid" },
@@ -1585,32 +1585,95 @@ describe("WS Connect Vault loopback HTTP", () => {
         "",
         "no-store",
       ]);
-      const fencedAuth = LocalAuth.LocalAuth.of({
-        ...auth,
-        session: (token) =>
-          auth
-            .session(token)
-            .pipe(
-              Effect.tap(() =>
-                db.$client`UPDATE ws_vault_state SET lifecycle = 'recovery'`.pipe(Effect.orDie),
-              ),
-            ),
+      const reading = yield* Deferred.make<ReadableStreamController<Uint8Array>>();
+      const request = vaultMutationRequest(authorization, {
+        pull(controller) {
+          Deferred.doneUnsafe(reading, Effect.succeed(controller));
+        },
       });
-      const port = yield* startLoopback({ trustedProxy, vault }).pipe(
-        Effect.provideService(LocalAuth.LocalAuth, fencedAuth),
+      const handle = yield* makeVaultApi(vault, trustedProxy, yield* Semaphore.make(32));
+      const waiting = yield* handle(request).pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+        Effect.forkScoped,
       );
-      const response = yield* sendLoopback(port, vaultPaths.createItem, {
-        method: "POST",
-        headers: { ...bodyHeaders, authorization },
-        body: JSON.stringify(vaultCreate),
-      });
-      expect([response.status, response.body, response.headers["cache-control"]]).toEqual([
-        404,
-        "",
-        "no-store",
-      ]);
-      expect(response.headers.vary).toBeUndefined();
-      expect(response.headers["access-control-allow-origin"]).toBeUndefined();
+      const controller = yield* Effect.raceFirst(
+        Deferred.await(reading),
+        Fiber.join(waiting).pipe(
+          Effect.andThen(Effect.die("Vault refused before reading the body")),
+        ),
+      );
+      yield* VaultState.withLockedState(
+        "update",
+        () => db.$client`UPDATE ws_vault_state SET lifecycle = 'recovery'`,
+      );
+      controller.enqueue(new TextEncoder().encode(JSON.stringify(vaultCreate)));
+      controller.close();
+      const response = HttpServerResponse.toWeb(yield* Fiber.join(waiting));
+      expect([
+        response.status,
+        yield* Effect.promise(() => response.text()),
+        response.headers.get("cache-control"),
+      ]).toEqual([404, "", "no-store"]);
+      expect(response.headers.has("vary")).toBe(false);
+      expect(response.headers.has("access-control-allow-origin")).toBe(false);
+      expect(yield* db.$client`SELECT action FROM ws_vault_audit_events`).toEqual([]);
+    }).pipe(Effect.scoped, withDatabase),
+  );
+
+  it.effect("refuses a Vault mutation before the body is pulled when unavailable", () =>
+    Effect.gen(function* () {
+      const { db, vault, authorization } = yield* makeVaultHttpFixture();
+      const permits = yield* Semaphore.make(32);
+      for (const { label, options, bearer, status, code } of [
+        {
+          label: "disabled",
+          options: { ...vault, authority: {} },
+          bearer: authorization,
+          status: 404,
+        },
+        {
+          label: "stale key witness",
+          options: { ...vault, ring: { ...vault.ring, generation: 0n } },
+          bearer: authorization,
+          status: 503,
+          code: "vault_unavailable",
+        },
+        {
+          label: "invalid session",
+          options: vault,
+          bearer: "Bearer " + "X".repeat(43),
+          status: 401,
+          code: "invalid_session",
+        },
+        { label: "recovery", options: vault, bearer: authorization, status: 404 },
+        { label: "unprovisioned", options: vault, bearer: authorization, status: 404 },
+      ]) {
+        if (label === "recovery") {
+          yield* db.$client`UPDATE ws_vault_state SET lifecycle = 'recovery'`;
+        }
+        if (label === "unprovisioned") {
+          yield* db.$client`
+            UPDATE ws_vault_state
+            SET lifecycle = 'unprovisioned', active_kek_id = NULL, kek_generation = 0
+          `;
+        }
+        let pulls = 0;
+        const request = vaultMutationRequest(bearer, {
+          pull(controller) {
+            pulls++;
+            controller.enqueue(new TextEncoder().encode(JSON.stringify(vaultCreate)));
+            controller.close();
+          },
+        });
+        const handle = yield* makeVaultApi(options, trustedProxy, permits);
+        const reply = yield* handle(request).pipe(
+          Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+        );
+        expect.soft([reply.status, pulls], label).toEqual([status, 0]);
+        const response = HttpServerResponse.toWeb(reply);
+        const answer = yield* Effect.promise(() => response.text());
+        expect(answer, label).toBe(code === undefined ? "" : JSON.stringify({ code }));
+      }
     }).pipe(Effect.scoped, withDatabase),
   );
 
@@ -2281,7 +2344,7 @@ describe("WS Connect Vault loopback HTTP", () => {
 
   it.live("applies Vault policy when request admission reaches its limit", () =>
     Effect.gen(function* () {
-      const { auth, vault, authorization } = yield* makeVaultHttpFixture();
+      const { auth, vault } = yield* makeVaultHttpFixture();
       const entered = yield* Ref.make(0);
       const statements = yield* Ref.make(0);
       const full = yield* Deferred.make<void>();
@@ -2289,13 +2352,13 @@ describe("WS Connect Vault loopback HTTP", () => {
       const heldAuth = LocalAuth.LocalAuth.of({
         ...auth,
         startAuditCleanup: Effect.succeed(false),
-        session: () =>
+        withAccountSession: (token, options, use, beforeSession) =>
           Effect.gen(function* () {
             const count = yield* Ref.updateAndGet(entered, (value) => value + 1);
             if (count > 32) return yield* Effect.die("Vault admitted an extra request");
             if (count === 32) yield* Deferred.succeed(full, undefined);
             yield* Deferred.await(release);
-            return yield* new LocalAuth.LocalAuthError({ code: "invalid_session" });
+            return yield* auth.withAccountSession(token, options, use, beforeSession);
           }),
       });
       const port = yield* startLoopback({ trustedProxy, vault }).pipe(
@@ -2304,10 +2367,8 @@ describe("WS Connect Vault loopback HTTP", () => {
           Ref.update(statements, (count) => count + 1).pipe(Effect.as(statement)),
         ),
       );
-      const request = sendLoopback(port, vaultPaths.createItem, {
-        method: "POST",
-        headers: { ...bodyHeaders, authorization },
-        body: JSON.stringify(vaultCreate),
+      const request = sendLoopback(port, vaultPaths.status, {
+        headers: { ...vaultHeader, authorization: "Bearer invalid" },
       });
       const waiting = yield* Effect.forEach(
         Array.from({ length: 32 }, () => request),
@@ -2466,18 +2527,32 @@ describe("WS Connect Vault loopback HTTP", () => {
 });
 
 function vaultSocketRequest(web: Request, peer: string) {
+  const { pathname, search } = new URL(web.url);
   const request = HttpServerRequest.fromWeb(web);
   Object.defineProperty(request, "source", {
     value: Object.assign(Object.create(NodeHttp.IncomingMessage.prototype), {
       method: web.method,
       headers: web.headers,
       body: web.body,
-      url: web.url,
+      url: pathname + search,
       socket: { remoteAddress: peer },
-      rawHeaders: ["x-forwarded-proto", "https"],
+      rawHeaders: [...web.headers].flat(),
     }),
   });
   return request;
+}
+
+function vaultMutationRequest(authorization: string, source: UnderlyingSource<Uint8Array>) {
+  const init = {
+    method: "POST",
+    headers: { ...bodyHeaders, authorization },
+    body: new ReadableStream(source, { highWaterMark: 0 }),
+    duplex: "half",
+  };
+  return vaultSocketRequest(
+    new Request(`http://127.0.0.1${vaultPaths.createItem}`, init),
+    "127.0.0.1",
+  );
 }
 
 it.effect("times out Vault bodies at two seconds on the test clock", () =>
@@ -2527,7 +2602,10 @@ it.effect("uses no database statements for a refused transport or exhausted perm
       ["127.0.0.2", 503],
       ["127.0.0.1", 429],
     ] as const) {
-      const request = vaultSocketRequest(new Request(`http://127.0.0.1${vaultPaths.status}`), peer);
+      const request = vaultSocketRequest(
+        new Request(`http://127.0.0.1${vaultPaths.status}`, { headers: vaultHeader }),
+        peer,
+      );
       const statements: Array<string> = [];
       const reply = yield* permits
         .withPermits(32)(handle(request))
