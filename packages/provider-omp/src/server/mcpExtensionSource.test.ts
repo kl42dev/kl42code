@@ -9,10 +9,13 @@ import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
 import { OMP_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
 
-async function fileEditHook(runtimeMode: string) {
+async function fileEditHook(runtimeMode: string, pathApi = NodePath) {
   type Hook = (
     event: { toolName: string; input: unknown },
-    context: { cwd?: string; ui: { confirm: (title: string, detail: string) => Promise<boolean> } },
+    context?: {
+      cwd?: unknown;
+      ui: { confirm: (title: string, detail: string) => Promise<boolean> };
+    },
   ) => Promise<unknown>;
   const hooks = new Map<string, Hook>();
   const source = NodeModule.stripTypeScriptTypes(
@@ -24,7 +27,7 @@ async function fileEditHook(runtimeMode: string) {
   await NodeVM.runInNewContext(`${source}\nt3McpExtension(omp)`, {
     process: { env: { T3_OMP_RUNTIME_MODE: runtimeMode } },
     NodeFS,
-    NodePath,
+    NodePath: pathApi,
     omp: { on: (name: string, hook: Hook) => hooks.set(name, hook) },
   });
   return hooks.get("tool_call")!;
@@ -50,6 +53,32 @@ it.each([
   expect(await hook({ toolName, input }, { ui: { confirm } })).toBeUndefined();
   expect(confirm).not.toHaveBeenCalled();
 });
+
+it.each([
+  {
+    name: "non-string cwd",
+    context: { cwd: 42, ui: { confirm: async (): Promise<boolean> => false } },
+  },
+  { name: "undefined context", context: undefined },
+  { name: "undefined context for a Git target", context: undefined, targetPath: ".git/config" },
+  {
+    name: "throwing predicate",
+    context: { cwd: "/workspace", ui: { confirm: async (): Promise<boolean> => false } },
+  },
+])(
+  "keeps an automatic write allowed with $name",
+  async ({ name, context, targetPath = "notes.txt" }) => {
+    const isAbsolute = vi.fn(() => {
+      throw new Error("Path lookup failed");
+    });
+    const hook = await fileEditHook(
+      "auto-accept-edits",
+      name === "throwing predicate" ? { ...NodePath, isAbsolute } : NodePath,
+    );
+    expect(await hook({ toolName: "write", input: { path: targetPath } }, context)).toBeUndefined();
+    if (name === "throwing predicate") expect(isAbsolute).toHaveBeenCalledOnce();
+  },
+);
 
 it("asks on presented Git metadata in Auto-accept edits", async () => {
   const workspace = await NodeFSP.mkdtemp(NodePath.join(process.cwd(), ".t3-omp-metadata-"));

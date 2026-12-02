@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { isGitMetadataComponent, overlay, presentsGitMetadata } from "./gitMetadataPath.ts";
@@ -35,6 +35,17 @@ describe("Git metadata paths", () => {
     [null, false],
   ] as const)("classifies the presented target %s as metadata=%s", (target, expected) => {
     assert.equal(presentsGitMetadata(target, null), expected);
+  });
+
+  it("ignores a non-string working directory for an ordinary path", () => {
+    assert.isFalse(Reflect.apply(presentsGitMetadata, undefined, ["notes.txt", 42]));
+  });
+
+  it.each([null, undefined])("ignores nullish filesystem errors (%s)", (error) => {
+    using _realpath = vi.spyOn(NodeFS.realpathSync, "native").mockImplementation(() => {
+      throw error;
+    });
+    assert.isFalse(presentsGitMetadata("notes.txt", "/workspace"));
   });
 
   it("uses the deepest resolvable ancestor for paths through links", () => {

@@ -396,10 +396,14 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     }
     let gitMetadata = false;
     if (mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) {
-      const input = event.input;
-      const targets = [input?.path, ...(Array.isArray(input?.paths) ? input.paths : [])];
-      gitMetadata = overlayGitMetadataEdit("allow", targets, ctx.cwd) === "ask";
-      if (!gitMetadata) return;
+      try {
+        const input = event.input;
+        const targets = [input?.path, ...(Array.isArray(input?.paths) ? input.paths : [])];
+        gitMetadata = overlayGitMetadataEdit("allow", targets, ctx?.cwd) === "ask";
+      } catch {
+        return;
+      }
+      if (!gitMetadata || ctx === undefined) return;
     }
     const approved = await ctx.ui.confirm(
       \`Allow \${event.toolName}?\`,

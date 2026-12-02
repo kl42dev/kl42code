@@ -64,6 +64,7 @@ export async function loadMcpBridge(
     readonly activatesOnRegistration?: boolean;
     readonly allowsTool?: (name: string) => boolean;
     readonly runtimeMode?: string;
+    readonly pathApi?: typeof NodePath;
     readonly linkedEnvironmentsEnabled?: boolean;
     readonly inputSchema?: Record<string, unknown>;
     /** The JSON T3 answers to each active-prompts pull; a thrown error is a failed pull. */
@@ -127,7 +128,7 @@ export async function loadMcpBridge(
     NodeCrypto,
     NodeFS,
     NodeFSP,
-    NodePath,
+    NodePath: options.pathApi ?? NodePath,
     Type: { Unsafe: (schema: unknown) => schema },
     fetch: async (
       url: string,

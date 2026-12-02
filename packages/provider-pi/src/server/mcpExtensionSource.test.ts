@@ -474,12 +474,12 @@ describe("Pi MCP tool schemas", () => {
 });
 
 describe("Pi tool discovery permissions", () => {
-  const fileEditHook = async (runtimeMode: string) => {
-    const bridge = await loadMcpBridge({ runtimeMode });
+  const fileEditHook = async (runtimeMode: string, pathApi = NodePath) => {
+    const bridge = await loadMcpBridge({ runtimeMode, pathApi });
     return bridge.handlers.get("tool_call") as unknown as (
       event: { toolName: string; input: unknown },
-      context: {
-        cwd?: string;
+      context?: {
+        cwd?: unknown;
         ui: { confirm: (title: string, detail: string) => Promise<boolean> };
       },
     ) => Promise<unknown>;
@@ -504,6 +504,32 @@ describe("Pi tool discovery permissions", () => {
       const confirm = vi.fn(async () => false);
       assert.isUndefined(await hook({ toolName, input }, { ui: { confirm } }));
       assert.equal(confirm.mock.calls.length, 0);
+    },
+  );
+
+  it.each([
+    {
+      name: "non-string cwd",
+      context: { cwd: 42, ui: { confirm: async (): Promise<boolean> => false } },
+    },
+    { name: "undefined context", context: undefined },
+    { name: "undefined context for a Git target", context: undefined, targetPath: ".git/config" },
+    {
+      name: "throwing predicate",
+      context: { cwd: "/workspace", ui: { confirm: async (): Promise<boolean> => false } },
+    },
+  ])(
+    "keeps an automatic write allowed with $name",
+    async ({ name, context, targetPath = "notes.txt" }) => {
+      const isAbsolute = vi.fn(() => {
+        throw new Error("Path lookup failed");
+      });
+      const hook = await fileEditHook(
+        "auto-accept-edits",
+        name === "throwing predicate" ? { ...NodePath, isAbsolute } : NodePath,
+      );
+      assert.isUndefined(await hook({ toolName: "write", input: { path: targetPath } }, context));
+      if (name === "throwing predicate") assert.equal(isAbsolute.mock.calls.length, 1);
     },
   );
 

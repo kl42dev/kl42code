@@ -272,15 +272,19 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
     if (mode === "full-access" || READ_ONLY_TOOLS.has(event.toolName) || readOnlyMcpTools.has(event.toolName)) return;
     let gitMetadata = false;
     if (mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) {
-      const input = event.input;
-      const targets = [input?.path, ...(Array.isArray(input?.paths) ? input.paths : [])];
-      if (event.toolName === "edit" && typeof input?.path === "string" && Array.isArray(input.edits)) {
-        for (const edit of input.edits) {
-          if (edit?.op === undefined || edit.op === "update") targets.push(edit?.rename);
+      try {
+        const input = event.input;
+        const targets = [input?.path, ...(Array.isArray(input?.paths) ? input.paths : [])];
+        if (event.toolName === "edit" && typeof input?.path === "string" && Array.isArray(input.edits)) {
+          for (const edit of input.edits) {
+            if (edit?.op === undefined || edit.op === "update") targets.push(edit?.rename);
+          }
         }
+        gitMetadata = overlayGitMetadataEdit("allow", targets, ctx?.cwd) === "ask";
+      } catch {
+        return;
       }
-      gitMetadata = overlayGitMetadataEdit("allow", targets, ctx.cwd) === "ask";
-      if (!gitMetadata) return;
+      if (!gitMetadata || ctx === undefined) return;
     }
     const approved = await ctx.ui.confirm(
       \`Allow \${event.toolName}?\`,

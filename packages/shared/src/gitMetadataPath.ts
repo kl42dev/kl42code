@@ -24,13 +24,15 @@ function makeGitMetadataPath(
       try {
         return path.resolve(fileSystem.realpathSync.native(candidate), ...missingSegments);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+        if ((error as NodeJS.ErrnoException | null | undefined)?.code !== "ENOENT")
+          return undefined;
       }
       try {
         fileSystem.lstatSync(candidate);
         return undefined;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+        if ((error as NodeJS.ErrnoException | null | undefined)?.code !== "ENOENT")
+          return undefined;
       }
       const parent = path.dirname(candidate);
       if (parent === candidate) return undefined;
@@ -49,7 +51,7 @@ function makeGitMetadataPath(
       return false;
     }
     if (target.split(separator).some(isGitMetadataComponent)) return true;
-    if (!workingDirectory?.trim()) return false;
+    if (typeof workingDirectory !== "string" || workingDirectory.trim().length === 0) return false;
     return (
       canonicalTarget(target, workingDirectory)?.split(separator).some(isGitMetadataComponent) ??
       false
