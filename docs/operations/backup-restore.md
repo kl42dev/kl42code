@@ -90,6 +90,8 @@ major version. For restore, `psql` and `pg_restore` must match the target server
 major version. The script refuses a mismatch and reports both versions. New
 manifests record the source server and dump tool majors. Use the archive's source
 major for recovery, then handle any major upgrade separately.
+Restore requires both clients at 13.22, 14.19, 15.14, 16.10, 17.6 or 18.0 or newer
+within their matching major version.
 
 Choose one encryption method.
 
@@ -129,7 +131,8 @@ owned by the running user with mode `0700`. A nonsymlink root-owned local parent
 with sticky mode `1777` also works. Record the temporary parent used for the job.
 The script cleans up after completion or a normal stop. After an abrupt crash,
 verify the leftover directory's owner and that its operation has stopped before
-removing plaintext staging. The published archive has mode `0600`.
+removing plaintext staging. After an abrupt stop, also check the backup output
+and signing-key directories for leftover staging. The published archive has mode `0600`.
 
 Keep a nonsecret index linking each database archive to its separately verified
 Vault escrow archive and generation. Preserve the escrow for every retained snapshot
@@ -152,6 +155,10 @@ choose the recovery server's major version.
 ```
 
 ### Restore into quarantine
+
+Before restoring a recipient-encrypted archive, compare the archive's checksum
+with the checksum saved in the backup custody record during the backup run because
+recipient encryption provides confidentiality alone.
 
 1. Verify the trusted archive offline. Choose a fresh database name and an
    empty PostgreSQL database owned by a non-superuser maintenance login. From an
@@ -195,12 +202,15 @@ choose the recovery server's major version.
    the escrow helper's `restore --target-file` to stage the verified ring in a
    separate owned `0700` quarantine directory. Leave the database and keys
    offline for account, Team and Vault reconciliation before any cutover.
+   The escrow helper authenticates only the active key's canary, and full key
+   and item reconciliation occurs when leaving recovery.
 
 If import or verification fails, keep the target isolated and retry into a fresh
 empty quarantine after correcting the cause. If the operation stops after the
 fence commits, confirm the restored incarnation and use only the signer from
 that verified archive, or retry with a fresh quarantine. If the archive's
 migration ledger is newer than the helper, use compatible relay code.
+Drop an abandoned quarantine database after inspecting it.
 
 ### Recover a forgotten administrator password
 
