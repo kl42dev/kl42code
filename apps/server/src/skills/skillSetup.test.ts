@@ -389,15 +389,19 @@ describe("skillSetup", () => {
           { opId: pendingBetween!.opId, status: "repair-required" },
         ]);
 
-        // 4. Failure AT final finish: unmarked .agents/skills -> startup classifies repair-required.
+        // 4. Persistent SQLite outage AT final finish: unmarked .agents/skills -> storage-error naming opId, startup classifies repair-required (R-71).
+        let finishOutageStarted = false;
         const finishCrashFixture = yield* makeSetupHarness({
           initGit: true,
           wrapJournal: (base) => ({
             ...base,
-            finish: (opId, status, details) =>
-              status === "applied"
-                ? Effect.fail(makeSqlFailure("crash at final finish"))
-                : base.finish(opId, status, details),
+            finish: (opId, status, details) => {
+              if (status === "applied" || finishOutageStarted) {
+                finishOutageStarted = true;
+                return Effect.fail(makeSqlFailure("crash at final finish"));
+              }
+              return base.finish(opId, status, details);
+            },
           }),
         });
         const finishCrashPreview = yield* finishCrashFixture.setup.previewSetup({
@@ -428,6 +432,7 @@ describe("skillSetup", () => {
           finishCrashRequestId,
         );
         assert.strictEqual(pendingFinish?.status, "pending");
+        assert.strictEqual(finishCrashError.opId, pendingFinish?.opId);
         assert.strictEqual(pendingFinish?.steps[0]?.state, "done");
         assert.strictEqual(pendingFinish?.steps[1]?.state, "pending");
 

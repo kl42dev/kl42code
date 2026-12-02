@@ -199,3 +199,115 @@ it.effect.each(["depth", "count", "entries", "single-file-bytes", "total-bytes"]
       }
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "fails observation without re-hashing when an earlier file is saved in place during the walk (P2-9 / R-74)",
+  () =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      if (platform !== "darwin" && platform !== "linux") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const skill = path.join(root, "skill");
+      yield* fs.makeDirectory(skill);
+      const fileA = path.join(skill, "a.txt");
+      const fileB = path.join(skill, "b.txt");
+      yield* fs.writeFileString(fileA, "alpha-v1");
+      yield* fs.writeFileString(fileB, "beta-v1");
+
+      using library = openSkillTreeNative(platform, architecture);
+      const realNative = library.native;
+      let readCalls = 0;
+      const countingNative: typeof realNative = {
+        ...realNative,
+        read: (fd, buffer) => {
+          readCalls += 1;
+          return realNative.read(fd, buffer);
+        },
+      };
+      const parent = realNative.openRoot(root);
+      try {
+        const device = realNative.stat(parent).dev;
+        const statA = NodeFS.statSync(fileA, { bigint: true });
+        const statB = NodeFS.statSync(fileB, { bigint: true });
+
+        // First verify a clean observation reads each file once and does no second read pass.
+        readCalls = 0;
+        const clean = observeSkillTree(countingNative, parent, "skill", device);
+        expect(clean.entries.filter((entry) => entry.kind === "file")).toHaveLength(2);
+        const cleanReads = readCalls;
+
+        // Track which file is read first so the test does not depend on directory entry order.
+        let firstReadIno: bigint | null = null;
+        let mutatedEarlier = false;
+        const mutateFirstInPlace = () => {
+          const targetPath = firstReadIno === statA.ino ? fileA : fileB;
+          const fd = NodeFS.openSync(
+            targetPath,
+            NodeFS.constants.O_WRONLY | NodeFS.constants.O_TRUNC,
+          );
+          try {
+            NodeFS.writeSync(fd, "edited-in-place-longer");
+          } finally {
+            NodeFS.closeSync(fd);
+          }
+          mutatedEarlier = true;
+        };
+
+        readCalls = 0;
+        expect(() =>
+          observeSkillTree(countingNative, parent, "skill", device, (fd) => {
+            const current = realNative.stat(fd);
+            if (current.kind !== "file") return;
+            if (firstReadIno === null) {
+              firstReadIno = current.ino;
+              return;
+            }
+            if (!mutatedEarlier && (current.ino === statA.ino || current.ino === statB.ino)) {
+              mutateFirstInPlace();
+            }
+          }),
+        ).toThrow(expect.objectContaining({ reason: "changed" }));
+        expect(mutatedEarlier).toBe(true);
+        // Post-read metadata re-check performs zero additional file reads (no second hash).
+        expect(readCalls).toBe(cleanReads);
+
+        // Also catch same-length in-place mutation whose mtime/ctime shifts on an earlier file.
+        yield* fs.writeFileString(fileA, "same-len");
+        yield* fs.writeFileString(fileB, "same-len");
+        const statA2 = NodeFS.statSync(fileA, { bigint: true });
+        const statB2 = NodeFS.statSync(fileB, { bigint: true });
+        firstReadIno = null;
+        mutatedEarlier = false;
+        expect(() =>
+          observeSkillTree(countingNative, parent, "skill", device, (fd) => {
+            const current = realNative.stat(fd);
+            if (current.kind !== "file") return;
+            if (firstReadIno === null) {
+              firstReadIno = current.ino;
+              return;
+            }
+            if (!mutatedEarlier && (current.ino === statA2.ino || current.ino === statB2.ino)) {
+              const targetPath = firstReadIno === statA2.ino ? fileA : fileB;
+              const writeFd = NodeFS.openSync(
+                targetPath,
+                NodeFS.constants.O_WRONLY | NodeFS.constants.O_TRUNC,
+              );
+              try {
+                NodeFS.writeSync(writeFd, "SAME-LEN");
+              } finally {
+                NodeFS.closeSync(writeFd);
+              }
+              NodeFS.utimesSync(targetPath, 1_700_000_000, 1_700_000_000);
+              mutatedEarlier = true;
+            }
+          }),
+        ).toThrow(expect.objectContaining({ reason: "changed" }));
+        expect(mutatedEarlier).toBe(true);
+      } finally {
+        realNative.close(parent);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

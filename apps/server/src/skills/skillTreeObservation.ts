@@ -56,6 +56,17 @@ export function holdDescriptor(native: SkillTreeNative, fd: number, scope: Dispo
   return fd;
 }
 
+type ObservedNode =
+  | {
+      readonly kind: "directory";
+      readonly stat: SkillTreeStat;
+      readonly children: ReadonlyMap<string, ObservedNode>;
+    }
+  | {
+      readonly kind: "file";
+      readonly stat: SkillTreeStat;
+    };
+
 export function observeSkillTree(
   native: SkillTreeNative,
   parent: number,
@@ -68,7 +79,7 @@ export function observeSkillTree(
   let files = 0;
   let total = 0;
 
-  function walk(dir: number, name: string, path: string, depth: number) {
+  function walk(dir: number, name: string, path: string, depth: number): ObservedNode {
     const observed = native.statAt(dir, name);
     if (observed === null || (depth === 0 && expectedRoot && !sameIdentity(observed, expectedRoot)))
       throw new SkillTreeObservationError({ reason: "changed" });
@@ -90,15 +101,16 @@ export function observeSkillTree(
     if (!sameStat(observed, native.stat(fd))) {
       throw new SkillTreeObservationError({ reason: "changed" });
     }
+    let node: ObservedNode;
     if (observed.kind === "directory") {
       if (depth > limits.maxDepth) throw new SkillTreeObservationError({ reason: "limit" });
       entries.push({ ...observed, path, kind: "directory", sha256: null });
-      const seen = new Set<string>();
+      const children = new Map<string, ObservedNode>();
       for (const child of native.names(fd)) {
-        if (seen.has(child)) throw new SkillTreeObservationError({ reason: "changed" });
-        seen.add(child);
-        walk(fd, child, path === "" ? child : `${path}/${child}`, depth + 1);
+        if (children.has(child)) throw new SkillTreeObservationError({ reason: "changed" });
+        children.set(child, walk(fd, child, path === "" ? child : `${path}/${child}`, depth + 1));
       }
+      node = { kind: "directory", stat: observed, children };
     } else {
       if (path === "" || observed.nlink !== 1) {
         throw new SkillTreeObservationError({ reason: "unsupported-entry" });
@@ -128,14 +140,52 @@ export function observeSkillTree(
         kind: "file",
         sha256: sha256Digest(bytes.subarray(0, size)),
       });
+      node = { kind: "file", stat: observed };
     }
     afterRead?.(fd);
     if (!sameStat(observed, native.stat(fd)) || !sameStat(observed, native.statAt(dir, name))) {
       throw new SkillTreeObservationError({ reason: "changed" });
     }
+    return node;
   }
 
-  walk(parent, leaf, "", 0);
+  // R-74: re-verify metadata of every observed entry after the read pass so an in-place save to
+  // an earlier entry during the walk fails closed without hashing the tree twice.
+  function recheck(dir: number, name: string, node: ObservedNode): void {
+    const current = native.statAt(dir, name);
+    if (!sameStat(node.stat, current)) {
+      throw new SkillTreeObservationError({ reason: "changed" });
+    }
+    if (node.kind === "file") {
+      return;
+    }
+    using scope = new DisposableStack();
+    const fd = holdDescriptor(native, native.openDirectory(dir, name), scope);
+    if (!sameStat(node.stat, native.stat(fd))) {
+      throw new SkillTreeObservationError({ reason: "changed" });
+    }
+    const seen = new Set<string>();
+    for (const childName of native.names(fd)) {
+      if (seen.has(childName)) {
+        throw new SkillTreeObservationError({ reason: "changed" });
+      }
+      seen.add(childName);
+      const childNode = node.children.get(childName);
+      if (childNode === undefined) {
+        throw new SkillTreeObservationError({ reason: "changed" });
+      }
+      recheck(fd, childName, childNode);
+    }
+    if (seen.size !== node.children.size) {
+      throw new SkillTreeObservationError({ reason: "changed" });
+    }
+    if (!sameStat(node.stat, native.stat(fd)) || !sameStat(node.stat, native.statAt(dir, name))) {
+      throw new SkillTreeObservationError({ reason: "changed" });
+    }
+  }
+
+  const root = walk(parent, leaf, "", 0);
+  recheck(parent, leaf, root);
   entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const { dev, ino } = entries[0]!;
   return {
