@@ -697,3 +697,141 @@ it.effect(
       }),
     ).pipe(Effect.provide(DesktopState.layer)),
 );
+
+it.effect(
+  "closes maintenance recovery and reveals a hidden main window after a successful Retry while preserving the hidden-main rule for generic recovery",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const maintenanceRendered = yield* Deferred.make<void>();
+        const genericRendered = yield* Deferred.make<void>();
+        const retried = yield* Deferred.make<void>();
+        const readyBarriers = [
+          yield* Deferred.make<void>(),
+          yield* Deferred.make<void>(),
+          yield* Deferred.make<void>(),
+        ] as const;
+        let readyIndex = 0;
+        let mainVisible = true;
+        let closeCount = 0;
+        const revealed: Array<Electron.BrowserWindow> = [];
+        let navigate: ((event: { preventDefault: () => void }, url: string) => void) | undefined;
+        const main = {
+          isDestroyed: () => false,
+          isVisible: () => mainVisible,
+          on: () => {},
+          once: () => {},
+        } as unknown as Electron.BrowserWindow;
+        const recovery = {
+          isDestroyed: () => false,
+          close: () => {
+            closeCount += 1;
+          },
+          loadURL: (url: string) => {
+            const html = decodeURIComponent(url);
+            if (html.includes("retry with hidden main")) {
+              Deferred.doneUnsafe(maintenanceRendered, Effect.void);
+            } else if (html.includes("generic failure with hidden main")) {
+              Deferred.doneUnsafe(genericRendered, Effect.void);
+            }
+            return Promise.resolve();
+          },
+          once: () => {},
+          webContents: {
+            setWindowOpenHandler: () => {},
+            on: (_event: string, listener: typeof navigate) => {
+              navigate = listener;
+            },
+          },
+        } as unknown as Electron.BrowserWindow;
+        const primaryStub = {
+          start: Deferred.succeed(retried, undefined).pipe(Effect.asVoid),
+        } as unknown as DesktopBackendPool.DesktopBackendInstance;
+        const state = yield* DesktopState.DesktopState;
+        yield* listen.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              FileSystem.layerNoop({
+                readFileString: () => Effect.succeed("0.1.2"),
+                writeFileString: () =>
+                  Effect.sync(() => {
+                    const barrier = readyBarriers[readyIndex];
+                    readyIndex += 1;
+                    if (barrier !== undefined) Deferred.doneUnsafe(barrier, Effect.void);
+                  }),
+              }),
+              Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+                appVersion: "0.1.3",
+                stateDir: "/task/state",
+                logDir: "/task/logs",
+                path: { join: (...parts: string[]) => parts.join("/") },
+              } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+              Layer.succeed(ElectronApp.ElectronApp, {
+                on: () => Effect.void,
+              } as unknown as ElectronApp.ElectronApp["Service"]),
+              Layer.succeed(
+                ElectronShell.ElectronShell,
+                {} as ElectronShell.ElectronShell["Service"],
+              ),
+              Layer.succeed(ElectronTheme.ElectronTheme, {
+                shouldUseDarkColors: Effect.succeed(false),
+              } as ElectronTheme.ElectronTheme["Service"]),
+              Layer.succeed(ElectronWindow.ElectronWindow, {
+                main: Effect.succeedSome(main),
+                create: () => Effect.succeed(recovery),
+                reveal: (window: Electron.BrowserWindow) =>
+                  Effect.sync(() => {
+                    revealed.push(window);
+                  }),
+              } as unknown as ElectronWindow.ElectronWindow["Service"]),
+              Layer.succeed(DesktopUpdates.DesktopUpdates, {
+                subscribe: Effect.succeed({
+                  latest: updateState({ status: "disabled" }),
+                  changes: Stream.empty,
+                }),
+                check: () => Effect.void,
+              } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
+              Layer.succeed(DesktopBackendPool.DesktopBackendPool, {
+                primary: Effect.succeed(primaryStub),
+              } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]),
+            ),
+          ),
+        );
+
+        yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
+        yield* Deferred.await(readyBarriers[0]);
+
+        yield* SubscriptionRef.set(state.primaryBackendStartup, {
+          _tag: "Failing",
+          reason: "The server could not start (code=79).",
+          managedPolicy: false,
+          secretStoreMaintenance: true,
+          output: "retry with hidden main",
+        });
+        yield* Deferred.await(maintenanceRendered);
+
+        navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/retry");
+        yield* Deferred.await(retried);
+        expect((yield* SubscriptionRef.get(state.primaryBackendStartup))._tag).toBe("Starting");
+
+        mainVisible = false;
+        yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
+        yield* Deferred.await(readyBarriers[1]);
+        expect(closeCount).toBe(1);
+        expect(revealed).toEqual([main]);
+
+        revealed.length = 0;
+        yield* SubscriptionRef.set(state.primaryBackendStartup, {
+          _tag: "Failing",
+          reason: "generic boot failure",
+          managedPolicy: false,
+          output: "generic failure with hidden main",
+        });
+        yield* Deferred.await(genericRendered);
+        yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
+        yield* Deferred.await(readyBarriers[2]);
+        expect(closeCount).toBe(1);
+        expect(revealed).toEqual([]);
+      }),
+    ).pipe(Effect.provide(DesktopState.layer)),
+);

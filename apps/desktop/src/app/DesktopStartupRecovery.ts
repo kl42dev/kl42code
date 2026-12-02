@@ -263,6 +263,7 @@ export const listen: Effect.Effect<
   const failureRef = yield* Ref.make(Option.none<BackendStartupFailure>());
   const renderedHtmlRef = yield* Ref.make("");
   const checkedRef = yield* Ref.make(false);
+  const maintenanceRetryPendingRef = yield* Ref.make(false);
   let backendHasStarted = false;
   const { latest, changes: updateChanges } = yield* updates.subscribe;
   const updateStateRef = yield* Ref.make(latest);
@@ -300,6 +301,7 @@ export const listen: Effect.Effect<
     switch (action) {
       case "retry": {
         if (current._tag !== "SecretStoreMaintenance" || Option.isNone(backendPool)) return;
+        yield* Ref.set(maintenanceRetryPendingRef, true);
         yield* Ref.set(failureRef, Option.none());
         yield* SubscriptionRef.set(primaryBackendStartup, { _tag: "Starting" });
         const primary = yield* backendPool.value.primary;
@@ -421,6 +423,7 @@ export const listen: Effect.Effect<
 
   const close = Effect.gen(function* () {
     const window = yield* Ref.getAndSet(windowRef, Option.none());
+    yield* Ref.set(renderedHtmlRef, "");
     if (Option.isSome(window) && !window.value.isDestroyed()) window.value.close();
   });
 
@@ -457,11 +460,21 @@ export const listen: Effect.Effect<
         if (startup._tag === "Ready") {
           backendHasStarted = true;
           yield* Ref.set(failureRef, Option.none());
-          yield* closeWhenMainReady;
+          const fromMaintenanceRetry = yield* Ref.getAndSet(maintenanceRetryPendingRef, false);
+          if (fromMaintenanceRetry) {
+            yield* close;
+            const main = yield* electronWindow.main;
+            if (Option.isSome(main) && !main.value.isDestroyed()) {
+              yield* electronWindow.reveal(main.value);
+            }
+          } else {
+            yield* closeWhenMainReady;
+          }
           yield* rememberStartedVersion;
           return;
         }
         if (startup._tag !== "Failing") return;
+        yield* Ref.set(maintenanceRetryPendingRef, false);
         const currentFailure = yield* Ref.get(failureRef);
         // Keep the first generic failure stable across retries, but always let maintenance (exit 79)
         // supersede a generic view or refresh an existing maintenance view.
