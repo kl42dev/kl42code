@@ -50,10 +50,13 @@ die() {
 }
 
 absolute_path() {
-  case "$1" in
-    /*) printf '%s\n' "$1" ;;
-    *) printf '%s/%s\n' "$PWD" "$1" ;;
+  local path=$1
+  case "$path" in
+    /*) ;;
+    *) path="$PWD/$path" ;;
   esac
+  [[ "$path" != *[[:cntrl:]]* ]] || die "Paths must not contain control characters."
+  printf '%s\n' "$path"
 }
 
 operation=${1:-}

@@ -194,9 +194,14 @@ it.for([
   { name: "a symlink temporary parent", symlink: true },
   { name: "a nonprivate temporary parent", nonprivate: true },
   { name: "a root-owned sticky temporary parent", sticky: true },
+  { name: "a trailing newline in TMPDIR", control: "\n" },
+  { name: "a carriage return in TMPDIR", control: "\r" },
+  { name: "a C0 control in TMPDIR", control: "\u0001" },
+  { name: "DEL in TMPDIR", control: "\u007f" },
+  { name: "an embedded newline in the bridge parent", control: "\nchild", direct: true },
 ])(
   "handles $name when verifying an archive",
-  ({ tmpdir, endOptions, refused, symlink, nonprivate, sticky }, context) => {
+  ({ tmpdir, endOptions, refused, symlink, nonprivate, sticky, control, direct }, context) => {
     if (!["age", "age-keygen", "pg_restore"].every(hasTool)) {
       return context.skip("Requires age, age-keygen and pg_restore.");
     }
@@ -215,6 +220,16 @@ it.for([
         if (info.uid !== 0 || (info.mode & 0o7777) !== 0o1777) {
           return context.skip("Requires a root-owned sticky temporary parent.");
         }
+      }
+      if (direct) {
+        const parent = scratch + control;
+        NodeFS.mkdirSync(parent, { mode: 0o700 });
+        const helper = NodeURL.fileURLToPath(new URL("./ws-connect-backup.ts", import.meta.url));
+        const result = command(process.execPath, [helper, "make-work", parent]);
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("control characters");
+        expect(NodeFS.readdirSync(parent)).toEqual([]);
+        return;
       }
       makeBackupMembers(directory);
       const identity = NodePath.join(directory, "identity");
@@ -251,7 +266,13 @@ it.for([
         ["verify", "--identity-file", identity, ...(endOptions ? ["--", archiveName] : [archive])],
         {
           ...fixtureEnv,
-          TMPDIR: symlink ? alias + "/" : sticky ? stickyParent : (tmpdir ?? scratch),
+          TMPDIR: control
+            ? scratch + control
+            : symlink
+              ? alias + "/"
+              : sticky
+                ? stickyParent
+                : (tmpdir ?? scratch),
         },
         undefined,
         directory,
@@ -260,9 +281,11 @@ it.for([
       expect(result.stderr).toContain(
         refused
           ? "TMPDIR must not start with a dash."
-          : symlink || nonprivate
-            ? "Use a local temporary parent"
-            : "Could not list the PostgreSQL dump.",
+          : control
+            ? "Paths must not contain control characters."
+            : symlink || nonprivate
+              ? "Use a local temporary parent"
+              : "Could not list the PostgreSQL dump.",
       );
       expect(NodeFS.readdirSync(scratch)).toEqual([]);
     } finally {

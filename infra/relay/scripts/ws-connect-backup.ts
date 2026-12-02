@@ -917,9 +917,12 @@ async function requireLocalDirectory(directory: string, failure: string) {
 }
 
 async function makePlaintextWork(parent: string) {
+  const controlCharacters = /[\u0000-\u001f\u007f]/u;
+  const pathError = "Paths must not contain control characters.";
   const invalid =
     "Use a local temporary parent that is nonsymlink and either owned mode 0700 or root-owned sticky mode 1777.";
   try {
+    requireBackup(!controlCharacters.test(parent), pathError);
     requireBackup(NodePath.isAbsolute(parent) && !parent.split("/").includes(".."), invalid);
     const requested = NodePath.resolve(parent);
     const original = NodeFS.lstatSync(requested);
@@ -931,6 +934,7 @@ async function makePlaintextWork(parent: string) {
       invalid,
     );
     const canonical = NodeFS.realpathSync(requested);
+    requireBackup(!controlCharacters.test(canonical), pathError);
     await requireLocalDirectory(canonical, invalid);
     const sameParent = () => {
       const current = NodeFS.lstatSync(canonical);
