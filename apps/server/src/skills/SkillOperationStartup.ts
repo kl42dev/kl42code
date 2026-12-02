@@ -269,6 +269,7 @@ const make = Effect.gen(function* () {
   return {
     classifyOnStart,
     current: Effect.sync(() => readinessState),
+    currentSync: () => readinessState,
     awaitReady: Deferred.await(readyDeferred),
     beginStop,
     stop,
