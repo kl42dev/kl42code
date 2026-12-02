@@ -402,18 +402,20 @@ export const makeVaultApi = Effect.fn("wsConnect.vaultApi.make")(function* (
         ? HttpServerResponse.setHeader(secured, "connection", "close")
         : secured;
     };
-    return Effect.gen(function* () {
-      if (!(yield* vault.isMounted)) return absentVault;
-      if (admission.kind === "deny") return complete(vaultError(admission.code));
-      const response = yield* permits.withPermitsIfAvailable(1)(vault.handle);
-      return complete(Option.getOrElse(response, () => vaultError("rate_limited")));
-    }).pipe(
-      Effect.catch(() => internalError.pipe(Effect.map(complete))),
-      Effect.catchCauseIf(
-        (cause) => !Cause.hasInterrupts(cause),
-        () => internalError.pipe(Effect.map(complete)),
-      ),
-      Effect.withTracerEnabled(false),
-    );
+    if (admission.kind === "deny") return Effect.succeed(complete(vaultError(admission.code)));
+    const admitted = Effect.gen(function* () {
+      return (yield* vault.isMounted) ? complete(yield* vault.handle) : absentVault;
+    });
+    return permits
+      .withPermitsIfAvailable(1)(admitted)
+      .pipe(
+        Effect.map(Option.getOrElse(() => complete(vaultError("rate_limited")))),
+        Effect.catch(() => internalError.pipe(Effect.map(complete))),
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterrupts(cause),
+          () => internalError.pipe(Effect.map(complete)),
+        ),
+        Effect.withTracerEnabled(false),
+      );
   };
 });

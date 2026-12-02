@@ -37,6 +37,7 @@ import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
@@ -56,6 +57,7 @@ import { activateTestUser } from "./testAccounts.ts";
 import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
 import { generateVaultKey, sealVaultCanary } from "./vaultCrypto.ts";
 import * as VaultState from "./VaultState.ts";
+import { makeVaultApi } from "./VaultApi.ts";
 
 const credentials = { username: "test-admin", password: "test admin passphrase" };
 
@@ -2070,3 +2072,38 @@ describe("WS Connect Vault loopback HTTP", () => {
       }).pipe(Effect.scoped, withDatabase),
   );
 });
+
+it.effect("uses no database statements for a refused transport or exhausted permits", () =>
+  Effect.gen(function* () {
+    const { vault } = yield* makeVaultHttpFixture();
+    const permits = yield* Semaphore.make(0);
+    const handle = yield* makeVaultApi(vault, trustedProxy, permits);
+    for (const [peer, status] of [
+      ["127.0.0.2", 503],
+      ["127.0.0.1", 429],
+    ] as const) {
+      const request = HttpServerRequest.fromWeb(
+        new Request(`http://127.0.0.1${vaultPaths.status}`),
+      );
+      Object.defineProperty(request, "source", {
+        value: Object.assign(Object.create(NodeHttp.IncomingMessage.prototype), {
+          method: "GET",
+          socket: { remoteAddress: peer },
+          rawHeaders: ["x-forwarded-proto", "https"],
+        }),
+      });
+      const statements: Array<string> = [];
+      const reply = yield* handle(request).pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+        Effect.provideService(Statement.CurrentTransformer, (statement) =>
+          Effect.sync(() => {
+            statements.push(statement.compile()[0]);
+            return statement;
+          }),
+        ),
+      );
+      expect(reply.status).toBe(status);
+      expect(statements).toEqual([]);
+    }
+  }).pipe(Effect.scoped, withDatabase),
+);
