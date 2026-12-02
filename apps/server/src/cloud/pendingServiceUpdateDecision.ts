@@ -1,0 +1,60 @@
+type RuntimeProof = "ready" | "missing" | "blocked";
+
+export interface PendingUpdateFacts {
+  readonly phase: "accept" | "online" | "trial" | "rollback" | "commit";
+  readonly stopped: boolean;
+  readonly selectionMatches: boolean;
+  readonly admission: { readonly ok: true } | { readonly ok: false; readonly reason: string };
+  readonly database: "regular" | "missing" | "unsafe";
+  readonly snapshot: "absent" | "matches" | "different-image" | "unproved";
+  readonly interrupted: boolean;
+  readonly candidate: RuntimeProof;
+  readonly fallback: RuntimeProof;
+}
+
+export type PendingUpdateDecision =
+  | { readonly action: "stop" | "accept" | "capture" | "resume" | "commit" }
+  | {
+      readonly action: "park" | "abandon" | "restore" | "select-fallback";
+      readonly reason: string;
+    };
+
+export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUpdateDecision {
+  if (facts.stopped) return { action: "stop" };
+  if (!facts.selectionMatches) return { action: "park", reason: "selection-changed" };
+  if (!facts.admission.ok) return { action: "park", reason: facts.admission.reason };
+  if (facts.snapshot === "different-image") {
+    return { action: "abandon", reason: "database-image-changed" };
+  }
+  if (
+    facts.database !== "regular" &&
+    !(facts.database === "missing" && facts.interrupted && facts.snapshot === "matches")
+  ) {
+    return { action: "park", reason: "database-target-unproved" };
+  }
+  if (facts.snapshot === "unproved" || (facts.interrupted && facts.snapshot !== "matches")) {
+    return { action: "park", reason: "snapshot-unproved" };
+  }
+  if (facts.phase === "commit") {
+    return facts.snapshot === "matches" && !facts.interrupted
+      ? { action: "commit" }
+      : { action: "park", reason: "snapshot-unproved" };
+  }
+  if (facts.fallback !== "ready") return { action: "park", reason: "fallback-preflight-blocked" };
+  if (facts.phase === "trial" || facts.phase === "rollback") {
+    const reason = facts.interrupted
+      ? "rollback-interrupted"
+      : facts.phase === "rollback"
+        ? "trial-failed"
+        : facts.candidate === "missing"
+          ? "target-runtime-missing"
+          : undefined;
+    if (reason !== undefined) {
+      return { action: facts.snapshot === "matches" ? "restore" : "select-fallback", reason };
+    }
+  }
+  if (facts.interrupted) return { action: "park", reason: "rollback-interrupted" };
+  if (facts.candidate !== "ready") return { action: "park", reason: "candidate-preflight-blocked" };
+  if (facts.phase === "accept") return { action: "accept" };
+  return { action: facts.snapshot === "matches" ? "resume" : "capture" };
+}

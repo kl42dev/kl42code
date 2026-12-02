@@ -1,0 +1,116 @@
+import { expect, it } from "vite-plus/test";
+
+import {
+  decidePendingServiceUpdate,
+  type PendingUpdateFacts,
+} from "./pendingServiceUpdateDecision.ts";
+
+const ready = {
+  phase: "trial",
+  stopped: false,
+  selectionMatches: true,
+  admission: { ok: true },
+  database: "regular",
+  snapshot: "absent",
+  interrupted: false,
+  candidate: "ready",
+  fallback: "ready",
+} satisfies PendingUpdateFacts;
+
+it.each([
+  ["Stop", { stopped: true, selectionMatches: false }, { action: "stop" }],
+  [
+    "a queued selection writer won",
+    { selectionMatches: false },
+    { action: "park", reason: "selection-changed" },
+  ],
+  [
+    "layout refusal with no snapshot",
+    { admission: { ok: false, reason: "restore_journal" }, candidate: "missing" },
+    { action: "park", reason: "restore_journal" },
+  ],
+  [
+    "a new rollback into a dangling target",
+    { phase: "rollback", database: "missing", snapshot: "matches" },
+    { action: "park", reason: "database-target-unproved" },
+  ],
+  [
+    "a bound interrupted rollback into its missing target",
+    { database: "missing", interrupted: true, snapshot: "matches" },
+    { action: "restore", reason: "rollback-interrupted" },
+  ],
+  [
+    "interrupted rollback without a snapshot",
+    { interrupted: true },
+    { action: "park", reason: "snapshot-unproved" },
+  ],
+  [
+    "unsafe target or sidecars",
+    { database: "unsafe", interrupted: true, snapshot: "matches" },
+    { action: "park", reason: "database-target-unproved" },
+  ],
+  [
+    "a pre-guard snapshot",
+    { snapshot: "unproved", candidate: "missing" },
+    { action: "park", reason: "snapshot-unproved" },
+  ],
+  [
+    "a restore replaced the captured image",
+    { snapshot: "different-image", interrupted: true },
+    { action: "abandon", reason: "database-image-changed" },
+  ],
+  [
+    "a fenced candidate",
+    { candidate: "blocked" },
+    { action: "park", reason: "candidate-preflight-blocked" },
+  ],
+  [
+    "an incompatible fallback before trial",
+    { fallback: "blocked" },
+    { action: "park", reason: "fallback-preflight-blocked" },
+  ],
+  [
+    "an unavailable fallback before trial",
+    { fallback: "missing" },
+    { action: "park", reason: "fallback-preflight-blocked" },
+  ],
+  ["cold trial", {}, { action: "capture" }],
+  ["resumed trial", { snapshot: "matches" }, { action: "resume" }],
+  [
+    "missing target and no snapshot",
+    { candidate: "missing" },
+    { action: "select-fallback", reason: "target-runtime-missing" },
+  ],
+  [
+    "missing target with snapshot",
+    { candidate: "missing", snapshot: "matches" },
+    { action: "restore", reason: "target-runtime-missing" },
+  ],
+  [
+    "trial failed",
+    { phase: "rollback", snapshot: "matches" },
+    { action: "restore", reason: "trial-failed" },
+  ],
+  [
+    "backup failed before any trial",
+    { phase: "rollback" },
+    { action: "select-fallback", reason: "trial-failed" },
+  ],
+  ["durable acceptance while the child is connected", { phase: "accept" }, { action: "accept" }],
+  ["online capture", { phase: "online" }, { action: "capture" }],
+  [
+    "candidate disappeared before online capture",
+    { phase: "online", candidate: "missing" },
+    { action: "park", reason: "candidate-preflight-blocked" },
+  ],
+  ["prepared trial", { phase: "commit", snapshot: "matches" }, { action: "commit" }],
+  [
+    "prepared trial missing its snapshot",
+    { phase: "commit" },
+    { action: "park", reason: "snapshot-unproved" },
+  ],
+] satisfies ReadonlyArray<
+  readonly [string, Partial<PendingUpdateFacts>, ReturnType<typeof decidePendingServiceUpdate>]
+>)("decides %s", (_label, facts, expected) => {
+  expect(decidePendingServiceUpdate({ ...ready, ...facts })).toEqual(expected);
+});
