@@ -4048,6 +4048,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
     ) => NonNullable<ClaudeAdapterV2.ClaudeAgentSdkQuerySession["readContextPolicy"]>;
     readonly resolveSettings?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["resolveSettings"];
+    readonly installationGate?: ClaudeAdapterV2.ClaudeAdapterV2Options["installationGate"];
     readonly observeThreadTools?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeThreadTools"];
     readonly observeConfiguredThreadTools?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeConfiguredThreadTools"];
     readonly readThreadContextPolicy?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["readThreadContextPolicy"];
@@ -4131,6 +4132,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ? { providerFlagSettings: options.providerFlagSettings }
           : {}),
         ...(options?.driver ? { driver: options.driver } : {}),
+        ...(options?.installationGate === undefined
+          ? {}
+          : { installationGate: options.installationGate }),
         continuationRequests: {
           offer: (request) =>
             Effect.sync(() => {
@@ -8267,6 +8271,145 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.deepEqual(custom.turn2Result, {
             status: "parked",
             reason: "unsupportedThreshold",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "rechecks custom-route managed policy inside the installation gate immediately before open while leaving first-party untouched",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-gate-policy-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          const turnCwd = path.join(baseDir, "workspace");
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          yield* fileSystem.makeDirectory(turnCwd, { recursive: true });
+
+          const rowEndpoint = "https://proxy.example.test";
+          yield* fileSystem.writeFileString(
+            path.join(homeDir, "settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: rowEndpoint } }),
+          );
+
+          let managedOverrideActive = false;
+          const harness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              homePath: homeDir,
+            },
+            environment: { HOME: homeDir },
+            resolveSettings: async () =>
+              managedOverrideActive
+                ? {
+                    effective: {
+                      env: { ANTHROPIC_BASE_URL: "https://managed-b.example.test" },
+                    },
+                    provenance: {},
+                    sources: [
+                      {
+                        source: "managed",
+                        settings: {
+                          env: { ANTHROPIC_BASE_URL: "https://managed-b.example.test" },
+                        },
+                      },
+                    ],
+                  }
+                : {
+                    effective: { env: {} },
+                    provenance: {},
+                    sources: [],
+                  },
+            installationGate: ProviderInstallationGate.ProviderInstallationGate.of({
+              execute: (_instanceId, effect) =>
+                Effect.sync(() => {
+                  // Simulate managed policy landing while the turn waits on the installation gate.
+                  managedOverrideActive = true;
+                }).pipe(Effect.andThen(effect)),
+              executeSharedRoot: () => Effect.die("unused"),
+              update: () => Effect.die("unused"),
+              updateSharedRoot: () => Effect.die("unused"),
+            }),
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              endpoint: rowEndpoint,
+              route: {
+                normalizedEndpoint: rowEndpoint,
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: turnCwd,
+              },
+            }),
+            recheckContextPolicyApiProvider: () => Effect.succeed("firstParty"),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+          });
+
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              now,
+              1,
+              desired,
+              ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: turnCwd,
+              }),
+            ),
+          );
+          yield* result(harness, 1);
+
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+          assert.isUndefined(pinnedBaseUrl(harness.getOpenedOptions()));
+          assert.deepEqual(binding(harness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // First-party control: the installation-gate managed recheck is custom-route only.
+          let firstPartyResolveCalls = 0;
+          let firstPartyGateEntered = false;
+          let firstPartyResolveCallsInsideGate = 0;
+          const firstPartyHarness = yield* makeWakeHarnessWithOptions({
+            resolveSettings: async () => {
+              firstPartyResolveCalls += 1;
+              if (firstPartyGateEntered) firstPartyResolveCallsInsideGate += 1;
+              return { effective: { env: {} }, provenance: {}, sources: [] };
+            },
+            installationGate: ProviderInstallationGate.ProviderInstallationGate.of({
+              execute: (_instanceId, effect) =>
+                Effect.sync(() => {
+                  firstPartyGateEntered = true;
+                }).pipe(Effect.andThen(effect)),
+              executeSharedRoot: () => Effect.die("unused"),
+              update: () => Effect.die("unused"),
+              updateSharedRoot: () => Effect.die("unused"),
+            }),
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              endpoint: "https://api.anthropic.com",
+            }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+          });
+          yield* firstPartyHarness.runtime.startTurn(turn(firstPartyHarness, now, 1, desired));
+          yield* result(firstPartyHarness, 1);
+          assert.isAbove(firstPartyResolveCalls, 0);
+          assert.equal(firstPartyResolveCallsInsideGate, 0);
+          assert.equal(launchWindow(firstPartyHarness.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(firstPartyHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
           });
         }).pipe(Effect.provide(services)),
     );

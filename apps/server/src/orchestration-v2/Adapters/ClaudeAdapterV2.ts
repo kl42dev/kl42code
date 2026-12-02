@@ -14810,78 +14810,89 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const initialDialogOwner = turnInput.appThread;
           let openedQuery: ClaudeLiveQueryContext | null = null;
           const onUserDialog = makeOnUserDialog(initialDialogOwner, () => openedQuery);
-          const pinnedEndpoint = claudePinnedContextPolicyEndpoint(contextPolicyPlan);
-          const queryOptions = makeClaudeQueryOptions({
-            driver: CLAUDE_PROVIDER,
-            activePromptsHook: makeClaudeActivePromptsHook(activePrompts),
-            modelSelection: turnInput.modelSelection,
-            modelCatalog: catalog,
-            nativeThreadId,
-            title: turnInput.appThread.title,
-            resume: shouldResume,
-            ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
-            cwd: turnInput.runtimePolicy.cwd,
-            ...(turnInput.runtimePolicy.workspace === undefined
-              ? {}
-              : { workspace: turnInput.runtimePolicy.workspace }),
-            attachmentsDir,
-            settings:
-              contextPolicyPlan?.launchWindow === undefined
-                ? adapterOptions.settings
-                : { ...adapterOptions.settings, autoCompactWindow: contextPolicyPlan.launchWindow },
-            // Delegated threads have no one typing, so they never ask for suggestions.
-            promptSuggestions:
-              !isDelegatedAppThread(turnInput.appThread) && (yield* promptSuggestionsEnabled),
-            ...(launchArgSettings === undefined
-              ? {}
-              : { sdkSettings: claudeSdkLaunchArgSettings(launchArgSettings) }),
-            environment: claudeQueryEnvironment(
-              environment,
-              turnInput.appThread,
-              turnInput.appThread.lineage.relationshipToParent === "subagent"
-                ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
-                : undefined,
-              shouldResume,
-            ),
-            ...(library === undefined
-              ? {}
-              : {
-                  library,
-                  libraryCliVersion:
-                    library.plugins.length > 0
-                      ? yield* adapterOptions.libraryCliVersion ?? Effect.succeed(null)
-                      : null,
-                }),
-            tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
-            ...(mcpOverrides.allowedTools === undefined
-              ? {}
-              : { allowedTools: mcpOverrides.allowedTools }),
-            ...(mcpOverrides.mcpServers === undefined
-              ? {}
-              : { mcpServers: mcpOverrides.mcpServers }),
-            deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
-            linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled ?? false,
-            permissionMode: queryPolicy.permissionMode,
-            ...(queryPolicy.allowDangerouslySkipPermissions === undefined
-              ? {}
-              : {
-                  allowDangerouslySkipPermissions: queryPolicy.allowDangerouslySkipPermissions,
-                }),
-            canUseTool,
-            onUserDialog,
-            onElicitation,
-            onStop,
-            supportedDialogKinds: ["resume_return"],
-            ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
-            ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
-            ...(adapterOptions.pinTierModelsToSelected === true
-              ? { pinTierModelsToSelected: true }
-              : {}),
-            ...(providerFlagSettings === undefined
-              ? {}
-              : { providerFlagSettings: providerFlagSettings }),
-            ...(pinnedEndpoint === undefined ? {} : { pinnedEndpoint }),
-          });
+          let pinnedEndpoint = claudePinnedContextPolicyEndpoint(contextPolicyPlan);
+          const usePromptSuggestions =
+            !isDelegatedAppThread(turnInput.appThread) && (yield* promptSuggestionsEnabled);
+          const subagentPromptCacheTtl =
+            turnInput.appThread.lineage.relationshipToParent === "subagent"
+              ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
+              : undefined;
+          const resolvedLibraryCliVersion =
+            library === undefined
+              ? undefined
+              : library.plugins.length > 0
+                ? yield* adapterOptions.libraryCliVersion ?? Effect.succeed(null)
+                : null;
+          const buildQueryOptions = (
+            launchWindow: string | undefined,
+            endpointPin: string | undefined,
+          ) =>
+            makeClaudeQueryOptions({
+              driver: CLAUDE_PROVIDER,
+              activePromptsHook: makeClaudeActivePromptsHook(activePrompts),
+              modelSelection: turnInput.modelSelection,
+              modelCatalog: catalog,
+              nativeThreadId,
+              title: turnInput.appThread.title,
+              resume: shouldResume,
+              ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
+              cwd: turnInput.runtimePolicy.cwd,
+              ...(turnInput.runtimePolicy.workspace === undefined
+                ? {}
+                : { workspace: turnInput.runtimePolicy.workspace }),
+              attachmentsDir,
+              settings:
+                launchWindow === undefined
+                  ? adapterOptions.settings
+                  : { ...adapterOptions.settings, autoCompactWindow: launchWindow },
+              // Delegated threads have no one typing, so they never ask for suggestions.
+              promptSuggestions: usePromptSuggestions,
+              ...(launchArgSettings === undefined
+                ? {}
+                : { sdkSettings: claudeSdkLaunchArgSettings(launchArgSettings) }),
+              environment: claudeQueryEnvironment(
+                environment,
+                turnInput.appThread,
+                subagentPromptCacheTtl,
+                shouldResume,
+              ),
+              ...(library === undefined
+                ? {}
+                : {
+                    library,
+                    libraryCliVersion: resolvedLibraryCliVersion ?? null,
+                  }),
+              tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
+              ...(mcpOverrides.allowedTools === undefined
+                ? {}
+                : { allowedTools: mcpOverrides.allowedTools }),
+              ...(mcpOverrides.mcpServers === undefined
+                ? {}
+                : { mcpServers: mcpOverrides.mcpServers }),
+              deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
+              linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled ?? false,
+              permissionMode: queryPolicy.permissionMode,
+              ...(queryPolicy.allowDangerouslySkipPermissions === undefined
+                ? {}
+                : {
+                    allowDangerouslySkipPermissions: queryPolicy.allowDangerouslySkipPermissions,
+                  }),
+              canUseTool,
+              onUserDialog,
+              onElicitation,
+              onStop,
+              supportedDialogKinds: ["resume_return"],
+              ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
+              ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
+              ...(adapterOptions.pinTierModelsToSelected === true
+                ? { pinTierModelsToSelected: true }
+                : {}),
+              ...(providerFlagSettings === undefined
+                ? {}
+                : { providerFlagSettings: providerFlagSettings }),
+              ...(endpointPin === undefined ? {} : { pinnedEndpoint: endpointPin }),
+            });
+          let queryOptions = buildQueryOptions(contextPolicyPlan?.launchWindow, pinnedEndpoint);
           const resolvedTurnCwd = yield* fileSystem
             .realPath(turnInput.runtimePolicy.cwd ?? ".")
             .pipe(Effect.orElseSucceed(() => turnInput.runtimePolicy.cwd));
@@ -14892,32 +14903,86 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             facts: undefined,
           });
           let trustedPlugins: ProviderCapabilityInventory["plugins"] | undefined;
-          const openQueryRuntime = queryRunner.open({
-            threadId: turnInput.threadId,
-            providerSessionId: input.providerSessionId,
-            options: queryOptions,
-            ...(redactDiagnostics === undefined ? {} : { redactDiagnostics }),
-            onCapabilityObservation: (kind, observation) =>
-              Effect.sync(() => {
-                const cwd = turnInput.runtimePolicy.cwd;
-                if (!cwd) return;
-                const cached = inventories.get(cwd);
-                if (kind === "plugins") trustedPlugins = observation;
-                const current =
-                  cached?.identity === inventoryIdentity
-                    ? cached.inventory
-                    : unknownCapabilityInventory();
-                inventories.delete(cwd);
-                inventories.set(cwd, {
-                  identity: inventoryIdentity,
-                  inventory: { ...current, [kind]: observation },
-                  ...(cached?.identity !== inventoryIdentity || cached.tools === undefined
-                    ? {}
-                    : { tools: cached.tools }),
-                });
-                if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
-              }),
-            ...(turnInput.resume ? { resume: true } : {}),
+          const openQueryRuntime = Effect.gen(function* () {
+            // Re-read managed settings inside the gate for custom rows so a policy rollout during
+            // the wait cannot outrank the pin on launch.
+            if (pinnedEndpoint !== undefined && contextPolicyPlan !== undefined) {
+              const latestManaged = yield* readManagedContextSettings(
+                turnInput.runtimePolicy.cwd,
+              ).pipe(Effect.orElseSucceed(() => undefined));
+              const latestManagedRestriction =
+                latestManaged !== undefined &&
+                (latestManaged.policyHelper !== undefined ||
+                  latestManaged.autoCompactEnabled === false ||
+                  latestManaged.autoCompactWindow !== undefined ||
+                  hasManagedModelAutoCompactWindow(
+                    latestManaged.modelSettings,
+                    catalog,
+                    compiledSelection.apiModelId,
+                    turnInput.modelSelection.model,
+                  ) ||
+                  latestManaged.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW !== undefined ||
+                  isClaudeEnvTruthy(latestManaged.env?.DISABLE_COMPACT) ||
+                  isClaudeEnvTruthy(latestManaged.env?.DISABLE_AUTO_COMPACT));
+              const latestPinBlocker =
+                latestManaged === undefined
+                  ? "policySettings:unreadable"
+                  : latestManagedRestriction
+                    ? undefined
+                    : yield* findClaudeCustomEndpointPinBlocker({
+                        config: adapterOptions.settings,
+                        environment,
+                        cwd: turnInput.runtimePolicy.cwd ?? undefined,
+                        launchSettings: launchArgSettings,
+                        providerFlagSettings,
+                        managedEnv: latestManaged.env,
+                      }).pipe(
+                        Effect.provideService(FileSystem.FileSystem, fileSystem),
+                        Effect.provideService(Path.Path, path),
+                        Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+                        Effect.provideService(HostProcess.Platform, hostPlatform),
+                      );
+              if (latestManagedRestriction || latestPinBlocker !== undefined) {
+                pinnedEndpoint = undefined;
+                contextPolicyPlan = {
+                  identity: contextPolicyPlan.identity,
+                  resolution: {
+                    status: "parked",
+                    reason: latestManagedRestriction
+                      ? "managedRestriction"
+                      : "unsupportedThreshold",
+                  },
+                };
+                queryOptions = buildQueryOptions(undefined, undefined);
+              }
+            }
+            return yield* queryRunner.open({
+              threadId: turnInput.threadId,
+              providerSessionId: input.providerSessionId,
+              options: queryOptions,
+              ...(redactDiagnostics === undefined ? {} : { redactDiagnostics }),
+              onCapabilityObservation: (kind, observation) =>
+                Effect.sync(() => {
+                  const cwd = turnInput.runtimePolicy.cwd;
+                  if (!cwd) return;
+                  const cached = inventories.get(cwd);
+                  if (kind === "plugins") trustedPlugins = observation;
+                  const current =
+                    cached?.identity === inventoryIdentity
+                      ? cached.inventory
+                      : unknownCapabilityInventory();
+                  inventories.delete(cwd);
+                  inventories.set(cwd, {
+                    identity: inventoryIdentity,
+                    inventory: { ...current, [kind]: observation },
+                    ...(cached?.identity !== inventoryIdentity || cached.tools === undefined
+                      ? {}
+                      : { tools: cached.tools }),
+                  });
+                  if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
+                }),
+              ...(turnInput.resume ? { resume: true } : {}),
+            });
           });
           // The SDK spawns the CLI per turn, so only the open waits for a provider update.
           const querySession = yield* adapterOptions.installationGate === undefined
