@@ -148,6 +148,7 @@ describe("Claude launch-window decisions", () => {
       }),
     ).toEqual({
       action: "waitForClosing",
+      initiateClose: true,
       replacement: { action: "reopenOrdinary", rejectedRequest },
     });
   });

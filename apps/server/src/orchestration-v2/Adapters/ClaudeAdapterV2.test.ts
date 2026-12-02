@@ -65,9 +65,11 @@ import {
 import { mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
 import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
@@ -4438,6 +4440,29 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       };
     };
     type Harness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
+    const observeCloseBound = Effect.fnUntraced(function* <A, E>(effect: Effect.Effect<A, E>) {
+      const clock = yield* Clock.Clock;
+      const waitingOrFinished = yield* Deferred.make<void>();
+      const observedClock = {
+        ...clock,
+        sleep: Effect.fnUntraced(function* (duration: Duration.Duration) {
+          if (Duration.toMillis(duration) !== 10_000) return yield* clock.sleep(duration);
+          const sleeping = yield* clock
+            .sleep(duration)
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.succeed(waitingOrFinished, undefined);
+          yield* Fiber.join(sleeping);
+        }),
+      };
+      const operation = yield* effect.pipe(
+        Effect.provideService(Clock.Clock, observedClock),
+        Effect.exit,
+        Effect.ensuring(Deferred.succeed(waitingOrFinished, undefined)),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(waitingOrFinished);
+      return operation;
+    });
     const turn = (
       harness: Harness,
       now: DateTime.Utc,
@@ -4933,6 +4958,76 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.isUndefined(launchWindow(harness.getOpenedOptions()));
         assert.isUndefined(binding(harness));
       }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "waits for an already closing launch window before reopening the same native session",
+      () =>
+        Effect.gen(function* () {
+          let closeCalls = 0;
+          const harness = yield* makeWakeHarnessWithOptions({
+            close: () =>
+              Effect.sync(() => {
+                closeCalls += 1;
+              }),
+            freshQueueOnReopen: true,
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 117_000)),
+          });
+          const now = yield* DateTime.now;
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const first = turn(harness, now, 1, desired);
+          yield* harness.runtime.startTurn(first);
+          yield* result(harness, 1);
+          const retained = binding(harness);
+          const startAndObserveCloseBound = (ordinal: number) =>
+            observeCloseBound(harness.runtime.startTurn(turn(harness, now, ordinal, desired)));
+
+          for (const ordinal of [2, 3]) {
+            const waiting = yield* startAndObserveCloseBound(ordinal);
+            assert.lengthOf(harness.openedQueries, 1);
+            assert.deepEqual(harness.offeredQueryIndices, [0]);
+            assert.deepEqual(binding(harness), retained);
+            yield* TestClock.adjust("10 seconds");
+            const outcome = yield* Fiber.join(waiting);
+            if (Exit.isSuccess(outcome)) assert.fail("Expected the existing close timeout.");
+            const failure = Cause.squash(outcome.cause);
+            assert.instanceOf(failure, ProviderAdapter.ProviderAdapterTurnStartError);
+            assert.instanceOf(failure.cause, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError);
+            assert.equal(failure.cause.method, "close");
+          }
+          const stopped = yield* observeCloseBound(
+            harness.runtime.interruptTurn({
+              providerThread: first.providerThread,
+              providerTurnId: harness.terminalEvents()[0]!.providerTurnId,
+              requestRuntimeRestart: true,
+            }),
+          );
+          yield* TestClock.adjust("10 seconds");
+          assert.isTrue(Exit.isSuccess(yield* Fiber.join(stopped)));
+          assert.deepEqual(binding(harness), retained);
+          assert.equal(closeCalls, 1);
+          const retry = yield* startAndObserveCloseBound(4);
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.deepEqual(binding(harness), retained);
+          yield* Queue.shutdown(harness.processQueues[0]!);
+          assert.isTrue(Exit.isSuccess(yield* Fiber.join(retry)));
+          yield* result(harness, 4);
+          assert.deepEqual(harness.offeredQueryIndices, [0, 1]);
+          assert.deepEqual(harness.openedQueries.map(optionsNativeId), [
+            WAKE_NATIVE_SESSION,
+            WAKE_NATIVE_SESSION,
+          ]);
+          assert.isUndefined(launchWindow(harness.openedQueries[1]));
+          assert.deepEqual(binding(harness)?.result, retained?.result);
+          assert.lengthOf(
+            harness.events.filter((event) => event.type === "context_policy_binding.invalidated"),
+            1,
+          );
+        }).pipe(Effect.provide(services)),
     );
 
     it.effect("keeps the accepted effort and window for a live-incompatible held follow-up", () =>
@@ -6105,13 +6200,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       "clears a closing query's binding on actual exit when the replacement open fails before attachTurn",
       () =>
         Effect.gen(function* () {
+          const closeRequested = yield* Deferred.make<void>();
           let opens = 0;
           const harness = yield* makeWakeHarnessWithOptions({
             contextPolicyQualification: Effect.succeed(qualification),
             readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
             freshQueueOnReopen: true,
-            // Defer Q1 stream exit so the replacement open fails before finalizeClosedQuery runs.
-            close: () => Effect.void,
+            close: () => Deferred.succeed(closeRequested, undefined).pipe(Effect.asVoid),
             beforeOpen: () => {
               opens += 1;
               return opens === 2
@@ -6135,7 +6230,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           });
 
           const eventCountBeforeCompact = harness.events.length;
-          const compactFailure = yield* harness.runtime
+          const compact = yield* harness.runtime
             .startTurn({
               ...makeClaudeTestTurnInput({
                 threadId: harness.threadId,
@@ -6156,16 +6251,19 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 generation: "context-policy-fixture",
               },
             })
-            .pipe(Effect.result);
-          assert.equal(compactFailure._tag, "Failure");
-          assert.lengthOf(harness.openedQueries, 1);
+            .pipe(Effect.result, Effect.forkScoped);
+          yield* Deferred.await(closeRequested);
+          assert.equal(opens, 1);
           const invalidation = () =>
             harness.events
               .slice(eventCountBeforeCompact)
               .find((event) => event.type === "context_policy_binding.invalidated");
           assert.isUndefined(invalidation());
           yield* Queue.shutdown(harness.processQueues[0]!);
-          yield* harness.until(() => invalidation() !== undefined);
+          const compactFailure = yield* Fiber.join(compact);
+          assert.equal(compactFailure._tag, "Failure");
+          assert.equal(opens, 2);
+          assert.lengthOf(harness.openedQueries, 1);
           const event = invalidation();
           assert(event?.type === "context_policy_binding.invalidated");
           assert.deepEqual(event.attachment, applied!.attachment);
@@ -6174,7 +6272,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     );
 
     it.effect(
-      "clears a replaced query's contextPolicyBinding when the session opens a different native thread",
+      "keeps a replaced query's binding and waits for its exit when returning to that native thread",
       () =>
         Effect.gen(function* () {
           const harness = yield* makeWakeHarnessWithOptions({
@@ -6220,7 +6318,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             }),
           );
           assert.lengthOf(harness.openedQueries, 2);
-          yield* Queue.shutdown(harness.processQueues[0]!);
           yield* harness.offerAndWait({
             ...makeResultFrame({
               uuid: "00000000-0000-4000-8000-000000001099",
@@ -6230,16 +6327,29 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           } as SDKMessage);
           yield* Queue.take(harness.terminalReceipts);
 
-          const firstInvalidation = harness.events.find(
-            (event) =>
-              event.type === "context_policy_binding.invalidated" &&
-              event.attachment.providerThreadId === harness.providerThread.id,
-          );
-          assert.isDefined(firstInvalidation);
           const lastThreadUpdate = harness.events
             .filter((event) => event.type === "provider_thread.updated")
             .at(-1);
           assert.equal(lastThreadUpdate?.providerThread.id, secondProviderThread.id);
+          const invalidateFirst = () =>
+            harness.events.find(
+              (event) =>
+                event.type === "context_policy_binding.invalidated" &&
+                event.attachment.providerThreadId === harness.providerThread.id,
+            );
+          const returning = yield* observeCloseBound(
+            harness.runtime.startTurn(turn(harness, now, 3, policy(1, fixed(100_000), basis))),
+          );
+          assert.lengthOf(harness.openedQueries, 2);
+          assert.isUndefined(invalidateFirst());
+          yield* Queue.shutdown(harness.processQueues[0]!);
+          assert.isTrue(Exit.isSuccess(yield* Fiber.join(returning)));
+          assert.isDefined(invalidateFirst());
+          assert.deepEqual(harness.openedQueries.map(optionsNativeId), [
+            WAKE_NATIVE_SESSION,
+            secondNativeId,
+            WAKE_NATIVE_SESSION,
+          ]);
         }).pipe(Effect.provide(services)),
     );
 

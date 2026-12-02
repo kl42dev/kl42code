@@ -6637,6 +6637,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const interruptedTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
         const steeredTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
         const queryContext = yield* Ref.make<ClaudeLiveQueryContext | null>(null);
+        // A different native session can open while an earlier query finishes closing.
+        const openClaudeLaunchQueries = new Set<ClaudeLiveQueryContext>();
         // Wake buffers replay result frames, so ledger growth is measured once on arrival.
         const resultLedgerUsage = new WeakMap<SDKMessage, ClaudeLedgerUsage>();
         const gatewayResultUsage =
@@ -7540,6 +7542,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             Effect.timeoutOption(CLAUDE_STOP_CONFIRM_TIMEOUT_MS),
             Effect.ignore,
           );
+          if (liveQuery.claudeLaunch !== undefined) {
+            if (yield* stillStalled)
+              yield* finalizeActiveTurn({
+                context,
+                status: "failed",
+                failure,
+                completedAt: yield* DateTime.now,
+              });
+            return;
+          }
           yield* finalizeClosedQuery(liveQuery);
           yield* Deferred.succeed(liveQuery.closed, undefined);
         });
@@ -14760,6 +14772,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing !== null &&
             (existing.nativeThreadId === nativeThreadId ||
               ownsClaudeLaunchWindow(existing, nativeThreadId));
+          const sameNativeLaunch = openClaudeLaunchQueries
+            .values()
+            .find((live) => ownsClaudeLaunchWindow(live, nativeThreadId));
           // Continuations drain existing output without prompting; retain the live process regardless of selection.
           if (
             existing !== null &&
@@ -14791,7 +14806,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           );
           let compiledSelection = compileClaudeModelSelection(turnInput.modelSelection, catalog);
           const initialSelection = compiledSelection;
-          const policyLive = sameNativeQuery ? existing : null;
+          const policyLive = sameNativeQuery ? existing : (sameNativeLaunch ?? null);
           const canReuseSelection = (
             live: ClaudeLiveQueryContext,
             selection: CompiledClaudeModelSelection,
@@ -14934,9 +14949,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             plan: ClaudeContextPolicyPlan | undefined,
             phase: ClaudeLaunchReopenPhase,
             selection = compiledSelection,
+            candidate = liveToReuse,
           ) =>
             decideClaudeLaunchReopen({
-              candidate: liveToReuse,
+              candidate,
               plan,
               phase,
               selection,
@@ -15039,11 +15055,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return yield* launchInputs.failure;
           }
           const [appendSystemPromptFileText, toolSearchOverride] = launchInputs.success;
+          const closingQuery = liveToReuse ?? sameNativeLaunch ?? null;
           const claimClose = Effect.fn("ClaudeAdapterV2.claimClose")(function* (
             live: ClaudeLiveQueryContext,
           ) {
-            const blocked = yield* hasContextPolicyReopenBlockers(live);
-            const decision = decideReopen(contextPolicyPlan, { stage: "ready", blocked });
+            const alreadyClosing = live.claudeLaunch !== undefined && live.stopping;
+            const blocked =
+              !alreadyClosing &&
+              live === liveToReuse &&
+              (yield* hasContextPolicyReopenBlockers(live));
+            const decision = decideReopen(
+              contextPolicyPlan,
+              { stage: "ready", blocked, alreadyClosing },
+              compiledSelection,
+              live,
+            );
             if (decision.action === "reuse" || decision.action === "reuseHeld") return decision;
             live.stopping = true;
             if (live.claudeLaunch === undefined) {
@@ -15053,12 +15079,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return decision;
           });
           const decision =
-            liveToReuse === null
+            closingQuery === null
               ? decideReopen(contextPolicyPlan, { stage: "ready", blocked: false })
               : yield* sdkMessageLock.withPermits(1)(
-                  policyReusable === null
-                    ? claimClose(liveToReuse)
-                    : queryTransitionLock.withPermits(1)(claimClose(liveToReuse)),
+                  closingQuery.claudeLaunch === undefined
+                    ? claimClose(closingQuery)
+                    : queryTransitionLock.withPermits(1)(claimClose(closingQuery)),
                 );
           let replacement = decision;
           switch (decision.action) {
@@ -15079,8 +15105,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 decision.action === "reuseHeld",
               );
             case "waitForClosing":
-              yield* liveToReuse!.query.close.pipe(Effect.ignore);
-              yield* Deferred.await(liveToReuse!.closed).pipe(
+              if (decision.initiateClose) yield* closingQuery!.query.close.pipe(Effect.ignore);
+              yield* Deferred.await(closingQuery!.closed).pipe(
                 Effect.timeout(CLAUDE_STOP_CONFIRM_TIMEOUT_MS),
                 Effect.mapError(
                   (cause) => new ClaudeAgentSdkQueryRunnerError({ method: "close", cause }),
@@ -15090,17 +15116,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               break;
             case "reopenWithWindow":
             case "reopenOrdinary":
-              if (liveToReuse === null && existing !== null) {
-                existing.stopping = true;
-                if (existing.claudeLaunch === undefined) {
-                  yield* invalidateQueryContextPolicyBinding(
-                    existing,
-                    existing.nativeThreadId === nativeThreadId ? turnInput.threadId : undefined,
-                  );
-                }
-                yield* existing.query.close.pipe(Effect.ignore);
-              }
               break;
+          }
+          if (
+            liveToReuse === null &&
+            existing !== null &&
+            existing !== closingQuery &&
+            (existing.claudeLaunch === undefined || !existing.stopping)
+          ) {
+            existing.stopping = true;
+            if (existing.claudeLaunch === undefined) {
+              yield* invalidateQueryContextPolicyBinding(
+                existing,
+                existing.nativeThreadId === nativeThreadId ? turnInput.threadId : undefined,
+              );
+            }
+            yield* existing.query.close.pipe(Effect.ignore);
           }
           const rejectedRequest =
             replacement.action === "reopenOrdinary" ? replacement.rejectedRequest : undefined;
@@ -15386,7 +15417,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* sdkMessageLock.withPermits(1)(
             Effect.gen(function* () {
               const replaced = yield* Ref.get(queryContext);
-              if (replaced !== null) {
+              if (replaced !== null && replaced.claudeLaunch === undefined) {
                 yield* invalidateQueryContextPolicyBinding(
                   replaced,
                   replaced.nativeThreadId === nativeThreadId ? turnInput.threadId : undefined,
@@ -15431,6 +15462,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               });
               yield* Ref.update(queryContext, () => {
                 openedQuery = context;
+                if (context.claudeLaunch !== undefined) openClaudeLaunchQueries.add(context);
                 return context;
               });
               if (context.claudeLaunch !== undefined) yield* publishClaudeLaunchBinding(context);
@@ -15646,7 +15678,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 yield* finalizeClosedQuery(context, context.exitCause);
               }),
             ),
-            Effect.ensuring(Deferred.succeed(closed, undefined)),
+            Effect.ensuring(
+              Effect.sync(() => openClaudeLaunchQueries.delete(context)).pipe(
+                Effect.andThen(Deferred.succeed(closed, undefined)),
+              ),
+            ),
             Effect.forkIn(sessionScope),
           );
           return { live: context };
@@ -16247,7 +16283,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               // Only the closed thread is cleared, so Stop can leave SDK replay alone.
               yield* queryTransitionLock.withPermits(1)(
                 Effect.gen(function* () {
-                  if ((yield* Ref.get(queryContext))?.nativeThreadId === nativeThreadId) return;
+                  const live = yield* Ref.get(queryContext);
+                  if (
+                    live?.nativeThreadId === nativeThreadId ||
+                    ownsClaudeLaunchWindow(live, nativeThreadId)
+                  )
+                    return;
                   yield* clearWakeStateForNativeThread(nativeThreadId);
                   yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
                     status: "idle",
@@ -16603,8 +16644,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return;
           }
 
-          existing.stopping = true;
-          yield* existing.query.close.pipe(Effect.ignore);
+          if (existing.claudeLaunch === undefined || !existing.stopping) {
+            existing.stopping = true;
+            yield* existing.query.close.pipe(Effect.ignore);
+          }
           const closed = yield* Deferred.await(existing.closed).pipe(
             Effect.timeoutOption("10 seconds"),
           );
@@ -16616,6 +16659,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             providerSessionId: input.providerSessionId,
             nativeThreadId,
           });
+          if (existing.claudeLaunch !== undefined) return;
           yield* finalizeClosedQuery(existing);
           yield* Deferred.succeed(existing.closed, undefined);
         });

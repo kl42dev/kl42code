@@ -540,7 +540,7 @@ export type ClaudeLaunchReopenPhase =
   | { readonly stage: "initial"; readonly blocked: boolean }
   | { readonly stage: "reloaded"; readonly unchanged: boolean }
   | { readonly stage: "preparationFailed" }
-  | { readonly stage: "ready"; readonly blocked: boolean };
+  | { readonly stage: "ready"; readonly blocked: boolean; readonly alreadyClosing?: boolean };
 
 type ClaudeLaunchReplacement =
   | { readonly action: "reopenWithWindow" }
@@ -549,7 +549,11 @@ type ClaudeLaunchReplacement =
 export type ClaudeLaunchReopenDecision =
   | { readonly action: "reuse" }
   | { readonly action: "reuseHeld" }
-  | { readonly action: "waitForClosing"; readonly replacement: ClaudeLaunchReplacement }
+  | {
+      readonly action: "waitForClosing";
+      readonly initiateClose: boolean;
+      readonly replacement: ClaudeLaunchReplacement;
+    }
   | ClaudeLaunchReplacement;
 
 export function decideClaudeLaunchReopen(input: {
@@ -580,6 +584,7 @@ export function decideClaudeLaunchReopen(input: {
     );
     return {
       action: "waitForClosing",
+      initiateClose: phase.alreadyClosing !== true,
       replacement:
         rejectedRequest === undefined ? replacement : { action: "reopenOrdinary", rejectedRequest },
     };
