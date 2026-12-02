@@ -135,8 +135,12 @@ export function logSettlementWarning(
   error: SkillOperationJournalFailure | SkillOperationExecutorError,
   opId?: SkillOps.SkillOperationId,
 ): Effect.Effect<void, never> {
-  const reason = isSqlError(error) ? "storage-error" : error.reason;
-  return Effect.logWarning(message, { opId, reason });
+  return Effect.exit(
+    Effect.suspend(() => {
+      const reason = isSqlError(error) ? "storage-error" : error.reason;
+      return Effect.logWarning(message, { opId, reason });
+    }),
+  ).pipe(Effect.asVoid);
 }
 
 function verifyObservedSteps(

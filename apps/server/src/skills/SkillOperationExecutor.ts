@@ -459,6 +459,29 @@ const make = Effect.gen(function* () {
         : undefined,
     );
 
+  const warnExit = (
+    exit: Exit.Exit<unknown, unknown>,
+    opId: SkillOps.SkillOperationId,
+    warningMessage: string,
+    sqlOnlyWarning: boolean,
+  ): Effect.Effect<void, never> =>
+    Effect.exit(
+      Effect.suspend(() => {
+        if (Exit.isSuccess(exit)) {
+          return Effect.void;
+        }
+        const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+        if (error === undefined || (sqlOnlyWarning && !isSqlError(error))) {
+          return Effect.void;
+        }
+        return logSettlementWarning(
+          warningMessage,
+          error as SkillOperationJournalFailure | SkillOperationExecutorError,
+          opId,
+        );
+      }),
+    ).pipe(Effect.asVoid);
+
   const attemptFinish = Effect.fnUntraced(function* (
     opId: SkillOps.SkillOperationId,
     status: SkillOps.SkillOperationFinishedStatus,
@@ -469,12 +492,7 @@ const make = Effect.gen(function* () {
     const exit = yield* Effect.exit(
       Effect.suspend(() => journal.finish(opId, status, preparedDetails)),
     );
-    if (Exit.isFailure(exit)) {
-      const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-      if (error !== undefined && (!sqlOnlyWarning || isSqlError(error))) {
-        yield* logSettlementWarning(warningMessage, error, opId);
-      }
-    }
+    yield* warnExit(exit, opId, warningMessage, sqlOnlyWarning);
     return exit;
   });
 
@@ -589,8 +607,16 @@ const make = Effect.gen(function* () {
     });
 
     const settleAfterForward = Effect.fnUntraced(function* (
-      diagnosis: ForwardDiagnosis,
+      forwardExit: Exit.Exit<
+        ForwardDiagnosis,
+        | Worker.SkillMutationWorkerError
+        | SkillOperationExecutorError
+        | SkillOperationJournalFailure
+        | SkillOperationSettlementError
+      >,
     ): Effect.fn.Return<SkillOperationExecuteResult, SkillOperationExecutorError> {
+      yield* warnExit(forwardExit, opId, "Settlement SQL failed", true);
+      const diagnosis = diagnoseForwardExit(forwardExit);
       // 1. Read the receipt by request key, bound to the reserved opId.
       const persisted = yield* readBoundReceipt(context.request, opId);
       // 2. A terminal row is the answer.
@@ -631,13 +657,7 @@ const make = Effect.gen(function* () {
     });
 
     const forwardExit = yield* Effect.exit(runForward());
-    if (Exit.isFailure(forwardExit)) {
-      const forwardError = Option.getOrUndefined(Cause.findErrorOption(forwardExit.cause));
-      if (forwardError !== undefined && isSqlError(forwardError)) {
-        yield* logSettlementWarning("Settlement SQL failed", forwardError, opId);
-      }
-    }
-    return yield* settleAfterForward(diagnoseForwardExit(forwardExit));
+    return yield* settleAfterForward(forwardExit);
   });
 
   const settleCommitCut = Effect.fnUntraced(function* (

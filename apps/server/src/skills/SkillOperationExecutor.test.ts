@@ -31,6 +31,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Scheduler from "effect/Scheduler";
@@ -6182,6 +6183,172 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
             `live (${liveStatus}) diverged from startup (${startupStatus}) for ${cut}`,
           );
         }
+      }).pipe(Effect.provide(runLayer)),
+  );
+
+  it.effect(
+    "completes settle, mandatory reread, and COMMIT-cut reread even when a warning logger throws (R-79 / P3-1)",
+    () =>
+      Effect.gen(function* () {
+        for (const cut of ["after-forward", "after-finish"] as const) {
+          const images = ["pre-0", "pre-1"];
+          let warningCount = 0;
+          let postReserveReads = 0;
+          let finishCalls = 0;
+          let reserved = false;
+          const observer: Executor.SkillOperationObserver = {
+            proveTargets: () => Effect.succeed([fakeProof()]),
+            observeSteps: () => Effect.succeed(images.slice()),
+          };
+          const h = yield* makeHarness({
+            startupInspectors: { setup: observer },
+            wrapJournal: (real) => ({
+              ...real,
+              reserve: (...args) =>
+                Effect.tap(real.reserve(...args), () =>
+                  Effect.sync(() => {
+                    reserved = true;
+                  }),
+                ),
+              findByRequest: (...args) =>
+                Effect.suspend(() => {
+                  if (reserved) postReserveReads += 1;
+                  return real.findByRequest(...args);
+                }),
+              markStepDone: (...args) =>
+                cut === "after-forward"
+                  ? real
+                      .markStepDone(...args)
+                      .pipe(Effect.andThen(sqlFailure("intermediate marker rollback")))
+                  : real.markStepDone(...args),
+              finish: (...args) =>
+                Effect.suspend(() => {
+                  finishCalls += 1;
+                  return cut === "after-finish"
+                    ? real
+                        .finish(...args)
+                        .pipe(Effect.andThen(sqlFailure("finish acknowledged as failed")))
+                    : real.finish(...args);
+                }),
+            }),
+          });
+          yield* h.executor.classifyOnStart();
+          const rev = yield* issueReview(h.reviews);
+          const requestId = SkillOperationRequestId.make(`req-r79-p3-1-logger-${cut}`);
+          const throwingLogger = Logger.make(({ message }) => {
+            if (Array.isArray(message) && message[0] === "Settlement SQL failed") {
+              warningCount += 1;
+              throw new Error(`logger diagnostic defect ${cut}`);
+            }
+          });
+          const result = yield* h.executor
+            .execute({
+              session: ordinarySession(),
+              environmentId: ENV_ID,
+              reviewId: rev.reviewId,
+              requestId,
+              operationClass: "filesystem",
+              direction: "forward",
+              seal: () =>
+                Effect.succeed(
+                  makeSimplePlan({
+                    observer,
+                    steps: [
+                      {
+                        preimage: "pre-0",
+                        postimage: "post-0",
+                        undo: null,
+                        run: () =>
+                          cut === "after-forward"
+                            ? Effect.sync(() => {
+                                images[0] = "post-0";
+                                return { kind: "done" as const, receipt: absentReceipt };
+                              })
+                            : Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+                      },
+                      {
+                        preimage: "pre-1",
+                        postimage: "post-1",
+                        undo: null,
+                        run: () => Effect.die("unexpected step replay or advancement"),
+                      },
+                    ],
+                  }),
+                ),
+            })
+            .pipe(Effect.provide(Logger.layer([throwingLogger], { mergeWithExisting: false })));
+
+          assert.strictEqual(result.receipt, "reserved", cut);
+          assert.strictEqual(
+            result.operation.status,
+            cut === "after-forward" ? "repair-required" : "conflict",
+            cut,
+          );
+          assert.deepStrictEqual(
+            result.operation.steps.map((step) => step.state),
+            ["pending", "pending"],
+            cut,
+          );
+          assert.strictEqual(warningCount, 1, cut);
+          assert.strictEqual(postReserveReads, 2, cut);
+          assert.strictEqual(finishCalls, 1, cut);
+        }
+
+        // Throwing logger on COMMIT-cut settlement warning still allows the COMMIT-cut reread.
+        let commitCutWarnings = 0;
+        const reserveCommitted = Deferred.makeUnsafe<void>();
+        const releaseReserve = yield* makeGate();
+        const hCut = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            reserve: (...args) =>
+              Effect.gen(function* () {
+                yield* real.reserve(...args);
+                yield* Deferred.succeed(reserveCommitted, undefined);
+                yield* Deferred.await(releaseReserve);
+                return yield* sqlFailure("lost reserve reply");
+              }),
+            finish: (...args) =>
+              real.finish(...args).pipe(Effect.andThen(sqlFailure("lost commit-cut finish ack"))),
+          }),
+        });
+        yield* hCut.executor.classifyOnStart();
+        const revCut = yield* issueReview(hCut.reviews);
+        const reqCut = SkillOperationRequestId.make("req-r79-p3-1-logger-commit-cut");
+        const commitCutLogger = Logger.make(({ message }) => {
+          if (Array.isArray(message) && message[0] === "COMMIT-cut settlement failed") {
+            commitCutWarnings += 1;
+            throw new Error("logger diagnostic defect commit-cut");
+          }
+        });
+        const makeCutReq = () => ({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revCut.reviewId,
+          requestId: reqCut,
+          operationClass: "filesystem" as const,
+          direction: "forward" as const,
+          seal: () => Effect.succeed(makeSimplePlan()),
+        });
+        const initiator = yield* Effect.forkScoped(
+          Effect.exit(
+            hCut.executor
+              .execute(makeCutReq())
+              .pipe(Effect.provide(Logger.layer([commitCutLogger], { mergeWithExisting: false }))),
+          ),
+        );
+        yield* Deferred.await(reserveCommitted);
+        const joiner = yield* Effect.forkScoped(hCut.executor.execute(makeCutReq()), {
+          startImmediately: true,
+        });
+        yield* Deferred.succeed(releaseReserve, undefined);
+
+        const initiatorExit = yield* Fiber.join(initiator);
+        assert.strictEqual(failReason(initiatorExit), "storage-error");
+        const joinerRes = yield* Fiber.join(joiner);
+        assert.strictEqual(joinerRes.receipt, "existing");
+        assert.strictEqual(joinerRes.operation.status, "conflict");
+        assert.strictEqual(commitCutWarnings, 1);
       }).pipe(Effect.provide(runLayer)),
   );
 });
