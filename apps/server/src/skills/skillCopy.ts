@@ -221,6 +221,9 @@ function mapPlacementStoreFailure(error: SkillPlacementStoreError): SkillOperati
   if (error.reason === "target-conflict" || error.reason === "physical-conflict") {
     return toExecutorError("target-conflict", error);
   }
+  if (error.reason === "limit" || error.reason === "invalid-input") {
+    return toExecutorError("invalid-plan", error);
+  }
   return toExecutorError("storage-error", error);
 }
 
@@ -557,6 +560,21 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
     meta.witness.scope === "environment"
       ? "environment"
       : (meta.witness.checkoutKey ?? "registered");
+  const validatedDraft = yield* deps.placementStore
+    .validateCopyPlacementDraft({
+      scopeKind,
+      projectId: meta.witness.projectId,
+      placementCheckoutKey: meta.witness.scope === "environment" ? null : meta.witness.checkoutKey,
+      realizationCheckoutKey,
+      rootKind: ".agents/skills",
+      leaf: meta.leaf,
+      packageId: meta.packageId,
+      revisionId: meta.revisionId,
+      componentId: meta.componentId,
+      ownedRootId,
+      checkoutLocator: meta.witness,
+    })
+    .pipe(Effect.mapError(mapPlacementStoreFailure));
 
   const claims = buildSkillRootClaims({
     scope: meta.witness.scope,
@@ -589,22 +607,10 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
         return yield* toExecutorError("storage-error");
       }
       yield* deps.placementStore
-        .insertCopyPlacement({
-          scopeKind,
-          projectId: meta.witness.projectId,
-          placementCheckoutKey:
-            meta.witness.scope === "environment" ? null : meta.witness.checkoutKey,
-          realizationCheckoutKey,
-          rootKind: ".agents/skills",
-          leaf: meta.leaf,
-          packageId: meta.packageId,
-          revisionId: meta.revisionId,
-          componentId: meta.componentId,
+        .insertCopyPlacement(validatedDraft, {
           installedFingerprint: publishedImage.rawFingerprint,
           treeFingerprint: publishedImage.digest,
           entryIdentity: publishedImage.identity,
-          ownedRootId,
-          checkoutLocator: meta.witness,
           lastOperationId: opId,
         })
         .pipe(

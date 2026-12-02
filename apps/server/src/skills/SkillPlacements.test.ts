@@ -708,9 +708,9 @@ describe("SkillPlacements (C3 Copy install)", () => {
           const rollbackLayer = fx.buildRuntimeLayer({
             wrapStore: (real) => ({
               ...real,
-              insertCopyPlacement: (input) =>
+              insertCopyPlacement: (draft, receipt) =>
                 Effect.gen(function* () {
-                  yield* real.insertCopyPlacement(input);
+                  yield* real.insertCopyPlacement(draft, receipt);
                   rollbackTriggered = true;
                   return yield* new SqlError.SqlError({
                     reason: new SqlError.UnknownError({

@@ -20,7 +20,8 @@ import {
   SkillPlacementStore,
   formatSkillEntryIdentity,
   parseSkillEntryIdentity,
-  type InsertCopyPlacementInput,
+  type CopyPlacementDraft,
+  type CopyPlacementInsertReceipt,
   type SkillCheckoutLocator,
 } from "./SkillPlacementStore.ts";
 
@@ -53,7 +54,7 @@ const makeLocator = (overrides?: Partial<SkillCheckoutLocator>): SkillCheckoutLo
   ...overrides,
 });
 
-const makeCopyInput = (overrides?: Partial<InsertCopyPlacementInput>): InsertCopyPlacementInput => {
+const makeCopyDraft = (overrides?: Partial<CopyPlacementDraft>): CopyPlacementDraft => {
   const boundaryIdentity = { dev: 1n, ino: 100n };
   return {
     scopeKind: "project",
@@ -65,15 +66,34 @@ const makeCopyInput = (overrides?: Partial<InsertCopyPlacementInput>): InsertCop
     packageId: packageA,
     revisionId: revisionA,
     componentId: componentA,
-    installedFingerprint: digestB,
-    treeFingerprint: digestC,
-    entryIdentity: { dev: 1n, ino: 500n },
     ownedRootId: skillPhysicalRootKey({ boundaryIdentity, rootFamily: "neutral" }),
     checkoutLocator: makeLocator(),
-    lastOperationId: opOne,
     ...overrides,
   };
 };
+
+const makeCopyReceipt = (
+  overrides?: Partial<CopyPlacementInsertReceipt>,
+): CopyPlacementInsertReceipt => ({
+  installedFingerprint: digestB,
+  treeFingerprint: digestC,
+  entryIdentity: { dev: 1n, ino: 500n },
+  lastOperationId: opOne,
+  ...overrides,
+});
+
+const insertCopy = (
+  store: SkillPlacementStore["Service"],
+  draftOverrides?: Partial<CopyPlacementDraft>,
+  receiptOverrides?: Partial<CopyPlacementInsertReceipt>,
+) =>
+  store
+    .validateCopyPlacementDraft(makeCopyDraft(draftOverrides))
+    .pipe(
+      Effect.flatMap((draft) =>
+        store.insertCopyPlacement(draft, makeCopyReceipt(receiptOverrides)),
+      ),
+    );
 
 const insertOperation = Effect.fn("SkillPlacementStoreTest.insertOperation")(function* (
   opId: SkillOperationId,
@@ -126,7 +146,7 @@ describe("SkillPlacementStore", () => {
             ino: 9007199254740993n,
           });
 
-          const registered = yield* store.insertCopyPlacement(makeCopyInput());
+          const registered = yield* insertCopy(store);
           const envLocator = makeLocator({
             requested: { kind: "environment" },
             scope: "environment",
@@ -141,8 +161,9 @@ describe("SkillPlacementStore", () => {
             ],
             git: { kind: "none", reason: "environment" },
           });
-          const envCopy = yield* store.insertCopyPlacement(
-            makeCopyInput({
+          const envCopy = yield* insertCopy(
+            store,
+            {
               scopeKind: "environment",
               projectId: null,
               placementCheckoutKey: null,
@@ -153,12 +174,13 @@ describe("SkillPlacementStore", () => {
                 rootFamily: "neutral",
               }),
               checkoutLocator: envLocator,
-              lastOperationId: opEnv,
-            }),
+            },
+            { lastOperationId: opEnv },
           );
           const worktreeKey = "d".repeat(64);
-          const worktreeCopy = yield* store.insertCopyPlacement(
-            makeCopyInput({
+          const worktreeCopy = yield* insertCopy(
+            store,
+            {
               scopeKind: "project",
               projectId: projectOne,
               placementCheckoutKey: worktreeKey,
@@ -179,8 +201,8 @@ describe("SkillPlacementStore", () => {
                   { dev: "3", ino: "302" },
                 ],
               }),
-              lastOperationId: opWorktree,
-            }),
+            },
+            { lastOperationId: opWorktree },
           );
 
           assert.strictEqual(registered.placement.leafKey, "demo-skill");
@@ -226,7 +248,7 @@ describe("SkillPlacementStore", () => {
         Effect.gen(function* () {
           const store = yield* SkillPlacementStore;
           yield* insertOperation(opOne, projectOne);
-          const created = yield* store.insertCopyPlacement(makeCopyInput({ leaf: "Alpha" }));
+          const created = yield* insertCopy(store, { leaf: "Alpha" });
 
           const foldedCheck = yield* store.checkFreshCopySlotVacant({
             scopeKind: "project",
@@ -241,9 +263,11 @@ describe("SkillPlacementStore", () => {
             placementId: created.placement.placementId,
           });
 
-          const foldedInsert = yield* store
-            .insertCopyPlacement(makeCopyInput({ leaf: "alpha", lastOperationId: null }))
-            .pipe(Effect.flip);
+          const foldedInsert = yield* insertCopy(
+            store,
+            { leaf: "alpha" },
+            { lastOperationId: null },
+          ).pipe(Effect.flip);
           assert.strictEqual(foldedInsert._tag, "SkillPlacementStoreError");
           assert.strictEqual(foldedInsert.reason, "target-conflict");
 
@@ -262,21 +286,34 @@ describe("SkillPlacementStore", () => {
             checkoutKey: "registered",
           });
 
-          const aliasInsert = yield* store
-            .insertCopyPlacement(
-              makeCopyInput({
+          const aliasInsert = yield* insertCopy(
+            store,
+            {
+              projectId: projectTwo,
+              leaf: "alpha",
+              checkoutLocator: makeLocator({
+                requested: { kind: "registered", projectId: projectTwo },
                 projectId: projectTwo,
-                leaf: "alpha",
+              }),
+            },
+            { lastOperationId: null },
+          ).pipe(Effect.flip);
+          assert.strictEqual(aliasInsert._tag, "SkillPlacementStoreError");
+          assert.strictEqual(aliasInsert.reason, "physical-conflict");
+
+          const oversizedPath = `/${'"'.repeat(2200)}`;
+          const limitErr = yield* store
+            .validateCopyPlacementDraft(
+              makeCopyDraft({
                 checkoutLocator: makeLocator({
-                  requested: { kind: "registered", projectId: projectTwo },
-                  projectId: projectTwo,
+                  workspaceRoot: oversizedPath,
+                  boundaryPath: oversizedPath,
                 }),
-                lastOperationId: null,
               }),
             )
             .pipe(Effect.flip);
-          assert.strictEqual(aliasInsert._tag, "SkillPlacementStoreError");
-          assert.strictEqual(aliasInsert.reason, "physical-conflict");
+          assert.strictEqual(limitErr._tag, "SkillPlacementStoreError");
+          assert.strictEqual(limitErr.reason, "limit");
         }),
       ),
   );
@@ -328,14 +365,14 @@ describe("SkillPlacementStore", () => {
           });
           assert.deepStrictEqual(freeVacancy, { kind: "vacant" });
 
-          const inserted = yield* store.insertCopyPlacement(
-            makeCopyInput({ leaf: "Free", lastOperationId: null }),
-          );
+          const inserted = yield* insertCopy(store, { leaf: "Free" }, { lastOperationId: null });
           assert.strictEqual(inserted.placement.leaf, "Free");
 
-          const takenInsert = yield* store
-            .insertCopyPlacement(makeCopyInput({ leaf: "Taken", lastOperationId: null }))
-            .pipe(Effect.flip);
+          const takenInsert = yield* insertCopy(
+            store,
+            { leaf: "Taken" },
+            { lastOperationId: null },
+          ).pipe(Effect.flip);
           assert.strictEqual(takenInsert._tag, "SkillPlacementStoreError");
           assert.strictEqual(takenInsert.reason, "physical-conflict");
         }),
@@ -354,7 +391,7 @@ describe("SkillPlacementStore", () => {
           const exit = yield* Effect.exit(
             durable(
               Effect.gen(function* () {
-                yield* store.insertCopyPlacement(makeCopyInput({ lastOperationId: null }));
+                yield* insertCopy(store, undefined, { lastOperationId: null });
                 return yield* Effect.fail("simulated-settlement-rollback");
               }),
             ),

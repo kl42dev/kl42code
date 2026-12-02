@@ -29,7 +29,6 @@ import {
   observeOperation,
   type SkillJournalOperation,
 } from "./SkillOperationObservation.ts";
-import { SkillPlacementStore } from "./SkillPlacementStore.ts";
 import type { SkillTreeImage } from "./skillTreeObservation.ts";
 import { applyCopyInstall, previewCopyInstall, type CopyInstallDependencies } from "./skillCopy.ts";
 import {
@@ -313,17 +312,16 @@ describe("skillCopyRecovery", () => {
         };
         assert.isNull(yield* observeOperation(worker, doneOp, observer));
 
-        // 9. Startup observer requires a matching persisted placement row if a pending op's final step is done.
+        // 9. Startup observer classifies a pending op whose final step is marked done as repair-required without reading the tree.
+        observeCalls = 0;
         currentObserveResult = sampleTreeImage;
         const startupObserver = yield* makeCopyStartupObserver.pipe(
           Effect.provideService(Target.SkillMutationTarget, targets),
           Effect.provideService(Excludes.GitSkillExcludes, excludes),
           Effect.provideService(Worker.SkillMutationWorker, worker),
-          Effect.provideService(SkillPlacementStore, {
-            findPlacementByLastOperationId: () => Effect.succeedNone,
-          } as unknown as SkillPlacementStore["Service"]),
         );
         assert.isNull(yield* observeOperation(worker, doneOp, startupObserver));
+        assert.strictEqual(observeCalls, 0);
       }),
   );
 

@@ -21,7 +21,6 @@ import type {
   SkillOperationObserver,
   SkillOperationWorkerProof,
 } from "./SkillOperationObservation.ts";
-import { SkillPlacementStore } from "./SkillPlacementStore.ts";
 import {
   SKILL_WITNESS_STRICT_SCHEMA,
   SkillCheckoutWitnessSchema,
@@ -171,9 +170,7 @@ export function makeCopyInstallObserver(deps: {
   readonly targets: Target.SkillMutationTarget["Service"];
   readonly excludes: Excludes.GitSkillExcludes["Service"];
   readonly worker: Worker.SkillMutationWorker["Service"];
-  readonly placementStore?: SkillPlacementStore["Service"];
-  /** Startup mode rejects a pending op whose final step is marked done without a persisted placement row. */
-  readonly requirePersistedPlacementOnComplete?: boolean;
+  readonly isStartup?: boolean;
 }): SkillOperationObserver {
   const proveTargets: SkillOperationObserver["proveTargets"] = Effect.fn(
     "skillCopy.observer.proveTargets",
@@ -275,6 +272,12 @@ export function makeCopyInstallObserver(deps: {
         continue;
       }
 
+      // Final step already marked done on a still-pending row is impossible on startup because
+      // finish("applied") and insertCopyPlacement commit in one SQLite transaction.
+      if (deps.isStartup === true) {
+        return null;
+      }
+
       const receipt = stepRecord.receipt;
       if (
         receipt === null ||
@@ -293,25 +296,6 @@ export function makeCopyInstallObserver(deps: {
         !matchesSerializedSkillIdentity(target.entry.identity, receipt.identity)
       ) {
         return null;
-      }
-      if (deps.requirePersistedPlacementOnComplete && deps.placementStore !== undefined) {
-        const persisted = yield* deps.placementStore
-          .findPlacementByLastOperationId(operation.opId)
-          .pipe(Effect.result);
-        if (Result.isFailure(persisted) || Option.isNone(persisted.success)) {
-          return null;
-        }
-        const realized = persisted.success.value.realizations[0];
-        if (
-          realized === undefined ||
-          realized.observedState !== "present" ||
-          realized.leaf !== plan.leaf ||
-          realized.treeFingerprint !== receipt.contentModeDigest ||
-          realized.entryIdentity === null ||
-          !matchesSerializedSkillIdentity(realized.entryIdentity, receipt.identity)
-        ) {
-          return null;
-        }
       }
 
       const observedTree = yield* Effect.result(deps.worker.observe(target));
@@ -378,20 +362,15 @@ export function makeCopyInstallObserver(deps: {
 export const makeCopyStartupObserver: Effect.Effect<
   SkillOperationObserver,
   never,
-  | Target.SkillMutationTarget
-  | Excludes.GitSkillExcludes
-  | Worker.SkillMutationWorker
-  | SkillPlacementStore
+  Target.SkillMutationTarget | Excludes.GitSkillExcludes | Worker.SkillMutationWorker
 > = Effect.gen(function* () {
   const targets = yield* Target.SkillMutationTarget;
   const excludes = yield* Excludes.GitSkillExcludes;
   const worker = yield* Worker.SkillMutationWorker;
-  const placementStore = yield* SkillPlacementStore;
   return makeCopyInstallObserver({
     targets,
     excludes,
     worker,
-    placementStore,
-    requirePersistedPlacementOnComplete: true,
+    isStartup: true,
   });
 });
