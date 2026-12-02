@@ -5252,61 +5252,115 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.provide(services)),
     );
 
-    it.effect("rebinds the installed window to the native session reported by /clear", () =>
-      Effect.gen(function* () {
-        const harness = yield* makeWakeHarnessWithOptions({
-          freshQueueOnReopen: true,
-          close: Queue.shutdown,
-          contextPolicyQualification: Effect.succeed(qualification),
-          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
-        });
-        const now = yield* DateTime.now;
-        const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
-        yield* harness.runtime.startTurn(turn(harness, now, 1, policy(1, fixed(100_000), basis)));
-        yield* result(harness, 1);
-        const first = binding(harness);
-        const clear = turn(harness, now, 2, policy(1, fixed(100_000), basis));
-        yield* harness.runtime.startTurn({
-          ...clear,
-          message: { ...clear.message, text: "/clear" },
-        });
-        yield* harness.offerAndWait(
-          claudeSdkFrame({
-            ...wakeTurnInit,
-            session_id: "cleared-launch-session",
-            claude_code_version: version,
-          }),
-        );
-        yield* harness.until(
-          () => binding(harness)?.attachment.nativeThreadId === "cleared-launch-session",
-        );
-        assert.deepEqual(binding(harness)?.claudeLaunch, first?.claudeLaunch);
-        assert.deepEqual(harness.offeredQueryIndices, [0, 0]);
-        assert.isTrue(yield* harness.runtime.holdsClaudeLaunchWindow!("cleared-launch-session"));
-        assert.isFalse(yield* harness.runtime.holdsClaudeLaunchWindow!("unrelated-native-id"));
-        yield* harness.offerAndWait(
-          claudeSdkFrame({
-            ...turnOneResult,
-            uuid: "00000000-0000-4000-8000-000000001790",
-            session_id: "cleared-launch-session",
-          }),
-        );
-        yield* Queue.take(harness.terminalReceipts);
-        const clearedThread = {
-          ...harness.providerThread,
-          nativeThreadRef: {
-            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
-            nativeId: "cleared-launch-session",
-            strength: "strong" as const,
-          },
-        };
-        yield* harness.runtime.interruptTurn({
-          providerThread: clearedThread,
-          providerTurnId: lastProviderTurn(harness.events).id,
-          requestRuntimeRestart: true,
-        });
-        yield* harness.until(() => binding(harness) === undefined);
-      }).pipe(Effect.provide(services)),
+    it.effect(
+      "keeps the installed window and accepted selection across repeated /clear turns",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: (options) =>
+              Effect.succeed(
+                launchWindow(options) === "123000"
+                  ? enabled(model, 123_000, 90_000)
+                  : enabled(model, 133_000, 100_000),
+              ),
+          });
+          const now = yield* DateTime.now;
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          const desired = policy(1, fixed(100_000), basis);
+          yield* harness.runtime.startTurn(turn(harness, now, 1, desired));
+          yield* result(harness, 1);
+          const first = {
+            state: "confirmed",
+            modelSelection: basis.modelSelection,
+            thresholdTokens: 100_000,
+          } as const;
+          assert.deepEqual(binding(harness)?.claudeLaunch, first);
+          const nativeIds = [WAKE_NATIVE_SESSION, "cleared-launch-session", "cleared-launch-again"];
+          const providerThreadAt = (nativeId: string): OrchestrationV2ProviderThread => ({
+            ...harness.providerThread,
+            nativeThreadRef: {
+              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+              nativeId,
+              strength: "strong",
+            },
+          });
+          for (const [index, nativeId] of nativeIds.slice(1).entries()) {
+            const priorNativeId = nativeIds[index]!;
+            const clear = turn(harness, now, index + 2, desired);
+            yield* harness.runtime.startTurn({
+              ...clear,
+              providerThread: providerThreadAt(priorNativeId),
+              contextPolicyAttachment: {
+                ...clear.contextPolicyAttachment,
+                nativeThreadId: priorNativeId,
+              },
+              message: { ...clear.message, text: "/clear" },
+            });
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                ...wakeTurnInit,
+                session_id: nativeId,
+                claude_code_version: version,
+              }),
+            );
+            yield* harness.until(() => binding(harness)?.attachment.nativeThreadId === nativeId);
+            assert.deepEqual(binding(harness)?.claudeLaunch, first);
+            for (const alias of nativeIds.slice(0, index + 2)) {
+              assert.isTrue(yield* harness.runtime.holdsClaudeLaunchWindow!(alias));
+            }
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                ...turnOneResult,
+                uuid: `00000000-0000-4000-8000-00000000179${index}`,
+                session_id: nativeId,
+              }),
+            );
+            yield* Queue.take(harness.terminalReceipts);
+            const updated = harness.events.findLast(
+              (event) => event.type === "provider_thread.updated",
+            );
+            assert.equal(updated?.providerThread.nativeThreadRef?.nativeId, nativeId);
+          }
+
+          const latestNativeId = nativeIds.at(-1)!;
+          const picked = {
+            ...basis.modelSelection,
+            options: [{ id: "effort", value: "medium" }],
+          };
+          yield* harness.runtime.applyModelSelection!({
+            providerThread: providerThreadAt(latestNativeId),
+            modelSelection: picked,
+          });
+          yield* harness.until(
+            () => binding(harness)?.claudeLaunch?.modelSelection?.options?.[0]?.value === "medium",
+          );
+          assert.deepEqual(binding(harness)?.claudeLaunch, { ...first, modelSelection: picked });
+
+          const next = turn(
+            harness,
+            now,
+            4,
+            policy(2, fixed(90_000), { ...basis, modelSelection: picked }),
+          );
+          yield* harness.runtime.startTurn({
+            ...next,
+            providerThread: providerThreadAt(latestNativeId),
+            contextPolicyAttachment: {
+              ...next.contextPolicyAttachment,
+              nativeThreadId: latestNativeId,
+            },
+          });
+          assert.deepEqual(harness.openedQueries.map(optionsNativeId), [
+            WAKE_NATIVE_SESSION,
+            latestNativeId,
+          ]);
+          assert.deepEqual(harness.offeredQueryIndices, [0, 0, 0, 1]);
+          assert.isFalse(yield* harness.runtime.holdsClaudeLaunchWindow!("cleared-launch-session"));
+          assert.isTrue(yield* harness.runtime.holdsClaudeLaunchWindow!(latestNativeId));
+        }).pipe(Effect.provide(services)),
     );
 
     it.effect(

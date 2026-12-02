@@ -568,13 +568,27 @@ function providerThreadLoadKey(input: {
       ? undefined
       : (input.runtime.normalizeThreadLoadModelSelection?.(input.modelSelection) ??
         input.modelSelection);
+  return makeProviderThreadLoadKey(input.providerThread, {
+    modelSelection,
+    runtimePolicy: input.runtimePolicy,
+  });
+}
+
+function makeProviderThreadLoadKey(
+  providerThread: OrchestrationV2ProviderThread,
+  loadOptions: {
+    readonly modelSelection: ModelSelection | undefined;
+    readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined;
+  },
+) {
   return {
     cacheKey: JSON.stringify({
-      providerThread: providerThreadRuntimeKey(input.providerThread),
-      modelSelection: modelSelection ?? null,
-      runtimePolicy: input.runtimePolicy ?? null,
+      providerThread: providerThreadRuntimeKey(providerThread),
+      modelSelection: loadOptions.modelSelection ?? null,
+      runtimePolicy: loadOptions.runtimePolicy ?? null,
     }),
-    nativeThreadId: input.providerThread.nativeThreadRef?.nativeId ?? undefined,
+    nativeThreadId: providerThread.nativeThreadRef?.nativeId ?? undefined,
+    loadOptions,
   };
 }
 
@@ -2204,6 +2218,7 @@ export const layerWithOptions = (
         readonly cwd: string | null | undefined;
         readonly linkedEnvironments: boolean | null | undefined;
         readonly observedThrough: number;
+        readonly replacingNativeThreadId?: string;
       }) =>
         Ref.update(sessions, (current) => {
           const key = sessionKey(input.providerSessionId);
@@ -2212,6 +2227,12 @@ export const layerWithOptions = (
             return current;
           }
           const loadedProviderThreadKeyByThread = new Map(entry.loadedProviderThreadKeyByThread);
+          if (
+            input.replacingNativeThreadId !== undefined &&
+            loadedProviderThreadKeyByThread.get(input.threadId)?.nativeThreadId !==
+              input.replacingNativeThreadId
+          )
+            return current;
           const loadChanged =
             loadedProviderThreadKeyByThread.get(input.threadId)?.cacheKey !==
             input.providerThreadKey.cacheKey;
@@ -3542,6 +3563,34 @@ export const layerWithOptions = (
         projectionStore,
         eventSink,
         idAllocator,
+        onClearCommitted: Effect.fn("ProviderSessionManager.advanceClearedNativeIdentity")(
+          function* (
+            entry: LiveSessionEntry,
+            threadId: ThreadId,
+            previousNativeThreadId: string,
+            providerThread: OrchestrationV2ProviderThread,
+          ) {
+            const providerSessionId = entry.runtime.providerSessionId;
+            const current = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
+            const loaded = current?.loadedProviderThreadKeyByThread.get(threadId);
+            if (
+              current?.runtime !== entry.runtime ||
+              loaded?.nativeThreadId !== previousNativeThreadId
+            )
+              return;
+            yield* markProviderThreadLoaded({
+              providerSessionId,
+              runtime: entry.runtime,
+              threadId,
+              providerThreadKey: makeProviderThreadLoadKey(providerThread, loaded.loadOptions),
+              providerThreadId: providerThread.id,
+              cwd: loaded.loadOptions.runtimePolicy?.cwd,
+              linkedEnvironments: undefined,
+              observedThrough: toolObservationSequence,
+              replacingNativeThreadId: previousNativeThreadId,
+            });
+          },
+        ),
       });
 
       const makeRetryStallWatch = (entry: LiveSessionEntry) => {

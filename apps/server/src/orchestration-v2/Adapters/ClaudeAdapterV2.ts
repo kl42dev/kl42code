@@ -5727,6 +5727,11 @@ interface ActiveClaudeSubagent {
   lastAssistantMessageId: string | null;
 }
 
+interface ClearedClaudeLaunchSession {
+  latestNativeThreadId: string;
+  readonly aliases: Set<string>;
+}
+
 interface ClaudeLiveQueryContext {
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
   readonly nativeThreadId: string;
@@ -7035,7 +7040,51 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const absorbedWakes = yield* Ref.make(new Set<string>());
         const heldProposedPlansByToolUseId = new Map<string, string>();
         // /clear moves a live process to a new native session; persist that one so a reopen resumes it.
-        const clearedNativeSessions = new Map<string, string>();
+        const clearedNativeSessions = new Map<string, string | ClearedClaudeLaunchSession>();
+        const remappedNativeThreadId = (nativeId: string): string | undefined => {
+          const cleared = clearedNativeSessions.get(nativeId);
+          if (typeof cleared !== "object") return cleared;
+          return cleared.latestNativeThreadId === nativeId
+            ? undefined
+            : cleared.latestNativeThreadId;
+        };
+        const ownsClaudeLaunchWindow = (
+          live: ClaudeLiveQueryContext | null,
+          nativeThreadId: string | null | undefined,
+        ) => {
+          if (live?.claudeLaunch === undefined || nativeThreadId == null) return false;
+          const cleared = clearedNativeSessions.get(live.nativeThreadId);
+          return (
+            live.nativeThreadId === nativeThreadId ||
+            (typeof cleared === "object" && cleared.aliases.has(nativeThreadId))
+          );
+        };
+        const recordClearedNativeSession = (live: ClaudeLiveQueryContext, nativeId: string) => {
+          const original = live.nativeThreadId;
+          if (live.claudeLaunch === undefined) {
+            clearedNativeSessions.set(original, nativeId);
+            return;
+          }
+          const recorded = clearedNativeSessions.get(original);
+          const cleared =
+            typeof recorded === "object"
+              ? recorded
+              : { latestNativeThreadId: original, aliases: new Set([original]) };
+          cleared.latestNativeThreadId = nativeId;
+          cleared.aliases.add(nativeId);
+          clearedNativeSessions.set(original, cleared);
+          clearedNativeSessions.set(nativeId, cleared);
+        };
+        const forgetClearedNativeSession = (nativeId: string) => {
+          const cleared = clearedNativeSessions.get(nativeId);
+          if (typeof cleared !== "object") {
+            clearedNativeSessions.delete(nativeId);
+            return;
+          }
+          for (const alias of cleared.aliases) {
+            if (clearedNativeSessions.get(alias) === cleared) clearedNativeSessions.delete(alias);
+          }
+        };
         const runtimeContext = yield* Effect.context<never>();
         const runPromise = Effect.runPromiseWith(runtimeContext);
 
@@ -7048,7 +7097,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             origin === "peer" ||
             typeof Reflect.get(result, "parent_tool_use_id") === "string" ||
             (result.session_id !== query.nativeThreadId &&
-              result.session_id !== clearedNativeSessions.get(query.nativeThreadId))
+              result.session_id !== remappedNativeThreadId(query.nativeThreadId))
           ) {
             return;
           }
@@ -7113,7 +7162,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ...event,
               providerThread: withAdapterNativeMetadata(event.providerThread, nativeThreadId),
             };
-            const nativeSessionId = clearedNativeSessions.get(nativeThreadId);
+            const nativeSessionId = remappedNativeThreadId(nativeThreadId);
             if (nativeSessionId !== undefined) {
               event = {
                 ...event,
@@ -9663,7 +9712,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             liveQuery === null ||
             liveQuery.stopping ||
             (liveQuery.nativeThreadId !== nativeId &&
-              clearedNativeSessions.get(liveQuery.nativeThreadId) !== nativeId)
+              remappedNativeThreadId(liveQuery.nativeThreadId) !== nativeId &&
+              !ownsClaudeLaunchWindow(liveQuery, nativeId))
           ) {
             return yield* new ProviderAdapter.ProviderAdapterSessionStoppedError({
               driver: CLAUDE_PROVIDER,
@@ -14721,15 +14771,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           );
         });
 
-        const ownsClaudeLaunchWindow = (
-          live: ClaudeLiveQueryContext | null,
-          nativeThreadId: string,
-        ) =>
-          live !== null &&
-          live.claudeLaunch !== undefined &&
-          (live.nativeThreadId === nativeThreadId ||
-            clearedNativeSessions.get(live.nativeThreadId) === nativeThreadId);
-
         const openQuery = Effect.fnUntraced(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
           nativeThreadId: string,
@@ -15139,7 +15180,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const { launchWindow: _window, ...ordinary } = contextPolicyPlan;
             contextPolicyPlan = ordinary;
           }
-          clearedNativeSessions.delete(nativeThreadId);
+          forgetClearedNativeSession(nativeThreadId);
 
           const openedWithResume = (yield* Ref.get(openedNativeThreads)).has(nativeThreadId);
           // Idle release loses openedNativeThreads; persisted turns still require resume to avoid "already in use".
@@ -15609,9 +15650,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     message.type === "system" &&
                     message.subtype === "init" &&
                     message.session_id.length > 0 &&
-                    message.session_id !== context.nativeThreadId
+                    message.session_id !==
+                      (context.claudeLaunch === undefined
+                        ? context.nativeThreadId
+                        : (remappedNativeThreadId(context.nativeThreadId) ??
+                          context.nativeThreadId))
                   ) {
-                    clearedNativeSessions.set(context.nativeThreadId, message.session_id);
+                    recordClearedNativeSession(context, message.session_id);
                   }
                   if (
                     message.type === "system" &&
@@ -16639,7 +16684,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (
             existing === null ||
             (existing.nativeThreadId !== nativeThreadId &&
-              clearedNativeSessions.get(existing.nativeThreadId) !== nativeThreadId)
+              remappedNativeThreadId(existing.nativeThreadId) !== nativeThreadId &&
+              !ownsClaudeLaunchWindow(existing, nativeThreadId))
           ) {
             return;
           }
@@ -16722,9 +16768,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   function* (nativeThreadId: string) {
                     const live = yield* Ref.get(queryContext);
                     return (
-                      live?.claudeLaunch !== undefined &&
-                      (live.nativeThreadId === nativeThreadId ||
-                        clearedNativeSessions.get(live.nativeThreadId) === nativeThreadId) &&
+                      live !== null &&
+                      ownsClaudeLaunchWindow(live, nativeThreadId) &&
                       (yield* hasContextPolicyReopenBlockers(live))
                     );
                   },
@@ -16976,7 +17021,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (
               live === null ||
               live.stopping ||
-              live.nativeThreadId !== providerThread.nativeThreadRef?.nativeId
+              (live.nativeThreadId !== providerThread.nativeThreadRef?.nativeId &&
+                !ownsClaudeLaunchWindow(live, providerThread.nativeThreadRef?.nativeId))
             ) {
               return;
             }

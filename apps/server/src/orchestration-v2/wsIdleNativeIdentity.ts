@@ -28,6 +28,12 @@ export const makePersistIdleNativeIdentity = <Entry extends IdleSessionEntry>(de
   readonly projectionStore: ProjectionStore.ProjectionStoreV2["Service"];
   readonly eventSink: EventSink.EventSinkV2["Service"];
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+  readonly onClearCommitted: (
+    entry: Entry,
+    threadId: ThreadId,
+    previousNativeThreadId: string,
+    providerThread: OrchestrationV2ProviderThread,
+  ) => Effect.Effect<void>;
 }) =>
   Effect.fn("ProviderSessionManager.persistIdleNativeIdentity")(
     function* (
@@ -76,6 +82,14 @@ export const makePersistIdleNativeIdentity = <Entry extends IdleSessionEntry>(de
           deps.runtimeKey(stored) === deps.runtimeKey(incoming)
         )
           return false;
+        const providerThread = {
+          ...stored,
+          nativeThreadRef: incoming.nativeThreadRef,
+          nativeConversationHeadRef: incoming.nativeConversationHeadRef,
+          nativeMetadata:
+            clearedFrom === undefined ? incoming.nativeMetadata : stored.nativeMetadata,
+          updatedAt: incoming.updatedAt,
+        };
         const { committed } = yield* deps.eventSink.writeIfProviderThreadUnchanged({
           expected: stored,
           events: [
@@ -89,18 +103,15 @@ export const makePersistIdleNativeIdentity = <Entry extends IdleSessionEntry>(de
               driver: incoming.driver,
               providerInstanceId: incoming.providerInstanceId,
               occurredAt: yield* DateTime.now,
-              payload: {
-                ...stored,
-                nativeThreadRef: incoming.nativeThreadRef,
-                nativeConversationHeadRef: incoming.nativeConversationHeadRef,
-                nativeMetadata:
-                  clearedFrom === undefined ? incoming.nativeMetadata : stored.nativeMetadata,
-                updatedAt: incoming.updatedAt,
-              },
+              payload: providerThread,
             },
           ],
         });
-        if (committed) return true;
+        if (committed) {
+          if (clearedFrom !== undefined)
+            yield* deps.onClearCommitted(entry, threadId, clearedFrom, providerThread);
+          return true;
+        }
       }
       yield* Effect.logWarning("orchestration-v2.driver-session.identity-change-raced", {
         providerSessionId: entry.runtime.providerSessionId,
