@@ -1584,6 +1584,7 @@ describe("WS Connect Vault loopback HTTP", () => {
           "/v1;a=1/ws-connect/vault/status",
           "/v1/ws-connect;a=1/vault/status",
           "/v1/ws-connect/%2e/vault/status",
+          "/v1/ws-connect/%76ault/../capabilities",
           vaultPaths.status + "/",
           vaultPaths.status + ";view=1",
         ]) {

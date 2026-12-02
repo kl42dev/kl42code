@@ -143,6 +143,7 @@ export function isVaultPath(url: string): boolean {
       String.fromCharCode(parseInt(byte, 16)),
     )
     .replaceAll("\\", "/");
+  if (vaultPrefix.test(decoded)) return true;
   const segments: Array<string> = [];
   for (const rawSegment of decoded.split("/")) {
     const segment = rawSegment.split(";", 1)[0];
