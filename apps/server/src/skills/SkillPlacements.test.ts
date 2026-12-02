@@ -348,11 +348,12 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
   });
 
   const makeThread = (
-    worktreePath: string,
+    worktreePath: string | null,
     projectId: ProjectId = PROJECT_1,
+    id: ThreadId = THREAD_1,
   ): OrchestrationV2AppThread =>
     ({
-      id: THREAD_1,
+      id,
       projectId,
       worktreePath,
       deletedAt: null,
@@ -691,6 +692,73 @@ describe("SkillPlacements (C3 Copy install)", () => {
                 assert.strictEqual(afterEviction.value.realizations.length, 1);
               }
             }
+          }).pipe(Effect.provide(fx.defaultLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "installs Copies via a checkout destination whose thread has no worktree on both 2-step and 1-step plans (R-68)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          const threadNoWt = ThreadId.make("thread-c3-no-wt");
+          fx.rows.threads.set(threadNoWt, fx.makeThread(null, PROJECT_1, threadNoWt));
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-no-wt",
+              componentId: "no-wt",
+              skillMd: "---\nname: no-wt\ndescription: Thread without worktree\n---\nBody\n",
+            });
+            const destination = {
+              kind: "checkout" as const,
+              projectId: PROJECT_1,
+              threadId: threadNoWt,
+            };
+
+            const firstPreview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination,
+              leaf: "NoWt-TwoStep",
+              ref,
+            });
+            assert.strictEqual(firstPreview.status, "ready");
+            if (firstPreview.status !== "ready") return;
+            assert.deepStrictEqual(firstPreview.steps, ["ensure-git-exclude", "publish-copy"]);
+            const firstApplied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: firstPreview.reviewId,
+              requestId: SkillOperationRequestId.make("req-nowt-2step"),
+            });
+            assert.strictEqual(firstApplied.operation.status, "applied");
+
+            const secondPreview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination,
+              leaf: "NoWt-OneStep",
+              ref,
+            });
+            assert.strictEqual(secondPreview.status, "ready");
+            if (secondPreview.status !== "ready") return;
+            assert.deepStrictEqual(secondPreview.steps, ["publish-copy"]);
+            const secondApplied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: secondPreview.reviewId,
+              requestId: SkillOperationRequestId.make("req-nowt-1step"),
+            });
+            assert.strictEqual(secondApplied.operation.status, "applied");
           }).pipe(Effect.provide(fx.defaultLayer));
         }),
       ),

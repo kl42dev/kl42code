@@ -856,35 +856,14 @@ const make = Effect.gen(function* () {
     Effect.fn("SkillMutationTarget.proveDestinationRecovery")(
       function* (witness, expectedTargetIdentity, leaf) {
         if (!portableLeaf(leaf.normalize("NFC"))) return yield* refuse("invalid-leaf");
-        const threadId = witness.requested.kind === "checkout" ? witness.requested.threadId : null;
-        let destination: SkillMutationDestination;
-        if (witness.scope === "environment") {
-          if (witness.projectId !== null || threadId !== null) {
-            return yield* refuse("changed");
-          }
-          destination = { kind: "environment" };
-        } else if (witness.scope === "registered") {
-          if (witness.projectId === null || threadId !== null) {
-            return yield* refuse("changed");
-          }
-          destination = { kind: "registered", projectId: witness.projectId };
-        } else {
-          if (witness.projectId === null || threadId === null) {
-            return yield* refuse("changed");
-          }
-          destination = {
-            kind: "checkout",
-            projectId: witness.projectId,
-            threadId,
-          };
-        }
-
+        const destination: SkillMutationDestination = witness.requested;
         const owner = yield* locateOwner(destination);
         if (
           owner.scope !== witness.scope ||
           owner.projectId !== witness.projectId ||
           owner.checkoutKey !== witness.checkoutKey ||
           owner.workspaceRoot !== witness.workspaceRoot ||
+          owner.root.path !== witness.boundaryPath ||
           !sameIdentity(owner.root.identity, parseSkillIdentity(witness.boundaryIdentity))
         ) {
           return yield* refuse("changed");
@@ -894,10 +873,12 @@ const make = Effect.gen(function* () {
         }
         if (owner.git.kind === "owned" && witness.git.kind === "owned") {
           if (
+            owner.git.commonDir.path !== witness.git.commonDirPath ||
             !sameIdentity(
               owner.git.commonDir.identity,
               parseSkillIdentity(witness.git.commonDirIdentity),
             ) ||
+            owner.git.gitDir.path !== witness.git.gitDirPath ||
             !sameIdentity(owner.git.gitDir.identity, parseSkillIdentity(witness.git.gitDirIdentity))
           ) {
             return yield* refuse("changed");

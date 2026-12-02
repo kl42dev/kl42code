@@ -1568,6 +1568,42 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationTarget
               "changed",
             );
 
+            // Thread without a worktree resolves to registered scope while preserving thread binding in recovery.
+            fx.rows.thread = { ...fx.rows.thread!, worktreePath: null };
+            const noWtProved = yield* proofs.proveDestination(SESSION, CHECKOUT, "demo");
+            assert.strictEqual(noWtProved.scope, "registered");
+            assert.deepStrictEqual(noWtProved.checkoutWitness?.requested, CHECKOUT);
+            const noWtRecovered = yield* proofs.proveDestinationRecovery(
+              noWtProved.checkoutWitness!,
+              noWtProved.targetIdentity,
+              "demo",
+            );
+            assert.strictEqual(noWtRecovered.targetIdentity, noWtProved.targetIdentity);
+            // Switching the thread onto a worktree or deleting it invalidates recovery.
+            fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd };
+            yield* expectRefusal(
+              proofs.proveDestinationRecovery(
+                noWtProved.checkoutWitness!,
+                noWtProved.targetIdentity,
+                "demo",
+              ),
+              "changed",
+            );
+            fx.rows.thread = {
+              ...fx.rows.thread!,
+              worktreePath: null,
+              deletedAt: DateTime.makeUnsafe(AT),
+            };
+            yield* expectRefusal(
+              proofs.proveDestinationRecovery(
+                noWtProved.checkoutWitness!,
+                noWtProved.targetIdentity,
+                "demo",
+              ),
+              "wrong-checkout",
+            );
+            fx.rows.thread = { ...fx.rows.thread!, worktreePath: wt.cwd, deletedAt: null };
+
             // Cleaned-up worktree fails with checkout-fallback (never falls back to registered).
             yield* fx.fs.remove(wt.cwd, { recursive: true });
             yield* expectRefusal(
