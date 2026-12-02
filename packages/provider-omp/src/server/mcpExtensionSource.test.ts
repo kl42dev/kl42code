@@ -1,12 +1,91 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Execute the shipped extension at its native JavaScript boundary.
 import { expect, it, vi } from "@effect/vitest";
 import { renderActivePromptsBlock } from "@t3tools/provider-core/server/activePrompts";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
 import { OMP_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
+
+async function fileEditHook(runtimeMode: string) {
+  type Hook = (
+    event: { toolName: string; input: unknown },
+    context: { cwd?: string; ui: { confirm: (title: string, detail: string) => Promise<boolean> } },
+  ) => Promise<unknown>;
+  const hooks = new Map<string, Hook>();
+  const source = NodeModule.stripTypeScriptTypes(
+    OMP_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
+      "export default async function",
+      "async function",
+    ),
+  );
+  await NodeVM.runInNewContext(`${source}\nt3McpExtension(omp)`, {
+    process: { env: { T3_OMP_RUNTIME_MODE: runtimeMode } },
+    NodeFS,
+    NodePath,
+    omp: { on: (name: string, hook: Hook) => hooks.set(name, hook) },
+  });
+  return hooks.get("tool_call")!;
+}
+
+it.each([
+  ["write", { path: "././README.md", content: "About .git/config" }],
+  ["write", { path: ".gitignore", content: ".git", extra: true }],
+  ["write", { path: "scripts//check.sh", content: ".git/hooks" }],
+  ["write", { path: ".git.txt", content: "" }],
+  ["edit", { path: ".github/workflows/test.yml", old_string: ".git", new_string: ".git/config" }],
+  ["edit", { path: "README.md", paths: ["README.md"], input: '["README.md"#ABCD]\n+.git' }],
+  ["edit", { input: "*** Update File: README.md\n+.git/config" }],
+  ["edit", { path: "missing-source.txt", edits: [{ op: "update", rename: "ordinary.txt" }] }],
+  ["edit", { path: "a:notes.txt", rename: ".git" }],
+  ["write", { path: "file:///workspace/.git/config" }],
+  ["write", { path: "~/.git/config" }],
+  ["write", { path: "C:/workspace/.git/config" }],
+  ["edit", { paths: ["", false, {}, "notes.txt"], unknownPath: ".git/config" }],
+] as const)("keeps the automatic answer for an ordinary %s request %j", async (toolName, input) => {
+  const confirm = vi.fn(async () => false);
+  const hook = await fileEditHook("auto-accept-edits");
+  expect(await hook({ toolName, input }, { ui: { confirm } })).toBeUndefined();
+  expect(confirm).not.toHaveBeenCalled();
+});
+
+it("asks on presented Git metadata in Auto-accept edits", async () => {
+  const workspace = await NodeFSP.mkdtemp(NodePath.join(process.cwd(), ".t3-omp-metadata-"));
+  await using _workspace = {
+    [Symbol.asyncDispose]: () => NodeFSP.rm(workspace, { recursive: true }),
+  };
+  const metadata = NodePath.join(workspace, "sub", ".git");
+  await NodeFSP.mkdir(metadata, { recursive: true });
+  await NodeFSP.writeFile(NodePath.join(workspace, ".git"), "gitdir: ../repo");
+  await NodeFSP.symlink(metadata, NodePath.join(workspace, "alias"), "dir");
+  await NodeFSP.symlink(NodePath.join(workspace, "missing"), NodePath.join(workspace, "dangling"));
+  const hook = await fileEditHook("auto-accept-edits");
+  const confirm = vi.fn(async (_title: string, _detail: string) => false);
+  const context = { cwd: workspace, ui: { confirm } };
+  for (const [toolName, input] of [
+    ["write", { path: ".git/config", content: "" }],
+    ["write", { path: ".git", content: "gitdir: ../repo" }],
+    ["edit", { paths: ["README.md", "sub/.git/hooks/create", null], input: "hashline patch" }],
+    ["edit", { path: ".GIT/config", paths: [".GIT/config"], input: "hashline patch" }],
+    ["edit", { path: "alias/new-config" }],
+    ["edit", { path: "ordinary.txt", edits: [{ op: "update", rename: ".git/config" }] }],
+  ] as const) {
+    expect(await hook({ toolName, input }, context)).toEqual({
+      block: true,
+      reason: `${toolName} was declined in T3 Code.`,
+    });
+    expect(confirm.mock.lastCall?.[1]).toContain("Targets Git metadata.");
+  }
+  for (const path of [`/${workspace}/notes.txt`, "dangling/notes.txt", "../notes.txt"]) {
+    expect(await hook({ toolName: "write", input: { path } }, context)).toBeUndefined();
+  }
+  const request = { toolName: "edit", input: { path: ".git/config" } };
+  expect(await hook(request, { ui: { confirm: async () => true } })).toBeUndefined();
+  expect(await (await fileEditHook("full-access"))(request, context)).toBeUndefined();
+  expect(confirm).toHaveBeenCalledTimes(6);
+});
 
 it.each([false, true])(
   "registers MCP tools and gates linking guidance when enabled=%s",
@@ -54,7 +133,9 @@ it.each([false, true])(
       },
       AbortSignal,
       console,
+      NodeFS,
       NodeFSP,
+      NodePath,
       Type: { Unsafe: (schema: unknown) => schema },
       omp: {
         on: (name: string, hook: Hook) => hooks.set(name, hook),

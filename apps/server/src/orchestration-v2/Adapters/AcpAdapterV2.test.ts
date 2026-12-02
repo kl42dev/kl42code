@@ -11113,6 +11113,280 @@ describe("AcpAdapterV2", () => {
       };
     };
 
+    type PermissionCase = {
+      readonly toolCall: Partial<EffectAcpSchema.RequestPermissionRequest["toolCall"]>;
+      readonly tracked?: Partial<EffectAcpSchema.RequestPermissionRequest["toolCall"]>;
+      readonly child?: boolean;
+      readonly options?: EffectAcpSchema.RequestPermissionRequest["options"];
+      readonly expected: string | null;
+    };
+
+    const verifyEditPermissions = Effect.fnUntraced(function* (
+      permissionCases: (workspace: string) => ReadonlyArray<PermissionCase>,
+      runtimeMode: "auto-accept-edits" | "full-access" = "auto-accept-edits",
+      policyOverrides: { readonly approvalPolicy?: string; readonly sandboxPolicy?: unknown } = {},
+    ) {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const workspace = yield* fileSystem.makeTempDirectoryScoped({
+        directory: process.cwd(),
+        prefix: ".t3-acp-metadata-",
+      });
+      const metadata = NodePath.join(workspace, "sub", ".git");
+      yield* fileSystem.makeDirectory(metadata, { recursive: true });
+      yield* fileSystem.writeFileString(NodePath.join(workspace, ".git"), "gitdir: ../repo");
+      yield* fileSystem.symlink(metadata, NodePath.join(workspace, "alias"));
+      const selfInvocation = yield* resolveSelfInvocation();
+      const instanceId = ProviderInstanceId.make("acp-git-metadata");
+      const threadId = ThreadId.make("thread-acp-git-metadata");
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode,
+        interactionMode: "default",
+        cwd: workspace,
+        ...policyOverrides,
+      });
+      let permissionHandler: StubPermissionHandler | undefined;
+      let updateHandler: StubSessionUpdateHandler | undefined;
+      let acknowledgeResponse: AcpAdapterV2RuntimeInput["onOutgoingResponse"];
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          extractSubagentUpdate: (toolCall) =>
+            toolCall.toolCallId === "spawn-metadata-child"
+              ? {
+                  nativeTaskId: "metadata-child-task",
+                  childSessionId: "metadata-child-session",
+                  title: "Child",
+                  prompt: "Edit with a child session",
+                  model: null,
+                  status: "running",
+                  result: null,
+                }
+              : undefined,
+          makeRuntime: (runtimeInput) =>
+            Effect.sync(() => {
+              acknowledgeResponse = runtimeInput.onOutgoingResponse;
+              return makeStubRuntime({
+                onPermissionHandler: (handler) => {
+                  permissionHandler = handler;
+                },
+                onUpdateHandler: (handler) => {
+                  updateHandler = handler;
+                },
+                prompt: () => Effect.never,
+              });
+            }),
+        },
+      });
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("ps-acp-git-metadata"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      yield* runtime.startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+        }),
+      );
+      const cases = permissionCases(workspace);
+      if (cases.some((row) => row.child === true)) {
+        yield* updateHandler!({
+          sessionId: "sess-1",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "spawn-metadata-child",
+            title: "Spawn child",
+            kind: "other",
+            status: "in_progress",
+          },
+        });
+      }
+      for (const [index, row] of cases.entries()) {
+        const toolCallId = `metadata-case-${index}`;
+        const sessionId = row.child === true ? "metadata-child-session" : "sess-1";
+        if (row.tracked !== undefined) {
+          yield* updateHandler!({
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              kind: "edit",
+              ...row.tracked,
+              toolCallId,
+              title: row.tracked.title ?? "Tracked edit",
+            },
+          });
+        }
+        const permission = yield* permissionHandler!(
+          {
+            sessionId,
+            toolCall: { kind: "edit", ...row.toolCall, toolCallId },
+            options: row.options ?? [
+              { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+              { optionId: "reject-once", name: "Reject once", kind: "reject_once" },
+            ],
+          },
+          { requestId: toolCallId, method: "session/request_permission" },
+        ).pipe(Effect.forkScoped);
+        const result = yield* Effect.raceFirst(
+          Fiber.join(permission).pipe(Effect.map((response) => ({ response }) as const)),
+          runtime.events.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "approval_request" &&
+                event.turnItem.nativeItemRef?.nativeId === toolCallId,
+            ),
+            Stream.runHead,
+            Effect.map((event) => ({ event: Option.getOrThrow(event) }) as const),
+          ),
+        );
+        if ("response" in result) {
+          const outcome = result.response.outcome;
+          assert.equal(
+            outcome.outcome === "selected" ? outcome.optionId : null,
+            row.expected,
+            toolCallId,
+          );
+          yield* acknowledgeResponse!(toolCallId);
+        } else {
+          const event = result.event;
+          if (event.type !== "turn_item.updated" || event.turnItem.type !== "approval_request") {
+            return yield* Effect.die("Expected an ACP approval request");
+          }
+          assert.equal(row.expected, "ask", toolCallId);
+          assert.equal(event.turnItem.reason, "Targets Git metadata.");
+          const reply = yield* runtime
+            .respondToRuntimeRequest({ requestId: event.turnItem.requestId, decision: "decline" })
+            .pipe(Effect.forkScoped);
+          assert.deepEqual((yield* Fiber.join(permission)).outcome, {
+            outcome: "selected",
+            optionId: "reject-once",
+          });
+          yield* acknowledgeResponse!(toolCallId);
+          yield* Fiber.join(reply);
+        }
+      }
+    });
+
+    it.effect("keeps the base replies for ordinary ACP requests", () =>
+      verifyEditPermissions(() => [
+        { toolCall: {}, expected: "allow-once" },
+        {
+          toolCall: { title: ".git/config", rawOutput: { path: ".git/config" } },
+          tracked: { rawOutput: { path: ".git/config" } },
+          expected: "allow-once",
+        },
+        {
+          toolCall: {
+            locations: [{ path: ".gitignore" }, { path: "" }],
+            content: [{ type: "diff", path: ".git.txt", newText: "Mentions .git/config" }],
+            rawInput: { paths: [null, false, {}, ".github/README.md"], unknown: ".git/config" },
+          },
+          expected: "allow-once",
+        },
+        { toolCall: { rawInput: JSON.stringify({ path: ".git/config" }) }, expected: "allow-once" },
+        {
+          toolCall: { kind: "move", locations: [{ path: "from" }, { path: "to" }] },
+          expected: "allow-once",
+        },
+        {
+          toolCall: { kind: "delete", rawInput: { file_path: "ordinary.txt" } },
+          options: [{ optionId: "remembered", name: "Always allow", kind: "allow_always" }],
+          expected: "remembered",
+        },
+        {
+          toolCall: { kind: "read", locations: [{ path: ".git/config" }] },
+          expected: "allow-once",
+        },
+        { toolCall: { locations: [{ path: ".git/config" }] }, options: [], expected: null },
+      ]).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect("asks on ACP mutation targets that the base would approve automatically", () =>
+      verifyEditPermissions((workspace) => [
+        { toolCall: { locations: [{ path: "" }, { path: ".git/config" }] }, expected: "ask" },
+        { toolCall: { kind: "delete", rawInput: { file_path: ".git" } }, expected: "ask" },
+        {
+          toolCall: { kind: "move", rawInput: { paths: ["from", "sub/.git/hooks/create"] } },
+          expected: "ask",
+        },
+        {
+          toolCall: { content: [{ type: "diff", path: ".GIT/config", newText: "" }] },
+          expected: "ask",
+        },
+        { toolCall: { locations: [{ path: "alias/new-config" }] }, expected: "ask" },
+        {
+          toolCall: { locations: [{ path: "ordinary.txt" }], rawInput: { path: "ordinary.txt" } },
+          tracked: { locations: [{ path: ".git/config" }], rawInput: { path: "ordinary.txt" } },
+          expected: "ask",
+        },
+        {
+          toolCall: { rawInput: { path: "ordinary.txt" } },
+          tracked: { rawInput: { path: ".git/config" } },
+          expected: "ask",
+        },
+        {
+          child: true,
+          toolCall: { content: [{ type: "diff", path: "ordinary.txt", newText: "" }] },
+          tracked: { content: [{ type: "diff", path: ".git/config", newText: "" }] },
+          expected: "ask",
+        },
+        {
+          toolCall: {
+            kind: "move",
+            content: [
+              {
+                type: "diff",
+                changes: [
+                  {
+                    operation: "move",
+                    oldPath: NodePath.join(workspace, ".git", "config"),
+                    path: NodePath.join(workspace, "ordinary.txt"),
+                  },
+                ],
+              },
+            ],
+          },
+          expected: "ask",
+        },
+      ]).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect("keeps unrestricted ACP Full access approvals", () =>
+      verifyEditPermissions(
+        () => [{ toolCall: { locations: [{ path: ".git/config" }] }, expected: "allow-once" }],
+        "full-access",
+      ).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect("keeps workspace-write denials with metadata only in the tracked tool", () =>
+      verifyEditPermissions(
+        () => [
+          {
+            toolCall: {},
+            tracked: { locations: [{ path: ".git/config" }] },
+            expected: "reject-once",
+          },
+          { toolCall: { locations: [{ path: "sub/.git/config" }] }, expected: "ask" },
+        ],
+        "auto-accept-edits",
+        { approvalPolicy: "never", sandboxPolicy: { type: "workspaceWrite" } },
+      ).pipe(Effect.provide(layerTest)),
+    );
+
     const settleStubTurn = (
       runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
       updateHandler: StubSessionUpdateHandler,

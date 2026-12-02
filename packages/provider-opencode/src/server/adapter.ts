@@ -10,6 +10,7 @@ import type {
   ToolPart,
 } from "@opencode-ai/sdk/v2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { GIT_METADATA_GLOB_PATTERNS } from "@t3tools/shared/gitMetadataPath";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import {
@@ -979,6 +980,42 @@ export function openCodeChildPermissionRules(
   return [...parentRules, ...childSpecificRules];
 }
 
+const gitMetadataEditRules: PermissionRuleset = GIT_METADATA_GLOB_PATTERNS.map((pattern) => ({
+  permission: "edit",
+  pattern,
+  action: "ask",
+}));
+
+function automaticEditAllowIndex(rules: PermissionRuleset): number {
+  return rules.findIndex(
+    (rule) => rule.permission === "edit" && rule.pattern === "*" && rule.action === "allow",
+  );
+}
+
+function withGitMetadataEditRules(
+  rules: PermissionRuleset,
+  parentRules = rules,
+): PermissionRuleset {
+  const index = automaticEditAllowIndex(parentRules);
+  return index < 0 ? rules : rules.toSpliced(index + 1, 0, ...gitMetadataEditRules);
+}
+
+function withoutInheritedGitMetadataEditRules(
+  rules: PermissionRuleset,
+  previousParentRules: PermissionRuleset,
+): PermissionRuleset {
+  const index = automaticEditAllowIndex(previousParentRules);
+  if (index < 0) return rules;
+  const installedPrefix = [...previousParentRules.slice(0, index + 1), ...gitMetadataEditRules];
+  // Only remove the inherited block, even if a reported child rule has the same pattern.
+  return installedPrefix.every((rule, position) => {
+    const installed = rules[position];
+    return installed !== undefined && permissionRuleEquals(rule, installed);
+  })
+    ? rules.toSpliced(index + 1, gitMetadataEditRules.length)
+    : rules;
+}
+
 /** Boundaries are exclusive: use the next user message, or omit at head to retain the selected turn. */
 export function openCodeBoundaryAfterProviderTurn(
   providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>,
@@ -1801,9 +1838,15 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               () => client.session.get({ sessionID: childSessionId }),
             );
             const nativeChildSession = unwrapData("session.get", childSessionResponse);
-            const childPermission = openCodeChildPermissionRules(
-              turn.runtimePolicy,
-              nativeChildSession.permission ?? [],
+            const childPermission = withGitMetadataEditRules(
+              openCodeChildPermissionRules(
+                turn.runtimePolicy,
+                withoutInheritedGitMetadataEditRules(
+                  nativeChildSession.permission ?? [],
+                  threads.get(childSessionId)?.inheritedPermission ?? [],
+                ),
+              ),
+              openCodePermissionRules(turn.runtimePolicy),
             );
             yield* sdkCall(
               "session.update",
@@ -4025,8 +4068,15 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             const previous = target.permission;
             const permission =
               target.parentSubagent === null
-                ? parentRules
-                : openCodeChildPermissionRules(policy, previous, target.inheritedPermission);
+                ? withGitMetadataEditRules(parentRules)
+                : withGitMetadataEditRules(
+                    openCodeChildPermissionRules(
+                      policy,
+                      withoutInheritedGitMetadataEditRules(previous, target.inheritedPermission),
+                      target.inheritedPermission,
+                    ),
+                    parentRules,
+                  );
             if (
               permission.length !== previous.length ||
               !permission.every((rule, index) => permissionRuleEquals(rule, previous[index]!))
@@ -4281,7 +4331,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   providerThread: threadInput.existingProviderThread,
                 });
               }
-              const permission = openCodePermissionRules(threadInput.runtimePolicy);
+              const permission = withGitMetadataEditRules(
+                openCodePermissionRules(threadInput.runtimePolicy),
+              );
               // OpenCode generates a title only when session.create leaves it unset.
               const response = yield* sdkCall("session.create", { permission }, () =>
                 client.session.create({ permission }),
@@ -5137,7 +5189,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 yield* sdkCall("session.update", { sessionID: fork.id }, () =>
                   client.session.update({
                     sessionID: fork.id,
-                    permission: openCodePermissionRules(input.runtimePolicy),
+                    permission: withGitMetadataEditRules(
+                      openCodePermissionRules(input.runtimePolicy),
+                    ),
                   }),
                 );
                 const clearedRollbackUsage = stripPolicyMeasurement(

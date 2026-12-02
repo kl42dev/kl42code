@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Pi extensions run outside Effect; these tests exercise their native filesystem boundary.
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
@@ -42,6 +43,7 @@ async function loadHooks(
   );
   await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
     process: { env: {}, argv },
+    NodeFS,
     NodeFSP,
     NodePath,
     stripFrontmatter: (content: string) => content,
@@ -472,6 +474,77 @@ describe("Pi MCP tool schemas", () => {
 });
 
 describe("Pi tool discovery permissions", () => {
+  const fileEditHook = async (runtimeMode: string) => {
+    const bridge = await loadMcpBridge({ runtimeMode });
+    return bridge.handlers.get("tool_call") as unknown as (
+      event: { toolName: string; input: unknown },
+      context: {
+        cwd?: string;
+        ui: { confirm: (title: string, detail: string) => Promise<boolean> };
+      },
+    ) => Promise<unknown>;
+  };
+
+  it.each([
+    ["write", { path: "././README.md", content: "About .git/config" }],
+    ["write", { path: ".gitignore", content: ".git", extra: true }],
+    ["write", { path: "scripts//check.sh", content: ".git/hooks" }],
+    ["write", { path: ".git.txt", content: ".git" }],
+    ["edit", { path: ".github/settings", edits: [{ oldText: ".git", newText: ".git/config" }] }],
+    ["edit", { path: "a:notes.txt", newText: ".git" }],
+    ["write", { path: "file:///workspace/.git/config" }],
+    ["edit", { path: "~/.git/config" }],
+    ["edit", { path: "C:/workspace/.git/config" }],
+    ["edit", { paths: ["", false, {}, "notes.txt"], unknownPath: ".git/config" }],
+    ["edit", { input: "*** Update File: .git/config" }],
+  ] as const)(
+    "keeps the automatic answer for an ordinary %s request %j",
+    async (toolName, input) => {
+      const hook = await fileEditHook("auto-accept-edits");
+      const confirm = vi.fn(async () => false);
+      assert.isUndefined(await hook({ toolName, input }, { ui: { confirm } }));
+      assert.equal(confirm.mock.calls.length, 0);
+    },
+  );
+
+  it("asks on presented Git metadata in Auto-accept edits", async () => {
+    const workspace = await NodeFSP.mkdtemp(NodePath.join(process.cwd(), ".t3-pi-metadata-"));
+    await using _workspace = {
+      [Symbol.asyncDispose]: () => NodeFSP.rm(workspace, { recursive: true }),
+    };
+    const metadata = NodePath.join(workspace, "sub", ".git");
+    await NodeFSP.mkdir(metadata, { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(workspace, ".git"), "gitdir: ../repo");
+    await NodeFSP.symlink(metadata, NodePath.join(workspace, "alias"), "dir");
+    await NodeFSP.symlink(
+      NodePath.join(workspace, "missing"),
+      NodePath.join(workspace, "dangling"),
+    );
+    const hook = await fileEditHook("auto-accept-edits");
+    const confirm = vi.fn(async (_title: string, _detail: string) => false);
+    const context = { cwd: workspace, ui: { confirm } };
+    for (const [toolName, input] of [
+      ["write", { path: ".git/config", content: "" }],
+      ["write", { path: ".git", content: "gitdir: ../repo" }],
+      ["edit", { paths: ["", {}, "sub/.git/hooks/create"] }],
+      ["edit", { path: ".GIT/config", edits: [{ oldText: "old", newText: "new" }] }],
+      ["edit", { path: "alias/new-config" }],
+    ] as const) {
+      assert.deepEqual(await hook({ toolName, input }, context), {
+        block: true,
+        reason: `${toolName} was declined in T3 Code.`,
+      });
+      assert.include(confirm.mock.lastCall?.[1], "Targets Git metadata.");
+    }
+    for (const path of [`/${workspace}/notes.txt`, "dangling/notes.txt", "../notes.txt"]) {
+      assert.isUndefined(await hook({ toolName: "write", input: { path } }, context));
+    }
+    const request = { toolName: "edit", input: { path: ".git/config" } };
+    assert.isUndefined(await hook(request, { ui: { confirm: async () => true } }));
+    assert.isUndefined(await (await fileEditHook("full-access"))(request, context));
+    assert.equal(confirm.mock.calls.length, 5);
+  });
+
   it.each(["approval-required", "auto-accept-edits", "auto"])(
     "allows annotated T3 reads in %s while gating mutations and replacements",
     async (runtimeMode) => {
@@ -541,6 +614,8 @@ describe("Pi tool discovery permissions", () => {
     );
     await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
       process: { env: { T3_PI_RUNTIME_MODE: "approval-required" } },
+      NodeFS,
+      NodePath,
       pi: {
         on: (name: string, handler: ToolCallHook) => {
           if (name === "tool_call") toolCall = handler;
@@ -617,6 +692,8 @@ async function loadRequestHook() {
   );
   await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
     process: { env: {} },
+    NodeFS,
+    NodePath,
     pi: {
       on: (name: string, handler: RequestHook) => handlers.set(name, handler),
       registerCommand: (name: string, options: { handler: CommandHandler }) =>

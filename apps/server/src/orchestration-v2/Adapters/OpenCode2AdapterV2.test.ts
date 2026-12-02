@@ -220,7 +220,9 @@ const directoryModels = (directory: string): ReadonlyArray<ProviderReplayEntry> 
 ];
 
 const bigPickle: ModelSelection = { instanceId, model: "opencode/big-pickle" };
-const policy = (runtimeMode: "full-access" | "approval-required" = "full-access") => ({
+const policy = (
+  runtimeMode: "full-access" | "approval-required" | "auto-accept-edits" = "full-access",
+) => ({
   runtimeMode,
   interactionMode: "default" as const,
   cwd: WORK,
@@ -3722,6 +3724,52 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       assert.equal((yield* Fiber.join(created)).nativeThreadRef?.nativeId, SESSION);
     }),
   );
+  it.effect.each(["auto-accept-edits", "approval-required", "full-access"] as const)(
+    "installs Git metadata asks only after the automatic edit allow in %s",
+    (runtimeMode) =>
+      Effect.gen(function* () {
+        const gitRules = [".git", ".giT", ".gIt", ".gIT", ".Git", ".GiT", ".GIt", ".GIT"].flatMap(
+          (name) =>
+            [name, `${name}/**`, `**/${name}`, `**/${name}/**`].map((resource) => ({
+              action: "edit",
+              resource,
+              effect: "ask",
+            })),
+        );
+        const permissions =
+          runtimeMode === "full-access"
+            ? [{ action: "*", resource: "*", effect: "allow" }, ...mcpRules]
+            : runtimeMode === "approval-required"
+              ? supervisedRules
+              : [
+                  supervisedRules[0],
+                  { action: "edit", resource: "*", effect: "allow" },
+                  ...gitRules,
+                  ...supervisedRules.slice(2),
+                ];
+        const runtime = yield* openCode2ReplayRuntime([
+          ...opening,
+          ...(runtimeMode === "full-access"
+            ? []
+            : [out("agent.list", "<any>"), reply("agent.list", agentList)]),
+          out("session.create", {
+            location: { directory: WORK },
+            model: { providerID: "opencode", id: "big-pickle" },
+            permissions,
+          }),
+          replyData("session.create", sessionInfo({ permissions })),
+        ]);
+        assert.equal(
+          (yield* runtime.ensureThread({
+            threadId,
+            modelSelection: bigPickle,
+            runtimePolicy: policy(runtimeMode),
+          })).nativeThreadRef?.nativeId,
+          SESSION,
+        );
+      }),
+  );
+
   it.effect("allows a thread's other folders, except ones whose path would match siblings", () =>
     Effect.gen(function* () {
       const permissions = [

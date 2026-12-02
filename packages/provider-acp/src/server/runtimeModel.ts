@@ -49,6 +49,7 @@ export interface AcpToolCallState {
   readonly status?: "pending" | "inProgress" | "requiresAction" | "completed" | "failed";
   readonly command?: string;
   readonly detail?: string;
+  readonly permissionLocations?: ReadonlyArray<EffectAcpSchema.ToolCallLocation> | null;
   readonly data: Record<string, unknown>;
 }
 
@@ -960,7 +961,7 @@ function parseTypedToolCallState(
     readonly trackedKind?: string | undefined;
   },
 ): AcpToolCallState | undefined {
-  return makeToolCallState(
+  const state = makeToolCallState(
     {
       toolCallId: event.toolCallId,
       name: event.name,
@@ -975,6 +976,10 @@ function parseTypedToolCallState(
     },
     options,
   );
+  // Display locations can come from tool output, which is not a permission target.
+  return state === undefined || event.locations === undefined
+    ? state
+    : { ...state, permissionLocations: event.locations };
 }
 
 export function mergeToolCallState(
@@ -987,6 +992,10 @@ export function mergeToolCallState(
   const status = next.data.status === null ? next.status : (next.status ?? previous?.status);
   const command = next.command ?? previous?.command;
   const detail = next.detail ?? previous?.detail;
+  const permissionLocations =
+    next.permissionLocations === undefined
+      ? previous?.permissionLocations
+      : next.permissionLocations;
   const data = mergeToolActivityData(previous?.data, next.data) ?? next.data;
   return {
     toolCallId: next.toolCallId,
@@ -995,6 +1004,7 @@ export function mergeToolCallState(
     ...(status ? { status } : {}),
     ...(command ? { command } : {}),
     ...(detail ? { detail } : {}),
+    ...(permissionLocations === undefined ? {} : { permissionLocations }),
     data,
   };
 }

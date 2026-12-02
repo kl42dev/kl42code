@@ -1,6 +1,7 @@
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as NodeURL from "node:url";
+import { GIT_METADATA_GLOB_PATTERNS } from "@t3tools/shared/gitMetadataPath";
 
 import {
   AbsolutePath,
@@ -484,6 +485,20 @@ const sessionRules = (
   ...paths,
   ...mcpRules(mcpServerName),
 ];
+
+function withGitMetadataEditRules(rules: ReadonlyArray<Rule>): ReadonlyArray<Rule> {
+  const index = rules.findIndex((entry) => entry.action === "edit" && entry.resource === "*");
+  if (rules[index]?.effect !== "allow") return rules;
+  return rules.toSpliced(
+    index + 1,
+    0,
+    ...GIT_METADATA_GLOB_PATTERNS.map((resource): Rule => ({
+      action: "edit",
+      resource,
+      effect: "ask",
+    })),
+  );
+}
 
 const sameRules = (left: ReadonlyArray<Rule> | undefined, right: ReadonlyArray<Rule>) =>
   left?.length === right.length &&
@@ -4184,11 +4199,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         policy.runtimeMode === "full-access" && !plan
           ? []
           : yield* pathsFor(thread.directory, plan ? [thread.agent, "plan"] : [thread.agent]);
-      return sessionRules(
-        policy,
-        paths,
-        policy.runtimeMode === "full-access" ? [] : thread.grants,
-        appThreadId === null ? null : yield* mcpServerNameFor(appThreadId),
+      return withGitMetadataEditRules(
+        sessionRules(
+          policy,
+          paths,
+          policy.runtimeMode === "full-access" ? [] : thread.grants,
+          appThreadId === null ? null : yield* mcpServerNameFor(appThreadId),
+        ),
       );
     });
 
