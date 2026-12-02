@@ -504,3 +504,110 @@ it.effect(
       assert.deepEqual(events, []);
     }).pipe(Effect.provide(layerHost)),
 );
+
+it.effect(
+  "doctorCommand reports a plain missing database read-only when the T3 home does not exist",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* acquireIsolatedHomeFixture("t3-doctor-absent-", {
+        createStateDir: false,
+      });
+      const envLayer = Layer.mergeAll(
+        fixture.hostLayer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_HOME: fixture.baseDir } })),
+        Layer.succeed(GlobalFlag.LogLevel, Option.none()),
+      );
+      const run = Command.runWith(doctorCommand, { version: "0.0.0-test" });
+
+      for (const args of [
+        [],
+        ["--dry-run"],
+        ["--base-dir", fixture.baseDir],
+        ["--base-dir", fixture.baseDir, "--fix"],
+        ["--base-dir", fixture.baseDir, "--dry-run"],
+        ["--base-dir", fixture.baseDir, "--fix", "--dry-run"],
+      ] as const) {
+        const err = yield* run(args).pipe(Effect.provide(envLayer), Effect.flip);
+        assert.equal(
+          err._tag,
+          "DatabaseMissingError",
+          `expected DatabaseMissingError for ${args.join(" ") || "(default)"}, got ${err._tag}: ${err.message}`,
+        );
+        assert.equal(err.message, "No existing T3 Code database was found in this data directory.");
+        assert.isFalse(
+          yield* fs.exists(fixture.baseDir),
+          "absent home baseDir must not be created",
+        );
+        assert.isFalse(
+          yield* fs.exists(fixture.stateDir),
+          "absent home stateDir must not be created",
+        );
+        assert.isFalse(
+          yield* fs.exists(secretStoreLockPath(fixture.stateDir)),
+          "absent home must not create secret-store.lock",
+        );
+      }
+    }).pipe(Effect.provide(layerHost)),
+);
+
+it.effect(
+  "doctorCommand --dry-run with explicit --base-dir never creates a missing coordination lock and still refuses a fenced home",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const fixture = yield* acquireIsolatedHomeFixture("t3-doctor-dryrun-", {
+        createStateDir: true,
+      });
+      yield* SqlClient.SqlClient.use((sql) => sql`CREATE TABLE fixture (id INTEGER)`).pipe(
+        Effect.provide(
+          NodeSqliteClient.layer({ filename: path.join(fixture.stateDir, "statev2.sqlite") }),
+        ),
+      );
+      const output: string[] = [];
+      const captureConsole = Layer.succeed(Console.Console, {
+        ...globalThis.console,
+        log: (...args: ReadonlyArray<unknown>) => {
+          output.push(...args.join(" ").split("\n"));
+        },
+      });
+      const envLayer = Layer.mergeAll(
+        fixture.hostLayer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_HOME: fixture.baseDir } })),
+        Layer.succeed(GlobalFlag.LogLevel, Option.none()),
+        captureConsole,
+      );
+      const run = Command.runWith(doctorCommand, { version: "0.0.0-test" });
+
+      for (const args of [
+        ["--base-dir", fixture.baseDir, "--dry-run"],
+        ["--base-dir", fixture.baseDir, "--fix", "--dry-run"],
+      ] as const) {
+        output.length = 0;
+        yield* run(args).pipe(Effect.provide(envLayer));
+        assert.isFalse(
+          yield* fs.exists(secretStoreLockPath(fixture.stateDir)),
+          `--dry-run (${args.join(" ")}) must not create secret-store.lock`,
+        );
+        const combined = output.join("\n");
+        assert.include(
+          combined,
+          "Cannot inspect this T3 home without initializing its coordination lock.",
+        );
+        assert.include(combined, "Dry run: nothing changed.");
+      }
+
+      // Fenced home must still fail under --dry-run without creating secret-store.lock.
+      yield* fs.writeFileString(
+        path.join(fixture.stateDir, "environment-restore-journal.json"),
+        '{"version":1}\n',
+      );
+      const fencedErr = yield* run(["--base-dir", fixture.baseDir, "--dry-run"]).pipe(
+        Effect.provide(envLayer),
+        Effect.flip,
+      );
+      assert.equal(fencedErr._tag, "SecretStoreAdmissionError");
+      assert.isFalse(yield* fs.exists(secretStoreLockPath(fixture.stateDir)));
+    }).pipe(Effect.provide(layerHost)),
+);

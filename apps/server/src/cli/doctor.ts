@@ -143,7 +143,26 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
   const stateDir = paths.stateDir ?? path.dirname(paths.serverRuntimeStatePath);
   const baseDir = paths.baseDir ?? path.dirname(stateDir);
   const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
+  const stateDirStatus = SecretStoreAdmission.probeStateDirectoryStatus(stateDir);
+  if (stateDirStatus === "absent") {
+    return yield* new DatabaseMaintenance.DatabaseMissingError({ path: databasePath });
+  }
+  if (stateDirStatus === "not_directory") {
+    return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
+      reason: "unsafe_layout",
+      baseDir,
+      stateDir,
+    });
+  }
+  if (stateDirStatus === "error") {
+    return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
+      reason: "lock_io",
+      baseDir,
+      stateDir,
+    });
+  }
 
+  const canCreateLock = explicitBase && !options.dryRun;
   // Short shared inspection scope closes completely before prompting or stopping the service.
   const inspected = yield* Effect.scoped(
     Effect.gen(function* () {
@@ -152,7 +171,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
         stateDir,
         mode: "shared",
         busyTimeoutMs: 0,
-        createIfMissing: explicitBase,
+        createIfMissing: canCreateLock,
       });
       return yield* maintenance.inspect(databasePath);
     }),
@@ -160,7 +179,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
     Effect.asSome,
     Effect.catchIf(
       (error) =>
-        !explicitBase &&
+        !canCreateLock &&
         SecretStoreAdmission.isSecretStoreAdmissionError(error) &&
         error.reason === "lock_missing",
       () =>
@@ -172,7 +191,9 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
 
   if (Option.isNone(inspected)) {
     yield* Console.log(
-      `Cannot inspect this T3 home without initializing its coordination lock. Pass --base-dir ${baseDir} to inspect or repair it (for example, \`t3 doctor --base-dir ${baseDir}\` or \`t3 doctor --fix --base-dir ${baseDir}\`).`,
+      options.dryRun
+        ? `Cannot inspect this T3 home without initializing its coordination lock. Run \`t3 doctor --base-dir ${baseDir}\` without \`--dry-run\` (or start T3 Code) to initialize it first.\n\nDry run: nothing changed.`
+        : `Cannot inspect this T3 home without initializing its coordination lock. Pass --base-dir ${baseDir} to inspect or repair it (for example, \`t3 doctor --base-dir ${baseDir}\` or \`t3 doctor --fix --base-dir ${baseDir}\`).`,
     );
     return;
   }
@@ -309,12 +330,11 @@ export const doctorCommand = Command.make("doctor", {
       }
       const logLevel = yield* GlobalFlag.LogLevel;
       const hasExplicitBaseDir = Option.isSome(explicitBaseDir);
+      const canCreateLock = hasExplicitBaseDir && !flags.dryRun;
       const config = yield* resolveCliAuthConfig(
         { ...flags, baseDir: explicitBaseDir },
         logLevel,
-        hasExplicitBaseDir
-          ? undefined
-          : { createLockIfMissing: false, skipSettingsOnMissingLock: true },
+        canCreateLock ? undefined : { createLockIfMissing: false, skipSettingsOnMissingLock: true },
       );
       yield* runDoctor(config, {
         fix: flags.fix,
