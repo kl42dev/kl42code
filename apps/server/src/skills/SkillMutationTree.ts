@@ -260,26 +260,47 @@ function newDirectory(
   return { fd, identity: identity(observed) };
 }
 
-function newSetupDirectory(held: Held, parent: number, name: string, device: bigint, mask: number) {
+function newSetupDirectory(
+  held: Held,
+  parent: number,
+  name: string,
+  device: bigint,
+  mask: number,
+  requiresWritableChild: boolean,
+) {
   const { native } = held;
-  const created = newDirectory(held, parent, name, device);
-  const createdStat = native.stat(created.fd);
-  const inheritedSgid = createdStat.mode & 0o2000;
   const targetPermissions = 0o777 & ~mask;
-  native.chmod(created.fd, inheritedSgid | targetPermissions);
-  native.sync(created.fd);
+  const requiredOwnerBits = requiresWritableChild ? 0o700 : 0o500;
+  if ((targetPermissions & requiredOwnerBits) !== requiredOwnerBits) {
+    conflict();
+  }
+  native.mkdir(parent, name);
+  held.changed = true;
+  const observed = native.statAt(parent, name);
+  if (
+    observed?.kind !== "directory" ||
+    (observed.mode & ~0o2700) !== 0 ||
+    (observed.mode & 0o500) !== 0o500
+  ) {
+    conflict();
+  }
+  const fd = holdDirectory(held, parent, name, observed, device);
+  const createdStat = native.stat(fd);
+  const inheritedSgid = createdStat.mode & 0o2000;
+  native.chmod(fd, inheritedSgid | targetPermissions);
+  native.sync(fd);
   native.sync(parent);
   const after = native.statAt(parent, name);
   if (
     after?.kind !== "directory" ||
-    !sameIdentity(created.identity, after) ||
+    !sameIdentity(observed, after) ||
     (after.mode & ~0o2000) !== targetPermissions ||
     (inheritedSgid !== 0 && (after.mode & 0o2000) !== inheritedSgid)
   ) {
     conflict();
   }
-  rejectRepository(native, created.fd);
-  return created;
+  rejectRepository(native, fd);
+  return { fd, identity: identity(observed) };
 }
 
 function verifySetupParentsMatch(proof: ProvedSetupParents, expected: SetupImage) {
@@ -700,7 +721,14 @@ const make = Effect.gen(function* () {
       const mask = resolveCopyMask(configuredMask ?? readCopyMask());
       const name = setupNames[index];
       expectAbsent(native, parent, name);
-      const created = newSetupDirectory(held, parent, name, proof.boundary.identity.dev, mask);
+      const created = newSetupDirectory(
+        held,
+        parent,
+        name,
+        proof.boundary.identity.dev,
+        mask,
+        index === 0,
+      );
       if (index === 0) expectAbsent(native, created.fd, "skills");
       return index === 0
         ? ([created.identity, null] as const)
@@ -726,6 +754,7 @@ const make = Effect.gen(function* () {
         CLAUDE_DIRECTORY_NAME,
         proof.boundary.identity.dev,
         mask,
+        true,
       );
       expectAbsent(native, created.fd, CLAUDE_SKILLS_NAME);
       return created.identity;

@@ -1611,4 +1611,75 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       expect(nestedRepo.claude).toEqual({ kind: "unexpected", entryKind: "nested-repository" });
     }),
   );
+
+  it.effect(
+    "applies R-28 mode under an owner-masking umask 0227 for .agents/skills and refuses unwriteable new parents before creating them",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+
+        // Prepare fixtures before setting owner-masking umask so temp directories remain writable.
+        const leafFixture = yield* fixture("missing");
+        NodeFS.mkdirSync(leafFixture.agents, 0o750);
+        NodeFS.chmodSync(leafFixture.agents, 0o750);
+        const existingAgents = leafFixture.setupProof().parents[0]!.identity;
+
+        const agentsFixture = yield* fixture("missing");
+
+        const claudeFixture = yield* fixture("present");
+        const presentParents: Tree.SetupImage = [
+          claudeFixture.setupProof().parents[0]!.identity,
+          claudeFixture.setupProof().parents[1]!.identity,
+        ];
+
+        const unreadableLeafFixture = yield* fixture("missing");
+        NodeFS.mkdirSync(unreadableLeafFixture.agents, 0o750);
+        NodeFS.chmodSync(unreadableLeafFixture.agents, 0o750);
+        const unreadableAgents = unreadableLeafFixture.setupProof().parents[0]!.identity;
+
+        const previousUmask = yield* Effect.acquireRelease(
+          Effect.sync(() => process.umask(0o227)),
+          (restored) =>
+            Effect.sync(() => {
+              process.umask(restored);
+            }),
+        );
+        expect(previousUmask).toBeTypeOf("number");
+
+        // 1. Existing writable .agents + missing .agents/skills under actual umask 0227 succeeds with 0550.
+        const leafCreated = yield* onTree((tree) =>
+          tree.createSetupParent(leafFixture.setupProof(), [existingAgents, null]),
+        ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.SkillCopyMask, 0o227));
+        expect(leafCreated[1]).not.toBeNull();
+        expect(NodeFS.lstatSync(leafFixture.parent).mode & 0o777).toBe(0o550);
+
+        // 2. Creating .agents under umask 0227 refuses conflict BEFORE mkdirat (next step needs owner write).
+        const agentsError = yield* Effect.flip(
+          onTree((tree) => tree.createSetupParent(agentsFixture.setupProof(), [null, null])).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.SkillCopyMask, 0o227),
+          ),
+        );
+        expect(agentsError.reason).toBe("conflict");
+        expect(diskImage(agentsFixture.agents)).toBeNull();
+
+        // 3. Creating .claude under umask 0227 refuses conflict BEFORE mkdirat (next step needs owner write).
+        const claudeError = yield* Effect.flip(
+          onTree((tree) =>
+            tree.createSetupClaudeParent(claudeFixture.setupProof(), presentParents),
+          ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.SkillCopyMask, 0o227)),
+        );
+        expect(claudeError.reason).toBe("conflict");
+        expect(diskImage(claudeFixture.path.join(claudeFixture.root, ".claude"))).toBeNull();
+
+        // 4. Mask clearing owner read/exec (0627 -> 0150) refuses .agents/skills BEFORE mkdirat.
+        const unreadableError = yield* Effect.flip(
+          onTree((tree) =>
+            tree.createSetupParent(unreadableLeafFixture.setupProof(), [unreadableAgents, null]),
+          ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.SkillCopyMask, 0o627)),
+        );
+        expect(unreadableError.reason).toBe("conflict");
+        expect(diskImage(unreadableLeafFixture.parent)).toBeNull();
+      }),
+  );
 });
