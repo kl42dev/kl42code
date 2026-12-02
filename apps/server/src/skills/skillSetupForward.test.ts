@@ -359,4 +359,136 @@ describe("skillSetupForward", () => {
       assert.isFalse(NodeFS.existsSync(fixture.path.join(fixture.repository, ".agents", "skills")));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "re-proves the reviewed Claude precondition before every step including when a tracked alias satisfies with no Claude step (R-56)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isSupportedPosixHost)) return;
+        const session = ordinarySession();
+        const registeredDestination = {
+          kind: "registered",
+          projectId: PRIMARY_PROJECT_ID,
+        } as const;
+
+        type MidOperationClaudeDriftCase = {
+          readonly name: string;
+          readonly setupCommittedAlias: boolean;
+          readonly triggerPoint: "after-reserve" | "after-step-0";
+          readonly drift: (repository: string) => void;
+          readonly expectedStatus: "conflict" | "partial";
+          readonly expectAgentsCreated: boolean;
+        };
+
+        const driftTable: ReadonlyArray<MidOperationClaudeDriftCase> = [
+          {
+            name: "tracked-alias-staged-deleted-after-reserve",
+            setupCommittedAlias: true,
+            triggerPoint: "after-reserve",
+            drift: (repository) => {
+              runFixtureGit(repository, "rm", "-q", "--cached", "--", ".claude/skills");
+            },
+            expectedStatus: "conflict",
+            expectAgentsCreated: false,
+          },
+          {
+            name: "tracked-alias-core-symlinks-disabled-after-step-0",
+            setupCommittedAlias: true,
+            triggerPoint: "after-step-0",
+            drift: (repository) => {
+              runFixtureGit(repository, "config", "core.symlinks", "false");
+            },
+            expectedStatus: "partial",
+            expectAgentsCreated: true,
+          },
+          {
+            name: "tracked-alias-replaced-inode-after-step-0",
+            setupCommittedAlias: true,
+            triggerPoint: "after-step-0",
+            drift: (repository) => {
+              NodeFS.unlinkSync(`${repository}/.claude/skills`);
+              NodeFS.symlinkSync("../.agents/skills", `${repository}/.claude/skills`);
+            },
+            expectedStatus: "partial",
+            expectAgentsCreated: true,
+          },
+          {
+            name: "planned-claude-core-symlinks-disabled-after-reserve",
+            setupCommittedAlias: false,
+            triggerPoint: "after-reserve",
+            drift: (repository) => {
+              runFixtureGit(repository, "config", "core.symlinks", "false");
+            },
+            expectedStatus: "conflict",
+            expectAgentsCreated: false,
+          },
+        ];
+
+        for (const row of driftTable) {
+          let repositoryPath = "";
+          let drifted = false;
+          const fixture = yield* makeSetupHarness({
+            initGit: true,
+            wrapJournal: (base) => ({
+              ...base,
+              reserve: (input, admission) =>
+                Effect.tap(base.reserve(input, admission), () =>
+                  Effect.sync(() => {
+                    if (row.triggerPoint === "after-reserve" && !drifted) {
+                      drifted = true;
+                      row.drift(repositoryPath);
+                    }
+                  }),
+                ),
+              markStepDone: (opId, ordinal, receipt) =>
+                Effect.tap(base.markStepDone(opId, ordinal, receipt), () =>
+                  Effect.sync(() => {
+                    if (row.triggerPoint === "after-step-0" && ordinal === 0 && !drifted) {
+                      drifted = true;
+                      row.drift(repositoryPath);
+                    }
+                  }),
+                ),
+            }),
+          });
+          repositoryPath = fixture.repository;
+
+          if (row.setupCommittedAlias) {
+            NodeFS.mkdirSync(fixture.path.join(fixture.repository, ".claude"), { recursive: true });
+            NodeFS.symlinkSync(
+              "../.agents/skills",
+              fixture.path.join(fixture.repository, ".claude", "skills"),
+            );
+            runFixtureGit(fixture.repository, "add", "--", ".claude/skills");
+            runFixtureGit(fixture.repository, "commit", "-qm", "Track matching alias");
+          }
+
+          const preview = yield* fixture.setup.previewSetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            destination: registeredDestination,
+            includeClaudeAlias: true,
+          });
+          assert.strictEqual(preview.status, "ready", row.name);
+          if (preview.status !== "ready") return;
+
+          const result = yield* fixture.setup.applySetup({
+            session,
+            environmentId: TEST_ENVIRONMENT_ID,
+            reviewId: preview.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r56-${row.name}`),
+          });
+          assert.strictEqual(result.operation.status, row.expectedStatus, row.name);
+          assert.strictEqual(
+            NodeFS.existsSync(fixture.path.join(fixture.repository, ".agents")),
+            row.expectAgentsCreated,
+            row.name,
+          );
+          assert.isFalse(
+            NodeFS.existsSync(fixture.path.join(fixture.repository, ".agents", "skills")),
+            row.name,
+          );
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

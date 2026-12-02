@@ -357,6 +357,54 @@ export const validateForwardAgainstReview = Effect.fn("SkillSetup.validateForwar
   },
 );
 
+function matchesReviewedClaudePrecondition(input: {
+  readonly fresh: Target.ProvedSetupTarget;
+  readonly includeClaudeAlias: boolean;
+  readonly initial: SetupForwardInitial;
+  readonly createdClaude: SkillTreeIdentity | null;
+}): boolean {
+  if (!input.includeClaudeAlias) {
+    return true;
+  }
+  const { fresh, initial, createdClaude } = input;
+  if (
+    fresh.git.kind !== "owned" ||
+    fresh.claude === null ||
+    fresh.claude.git.kind !== "checked" ||
+    !fresh.claude.git.coreSymlinks
+  ) {
+    return false;
+  }
+
+  if (initial.claudeSkills !== null) {
+    return (
+      initial.claude !== null &&
+      fresh.claude.git.indexStatus === "matching-alias" &&
+      fresh.claude.parent !== null &&
+      matchesSerializedIdentity(fresh.claude.parent.identity, initial.claude) &&
+      fresh.claude.alias.kind === "tracked-match" &&
+      fresh.claude.alias.target === SKILL_SETUP_CLAUDE_ALIAS_TARGET &&
+      matchesSerializedIdentity(fresh.claude.alias.identity, initial.claudeSkills.identity)
+    );
+  }
+
+  if (
+    fresh.claude.git.indexStatus !== "absent" ||
+    fresh.claude.git.headPresent ||
+    fresh.claude.alias.kind !== "absent"
+  ) {
+    return false;
+  }
+  if (createdClaude === null) {
+    return fresh.claude.parent === null;
+  }
+  return (
+    fresh.claude.parent !== null &&
+    fresh.claude.parent.identity.dev === createdClaude.dev &&
+    fresh.claude.parent.identity.ino === createdClaude.ino
+  );
+}
+
 export const sealForwardSetupPlan = Effect.fn("SkillSetup.applySetup.seal")(function* (
   deps: ForwardSetupDependencies,
   input: {
@@ -402,7 +450,13 @@ export const sealForwardSetupPlan = Effect.fn("SkillSetup.applySetup.seal")(func
         const fresh = freshResult.success;
         if (
           fresh.targetIdentity !== proved.targetIdentity ||
-          !matchesSerializedIdentity(fresh.boundary.identity, boundaryIdentity)
+          !matchesSerializedIdentity(fresh.boundary.identity, boundaryIdentity) ||
+          !matchesReviewedClaudePrecondition({
+            fresh,
+            includeClaudeAlias: metadata.includeClaudeAlias,
+            initial,
+            createdClaude: createdState.claude,
+          })
         ) {
           return {
             kind: "conflict",
@@ -472,17 +526,8 @@ export const sealForwardSetupPlan = Effect.fn("SkillSetup.applySetup.seal")(func
           } satisfies Executor.SkillOperationStepResult;
         }
 
-        const claudeGitReady =
-          fresh.git.kind === "owned" &&
-          fresh.claude !== null &&
-          fresh.claude.git.kind === "checked" &&
-          fresh.claude.git.coreSymlinks &&
-          fresh.claude.git.indexStatus === "absent" &&
-          !fresh.claude.git.headPresent;
-
         if (stepKind === "create-claude") {
           if (
-            !claudeGitReady ||
             createdState.agents === null ||
             createdState.agentsSkills === null ||
             fresh.parents[0] === null ||
@@ -490,9 +535,7 @@ export const sealForwardSetupPlan = Effect.fn("SkillSetup.applySetup.seal")(func
             fresh.parents[0].identity.dev !== createdState.agents.dev ||
             fresh.parents[0].identity.ino !== createdState.agents.ino ||
             fresh.parents[1].identity.dev !== createdState.agentsSkills.dev ||
-            fresh.parents[1].identity.ino !== createdState.agentsSkills.ino ||
-            fresh.claude?.parent !== null ||
-            fresh.claude?.alias.kind !== "absent"
+            fresh.parents[1].identity.ino !== createdState.agentsSkills.ino
           ) {
             return {
               kind: "conflict",
@@ -521,7 +564,6 @@ export const sealForwardSetupPlan = Effect.fn("SkillSetup.applySetup.seal")(func
 
         // create-claude-skills
         if (
-          !claudeGitReady ||
           createdState.agents === null ||
           createdState.agentsSkills === null ||
           createdState.claude === null ||
@@ -530,12 +572,7 @@ export const sealForwardSetupPlan = Effect.fn("SkillSetup.applySetup.seal")(func
           fresh.parents[0].identity.dev !== createdState.agents.dev ||
           fresh.parents[0].identity.ino !== createdState.agents.ino ||
           fresh.parents[1].identity.dev !== createdState.agentsSkills.dev ||
-          fresh.parents[1].identity.ino !== createdState.agentsSkills.ino ||
-          fresh.claude?.parent === null ||
-          fresh.claude?.parent === undefined ||
-          fresh.claude.parent.identity.dev !== createdState.claude.dev ||
-          fresh.claude.parent.identity.ino !== createdState.claude.ino ||
-          fresh.claude.alias.kind !== "absent"
+          fresh.parents[1].identity.ino !== createdState.agentsSkills.ino
         ) {
           return {
             kind: "conflict",
