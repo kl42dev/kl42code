@@ -26,6 +26,24 @@ it("prints usage for an invalid invocation without running age", () => {
   expect(child.stderr).toContain("Usage: ws-connect-vault-key-backup.sh");
 });
 
+it("runs the Node entry point through a symlink", () => {
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "vault-entry-"));
+  try {
+    const entry = NodePath.join(root, "escrow.ts");
+    NodeFS.symlinkSync(NodeURL.fileURLToPath(new URL("./ws-connect-vault-key-backup.ts", import.meta.url)), entry);
+    const child = NodeChildProcess.spawnSync(process.execPath, [entry, "invalid"], {
+      cwd: root,
+      encoding: "utf8",
+      env: { PATH: process.env["PATH"] },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    expect(child.status).toBe(1);
+    expect(child.stderr).toContain("Usage: ws-connect-vault-key-backup.sh");
+  } finally {
+    NodeFS.rmSync(root, { force: true, recursive: true });
+  }
+});
+
 it("proves independent age custody, exact inventory and atomic recovery without clear scratch", () => {
   const root = NodeFS.mkdtempSync(
     NodePath.join(NodeFS.realpathSync(NodeOS.tmpdir()), "vault-escrow-"),

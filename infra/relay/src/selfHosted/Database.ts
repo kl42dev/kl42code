@@ -123,7 +123,11 @@ const checkLedger = Effect.fn("wsConnect.database.checkLedger")(function* (
   const { $client: sql } = yield* RelayDb.RelayDb;
   const [ledger] = yield* sql<{ present: boolean }>`
     SELECT pg_catalog.to_regclass('drizzle.__drizzle_migrations') IS NOT NULL AS present
-  `.pipe(Effect.mapError(() => ledgerError));
+  `.pipe(
+    Effect.mapError((error) =>
+      error.reason._tag === "AuthorizationError" ? servingGrantsError : ledgerError,
+    ),
+  );
   if (!ledger?.present) {
     if (allowPrefix) return;
     return yield* migrationRequired;
@@ -131,7 +135,11 @@ const checkLedger = Effect.fn("wsConnect.database.checkLedger")(function* (
   const rows = yield* sql<{ id: number; hash: string; created_at: string; name: string | null }>`
     SELECT id, hash, created_at::text, name FROM drizzle.__drizzle_migrations
     ORDER BY id LIMIT ${files.length + 1}
-  `.pipe(Effect.mapError(() => ledgerError));
+  `.pipe(
+    Effect.mapError((error) =>
+      error.reason._tag === "AuthorizationError" ? servingGrantsError : ledgerError,
+    ),
+  );
 
   let previousId = 0;
   for (const [index, row] of rows.entries()) {
@@ -174,11 +182,16 @@ const assertServingRole = Effect.fn("wsConnect.database.assertServingRole")(func
   const [role] = yield* sql<{ restricted: boolean; has_grants: boolean }>`
     WITH reachable_roles AS (
       SELECT * FROM pg_catalog.pg_roles WHERE pg_catalog.pg_has_role(oid, 'MEMBER')
+    ), supported_privileges AS (
+      SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.aclexplode(pg_catalog.acldefault('r', current_user::regrole))
+        WHERE privilege_type = 'MAINTAIN'
+      ) AS table_maintain
     ), application_schemas AS (
       SELECT oid, nspname, nspowner FROM pg_catalog.pg_namespace
       WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'
     ), application_relations AS (
-      SELECT relation.oid, relation.relowner, relation.relkind, namespace.nspname
+      SELECT relation.oid, relation.relowner, relation.relkind, relation.relname, namespace.nspname
       FROM pg_catalog.pg_class AS relation
       JOIN application_schemas AS namespace ON namespace.oid = relation.relnamespace
       WHERE relkind IN ('r', 'p', 'f', 'v', 'm', 'S')
@@ -188,6 +201,10 @@ const assertServingRole = Effect.fn("wsConnect.database.assertServingRole")(func
          SELECT 1 FROM reachable_roles AS role
          WHERE role.rolsuper OR role.rolcreaterole OR role.rolcreatedb
            OR role.rolreplication OR role.rolbypassrls OR role.oid = database.datdba
+           OR role.rolname IN ('pg_maintain', 'pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files')
+           OR pg_catalog.has_sequence_privilege(
+             role.oid, 'drizzle.__drizzle_migrations_id_seq', 'USAGE, UPDATE'
+           )
            OR pg_catalog.has_database_privilege(role.oid, database.oid, 'CREATE, TEMPORARY')
            OR pg_catalog.has_any_column_privilege(
              role.oid, 'drizzle.__drizzle_migrations', 'INSERT, UPDATE, REFERENCES'
@@ -217,6 +234,16 @@ const assertServingRole = Effect.fn("wsConnect.database.assertServingRole")(func
              pg_catalog.has_any_column_privilege(role.oid, relation.oid, 'REFERENCES')
              OR pg_catalog.has_table_privilege(role.oid, relation.oid, 'TRIGGER, TRUNCATE')
            )
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM application_relations AS relation
+         CROSS JOIN reachable_roles AS role
+         WHERE (relation.nspname = 'public' AND relation.relkind IN ('r', 'p')
+           OR relation.nspname = 'drizzle' AND relation.relname = '__drizzle_migrations')
+           AND CASE WHEN (SELECT table_maintain FROM supported_privileges)
+             THEN pg_catalog.has_table_privilege(role.oid, relation.oid, 'MAINTAIN')
+             ELSE false
+           END
        ) AS restricted,
        pg_catalog.has_database_privilege(database.oid, 'CONNECT')
        AND pg_catalog.has_schema_privilege('public', 'USAGE')

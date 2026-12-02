@@ -877,6 +877,49 @@ if (nativePostgresPort !== undefined) {
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
+  it.live("reports missing ledger grants separately from ledger incompatibility", () =>
+    Effect.gen(function* () {
+      const { sql, run, group } = yield* nativeRelay();
+      yield* migrateThrough(vaultMigration);
+      yield* grantRuntime(sql, group);
+      yield* sql`REVOKE USAGE ON SCHEMA drizzle FROM ${sql(group)}`;
+      expectRefused(run(["serve"]), "required PostgreSQL serving grants");
+      yield* sql`GRANT USAGE ON SCHEMA drizzle TO ${sql(group)}`;
+      yield* sql`REVOKE SELECT ON drizzle.__drizzle_migrations FROM ${sql(group)}`;
+      expectRefused(run(["serve"]), "required PostgreSQL serving grants");
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live(
+    "refuses maintenance privileges, writable ledger sequences and privileged predefined roles",
+    () =>
+      Effect.gen(function* () {
+        const { sql, run, group, administer } = yield* nativeRelay();
+        yield* migrateThrough(vaultMigration);
+        yield* grantRuntime(sql, group);
+        for (const grant of [
+          "MAINTAIN ON drizzle.__drizzle_migrations",
+          "MAINTAIN ON public.ws_vault_state",
+          "USAGE ON SEQUENCE drizzle.__drizzle_migrations_id_seq",
+          "UPDATE ON SEQUENCE drizzle.__drizzle_migrations_id_seq",
+        ]) {
+          administer(`GRANT ${grant} TO ${group};`);
+          expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+          administer(`REVOKE ${grant} FROM ${group};`);
+        }
+        for (const predefined of [
+          "pg_maintain",
+          "pg_execute_server_program",
+          "pg_read_server_files",
+          "pg_write_server_files",
+        ]) {
+          administer(`GRANT ${predefined} TO ${group};`);
+          expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
+          administer(`REVOKE ${predefined} FROM ${group};`);
+        }
+      }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
   it.live("refuses a pre-R1, malformed, reordered, same-timestamp or future migration ledger", () =>
     Effect.gen(function* () {
       const { sql, run, group } = yield* nativeRelay();
