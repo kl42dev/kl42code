@@ -160,15 +160,18 @@ Before restoring a recipient-encrypted archive, compare the archive's checksum
 with the checksum saved in the backup custody record during the backup run because
 recipient encryption provides confidentiality alone.
 
-1. Verify the trusted archive offline. Choose a fresh database name and an
-   empty PostgreSQL database owned by a non-superuser maintenance login. From an
-   administrative connection, revoke `CONNECT` from `PUBLIC`, the current
-   serving login, any previous serving login, and every other login with the
-   privilege. Revoke inherited grants from the roles that confer them. Close
-   every existing connection to the quarantine.
+1. Verify the trusted archive offline and create an empty PostgreSQL database with
+   a fresh name and a dedicated non-superuser maintenance login. The login must
+   own no other database, including through role membership, so restored SQL
+   cannot exercise owner privileges on another database. From an administrative
+   connection, revoke `CONNECT` from `PUBLIC`, the current serving login, any
+   previous serving login, and every other login with the privilege. Revoke
+   inherited grants from the roles that confer them. Close all existing
+   quarantine connections.
 
    ```sql
-   CREATE DATABASE ws_connect_quarantine OWNER ws_connect_maintenance;
+   CREATE ROLE ws_connect_quarantine_maintenance LOGIN;
+   CREATE DATABASE ws_connect_quarantine OWNER ws_connect_quarantine_maintenance;
    REVOKE CONNECT ON DATABASE ws_connect_quarantine FROM PUBLIC;
    ```
 

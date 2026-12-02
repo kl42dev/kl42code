@@ -311,6 +311,7 @@ const makePostgresClient = Effect.fn("wsConnect.database.makePostgresClient")(fu
 
 export interface QuarantineProof extends DatabaseTarget {
   readonly maintenanceOwner: boolean;
+  readonly ownsOtherDatabase: boolean;
   readonly publicConnect: boolean;
   readonly otherLoginConnect: boolean;
   readonly otherConnections: boolean;
@@ -321,6 +322,11 @@ export const quarantineProofSql = `
   SELECT database.datname AS database, current_user AS role,
     session_user = current_user AND NOT login.rolsuper AND login.oid = database.datdba
       AS "maintenanceOwner",
+    EXISTS (
+      SELECT 1 FROM pg_catalog.pg_database AS other
+      WHERE other.oid <> database.oid
+        AND (other.datdba = login.oid OR pg_catalog.pg_has_role(login.oid, other.datdba, 'MEMBER'))
+    ) AS "ownsOtherDatabase",
     EXISTS (
       SELECT 1 FROM pg_catalog.aclexplode(
         COALESCE(database.datacl, pg_catalog.acldefault('d', database.datdba))
@@ -361,6 +367,9 @@ export function quarantineRefusal(
   }
   if (proof.role !== target.role || proof.maintenanceOwner !== true) {
     return "Use the non-superuser maintenance owner of the quarantine database.";
+  }
+  if (proof.ownsOtherDatabase !== false) {
+    return "Use a quarantine login that owns no other database.";
   }
   if (proof.publicConnect !== false) {
     return "Revoke CONNECT on the quarantine database from PUBLIC.";

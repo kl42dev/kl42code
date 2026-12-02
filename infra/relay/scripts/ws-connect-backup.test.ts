@@ -604,6 +604,7 @@ function startPostgres(cluster: string, directory: string) {
 
 const fixturePort = process.env.WS_CONNECT_BACKUP_TEST_POSTGRES_PORT;
 const fixturePassword = process.env.WS_CONNECT_BACKUP_TEST_POSTGRES_PASSWORD;
+const fixtureClusterOwner = process.env.TEAM_HOST_TEST_POSTGRES_SUPERUSER ?? "postgres";
 const invalidFixture =
   (fixturePort !== undefined || fixturePassword !== undefined) &&
   (!fixturePort ||
@@ -706,9 +707,10 @@ const nativeArchiveFixture = Effect.fn("RelayBackupFixture.archive")(function* (
   const login = fixturePassword
     ? `relay_fixture:${encodeURIComponent(fixturePassword)}`
     : "relay_fixture";
-  const databaseUrl = (database: string, role = "relay_fixture") =>
+  const databaseOwners = new Map<string, string>();
+  const databaseUrl = (database: string, role = databaseOwners.get(database) ?? "relay_fixture") =>
     `postgresql://${role === "relay_fixture" ? login : role}@${encodeURIComponent(host)}:${port}/${database}?sslmode=disable`;
-  const clusterOwner = fixturePort === undefined ? "relay_cluster_fixture" : "postgres";
+  const clusterOwner = fixturePort === undefined ? "relay_cluster_fixture" : fixtureClusterOwner;
   const sqlAs = (database: string, username: string, statement: string) =>
     output(
       command(
@@ -728,20 +730,34 @@ const nativeArchiveFixture = Effect.fn("RelayBackupFixture.archive")(function* (
       ),
       "fixture SQL",
     );
-  const sql = (database: string, statement: string) => sqlAs(database, "relay_fixture", statement);
+  const sql = (database: string, statement: string) =>
+    sqlAs(
+      database,
+      database === "postgres" ? clusterOwner : (databaseOwners.get(database) ?? "relay_fixture"),
+      statement,
+    );
   const createDatabase = Effect.fn("RelayBackupFixture.createDatabase")(function* (
     prefix: string,
     quarantine = true,
+    dedicatedOwner = true,
   ) {
     const database = `${prefix}_relay_${NodeCrypto.randomBytes(6).toString("hex")}`;
+    const owner = dedicatedOwner ? `${database}_owner` : "relay_fixture";
+    if (dedicatedOwner) {
+      yield* Effect.acquireRelease(
+        Effect.sync(() => sql("postgres", `CREATE ROLE ${owner} LOGIN`)),
+        () => Effect.sync(() => sql("postgres", `DROP ROLE ${owner}`)),
+      );
+    }
     yield* Effect.acquireRelease(
-      Effect.sync(() => sql("postgres", `CREATE DATABASE ${database}`)),
+      Effect.sync(() => sql("postgres", `CREATE DATABASE ${database} OWNER ${owner}`)),
       () => Effect.sync(() => sql("postgres", `DROP DATABASE ${database} WITH (FORCE)`)),
     );
+    databaseOwners.set(database, owner);
     if (quarantine) sql("postgres", `REVOKE CONNECT ON DATABASE ${database} FROM PUBLIC`);
     return database;
   });
-  const sourceDatabase = yield* createDatabase("source", false);
+  const sourceDatabase = yield* createDatabase("source", false, false);
   const restoredDatabase = yield* createDatabase("restored", false);
 
   const sourceKey = NodePath.join(directory, "source.pem");
@@ -1395,7 +1411,7 @@ if (recipientCase !== undefined) {
       const fixture = yield* nativeArchiveFixture(recipientCase);
       const archive = fixture.runBackup(fixture.archiveDirectory);
       const database = yield* fixture.createDatabase("expected");
-      const decoy = yield* fixture.createDatabase("decoy");
+      const decoy = yield* fixture.createDatabase("decoy", false);
       const tools = NodePath.join(fixture.directory, "wrong-database-tools");
       NodeFS.mkdirSync(tools, { mode: 0o700 });
       const psql = fixtureExecutable("psql");
@@ -1468,6 +1484,54 @@ process.exitCode = result.status ?? 1;
         expect(fixture.sql(database, "SELECT to_regnamespace('drizzle') IS NULL")).toBe("t");
         expect(NodeFS.existsSync(fixture.targetKey)).toBe(false);
         expect(NodeFS.readdirSync(fixture.scratch)).toEqual([]);
+      }),
+  );
+
+  it.live.each(["directly", "through role membership"] as const)(
+    "refuses a quarantine owner with another database %s before reading the dump",
+    (ownership) =>
+      Effect.gen(function* () {
+        const fixture = yield* nativeArchiveFixture(recipientCase);
+        const archive = fixture.runBackup(fixture.archiveDirectory);
+        const dedicated = ownership !== "directly";
+        const database = yield* fixture.createDatabase("shared", true, dedicated);
+        const url = fixture.databaseUrl(database);
+        if (dedicated) {
+          const { role } = Database.parseDatabaseConnection(url);
+          fixture.sql("postgres", `GRANT relay_fixture TO ${role}`);
+        }
+        const tools = NodePath.join(fixture.directory, "ownership-tools");
+        NodeFS.mkdirSync(tools, { mode: 0o700 });
+        const opened = NodePath.join(tools, "dump-reader-invoked");
+        writeFixtureExecutable(
+          tools,
+          "pg_restore",
+          `
+const { spawnSync } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] !== "--version") {
+  writeFileSync(${JSON.stringify(opened)}, "");
+  process.exit(1);
+}
+const result = spawnSync(${JSON.stringify(fixtureExecutable("pg_restore"))}, args, { stdio: "inherit" });
+process.exitCode = result.status ?? 1;
+`,
+        );
+        const result = fixture.restore(archive, {
+          ...fixture.targetEnv,
+          PATH: `${tools}:${fixture.environment.PATH}`,
+          WS_CONNECT_RESTORE_DATABASE_URL: url,
+        });
+        expect(result.status).toBe(1);
+        expect(NodeFS.existsSync(opened)).toBe(false);
+        expect(result.stderr).toContain("Use a quarantine login that owns no other database.");
+        expect(result.stderr).toContain("The target signing key was left untouched.");
+        expect(fixture.sql(database, "SELECT to_regnamespace('drizzle') IS NULL")).toBe("t");
+        expect(
+          fixture.sql(fixture.sourceDatabase, "SELECT count(*) FROM ws_connect_sessions"),
+        ).toBe("1");
+        expect(NodeFS.existsSync(fixture.targetKey)).toBe(false);
       }),
   );
 
