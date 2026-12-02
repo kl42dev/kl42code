@@ -1604,6 +1604,25 @@ describe("WS Connect Vault loopback HTTP", () => {
     }).pipe(Effect.scoped, withDatabase),
   );
 
+  it.live("rejects unexpected query members on queryless Vault routes", () =>
+    Effect.gen(function* () {
+      const { vault, authorization } = yield* makeVaultHttpFixture();
+      const port = yield* startLoopback({ trustedProxy, vault });
+      for (const query of ["?unknown=1", "?__proto__=1"]) {
+        const status = yield* sendLoopback(port, vaultPaths.status + query, {
+          headers: { ...vaultHeader, authorization },
+        });
+        expect([status.status, JSON.parse(status.body)]).toEqual([400, { code: "invalid_input" }]);
+        const create = yield* sendLoopback(port, vaultPaths.createItem + query, {
+          method: "POST",
+          headers: { ...bodyHeaders, authorization },
+          body: JSON.stringify(vaultCreate),
+        });
+        expect([create.status, JSON.parse(create.body)]).toEqual([400, { code: "invalid_input" }]);
+      }
+    }).pipe(Effect.scoped, withDatabase),
+  );
+
   it.live("uses socket header occurrences and the actual peer for methods and preflights", () =>
     Effect.gen(function* () {
       const { vault, authorization } = yield* makeVaultHttpFixture();

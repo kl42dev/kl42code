@@ -958,3 +958,31 @@ databaseTest("leaves the envelope unopened on CAS and archive refusals", () =>
     expect(opener).toHaveBeenCalledTimes(0);
   }).pipe(Effect.scoped, withDatabase),
 );
+
+databaseTest("locks Teams before their membership rows when listing spaces", () =>
+  Effect.gen(function* () {
+    const { teams, admin, service } = yield* makeFixture();
+    const token = admin.accessToken;
+    yield* teams.createTeam(token, { name: "Listed team" });
+    const statements: Array<string> = [];
+    yield* service.execute(token, { action: "list_spaces", query: {} }).pipe(
+      Effect.provideService(Statement.CurrentTransformer, (statement) =>
+        Effect.sync(() => {
+          statements.push(statement.compile()[0]);
+          return statement;
+        }),
+      ),
+    );
+    const teamLock = statements.findIndex((statement) =>
+      statement.includes('from "ws_connect_teams"'),
+    );
+    const rosterLock = statements.findIndex(
+      (statement) =>
+        statement.includes('from "ws_connect_team_members"') &&
+        !statement.includes('from "ws_connect_teams"') &&
+        statement.endsWith("for share"),
+    );
+    expect(statements[teamLock]).toMatch(/for share of "ws_connect_teams"$/u);
+    expect(rosterLock).toBeGreaterThan(teamLock);
+  }).pipe(Effect.scoped, withDatabase),
+);

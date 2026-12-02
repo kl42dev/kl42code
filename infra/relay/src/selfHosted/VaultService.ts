@@ -233,7 +233,7 @@ const readSpaces = Effect.fn("wsConnect.vaultService.readSpaces")(function* (
     .where(and(isNull(teams.archivedAt), after ? gt(teams.id, after) : undefined, exists(roster)))
     .orderBy(teams.id)
     .limit(teamSlots + 1)
-    .for("share");
+    .for("share", { of: teams });
   const teamIds = activeTeams.map(({ teamId }) => teamId);
   const lockedMembers =
     teamIds.length === 0

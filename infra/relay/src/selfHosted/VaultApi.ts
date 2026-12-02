@@ -227,7 +227,9 @@ function readQuery<S extends Schema.Decoder<unknown>>(schema: S) {
   });
 }
 
-const noQuery = readQuery(Schema.Struct({}));
+const noQuery = Effect.flatMap(HttpServerRequest.HttpServerRequest, ({ url }) =>
+  url.includes("?") ? Effect.fail(new VaultServiceError({ code: "invalid_input" })) : Effect.void,
+);
 const spaceQuery = readQuery(WsConnectVaultSpaceQuery);
 const itemsQuery = readQuery(WsConnectVaultItemsQuery);
 const auditQuery = readQuery(WsConnectVaultAuditQuery);
