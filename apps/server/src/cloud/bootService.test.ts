@@ -223,6 +223,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     stateAfterStop?: string;
     afterStop?: Effect.Effect<void>;
     launcherProbe?: ProcessRunner.ProcessRunner["Service"]["run"];
+    maintenanceActivity?: { readonly code: number; readonly stdout: string };
     /** `undefined` makes `loginctl show-user` fail, as when logind does not know the user. */
     linger: string | undefined;
     managerReachable: boolean;
@@ -280,6 +281,22 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         };
       }
       const command = `${input.command} ${input.args.join(" ")}`;
+      if (
+        input.command === "systemctl" &&
+        input.args[1] === "is-active" &&
+        control.maintenanceActivity !== undefined
+      ) {
+        return {
+          ...control.maintenanceActivity,
+          code: ChildProcessSpawner.ExitCode(control.maintenanceActivity.code),
+          stderr: "",
+          timedOut: false,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          stdoutInvalidUtf8: false,
+          stderrInvalidUtf8: false,
+        };
+      }
       commands.push(command);
       const marker = path.join(baseDir, "runtime", DESKTOP_UPDATE_RESTART_MARKER_FILE);
       if (
@@ -478,6 +495,76 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
 });
 
 it.layer(NodeServices.layer)("boot service install", (it) => {
+  it.effect.each([
+    ["unmanaged inactive", 4, "inactive", "unmanaged"],
+    ["unmanaged unknown", 4, "unknown", "unmanaged"],
+    ["installed inactive", 3, "inactive", "managed"],
+    ["installed active", 0, "active", "service manager is stopped"],
+    ["symlinked base", 3, "inactive", "managed"],
+    ["another base", 0, "active", "unmanaged"],
+    ["standalone other base", 0, "active", "standalone launcher"],
+    ["database-only alias", 0, "active", "another T3 home"],
+  ] as const)("proves stopped maintenance on Linux for %s", ([scenario, code, stdout, expected]) =>
+    Effect.gen(function* () {
+      const { service, fs, baseDir, home, statePath, control, makeService } =
+        yield* makeHarness("linux");
+      const path = yield* Path.Path;
+      const stateDirectory = path.join(baseDir, "userdata");
+      const database = path.join(stateDirectory, "statev2.sqlite");
+      control.launcherProbe = (input) =>
+        fs.realPath(input.command).pipe(
+          Effect.map((executablePath) => ({
+            stdout: JSON.stringify({ secretStoreGuard: 1, executablePath }),
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(0),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          })),
+          Effect.orDie,
+        );
+      if (!scenario.startsWith("unmanaged")) {
+        yield* service.install();
+        yield* fs.makeDirectory(stateDirectory, { recursive: true });
+        yield* fs.writeFileString(database, "");
+      }
+      control.maintenanceActivity = { code, stdout };
+      let selectedService = service;
+      if (scenario === "symlinked base") {
+        const alias = path.join(home, "alias");
+        yield* fs.symlink(baseDir, alias);
+        selectedService = yield* makeService(undefined, "1.2.3", alias);
+      } else if (
+        scenario.includes("other base") ||
+        scenario === "another base" ||
+        scenario === "database-only alias"
+      ) {
+        const other = path.join(home, "other");
+        selectedService = yield* makeService(undefined, "1.2.3", other);
+        if (scenario === "standalone other base") {
+          yield* fs.writeFileString(
+            path.join(other, "runtime", "service-state.json"),
+            yield* fs.readFileString(statePath),
+          );
+        }
+        if (scenario === "database-only alias") {
+          yield* fs.makeDirectory(path.join(other, "userdata"));
+          yield* fs.symlink(database, path.join(other, "userdata", "statev2.sqlite"));
+        }
+      }
+      if (expected === "unmanaged" || expected === "managed") {
+        expect(yield* selectedService.assertStoppedForMaintenance).toMatchObject({
+          kind: expected,
+        });
+      } else {
+        expect(
+          (yield* selectedService.assertStoppedForMaintenance.pipe(Effect.flip)).message,
+        ).toContain(expected);
+      }
+    }),
+  );
   it.effect(
     "proves the stopped macOS unit's own launcher and its independent version witness",
     () =>

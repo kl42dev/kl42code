@@ -1770,7 +1770,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           active,
           (result) =>
             (result.code === 3 && result.stdout.trim() === "inactive") ||
-            (!unitExists && result.code === 4 && result.stdout.trim() === "unknown"),
+            (!unitExists &&
+              result.code === 4 &&
+              ["inactive", "unknown"].includes(result.stdout.trim())),
         );
       }
       if (manager.kind === "launchd") {
@@ -1780,15 +1782,18 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       }
       return false;
     });
+    const assertNoStandaloneLauncher = Effect.gen(function* () {
+      if (yield* fs.exists(statePath)) {
+        return yield* admissionFailure(
+          "Service selection exists without an installed unit for this home. Verify the standalone launcher before maintenance.",
+        );
+      }
+    });
     const unit = yield* readUnit().pipe(
       Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
     );
     if (unit === undefined) {
-      if (yield* fs.exists(statePath)) {
-        return yield* admissionFailure(
-          "Service selection exists without an installed unit. Verify the standalone launcher before maintenance.",
-        );
-      }
+      yield* assertNoStandaloneLauncher;
       if (!(yield* managerIsStopped(false))) {
         return yield* admissionFailure(
           "Could not verify the service manager has no running T3 Code service.",
@@ -1797,7 +1802,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       return { kind: "unmanaged" } as const;
     }
     const installedBaseDir = bootServiceBaseDirOf(unit);
-    if (installedBaseDir !== undefined && otherBaseDirOf(unit) !== undefined) {
+    const selectedBaseDir = yield* canonicalizePath(input.baseDir);
+    if (
+      installedBaseDir !== undefined &&
+      (yield* canonicalizePath(installedBaseDir)) !== selectedBaseDir
+    ) {
       const installedState = path.join(installedBaseDir, "userdata");
       const [installedPhysicalState, selectedPhysicalState, installedDatabase, selectedDatabase] =
         yield* Effect.all([
@@ -1810,6 +1819,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         installedPhysicalState !== selectedPhysicalState &&
         installedDatabase !== selectedDatabase
       ) {
+        yield* assertNoStandaloneLauncher;
         return { kind: "unmanaged" } as const;
       }
       return yield* admissionFailure(
@@ -1869,6 +1879,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       currentSelection.update?.id !== selection.update?.id ||
       currentSelection.update?.status !== selection.update?.status ||
       currentSelection.update?.status === "pending" ||
+      (yield* canonicalizePath(input.baseDir)) !== selectedBaseDir ||
+      (yield* canonicalizePath(installedBaseDir)) !== selectedBaseDir ||
       (yield* fs.exists(restartPendingPath)) ||
       !(yield* managerIsStopped(true))
     ) {
