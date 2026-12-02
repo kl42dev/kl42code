@@ -12,10 +12,13 @@ import type * as Redacted from "effect/Redacted";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
+
 import packageJson from "../../package.json" with { type: "json" };
 import { DPOP_REPLAY_MARKER_PREFIX } from "../auth/dpop.ts";
 import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { hostShellWord } from "../cli/invocation.ts";
 import { clearClonedCloudLink } from "../cloud/CliState.ts";
 import { rotateEnvironmentKeyPair } from "../cloud/environmentKeys.ts";
 import { clearCloneServiceCredentials } from "../cloud/serviceEnv.ts";
@@ -71,6 +74,7 @@ class EnvironmentBackupError extends Schema.TaggedError<
     "rollback",
   ]),
   baseDir: Schema.optional(Schema.String),
+  quotedBaseDir: Schema.optional(Schema.String),
   pendingUpdateKind: Schema.optional(
     Schema.Literals(["update_pending", "rollback_pending", "unreadable_state"]),
   ),
@@ -94,9 +98,10 @@ class EnvironmentBackupError extends Schema.TaggedError<
       case "live":
         return "A T3 Code server owns this home or its recorded process is still alive. Stop the server before restoring.";
       case "pending_update": {
-        const baseFlag = this.baseDir === undefined ? "" : ` --base-dir ${this.baseDir}`;
+        const baseFlag =
+          this.quotedBaseDir === undefined ? "" : ` --base-dir ${this.quotedBaseDir}`;
         if (this.pendingUpdateKind === "unreadable_state") {
-          return `Could not read the background service update state under ${this.baseDir ?? "this T3 home"}/runtime. Resolve the service state before restoring.`;
+          return `Could not read the background service update state under ${this.baseDir ?? "this T3 home"}/runtime. Inspect or repair the service state before restoring.`;
         }
         const versionDetail =
           this.pendingUpdateFromVersion !== undefined &&
@@ -105,9 +110,9 @@ class EnvironmentBackupError extends Schema.TaggedError<
             : "";
         const updateLabel = `update ${this.pendingUpdateId ?? "unknown"}${versionDetail}`;
         if (this.pendingUpdateKind === "rollback_pending") {
-          return `This T3 home has an unresolved service update rollback for ${updateLabel} that could overwrite a restored database on the next start. Start the service to let the rollback finish (or resolve it with \`t3 update${baseFlag}\`), stop the service again, and then retry the restore.`;
+          return `This T3 home has an unresolved service update rollback for ${updateLabel} that could overwrite a restored database on the next start. Restart the managed service with \`t3 service restart${baseFlag}\` (or start its launcher) so it finishes rolling back, stop the service again, and then retry the restore.`;
         }
-        return `This T3 home has a pending service update for ${updateLabel} that could snapshot or roll back the database on the next start. Start the service to let the update finish or roll back (or resolve it with \`t3 update${baseFlag}\`), stop the service again, and then retry the restore.`;
+        return `This T3 home has a pending service update for ${updateLabel} that could snapshot or roll back the database on the next start. Restart the managed service with \`t3 service restart${baseFlag}\` (or start its launcher) so it finishes or rolls back the update, stop the service again, and then retry the restore.`;
       }
       case "occupied":
         return "This T3 home already contains state. Use --replace to move it into a rollback folder before restoring.";
@@ -666,20 +671,18 @@ const make = Effect.gen(function* () {
       });
       const pendingUpdate = yield* Effect.promise(() => readPendingServiceUpdateState(baseDir));
       if (pendingUpdate !== undefined) {
+        const platform = yield* HostProcess.Platform;
         return yield* new EnvironmentBackupError({
           reason: "pending_update",
           baseDir,
+          quotedBaseDir: hostShellWord(platform, baseDir),
           pendingUpdateKind: pendingUpdate.kind,
           ...(pendingUpdate.kind === "unreadable_state"
             ? { cause: pendingUpdate.cause }
             : {
                 pendingUpdateId: pendingUpdate.updateId,
-                ...(pendingUpdate.fromVersion === undefined
-                  ? {}
-                  : { pendingUpdateFromVersion: pendingUpdate.fromVersion }),
-                ...(pendingUpdate.targetVersion === undefined
-                  ? {}
-                  : { pendingUpdateTargetVersion: pendingUpdate.targetVersion }),
+                pendingUpdateFromVersion: pendingUpdate.fromVersion,
+                pendingUpdateTargetVersion: pendingUpdate.targetVersion,
               }),
         });
       }
