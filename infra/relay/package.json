@@ -13,6 +13,10 @@
     "self-hosted:reset-admin-password": "node src/selfHosted/main.ts reset-admin-password",
     "self-hosted:vault-provision": "node src/selfHosted/main.ts vault-provision",
     "self-hosted:vault-verify": "node src/selfHosted/main.ts vault-verify",
+    "self-hosted:vault-recover-account": "node src/selfHosted/main.ts vault-recover-account",
+    "self-hosted:vault-team-recover": "node src/selfHosted/main.ts vault-team-recover",
+    "self-hosted:vault-reconcile": "node src/selfHosted/main.ts vault-reconcile",
+    "self-hosted:vault-exit-recovery": "node src/selfHosted/main.ts vault-exit-recovery",
     "destroy": "alchemy destroy",
     "test": "vp test run --config ../../vite.config.ts --dir .",
     "typecheck": "effect-tsgo tsrs --noEmit"

@@ -160,6 +160,17 @@ build alongside the running version.
    [Backup arguments](../../docs/operations/backup-restore.md#schedule-backups) ·
    [Verification arguments](../../docs/operations/backup-restore.md#verify-offline)
 
+### Recover a quarantined database
+
+Run the recovery commands with the quarantine maintenance login while serving
+access is withheld. Independently verify each retained account owner and give
+them a fresh password with `self-hosted:vault-recover-account` over stdin. Use
+`self-hosted:vault-team-recover` for a verified roster repair, then preview and
+confirm an inventory with `self-hosted:vault-reconcile`. Run
+`self-hosted:vault-exit-recovery` to verify the receipt and retained ciphertext
+before publishing the database in a separate cutover.
+[Quarantine recovery procedure](../../docs/operations/backup-restore.md#reconcile-the-quarantined-relay)
+
 ### Database roles and startup
 
 Run the migration using the non-superuser maintenance role that owns the database and relay objects.
@@ -190,6 +201,10 @@ the migration sequence. It must lack `USAGE` and `UPDATE` on
 `pg_read_server_files`, or `pg_write_server_files` roles. Use `WS_CONNECT_DATABASE_URL` for the serving
 login when bootstrapping or resetting an administrator, provisioning Vault, verifying the key,
 or serving. The administrator commands require a fully migrated database.
+When a PostgreSQL URL supplies `sslrootcert`, `sslcert`, or `sslkey`, the relay CLI
+requires TLS for `sslmode=prefer`, `sslmode=allow`, or omitted `sslmode`. These
+settings have no plaintext fallback. Use `sslrootcert=system` to select the
+Node trust store, including with `sslmode=verify-ca`.
 
 Set `WS_CONNECT_VAULT_KEY_FILE` to the absolute path where the relay OS user will keep the
 Vault keyring. Follow the [first-key escrow procedure](../../docs/operations/backup-restore.md#provision-the-first-vault-key)
@@ -229,9 +244,9 @@ Installation administrators can rename and close accounts and assign installatio
 `/v1/ws-connect/admin/users`. Closing an account revokes its access, reserves its username and
 retains its Private Library.
 
-To recover a named administrator, pipe a new password to
+To reset a named administrator's password, pipe a new password to
 `vp run self-hosted:reset-admin-password -- <username> --password-stdin`. This revokes the
-selected account's sessions. Accounts can change their own passwords under
+selected account's sessions and invitations. Accounts can change their own passwords under
 `/v1/ws-connect/auth/password`, which issues a replacement token and revokes the previous tokens.
 Accounts can list active sessions at `/v1/ws-connect/auth/sessions` and revoke them all with
 `POST /v1/ws-connect/auth/logout-all`.

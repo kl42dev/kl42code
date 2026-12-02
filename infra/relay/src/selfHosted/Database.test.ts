@@ -764,13 +764,14 @@ if (nativePostgresPort !== undefined) {
       T3CODE_HOME: NodePath.join(directory, "base"),
     };
 
-    function administer(statement: string) {
-      NodeChildProcess.execFileSync(
+    function administer(statement: string, database = target!.database) {
+      return NodeChildProcess.execFileSync(
         "psql",
         [
           "-X",
           "-w",
           "-q",
+          "-At",
           "-v",
           "ON_ERROR_STOP=1",
           "-h",
@@ -778,7 +779,7 @@ if (nativePostgresPort !== undefined) {
           "-p",
           nativePostgresPort!,
           "-d",
-          target!.database,
+          database,
           "-U",
           clusterOwner,
         ],
@@ -786,7 +787,8 @@ if (nativePostgresPort !== undefined) {
           cwd: directory,
           env: childEnvironment,
           input: statement,
-          stdio: ["pipe", "ignore", "pipe"],
+          encoding: "utf8",
+          stdio: ["pipe", "pipe", "pipe"],
         },
       );
     }
@@ -827,13 +829,17 @@ if (nativePostgresPort !== undefined) {
       };
     }
 
-    function run(args: ReadonlyArray<string>, username = role, entryPoint = relayEntryPoint) {
+    function runInEnvironment(
+      args: ReadonlyArray<string>,
+      env: ReturnType<typeof environment>,
+      entryPoint = relayEntryPoint,
+    ) {
       const result = NodeChildProcess.spawnSync(
         process.execPath,
         ["--import", listenerProbe, entryPoint, ...args],
         {
           cwd: directory,
-          env: environment(username),
+          env,
           encoding: "utf8",
           input: "synthetic relay test password\n",
         },
@@ -841,6 +847,9 @@ if (nativePostgresPort !== undefined) {
       if (result.error) throw result.error;
       return { status: result.status, output: result.stdout + result.stderr };
     }
+
+    const run = (args: ReadonlyArray<string>, username = role, entryPoint = relayEntryPoint) =>
+      runInEnvironment(args, environment(username), entryPoint);
 
     function startActivation(ring: string, canary: string) {
       return new Promise<number | null>((resolve, reject) => {
@@ -877,6 +886,7 @@ if (nativePostgresPort !== undefined) {
       owner: target.owner,
       database: target.database,
       run,
+      runInEnvironment,
       administer,
     };
   });
@@ -917,6 +927,149 @@ if (nativePostgresPort !== undefined) {
         ]);
       }
       expect(run(["restore-fence"], owner).status).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
+  );
+
+  it.live("runs the offline CLI only with the dedicated recovery login and exact plan", () =>
+    Effect.gen(function* () {
+      const fixture = yield* nativeRelay();
+      const identifier = NodeCrypto.randomUUID().replaceAll("-", "");
+      const quarantine = `vault_restore_${identifier}`;
+      const maintenanceRole = `vault_owner_${identifier}`;
+      yield* Effect.acquireRelease(
+        Effect.sync(() => fixture.administer(`CREATE ROLE ${maintenanceRole} LOGIN`)),
+        () => Effect.sync(() => fixture.administer(`DROP ROLE ${maintenanceRole}`)),
+      );
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          fixture.administer(`CREATE DATABASE ${quarantine} OWNER ${maintenanceRole}`),
+        ),
+        () => Effect.sync(() => fixture.administer(`DROP DATABASE ${quarantine}`)),
+      );
+      fixture.administer(`REVOKE CONNECT ON DATABASE ${quarantine} FROM PUBLIC`);
+      const ownerEnv = fixture.environment(maintenanceRole);
+      const ownerUrl = new URL(ownerEnv.WS_CONNECT_DATABASE_URL);
+      ownerUrl.pathname = quarantine;
+      const run = (args: ReadonlyArray<string>) =>
+        fixture.runInEnvironment(args, { ...ownerEnv, WS_CONNECT_DATABASE_URL: ownerUrl.href });
+      const sql = (command: string) => fixture.administer(command, quarantine).trim();
+      const success = (args: ReadonlyArray<string>) => {
+        const outcome = run(args);
+        expect(outcome.status, outcome.output).toBe(0);
+        expect(outcome.output).not.toContain("Unexpected HTTP listen attempt");
+        return outcome.output;
+      };
+      const missingRoleUrl = new URL(ownerUrl);
+      missingRoleUrl.username = "missing_fixture_role";
+      expectRefused(
+        fixture.runInEnvironment(["check-quarantine", "--quarantine-database", quarantine], {
+          ...ownerEnv,
+          WS_CONNECT_DATABASE_URL: missingRoleUrl.href,
+        }),
+        "could not connect to or verify the quarantine database",
+      );
+
+      success(["check-quarantine", "--quarantine-database", quarantine]);
+      success(["migrate", "--quarantine-database", quarantine]);
+      const adminId = "00000000-0000-4000-a000-000000000022";
+      const memberId = "00000000-0000-4000-a000-000000000023";
+      const teamId = sql("SELECT id FROM ws_connect_teams WHERE legacy_default");
+      const offlineAdmin = [
+        "vault-recover-account",
+        "fixture-admin",
+        "--password-stdin",
+        "--operator",
+        "fixture",
+      ];
+      const offlineMember = [
+        "vault-recover-account",
+        "fixture-member",
+        "--password-stdin",
+        "--operator",
+        "fixture",
+      ];
+      const exit = ["vault-exit-recovery", "--operator", "fixture"];
+      sql(`
+        INSERT INTO ws_connect_users (user_id, username, role, password_hash) VALUES
+          ('${adminId}', 'fixture-admin', 'admin', 'fixture-verifier'),
+          ('${memberId}', 'fixture-member', 'member', 'fixture-verifier');
+        INSERT INTO ws_connect_team_members (team_id, user_id, role)
+          VALUES ('${teamId}', '${adminId}', 'admin');
+      `);
+      expectRefused(run(offlineAdmin), "requires a quarantine database in Vault recovery");
+      success(["restore-fence", "--quarantine-database", quarantine]);
+
+      fixture.administer(`GRANT CONNECT ON DATABASE ${quarantine} TO ${fixture.group}`);
+      expectRefused(run(offlineAdmin), "Another PostgreSQL login has effective CONNECT");
+      expectRefused(run(exit), "Another PostgreSQL login has effective CONNECT");
+      fixture.administer(`REVOKE CONNECT ON DATABASE ${quarantine} FROM ${fixture.group}`);
+      expect(
+        sql(`SELECT count(*) FROM ws_vault_audit_events WHERE action = 'recover_account'`),
+      ).toBe("0");
+
+      success(offlineAdmin);
+      success(offlineMember);
+      success(["reset-admin-password", "fixture-admin", "--password-stdin"]);
+      expect(
+        sql(`SELECT count(*) FROM ws_vault_audit_events WHERE action = 'recover_account'`),
+      ).toBe("2");
+      expect(
+        sql(
+          `SELECT recovered_incarnation IS NULL FROM ws_vault_accounts WHERE user_id = '${adminId}'`,
+        ),
+      ).toBe("t");
+      expect(
+        sql(
+          `SELECT count(*) FROM ws_connect_audit_events WHERE action = 'account.recover' AND actor_id IS NULL`,
+        ),
+      ).toBe("3");
+
+      success(offlineAdmin);
+      success([
+        "vault-team-recover",
+        teamId,
+        "fixture-member",
+        "--role",
+        "member",
+        "--operator",
+        "fixture",
+      ]);
+      const restoreIncarnation = sql("SELECT restore_incarnation FROM ws_vault_state");
+      const accounts = [
+        { userId: adminId, role: "admin" },
+        { userId: memberId, role: "member" },
+      ];
+      const planFile = NodePath.join(fixture.directory, "plan.json");
+      NodeFS.writeFileSync(
+        planFile,
+        JSON.stringify({
+          version: 1,
+          restoreIncarnation,
+          accounts,
+          closedAccounts: [],
+          teams: [{ teamId, archived: false, members: accounts }],
+          retainItems: [],
+        }),
+        { mode: 0o600 },
+      );
+      const reconcile = ["vault-reconcile", "--plan-file", planFile, "--operator", "fixture"];
+      expectRefused(run(exit), "Apply a current Vault reconciliation plan");
+      const digest = success(reconcile).match(/sha256:[0-9a-f]{64}/u)?.[0];
+      if (!digest) return yield* Effect.die("Missing checked plan digest.");
+      success([...reconcile, "--confirm-digest", digest]);
+      success(exit);
+      expect(sql("SELECT lifecycle, authority_mode FROM ws_vault_state")).toBe(
+        "unprovisioned|disabled",
+      );
+      expect(sql(`SELECT count(*) FROM ws_vault_audit_events WHERE action = 'recovery_exit'`)).toBe(
+        "1",
+      );
+      expect(
+        sql(
+          `SELECT pg_catalog.has_database_privilege('${fixture.role}', pg_catalog.current_database(), 'CONNECT')`,
+        ),
+      ).toBe("f");
+      expectRefused(run(offlineAdmin), "requires a quarantine database in Vault recovery");
     }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
