@@ -74,10 +74,22 @@ export default Effect.gen(function* () {
           AND substr(materialized_tree_digest, 8) NOT GLOB '*[^0-9a-f]*'
         )
       ),
-      requires_claude_alias INTEGER NOT NULL DEFAULT 0 CHECK (requires_claude_alias IN (0, 1)),
-      row_version INTEGER NOT NULL CHECK (row_version >= 1),
-      created_at INTEGER NOT NULL CHECK (created_at >= 0),
-      updated_at INTEGER NOT NULL CHECK (updated_at >= created_at),
+      requires_claude_alias INTEGER NOT NULL DEFAULT 0 CHECK (
+        typeof(requires_claude_alias) = 'integer'
+        AND requires_claude_alias IN (0, 1)
+      ),
+      row_version INTEGER NOT NULL CHECK (
+        typeof(row_version) = 'integer'
+        AND row_version >= 1
+      ),
+      created_at INTEGER NOT NULL CHECK (
+        typeof(created_at) = 'integer'
+        AND created_at >= 0
+      ),
+      updated_at INTEGER NOT NULL CHECK (
+        typeof(updated_at) = 'integer'
+        AND updated_at >= created_at
+      ),
       last_operation_id TEXT REFERENCES skill_operations (op_id) ON DELETE SET NULL CHECK (
         last_operation_id IS NULL
         OR (
