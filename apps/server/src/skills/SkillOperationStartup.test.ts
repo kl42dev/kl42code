@@ -174,6 +174,8 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
     if (job.op === "observe") return Effect.succeed({ kind: "absent" });
     return Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }));
   };
+  const dispatchFake: Worker.SkillMutationWorker["Service"]["dispatch"] = (job) =>
+    options.worker?.dispatch ? options.worker.dispatch(job) : defaultDispatch(job);
   const fakeWorkerLayer = Layer.succeed(
     Worker.SkillMutationWorker,
     Worker.SkillMutationWorker.of({
@@ -193,8 +195,39 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
           Worker.SkillMutationWorkerError
         >;
       },
-      dispatch: (job) =>
-        options.worker?.dispatch ? options.worker.dispatch(job) : defaultDispatch(job),
+      createSetupParent: (proof, expected) =>
+        dispatchFake({ op: "createSetupParent", proof, expected }) as ReturnType<
+          Worker.SkillMutationWorker["Service"]["createSetupParent"]
+        >,
+      createSetupClaudeParent: (proof, expected) =>
+        dispatchFake({ op: "createSetupClaudeParent", proof, expected }) as ReturnType<
+          Worker.SkillMutationWorker["Service"]["createSetupClaudeParent"]
+        >,
+      createSetupClaudeAlias: (proof, expected, claudeParent) =>
+        dispatchFake({
+          op: "createSetupClaudeAlias",
+          proof,
+          expected,
+          claudeParent,
+        }) as ReturnType<Worker.SkillMutationWorker["Service"]["createSetupClaudeAlias"]>,
+      removeSetupClaudeAlias: (proof, claudeParent, expected) =>
+        dispatchFake({
+          op: "removeSetupClaudeAlias",
+          proof,
+          claudeParent,
+          expected,
+        }) as ReturnType<Worker.SkillMutationWorker["Service"]["removeSetupClaudeAlias"]>,
+      removeSetupDirectory: (proof, target, expected) =>
+        dispatchFake({ op: "removeSetupDirectory", proof, target, expected }) as ReturnType<
+          Worker.SkillMutationWorker["Service"]["removeSetupDirectory"]
+        >,
+      observeSetup: (proof, opts) =>
+        dispatchFake(
+          opts?.includeClaude === undefined
+            ? { op: "observeSetup", proof }
+            : { op: "observeSetup", proof, includeClaude: opts.includeClaude },
+        ) as ReturnType<Worker.SkillMutationWorker["Service"]["observeSetup"]>,
+      dispatch: dispatchFake,
     }),
   );
 

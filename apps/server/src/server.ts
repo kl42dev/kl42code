@@ -246,6 +246,7 @@ import * as SkillOperationExecutor from "./skills/SkillOperationExecutor.ts";
 import * as SkillOperationJournal from "./skills/SkillOperationJournal.ts";
 import * as SkillOperationReviews from "./skills/SkillOperationReviews.ts";
 import * as SkillOperationStartup from "./skills/SkillOperationStartup.ts";
+import * as SkillSetup from "./skills/skillSetup.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
@@ -460,11 +461,30 @@ const layerLowerSkillsCore = Layer.mergeAll(
   Layer.provide(Layer.mergeAll(ProjectStore.layer, ProjectionStoreV2.layer, TaskFolderStore.layer)),
 );
 
+const layerLowerSkillsConfig = Layer.effect(
+  SkillOperationStartup.SkillOperationExecutorConfig,
+  Effect.gen(function* () {
+    const existing = yield* SkillOperationStartup.SkillOperationExecutorConfig;
+    const setupObserver = yield* SkillSetup.makeSetupStartupObserver;
+    return {
+      ...existing,
+      startupInspectors: {
+        setup: setupObserver,
+        ...existing.startupInspectors,
+      },
+    };
+  }),
+);
+
 // One lower Skills layer built after server ownership and below GitManager, TaskFolders,
 // StorageCleanup, and orchestration.
-export const layerLowerSkills = SkillOperationStartup.layerReadiness.pipe(
+export const layerLowerSkills = Layer.mergeAll(
+  SkillOperationStartup.layerReadiness,
+  SkillSetup.layer,
+).pipe(
   Layer.provideMerge(SkillOperationExecutor.layer),
   Layer.provideMerge(SkillOperationStartup.layer),
+  Layer.provide(layerLowerSkillsConfig),
   Layer.provideMerge(layerLowerSkillsCore),
 );
 

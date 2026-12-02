@@ -1355,4 +1355,260 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
         );
       }).pipe(Effect.provide(Tree.layer)),
   );
+
+  it.effect("applies R-28 umask 027 modes to Setup neutral and Claude directories", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture("missing");
+      const mask = 0o027;
+      const probesBefore = Tree.getCopyMaskProbeCount();
+      const created = yield* onTree((tree) =>
+        Effect.gen(function* () {
+          const first = yield* tree.createSetupParent(fx.setupProof(), [null, null]);
+          const second = yield* tree.createSetupParent(fx.setupProof(), first);
+          const claudeId = yield* tree.createSetupClaudeParent(fx.setupProof(), second);
+          const alias = yield* tree.createSetupClaudeAlias(fx.setupProof(), second, claudeId);
+          return { first, second, claudeId, alias };
+        }),
+      ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.SkillCopyMask, mask));
+      expect(Tree.getCopyMaskProbeCount()).toBe(probesBefore);
+      expect(NodeFS.lstatSync(fx.agents).mode & 0o777).toBe(0o750);
+      expect(NodeFS.lstatSync(fx.parent).mode & 0o777).toBe(0o750);
+      const claudePath = fx.path.join(fx.root, ".claude");
+      const aliasPath = fx.path.join(claudePath, "skills");
+      expect(NodeFS.lstatSync(claudePath).mode & 0o777).toBe(0o750);
+      expect(NodeFS.lstatSync(aliasPath).isSymbolicLink()).toBe(true);
+      expect(NodeFS.readlinkSync(aliasPath)).toBe("../.agents/skills");
+      expect(created.alias.target).toBe("../.agents/skills");
+    }),
+  );
+
+  it.effect("preserves inherited SGID with R-28 modes across Setup directories", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture("missing");
+      const mask = 0o027;
+      const platform = yield* HostProcess.Platform;
+      if (platform === "linux") {
+        NodeFS.chmodSync(fx.root, 0o2775);
+        yield* onTree((tree) =>
+          Effect.gen(function* () {
+            const first = yield* tree.createSetupParent(fx.setupProof(), [null, null]);
+            const second = yield* tree.createSetupParent(fx.setupProof(), first);
+            yield* tree.createSetupClaudeParent(fx.setupProof(), second);
+          }),
+        ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.SkillCopyMask, mask));
+        for (const dir of [fx.agents, fx.parent, fx.path.join(fx.root, ".claude")]) {
+          const stat = NodeFS.lstatSync(dir);
+          expect(stat.mode & 0o2777).toBe(0o2750);
+        }
+        return;
+      }
+      // On Darwin, verify through native stat/chmod interception that an inherited SGID bit is preserved alongside 0777 & ~mask.
+      const chmodModes: number[] = [];
+      const load: typeof openSkillTreeNative = (...args) => {
+        const library = openSkillTreeNative(...args);
+        const sgidFds = new Set<number>();
+        return {
+          ...library,
+          native: {
+            ...library.native,
+            statAt(fd, name) {
+              const stat = library.native.statAt(fd, name);
+              return (name === ".agents" || name === ".claude") && stat
+                ? { ...stat, mode: stat.mode | 0o2000 }
+                : stat;
+            },
+            openDirectory(fd, name) {
+              const opened = library.native.openDirectory(fd, name);
+              if (name === ".agents" || name === ".claude") sgidFds.add(opened);
+              return opened;
+            },
+            stat(fd) {
+              const stat = library.native.stat(fd);
+              return sgidFds.has(fd) ? { ...stat, mode: stat.mode | 0o2000 } : stat;
+            },
+            chmod(fd, mode) {
+              chmodModes.push(mode);
+              library.native.chmod(fd, mode & 0o777);
+            },
+          },
+        };
+      };
+      yield* onTree((tree) =>
+        Effect.gen(function* () {
+          const first = yield* tree.createSetupParent(fx.setupProof(), [null, null]);
+          const second = yield* tree.createSetupParent(fx.setupProof(), first);
+          yield* tree.createSetupClaudeParent(fx.setupProof(), second);
+        }),
+      ).pipe(
+        Effect.provide(Tree.layer),
+        Effect.provideService(Tree.LoadSkillTreeNative, load),
+        Effect.provideService(Tree.SkillCopyMask, mask),
+      );
+      expect(chmodModes).toEqual([0o2750, 0o750, 0o2750]);
+    }),
+  );
+
+  it.effect(
+    "removes owned Claude alias and empty Setup directories in reverse order and preserves used directories",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture("missing");
+        const claudePath = fx.path.join(fx.root, ".claude");
+        const aliasPath = fx.path.join(claudePath, "skills");
+        const setup = yield* onTree((tree) =>
+          Effect.gen(function* () {
+            const first = yield* tree.createSetupParent(fx.setupProof(), [null, null]);
+            const second = yield* tree.createSetupParent(fx.setupProof(), first);
+            const claudeId = yield* tree.createSetupClaudeParent(fx.setupProof(), second);
+            const alias = yield* tree.createSetupClaudeAlias(fx.setupProof(), second, claudeId);
+            return { agentsId: first[0]!, skillsId: second[1]!, claudeId, alias };
+          }),
+        ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.SkillCopyMask, 0o027));
+
+        // Refuse removing a foreign alias target or a used directory, preserving contents.
+        const wrongTarget = yield* Effect.flip(
+          onTree((tree) =>
+            tree.removeSetupClaudeAlias(fx.setupProof(), setup.claudeId, {
+              ...setup.alias,
+              target: "../other/skills",
+            }),
+          ).pipe(Effect.provide(Tree.layer)),
+        );
+        expect(wrongTarget.reason).toBe("conflict");
+        expect(NodeFS.readlinkSync(aliasPath)).toBe("../.agents/skills");
+
+        const userFile = fx.path.join(fx.parent, "keep.txt");
+        NodeFS.writeFileSync(userFile, "keep-me");
+        const observedUsed = yield* onTree((tree) =>
+          tree.observeSetup(fx.setupProof(), { includeClaude: true }),
+        ).pipe(Effect.provide(Tree.layer));
+        expect(observedUsed.agentsSkills).toMatchObject({ kind: "directory", empty: false });
+        expect(observedUsed.claude).toMatchObject({ kind: "directory", hasOtherEntries: false });
+        expect(observedUsed.claudeSkills).toMatchObject({
+          kind: "link",
+          target: "../.agents/skills",
+        });
+
+        const usedSkillsErr = yield* Effect.flip(
+          onTree((tree) =>
+            tree.removeSetupDirectory(fx.setupProof(), "agents-skills", setup.skillsId),
+          ).pipe(Effect.provide(Tree.layer)),
+        );
+        expect(usedSkillsErr.reason).toBe("conflict");
+        expect(NodeFS.readFileSync(userFile, "utf8")).toBe("keep-me");
+
+        // Remove the user file and verify full checked reverse removal.
+        NodeFS.unlinkSync(userFile);
+        yield* onTree((tree) =>
+          Effect.gen(function* () {
+            yield* tree.removeSetupClaudeAlias(fx.setupProof(), setup.claudeId, setup.alias);
+            yield* tree.removeSetupDirectory(fx.setupProof(), "claude", setup.claudeId);
+            yield* tree.removeSetupDirectory(fx.setupProof(), "agents-skills", setup.skillsId);
+            yield* tree.removeSetupDirectory(fx.setupProof(), "agents", setup.agentsId);
+          }),
+        ).pipe(Effect.provide(Tree.layer));
+        expect(diskImage(claudePath)).toBeNull();
+        expect(diskImage(fx.agents)).toBeNull();
+      }),
+  );
+
+  it.effect(
+    "confines Claude alias creation and Setup reversals to held descriptors across path swaps",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const fx = yield* fixture("present");
+        const claudePath = fx.path.join(fx.root, ".claude");
+        const heldClaude = fx.path.join(fx.root, ".held-claude");
+        const decoyClaude = fx.path.join(fx.temp, "decoy-claude");
+        NodeFS.mkdirSync(decoyClaude);
+        const second: Tree.SetupImage = [
+          fx.setupProof().parents[0]!.identity,
+          fx.setupProof().parents[1]!.identity,
+        ];
+        const claudeId = yield* onTree((tree) =>
+          tree.createSetupClaudeParent(fx.setupProof(), second),
+        ).pipe(Effect.provide(Tree.layer), Effect.provideService(Tree.SkillCopyMask, 0o027));
+
+        const swapClaude = () => {
+          NodeFS.renameSync(claudePath, heldClaude);
+          NodeFS.symlinkSync(decoyClaude, claudePath);
+        };
+        const decoyBefore = diskImage(decoyClaude);
+
+        // Create alias while .claude is swapped after opening: acts on held .claude, decoy untouched.
+        const alias = yield* onTree((tree) =>
+          tree.createSetupClaudeAlias(fx.setupProof(), second, claudeId),
+        ).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.BeforeSkillTreeAction, Effect.sync(swapClaude)),
+        );
+        expect(NodeFS.readlinkSync(fx.path.join(heldClaude, "skills"))).toBe("../.agents/skills");
+        expect(diskImage(decoyClaude)).toEqual(decoyBefore);
+
+        // Pre-swapped .claude symlink must refuse without following.
+        const preSwapErr = yield* Effect.flip(
+          onTree((tree) => tree.removeSetupClaudeAlias(fx.setupProof(), claudeId, alias)).pipe(
+            Effect.provide(Tree.layer),
+          ),
+        );
+        expect(preSwapErr.reason).toBe("conflict");
+        expect(NodeFS.readlinkSync(fx.path.join(heldClaude, "skills"))).toBe("../.agents/skills");
+
+        // Restore .claude and test removal across a mid-step swap.
+        NodeFS.unlinkSync(claudePath);
+        NodeFS.renameSync(heldClaude, claudePath);
+        yield* onTree((tree) => tree.removeSetupClaudeAlias(fx.setupProof(), claudeId, alias)).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.BeforeSkillTreeAction, Effect.sync(swapClaude)),
+        );
+        expect(diskImage(fx.path.join(heldClaude, "skills"))).toBeNull();
+        expect(diskImage(decoyClaude)).toEqual(decoyBefore);
+
+        // Restore .claude and remove .agents/skills across a swap of .agents.
+        NodeFS.unlinkSync(claudePath);
+        NodeFS.renameSync(heldClaude, claudePath);
+        const decoyAgentsBefore = diskImage(fx.decoy);
+        yield* onTree((tree) =>
+          tree.removeSetupDirectory(fx.setupProof(), "agents-skills", second[1]!),
+        ).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.BeforeSkillTreeAction, Effect.sync(fx.swap)),
+        );
+        expect(diskImage(fx.heldParent)).toBeNull();
+        expect(diskImage(fx.decoy)).toEqual(decoyAgentsBefore);
+      }),
+  );
+
+  it.effect("observeSetup reports unexpected symlinks, nested repos, and sibling entries", () =>
+    Effect.gen(function* () {
+      if (!(yield* isPosix)) return;
+      const fx = yield* fixture("present");
+      const claudePath = fx.path.join(fx.root, ".claude");
+      NodeFS.symlinkSync(fx.decoy, claudePath);
+      NodeFS.writeFileSync(fx.path.join(fx.agents, "extra.txt"), "extra");
+      const observed = yield* onTree((tree) =>
+        tree.observeSetup(fx.setupProof(), { includeClaude: true }),
+      ).pipe(Effect.provide(Tree.layer));
+      expect(observed.agents).toMatchObject({
+        kind: "directory",
+        empty: false,
+        hasOtherEntries: true,
+      });
+      expect(observed.agentsSkills).toMatchObject({ kind: "directory", empty: true });
+      expect(observed.claude).toEqual({ kind: "unexpected", entryKind: "link" });
+      expect(observed.claudeSkills).toEqual({ kind: "absent" });
+
+      NodeFS.unlinkSync(claudePath);
+      NodeFS.mkdirSync(claudePath);
+      NodeFS.mkdirSync(fx.path.join(claudePath, ".git"));
+      const nestedRepo = yield* onTree((tree) =>
+        tree.observeSetup(fx.setupProof(), { includeClaude: true }),
+      ).pipe(Effect.provide(Tree.layer));
+      expect(nestedRepo.claude).toEqual({ kind: "unexpected", entryKind: "nested-repository" });
+    }),
+  );
 });

@@ -63,6 +63,110 @@ export const makeReadSkillGitIndex = Effect.gen(function* () {
   });
 });
 
+export const makeReadSkillGitHead = Effect.gen(function* () {
+  const nullDevice = (yield* HostProcess.Platform) === "win32" ? "NUL" : "/dev/null";
+  const vcs = yield* VcsProcess;
+  return Effect.fn("SkillMutationTarget.readGitHead")(function* (
+    git: SkillGitLocation,
+    relative: string,
+  ) {
+    const isolatedArgs = [
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      `core.hooksPath=${nullDevice}`,
+      "--literal-pathspecs",
+      `--git-dir=${git.gitDir}`,
+      `--work-tree=${git.repoRoot}`,
+    ];
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      GIT_COMMON_DIR: git.commonDir,
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_NO_LAZY_FETCH: "1",
+      GIT_CONFIG_GLOBAL: nullDevice,
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+    const runIsolated = (args: ReadonlyArray<string>) =>
+      vcs
+        .run({
+          operation: "SkillMutationTarget.readGitHead",
+          command: "git",
+          cwd: git.repoRoot,
+          args: [...isolatedArgs, ...args],
+          env: isolatedEnv,
+          allowNonZeroExit: true,
+          timeoutMs: 5_000,
+          maxOutputBytes: 8192,
+          outputMode: "error",
+        })
+        .pipe(Effect.mapError(() => "unreadable" as const));
+
+    const result = yield* runIsolated(["ls-tree", "-z", "HEAD", "--", relative]);
+    if (result.stdoutInvalidUtf8 || result.stdoutTruncated) {
+      return yield* Effect.fail("unreadable" as const);
+    }
+    if (result.exitCode === 0) {
+      return result.stdout;
+    }
+    const symbolicRef = yield* runIsolated(["symbolic-ref", "--quiet", "HEAD"]);
+    const headCommit = yield* runIsolated(["rev-parse", "--verify", "--quiet", "HEAD"]);
+    const isUnbornHead =
+      symbolicRef.exitCode === 0 &&
+      !symbolicRef.stdoutInvalidUtf8 &&
+      !symbolicRef.stdoutTruncated &&
+      symbolicRef.stdout.trim().startsWith("refs/") &&
+      headCommit.exitCode === 1 &&
+      !headCommit.stdoutInvalidUtf8 &&
+      !headCommit.stdoutTruncated &&
+      headCommit.stdout === "" &&
+      headCommit.stderr === "";
+    if (isUnbornHead) {
+      return "";
+    }
+    return yield* Effect.fail("unreadable" as const);
+  });
+});
+
+export const makeReadSkillGitCoreSymlinks = Effect.gen(function* () {
+  const platform = yield* HostProcess.Platform;
+  const nullDevice = platform === "win32" ? "NUL" : "/dev/null";
+  const vcs = yield* VcsProcess;
+  return Effect.fn("SkillMutationTarget.readGitCoreSymlinks")(function* (git: SkillGitLocation) {
+    const result = yield* vcs
+      .run({
+        operation: "SkillMutationTarget.readGitCoreSymlinks",
+        command: "git",
+        cwd: git.repoRoot,
+        args: [
+          ...hardenedSkillGitArgs(git, nullDevice),
+          "config",
+          "--type=bool",
+          "--get",
+          "core.symlinks",
+        ],
+        allowNonZeroExit: true,
+        env: hardenedSkillGitEnv(git),
+        timeoutMs: SKILL_GIT_READ_TIMEOUT_MS,
+        maxOutputBytes: 1024,
+        outputMode: "error",
+      })
+      .pipe(Effect.mapError(() => "unreadable" as const));
+    if (result.stdoutInvalidUtf8 || result.stdoutTruncated) {
+      return yield* Effect.fail("unreadable" as const);
+    }
+    if (result.exitCode === 0) {
+      const value = result.stdout.trim();
+      if (value === "true") return true;
+      if (value === "false") return false;
+      return yield* Effect.fail("unreadable" as const);
+    }
+    if (result.exitCode === 1 && result.stdout === "" && result.stderr === "") {
+      return platform === "darwin" || platform === "linux";
+    }
+    return yield* Effect.fail("unreadable" as const);
+  });
+});
+
 export type SkillGitLocation = {
   readonly repoRoot: string;
   readonly gitDir: string;
