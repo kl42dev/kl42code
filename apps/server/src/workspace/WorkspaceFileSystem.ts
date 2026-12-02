@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 
 import type {
@@ -22,7 +21,13 @@ import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 
-import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import {
+  openMediaFile,
+  openWritableMediaFile,
+  readMediaFileHeader,
+  type MediaFileIdentity,
+} from "../assets/MediaFile.ts";
+import { makeServerInternalPathGuard } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
@@ -137,22 +142,31 @@ export class WorkspaceFileSystem extends Context.Service<
 
 const UTF8_BOM = "\uFEFF";
 
-async function startsWithUtf8Bom(filePath: string): Promise<boolean> {
-  const handle = await NodeFSP.open(
-    filePath,
-    // O_NONBLOCK keeps a FIFO with no writer from hanging the save.
-    NodeFS.constants.O_RDONLY |
-      (NodeFS.constants.O_NOFOLLOW ?? 0) |
-      (NodeFS.constants.O_NONBLOCK ?? 0),
-  ).catch(() => null);
-  if (!handle) return false;
+async function handleStartsWithUtf8Bom(handle: NodeFSP.FileHandle): Promise<boolean> {
   try {
-    const { bytesRead, buffer } = await handle.read(Buffer.alloc(3), 0, 3, 0);
+    const buffer = Buffer.alloc(3);
+    const { bytesRead } = await handle.read(buffer, 0, 3, 0);
     return bytesRead === 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf;
   } catch {
     return false;
-  } finally {
-    await handle.close();
+  }
+}
+
+async function writeAllToHandle(
+  handle: NodeFSP.FileHandle,
+  bytes: Uint8Array,
+  needsTruncate: boolean,
+): Promise<void> {
+  if (needsTruncate) {
+    await handle.truncate(0);
+  }
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    const { bytesWritten } = await handle.write(bytes, offset, bytes.byteLength - offset, offset);
+    if (bytesWritten <= 0) {
+      throw new Error("Short write to workspace file descriptor.");
+    }
+    offset += bytesWritten;
   }
 }
 
@@ -163,7 +177,7 @@ export const make = Effect.gen(function* () {
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
-  const isServerInternalPath = yield* makeIsServerInternalPath;
+  const guard = yield* makeServerInternalPathGuard;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
   const toHostPath = (requestedPath: string) =>
@@ -179,36 +193,39 @@ export const make = Effect.gen(function* () {
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
     if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
+    if (yield* guard.isProtectedPath(expandedPath)) return null;
     const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
     // Server state files answer like missing paths, as readFile refuses them.
-    if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
+    if (stat._tag === "None") return null;
+    const canonicalPath = yield* fileSystem.realPath(expandedPath).pipe(Effect.option);
+    if (canonicalPath._tag === "None" || (yield* guard.isProtectedPath(canonicalPath.value))) {
+      return null;
+    }
     if (stat.value.type === "Directory") return { kind: "directory" } as const;
     if (stat.value.type !== "File") return { kind: "other" } as const;
-    let mimeType: string | undefined;
-    if (path.extname(expandedPath) === "" && stat.value.size > 0) {
-      mimeType = yield* Effect.tryPromise({
-        try: async () => {
-          const handle = await NodeFSP.open(
-            expandedPath,
-            NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK,
+
+    const wantsMime = path.extname(expandedPath) === "";
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const opened = yield* openMediaFile(canonicalPath.value, { guard }).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (opened === null) return null;
+        const byteLength = Number(opened.info.size);
+        let mimeType: string | undefined;
+        if (wantsMime && byteLength > 0) {
+          const header = yield* readMediaFileHeader(canonicalPath.value, opened, 512).pipe(
+            Effect.orElseSucceed(() => new Uint8Array(0)),
           );
-          try {
-            if (!(await handle.stat()).isFile()) return undefined;
-            const buffer = Buffer.alloc(512);
-            const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-            return fileHeaderMimeType(buffer.subarray(0, bytesRead));
-          } finally {
-            await handle.close();
-          }
-        },
-        catch: () => undefined,
-      }).pipe(Effect.orElseSucceed(() => undefined));
-    }
-    return {
-      kind: "file",
-      byteLength: Number(stat.value.size),
-      ...(mimeType === undefined ? {} : { mimeType }),
-    } satisfies FilesystemEntryMetadata;
+          mimeType = fileHeaderMimeType(header);
+        }
+        return {
+          kind: "file",
+          byteLength,
+          ...(mimeType === undefined ? {} : { mimeType }),
+        } satisfies FilesystemEntryMetadata;
+      }),
+    );
   });
 
   const getMetadata: WorkspaceFileSystem["Service"]["getMetadata"] = Effect.fn(
@@ -393,112 +410,114 @@ export const make = Effect.gen(function* () {
     };
     const realTargetPath = target.realTargetPath;
     if (realTargetPath === null) return absentResult;
-    if (yield* isServerInternalPath(realTargetPath)) {
+    if (yield* guard.isProtectedPath(realTargetPath)) {
       return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
       });
     }
 
-    return yield* Effect.acquireUseRelease(
-      Effect.tryPromise({
-        // Non-blocking opens prevent FIFO hangs before stat rejects them; Windows lacks the flag.
-        try: () =>
-          NodeFSP.open(
-            realTargetPath,
-            NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
+    const beforeStat = yield* Effect.tryPromise({
+      try: () => NodeFSP.lstat(realTargetPath, { bigint: true }),
+      catch: (cause) =>
+        new WorkspaceFileSystemOperationError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+          resolvedPath: realTargetPath,
+          operationPath: realTargetPath,
+          operation: "stat",
+          cause,
+        }),
+    }).pipe(
+      Effect.catchIf(
+        (error) =>
+          input.allowMissing === true && (error.cause as NodeJS.ErrnoException).code === "ENOENT",
+        () => Effect.succeed(null),
+      ),
+    );
+    if (beforeStat === null) return absentResult;
+    if (!beforeStat.isFile() && !beforeStat.isSymbolicLink()) {
+      return yield* new WorkspacePathNotFileError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: realTargetPath,
+      });
+    }
+    const identity: MediaFileIdentity | undefined =
+      beforeStat.isFile() && beforeStat.ino !== 0n
+        ? { device: beforeStat.dev.toString(), inode: beforeStat.ino.toString() }
+        : undefined;
+
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const opened = yield* openMediaFile(realTargetPath, {
+          ...(identity === undefined ? {} : { identity }),
+          guard,
+        }).pipe(
+          Effect.mapError(
+            (error) =>
+              new WorkspaceFileSystemOperationError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedPath: realTargetPath,
+                operationPath: realTargetPath,
+                operation: "open",
+                cause: error.cause,
+              }),
           ),
-        catch: (cause) =>
-          new WorkspaceFileSystemOperationError({
+          Effect.catchIf(
+            (error) =>
+              input.allowMissing === true &&
+              (error.cause as NodeJS.ErrnoException).code === "ENOENT",
+            () => Effect.succeed("absent" as const),
+          ),
+        );
+        if (opened === "absent") return absentResult;
+        if (opened === null) {
+          return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
             workspaceRoot: input.cwd,
             relativePath: input.relativePath,
-            resolvedPath: realTargetPath,
-            operationPath: realTargetPath,
-            operation: "open",
-            cause,
-          }),
-      }).pipe(
-        Effect.catchIf(
-          (error) =>
-            input.allowMissing === true && (error.cause as NodeJS.ErrnoException).code === "ENOENT",
-          () => Effect.succeed(null),
-        ),
-      ),
-      (handle) =>
-        Effect.gen(function* () {
-          if (handle === null) return absentResult;
-          const stat = yield* Effect.tryPromise({
-            try: () => handle.stat(),
+          });
+        }
+
+        const size = Number(opened.info.size);
+        const bytesToRead = Math.min(size, PROJECT_READ_FILE_MAX_BYTES);
+        const buffer = Buffer.alloc(bytesToRead);
+        let offset = 0;
+        while (offset < bytesToRead) {
+          const { bytesRead } = yield* Effect.tryPromise({
+            try: () => opened.handle.read(buffer, offset, bytesToRead - offset, offset),
             catch: (cause) =>
               new WorkspaceFileSystemOperationError({
                 workspaceRoot: input.cwd,
                 relativePath: input.relativePath,
                 resolvedPath: realTargetPath,
                 operationPath: realTargetPath,
-                operation: "stat",
+                operation: "read",
                 cause,
               }),
           });
-          if (!stat.isFile()) {
-            return yield* new WorkspacePathNotFileError({
-              workspaceRoot: input.cwd,
-              relativePath: input.relativePath,
-              resolvedPath: realTargetPath,
-            });
-          }
-
-          const bytesToRead = Math.min(stat.size, PROJECT_READ_FILE_MAX_BYTES);
-          const buffer = Buffer.alloc(bytesToRead);
-          let offset = 0;
-          while (offset < bytesToRead) {
-            const { bytesRead } = yield* Effect.tryPromise({
-              try: () => handle.read(buffer, offset, bytesToRead - offset, offset),
-              catch: (cause) =>
-                new WorkspaceFileSystemOperationError({
-                  workspaceRoot: input.cwd,
-                  relativePath: input.relativePath,
-                  resolvedPath: realTargetPath,
-                  operationPath: realTargetPath,
-                  operation: "read",
-                  cause,
-                }),
-            });
-            if (bytesRead <= 0) break;
-            offset += bytesRead;
-          }
-          const fileBytes = buffer.subarray(0, offset);
-          const truncated = stat.size > PROJECT_READ_FILE_MAX_BYTES;
-          const binaryFileError = () =>
-            new WorkspaceBinaryFileError({
-              workspaceRoot: input.cwd,
-              relativePath: input.relativePath,
-              resolvedPath: realTargetPath,
-            });
-          if (fileBytes.includes(0)) return yield* binaryFileError();
-          // Fatal decoding rejects invalid UTF-8, since U+FFFD contents would corrupt the file on save.
-          // Streaming decode drops a character the byte limit split, instead of rejecting it.
-          const contents = yield* Effect.try({
-            try: () =>
-              new TextDecoder("utf-8", { fatal: true }).decode(fileBytes, { stream: truncated }),
-            catch: binaryFileError,
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+        }
+        const fileBytes = buffer.subarray(0, offset);
+        const truncated = size > PROJECT_READ_FILE_MAX_BYTES;
+        const binaryFileError = () =>
+          new WorkspaceBinaryFileError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: realTargetPath,
           });
-          return { relativePath: target.relativePath, contents, byteLength: stat.size, truncated };
-        }),
-      (handle) =>
-        handle === null
-          ? Effect.void
-          : Effect.tryPromise({
-              try: () => handle.close(),
-              catch: (cause) =>
-                new WorkspaceFileSystemOperationError({
-                  workspaceRoot: input.cwd,
-                  relativePath: input.relativePath,
-                  resolvedPath: realTargetPath,
-                  operationPath: realTargetPath,
-                  operation: "close",
-                  cause,
-                }),
-            }),
+        if (fileBytes.includes(0)) return yield* binaryFileError();
+        // Fatal decoding rejects invalid UTF-8, since U+FFFD contents would corrupt the file on save.
+        // Streaming decode drops a character the byte limit split, instead of rejecting it.
+        const contents = yield* Effect.try({
+          try: () =>
+            new TextDecoder("utf-8", { fatal: true }).decode(fileBytes, { stream: truncated }),
+          catch: binaryFileError,
+        });
+        return { relativePath: target.relativePath, contents, byteLength: size, truncated };
+      }),
     );
   });
 
@@ -572,7 +591,9 @@ export const make = Effect.gen(function* () {
     if (
       !isInsideRealRoot(realWorkspaceRoot, realTargetPath) ||
       (yield* inGitFolder(realTargetPath)) ||
-      (yield* inGitFolder(namedTargetPath))
+      (yield* inGitFolder(namedTargetPath)) ||
+      (yield* guard.isProtectedPath(realTargetPath)) ||
+      (yield* guard.isProtectedPath(namedTargetPath))
     ) {
       return yield* new WorkspaceFilePathEscapeError({
         workspaceRoot: input.cwd,
@@ -581,7 +602,7 @@ export const make = Effect.gen(function* () {
         resolvedPath: realTargetPath,
       });
     }
-    return { relativePath: target.relativePath, realTargetPath };
+    return { relativePath: target.relativePath, realWorkspaceRoot, realTargetPath };
   });
 
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
@@ -590,15 +611,6 @@ export const make = Effect.gen(function* () {
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;
-    const replacesFile = yield* fileSystem
-      .exists(realTargetPath)
-      .pipe(Effect.orElseSucceed(() => false));
-    // readFile decodes the BOM away, so an editor save would otherwise drop it from the file.
-    const keepsBom =
-      replacesFile &&
-      !input.contents.startsWith(UTF8_BOM) &&
-      (yield* Effect.promise(() => startsWithUtf8Bom(realTargetPath)));
-    const contents = keepsBom ? UTF8_BOM + input.contents : input.contents;
 
     yield* fileSystem.makeDirectory(path.dirname(realTargetPath), { recursive: true }).pipe(
       Effect.mapError(
@@ -613,30 +625,81 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
-    yield* Effect.tryPromise({
-      // A symlink swapped in after the check is not followed. Windows lacks O_NOFOLLOW.
-      try: () =>
-        NodeFSP.writeFile(realTargetPath, contents, {
-          flag:
-            NodeFS.constants.O_WRONLY |
-            NodeFS.constants.O_CREAT |
-            NodeFS.constants.O_TRUNC |
-            (NodeFS.constants.O_NOFOLLOW ?? 0),
-        }),
-      catch: (cause) =>
-        new WorkspaceFileSystemOperationError({
-          workspaceRoot: input.cwd,
-          relativePath: input.relativePath,
-          resolvedPath: realTargetPath,
-          operationPath: realTargetPath,
-          operation: "write-file",
-          cause,
-        }),
-    });
+
+    const created = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const opened = yield* openWritableMediaFile(realTargetPath, {
+          mode: "create-or-overwrite",
+          guard,
+        }).pipe(
+          Effect.mapError(
+            (error) =>
+              new WorkspaceFileSystemOperationError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedPath: realTargetPath,
+                operationPath: realTargetPath,
+                operation: "write-file",
+                cause: error.cause,
+              }),
+          ),
+        );
+        if (opened === null) {
+          return yield* new WorkspaceFilePathEscapeError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedWorkspaceRoot: target.realWorkspaceRoot,
+            resolvedPath: realTargetPath,
+          });
+        }
+        const inGitAfterOpen = yield* Effect.tryPromise({
+          try: () => isInGitFolder(opened.canonicalPath),
+          catch: (cause) =>
+            new WorkspaceFileSystemOperationError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+              resolvedPath: opened.canonicalPath,
+              operationPath: opened.canonicalPath,
+              operation: "stat",
+              cause,
+            }),
+        });
+        if (!isInsideRealRoot(target.realWorkspaceRoot, opened.canonicalPath) || inGitAfterOpen) {
+          return yield* new WorkspaceFilePathEscapeError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedWorkspaceRoot: target.realWorkspaceRoot,
+            resolvedPath: opened.canonicalPath,
+          });
+        }
+
+        // readFile decodes the BOM away, so an editor save would otherwise drop it from the file.
+        const keepsBom =
+          !opened.created &&
+          !input.contents.startsWith(UTF8_BOM) &&
+          (yield* Effect.promise(() => handleStartsWithUtf8Bom(opened.handle)));
+        const contents = keepsBom ? UTF8_BOM + input.contents : input.contents;
+        const bytes = new TextEncoder().encode(contents);
+        yield* Effect.tryPromise({
+          try: () => writeAllToHandle(opened.handle, bytes, !opened.created),
+          catch: (cause) =>
+            new WorkspaceFileSystemOperationError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+              resolvedPath: realTargetPath,
+              operationPath: realTargetPath,
+              operation: "write-file",
+              cause,
+            }),
+        });
+        return opened.created;
+      }),
+    );
+
     // Editor autosave overwrites existing files, which leaves the indexed paths unchanged, and
     // fff's watcher applies the new contents on its own. A forced rescan re-walks the whole
     // workspace, and the save would wait for it.
-    if (!replacesFile) {
+    if (created) {
       yield* workspaceEntries.refresh(input.cwd);
     }
     return { relativePath: target.relativePath };

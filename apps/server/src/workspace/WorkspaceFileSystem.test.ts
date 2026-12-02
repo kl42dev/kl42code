@@ -961,5 +961,180 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         }
       }),
     );
+
+    it.effect.skipIf(!symlinksSupported)(
+      "blocks new protected roots and hard-link aliases across getMetadata, readFile, and writeFile while allowing ordinary hard links",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+
+          // Ordinary hard-linked workspace files continue to work for metadata, read, and write.
+          const ordinaryA = path.join(cwd, "ordinary-a.txt");
+          const ordinaryB = path.join(cwd, "ordinary-b.txt");
+          yield* fileSystem.writeFileString(ordinaryA, "ordinary-initial\n");
+          yield* fileSystem.link(ordinaryA, ordinaryB);
+          expect((yield* workspaceFileSystem.getMetadata({ paths: [ordinaryB] })).entries).toEqual([
+            { kind: "file", byteLength: 17 },
+          ]);
+          expect(
+            (yield* workspaceFileSystem.readFile({ cwd, relativePath: "ordinary-b.txt" })).contents,
+          ).toBe("ordinary-initial\n");
+          yield* workspaceFileSystem.writeFile({
+            cwd,
+            relativePath: "ordinary-b.txt",
+            contents: "ordinary-updated\n",
+          });
+          expect(yield* fileSystem.readFileString(ordinaryA)).toBe("ordinary-updated\n");
+
+          // Direct new protected roots under stateDir and baseDir are blocked everywhere.
+          const protectedFiles = [
+            path.join(config.stateDir, "secret-request-files", "a".repeat(32)),
+            path.join(config.stateDir, "locks", "codex-chatgpt-key"),
+            path.join(config.stateDir, "secrets-v2", "cred.bin"),
+            path.join(config.stateDir, ".secret-migrate", "stage.txt"),
+            path.join(config.stateDir, ".secret-store-transition", "stage.txt"),
+            path.join(config.stateDir, ".backup-restore", "stage.txt"),
+            path.join(config.stateDir, "secret-store.lock"),
+            path.join(config.stateDir, "secret-store-layout.json"),
+            path.join(config.baseDir, "private-keys", "key.pem"),
+            path.join(config.baseDir, "backup-rollback-1", "old.sqlite"),
+          ];
+          for (const target of protectedFiles) {
+            yield* fileSystem.makeDirectory(path.dirname(target), { recursive: true });
+            yield* fileSystem.writeFileString(target, "#!/usr/bin/env python3\nSECRET=1\n");
+            expect((yield* workspaceFileSystem.getMetadata({ paths: [target] })).entries).toEqual([
+              null,
+            ]);
+            const readError = yield* workspaceFileSystem
+              .readFile({ cwd, relativePath: target })
+              .pipe(Effect.flip);
+            expect(readError).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+          }
+
+          // Writes directly into protected roots when cwd is stateDir or baseDir must fail without mutating.
+          const protectedWriteTarget = path.join(config.stateDir, "secret-request-files", "w.txt");
+          yield* fileSystem.writeFileString(protectedWriteTarget, "DO_NOT_OVERWRITE");
+          const writeProtectedError = yield* workspaceFileSystem
+            .writeFile({
+              cwd: config.stateDir,
+              relativePath: "secret-request-files/w.txt",
+              contents: "OVERWRITTEN",
+            })
+            .pipe(Effect.flip);
+          expect(writeProtectedError).toBeInstanceOf(
+            WorkspaceFileSystem.WorkspaceFilePathEscapeError,
+          );
+          expect(yield* fileSystem.readFileString(protectedWriteTarget)).toBe("DO_NOT_OVERWRITE");
+
+          // Hard-link alias inside workspace pointing to a protected file fails metadata, read, and write.
+          const protectedSource = path.join(config.stateDir, "secret-request-files", "hardsrc");
+          yield* fileSystem.writeFileString(
+            protectedSource,
+            "#!/usr/bin/env python3\nTOP_SECRET\n",
+          );
+          const aliasPath = path.join(cwd, "harmless");
+          yield* fileSystem.link(protectedSource, aliasPath);
+
+          expect((yield* workspaceFileSystem.getMetadata({ paths: [aliasPath] })).entries).toEqual([
+            null,
+          ]);
+          const aliasReadError = yield* workspaceFileSystem
+            .readFile({ cwd, relativePath: "harmless" })
+            .pipe(Effect.flip);
+          expect(aliasReadError).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+          const aliasWriteError = yield* workspaceFileSystem
+            .writeFile({ cwd, relativePath: "harmless", contents: "CLOBBERED" })
+            .pipe(Effect.flip);
+          expect(aliasWriteError).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(yield* fileSystem.readFileString(protectedSource)).toBe(
+            "#!/usr/bin/env python3\nTOP_SECRET\n",
+          );
+        }),
+    );
+
+    it.effect.skipIf(!symlinksSupported)(
+      "blocks deterministic ancestor swaps before open across getMetadata, readFile, and writeFile without truncating protected targets",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const subDir = path.join(cwd, "sub");
+          const parkedDir = path.join(cwd, "sub-parked");
+          const protectedDir = path.join(config.stateDir, "secret-request-files");
+          yield* fileSystem.makeDirectory(subDir, { recursive: true });
+          yield* fileSystem.makeDirectory(protectedDir, { recursive: true });
+
+          const safeFile = path.join(subDir, "note");
+          const secretFile = path.join(protectedDir, "note");
+          yield* fileSystem.writeFileString(safeFile, "safe-text");
+          yield* fileSystem.writeFileString(secretFile, "#!/usr/bin/env python3\nKEEP_PROTECTED\n");
+          const canonicalSafeFile = yield* fileSystem.realPath(safeFile);
+          const native = yield* Effect.promise(() =>
+            vi.importActual<typeof NodeFSP>("node:fs/promises"),
+          );
+
+          const runWithSwapOnOpen = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+            Effect.gen(function* () {
+              let swapped = false;
+              const openSpy = vi
+                .mocked(NodeFSP.open)
+                .mockImplementation(async (target, ...rest) => {
+                  if (!swapped && String(target) === canonicalSafeFile) {
+                    swapped = true;
+                    await native.rename(subDir, parkedDir);
+                    await native.symlink(protectedDir, subDir, "junction");
+                  }
+                  return native.open(target, ...rest);
+                });
+              const cleanup = Effect.suspend(() =>
+                Effect.gen(function* () {
+                  openSpy.mockReset().mockImplementation(native.open);
+                  if (swapped) {
+                    yield* fileSystem.remove(subDir, { force: true }).pipe(Effect.ignore);
+                    yield* fileSystem.rename(parkedDir, subDir).pipe(Effect.ignore);
+                  }
+                }),
+              );
+              const value = yield* effect.pipe(Effect.ensuring(cleanup));
+              return { swapped, value };
+            });
+
+          // 1. getMetadata returns null when swapped before open.
+          const metaOutcome = yield* runWithSwapOnOpen(
+            workspaceFileSystem.getMetadata({ paths: [safeFile] }),
+          );
+          expect(metaOutcome.swapped).toBe(true);
+          expect(metaOutcome.value.entries).toEqual([null]);
+
+          // 2. readFile refuses with WorkspacePathOutsideRootError when swapped before open.
+          const readOutcome = yield* runWithSwapOnOpen(
+            workspaceFileSystem.readFile({ cwd, relativePath: "sub/note" }).pipe(Effect.flip),
+          );
+          expect(readOutcome.swapped).toBe(true);
+          expect(readOutcome.value).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+          // 3. writeFile refuses without truncating or modifying secretFile when swapped before open.
+          const writeOutcome = yield* runWithSwapOnOpen(
+            workspaceFileSystem
+              .writeFile({ cwd, relativePath: "sub/note", contents: "ATTACKER_WRITE" })
+              .pipe(Effect.flip),
+          );
+          expect(writeOutcome.swapped).toBe(true);
+          expect(writeOutcome.value).toBeInstanceOf(
+            WorkspaceFileSystem.WorkspaceFilePathEscapeError,
+          );
+          expect(yield* fileSystem.readFileString(secretFile)).toBe(
+            "#!/usr/bin/env python3\nKEEP_PROTECTED\n",
+          );
+        }),
+    );
   });
 });
