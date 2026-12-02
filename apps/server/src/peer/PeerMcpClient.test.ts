@@ -447,3 +447,108 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
     expect(yield* Fiber.join(waiting)).toEqual({ modes: "approval-required/plan" });
   }),
 );
+
+it.effect(
+  "refuses before HTTP when a required peer capability is absent, keeping the link healthy",
+  () =>
+    Effect.gen(function* () {
+      const box = descriptorOf("environment-box", "Box");
+      let resolveCount = 0;
+      let httpCalls = 0;
+      const outcomes: Array<string | null> = [];
+      let capabilities: typeof box.capabilities = { ...box.capabilities };
+      const http = HttpClient.make((request) =>
+        Effect.sync(() => {
+          httpCalls += 1;
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(
+              httpCalls === 1
+                ? ""
+                : httpCalls === 2
+                  ? ""
+                  : JSON.stringify({
+                      result: {
+                        content: [{ type: "text", text: '{"unexpected":true}' }],
+                      },
+                    }),
+              {
+                status: httpCalls === 2 ? 202 : 200,
+                headers: httpCalls === 1 ? { "mcp-session-id": "s1" } : {},
+              },
+            ),
+          );
+        }),
+      );
+      const context = yield* Layer.build(
+        PeerMcpClient.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(HttpClient.HttpClient, http),
+              Layer.mock(PeerLinks.PeerLinks)({
+                resolve: () =>
+                  Effect.sync(() => {
+                    resolveCount += 1;
+                    return {
+                      link: {
+                        environmentId: box.environmentId,
+                        label: box.label,
+                        urls: ["https://peer.example"],
+                        access: "auto",
+                        linkedAt: DateTime.makeUnsafe(0),
+                        expiresAt: DateTime.makeUnsafe(1),
+                        lastReachedAt: null,
+                        lastError: null,
+                      },
+                      url: "https://peer.example",
+                      token: "fixture",
+                      capabilities,
+                    };
+                  }),
+                recordOutcome: (_, outcome) => Effect.sync(() => outcomes.push(outcome.error)),
+              }),
+            ),
+          ),
+        ),
+      );
+      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+
+      const missing = yield* client
+        .call({
+          environmentId: box.environmentId,
+          tool: "probe",
+          arguments: {},
+          limits: { runtimeMode: "auto", interactionMode: "default" },
+          success: Result,
+          requiredCapability: "threadContextPolicy",
+        })
+        .pipe(Effect.flip);
+      expect(missing).toMatchObject({ code: "capability_denied" });
+      expect(missing.message).toContain("Update");
+      expect(resolveCount).toBe(1);
+      expect(httpCalls).toBe(0);
+      expect(outcomes).toEqual([null]);
+
+      // Once advertised, the call proceeds and honors custom decodeFailureMessage on mismatch.
+      capabilities = { ...box.capabilities, threadContextPolicy: true };
+      const unconfirmed = yield* client
+        .call({
+          environmentId: box.environmentId,
+          tool: "probe",
+          arguments: {},
+          limits: { runtimeMode: "auto", interactionMode: "default" },
+          success: Result,
+          requiredCapability: "threadContextPolicy",
+          decodeFailureMessage: "Change is unconfirmed; update the linked environment.",
+        })
+        .pipe(Effect.flip);
+      expect(unconfirmed).toEqual(
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "Change is unconfirmed; update the linked environment.",
+        }),
+      );
+      expect(resolveCount).toBe(2);
+      expect(httpCalls).toBe(3);
+    }),
+);

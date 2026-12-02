@@ -1,5 +1,6 @@
 import {
   type EnvironmentId,
+  type ExecutionEnvironmentCapabilities,
   OrchestratorMcpFailure,
   type PeerLinkError,
   type ProviderInteractionMode,
@@ -50,6 +51,10 @@ export class PeerMcpClient extends Context.Service<
       /** The thread here the call is made for, sent as `T3-Sender-Thread`. */
       readonly sender?: OrchestrationV2LinkedSender;
       readonly success: S;
+      /** Capability the peer must advertise in its resolved descriptor before sending `/mcp`. */
+      readonly requiredCapability?: keyof ExecutionEnvironmentCapabilities;
+      /** Error message when the peer's answer does not match `success`. */
+      readonly decodeFailureMessage?: string;
     }) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
   }
 >()("t3/peer/PeerMcpClient") {}
@@ -194,6 +199,17 @@ const make = Effect.gen(function* () {
       const resolved = yield* links
         .resolve(input.environmentId)
         .pipe(Effect.mapError(fromLinkError));
+      if (
+        input.requiredCapability !== undefined &&
+        resolved.capabilities[input.requiredCapability] !== true
+      ) {
+        return Result.fail(
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Linked environment "${resolved.link.label}" does not advertise ${input.requiredCapability}. Update the linked environment.`,
+          }),
+        );
+      }
       const limitHeader = {
         [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
       };
@@ -302,6 +318,7 @@ const make = Effect.gen(function* () {
             new OrchestratorMcpFailure({
               code: "orchestration_error",
               message:
+                input.decodeFailureMessage ??
                 "The linked environment's answer did not match this version. Update both environments.",
             }),
         ),
