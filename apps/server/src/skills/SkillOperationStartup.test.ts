@@ -1080,4 +1080,102 @@ describe("SkillOperationStartup", () => {
         }
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "captures proof result iteration and callback getter throws at startup without marking readiness unavailable (R-79 / P3-2)",
+    () =>
+      Effect.gen(function* () {
+        for (const cut of [
+          "targets-iterator",
+          "images-getter",
+          "safe-partial-getter",
+          "build-details-getter",
+        ] as const) {
+          const h = yield* makeStartupHarness({
+            startupInspectors: {
+              setup: {
+                proveTargets: () => {
+                  const targets = [fakeProof()];
+                  if (cut === "targets-iterator") {
+                    Object.defineProperty(targets, Symbol.iterator, {
+                      get: () => {
+                        throw new Error("startup target iteration defect");
+                      },
+                    });
+                  }
+                  return Effect.succeed(targets);
+                },
+                observeSteps: () => {
+                  const images: Array<string | null> = ["post-0", "pre-1"];
+                  if (cut === "images-getter") {
+                    Object.defineProperty(images, 0, {
+                      get: () => {
+                        throw new Error("startup image getter defect");
+                      },
+                    });
+                  }
+                  return Effect.succeed(images);
+                },
+                get isSafePartialPrefix() {
+                  if (cut === "safe-partial-getter") {
+                    throw new Error("startup safe-partial getter defect");
+                  }
+                  return () => true;
+                },
+                get buildFinishDetails() {
+                  if (cut === "build-details-getter") {
+                    throw new Error("startup buildFinishDetails getter defect");
+                  }
+                  return undefined;
+                },
+              },
+            },
+          });
+
+          const seeded = yield* h.journal.reserve(
+            {
+              issuerSessionId: SESSION_1,
+              requestId: SkillOperationRequestId.make(`req-startup-r79-p3-2-${cut}`),
+              targetIdentity: TARGET_1,
+              kind: "setup",
+              preconditionDigest: DIGEST_1,
+              plan: {
+                executorVersion: 1,
+                reviewIdDigest: `sha256:${"d".repeat(64)}`,
+                direction: "forward",
+                operationClass: "filesystem",
+                action: "setup",
+                plan: { cut },
+              },
+              steps: [
+                { preimage: "pre-0", postimage: "post-0", undo: null },
+                { preimage: "pre-1", postimage: "post-1", undo: null },
+              ],
+            },
+            {
+              projectId: null,
+              claims: [defaultClaim(`startup-p3-2-${cut}`)],
+              checkLive: Effect.succeed(true),
+            },
+          );
+          if (cut === "safe-partial-getter" || cut === "build-details-getter") {
+            yield* h.journal.markStepDone(seeded.operation.opId, 0, absentReceipt);
+          }
+
+          const report = yield* h.startup.classifyOnStart();
+          assert.strictEqual(report.readiness, "ready", `readiness for ${cut}`);
+          const expectedStatus = cut === "build-details-getter" ? "partial" : "repair-required";
+          assert.deepStrictEqual(
+            report.outcomes,
+            [{ opId: seeded.operation.opId, status: expectedStatus }],
+            cut,
+          );
+          const settled = yield* h.journal.findById(seeded.operation.opId, { includePaths: false });
+          assert.strictEqual(settled?.status, expectedStatus, cut);
+          if (cut === "build-details-getter") {
+            assert.isNull(settled?.finishDetails);
+          }
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

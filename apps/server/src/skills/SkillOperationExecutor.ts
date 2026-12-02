@@ -445,20 +445,6 @@ const make = Effect.gen(function* () {
     return exit.value;
   });
 
-  const prepareOptionalDetails = (
-    observer: SkillOperationObserver | undefined,
-    operation: SkillJournalOperation,
-    status: SkillOps.SkillOperationFinishedStatus,
-    completedSteps: number,
-    reason?: string,
-  ) =>
-    prepareFinishDetails(
-      journal,
-      observer?.buildFinishDetails
-        ? () => observer.buildFinishDetails!(operation, status, completedSteps, reason)
-        : undefined,
-    );
-
   const warnExit = (
     exit: Exit.Exit<unknown, unknown>,
     opId: SkillOps.SkillOperationId,
@@ -509,6 +495,16 @@ const make = Effect.gen(function* () {
   ): SkillOperationObserver | undefined =>
     sealedPlan.observer ?? config.startupInspectors?.[sealedPlan.kind];
 
+  const safeObserverForPlan = (
+    sealedPlan: SkillOperationSealedPlan,
+  ): SkillOperationObserver | undefined => {
+    try {
+      return observerForPlan(sealedPlan);
+    } catch {
+      return undefined;
+    }
+  };
+
   // SkillOperationJournal.SkillOperationAdmission.checkLive returns boolean and maps false to
   // invalid-transition; capture the specific executor refusal here so toJournalRefusal restores it.
   const createLiveAdmissionGuard = (
@@ -543,9 +539,9 @@ const make = Effect.gen(function* () {
     context: ExecutionRequestContext,
   ) {
     const { opId } = reservedOperation;
-    const observer = observerForPlan(sealedPlan);
 
     const runForward = Effect.fnUntraced(function* () {
+      const observer = observerForPlan(sealedPlan);
       let currentOperation = reservedOperation;
       for (let ordinal = 0; ordinal < sealedPlan.steps.length; ordinal += 1) {
         if (stopping) {
@@ -577,7 +573,13 @@ const make = Effect.gen(function* () {
           return { reason: "postimage-mismatch", unsent: false } satisfies ForwardDiagnosis;
         }
         const preparedDetails = isLastStep
-          ? yield* prepareOptionalDetails(observer, candidateOperation, "applied", ordinal + 1)
+          ? yield* prepareFinishDetails(
+              journal,
+              observer,
+              candidateOperation,
+              "applied",
+              ordinal + 1,
+            )
           : undefined;
         if (isLastStep) {
           owner.phase = "settling";
@@ -624,12 +626,14 @@ const make = Effect.gen(function* () {
         return { receipt: "reserved", operation: persisted };
       }
       // 3. Classify the persisted pending row (with R-63's zero-marker unsent shortcut) and try one finish.
+      const observer = safeObserverForPlan(sealedPlan);
       const doneSteps = persisted.steps.filter((step) => step.state === "done").length;
       const observedStatus: SkillOps.SkillOperationFinishedStatus =
         doneSteps === 0 && diagnosis.unsent
           ? "conflict"
           : yield* classifyObservedLivePrefix(worker, persisted, observer);
-      const preparedDetails = yield* prepareOptionalDetails(
+      const preparedDetails = yield* prepareFinishDetails(
+        journal,
         observer,
         persisted,
         observedStatus,
@@ -669,12 +673,13 @@ const make = Effect.gen(function* () {
     if (!found || !matchesReservedOperation(found, context, sealedPlan)) {
       return undefined;
     }
-    const observer = observerForPlan(sealedPlan);
+    const observer = safeObserverForPlan(sealedPlan);
     const unchanged = yield* proveOperationUnchanged(worker, found, observer);
     const status: SkillOps.SkillOperationFinishedStatus = unchanged
       ? "conflict"
       : "repair-required";
-    const preparedDetails = yield* prepareOptionalDetails(
+    const preparedDetails = yield* prepareFinishDetails(
+      journal,
       observer,
       found,
       status,

@@ -132,9 +132,10 @@ const make = Effect.gen(function* () {
 
     const preparedDetails = yield* prepareFinishDetails(
       journal,
-      inspector?.buildFinishDetails
-        ? () => inspector.buildFinishDetails!(operation, status, visibleSteps)
-        : undefined,
+      inspector,
+      operation,
+      status,
+      visibleSteps,
     );
     if (status !== "applied" || operation.undoOfOpId === null) {
       return yield* Effect.as(journal.finish(operation.opId, status, preparedDetails), status);
@@ -154,6 +155,17 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const inspectorFor = (
+    startupInspectors: SkillOperationStartupInspectors,
+    kind: SkillOps.SkillOperationKind,
+  ): SkillOperationObserver | undefined => {
+    try {
+      return startupInspectors[kind];
+    } catch {
+      return undefined;
+    }
+  };
+
   const classifyPendingOperations = Effect.fnUntraced(function* (
     startupInspectors: SkillOperationStartupInspectors,
   ) {
@@ -161,7 +173,12 @@ const make = Effect.gen(function* () {
     const outcomes: Array<SkillOperationStartupOutcome> = [];
     const classifications = yield* journal.classifyOnStart((operation) =>
       Effect.map(
-        observeOperationOutcome(worker, operation, startupInspectors[operation.kind], decodedPlans),
+        observeOperationOutcome(
+          worker,
+          operation,
+          inspectorFor(startupInspectors, operation.kind),
+          decodedPlans,
+        ),
         (observation) => (observation.kind === "proved" ? observation.images : null),
       ),
     );
@@ -173,7 +190,7 @@ const make = Effect.gen(function* () {
           classification.operation,
           classification.visibleSteps,
           decodedPlans.get(opId),
-          startupInspectors[classification.operation.kind],
+          inspectorFor(startupInspectors, classification.operation.kind),
         );
         outcomes.push({ opId, status });
       } else if (classification.kind === "closed") {

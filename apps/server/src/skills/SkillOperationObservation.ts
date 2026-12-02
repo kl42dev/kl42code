@@ -117,14 +117,18 @@ export type SkillOperationObservationResult =
 
 export function prepareFinishDetails(
   journal: Journal.SkillOperationJournal["Service"],
-  buildDetails?: Journal.SkillFinishDetails | (() => Journal.SkillFinishDetails | undefined),
+  observer: SkillOperationObserver | undefined,
+  operation: SkillJournalOperation,
+  status: SkillOps.SkillOperationFinishedStatus,
+  completedSteps: number,
+  reason?: string,
 ): Effect.Effect<Journal.PreparedFinishDetails | undefined, never> {
-  if (!buildDetails) {
+  if (observer === undefined) {
     return Effect.undefined;
   }
   return Effect.exit(
     Effect.suspend(() => {
-      const raw = typeof buildDetails === "function" ? buildDetails() : buildDetails;
+      const raw = observer.buildFinishDetails?.(operation, status, completedSteps, reason);
       return raw === undefined ? Effect.undefined : journal.prepareFinishDetails(raw);
     }),
   ).pipe(Effect.map((exit) => (Exit.isSuccess(exit) ? exit.value : undefined)));
@@ -150,9 +154,13 @@ function verifyObservedSteps(
   if (!observedImages || observedImages.length !== operation.steps.length) {
     return null;
   }
+  const verified: Array<string | null> = [];
   let inDonePrefix = true;
   for (const step of operation.steps) {
     const observedImage = observedImages[step.ordinal];
+    if (observedImage === undefined) {
+      return null;
+    }
     if (step.state === "done") {
       if (!inDonePrefix || observedImage !== step.postimage) {
         return null;
@@ -164,8 +172,9 @@ function verifyObservedSteps(
         return null;
       }
     }
+    verified.push(observedImage);
   }
-  return observedImages;
+  return verified;
 }
 
 export function evaluateSafePartialPrefix(
@@ -174,67 +183,65 @@ export function evaluateSafePartialPrefix(
   completedSteps: number,
   innerPlan: Schema.Json | undefined,
 ): "safe" | "unsafe" | "inconclusive" {
-  if (innerPlan === undefined || observer?.isSafePartialPrefix === undefined) {
+  if (innerPlan === undefined || observer === undefined) {
     return "unsafe";
   }
   try {
-    return observer.isSafePartialPrefix(operation, completedSteps, innerPlan) ? "safe" : "unsafe";
+    const isSafePartialPrefix = observer.isSafePartialPrefix;
+    if (isSafePartialPrefix === undefined) {
+      return "unsafe";
+    }
+    return isSafePartialPrefix.call(observer, operation, completedSteps, innerPlan)
+      ? "safe"
+      : "unsafe";
   } catch {
     return "inconclusive";
   }
 }
 
 // Untraced helpers below share the enclosing classifyOnStart, execute, or COMMIT-cut span.
-// Every observer and worker exit (typed error, throw, defect, internal interrupt) maps to
-// explicit "inconclusive" so both live settlement and start-up fail closed to repair-required (R-79).
+// The whole proof (decoding, observer calls, and result interpretation) runs inside one exit
+// capture so any misbehavior maps to explicit "inconclusive" -> repair-required (R-79).
 export const observeOperationOutcome = Effect.fnUntraced(function* (
   worker: Worker.SkillMutationWorker["Service"],
   operation: SkillJournalOperation,
   observer?: SkillOperationObserver,
   decodedPlans?: Map<SkillOps.SkillOperationId, Schema.Json>,
 ): Effect.fn.Return<SkillOperationObservationResult, never> {
-  if (!observer) {
-    return { kind: "inconclusive" };
-  }
-  const envelope = decodeOperationEnvelope(operation.planJson);
-  if (Option.isNone(envelope)) {
-    return { kind: "inconclusive" };
-  }
-  const innerPlan = envelope.value.plan;
-  decodedPlans?.set(operation.opId, innerPlan);
+  const exit = yield* Effect.exit(
+    Effect.gen(function* () {
+      if (!observer) {
+        return { kind: "inconclusive" as const };
+      }
+      const envelope = decodeOperationEnvelope(operation.planJson);
+      if (Option.isNone(envelope)) {
+        return { kind: "inconclusive" as const };
+      }
+      const innerPlan = envelope.value.plan;
+      decodedPlans?.set(operation.opId, innerPlan);
 
-  const targetsExit = yield* Effect.exit(
-    Effect.suspend(() => observer.proveTargets(operation, innerPlan)),
+      const targets = yield* Effect.suspend(() => observer.proveTargets(operation, innerPlan));
+      if (targets === null || targets.length === 0) {
+        return { kind: "inconclusive" as const };
+      }
+      for (const proof of targets) {
+        const listed = yield* Effect.suspend(() => worker.dispatch({ op: "listLeftovers", proof }));
+        if (!Array.isArray(listed) || listed.some((slot) => slot.operationId === operation.opId)) {
+          return { kind: "inconclusive" as const };
+        }
+      }
+
+      const observedImages = yield* Effect.suspend(() =>
+        observer.observeSteps(operation, targets, innerPlan),
+      );
+      const verified = verifyObservedSteps(operation, observedImages);
+      if (verified === null) {
+        return { kind: "inconclusive" as const };
+      }
+      return { kind: "proved" as const, images: verified, innerPlan };
+    }),
   );
-  if (Exit.isFailure(targetsExit) || targetsExit.value === null || targetsExit.value.length === 0) {
-    return { kind: "inconclusive" };
-  }
-  const targets = targetsExit.value;
-
-  for (const proof of targets) {
-    const listedExit = yield* Effect.exit(
-      Effect.suspend(() => worker.dispatch({ op: "listLeftovers", proof })),
-    );
-    if (
-      Exit.isFailure(listedExit) ||
-      !Array.isArray(listedExit.value) ||
-      listedExit.value.some((slot) => slot.operationId === operation.opId)
-    ) {
-      return { kind: "inconclusive" };
-    }
-  }
-
-  const observedExit = yield* Effect.exit(
-    Effect.suspend(() => observer.observeSteps(operation, targets, innerPlan)),
-  );
-  if (Exit.isFailure(observedExit)) {
-    return { kind: "inconclusive" };
-  }
-  const verified = verifyObservedSteps(operation, observedExit.value);
-  if (verified === null) {
-    return { kind: "inconclusive" };
-  }
-  return { kind: "proved", images: verified, innerPlan };
+  return Exit.isSuccess(exit) ? exit.value : { kind: "inconclusive" };
 });
 
 export const observeOperation = Effect.fnUntraced(function* (

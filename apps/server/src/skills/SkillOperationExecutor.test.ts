@@ -6351,4 +6351,190 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         assert.strictEqual(commitCutWarnings, 1);
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "captures proof result interpretation and callback/observer lookups as inconclusive or omitted diagnostics live and at startup (R-79 / P3-2)",
+    () =>
+      Effect.gen(function* () {
+        for (const cut of [
+          "targets-iterator",
+          "images-getter",
+          "details-getter",
+          "safe-partial-getter",
+        ] as const) {
+          let step0Done = false;
+          const makeObserver = (): Executor.SkillOperationObserver => ({
+            proveTargets: () => {
+              const targets = [fakeProof()];
+              if (cut === "targets-iterator") {
+                Object.defineProperty(targets, Symbol.iterator, {
+                  get: () => {
+                    throw new Error("observer target iteration defect");
+                  },
+                });
+              }
+              return Effect.succeed(targets);
+            },
+            observeSteps: (op) => {
+              if (cut === "images-getter" && op.steps[0]?.state === "pending") {
+                const badImages: Array<string | null> = ["pre-0"];
+                Object.defineProperty(badImages, 0, {
+                  get: () => {
+                    throw new Error("observer image index getter defect");
+                  },
+                });
+                return Effect.succeed(badImages);
+              }
+              return Effect.succeed(
+                cut === "safe-partial-getter"
+                  ? [step0Done ? "post-0" : "pre-0", "pre-1"]
+                  : ["pre-0"],
+              );
+            },
+            get isSafePartialPrefix() {
+              if (cut === "safe-partial-getter") {
+                throw new Error("isSafePartialPrefix lookup defect");
+              }
+              return undefined;
+            },
+            get buildFinishDetails() {
+              if (cut === "details-getter") {
+                throw new Error("buildFinishDetails lookup defect");
+              }
+              return undefined;
+            },
+          });
+
+          const expectedStatus = cut === "details-getter" ? "conflict" : "repair-required";
+          const runCase = (mode: "live" | "startup") =>
+            Effect.gen(function* () {
+              step0Done = false;
+              const observer = makeObserver();
+              const h = yield* makeHarness({
+                startupInspectors: { setup: observer },
+                wrapJournal: (real) => ({
+                  ...real,
+                  finish: (opId, status, details) =>
+                    mode === "startup" && status !== "applied"
+                      ? Effect.fail(sqlFailure("block live settle for startup comparison"))
+                      : real.finish(opId, status, details),
+                }),
+              });
+              yield* h.executor.classifyOnStart();
+              const rev = yield* issueReview(h.reviews);
+              const requestId = SkillOperationRequestId.make(`req-r79-p3-2-${cut}-${mode}`);
+              const steps =
+                cut === "safe-partial-getter"
+                  ? [
+                      {
+                        preimage: "pre-0",
+                        postimage: "post-0",
+                        undo: null,
+                        run: () =>
+                          Effect.sync(() => {
+                            step0Done = true;
+                            return { kind: "done" as const, receipt: absentReceipt };
+                          }),
+                      },
+                      {
+                        preimage: "pre-1",
+                        postimage: "post-1",
+                        undo: null,
+                        run: () =>
+                          Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+                      },
+                    ]
+                  : [
+                      {
+                        preimage: "pre-0",
+                        postimage: "post-0",
+                        undo: null,
+                        run: () =>
+                          Effect.fail(new Worker.SkillMutationWorkerError({ reason: "io" })),
+                      },
+                    ];
+
+              const exec = h.executor.execute({
+                session: ordinarySession(),
+                environmentId: ENV_ID,
+                reviewId: rev.reviewId,
+                requestId,
+                operationClass: "filesystem",
+                direction: "forward",
+                seal: () => Effect.succeed(makeSimplePlan({ observer, steps })),
+              });
+
+              if (mode === "live") {
+                const res = yield* exec;
+                assert.strictEqual(res.receipt, "reserved", cut);
+                assert.strictEqual(res.operation.status, expectedStatus, cut);
+                assert.isNull(res.operation.finishDetails, cut);
+                return;
+              }
+
+              const err = yield* Effect.flip(exec);
+              assert.strictEqual(err.reason, "storage-error", cut);
+              const pending = yield* h.journal.findByRequest(SESSION_1, requestId);
+              assert.strictEqual(pending?.status, "pending", cut);
+              yield* Scope.close(h.scope, Exit.void);
+
+              const fresh = yield* makeHarness({
+                baseDir: h.baseDir,
+                dbPath: h.dbPath,
+                startupInspectors: { setup: makeObserver() },
+              });
+              const report = yield* fresh.executor.classifyOnStart();
+              assert.strictEqual(report.readiness, "ready", cut);
+              assert.deepStrictEqual(
+                report.outcomes,
+                [{ opId: pending!.opId, status: expectedStatus }],
+                cut,
+              );
+            });
+
+          yield* runCase("live");
+          yield* runCase("startup");
+        }
+
+        // Throwing observer getter on sealedPlan is captured inside forward/settle -> repair-required with receipt.
+        const hObsGetter = yield* makeHarness();
+        yield* hObsGetter.executor.classifyOnStart();
+        const revObsGetter = yield* issueReview(hObsGetter.reviews);
+        const reqObsGetter = SkillOperationRequestId.make("req-r79-p3-2-observer-getter");
+        let stepRuns = 0;
+        const basePlan = makeSimplePlan({
+          steps: [
+            {
+              preimage: "pre-0",
+              postimage: "post-0",
+              undo: null,
+              run: () =>
+                Effect.sync(() => {
+                  stepRuns += 1;
+                  return { kind: "done" as const, receipt: absentReceipt };
+                }),
+            },
+          ],
+        });
+        const planWithThrowingObserver = { ...basePlan };
+        Object.defineProperty(planWithThrowingObserver, "observer", {
+          enumerable: true,
+          get: () => {
+            throw new Error("sealedPlan.observer getter defect");
+          },
+        });
+        const obsGetterRes = yield* hObsGetter.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revObsGetter.reviewId,
+          requestId: reqObsGetter,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () => Effect.succeed(planWithThrowingObserver),
+        });
+        assert.strictEqual(obsGetterRes.receipt, "reserved");
+        assert.strictEqual(obsGetterRes.operation.status, "repair-required");
+        assert.strictEqual(stepRuns, 0);
+      }).pipe(Effect.provide(runLayer)),
+  );
 });
