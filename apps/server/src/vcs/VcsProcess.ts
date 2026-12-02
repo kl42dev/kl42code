@@ -83,7 +83,10 @@ export const GIT_INDEX_LOCKED_DETAIL =
 
 export const CHECKPOINT_CAPTURE_OPERATION = "GitVcsDriver.checkpoints.captureCheckpoint";
 
-/** Background non-git calls, such as the pull request sync sweep's, leave one slot for the rest. */
+/**
+ * Background non-git calls, such as the pull request sync sweep's, get slots of their own and take
+ * none from foreground reads or git.
+ */
 export const Background = Context.Reference<boolean>("t3/vcs/VcsProcess/Background", {
   defaultValue: () => false,
 });
@@ -380,12 +383,15 @@ export const make = Effect.gen(function* () {
         }),
       );
     }
-    const shared = input.isGit ? bounded : nonGitProcesses.withPermits(1)(bounded);
+    const background = !input.isGit && (yield* Background);
+    const shared = input.isGit
+      ? bounded
+      : background
+        ? runUnbounded(input)
+        : nonGitProcesses.withPermits(1)(bounded);
     const keyed = input.concurrency === undefined ? shared : keyedPermit(input.concurrency)(shared);
-    // Taken first, so a background call still waiting holds no permit another call needs.
-    return yield* !input.isGit && (yield* Background)
-      ? backgroundProcesses.withPermits(1)(keyed)
-      : keyed;
+    // Taken first, so a background call still waiting holds no keyed permit another call needs.
+    return yield* background ? backgroundProcesses.withPermits(1)(keyed) : keyed;
   });
 
   const run = (input: VcsProcessInput): Effect.Effect<VcsProcessOutput, VcsError> =>
