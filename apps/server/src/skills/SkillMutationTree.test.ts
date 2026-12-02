@@ -845,7 +845,7 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
     }),
   );
 
-  it.effect("respects the volume's handling of case variants without clobbering", () =>
+  it.effect("refuses case-variant siblings on all volumes without clobbering (R-70)", () =>
     Effect.gen(function* () {
       if (!(yield* isPosix)) return;
       const fx = yield* fixture();
@@ -853,11 +853,37 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
       const proof = fx.proof();
       const upper = fx.path.join(fx.parent, fx.leaf.toUpperCase());
       NodeFS.writeFileSync(upper, "person");
-      const folded = NodeFS.existsSync(fx.location);
       const result = yield* Effect.result(tree.publishCopy(proof, absent, opId, copy));
-      expect(result._tag).toBe(folded ? "Failure" : "Success");
-      if (result._tag === "Failure") expect(result.failure.reason).toBe("conflict");
+      expect(result).toMatchObject({ _tag: "Failure", failure: { reason: "conflict" } });
       expect(NodeFS.readFileSync(upper, "utf8")).toBe("person");
+      expect(NodeFS.readdirSync(fx.root)).toEqual([".agents"]);
+
+      // Also prove case-sensitive lookup semantics (exact statAt returns absent while uppercase
+      // sibling is present in the directory) fail with conflict on case-insensitive hosts too.
+      const caseSensitiveLoad: typeof openSkillTreeNative = (...args) => {
+        const library = openSkillTreeNative(...args);
+        return {
+          ...library,
+          native: {
+            ...library.native,
+            statAt(fd, name) {
+              return name === fx.leaf ? null : library.native.statAt(fd, name);
+            },
+          },
+        };
+      };
+      const caseSensitiveResult = yield* Effect.result(
+        onTree((t) => t.publishCopy(proof, absent, opId, copy)).pipe(
+          Effect.provide(Tree.layer),
+          Effect.provideService(Tree.LoadSkillTreeNative, caseSensitiveLoad),
+        ),
+      );
+      expect(caseSensitiveResult).toMatchObject({
+        _tag: "Failure",
+        failure: { reason: "conflict" },
+      });
+      expect(NodeFS.readFileSync(upper, "utf8")).toBe("person");
+      expect(NodeFS.readdirSync(fx.root)).toEqual([".agents"]);
     }).pipe(Effect.provide(Tree.layer)),
   );
 
