@@ -14,7 +14,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
-import type { SkillMutationTree } from "./SkillMutationTree.ts";
+import type { SkillMutationTree, TreePreimage } from "./SkillMutationTree.ts";
 import * as WorkerMain from "./skillMutationWorkerMain.ts";
 import { SkillTreeNativeError } from "./skillTreeNative.ts";
 import { SkillTreeObservationError, type SkillTreeImage } from "./skillTreeObservation.ts";
@@ -40,6 +40,8 @@ export class SkillMutationWorkerError extends Schema.TaggedError<
   cause: Schema.optional(Schema.Union([SkillTreeNativeError, SkillTreeObservationError])),
   /** True only when the parent refused before sending the job to the child. */
   unsent: Schema.optional(Schema.Literal(true)),
+  /** True when capture created the named handoff file and could not prove its removal on failure (R-82). */
+  fileMayRemain: Schema.optional(Schema.Literal(true)),
 }) {
   override get message() {
     return `The skill mutation worker step failed (${this.reason}).`;
@@ -99,6 +101,20 @@ export class SkillMutationWorker extends Context.Service<
       operationId: Parameters<TreeSvc["publishCopy"]>[2],
       plan: WorkerMain.WorkerPublishCopyPlan,
     ) => WorkerOp<SkillTreeImage>;
+    readonly captureTree: (
+      proof: Parameters<TreeSvc["captureTree"]>[0],
+      destination: WorkerMain.ArchiveFileDestination,
+      options?: {
+        readonly expected?: TreePreimage;
+        readonly maxArchiveBytes?: number;
+      },
+    ) => WorkerOp<WorkerMain.CaptureTreeWorkerResult>;
+    readonly publishArchive: (
+      proof: Parameters<TreeSvc["publishArchive"]>[0],
+      expected: Parameters<TreeSvc["publishArchive"]>[1],
+      operationId: Parameters<TreeSvc["publishArchive"]>[2],
+      archive: WorkerMain.ArchiveFileSource,
+    ) => WorkerOp<WorkerMain.PublishArchiveWorkerResult>;
     readonly observe: (...args: Parameters<TreeSvc["observe"]>) => WorkerOp<Obs>;
     readonly createSetupParent: (
       ...args: Parameters<TreeSvc["createSetupParent"]>
@@ -148,13 +164,14 @@ const tryRun = (fn: () => void, onErr?: () => void) => {
   }
 };
 const toError = (e: WorkerMain.SkillMutationWorkerSerializedError) =>
-  new SkillMutationWorkerError(
-    e.native
+  new SkillMutationWorkerError({
+    ...(e.native
       ? { reason: e.reason, cause: new SkillTreeNativeError(e.native) }
       : e.observation
         ? { reason: e.reason, cause: new SkillTreeObservationError(e.observation) }
-        : { reason: e.reason },
-  );
+        : { reason: e.reason }),
+    ...(e.fileMayRemain ? { fileMayRemain: true as const } : {}),
+  });
 
 const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
@@ -320,6 +337,27 @@ const make = Effect.gen(function* () {
     publishCopy: Effect.fn("SkillMutationWorker.publishCopy")(
       (proof, expected, operationId, plan) =>
         runJob<SkillTreeImage>({ op: "publishCopy", proof, expected, operationId, plan }),
+    ),
+    captureTree: Effect.fn("SkillMutationWorker.captureTree")((proof, destination, options) =>
+      runJob<WorkerMain.CaptureTreeWorkerResult>({
+        op: "captureTree",
+        proof,
+        destination,
+        ...(options?.expected === undefined ? {} : { expected: options.expected }),
+        ...(options?.maxArchiveBytes === undefined
+          ? {}
+          : { maxArchiveBytes: options.maxArchiveBytes }),
+      }),
+    ),
+    publishArchive: Effect.fn("SkillMutationWorker.publishArchive")(
+      (proof, expected, operationId, archive) =>
+        runJob<WorkerMain.PublishArchiveWorkerResult>({
+          op: "publishArchive",
+          proof,
+          expected,
+          operationId,
+          archive,
+        }),
     ),
     observe: Effect.fn("SkillMutationWorker.observe")((...args: Parameters<TreeSvc["observe"]>) =>
       runJob<Obs>(observeJob(...args)),

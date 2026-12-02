@@ -619,6 +619,14 @@ describe("planSkillMaterialization", () => {
           dummyFile("skills/review/\ufb01le.md"),
         ],
       ],
+      [
+        "sharp s beside ss, one entry on APFS",
+        [
+          ...revision.files,
+          dummyFile("skills/review/strasse.md"),
+          dummyFile("skills/review/stra\u00dfe.md"),
+        ],
+      ],
       ["file/directory alias", [...revision.files, dummyFile("skills/review/refs")]],
       ["file collides with skill root", [...revision.files, dummyFile("skills/review")]],
       [

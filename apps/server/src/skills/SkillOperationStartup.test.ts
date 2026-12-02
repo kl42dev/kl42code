@@ -183,6 +183,10 @@ const makeStartupHarness = Effect.fn("SkillOperationStartup.testHarness")(functi
         Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       publishCopy: () =>
         Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
+      captureTree: () =>
+        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
+      publishArchive: () =>
+        Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
       observe: (...args) => {
         if (options.worker?.observe) return options.worker.observe(...args);
         const [proof, slot] = args;

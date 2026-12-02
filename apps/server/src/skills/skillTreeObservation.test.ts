@@ -11,8 +11,16 @@ import * as Path from "effect/Path";
 
 import { sha256Digest } from "../library/libraryRevision.ts";
 import { SKILL_MATERIALIZATION_LIMITS as limits } from "../library/librarySkillMaterializationPlan.ts";
+import {
+  SKILL_TREE_ARCHIVE_HEADER_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_BYTES,
+  SKILL_TREE_ARCHIVE_MAX_ENTRIES,
+  SKILL_TREE_ARCHIVE_MAX_FILE_BYTES,
+  decodeSkillTreeArchive,
+  skillTreeArchiveRecordByteLength,
+} from "./skillTreeArchive.ts";
 import { openSkillTreeNative } from "./skillTreeNative.ts";
-import { observeSkillTree } from "./skillTreeObservation.ts";
+import { captureSkillTree, observeSkillTree } from "./skillTreeObservation.ts";
 
 it.effect("records exact files and refuses symlinks inside a skill", () =>
   Effect.gen(function* () {
@@ -306,6 +314,440 @@ it.effect(
           }),
         ).toThrow(expect.objectContaining({ reason: "changed" }));
         expect(mutatedEarlier).toBe(true);
+      } finally {
+        realNative.close(parent);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "captures a complete deterministic archive on the held walk with empty directories, masked modes, and zero extra reads",
+  () =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      if (platform !== "darwin" && platform !== "linux") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+
+      const buildFixtureTree = (name: string, reverseOrder: boolean) => {
+        const dir = path.join(root, name);
+        NodeFS.mkdirSync(dir, { mode: 0o755 });
+        const steps = [
+          () => {
+            NodeFS.mkdirSync(path.join(dir, "empty"), { mode: 0o700 });
+            NodeFS.chmodSync(path.join(dir, "empty"), 0o700);
+          },
+          () => {
+            NodeFS.mkdirSync(path.join(dir, "bin"), { mode: 0o755 });
+            NodeFS.writeFileSync(path.join(dir, "bin", "run.sh"), "#!/bin/sh\necho ok\n");
+            NodeFS.chmodSync(path.join(dir, "bin", "run.sh"), 0o755);
+            NodeFS.chmodSync(path.join(dir, "bin"), 0o755);
+          },
+          () => {
+            NodeFS.writeFileSync(path.join(dir, "SKILL.md"), "# Demo\n");
+            NodeFS.chmodSync(path.join(dir, "SKILL.md"), 0o640);
+          },
+          () => {
+            NodeFS.mkdirSync(path.join(dir, "readonly"), { mode: 0o755 });
+            NodeFS.writeFileSync(path.join(dir, "readonly", "frozen.txt"), "immutable");
+            NodeFS.chmodSync(path.join(dir, "readonly", "frozen.txt"), 0o400);
+            NodeFS.chmodSync(path.join(dir, "readonly"), 0o500);
+          },
+        ];
+        for (const step of reverseOrder ? steps.toReversed() : steps) {
+          step();
+        }
+        NodeFS.chmodSync(dir, 0o750);
+        return dir;
+      };
+
+      const treeA = buildFixtureTree("skill-a", false);
+      const treeB = buildFixtureTree("skill-b", true);
+      try {
+        using library = openSkillTreeNative(platform, architecture);
+        const realNative = library.native;
+        let readCalls = 0;
+        const countingNative: typeof realNative = {
+          ...realNative,
+          read: (fd, bytes) => {
+            readCalls += 1;
+            return realNative.read(fd, bytes);
+          },
+        };
+        const parent = realNative.openRoot(root);
+        try {
+          const device = realNative.stat(parent).dev;
+          readCalls = 0;
+          const observed = observeSkillTree(countingNative, parent, "skill-a", device);
+          const observeReads = readCalls;
+
+          readCalls = 0;
+          const capturedA = captureSkillTree(countingNative, parent, "skill-a", device);
+          const captureReads = readCalls;
+          expect(captureReads).toBe(observeReads);
+          expect(capturedA.kind).toBe("captured");
+          if (capturedA.kind !== "captured") return;
+          expect(capturedA.image).toEqual(observed);
+
+          const capturedB = captureSkillTree(realNative, parent, "skill-b", device);
+          expect(capturedB.kind).toBe("captured");
+          if (capturedB.kind !== "captured") return;
+          expect(capturedB.archive.sha256).toBe(capturedA.archive.sha256);
+          expect(capturedB.archive.bytes).toEqual(capturedA.archive.bytes);
+
+          const decoded = decodeSkillTreeArchive(capturedA.archive.bytes);
+          expect(decoded.ok).toBe(true);
+          if (!decoded.ok) return;
+          expect(
+            decoded.archive.entries.map((entry) => [
+              entry.path,
+              entry.kind,
+              entry.mode,
+              entry.kind === "file" ? Buffer.from(entry.bytes).toString("utf8") : null,
+            ]),
+          ).toEqual([
+            ["", "directory", 0o750, null],
+            ["SKILL.md", "file", 0o640, "# Demo\n"],
+            ["bin", "directory", 0o755, null],
+            ["bin/run.sh", "file", 0o755, "#!/bin/sh\necho ok\n"],
+            ["empty", "directory", 0o700, null],
+            ["readonly", "directory", 0o500, null],
+            ["readonly/frozen.txt", "file", 0o400, "immutable"],
+          ]);
+
+          // Special bits observed on disk (setuid/setgid/sticky) are masked to & 0o777 in the archive.
+          const withSpecialBits: typeof realNative = {
+            ...realNative,
+            statAt: (fd, name) => {
+              const stat = realNative.statAt(fd, name);
+              if (stat === null) return null;
+              if (stat.kind === "directory") return { ...stat, mode: stat.mode | 0o3000 };
+              if (stat.kind === "file") return { ...stat, mode: stat.mode | 0o7000 };
+              return stat;
+            },
+            stat: (fd) => {
+              const stat = realNative.stat(fd);
+              if (stat.kind === "directory") return { ...stat, mode: stat.mode | 0o3000 };
+              if (stat.kind === "file") return { ...stat, mode: stat.mode | 0o7000 };
+              return stat;
+            },
+          };
+          const maskedCapture = captureSkillTree(withSpecialBits, parent, "skill-a", device);
+          expect(maskedCapture.kind).toBe("captured");
+          if (maskedCapture.kind !== "captured") return;
+          expect(maskedCapture.archive.sha256).toBe(capturedA.archive.sha256);
+          const decodedMasked = decodeSkillTreeArchive(maskedCapture.archive.bytes);
+          expect(decodedMasked.ok).toBe(true);
+          if (decodedMasked.ok) {
+            for (const entry of decodedMasked.archive.entries) {
+              expect(entry.mode & ~0o777).toBe(0);
+            }
+          }
+        } finally {
+          realNative.close(parent);
+        }
+      } finally {
+        for (const dir of [treeA, treeB]) {
+          const readonlyDir = path.join(dir, "readonly");
+          if (NodeFS.existsSync(readonlyDir)) NodeFS.chmodSync(readonlyDir, 0o700);
+        }
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "stops capture during the walk at the cap without opening or reading the record that does not fit",
+  () =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      if (platform !== "darwin" && platform !== "linux") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+
+      // 1. Small deterministic cap: 3 files of 100 bytes; cap fits exactly 2 files + headers.
+      const smallSkill = path.join(root, "small-cap");
+      NodeFS.mkdirSync(smallSkill);
+      for (const name of ["a.bin", "b.bin", "c.bin"]) {
+        NodeFS.writeFileSync(path.join(smallSkill, name), Buffer.alloc(100, 0x41));
+      }
+
+      using library = openSkillTreeNative(platform, architecture);
+      const realNative = library.native;
+      const parent = realNative.openRoot(root);
+      try {
+        const device = realNative.stat(parent).dev;
+        const exactTwoFileBytes =
+          SKILL_TREE_ARCHIVE_HEADER_BYTES +
+          skillTreeArchiveRecordByteLength(0, 0) +
+          2 * skillTreeArchiveRecordByteLength(5, 100);
+
+        const openedFiles: Array<string> = [];
+        let readCalls = 0;
+        const trackingNative: typeof realNative = {
+          ...realNative,
+          openFile: (fd, name) => {
+            openedFiles.push(name);
+            return realNative.openFile(fd, name);
+          },
+          read: (fd, bytes) => {
+            readCalls += 1;
+            return realNative.read(fd, bytes);
+          },
+        };
+
+        const stopped = captureSkillTree(trackingNative, parent, "small-cap", device, {
+          maxArchiveBytes: exactTwoFileBytes,
+        });
+        expect(stopped).toMatchObject({
+          kind: "too-large",
+          limitBytes: exactTwoFileBytes,
+          requiredBytes: exactTwoFileBytes + skillTreeArchiveRecordByteLength(5, 100),
+        });
+        // Exactly 2 files fit and were opened; the 3rd file that did not fit was NEVER opened.
+        expect(openedFiles).toHaveLength(2);
+        if (stopped.kind === "too-large") {
+          expect(openedFiles).not.toContain(stopped.path);
+        }
+        expect(readCalls).toBeGreaterThan(0);
+
+        // 2. Exact 16 MiB cap: 2 files totaling exact 16 MiB succeed; +1 byte stops before opening the 2nd file.
+        const exactCapSkill = path.join(root, "exact-16m");
+        NodeFS.mkdirSync(exactCapSkill);
+        const twoFileOverhead =
+          SKILL_TREE_ARCHIVE_HEADER_BYTES +
+          skillTreeArchiveRecordByteLength(0, 0) +
+          skillTreeArchiveRecordByteLength(1, 0) +
+          skillTreeArchiveRecordByteLength(1, 0);
+        const firstSize = SKILL_TREE_ARCHIVE_MAX_FILE_BYTES;
+        const secondSize = SKILL_TREE_ARCHIVE_MAX_BYTES - twoFileOverhead - firstSize;
+        NodeFS.writeFileSync(path.join(exactCapSkill, "a"), "");
+        NodeFS.truncateSync(path.join(exactCapSkill, "a"), firstSize);
+        NodeFS.writeFileSync(path.join(exactCapSkill, "b"), "");
+        NodeFS.truncateSync(path.join(exactCapSkill, "b"), secondSize);
+
+        const exactCaptured = captureSkillTree(realNative, parent, "exact-16m", device);
+        expect(exactCaptured.kind).toBe("captured");
+        if (exactCaptured.kind === "captured") {
+          expect(exactCaptured.archive.byteLength).toBe(SKILL_TREE_ARCHIVE_MAX_BYTES);
+        }
+
+        // Grow file b by 1 byte -> exceeds 16 MiB; whichever file is visited second must NOT be opened.
+        NodeFS.truncateSync(path.join(exactCapSkill, "b"), secondSize + 1);
+        openedFiles.length = 0;
+        const over16m = captureSkillTree(trackingNative, parent, "exact-16m", device);
+        expect(over16m).toMatchObject({
+          kind: "too-large",
+          limitBytes: SKILL_TREE_ARCHIVE_MAX_BYTES,
+          requiredBytes: SKILL_TREE_ARCHIVE_MAX_BYTES + 1,
+        });
+        expect(openedFiles).toHaveLength(1);
+        if (over16m.kind === "too-large") {
+          expect(openedFiles).not.toContain(over16m.path);
+        }
+      } finally {
+        realNative.close(parent);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "captures empty root, deep (depth 16), and wide (8705 entries) trees at existing bounds",
+  () =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      if (platform !== "darwin" && platform !== "linux") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+
+      // Empty root directory
+      const emptySkill = path.join(root, "empty-root");
+      NodeFS.mkdirSync(emptySkill);
+
+      // Deep tree (depth 16 + file inside depth-16 directory)
+      const deepSkill = path.join(root, "deep-skill");
+      const deepestDir = path.join(
+        deepSkill,
+        ...Array.from({ length: limits.maxDepth }, () => "d"),
+      );
+      NodeFS.mkdirSync(deepestDir, { recursive: true });
+      NodeFS.writeFileSync(path.join(deepestDir, "leaf.txt"), "deep-leaf");
+
+      // Wide tree (8704 empty subdirectories -> 8705 total entries)
+      const wideSkill = path.join(root, "wide-skill");
+      NodeFS.mkdirSync(wideSkill);
+      for (let index = 0; index < SKILL_TREE_ARCHIVE_MAX_ENTRIES - 1; index += 1) {
+        NodeFS.mkdirSync(path.join(wideSkill, `d${index}`));
+      }
+
+      using library = openSkillTreeNative(platform, architecture);
+      const native = library.native;
+      const parent = native.openRoot(root);
+      try {
+        const device = native.stat(parent).dev;
+
+        const emptyRes = captureSkillTree(native, parent, "empty-root", device);
+        expect(emptyRes.kind).toBe("captured");
+        if (emptyRes.kind === "captured") {
+          expect(emptyRes.archive.entryCount).toBe(1);
+          expect(emptyRes.archive.fileCount).toBe(0);
+          expect(emptyRes.archive.directoryCount).toBe(1);
+        }
+
+        const deepRes = captureSkillTree(native, parent, "deep-skill", device);
+        expect(deepRes.kind).toBe("captured");
+        if (deepRes.kind === "captured") {
+          expect(deepRes.archive.entryCount).toBe(limits.maxDepth + 2);
+          expect(deepRes.archive.fileCount).toBe(1);
+          expect(decodeSkillTreeArchive(deepRes.archive.bytes).ok).toBe(true);
+        }
+
+        const wideRes = captureSkillTree(native, parent, "wide-skill", device);
+        expect(wideRes.kind).toBe("captured");
+        if (wideRes.kind === "captured") {
+          expect(wideRes.archive.entryCount).toBe(SKILL_TREE_ARCHIVE_MAX_ENTRIES);
+          expect(wideRes.archive.directoryCount).toBe(SKILL_TREE_ARCHIVE_MAX_ENTRIES);
+          expect(wideRes.archive.fileCount).toBe(0);
+          expect(decodeSkillTreeArchive(wideRes.archive.bytes).ok).toBe(true);
+        }
+      } finally {
+        native.close(parent);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("yields no archive when a file changes in place during the capture walk (R-74)", () =>
+  Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    const architecture = yield* HostProcess.Architecture;
+    if (platform !== "darwin" && platform !== "linux") return;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const skill = path.join(root, "skill");
+    NodeFS.mkdirSync(skill);
+    const fileA = path.join(skill, "a.txt");
+    const fileB = path.join(skill, "b.txt");
+    NodeFS.writeFileSync(fileA, "alpha-v1");
+    NodeFS.writeFileSync(fileB, "beta-v1");
+    const statA = NodeFS.statSync(fileA, { bigint: true });
+    const statB = NodeFS.statSync(fileB, { bigint: true });
+
+    using library = openSkillTreeNative(platform, architecture);
+    const native = library.native;
+    const parent = native.openRoot(root);
+    try {
+      const device = native.stat(parent).dev;
+      let firstIno: bigint | null = null;
+      let mutated = false;
+      expect(() =>
+        captureSkillTree(native, parent, "skill", device, {
+          afterRead: (fd) => {
+            const current = native.stat(fd);
+            if (current.kind !== "file") return;
+            if (firstIno === null) {
+              firstIno = current.ino;
+              return;
+            }
+            if (!mutated && (current.ino === statA.ino || current.ino === statB.ino)) {
+              const targetPath = firstIno === statA.ino ? fileA : fileB;
+              NodeFS.writeFileSync(targetPath, "edited-mid-capture-longer");
+              mutated = true;
+            }
+          },
+        }),
+      ).toThrow(expect.objectContaining({ reason: "changed" }));
+      expect(mutated).toBe(true);
+    } finally {
+      native.close(parent);
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  { label: "case: Notes beside notes", firstName: "Notes", secondName: "notes" },
+  {
+    label: "NFC beside NFD: caf\\u00e9 vs cafe\\u0301",
+    firstName: "caf\u00e9",
+    secondName: "cafe\u0301",
+  },
+  { label: "NFKC: ff beside \\ufb00", firstName: "ff", secondName: "\ufb00" },
+] as const)(
+  "returns typed not-reproducible before opening the second sibling for $label (R-81)",
+  ({ firstName, secondName }) =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      if (platform !== "darwin" && platform !== "linux") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+
+      // 1. Direct real-volume test whenever the underlying volume stores both names distinctly
+      //    (always runs for NFKC on macOS APFS and for all three rows on case-sensitive Linux).
+      const directSkill = path.join(root, "direct-skill");
+      NodeFS.mkdirSync(directSkill);
+      NodeFS.writeFileSync(path.join(directSkill, firstName), "one");
+      NodeFS.writeFileSync(path.join(directSkill, secondName), "two");
+      const directEntries = NodeFS.readdirSync(directSkill);
+
+      using library = openSkillTreeNative(platform, architecture);
+      const realNative = library.native;
+      const parent = realNative.openRoot(root);
+      try {
+        const device = realNative.stat(parent).dev;
+        if (directEntries.length === 2) {
+          const directResult = captureSkillTree(realNative, parent, "direct-skill", device);
+          expect(directResult).toMatchObject({
+            kind: "not-reproducible",
+            reason: "folded-sibling-collision",
+          });
+        }
+
+        // 2. Native fixture seam simulating a case-sensitive volume on every host: exposes two
+        //    distinct backing files under firstName and secondName and proves the colliding second
+        //    sibling is refused before it is opened.
+        const seamSkill = path.join(root, "seam-skill");
+        NodeFS.mkdirSync(seamSkill);
+        NodeFS.writeFileSync(path.join(seamSkill, "backing-a"), "alpha");
+        NodeFS.writeFileSync(path.join(seamSkill, "backing-b"), "beta");
+        const seamIno = NodeFS.statSync(seamSkill, { bigint: true }).ino;
+        const openedFiles: Array<string> = [];
+        const resolveVirtual = (name: string) =>
+          name === firstName ? "backing-a" : name === secondName ? "backing-b" : name;
+        const seamNative: typeof realNative = {
+          ...realNative,
+          *names(fd, options) {
+            if (realNative.stat(fd).ino === seamIno) {
+              yield firstName;
+              yield secondName;
+              return;
+            }
+            yield* realNative.names(fd, options);
+          },
+          statAt(fd, name) {
+            const actual = realNative.stat(fd).ino === seamIno ? resolveVirtual(name) : name;
+            return realNative.statAt(fd, actual);
+          },
+          openFile(fd, name) {
+            openedFiles.push(name);
+            const actual = realNative.stat(fd).ino === seamIno ? resolveVirtual(name) : name;
+            return realNative.openFile(fd, actual);
+          },
+        };
+        const seamResult = captureSkillTree(seamNative, parent, "seam-skill", device);
+        expect(seamResult).toEqual({
+          kind: "not-reproducible",
+          reason: "folded-sibling-collision",
+          path: secondName,
+          conflictingPath: firstName,
+        });
+        expect(openedFiles).toEqual([firstName]);
       } finally {
         realNative.close(parent);
       }
