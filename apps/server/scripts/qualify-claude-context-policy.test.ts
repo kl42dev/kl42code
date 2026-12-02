@@ -527,9 +527,18 @@ describe("qualify-claude-context-policy probe", () => {
       const preflightRecord = JSON.parse(
         (yield* fs.readFileString(path.join(outputDir, "preflight.jsonl"))).trim(),
       ) as Record<string, unknown>;
+      assert.deepEqual(Object.keys(preflightRecord).toSorted(), [
+        "apiProvider",
+        "authExitCode",
+        "binary",
+        "loggedIn",
+        "oauthEnvironmentSupplied",
+        "turns",
+        "version",
+      ]);
       assert.isUndefined(preflightRecord.endpoint);
-      assert.equal(preflightRecord.managedSettings, "absent");
-      assert.equal(preflightRecord.transport, "http");
+      assert.isUndefined(preflightRecord.managedSettings);
+      assert.isUndefined(preflightRecord.transport);
       assert.equal(preflightRecord.oauthEnvironmentSupplied, true);
       assert.equal(preflightRecord.apiProvider, "firstParty");
 
@@ -537,8 +546,8 @@ describe("qualify-claude-context-policy probe", () => {
         (yield* fs.readFileString(path.join(outputDir, "primary.jsonl"))).trim().split("\n")[0]!,
       ) as Record<string, unknown>;
       assert.isUndefined(primaryStart.endpoint);
-      assert.equal(primaryStart.managedSettings, "absent");
-      assert.equal(primaryStart.transport, "http");
+      assert.isUndefined(primaryStart.managedSettings);
+      assert.isUndefined(primaryStart.transport);
 
       const invocations = (yield* fs.readFileString(logFile))
         .trim()
@@ -579,11 +588,36 @@ describe("qualify-claude-context-policy probe", () => {
         (yield* fs.readFileString(path.join(refusedDir, "preflight.jsonl"))).trim(),
       ) as Record<string, unknown>;
       assert.isUndefined(refusedRecord.endpoint);
+      assert.isUndefined(refusedRecord.managedSettings);
+      assert.isUndefined(refusedRecord.transport);
       assert.isNull(refusedRecord.apiProvider);
       assert.include(
         refused.stderr,
         "Isolated Claude Code authentication did not confirm a first-party login.",
       );
+
+      // Unset path does not refuse when host managed settings or socket vars exist.
+      const unsetHostPolicyDir = path.join(root, "out-unset-host-policy");
+      yield* Effect.tryPromise({
+        try: () =>
+          runQualification({
+            argv: [unsetHostPolicyDir],
+            env: {
+              PATH: hostEnv.PATH,
+              T3_CLAUDE_QUALIFICATION_BINARY: stubPath,
+              CLAUDE_CODE_OAUTH_TOKEN: "test-oauth-token",
+              ANTHROPIC_UNIX_SOCKET: "/tmp/unset-ignored.sock",
+            },
+            checkManagedSettings: () => ({ status: "present" }),
+          }),
+        catch: (error) => (error instanceof Error ? error.message : String(error)),
+      });
+      const unsetHostRecord = JSON.parse(
+        (yield* fs.readFileString(path.join(unsetHostPolicyDir, "preflight.jsonl"))).trim(),
+      ) as Record<string, unknown>;
+      assert.isUndefined(unsetHostRecord.managedSettings);
+      assert.isUndefined(unsetHostRecord.transport);
+      assert.equal(unsetHostRecord.apiProvider, "firstParty");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -1278,6 +1312,164 @@ describe("qualify-claude-context-policy probe", () => {
           assert.notInclude(preflightRaw, managedSecret);
           assert.notInclude(preflightRaw, "managed-override.example.test");
         }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "re-checks host managed settings at every custom-endpoint launch and refuses later launches if policy arrives mid-run",
+    () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-qual-perlaunch-" });
+
+        // 1. Policy appears after --version and before auth status -> refuses auth status launch.
+        const authLog = path.join(root, "auth-invocations.jsonl");
+        const authStub = path.join(root, "fake-claude-auth");
+        const authOut = path.join(root, "out-auth");
+        yield* fs.writeFileString(
+          authStub,
+          buildFakeClaudeStub({ nodeExecutable: process.execPath, logFile: authLog }),
+        );
+        yield* fs.chmod(authStub, 0o700);
+        let authChecks = 0;
+        const authOutcome = yield* Effect.tryPromise({
+          try: () =>
+            runQualification({
+              argv: [authOut],
+              env: {
+                T3_CLAUDE_QUALIFICATION_BINARY: authStub,
+                T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+                T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+              },
+              checkManagedSettings: () => {
+                authChecks += 1;
+                return { status: authChecks <= 1 ? "absent" : "present" };
+              },
+            }),
+          catch: (error) => (error instanceof Error ? error.message : String(error)),
+        }).pipe(Effect.result);
+        assert.equal(authOutcome._tag, "Failure");
+        assert.equal(authChecks, 2);
+        const authInvocations = (yield* fs.readFileString(authLog))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { args: string[] });
+        assert.lengthOf(authInvocations, 1);
+        assert.deepEqual(authInvocations[0]?.args, ["--version"]);
+        const authPreflight = JSON.parse(
+          (yield* fs.readFileString(path.join(authOut, "preflight.jsonl"))).trim(),
+        ) as Record<string, unknown>;
+        assert.equal(authPreflight.managedSettings, "present");
+        assert.equal(authPreflight.managedSettingsRefused, true);
+        assert.equal(authPreflight.transport, "http");
+
+        // 2. Policy appears after preflight and before primary.jsonl SDK launch -> refuses primary without launching SDK.
+        const primaryLog = path.join(root, "primary-invocations.jsonl");
+        const primaryStub = path.join(root, "fake-claude-primary");
+        const primaryOut = path.join(root, "out-primary");
+        yield* fs.writeFileString(
+          primaryStub,
+          buildFakeClaudeStub({ nodeExecutable: process.execPath, logFile: primaryLog }),
+        );
+        yield* fs.chmod(primaryStub, 0o700);
+        let primaryChecks = 0;
+        const primaryOutcome = yield* Effect.tryPromise({
+          try: () =>
+            runQualification({
+              argv: [
+                primaryOut,
+                "--model",
+                "claude-haiku-4-5",
+                "--model-window",
+                "200000",
+                "--launch-window",
+                "100000",
+              ],
+              env: {
+                T3_CLAUDE_QUALIFICATION_BINARY: primaryStub,
+                T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+                T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+              },
+              checkManagedSettings: () => {
+                primaryChecks += 1;
+                return { status: primaryChecks <= 2 ? "absent" : "present" };
+              },
+            }),
+          catch: (error) => (error instanceof Error ? error.message : String(error)),
+        }).pipe(Effect.result);
+        assert.equal(primaryOutcome._tag, "Failure");
+        assert.equal(primaryChecks, 3);
+        const primaryInvocations = (yield* fs.readFileString(primaryLog))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { args: string[] });
+        assert.lengthOf(primaryInvocations, 2, "SDK must not launch once primary check fails");
+        const primaryRecords = (yield* fs.readFileString(path.join(primaryOut, "primary.jsonl")))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        assert.equal(primaryRecords[0]?.event, "refused");
+        assert.equal(primaryRecords[0]?.managedSettings, "present");
+        assert.equal(primaryRecords[0]?.managedSettingsRefused, true);
+        assert.equal(primaryRecords[0]?.transport, "http");
+        assert.isFalse(primaryRecords.some((entry) => entry.event === "start"));
+
+        // 3. Policy appears after primary finishes and before reset.jsonl launches -> refuses reset without launching SDK.
+        const resetLog = path.join(root, "reset-invocations.jsonl");
+        const resetStub = path.join(root, "fake-claude-reset");
+        const resetOut = path.join(root, "out-reset");
+        yield* fs.writeFileString(
+          resetStub,
+          buildFakeClaudeStub({ nodeExecutable: process.execPath, logFile: resetLog }),
+        );
+        yield* fs.chmod(resetStub, 0o700);
+        let resetChecks = 0;
+        const resetOutcome = yield* Effect.tryPromise({
+          try: () =>
+            runQualification({
+              argv: [
+                resetOut,
+                "--model",
+                "claude-haiku-4-5",
+                "--model-window",
+                "200000",
+                "--launch-window",
+                "100000",
+                "--records",
+                "4",
+                "--reset",
+              ],
+              env: {
+                T3_CLAUDE_QUALIFICATION_BINARY: resetStub,
+                T3_CLAUDE_QUALIFICATION_BASE_URL: "https://proxy.example.test",
+                T3_CLAUDE_QUALIFICATION_API_KEY_HELPER: "/bin/true",
+              },
+              checkManagedSettings: () => {
+                resetChecks += 1;
+                // 1: --version, 2: auth status, 3: primary launch, 4: primary pre-prompt, 5: reset launch
+                return { status: resetChecks <= 4 ? "absent" : "present" };
+              },
+            }),
+          catch: (error) => (error instanceof Error ? error.message : String(error)),
+        }).pipe(Effect.result);
+        assert.equal(resetOutcome._tag, "Failure");
+        assert.equal(resetChecks, 5);
+        const resetInvocations = (yield* fs.readFileString(resetLog))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { args: string[] });
+        assert.lengthOf(resetInvocations, 3, "reset SDK must not launch once reset check fails");
+        const resetRecords = (yield* fs.readFileString(path.join(resetOut, "reset.jsonl")))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        assert.equal(resetRecords[0]?.event, "refused");
+        assert.equal(resetRecords[0]?.managedSettings, "present");
+        assert.equal(resetRecords[0]?.managedSettingsRefused, true);
+        assert.equal(resetRecords[0]?.transport, "http");
+        assert.isFalse(resetRecords.some((entry) => entry.event === "start"));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

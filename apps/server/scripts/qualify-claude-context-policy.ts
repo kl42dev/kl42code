@@ -214,12 +214,20 @@ export function checkHostManagedSettings(options?: {
 function detectCallerTransport(env: NodeJS.ProcessEnv): "http" | "unix" {
   for (const key of unixSocketTransportEnvVars) {
     const value = env[key];
-    if (typeof value === "string" && value.trim().length > 0) {
+    // Raw presence matches Claude Code 2.1.332's `Ae` filter (`!process.env.ANTHROPIC_UNIX_SOCKET`).
+    if (typeof value === "string" && value.length > 0) {
       return "unix";
     }
   }
   return "http";
 }
+
+interface HostLaunchCheck {
+  readonly managedSettings: HostManagedSettingsStatus;
+  readonly transport: "http" | "unix";
+}
+
+type VerifyCustomLaunch = (onRefusal: (check: HostLaunchCheck) => void) => HostLaunchCheck;
 
 // @effect-diagnostics-next-line extendsNativeError:off -- This diagnostic stays in the standalone CLI's Promise boundary.
 class QualificationError extends Error {}
@@ -292,8 +300,7 @@ function preflight(
   env: NodeJS.ProcessEnv,
   file: string,
   endpoint: string | undefined,
-  managedSettings: HostManagedSettingsStatus,
-  transport: "http" | "unix",
+  verifyCustomLaunch: VerifyCustomLaunch | undefined,
 ) {
   const call = (...args: string[]) =>
     NodeChildProcess.spawnSync(binary, args, {
@@ -304,14 +311,31 @@ function preflight(
       timeout: 10_000,
       killSignal: "SIGKILL",
     });
+  const logRefusal = (check: HostLaunchCheck) => {
+    log(file, {
+      binary,
+      ...(endpoint === undefined ? {} : { endpoint }),
+      managedSettings: check.managedSettings,
+      ...(check.managedSettings !== "absent"
+        ? { managedSettingsRefused: true }
+        : { transportRefused: true }),
+      transport: check.transport,
+      turns: 0,
+    });
+  };
+  const versionLaunchCheck = verifyCustomLaunch?.(logRefusal);
   const versionCheck = call("--version");
   const version = /^\s*(\d+\.\d+\.\d+)\s+\(Claude Code\)\s*$/u.exec(versionCheck.stdout ?? "")?.[1];
   if (versionCheck.status !== 0 || version === undefined) {
     log(file, {
       binary,
       ...(endpoint === undefined ? {} : { endpoint }),
-      managedSettings,
-      transport,
+      ...(versionLaunchCheck === undefined
+        ? {}
+        : {
+            managedSettings: versionLaunchCheck.managedSettings,
+            transport: versionLaunchCheck.transport,
+          }),
       version: null,
       versionExitCode: versionCheck.status,
       turns: 0,
@@ -319,6 +343,7 @@ function preflight(
     throw new QualificationError("Could not verify the Claude Code version.");
   }
 
+  const authLaunchCheck = verifyCustomLaunch?.(logRefusal);
   const check = call("auth", "status", "--json");
   let status: Record<string, unknown> = {};
   try {
@@ -339,8 +364,12 @@ function preflight(
   log(file, {
     binary,
     ...(endpoint === undefined ? {} : { endpoint }),
-    managedSettings,
-    transport,
+    ...(authLaunchCheck === undefined
+      ? {}
+      : {
+          managedSettings: authLaunchCheck.managedSettings,
+          transport: authLaunchCheck.transport,
+        }),
     version,
     authExitCode: check.status,
     oauthEnvironmentSupplied: env.CLAUDE_CODE_OAUTH_TOKEN !== undefined,
@@ -362,8 +391,7 @@ async function measure(input: {
   binary: string;
   version: string;
   endpoint: string | undefined;
-  managedSettings: HostManagedSettingsStatus;
-  transport: "http" | "unix";
+  verifyCustomLaunch: VerifyCustomLaunch | undefined;
   cwd: string;
   env: NodeJS.ProcessEnv;
   file: string;
@@ -381,8 +409,7 @@ async function measure(input: {
     binary,
     version,
     endpoint,
-    managedSettings,
-    transport,
+    verifyCustomLaunch,
     cwd,
     env,
     file,
@@ -393,11 +420,31 @@ async function measure(input: {
   } = input;
   const record = (data: object) => log(file, data);
   const expectedThreshold = launchWindow === undefined ? null : launchWindow - reserveTokens;
+  const launchCheck = verifyCustomLaunch?.((check) => {
+    record({
+      event: "refused",
+      ...(endpoint === undefined ? {} : { endpoint }),
+      managedSettings: check.managedSettings,
+      ...(check.managedSettings !== "absent"
+        ? { managedSettingsRefused: true }
+        : { transportRefused: true }),
+      transport: check.transport,
+      version,
+      model,
+      modelWindow,
+      launchWindow: launchWindow ?? null,
+      sessionId,
+      resume: input.resume === true,
+      turns: 0,
+      at: new Date().toISOString(),
+    });
+  });
   record({
     event: "start",
     ...(endpoint === undefined ? {} : { endpoint }),
-    managedSettings,
-    transport,
+    ...(launchCheck === undefined
+      ? {}
+      : { managedSettings: launchCheck.managedSettings, transport: launchCheck.transport }),
     ...(input.turns === undefined ? {} : { turns: input.turns }),
     version,
     model,
@@ -492,6 +539,22 @@ async function measure(input: {
         : null;
     record({ event: "initialize", apiProvider, sdkVersion, initializeMs });
     const before = await readback("before-first-prompt");
+    if (input.prompts.length > 0) {
+      verifyCustomLaunch?.((check) => {
+        record({
+          event: "refused",
+          ...(endpoint === undefined ? {} : { endpoint }),
+          managedSettings: check.managedSettings,
+          ...(check.managedSettings !== "absent"
+            ? { managedSettingsRefused: true }
+            : { transportRefused: true }),
+          transport: check.transport,
+          sessionId,
+          turns: 0,
+          at: new Date().toISOString(),
+        });
+      });
+    }
     if (
       input.prompts.length > 0 &&
       (apiProvider !== "firstParty" ||
@@ -673,36 +736,29 @@ export async function runQualification(input?: {
   NodeFS.mkdirSync(output, { mode: 0o700 });
   const preflightFile = NodePath.join(output, "preflight.jsonl");
   const endpoint = customEndpoint?.normalizedEndpoint;
-  const transport = detectCallerTransport(callerEnv);
-  const managedSettingsCheck = (
-    input?.checkManagedSettings ?? (() => checkHostManagedSettings({ env: callerEnv }))
-  )();
-  if (managedSettingsCheck.status !== "absent") {
-    log(preflightFile, {
-      binary,
-      ...(endpoint === undefined ? {} : { endpoint }),
-      managedSettings: managedSettingsCheck.status,
-      managedSettingsRefused: true,
-      transport,
-      turns: 0,
-    });
-    throw new QualificationError(
-      "Refusing to run qualification because host managed settings exist or could not be verified absent.",
-    );
-  }
-  if (transport !== "http") {
-    log(preflightFile, {
-      binary,
-      ...(endpoint === undefined ? {} : { endpoint }),
-      managedSettings: managedSettingsCheck.status,
-      transport,
-      transportRefused: true,
-      turns: 0,
-    });
-    throw new QualificationError(
-      "Refusing to run qualification because Unix-socket transport environment variables are set.",
-    );
-  }
+  const verifyCustomLaunch: VerifyCustomLaunch | undefined =
+    customEndpoint === undefined
+      ? undefined
+      : (onRefusal) => {
+          const transport = detectCallerTransport(callerEnv);
+          const managedSettings = (
+            input?.checkManagedSettings ?? (() => checkHostManagedSettings({ env: callerEnv }))
+          )().status;
+          const check: HostLaunchCheck = { managedSettings, transport };
+          if (managedSettings !== "absent") {
+            onRefusal(check);
+            throw new QualificationError(
+              "Refusing to run qualification because host managed settings exist or could not be verified absent.",
+            );
+          }
+          if (transport !== "http") {
+            onRefusal(check);
+            throw new QualificationError(
+              "Refusing to run qualification because Unix-socket transport environment variables are set.",
+            );
+          }
+          return check;
+        };
   const home = NodePath.join(output, "home");
   const config = NodePath.join(output, "config");
   const cwd = NodePath.join(output, "workspace");
@@ -738,15 +794,7 @@ export async function runQualification(input?: {
         : {}
       : { ANTHROPIC_BASE_URL: customEndpoint.normalizedEndpoint }),
   };
-  const version = preflight(
-    binary,
-    cwd,
-    env,
-    preflightFile,
-    endpoint,
-    managedSettingsCheck.status,
-    transport,
-  );
+  const version = preflight(binary, cwd, env, preflightFile, endpoint, verifyCustomLaunch);
   if (model === undefined || modelWindow === undefined) return;
 
   const prompts = buildFixturePrompts(records, turns);
@@ -754,8 +802,7 @@ export async function runQualification(input?: {
     binary,
     version,
     endpoint,
-    managedSettings: managedSettingsCheck.status,
-    transport,
+    verifyCustomLaunch,
     cwd,
     env,
     model,
