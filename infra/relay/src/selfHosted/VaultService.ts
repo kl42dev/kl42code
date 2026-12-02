@@ -43,6 +43,7 @@ import {
 } from "./VaultAuthority.ts";
 import {
   applyVaultItemChange,
+  VaultItemsError,
   listVaultItems,
   readVaultItem,
   type VaultItemChange,
@@ -84,6 +85,7 @@ export type VaultCommand =
       readonly query: typeof WsConnectVaultAuditQuery.Type;
     };
 
+const isVaultItemsError = Schema.is(VaultItemsError);
 const invalidInput = () => new VaultServiceError({ code: "invalid_input" });
 const notFound = () => new VaultServiceError({ code: "not_found" });
 
@@ -426,10 +428,9 @@ export const makeVaultService = Effect.fn("wsConnect.vaultService.make")(functio
             }),
         )
         .pipe(
-          Effect.catchTags({
-            VaultItemsError: () =>
-              Effect.fail(new VaultServiceError({ code: "vault_unavailable" })),
-          }),
+          Effect.catchIf(isVaultItemsError, () =>
+            Effect.fail(new VaultServiceError({ code: "vault_unavailable" })),
+          ),
           Effect.provideService(RelayDb.RelayDb, db),
         );
     },

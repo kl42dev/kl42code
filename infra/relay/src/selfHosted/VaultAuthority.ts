@@ -159,7 +159,7 @@ function vaultAvailability(
   state: Pick<VaultState, "lifecycle">,
   mode: VaultMode,
   ringMatches: boolean,
-) {
+): "not_found" | "vault_unavailable" | undefined {
   if (state.lifecycle !== "ready" || mode !== "exception") return "not_found";
   return ringMatches ? undefined : "vault_unavailable";
 }

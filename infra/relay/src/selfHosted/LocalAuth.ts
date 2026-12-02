@@ -161,12 +161,12 @@ export class LocalAuth extends Context.Service<
     readonly listSessions: (
       token: Secret,
     ) => Effect.Effect<ReadonlyArray<WsConnectActiveSession>, Failure>;
-    readonly withAccountSession: <A, E, R>(
+    readonly withAccountSession: <A, E, R, G = never>(
       token: Secret,
       options: AccountLock,
       use: (accounts: LockedSessionAccounts) => Effect.Effect<A, E, R>,
-      beforeSession?: (state: LockedSessionAccounts["vaultState"]) => Effect.Effect<void, E, R>,
-    ) => Effect.Effect<A, E | Failure, R>;
+      beforeSession?: (state: LockedSessionAccounts["vaultState"]) => Effect.Effect<void, G>,
+    ) => Effect.Effect<A, E | G | Failure, R>;
     readonly logout: (token: Secret) => Effect.Effect<void, Failure>;
     readonly logoutAll: (token: Secret) => Effect.Effect<void, Failure>;
     readonly changePassword: (
@@ -481,13 +481,21 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
       );
   });
 
-  const withAccountSession = Effect.fn("wsConnect.auth.withAccountSession")(function* <A, E, R>(
+  const withAccountSession = Effect.fn("wsConnect.auth.withAccountSession")(function* <
+    A,
+    E,
+    R,
+    G = never,
+  >(
     token: Secret,
     options: AccountLock,
     use: (accounts: LockedSessionAccounts) => Effect.Effect<A, E, R>,
-    beforeSession?: (state: LockedSessionAccounts["vaultState"]) => Effect.Effect<void, E, R>,
+    beforeSession?: (state: LockedSessionAccounts["vaultState"]) => Effect.Effect<void, G>,
   ) {
     if (beforeSession !== undefined) {
+      if (options.lock !== "share" || options.subjectId !== undefined) {
+        return yield* Effect.die("A session state gate requires the actor-only share lock.");
+      }
       return yield* db.$client
         .withTransaction(
           Effect.gen(function* () {

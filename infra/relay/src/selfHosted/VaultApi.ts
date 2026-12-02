@@ -377,6 +377,7 @@ const makeVaultHandler = Effect.fn("wsConnect.vaultApi.routes")(function* (
       Effect.map((code) =>
         code === "not_found" ? absentVault : code === undefined ? response : vaultError(code),
       ),
+      Effect.catch(() => internalError),
     );
   for (const [path, methods] of routeMethods) {
     yield* router.add("OPTIONS", path, (request) => {
@@ -440,7 +441,6 @@ export const makeVaultApi = Effect.fn("wsConnect.vaultApi.make")(function* (
       .withPermitsIfAvailable(1)(admitted)
       .pipe(
         Effect.map(Option.getOrElse(() => complete(vaultError("rate_limited")))),
-        Effect.catch(() => internalError.pipe(Effect.map(complete))),
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterrupts(cause),
           () => internalError.pipe(Effect.map(complete)),
