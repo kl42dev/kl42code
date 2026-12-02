@@ -26,7 +26,10 @@ import {
 } from "./SkillMutationTarget.ts";
 import type * as Worker from "./SkillMutationWorker.ts";
 import type * as Executor from "./SkillOperationExecutor.ts";
-import { SkillOperationExecutorError } from "./SkillOperationObservation.ts";
+import {
+  SkillOperationExecutorError,
+  SkillOperationSettlementError,
+} from "./SkillOperationObservation.ts";
 import type * as Reviews from "./SkillOperationReviews.ts";
 import type { SkillPlacementStore, SkillPlacementStoreError } from "./SkillPlacementStore.ts";
 import {
@@ -227,6 +230,15 @@ function mapPlacementStoreFailure(error: SkillPlacementStoreError): SkillOperati
   return toExecutorError("storage-error", error);
 }
 
+function mapPlacementSettlementFailure(
+  error: SkillPlacementStoreError,
+): SkillOperationSettlementError {
+  if (error.reason === "target-conflict" || error.reason === "physical-conflict") {
+    return new SkillOperationSettlementError({ reason: "placement-conflict", cause: error });
+  }
+  return new SkillOperationSettlementError({ reason: "invalid-settlement", cause: error });
+}
+
 export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(function* (
   deps: CopyInstallDependencies,
   input: CopyInstallPreviewInput,
@@ -303,6 +315,30 @@ export const previewCopyInstall = Effect.fn("skillCopy.previewCopyInstall")(func
   }
   if (vacancyResult.success.kind !== "vacant") {
     return { status: "refused", reason: vacancyResult.success.kind };
+  }
+
+  const realizationCheckoutKey =
+    witness.scope === "environment" ? "environment" : (witness.checkoutKey ?? "registered");
+  const draftValidation = yield* Effect.result(
+    deps.placementStore.validateCopyPlacementDraft({
+      scopeKind,
+      projectId: witness.projectId,
+      placementCheckoutKey: witness.scope === "environment" ? null : witness.checkoutKey,
+      realizationCheckoutKey,
+      rootKind: ".agents/skills",
+      leaf: normalizedLeaf,
+      packageId: input.ref.packageId,
+      revisionId: input.ref.revisionId,
+      componentId: input.ref.componentId,
+      ownedRootId,
+      checkoutLocator: witness,
+    }),
+  );
+  if (Result.isFailure(draftValidation)) {
+    return {
+      status: "refused",
+      reason: draftValidation.failure.reason === "limit" ? "limit" : "invalid-input",
+    };
   }
 
   let gitPlan: CopyInstallGitPlan;
@@ -604,7 +640,7 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
     observer,
     commitApplied: Effect.fn("skillCopy.commitApplied")(function* (opId) {
       if (publishedImage === null) {
-        return yield* toExecutorError("storage-error");
+        return yield* new SkillOperationSettlementError({ reason: "invalid-settlement" });
       }
       yield* deps.placementStore
         .insertCopyPlacement(validatedDraft, {
@@ -615,7 +651,7 @@ const sealCopyInstall = Effect.fn("skillCopy.sealCopyInstall")(function* (
         })
         .pipe(
           Effect.catchTags({
-            SkillPlacementStoreError: (error) => Effect.fail(mapPlacementStoreFailure(error)),
+            SkillPlacementStoreError: (error) => Effect.fail(mapPlacementSettlementFailure(error)),
           }),
         );
     }),

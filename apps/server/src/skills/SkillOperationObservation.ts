@@ -29,10 +29,24 @@ export class SkillOperationExecutorError extends Schema.TaggedError<
     "changed",
     "storage-error",
   ]),
+  opId: Schema.optionalKey(SkillOps.SkillOperationId),
   cause: Schema.optionalKey(Schema.Defect()),
 }) {
   override get message() {
     return `Skill operation executor refused: ${this.reason}.`;
+  }
+}
+
+/** @public Settlement-specific refusals for commitApplied hooks (cannot carry admission reasons). */
+export class SkillOperationSettlementError extends Schema.TaggedError<
+  SkillOperationSettlementError,
+  { readonly brand: unique symbol }
+>()("SkillOperationSettlementError", {
+  reason: Schema.Literals(["placement-conflict", "invalid-settlement"]),
+  cause: Schema.optionalKey(Schema.Defect()),
+}) {
+  override get message() {
+    return `Skill operation settlement refused: ${this.reason}.`;
   }
 }
 

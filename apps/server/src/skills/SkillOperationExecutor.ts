@@ -30,6 +30,7 @@ import {
   prepareFinishDetails,
   proveOperationUnchanged,
   SkillOperationExecutorError,
+  SkillOperationSettlementError,
   type SkillJournalOperation,
   type SkillOperationDirection,
   type SkillOperationJournalFailure,
@@ -49,6 +50,7 @@ export {
   SkillOperationExecutorConfig,
   SkillOperationExecutorError,
   SkillOperationReadiness,
+  SkillOperationSettlementError,
   type SkillJournalOperation,
   type SkillOperationDirection,
   type SkillOperationObserver,
@@ -92,7 +94,7 @@ export type SkillOperationSealedPlan = {
   readonly commitApplied?: (
     opId: SkillOps.SkillOperationId,
     operation: SkillJournalOperation,
-  ) => Effect.Effect<void, SqlError.SqlError | SkillOperationExecutorError>;
+  ) => Effect.Effect<void, SqlError.SqlError | SkillOperationSettlementError>;
 };
 
 export type SkillOperationExecuteRequest = {
@@ -178,24 +180,27 @@ const REVIEW_ERROR_REASON: Record<
 function executorError(
   reason: SkillOperationExecutorError["reason"],
   cause?: unknown,
+  opId?: SkillOps.SkillOperationId,
 ): SkillOperationExecutorError {
-  if (cause === undefined) {
-    return new SkillOperationExecutorError({ reason });
-  }
-  return new SkillOperationExecutorError({ reason, cause });
+  return new SkillOperationExecutorError({
+    reason,
+    ...(opId === undefined ? {} : { opId }),
+    ...(cause === undefined ? {} : { cause }),
+  });
 }
 
 function toJournalRefusal(
   error: SkillOperationJournalFailure,
   liveGuardFailure?: SkillOperationExecutorError | null,
+  opId?: SkillOps.SkillOperationId,
 ): SkillOperationExecutorError {
   if (isSqlError(error)) {
-    return executorError("storage-error", error);
+    return executorError("storage-error", error, opId);
   }
   if (error.reason === "invalid-transition" && liveGuardFailure) {
     return liveGuardFailure;
   }
-  return executorError(error.reason, error);
+  return executorError(error.reason, error, opId);
 }
 
 function toReviewRefusal(error: Reviews.SkillOperationReviewError): SkillOperationExecutorError {
@@ -458,7 +463,11 @@ const make = Effect.gen(function* () {
         isSqlError(error)
           ? logSettlementWarning("Settlement SQL failed", error, opId)
           : Effect.void,
-        Effect.fail(error._tag === "SkillOperationExecutorError" ? error : toJournalRefusal(error)),
+        Effect.fail(
+          error._tag === "SkillOperationExecutorError"
+            ? error
+            : toJournalRefusal(error, undefined, opId),
+        ),
       );
 
     const asReservedResult = (persisted?: SkillJournalOperation): SkillOperationExecuteResult => ({
@@ -596,7 +605,47 @@ const make = Effect.gen(function* () {
           yield* journal.recordUndo(sealedPlan.related.opId, opId);
         }
       });
-      yield* Effect.catch(durable(settlementTransaction), handleTransactionFailure);
+      const txResult = yield* Effect.result(durable(settlementTransaction));
+      if (Result.isFailure(txResult)) {
+        const txError = txResult.failure;
+        if (terminalStatus === null) {
+          return yield* txError._tag === "SkillOperationSettlementError"
+            ? Effect.fail(executorError("storage-error", txError, opId))
+            : handleTransactionFailure(txError);
+        }
+        if (isSqlError(txError)) {
+          yield* logSettlementWarning("Settlement SQL failed", txError, opId);
+        }
+        const persisted = yield* Effect.orElseSucceed(
+          findOperationByRequest(context.request),
+          () => undefined,
+        );
+        if (persisted !== undefined && persisted.status !== "pending") {
+          return asReservedResult(persisted);
+        }
+        const observedBase = persisted ?? currentOperation;
+        const observedStatus = yield* classifyObservedLivePrefix(worker, observedBase, observer);
+        const failureReason =
+          txError._tag === "SkillOperationSettlementError" ? txError.reason : "settlement-failed";
+        const settledDetails = yield* prepareFinishDetails(
+          journal,
+          buildFinishDetails?.(observedBase, observedStatus, completedSteps, failureReason),
+        );
+        const finishResult = yield* Effect.result(
+          journal.finish(opId, observedStatus, settledDetails),
+        );
+        if (Result.isFailure(finishResult)) {
+          if (isSqlError(finishResult.failure)) {
+            yield* logSettlementWarning(
+              "Failed-settlement recovery SQL failed",
+              finishResult.failure,
+              opId,
+            );
+          }
+          return yield* executorError("storage-error", finishResult.failure, opId);
+        }
+        return asReservedResult(yield* findOperationByRequest(context.request));
+      }
       currentOperation = candidateOperation;
       completedSteps = nextCompletedSteps;
       if (terminalStatus !== null) {

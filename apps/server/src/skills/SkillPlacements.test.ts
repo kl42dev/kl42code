@@ -144,6 +144,9 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
   readonly wrapExcludes?: (
     real: Excludes.GitSkillExcludes["Service"],
   ) => Excludes.GitSkillExcludes["Service"];
+  readonly wrapJournal?: (
+    real: Journal.SkillOperationJournal["Service"],
+  ) => Journal.SkillOperationJournal["Service"];
   readonly workerConfig?: {
     readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
   };
@@ -220,6 +223,9 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
     readonly wrapExcludes?: typeof options extends undefined
       ? never
       : NonNullable<typeof options>["wrapExcludes"];
+    readonly wrapJournal?: typeof options extends undefined
+      ? never
+      : NonNullable<typeof options>["wrapJournal"];
     readonly workerConfig?: {
       readonly onEvent?: (event: Worker.SkillMutationWorkerEvent) => void;
     };
@@ -271,8 +277,15 @@ const createFixture = Effect.fn("SkillPlacementsTest.createFixture")(function* (
         ).pipe(Layer.provide(Excludes.layer))
       : Excludes.layer;
 
+    const journalLayer = layerOptions?.wrapJournal
+      ? Layer.effect(
+          Journal.SkillOperationJournal,
+          Effect.map(Journal.SkillOperationJournal, layerOptions.wrapJournal),
+        ).pipe(Layer.provide(Journal.layer))
+      : Journal.layer;
+
     const core = Layer.mergeAll(
-      Journal.layer,
+      journalLayer,
       Reviews.layer,
       workerLayer,
       Target.layer,
@@ -1008,7 +1021,57 @@ describe("SkillPlacements (C3 Copy install)", () => {
   );
 
   it.live(
-    "rolls back marker, finish, and placement rows atomically on SQLite failure at commit and classifies restart as repair-required",
+    "refuses Copy preview with typed limit when the proved checkout witness exceeds 8192 JSON bytes (P2-5 / R-71)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          // Build a legal POSIX workspace path (~520 bytes) using 0x1f bytes (each escapes to 6 JSON bytes
+          // as \u001f across workspaceRoot, boundaryPath, commonDirPath, and gitDirPath -> > 8192 JSON bytes).
+          const seg = `w${"\x1f".repeat(120)}`;
+          const deepRepo = fx.path.join(fx.root, seg, seg, seg, "r");
+          yield* fx.fs.makeDirectory(fx.path.join(deepRepo, ".agents", "skills"), {
+            recursive: true,
+          });
+          initGitRepo(deepRepo);
+          const deepProject = ProjectId.make("project-deep-witness");
+          fx.rows.projects.set(deepProject, {
+            ...fx.rows.projects.get(PROJECT_1)!,
+            projectId: deepProject,
+            title: "Deep Witness Repo",
+            workspaceRoot: deepRepo,
+          });
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-r71-limit",
+              componentId: "lim",
+              skillMd: "---\nname: lim\ndescription: Oversized witness\n---\nBody\n",
+            });
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: deepProject },
+              leaf: "Oversized-Witness",
+              ref,
+            });
+            assert.deepStrictEqual(preview, { status: "refused", reason: "limit" });
+            assert.isFalse(
+              NodeFS.existsSync(fx.path.join(deepRepo, ".agents", "skills", "Oversized-Witness")),
+            );
+          }).pipe(Effect.provide(fx.defaultLayer));
+        }),
+      ),
+  );
+
+  it.live(
+    "settles failed final Copy commit by observation to repair-required when SQLite recovers, and names opId on persistent storage unavailability (P2-6 / R-71)",
     () =>
       withNode(
         Effect.gen(function* () {
@@ -1033,7 +1096,7 @@ describe("SkillPlacements (C3 Copy install)", () => {
           });
 
           const reqId = SkillOperationRequestId.make("req-rollback-commit");
-          const failedOpId = yield* Effect.gen(function* () {
+          yield* Effect.gen(function* () {
             const placements = yield* SkillPlacements;
             const library = yield* PackageLibrary.PackageLibrary;
             const executor = yield* Executor.SkillOperationExecutor;
@@ -1056,44 +1119,95 @@ describe("SkillPlacements (C3 Copy install)", () => {
             assert.strictEqual(preview.status, "ready");
             if (preview.status !== "ready") return yield* Effect.die("expected ready preview");
 
+            // Transient SQL error inside commitApplied rolls back marker, finish, and placement,
+            // then settles live by observation to repair-required (never leaving the op pending).
+            const settled = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: preview.reviewId,
+              requestId: reqId,
+            });
+            assert.isTrue(rollbackTriggered);
+            assert.strictEqual(settled.receipt, "reserved");
+            assert.strictEqual(settled.operation.status, "repair-required");
+            assert.strictEqual(settled.operation.steps.at(-1)?.state, "pending");
+            assert.lengthOf(yield* store.listPlacementsByProject(PROJECT_1), 0);
+            assert.isTrue(
+              NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "Rollback-Leaf")),
+            );
+            const persisted = yield* journal.findByRequest(SESSION.sessionId, reqId);
+            assert.strictEqual(persisted?.status, "repair-required");
+          }).pipe(Effect.provide(rollbackLayer));
+
+          // Persistent SQLite unavailability during fallback settlement returns storage-error naming opId,
+          // leaving the op pending until startup settles it to repair-required.
+          let failFinish = true;
+          const downLayer = fx.buildRuntimeLayer({
+            wrapJournal: (real) => ({
+              ...real,
+              finish: (opId, status, details) =>
+                failFinish
+                  ? Effect.fail(
+                      new SqlError.SqlError({
+                        reason: new SqlError.UnknownError({
+                          cause: new Error("persistent sqlite unavailability"),
+                        }),
+                      }),
+                    )
+                  : real.finish(opId, status, details),
+            }),
+          });
+          const downReqId = SkillOperationRequestId.make("req-rollback-sqlite-down");
+          const downOpId = yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const journal = yield* Journal.SkillOperationJournal;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-rollback-down",
+              componentId: "rb-down",
+              skillMd: "---\nname: rb-down\ndescription: Down test\n---\nBody\n",
+            });
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf: "Rollback-Down-Leaf",
+              ref,
+            });
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") return yield* Effect.die("expected ready preview");
+
             const err = yield* Effect.flip(
               placements.applyCopyInstall({
                 session: SESSION,
                 environmentId: ENV_ID,
                 reviewId: preview.reviewId,
-                requestId: reqId,
+                requestId: downReqId,
               }),
             );
             assert.strictEqual(err.reason, "storage-error");
-            assert.isTrue(rollbackTriggered);
-
-            // Final marker, finish, AND placement/realization insert all rolled back together!
-            const pendingOp = yield* journal.findByRequest(SESSION.sessionId, reqId);
+            const pendingOp = yield* journal.findByRequest(SESSION.sessionId, downReqId);
             assert.isDefined(pendingOp);
             assert.strictEqual(pendingOp?.status, "pending");
-            assert.strictEqual(pendingOp?.steps.at(-1)?.state, "pending");
-            assert.lengthOf(yield* store.listPlacementsByProject(PROJECT_1), 0);
-            // The published directory exists on disk (complete unmarked publish!).
-            assert.isTrue(
-              NodeFS.existsSync(fx.path.join(fx.repo, ".agents", "skills", "Rollback-Leaf")),
-            );
+            assert.strictEqual(err.opId, pendingOp?.opId);
             return pendingOp!.opId;
-          }).pipe(Effect.provide(rollbackLayer));
+          }).pipe(Effect.provide(downLayer));
 
-          // Restart: startup observer sees complete unmarked publish -> classifies as repair-required, zero placements!
+          failFinish = false;
           const restartLayer = fx.buildRuntimeLayer();
           yield* Effect.gen(function* () {
             const executor = yield* Executor.SkillOperationExecutor;
             const journal = yield* Journal.SkillOperationJournal;
-            const store = yield* SkillPlacementStore;
             const report = yield* executor.classifyOnStart();
             assert.strictEqual(report.readiness, "ready");
             assert.deepStrictEqual(report.outcomes, [
-              { opId: failedOpId, status: "repair-required" },
+              { opId: downOpId, status: "repair-required" },
             ]);
-            const settled = yield* journal.findById(failedOpId, { includePaths: true });
+            const settled = yield* journal.findById(downOpId, { includePaths: true });
             assert.strictEqual(settled?.status, "repair-required");
-            assert.lengthOf(yield* store.listPlacementsByProject(PROJECT_1), 0);
           }).pipe(Effect.provide(restartLayer));
         }),
       ),

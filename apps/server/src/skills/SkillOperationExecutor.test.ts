@@ -1208,47 +1208,46 @@ describe("SkillOperationExecutor", () => {
         assert.strictEqual(fwd.operation.status, "applied");
         events.length = 0;
 
-        // 2. Inject failure between markStepDone and finish -> BOTH marker and finish roll back!
+        // 2. Inject transient failure between markStepDone and finish -> marker, finish, and undo
+        // record roll back atomically, and live settlement observes disk and settles (R-71).
         failFinishOnce = true;
         const failUndoRev = yield* issueReview(h.reviews);
-        const failUndoExit = yield* Effect.exit(
-          h.executor.execute({
-            session: ordinarySession(),
-            environmentId: ENV_ID,
-            reviewId: failUndoRev.reviewId,
-            requestId: SkillOperationRequestId.make("req-atomic-rollback"),
-            operationClass: "filesystem",
-            direction: "undo",
-            seal: () =>
-              Effect.succeed(
-                makeSimplePlan({
-                  related: { opId: fwd.operation.opId, purpose: "undo" },
-                }),
-              ),
-          }),
-        );
-        assert.strictEqual(failReason(failUndoExit), "storage-error");
+        const failUndoRes = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: failUndoRev.reviewId,
+          requestId: SkillOperationRequestId.make("req-atomic-rollback"),
+          operationClass: "filesystem",
+          direction: "undo",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                related: { opId: fwd.operation.opId, purpose: "undo" },
+              }),
+            ),
+        });
+        assert.strictEqual(failUndoRes.receipt, "reserved");
+        assert.strictEqual(failUndoRes.operation.status, "conflict");
         assert.deepStrictEqual(events, [
           "prepareStepReceipt",
           "prepareFinishDetails",
           "markStepDone:0",
           "finish:applied",
+          "prepareFinishDetails",
+          "finish:conflict",
         ]);
         const rolledBack = yield* h.journal.findByRequest(
           SESSION_1,
           SkillOperationRequestId.make("req-atomic-rollback"),
         );
         assert.isDefined(rolledBack);
-        assert.strictEqual(rolledBack.status, "pending");
+        assert.strictEqual(rolledBack.status, "conflict");
         assert.strictEqual(rolledBack.steps[0]?.state, "pending");
         assert.isNull(rolledBack.steps[0]?.receipt);
-        assert.isNull(rolledBack.finishDetails);
         const fwdAfterRollback = yield* h.journal.findById(fwd.operation.opId, {
           includePaths: false,
         });
         assert.isNull(fwdAfterRollback?.undoneByOpId);
-        // Clean up the pending rollback row so claims don't block the happy-path Undo below.
-        yield* h.journal.finish(rolledBack.opId, "conflict");
 
         // 3. Happy-path Undo: prepareStepReceipt + prepareFinishDetails run BEFORE durable tx,
         // and markStepDone + finish + recordUndo commit together atomically!
@@ -1519,6 +1518,10 @@ describe("SkillOperationExecutor", () => {
               failSettlement
                 ? Effect.fail(sqlFailure("sql failed on stop settlement"))
                 : real.markStepDone(opId, ord, rcpt),
+            finish: (opId, status, details) =>
+              failSettlement
+                ? Effect.fail(sqlFailure("sql failed on stop settlement finish"))
+                : real.finish(opId, status, details),
           }),
         });
         yield* h2.executor.classifyOnStart();
@@ -4960,40 +4963,124 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         `;
         assert.deepStrictEqual(committedRows, [{ op_id: resOk.operation.opId }]);
 
-        // 2. Rollback path: a SQL failure inside commitApplied rolls back markStepDone, finish, and table write together.
-        const revRollback = yield* issueReview(h.reviews);
+        // 2. Rollback path (SqlError): rolls back markStepDone, finish, and table write together,
+        // then settles live via observation of the published tree to repair-required (R-71).
+        const publishedObserver: Executor.SkillOperationObserver = {
+          proveTargets: () => Effect.succeed([fakeProof()]),
+          observeSteps: () => Effect.succeed(["post-0"]),
+        };
+        const sqlRollbackTarget = SkillOperationTargetIdentity.make("skill:v1:commit-sql-rollback");
+        const revRollback = yield* issueReview(h.reviews, {
+          evidence: { targetIdentity: sqlRollbackTarget, version: "v1" },
+        });
         const rollbackReqId = SkillOperationRequestId.make("req-commit-applied-rollback");
-        const err = yield* Effect.flip(
-          h.executor.execute({
-            session: ordinarySession(),
-            environmentId: ENV_ID,
-            reviewId: revRollback.reviewId,
-            requestId: rollbackReqId,
-            operationClass: "filesystem",
-            direction: "forward",
-            seal: () =>
-              Effect.succeed(
-                makeSimplePlan({
-                  commitApplied: (opId) =>
-                    Effect.gen(function* () {
-                      yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
-                      // Trigger a real SQLite constraint error inside the same durable transaction.
-                      yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
-                    }),
-                }),
-              ),
-          }),
-        );
-        assert.strictEqual(err.reason, "storage-error");
+        const rollbackRes = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revRollback.reviewId,
+          requestId: rollbackReqId,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                targetIdentity: sqlRollbackTarget,
+                claims: [defaultClaim("rollback-sql")],
+                observer: publishedObserver,
+                commitApplied: (opId) =>
+                  Effect.gen(function* () {
+                    yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
+                    // Trigger a real SQLite constraint error inside the same durable transaction.
+                    yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
+                  }),
+              }),
+            ),
+        });
+        assert.strictEqual(rollbackRes.receipt, "reserved");
+        assert.strictEqual(rollbackRes.operation.status, "repair-required");
+        assert.strictEqual(rollbackRes.operation.steps[0]?.state, "pending");
 
-        const pendingRow = yield* h.journal.findByRequest(SESSION_1, rollbackReqId);
-        assert.isDefined(pendingRow);
-        assert.strictEqual(pendingRow?.status, "pending");
-        assert.strictEqual(pendingRow?.steps[0]?.state, "pending");
+        const settledRow = yield* h.journal.findByRequest(SESSION_1, rollbackReqId);
+        assert.isDefined(settledRow);
+        assert.strictEqual(settledRow?.status, "repair-required");
+        assert.strictEqual(settledRow?.steps[0]?.state, "pending");
         const rowsAfterRollback = yield* h.sql<{ readonly op_id: string }>`
           SELECT op_id FROM test_commit_applied
         `;
         assert.deepStrictEqual(rowsAfterRollback, [{ op_id: resOk.operation.opId }]);
+
+        // 3. Rollback path (SkillOperationSettlementError): narrowed settlement refusal rolls back
+        // and settles live to repair-required without ever returning admission reasons.
+        const conflictTarget = SkillOperationTargetIdentity.make(
+          "skill:v1:commit-settlement-conflict",
+        );
+        const revConflict = yield* issueReview(h.reviews, {
+          evidence: { targetIdentity: conflictTarget, version: "v1" },
+        });
+        const conflictReqId = SkillOperationRequestId.make("req-commit-applied-conflict");
+        const conflictRes = yield* h.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: revConflict.reviewId,
+          requestId: conflictReqId,
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                targetIdentity: conflictTarget,
+                claims: [defaultClaim("rollback-conflict")],
+                observer: publishedObserver,
+                commitApplied: (opId) =>
+                  Effect.gen(function* () {
+                    yield* h.sql`INSERT INTO test_commit_applied (op_id) VALUES (${opId})`;
+                    return yield* new Executor.SkillOperationSettlementError({
+                      reason: "placement-conflict",
+                    });
+                  }),
+              }),
+            ),
+        });
+        assert.strictEqual(conflictRes.receipt, "reserved");
+        assert.strictEqual(conflictRes.operation.status, "repair-required");
+        assert.strictEqual(conflictRes.operation.steps[0]?.state, "pending");
+        const rowsAfterConflict = yield* h.sql<{ readonly op_id: string }>`
+          SELECT op_id FROM test_commit_applied
+        `;
+        assert.deepStrictEqual(rowsAfterConflict, [{ op_id: resOk.operation.opId }]);
+
+        // 4. Persistent SQLite unavailability during fallback settlement returns storage-error naming opId.
+        let failAllFinishes = false;
+        const hDown = yield* makeHarness({
+          wrapJournal: (real) => ({
+            ...real,
+            finish: (opId, status, details) =>
+              failAllFinishes
+                ? Effect.fail(sqlFailure("sqlite remains unavailable"))
+                : real.finish(opId, status, details),
+          }),
+        });
+        yield* hDown.executor.classifyOnStart();
+        const revDown = yield* issueReview(hDown.reviews);
+        const downReqId = SkillOperationRequestId.make("req-commit-applied-sqlite-down");
+        failAllFinishes = true;
+        const downErr = yield* Effect.flip(
+          hDown.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: revDown.reviewId,
+            requestId: downReqId,
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () => Effect.succeed(makeSimplePlan()),
+          }),
+        );
+        failAllFinishes = false;
+        assert.strictEqual(downErr.reason, "storage-error");
+        const pendingDown = yield* hDown.journal.findByRequest(SESSION_1, downReqId);
+        assert.isDefined(pendingDown);
+        assert.strictEqual(pendingDown?.status, "pending");
+        assert.strictEqual(downErr.opId, pendingDown?.opId);
       }).pipe(Effect.provide(runLayer)),
   );
 });
