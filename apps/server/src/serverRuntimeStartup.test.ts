@@ -1033,5 +1033,89 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
           ).pipe(Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)));
         }),
     );
+
+    it.effect(
+      "does not trigger reclaim when a scoped server finalizer defects during commanded Stop",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const fixture = yield* acquireIsolatedHomeFixture("t3-cli-server-finalizer-defect-", {
+            createStateDir: true,
+          });
+          const config = yield* makeTestConfig(fixture);
+          const files = yield* seedDatabaseWithReclaimRequest(config);
+
+          const stopNow = yield* Deferred.make<void>();
+          const exit = yield* CliServer.runServerLifecycle(config, {
+            runServer: Effect.scoped(
+              Effect.gen(function* () {
+                yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
+                yield* SecretStoreAdmission.acquireLayoutAdmission({
+                  baseDir: config.baseDir,
+                  stateDir: config.stateDir,
+                  mode: "shared",
+                  busyTimeoutMs: 0,
+                  createIfMissing: false,
+                });
+                yield* Effect.addFinalizer(() => Effect.die("db close defect"));
+                const readiness = yield* ServerRuntimeStartup.ServerReclaimReadiness;
+                yield* readiness.markReady;
+                yield* Deferred.succeed(stopNow, undefined);
+                return yield* Effect.never;
+              }),
+            ),
+            awaitServiceLauncherStop: Deferred.await(stopNow),
+            awaitLauncherLoss: Effect.never,
+          }).pipe(
+            Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)),
+            Effect.exit,
+          );
+
+          assert.isTrue(yield* fs.exists(files.request));
+          assert.isTrue(Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause));
+        }),
+    );
+
+    it.effect("preserves original clean Stop exit when the first reclaim marker probe fails", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-cli-server-probe-error-", {
+          createStateDir: true,
+        });
+        const config = yield* makeTestConfig(fixture);
+        const files = yield* seedDatabaseWithReclaimRequest(config);
+
+        const stopNow = yield* Deferred.make<void>();
+        let failRequestProbe = false;
+        const failingProbeFs = FileSystem.make({
+          ...fs,
+          access: (targetPath, options) =>
+            failRequestProbe && targetPath === files.request
+              ? Effect.die(new Error("marker probe EIO"))
+              : fs.access(targetPath, options),
+        });
+
+        const exit = yield* CliServer.runServerLifecycle(config, {
+          runServer: Effect.scoped(
+            Effect.gen(function* () {
+              const readiness = yield* ServerRuntimeStartup.ServerReclaimReadiness;
+              yield* readiness.markReady;
+              failRequestProbe = true;
+              yield* Deferred.succeed(stopNow, undefined);
+              return yield* Effect.never;
+            }),
+          ),
+          awaitServiceLauncherStop: Deferred.await(stopNow),
+          awaitLauncherLoss: Effect.never,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, failingProbeFs),
+          Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)),
+          Effect.exit,
+        );
+
+        assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+        assert.isTrue(yield* fs.exists(files.request));
+      }),
+    );
   },
 );

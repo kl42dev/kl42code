@@ -2,6 +2,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -36,31 +37,33 @@ const provideDefaultProcessRunner = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
 
 const runAdmittedPostShutdownReclaim = Effect.fn("server.runAdmittedPostShutdownReclaim")(
   function* (config: ServerConfig.ServerConfig["Service"]) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const files = DatabaseMaintenance.reclaimFiles(path, config.dbPath);
-    if (!(yield* fs.exists(files.request))) {
-      return;
-    }
+    yield* Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const files = DatabaseMaintenance.reclaimFiles(path, config.dbPath);
+      if (!(yield* fs.exists(files.request))) {
+        return;
+      }
 
-    yield* Effect.scoped(
-      Effect.gen(function* () {
-        yield* ServerOwnership.acquireMaintenanceOwnership(config.serverRuntimeStatePath);
-        yield* SecretStoreAdmission.acquireLayoutAdmission({
-          baseDir: config.baseDir,
-          stateDir: config.stateDir,
-          mode: "exclusive",
-          busyTimeoutMs: 250,
-          createIfMissing: false,
-        });
-        if (!(yield* fs.exists(files.request))) {
-          return;
-        }
-        yield* DatabaseMaintenance.runRequestedReclaim(config.dbPath).pipe(
-          Effect.provide(DatabaseMaintenance.layer),
-        );
-      }),
-    ).pipe(
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* ServerOwnership.acquireMaintenanceOwnership(config.serverRuntimeStatePath);
+          yield* SecretStoreAdmission.acquireLayoutAdmission({
+            baseDir: config.baseDir,
+            stateDir: config.stateDir,
+            mode: "exclusive",
+            busyTimeoutMs: 250,
+            createIfMissing: false,
+          });
+          if (!(yield* fs.exists(files.request))) {
+            return;
+          }
+          yield* DatabaseMaintenance.runRequestedReclaim(config.dbPath).pipe(
+            Effect.provide(DatabaseMaintenance.layer),
+          );
+        }),
+      );
+    }).pipe(
       provideDefaultProcessRunner,
       Effect.catchCause((cause) =>
         Effect.logWarning("Skipping post-shutdown database space reclamation", { cause }),
@@ -85,51 +88,67 @@ export const runServerLifecycle = Effect.fn("server.runServerLifecycle")(functio
   const awaitStop = deps.awaitServiceLauncherStop ?? awaitServiceLauncherStop();
   const awaitLoss = deps.awaitLauncherLoss ?? awaitLauncherLoss();
 
-  const serverWithStop = Effect.raceFirst(
-    deps.runServer.pipe(
-      Effect.provideService(ServerConfig.ServerConfig, config),
-      Effect.provideService(ServerRuntimeStartup.ServerReclaimReadiness, readiness),
-      Effect.mapError((error) =>
-        typeof error === "object" &&
-        error !== null &&
-        "_tag" in error &&
-        error._tag === "SecretStoreAdmissionError"
-          ? SecretStoreAdmission.toServerMaintenanceError(
-              error as unknown as SecretStoreAdmission.SecretStoreAdmissionError,
-            )
-          : error,
-      ),
-    ),
-    awaitStop.pipe(
-      Effect.andThen(Ref.set(stopReasonRef, "launcher-stop")),
-      Effect.andThen(Effect.interrupt),
+  const serverEffect = deps.runServer.pipe(
+    Effect.provideService(ServerConfig.ServerConfig, config),
+    Effect.provideService(ServerRuntimeStartup.ServerReclaimReadiness, readiness),
+    Effect.mapError((error) =>
+      typeof error === "object" &&
+      error !== null &&
+      "_tag" in error &&
+      error._tag === "SecretStoreAdmissionError"
+        ? SecretStoreAdmission.toServerMaintenanceError(
+            error as unknown as SecretStoreAdmission.SecretStoreAdmissionError,
+          )
+        : error,
     ),
   );
 
-  const serverProgram =
-    config.mode !== "desktop" || config.desktopBootstrapToken === undefined
-      ? serverWithStop
-      : Effect.raceFirst(
-          serverWithStop,
-          awaitLoss.pipe(
-            Effect.andThen(Ref.set(stopReasonRef, "launcher-loss")),
-            // End like SIGTERM does (interrupt-only exit, so the runtime forces process exit).
-            Effect.andThen(Effect.interrupt),
-          ),
-        );
+  // Fork the server and stop/loss watchers explicitly so reclaim is decided from
+  // the server fiber's complete Exit after all scoped finalizers finish.
+  return yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const serverFiber = yield* Effect.forkChild(Effect.interruptible(serverEffect));
+      const stopFiber = yield* Effect.forkChild(
+        Effect.interruptible(
+          awaitStop.pipe(Effect.andThen(Ref.set(stopReasonRef, "launcher-stop"))),
+        ),
+      );
+      const lossFiber =
+        config.mode === "desktop" && config.desktopBootstrapToken !== undefined
+          ? yield* Effect.forkChild(
+              Effect.interruptible(
+                awaitLoss.pipe(Effect.andThen(Ref.set(stopReasonRef, "launcher-loss"))),
+              ),
+            )
+          : undefined;
 
-  return yield* serverProgram.pipe(
-    Effect.onExit((exit) =>
-      Effect.gen(function* () {
-        const ready = yield* Ref.get(readyRef);
-        const stopReason = yield* Ref.get(stopReasonRef);
-        const cleanShutdown = Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause);
-        if (!ready || !cleanShutdown || stopReason === "launcher-loss") {
-          return;
-        }
+      const waitWatchers =
+        lossFiber === undefined
+          ? Fiber.await(stopFiber).pipe(Effect.asVoid)
+          : Effect.raceFirst(
+              Fiber.await(stopFiber).pipe(Effect.asVoid),
+              Fiber.await(lossFiber).pipe(Effect.asVoid),
+            );
+
+      yield* restore(
+        Effect.raceFirst(Fiber.await(serverFiber).pipe(Effect.asVoid), waitWatchers),
+      ).pipe(Effect.exit);
+
+      yield* Fiber.interrupt(stopFiber);
+      if (lossFiber !== undefined) {
+        yield* Fiber.interrupt(lossFiber);
+      }
+      yield* Fiber.interrupt(serverFiber);
+      const serverExit = yield* Fiber.await(serverFiber);
+
+      const ready = yield* Ref.get(readyRef);
+      const stopReason = yield* Ref.get(stopReasonRef);
+      const cleanShutdown = Exit.isFailure(serverExit) && Cause.hasInterruptsOnly(serverExit.cause);
+      if (ready && cleanShutdown && stopReason !== "launcher-loss") {
         yield* runAdmittedPostShutdownReclaim(config);
-      }),
-    ),
+      }
+      return yield* serverExit;
+    }),
   );
 });
 
