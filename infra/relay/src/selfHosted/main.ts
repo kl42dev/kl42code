@@ -538,7 +538,9 @@ const changeVaultMode = Effect.fn("wsConnect.cli.changeVaultMode")(function* (
 ) {
   const operatorLabel = exactFlags(args, ["--operator"])?.get("--operator");
   if (!operatorLabel) return yield* new CommandError({ message: usage });
-  yield* requireVaultTransport(yield* trustedProxyAddress);
+  if (action === "vault-enable-exception") {
+    yield* requireVaultTransport(yield* trustedProxyAddress);
+  }
   const paths = yield* vaultPaths;
   const result = yield* runRecovery((target) =>
     VaultRecovery.changeMode({

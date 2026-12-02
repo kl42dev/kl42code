@@ -1265,7 +1265,23 @@ if (nativePort !== undefined) {
       expect(run(enable)).toMatchObject({ status: 0 });
       expect(readMode()).toBe("exception");
       expect(run(enable).status).toBe(1);
-      expect(run(disable)).toMatchObject({ status: 0 });
+      administer(`
+        INSERT INTO ws_connect_users (user_id, username, role, password_hash)
+        VALUES ('${userId}', 'withdraw-fixture', 'admin', 'fixture-verifier');
+        INSERT INTO ws_connect_sessions (user_id, token_digest, expires_at)
+        VALUES ('${userId}', repeat('a', 64), '2100-01-01');
+      `);
+      const noTransport = {
+        WS_CONNECT_TRUSTED_PROXY_IP: undefined,
+        WS_CONNECT_VAULT_ALLOWED_ORIGINS: undefined,
+        WS_CONNECT_VAULT_INSTALLED_APP_ORIGIN: undefined,
+      };
+      expect(run(disable, undefined, noTransport)).toMatchObject({ status: 0 });
+      expect(administer("SELECT count(*) FROM ws_connect_sessions")).toBe("0");
+      expect(run(enable, undefined, noTransport)).toMatchObject({
+        status: 1,
+        output: expect.stringContaining("WS_CONNECT_TRUSTED_PROXY_IP"),
+      });
       expect(readMode()).toBe("disabled");
       expect(run(disable).status).toBe(1);
       expect(audit()).toBe(`authority_enable:${operatorLabel}\nauthority_disable:${operatorLabel}`);

@@ -315,8 +315,8 @@ installed app setting when restoring.
 2. Hold ingress, stop the relay and revoke the serving role's effective
    PostgreSQL `CONNECT`. Use the explicit database URL for the dedicated
    non-superuser maintenance owner. Revoke inherited and PUBLIC access and
-   close other database connections. Keep the matching keyring and the
-   approved proxy configuration available to the commands.
+   close other database connections. Keep the matching keyring available for
+   either command. Enable also requires the approved proxy configuration.
 3. From `infra/relay`, enable the live-bearer exception with a named operator.
 
    ```sh
@@ -341,7 +341,8 @@ Team roster recovery. Hold ingress and use the same offline database access as
 for enable. Team admins can still use the ordinary roster editor.
 
 To withdraw Vault, repeat the offline database procedure and run the following
-command with the same matching keyring.
+command with the same matching keyring. Withdrawal can run with the proxy
+and origin settings unset.
 
 ```sh
 vp run self-hosted:vault-disable -- --operator "$operator_label"
@@ -349,7 +350,8 @@ vp run self-hosted:vault-disable -- --operator "$operator_label"
 
 Users sign in again to use ordinary WS Connect. The database retains encrypted
 items and audit. To enable again, repeat the enable procedure and independently
-verify every owner again.
+verify every owner again. If the keyring is lost in `ready/exception`, both
+startup and withdrawal refuse, so use the [restore fence and recovery](../../docs/operations/backup-restore.md#reconcile-the-quarantined-relay).
 
 ### Backup and restore
 
