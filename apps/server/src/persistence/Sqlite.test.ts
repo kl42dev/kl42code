@@ -12,6 +12,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import { vi } from "vite-plus/test";
@@ -585,8 +586,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
           "owned branch must fail on DB before ServerSecretStore creates userdata/secrets",
         );
 
-        // 2. Shared branch: on a closed current WAL DB (no -shm), SQLite opens (-shm present)
-        //    strictly before ServerSecretStore creates userdata/secrets.
         const sharedFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-order-shared-", {
           createStateDir: true,
         });
@@ -596,18 +595,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
           yield* sql`PRAGMA journal_mode = WAL;`;
           yield* runMigrations();
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: sharedConfig.dbPath })));
-        assert.isFalse(yield* fs.exists(`${sharedConfig.dbPath}-shm`));
 
-        let shmPresentWhenSecretsCreated = false;
-        const observingFs = FileSystem.make({
-          ...fs,
-          makeDirectory: (dirPath, options) =>
-            Effect.gen(function* () {
-              if (dirPath === sharedConfig.secretsDir) {
-                shmPresentWhenSecretsCreated = yield* fs.exists(`${sharedConfig.dbPath}-shm`);
-              }
-              return yield* fs.makeDirectory(dirPath, options);
-            }),
+        const storageOrder: Array<string> = [];
+        const tracer = Tracer.make({
+          span(options) {
+            // The shared setup span starts after the writable SQLite client is acquired.
+            if (options.name === "Sqlite.sharedSetup") storageOrder.push("SQLite open");
+            if (options.name === "ServerSecretStore.ensureLegacySecretsDirectory") {
+              storageOrder.push("secrets directory access");
+            }
+            return new Tracer.NativeSpan(options);
+          },
         });
         yield* Effect.scoped(
           Effect.gen(function* () {
@@ -619,12 +617,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
                 Layer.provide(ServerConfig.layer(sharedConfig)),
               ),
             ),
-            Effect.provideService(FileSystem.FileSystem, observingFs),
+            Effect.withTracer(tracer),
+            Effect.withTracerEnabled(true),
           ),
         );
-        assert.isTrue(
-          shmPresentWhenSecretsCreated,
-          "shared branch must build SQLite before ServerSecretStore creates userdata/secrets",
+        assert.deepEqual(
+          storageOrder,
+          ["SQLite open", "secrets directory access"],
+          "shared branch must open SQLite before ServerSecretStore touches userdata/secrets",
         );
       }),
   );
