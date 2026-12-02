@@ -85,6 +85,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import { Tool } from "effect/ai";
 import { formatClaudeResumeCompactionQuestion } from "@t3tools/shared/claudeCompaction";
@@ -3986,6 +3987,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
 
   const makeWakeHarnessWithOptions = (options?: {
     readonly close?: (sdkMessages: Queue.Queue<SDKMessage>) => Effect.Effect<void>;
+    readonly observeReaderStart?: Effect.Effect<void>;
     readonly interrupt?: Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly setPermissionMode?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["setPermissionMode"];
     readonly setModel?: (
@@ -4167,6 +4169,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   ? yield* Queue.unbounded<SDKMessage>()
                   : sdkMessages;
               const messages = Stream.fromQueue(processMessages).pipe(
+                Stream.onStart(options?.observeReaderStart ?? Effect.void),
                 Stream.flatMap((message) =>
                   Stream.make(message).pipe(
                     Stream.concat(
@@ -4573,6 +4576,97 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.equal(closes, 1);
         assert.deepEqual(harness.offeredQueryIndices, []);
         assert.isUndefined(binding(harness));
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("keeps the query reader when Stop races publication of a Claude launch binding", () =>
+      Effect.gen(function* () {
+        const readerStarted = yield* Deferred.make<void>();
+        let closeCalls = 0;
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: (queue) =>
+            Effect.sync(() => {
+              closeCalls += 1;
+            }).pipe(Effect.andThen(Queue.shutdown(queue))),
+          observeReaderStart: Deferred.succeed(readerStarted, undefined).pipe(Effect.asVoid),
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+        });
+        const desired = policy(1, fixed(100_000), {
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          windowTokens: 200_000,
+        });
+        const now = yield* DateTime.now;
+        let publications = 0;
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            if (span.name !== "ClaudeAdapterV2.publishClaudeLaunchBinding") return span;
+            const end = span.end.bind(span);
+            span.end = (endTime, exit) => {
+              end(endTime, exit);
+              publications += 1;
+              if (publications === 2) Fiber.getCurrent()?.interruptUnsafe();
+            };
+            return span;
+          },
+        });
+        const starting = yield* harness.runtime
+          .startTurn(turn(harness, now, 1, desired))
+          .pipe(Effect.withTracer(tracer), Effect.forkScoped);
+        const interrupted = yield* Fiber.await(starting);
+        assert.isTrue(Exit.isFailure(interrupted) && Cause.hasInterrupts(interrupted.cause));
+        assert.isTrue(yield* Deferred.isDone(readerStarted));
+        assert.equal(closeCalls, 0);
+        assert.deepEqual(harness.offeredQueryIndices, []);
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("keeps the launch query available after a failed Stop write", () =>
+      Effect.gen(function* () {
+        let closeCalls = 0;
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: () =>
+            Effect.sync(() => {
+              closeCalls += 1;
+            }),
+          interrupt: Effect.fail(
+            new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+              method: "interrupt",
+              cause: "The fixture rejects an interrupt write.",
+            }),
+          ),
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+        });
+        const now = yield* DateTime.now;
+        const desired = policy(1, fixed(100_000), {
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          windowTokens: 200_000,
+        });
+        const first = turn(harness, now, 1, desired);
+        yield* harness.runtime.startTurn(first);
+        const providerTurnId = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+          driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+          nativeTurnId: `turn:${first.attemptId}`,
+        });
+        const stopped = yield* harness.runtime
+          .interruptTurn({
+            providerThread: first.providerThread,
+            providerTurnId,
+          })
+          .pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(stopped));
+        assert.equal(closeCalls, 0);
+        yield* harness.runtime.steerTurn({
+          threadId: first.threadId,
+          runId: first.runId,
+          providerThread: first.providerThread,
+          providerTurnId,
+          message: { ...first.message, messageId: MessageId.make("steer-after-stop-failure") },
+        });
+        assert.deepEqual(harness.offeredQueryIndices, [0, 0]);
+        assert.equal(binding(harness)?.claudeLaunch?.thresholdTokens, 100_000);
       }).pipe(Effect.provide(services)),
     );
 

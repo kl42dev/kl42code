@@ -15130,7 +15130,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           ) {
             const alreadyClosing =
               live.claudeLaunch !== undefined &&
-              (live.stopping || (yield* Ref.get(queryContext)) === null);
+              (live.stopping || (yield* Ref.get(queryContext)) !== live);
             const blocked =
               !alreadyClosing &&
               live === liveToReuse &&
@@ -15487,61 +15487,53 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           };
           if (contextPolicyPlan !== undefined)
             yield* confirmContextPolicy(context, contextPolicyPlan);
-          yield* sdkMessageLock.withPermits(1)(
-            Effect.gen(function* () {
-              const replaced = yield* Ref.get(queryContext);
-              if (replaced !== null && replaced.claudeLaunch === undefined) {
-                yield* invalidateQueryContextPolicyBinding(
-                  replaced,
-                  replaced.nativeThreadId === nativeThreadId ? turnInput.threadId : undefined,
-                );
-              }
-              for (const subagent of (yield* Ref.get(sessionSubagentsByTaskId)).values()) {
-                if (subagent.task.status === "running") subagentsFromEarlierProcesses.add(subagent);
-              }
-              if (replaced !== null) {
-                replaced.handoff = {
-                  subagents: new Set(
-                    [...subagentsFromEarlierProcesses].filter(
-                      (subagent) => !replaced.subagentsFromEarlierProcesses.has(subagent),
-                    ),
+          const preparePublication = Effect.gen(function* () {
+            const replaced = yield* Ref.get(queryContext);
+            if (replaced !== null && replaced.claudeLaunch === undefined) {
+              yield* invalidateQueryContextPolicyBinding(
+                replaced,
+                replaced.nativeThreadId === nativeThreadId ? turnInput.threadId : undefined,
+              );
+            }
+            for (const subagent of (yield* Ref.get(sessionSubagentsByTaskId)).values()) {
+              if (subagent.task.status === "running") subagentsFromEarlierProcesses.add(subagent);
+            }
+            if (replaced !== null) {
+              replaced.handoff = {
+                subagents: new Set(
+                  [...subagentsFromEarlierProcesses].filter(
+                    (subagent) => !replaced.subagentsFromEarlierProcesses.has(subagent),
                   ),
-                  turn: replaced.lastTurn ?? settledTurnByNativeThread.get(replaced.nativeThreadId),
-                  buffered: (yield* Ref.get(wakeBuffers)).get(replaced.nativeThreadId)?.messages,
-                };
-                yield* finishWakeBuffer(
-                  replaced.nativeThreadId,
-                  null,
-                  replaced.nativeThreadId === nativeThreadId,
-                );
-                if (replaced.nativeThreadId !== nativeThreadId) {
-                  yield* resetBackgroundTaskStateForNativeThreadProcess(replaced.nativeThreadId, {
-                    status: "idle",
-                  });
-                }
+                ),
+                turn: replaced.lastTurn ?? settledTurnByNativeThread.get(replaced.nativeThreadId),
+                buffered: (yield* Ref.get(wakeBuffers)).get(replaced.nativeThreadId)?.messages,
+              };
+              yield* finishWakeBuffer(
+                replaced.nativeThreadId,
+                null,
+                replaced.nativeThreadId === nativeThreadId,
+              );
+              if (replaced.nativeThreadId !== nativeThreadId) {
+                yield* resetBackgroundTaskStateForNativeThreadProcess(replaced.nativeThreadId, {
+                  status: "idle",
+                });
               }
-              const replacedNativeThread = existing?.nativeThreadId;
-              const routes = yield* Ref.get(lastTurnRouteByNativeThread);
-              for (const id of closedWakes.keys()) {
-                if (
-                  id !== nativeThreadId &&
-                  (id === replacedNativeThread || routes.get(id)?.threadId === turnInput.threadId)
-                ) {
-                  yield* clearWakeStateForNativeThread(id);
-                }
+            }
+            const replacedNativeThread = existing?.nativeThreadId;
+            const routes = yield* Ref.get(lastTurnRouteByNativeThread);
+            for (const id of closedWakes.keys()) {
+              if (
+                id !== nativeThreadId &&
+                (id === replacedNativeThread || routes.get(id)?.threadId === turnInput.threadId)
+              ) {
+                yield* clearWakeStateForNativeThread(id);
               }
-              yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
-                status: "active",
-              });
-              yield* Ref.update(queryContext, () => {
-                openedQuery = context;
-                if (context.claudeLaunch !== undefined) openClaudeLaunchQueries.add(context);
-                return context;
-              });
-              if (context.claudeLaunch !== undefined) yield* publishClaudeLaunchBinding(context);
-            }).pipe(queryTransitionLock.withPermits(1)),
-          );
-          yield* querySession.messages.pipe(
+            }
+            yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
+              status: "active",
+            });
+          });
+          const readMessages = querySession.messages.pipe(
             Stream.runForEach((message) =>
               sdkMessageLock.withPermits(1)(
                 Effect.suspend(() => {
@@ -15760,7 +15752,25 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 Effect.andThen(Deferred.succeed(closed, undefined)),
               ),
             ),
-            Effect.forkIn(sessionScope),
+          );
+          yield* sdkMessageLock.withPermits(1)(
+            queryTransitionLock.withPermits(1)(
+              preparePublication.pipe(
+                Effect.andThen(
+                  Effect.gen(function* () {
+                    yield* Ref.set(queryContext, context);
+                    if (context.claudeLaunch !== undefined) openClaudeLaunchQueries.add(context);
+                    yield* readMessages.pipe(
+                      Effect.interruptible,
+                      Effect.forkIn(sessionScope, { startImmediately: true }),
+                    );
+                    openedQuery = context;
+                    if (context.claudeLaunch !== undefined)
+                      yield* publishClaudeLaunchBinding(context);
+                  }).pipe(Effect.uninterruptible),
+                ),
+              ),
+            ),
           );
           return { live: context };
         });
@@ -16408,7 +16418,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 detail: `Claude provider turn ${turnInput.providerTurnId} is not the active turn.`,
               });
             }
-            if (existing.claudeLaunch !== undefined) existing.stopping = true;
             yield* Ref.update(interruptedTurns, (current) => {
               const next = new Set(current);
               next.add(turnInput.providerTurnId);
@@ -16424,6 +16433,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ),
                 ),
               );
+              if (existing.claudeLaunch !== undefined) existing.stopping = true;
               yield* existing.query.close.pipe(Effect.ignore);
             }
             const closed = yield* Deferred.await(existing.closed).pipe(
