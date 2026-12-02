@@ -6548,47 +6548,54 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
           "safe-partial-getter",
         ] as const) {
           let step0Done = false;
-          const makeObserver = (): Executor.SkillOperationObserver => ({
-            proveTargets: () => {
-              const targets = [fakeProof()];
-              if (cut === "targets-iterator") {
-                Object.defineProperty(targets, Symbol.iterator, {
-                  get: () => {
-                    throw new Error("observer target iteration defect");
-                  },
-                });
-              }
-              return Effect.succeed(targets);
-            },
-            observeSteps: (op) => {
-              if (cut === "images-getter" && op.steps[0]?.state === "pending") {
-                const badImages: Array<string | null> = ["pre-0"];
-                Object.defineProperty(badImages, 0, {
-                  get: () => {
-                    throw new Error("observer image index getter defect");
-                  },
-                });
-                return Effect.succeed(badImages);
-              }
-              return Effect.succeed(
-                cut === "safe-partial-getter"
-                  ? [step0Done ? "post-0" : "pre-0", "pre-1"]
-                  : ["pre-0"],
-              );
-            },
-            get isSafePartialPrefix() {
-              if (cut === "safe-partial-getter") {
-                throw new Error("isSafePartialPrefix lookup defect");
-              }
-              return undefined;
-            },
-            get buildFinishDetails() {
-              if (cut === "details-getter") {
-                throw new Error("buildFinishDetails lookup defect");
-              }
-              return undefined;
-            },
-          });
+          const makeObserver = (): Executor.SkillOperationObserver => {
+            const observer: Executor.SkillOperationObserver = {
+              proveTargets: () => {
+                const targets = [fakeProof()];
+                if (cut === "targets-iterator") {
+                  Object.defineProperty(targets, Symbol.iterator, {
+                    get: () => {
+                      throw new Error("observer target iteration defect");
+                    },
+                  });
+                }
+                return Effect.succeed(targets);
+              },
+              observeSteps: (op) => {
+                if (cut === "images-getter" && op.steps[0]?.state === "pending") {
+                  const badImages: Array<string | null> = ["pre-0"];
+                  Object.defineProperty(badImages, 0, {
+                    get: () => {
+                      throw new Error("observer image index getter defect");
+                    },
+                  });
+                  return Effect.succeed(badImages);
+                }
+                return Effect.succeed(
+                  cut === "safe-partial-getter"
+                    ? [step0Done ? "post-0" : "pre-0", "pre-1"]
+                    : ["pre-0"],
+                );
+              },
+            };
+            if (cut === "safe-partial-getter") {
+              Object.defineProperty(observer, "isSafePartialPrefix", {
+                enumerable: true,
+                get: () => {
+                  throw new Error("isSafePartialPrefix lookup defect");
+                },
+              });
+            }
+            if (cut === "details-getter") {
+              Object.defineProperty(observer, "buildFinishDetails", {
+                enumerable: true,
+                get: () => {
+                  throw new Error("buildFinishDetails lookup defect");
+                },
+              });
+            }
+            return observer;
+          };
 
           const expectedStatus = cut === "details-getter" ? "conflict" : "repair-required";
           const runCase = (mode: "live" | "startup") =>

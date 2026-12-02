@@ -1091,45 +1091,49 @@ describe("SkillOperationStartup", () => {
           "safe-partial-getter",
           "build-details-getter",
         ] as const) {
-          const h = yield* makeStartupHarness({
-            startupInspectors: {
-              setup: {
-                proveTargets: () => {
-                  const targets = [fakeProof()];
-                  if (cut === "targets-iterator") {
-                    Object.defineProperty(targets, Symbol.iterator, {
-                      get: () => {
-                        throw new Error("startup target iteration defect");
-                      },
-                    });
-                  }
-                  return Effect.succeed(targets);
-                },
-                observeSteps: () => {
-                  const images: Array<string | null> = ["post-0", "pre-1"];
-                  if (cut === "images-getter") {
-                    Object.defineProperty(images, 0, {
-                      get: () => {
-                        throw new Error("startup image getter defect");
-                      },
-                    });
-                  }
-                  return Effect.succeed(images);
-                },
-                get isSafePartialPrefix() {
-                  if (cut === "safe-partial-getter") {
-                    throw new Error("startup safe-partial getter defect");
-                  }
-                  return () => true;
-                },
-                get buildFinishDetails() {
-                  if (cut === "build-details-getter") {
-                    throw new Error("startup buildFinishDetails getter defect");
-                  }
-                  return undefined;
-                },
-              },
+          const setupObserver: SkillOperationObserver = {
+            proveTargets: () => {
+              const targets = [fakeProof()];
+              if (cut === "targets-iterator") {
+                Object.defineProperty(targets, Symbol.iterator, {
+                  get: () => {
+                    throw new Error("startup target iteration defect");
+                  },
+                });
+              }
+              return Effect.succeed(targets);
             },
+            observeSteps: () => {
+              const images: Array<string | null> = ["post-0", "pre-1"];
+              if (cut === "images-getter") {
+                Object.defineProperty(images, 0, {
+                  get: () => {
+                    throw new Error("startup image getter defect");
+                  },
+                });
+              }
+              return Effect.succeed(images);
+            },
+            isSafePartialPrefix: () => true,
+          };
+          if (cut === "safe-partial-getter") {
+            Object.defineProperty(setupObserver, "isSafePartialPrefix", {
+              enumerable: true,
+              get: () => {
+                throw new Error("startup safe-partial getter defect");
+              },
+            });
+          }
+          if (cut === "build-details-getter") {
+            Object.defineProperty(setupObserver, "buildFinishDetails", {
+              enumerable: true,
+              get: () => {
+                throw new Error("startup buildFinishDetails getter defect");
+              },
+            });
+          }
+          const h = yield* makeStartupHarness({
+            startupInspectors: { setup: setupObserver },
           });
 
           const seeded = yield* h.journal.reserve(
