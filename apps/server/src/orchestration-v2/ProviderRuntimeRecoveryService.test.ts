@@ -2,6 +2,7 @@ import { assert, expect, it, vi } from "@effect/vitest";
 import {
   MessageId,
   NodeId,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
@@ -528,7 +529,8 @@ it.effect("recovery closes a secret card but leaves a link card and an unread st
 
 it.effect.each([
   "queued",
-  "preparing",
+  "preparing-startup",
+  "preparing-shutdown",
   "starting",
   "starting-other-request",
   "starting-own-request",
@@ -551,7 +553,10 @@ it.effect.each([
     ? "starting"
     : scenario.startsWith("running")
       ? "running"
-      : scenario;
+      : scenario.startsWith("preparing")
+        ? "preparing"
+        : "queued";
+  const trigger = scenario === "preparing-shutdown" ? "shutdown" : "startup";
   const resent = scenario === "starting-scheduled" || scenario === "running-delegated";
   const terminalized =
     status === "preparing" ||
@@ -609,19 +614,20 @@ it.effect.each([
         ]
       : [],
     providerSessions: [],
-    providerThreads: durable
-      ? [
-          {
-            id: providerThreadId,
-            appThreadId: threadId,
-            ownerNodeId: null,
-            providerInstanceId: instanceId,
-            driver: ProviderDriverKind.make("piDurable"),
-            status: "active",
-            providerSessionId: null,
-          },
-        ]
-      : [],
+    providerThreads:
+      durable || status === "preparing"
+        ? [
+            {
+              id: providerThreadId,
+              appThreadId: threadId,
+              ownerNodeId: null,
+              providerInstanceId: instanceId,
+              driver: ProviderDriverKind.make(durable ? "piDurable" : "codex"),
+              status: "active",
+              providerSessionId: null,
+            },
+          ]
+        : [],
     providerTurns:
       scenario === "starting-steered"
         ? [
@@ -635,6 +641,7 @@ it.effect.each([
     runs: [
       {
         id: runId,
+        threadId,
         status,
         startedAt,
         rootNodeId,
@@ -642,7 +649,7 @@ it.effect.each([
         userMessageId: MessageId.make("message_queued_restart"),
         queuePosition: 1,
         providerInstanceId: instanceId,
-        ...(durable ? { providerThreadId } : {}),
+        ...(durable || status === "preparing" ? { providerThreadId } : {}),
         ...(scenario === "running-resume"
           ? { usageLimitContinuationOfRunId: RunId.make("run_queued_restart_limited") }
           : {}),
@@ -714,17 +721,29 @@ it.effect.each([
           ]
         : [],
     turnItems:
-      scenario === "running-delegated-stopped"
+      status === "preparing"
         ? [
             {
-              id: TurnItemId.make("turn_item_queued_restart_stop"),
-              type: "run_interrupt_request",
+              id: TurnItemId.make("turn_item_workspace_preparation"),
+              threadId,
+              type: "command_execution",
+              input: "Preparing workspace",
               runId,
               nodeId: rootNodeId,
-              status: "completed",
+              status: "running",
             },
           ]
-        : [],
+        : scenario === "running-delegated-stopped"
+          ? [
+              {
+                id: TurnItemId.make("turn_item_queued_restart_stop"),
+                type: "run_interrupt_request",
+                runId,
+                nodeId: rootNodeId,
+                status: "completed",
+              },
+            ]
+          : [],
   } as unknown as OrchestrationV2ThreadProjection;
   const layer = ProviderRuntimeRecovery.layer.pipe(
     Layer.provide(ServerSettings.layerTest()),
@@ -780,7 +799,7 @@ it.effect.each([
 
   return Effect.gen(function* () {
     const summary =
-      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile(trigger);
     assert.equal(summary.terminalizedRuns, terminalized ? 1 : 0);
     const command = committedInput;
     assert.isNotNull(command);
@@ -802,7 +821,14 @@ it.effect.each([
     const attemptEvent = command.events.find((event) => event.type === "run-attempt.updated");
     const nodeEvent = command.events.find((event) => event.type === "node.updated");
     assert.deepInclude(runEvent?.type === "run.updated" ? runEvent.payload : null, {
-      status: terminalized ? "cancelled" : resent ? "starting" : "queued",
+      status:
+        status === "preparing"
+          ? "failed"
+          : terminalized
+            ? "cancelled"
+            : resent
+              ? "starting"
+              : "queued",
       startedAt:
         scenario === "starting-steered" || scenario === "running-durable-delegated"
           ? startedAt
@@ -814,13 +840,14 @@ it.effect.each([
       resent ? [{ type: "provider-turn.start", runId }] : [],
     );
     if (terminalized) {
+      const terminalStatus = status === "preparing" ? "failed" : "cancelled";
       assert.equal(
         attemptEvent?.type === "run-attempt.updated" ? attemptEvent.payload.status : null,
-        "cancelled",
+        terminalStatus,
       );
       assert.equal(
         nodeEvent?.type === "node.updated" ? nodeEvent.payload.status : null,
-        scenario === "starting-own-request" ? null : "cancelled",
+        scenario === "starting-own-request" ? null : terminalStatus,
       );
     } else {
       if (!resent) {
@@ -840,6 +867,30 @@ it.effect.each([
         assert.isUndefined(attemptEvent);
         assert.isUndefined(nodeEvent);
       }
+    }
+    if (status === "preparing") {
+      const items = command.events.flatMap((event) =>
+        event.type === "turn-item.updated" ? [event.payload] : [],
+      );
+      assert.deepInclude(
+        items.find((item) => item.type === "command_execution"),
+        {
+          status: "failed",
+          output: "Workspace preparation interrupted",
+        },
+      );
+      assert.deepInclude(
+        items.find((item) => item.type === "error"),
+        {
+          status: "failed",
+          failure: {
+            class: "validation_error",
+            code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+            message: "Workspace preparation interrupted",
+            retryable: false,
+          },
+        },
+      );
     }
     // The unsent auto-resume gets a fresh request id so the limit worker sends it again.
     if (scenario === "running-resume") {
