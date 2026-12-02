@@ -295,7 +295,7 @@ export const layerCliStorage = (mode: CliStorageMode) =>
             baseDir: config.baseDir,
             stateDir: config.stateDir,
             mode: "shared",
-            busyTimeoutMs: 0,
+            busyTimeoutMs: 250,
             createIfMissing: true,
           }).pipe(Scope.provide(probeScope));
           const probed = inspectDatabaseReadOnly(config.dbPath);
@@ -356,7 +356,7 @@ export const layerCliStorage = (mode: CliStorageMode) =>
             baseDir: config.baseDir,
             stateDir: config.stateDir,
             mode: "shared",
-            busyTimeoutMs: 0,
+            busyTimeoutMs: 250,
             createIfMissing: true,
           });
           const rechecked = inspectDatabaseReadOnly(config.dbPath);
@@ -386,7 +386,7 @@ export const layerCliStorage = (mode: CliStorageMode) =>
         baseDir: config.baseDir,
         stateDir: config.stateDir,
         mode: "shared",
-        busyTimeoutMs: 0,
+        busyTimeoutMs: 250,
         createIfMissing: false,
       });
       const revalidated = inspectDatabaseReadOnly(config.dbPath);
@@ -405,7 +405,7 @@ export const layerCliStorage = (mode: CliStorageMode) =>
         });
       }
 
-      return buildOrderedStorage(layerSharedCurrentWal(config.dbPath), lease);
+      return buildOrderedStorage(layerSharedCurrentWal(revalidated.canonicalPath), lease);
     }),
   );
 

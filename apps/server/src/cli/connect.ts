@@ -246,7 +246,7 @@ const makeCloudCliStorage = Effect.fn("cloud.cli.make_storage")(function* (
               baseDir: config.baseDir,
               stateDir: config.stateDir,
               mode: "shared",
-              busyTimeoutMs: 0,
+              busyTimeoutMs: 250,
               createIfMissing: true,
             });
           }),
@@ -258,7 +258,7 @@ const makeCloudCliStorage = Effect.fn("cloud.cli.make_storage")(function* (
             baseDir: config.baseDir,
             stateDir: config.stateDir,
             mode: "shared",
-            busyTimeoutMs: 0,
+            busyTimeoutMs: 250,
             createIfMissing: stateStatus !== "absent",
           });
           return yield* ServerEnvironment.ServerEnvironmentIdentity.pipe(

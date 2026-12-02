@@ -141,7 +141,7 @@ export const changeState = Effect.fn("RunningServer.changeState")(function* <A, 
           baseDir: config.baseDir,
           stateDir: config.stateDir,
           mode: "shared",
-          busyTimeoutMs: 0,
+          busyTimeoutMs: 250,
           createIfMissing: true,
         });
         // Run caller's local mutation in a nested scope so DB/store close BEFORE layoutLease & owner.

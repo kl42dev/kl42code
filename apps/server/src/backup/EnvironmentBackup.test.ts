@@ -1,4 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Native SQLite holds a writer open across the backup.
+import type * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -19,6 +21,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import {
   acquireLayoutLock,
   SECRET_STORE_LOCK_FILENAME,
+  SecretStoreLockError,
   secretStoreLockPath,
 } from "../auth/SecretStoreLock.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
@@ -907,10 +910,9 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
   );
 
   it.effect(
-    "live backup create coexists with shared admission, excludes exclusive maintenance until capture finishes, refuses fenced or busy homes, and verify remains independent",
+    "live backup create coexists with shared admission and holds shared exclusion through the last streamed member with typed busy refusal",
     () =>
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const backup = yield* EnvironmentBackup.EnvironmentBackup;
         const fixture = yield* setup();
@@ -918,7 +920,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         yield* writeFixture(fixture.baseDir, "userdata/settings.json", '{"ok":true}\n');
         yield* writeFixture(fixture.baseDir, "userdata/secrets/sample.bin", "secret-bytes");
 
-        // 1. Live create coexists with a shared server/CLI layout lease.
+        // 1. Live create coexists with a shared server/CLI layout lease and excludes secret-store.lock.
         const sharedLease = acquireLayoutLock(sourceStateDir, {
           mode: "shared",
           busyTimeoutMs: 0,
@@ -940,51 +942,114 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           manifest.sha256.some(({ name }) => name === `userdata/${SECRET_STORE_LOCK_FILENAME}`),
         );
 
-        // 2. While create streams live archive members, exclusive maintenance is excluded until create finishes.
-        let sawExclusiveBusyDuringCapture = false;
+        // 2. While create streams live archive members, probe exclusive admission during each
+        //    stream read and verify the ACTUAL last streamed member observes SecretStoreLockError("busy").
         const secondArchive = path.join(fixture.root, "second.t3backup");
-        const probeFs = FileSystem.make({
-          ...fs,
-          lstat: (target) =>
-            target === path.join(fixture.baseDir, "userdata/secrets/sample.bin")
-              ? Effect.sync(() => {
-                  try {
-                    const lease = acquireLayoutLock(sourceStateDir, {
-                      mode: "exclusive",
-                      busyTimeoutMs: 0,
-                      createIfMissing: false,
-                    });
-                    lease.release();
-                  } catch {
-                    sawExclusiveBusyDuringCapture = true;
+        const streamedProbes = new Map<string, unknown>();
+        const nodeFsp = NodeModule.createRequire(import.meta.url)(
+          "node:fs/promises",
+        ) as typeof NodeFSP & { open: typeof NodeFSP.open };
+        const origOpen = nodeFsp.open;
+        nodeFsp.open = async function (target: Parameters<typeof origOpen>[0], ...rest: unknown[]) {
+          const handle = await (
+            origOpen as (...args: unknown[]) => ReturnType<typeof origOpen>
+          ).call(nodeFsp, target, ...rest);
+          if (typeof target === "string" && target.startsWith(fixture.baseDir + path.sep)) {
+            const origCreateReadStream = handle.createReadStream.bind(handle);
+            handle.createReadStream = ((
+              options?: Parameters<typeof handle.createReadStream>[0],
+            ) => {
+              const stream = origCreateReadStream(options);
+              const origAsyncIterator = stream[Symbol.asyncIterator].bind(stream);
+              stream[Symbol.asyncIterator] = async function* () {
+                for await (const chunk of { [Symbol.asyncIterator]: origAsyncIterator }) {
+                  if (!streamedProbes.has(target)) {
+                    try {
+                      const lease = acquireLayoutLock(sourceStateDir, {
+                        mode: "exclusive",
+                        busyTimeoutMs: 0,
+                        createIfMissing: false,
+                      });
+                      lease.release();
+                      streamedProbes.set(target, "unexpected_acquired");
+                    } catch (error) {
+                      streamedProbes.set(target, error);
+                    }
                   }
-                }).pipe(Effect.andThen(fs.lstat(target)))
-              : fs.lstat(target),
-        });
-        yield* EnvironmentBackup.EnvironmentBackup.use((service) =>
-          service.create({
+                  yield chunk;
+                }
+              };
+              return stream;
+            }) as typeof handle.createReadStream;
+          }
+          return handle;
+        } as typeof origOpen;
+        NodeModule.syncBuiltinESMExports();
+
+        yield* backup
+          .create({
             archivePath: secondArchive,
             passphrase: fixture.passphrase,
             baseDir: fixture.baseDir,
             includeAttachments: true,
-          }),
-        ).pipe(
-          Effect.provide(Layer.fresh(EnvironmentBackup.layer)),
-          Effect.provideService(FileSystem.FileSystem, probeFs),
+          })
+          .pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                nodeFsp.open = origOpen;
+                NodeModule.syncBuiltinESMExports();
+              }),
+            ),
+          );
+
+        const secondManifest = yield* backup.verify({
+          archivePath: secondArchive,
+          passphrase: fixture.passphrase,
+        });
+        const lastMemberName = secondManifest.sha256[secondManifest.sha256.length - 1]?.name;
+        assert.isDefined(lastMemberName);
+        const lastMemberPath = path.join(fixture.baseDir, lastMemberName!);
+        const lastProbeError = streamedProbes.get(lastMemberPath);
+        assert.instanceOf(
+          lastProbeError,
+          SecretStoreLockError,
+          `expected typed SecretStoreLockError while streaming last member ${lastMemberName}, got ${String(lastProbeError)}`,
         );
-        assert.isTrue(sawExclusiveBusyDuringCapture);
+        assert.equal((lastProbeError as SecretStoreLockError).reason, "busy");
+
+        // After create returns, the shared lease is released so exclusive succeeds.
         const afterCreate = acquireLayoutLock(sourceStateDir, {
           mode: "exclusive",
           busyTimeoutMs: 0,
           createIfMissing: false,
         });
-        // 3. While exclusive maintenance is held, backup create refuses with busy without writing archive,
-        //    while backup verify remains independent and succeeds.
-        const busyArchive = path.join(fixture.root, "busy.t3backup");
+        afterCreate.release();
+      }),
+  );
+
+  it.effect(
+    "backup create refuses exclusive busy and fenced source homes without writing an archive while verify stays independent",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup();
+        const sourceStateDir = path.join(fixture.baseDir, "userdata");
+        yield* writeFixture(fixture.baseDir, "userdata/settings.json", '{"ok":true}\n');
+        const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+        yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+
+        const blockedArchive = path.join(fixture.root, "blocked.t3backup");
+        const exclusiveLease = acquireLayoutLock(sourceStateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: false,
+        });
         try {
           const busyErr = yield* backup
             .create({
-              archivePath: busyArchive,
+              archivePath: blockedArchive,
               passphrase: fixture.passphrase,
               baseDir: fixture.baseDir,
               includeAttachments: true,
@@ -992,18 +1057,17 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
             .pipe(Effect.flip);
           assert.equal(busyErr._tag, "SecretStoreAdmissionError");
           assert.propertyVal(busyErr, "reason", "busy");
-          assert.isFalse(yield* fs.exists(busyArchive));
+          assert.isFalse(yield* fs.exists(blockedArchive));
           assert.equal((yield* backup.verify(archive)).environmentId, fixtureIdentity);
         } finally {
-          afterCreate.release();
+          exclusiveLease.release();
         }
 
-        // 4. Fenced/V2 source homes refuse backup create before creating archive, while verify still succeeds.
         const fencedJournalPath = path.join(sourceStateDir, "environment-restore-journal.json");
         yield* fs.writeFileString(fencedJournalPath, '{"version":1}\n');
         const journalErr = yield* backup
           .create({
-            archivePath: busyArchive,
+            archivePath: blockedArchive,
             passphrase: fixture.passphrase,
             baseDir: fixture.baseDir,
             includeAttachments: true,
@@ -1011,7 +1075,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           .pipe(Effect.flip);
         assert.equal(journalErr._tag, "SecretStoreAdmissionError");
         assert.propertyVal(journalErr, "reason", "restore_journal");
-        assert.isFalse(yield* fs.exists(busyArchive));
+        assert.isFalse(yield* fs.exists(blockedArchive));
         assert.equal((yield* backup.verify(archive)).environmentId, fixtureIdentity);
         yield* fs.remove(fencedJournalPath);
 
@@ -1019,7 +1083,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         yield* fs.writeFileString(migratePath, "");
         const migrateErr = yield* backup
           .create({
-            archivePath: busyArchive,
+            archivePath: blockedArchive,
             passphrase: fixture.passphrase,
             baseDir: fixture.baseDir,
             includeAttachments: true,
@@ -1032,7 +1096,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
   );
 
   it.effect(
-    "restore refuses fenced/V2/busy/older-service targets before mutating or staging, excludes secret-store.lock from rollback, and retries cleanly after a failed fresh restore",
+    "backup restore refuses fenced, settled V2, busy, and older-service targets before mutating or staging",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -1123,7 +1187,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         const olderTarget = yield* acquireIsolatedHomeFixture("t3-backup-restore-older-", {
           createStateDir: true,
         });
-        const unitDir = path.join(olderTarget.homeDir, ".config", "systemd", "user");
+        const unitDir = path.join(olderTarget.xdgConfigHome, "systemd", "user");
         yield* fs.makeDirectory(unitDir, { recursive: true });
         yield* fs.writeFileString(
           path.join(unitDir, "t3code.service"),
@@ -1170,9 +1234,21 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           Effect.flip,
         );
         assert.propertyVal(olderErr, "reason", "live");
+      }),
+  );
 
-        // 5. Failed fresh restore leaves secret-store.lock attached and retries cleanly WITHOUT --replace,
-        //    and --replace excludes secret-store.lock from rollback.
+  it.effect(
+    "backup restore excludes secret-store.lock from rollback and retries cleanly after a failed fresh restore",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup();
+        yield* writeFixture(fixture.baseDir, "userdata/settings.json", '{"restored":true}\n');
+        const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+        yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+
         const freshTarget = yield* acquireIsolatedHomeFixture("t3-backup-restore-fresh-", {
           createStateDir: false,
         });
@@ -1210,7 +1286,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           "failed fresh restore keeps persistent secret-store.lock attached",
         );
 
-        // Retry WITHOUT --replace succeeds as an empty target!
+        // Retry WITHOUT --replace succeeds as an empty target.
         const retryResult = yield* backup
           .restore({
             ...archive,

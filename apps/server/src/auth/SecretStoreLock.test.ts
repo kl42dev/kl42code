@@ -7,14 +7,18 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
+import { resolveCliAuthConfig } from "../cli/config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as SecretStoreAdmission from "./SecretStoreAdmission.ts";
 import {
   acquireLayoutLock,
@@ -848,7 +852,10 @@ it.effect(
         }).pipe(Effect.provide(ServerConfig.layerTest(fixtureA.fixtureRoot, fixtureA.baseDir))),
       );
       assert.equal(getLayoutLockRegistryStatsForTest().closeCount - statsIndependent.closeCount, 1);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer)),
+    ),
 );
 
 it.effect(
@@ -901,7 +908,10 @@ it.effect(
       });
       yield* stagedStore.set("staged-key", new TextEncoder().encode("staged"));
       assert.isTrue(Option.isSome(yield* stagedStore.get("staged-key")));
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer)),
+    ),
 );
 
 it.effect.runIf(isPosix)(
@@ -960,4 +970,465 @@ it.effect.runIf(isPosix)(
       );
       assert.equal(danglingLockErr.reason, "unsafe_lock");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const PUBLICATION_PROBE_SCRIPT = `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+
+const cfg = JSON.parse(process.argv[1]);
+const origOpenSync = fs.openSync;
+const origCloseSync = fs.closeSync;
+const origFsyncSync = fs.fsyncSync;
+const origLinkSync = fs.linkSync;
+const origUnlinkSync = fs.unlinkSync;
+const origRenameSync = fs.renameSync;
+const origWriteSync = fs.writeSync;
+const origReadSync = fs.readSync;
+
+const isTempLockPath = (target) =>
+  typeof target === "string" && target.includes(".secret-store.lock.") && target.endsWith(".tmp");
+const isFinalLockPath = (target) =>
+  typeof target === "string" && target.endsWith("/secret-store.lock");
+
+let createdTempPath = null;
+let verifyTempFd = null;
+let parentDirFd = null;
+const blockForever = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+const emit = (payload) => origWriteSync(1, JSON.stringify(payload) + "\\n");
+const waitForParentGo = () => {
+  const buf = Buffer.alloc(1);
+  origReadSync(0, buf, 0, 1, null);
+};
+
+fs.openSync = function (target, ...args) {
+  const fd = origOpenSync.call(fs, target, ...args);
+  if (isTempLockPath(target)) {
+    if (createdTempPath === null) {
+      createdTempPath = target;
+      if (cfg.mode === "cut" && cfg.cut === "after_temp_create") {
+        origCloseSync.call(fs, fd);
+        emit({ cut: cfg.cut, tempPath: createdTempPath });
+        blockForever();
+      }
+    } else if (target === createdTempPath) {
+      verifyTempFd = fd;
+    }
+  } else if (typeof target === "string" && target === cfg.canonicalStateDir) {
+    parentDirFd = fd;
+  }
+  return fd;
+};
+
+fs.fsyncSync = function (fd) {
+  if (fd === verifyTempFd) {
+    if (cfg.mode === "cut" && cfg.cut === "before_temp_fsync") {
+      emit({ cut: cfg.cut, tempPath: createdTempPath });
+      blockForever();
+    }
+    const result = origFsyncSync.call(fs, fd);
+    verifyTempFd = null;
+    if (cfg.mode === "cut" && cfg.cut === "after_temp_fsync") {
+      emit({ cut: cfg.cut, tempPath: createdTempPath });
+      blockForever();
+    }
+    return result;
+  }
+  if (fd === parentDirFd) {
+    try {
+      return origFsyncSync.call(fs, fd);
+    } finally {
+      parentDirFd = null;
+      if (cfg.mode === "cut" && cfg.cut === "after_dir_fsync") {
+        emit({ cut: cfg.cut, tempPath: createdTempPath });
+        blockForever();
+      }
+    }
+  }
+  return origFsyncSync.call(fs, fd);
+};
+
+fs.linkSync = function (src, dst) {
+  if (isFinalLockPath(dst)) {
+    if (cfg.mode === "enotsup") {
+      const err = new Error("Operation not supported");
+      err.code = "ENOTSUP";
+      throw err;
+    }
+    if (cfg.mode === "barrier_before_link") {
+      emit({ barrier: "before_link", tempPath: src });
+      waitForParentGo();
+    }
+    const result = origLinkSync.call(fs, src, dst);
+    if (cfg.mode === "replace_after_link") {
+      origRenameSync.call(fs, cfg.replacementPath, dst);
+      return result;
+    }
+    if (cfg.mode === "cut" && cfg.cut === "after_link") {
+      emit({ cut: cfg.cut, tempPath: src });
+      blockForever();
+    }
+    return result;
+  }
+  return origLinkSync.call(fs, src, dst);
+};
+
+fs.unlinkSync = function (target) {
+  const result = origUnlinkSync.call(fs, target);
+  if (cfg.mode === "cut" && cfg.cut === "after_temp_unlink" && target === createdTempPath) {
+    emit({ cut: cfg.cut, tempPath: createdTempPath });
+    blockForever();
+  }
+  return result;
+};
+
+syncBuiltinESMExports();
+
+const { acquireLayoutLock, secretStoreLockPath } = await import(${JSON.stringify(lockModuleUrl)});
+try {
+  const lease = acquireLayoutLock(cfg.stateDir, {
+    mode: "shared",
+    busyTimeoutMs: 0,
+    createIfMissing: true,
+  });
+  const stat = fs.lstatSync(secretStoreLockPath(cfg.stateDir), { bigint: true });
+  lease.release();
+  emit({ ok: true, dev: stat.dev.toString(), ino: stat.ino.toString() });
+} catch (err) {
+  emit({ ok: false, name: err?.name, reason: err?.reason, message: err?.message ?? String(err) });
+}
+`;
+
+async function spawnPublicationProbe(
+  fixture: IsolatedHomeFixture,
+  config: Record<string, unknown>,
+) {
+  const child = NodeChildProcess.spawn(
+    process.execPath,
+    ["--input-type=module", "-e", PUBLICATION_PROBE_SCRIPT, JSON.stringify(config)],
+    {
+      cwd: NodeURL.fileURLToPath(new URL("../../..", import.meta.url)),
+      env: fixture.childEnv(),
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
+  const stderrChunks: string[] = [];
+  child.stderr.on("data", (chunk) => stderrChunks.push(String(chunk)));
+  const rl = NodeReadline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const waiters: Array<(line: string) => void> = [];
+  const buffered: string[] = [];
+  rl.on("line", (line) => {
+    const waiter = waiters.shift();
+    if (waiter) waiter(line);
+    else buffered.push(line);
+  });
+  const nextMessage = () =>
+    new Promise<Record<string, unknown>>((resolve, reject) => {
+      if (buffered.length > 0) {
+        resolve(JSON.parse(buffered.shift()!) as Record<string, unknown>);
+        return;
+      }
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        reject(
+          new Error(
+            `Probe exited before replying (code=${code}, signal=${signal}): ${stderrChunks.join("")}`,
+          ),
+        );
+      };
+      child.once("exit", onExit);
+      waiters.push((line) => {
+        child.off("exit", onExit);
+        resolve(JSON.parse(line) as Record<string, unknown>);
+      });
+    });
+  const waitExit = () =>
+    new Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>(
+      (resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolve({ code: child.exitCode, signal: child.signalCode });
+          return;
+        }
+        child.once("exit", (code, signal) => resolve({ code, signal }));
+      },
+    );
+  const killAndWait = async (signal: NodeJS.Signals) => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill(signal);
+    }
+    return waitExit();
+  };
+  const close = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      await killAndWait("SIGKILL");
+    }
+    rl.close();
+  };
+  return { child, nextMessage, waitExit, killAndWait, close };
+}
+
+it.live(
+  "refuses post-link replacement when the published inode differs from the synced temp identity",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-lock-postlink-", {
+        createStateDir: true,
+      });
+      const replacementPath = NodePath.join(fixture.fixtureRoot, "postlink-replacement.sqlite");
+      const replacementDb = new NodeSqlite.DatabaseSync(replacementPath);
+      replacementDb.exec("PRAGMA journal_mode = DELETE; PRAGMA user_version = 1;");
+      replacementDb.close();
+      if (isPosix) {
+        NodeFS.chmodSync(replacementPath, 0o600);
+      }
+
+      const probe = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          spawnPublicationProbe(fixture, {
+            mode: "replace_after_link",
+            stateDir: fixture.stateDir,
+            canonicalStateDir: NodeFS.realpathSync(fixture.stateDir),
+            replacementPath,
+          }),
+        ),
+        (handle) => Effect.promise(() => handle.close()),
+      );
+      const outcome = yield* Effect.promise(() => probe.nextMessage());
+      assert.equal(
+        outcome.ok,
+        false,
+        `expected refusal after post-link replacement: ${JSON.stringify(outcome)}`,
+      );
+      assert.equal(outcome.reason, "unsafe_lock");
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "forces a losing exclusive link (EEXIST) to adopt the winner inode and refuses ENOTSUP hard links without rename fallback",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-lock-eexist-", {
+        createStateDir: true,
+      });
+      const canonicalStateDir = NodeFS.realpathSync(fixture.stateDir);
+      const loser = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          spawnPublicationProbe(fixture, {
+            mode: "barrier_before_link",
+            stateDir: fixture.stateDir,
+            canonicalStateDir,
+          }),
+        ),
+        (handle) => Effect.promise(() => handle.close()),
+      );
+      const barrier = yield* Effect.promise(() => loser.nextMessage());
+      assert.equal(barrier.barrier, "before_link");
+      assert.isString(barrier.tempPath);
+      assert.isTrue(NodeFS.existsSync(barrier.tempPath as string));
+
+      // Winner publishes secret-store.lock while loser is paused right before linkSync.
+      const winnerHelper = yield* acquireHelper(fixture);
+      const winner = yield* Effect.promise(() =>
+        winnerHelper.send({
+          op: "acquire",
+          stateDir: fixture.stateDir,
+          mode: "shared",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        }),
+      );
+      assert.equal(winner.ok, true);
+
+      // Resume loser: it hits real kernel EEXIST, unlinks only its own temp, and adopts winner's inode.
+      loser.child.stdin.write("g\n");
+      const loserResult = yield* Effect.promise(() => loser.nextMessage());
+      assert.equal(loserResult.ok, true, JSON.stringify(loserResult));
+      assert.equal(loserResult.dev, winner.dev);
+      assert.equal(loserResult.ino, winner.ino);
+      assert.isFalse(NodeFS.existsSync(barrier.tempPath as string));
+      assert.deepEqual(NodeFS.readdirSync(fixture.stateDir), [SECRET_STORE_LOCK_FILENAME]);
+      yield* Effect.promise(() => winnerHelper.send({ op: "release", id: winner.id }));
+
+      // ENOTSUP on linkSync returns lock_io with no rename fallback and removes its own temp file.
+      const enotsupFixture = yield* acquireIsolatedHomeFixture("t3-lock-enotsup-", {
+        createStateDir: true,
+      });
+      const enotsupProbe = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          spawnPublicationProbe(enotsupFixture, {
+            mode: "enotsup",
+            stateDir: enotsupFixture.stateDir,
+            canonicalStateDir: NodeFS.realpathSync(enotsupFixture.stateDir),
+          }),
+        ),
+        (handle) => Effect.promise(() => handle.close()),
+      );
+      const enotsupResult = yield* Effect.promise(() => enotsupProbe.nextMessage());
+      assert.equal(enotsupResult.ok, false);
+      assert.equal(enotsupResult.reason, "lock_io");
+      assert.deepEqual(NodeFS.readdirSync(enotsupFixture.stateDir), []);
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "recovers cleanly after process death at each publication and sync cut without deleting abandoned temp files",
+  () =>
+    Effect.gen(function* () {
+      const cuts = [
+        "after_temp_create",
+        "before_temp_fsync",
+        "after_temp_fsync",
+        "after_link",
+        "after_temp_unlink",
+        "after_dir_fsync",
+      ] as const;
+
+      for (const cut of cuts) {
+        const fixture = yield* acquireIsolatedHomeFixture(`t3-lock-cut-${cut}-`, {
+          createStateDir: true,
+        });
+        const canonicalStateDir = NodeFS.realpathSync(fixture.stateDir);
+        const probe = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            spawnPublicationProbe(fixture, {
+              mode: "cut",
+              cut,
+              stateDir: fixture.stateDir,
+              canonicalStateDir,
+            }),
+          ),
+          (handle) => Effect.promise(() => handle.close()),
+        );
+        const reached = yield* Effect.promise(() => probe.nextMessage());
+        assert.equal(reached.cut, cut);
+        const tempPath = reached.tempPath as string;
+        yield* Effect.promise(() => probe.killAndWait("SIGKILL"));
+
+        const lockPath = secretStoreLockPath(fixture.stateDir);
+        if (
+          cut === "after_temp_create" ||
+          cut === "before_temp_fsync" ||
+          cut === "after_temp_fsync"
+        ) {
+          assert.isFalse(NodeFS.existsSync(lockPath), `${cut}: lock must not be published yet`);
+          assert.isTrue(NodeFS.existsSync(tempPath), `${cut}: abandoned temp must remain`);
+          const tempStatBefore = NodeFS.lstatSync(tempPath, { bigint: true });
+          const lease = acquireLayoutLock(fixture.stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          lease.release();
+          const lockStatAfter = NodeFS.lstatSync(lockPath, { bigint: true });
+          assert.notEqual(lockStatAfter.ino, tempStatBefore.ino, `${cut}: must publish new inode`);
+          assert.isTrue(
+            NodeFS.existsSync(tempPath),
+            `${cut}: recovery must preserve abandoned temp file`,
+          );
+        } else if (cut === "after_link") {
+          assert.isTrue(NodeFS.existsSync(lockPath), "after_link: final lock must exist");
+          assert.isTrue(NodeFS.existsSync(tempPath), "after_link: temp link must still exist");
+          const lockStatBefore = NodeFS.lstatSync(lockPath, { bigint: true });
+          const tempStatBefore = NodeFS.lstatSync(tempPath, { bigint: true });
+          assert.equal(lockStatBefore.ino, tempStatBefore.ino, "after_link: must share one inode");
+          const lease = acquireLayoutLock(fixture.stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          lease.release();
+          assert.equal(NodeFS.lstatSync(lockPath, { bigint: true }).ino, lockStatBefore.ino);
+          assert.isTrue(NodeFS.existsSync(tempPath), "after_link: must leave temp link alone");
+        } else {
+          assert.isTrue(NodeFS.existsSync(lockPath), `${cut}: final lock must exist`);
+          assert.isFalse(NodeFS.existsSync(tempPath), `${cut}: temp must be unlinked`);
+          const lockStatBefore = NodeFS.lstatSync(lockPath, { bigint: true });
+          const lease = acquireLayoutLock(fixture.stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: true,
+          });
+          lease.release();
+          assert.equal(NodeFS.lstatSync(lockPath, { bigint: true }).ino, lockStatBefore.ino);
+        }
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "uses 250 ms busy_timeout for foreground CLI storage and 0 ms for config preload probes",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* acquireIsolatedHomeFixture("t3-lock-busy-budget-", {
+        createStateDir: true,
+      });
+      const busyTimeouts: number[] = [];
+      const origExec = NodeSqlite.DatabaseSync.prototype.exec;
+      using _execSpy = vi
+        .spyOn(NodeSqlite.DatabaseSync.prototype, "exec")
+        .mockImplementation(function (this: NodeSqlite.DatabaseSync, sql: string) {
+          const match = /PRAGMA busy_timeout = (\d+);/.exec(sql);
+          if (match) {
+            busyTimeouts.push(Number(match[1]));
+          }
+          return origExec.call(this, sql);
+        });
+
+      // Preload probe via resolveCliAuthConfig uses 0 ms.
+      busyTimeouts.length = 0;
+      yield* resolveCliAuthConfig(
+        {
+          baseDir: Option.some(fixture.baseDir),
+          devUrl: Option.none(),
+          cwd: Option.none(),
+          mode: Option.none(),
+        },
+        Option.none(),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            fixture.hostLayer,
+            ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_HOME: fixture.baseDir } })),
+          ),
+        ),
+      );
+      assert.deepEqual(busyTimeouts, [0], "settings preload probe must use 0 ms busy_timeout");
+
+      // Foreground standalone ServerSecretStore uses 250 ms.
+      busyTimeouts.length = 0;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* ServerSecretStore.ServerSecretStore;
+          yield* store.get("missing-key");
+        }).pipe(
+          Effect.provide(
+            ServerSecretStore.layer.pipe(
+              Layer.provide(ServerConfig.layerTest(fixture.fixtureRoot, fixture.baseDir)),
+            ),
+          ),
+        ),
+      );
+      assert.isTrue(
+        busyTimeouts.length > 0 && busyTimeouts.every((ms) => ms === 250),
+        `expected foreground ServerSecretStore to use 250 ms busy_timeout, saw ${JSON.stringify(busyTimeouts)}`,
+      );
+
+      // Foreground Sqlite.layerCliStorage("ordinary") (probe + owned setup + reentry) uses 250 ms.
+      busyTimeouts.length = 0;
+      yield* Effect.scoped(
+        Effect.void.pipe(
+          Effect.provide(
+            SqlitePersistence.layerCliStorage("ordinary").pipe(
+              Layer.provide(ServerConfig.layerTest(fixture.fixtureRoot, fixture.baseDir)),
+            ),
+          ),
+        ),
+      );
+      assert.isTrue(
+        busyTimeouts.length > 0 && busyTimeouts.every((ms) => ms === 250),
+        `expected foreground layerCliStorage to use 250 ms busy_timeout, saw ${JSON.stringify(busyTimeouts)}`,
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer)),
+    ),
 );

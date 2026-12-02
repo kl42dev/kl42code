@@ -298,6 +298,7 @@ const publishNewLockFile = (
     }
 
     // Verify mode and header and sync bytes before publication.
+    let verifiedTempIdentity: { readonly dev: bigint; readonly ino: bigint };
     const verifyFd = NodeFS.openSync(
       tempPath,
       NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
@@ -316,6 +317,7 @@ const publishNewLockFile = (
         );
       }
       NodeFS.fsyncSync(verifyFd);
+      verifiedTempIdentity = { dev: verifyStat.dev, ino: verifyStat.ino };
     } finally {
       NodeFS.closeSync(verifyFd);
     }
@@ -350,6 +352,14 @@ const publishNewLockFile = (
         canonicalStateDir,
         canonicalLockPath,
         `Published lock path ${canonicalLockPath} disappeared before acquisition.`,
+      );
+    }
+    if (published.dev !== verifiedTempIdentity.dev || published.ino !== verifiedTempIdentity.ino) {
+      failLock(
+        "unsafe_lock",
+        canonicalStateDir,
+        canonicalLockPath,
+        `Published lock path ${canonicalLockPath} changed identity after linking.`,
       );
     }
     return published;

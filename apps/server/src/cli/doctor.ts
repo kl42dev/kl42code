@@ -170,7 +170,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
         baseDir,
         stateDir,
         mode: "shared",
-        busyTimeoutMs: 0,
+        busyTimeoutMs: 250,
         createIfMissing: canCreateLock,
       });
       return yield* maintenance.inspect(databasePath);

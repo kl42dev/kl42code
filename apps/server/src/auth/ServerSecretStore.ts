@@ -494,7 +494,7 @@ export const make = Effect.gen(function* () {
           baseDir: config.baseDir,
           stateDir: config.stateDir,
           mode: "shared",
-          busyTimeoutMs: 0,
+          busyTimeoutMs: 250,
           createIfMissing: true,
         });
         yield* ensureLegacySecretsDirectory(config.secretsDir);
@@ -504,7 +504,7 @@ export const make = Effect.gen(function* () {
       baseDir: config.baseDir,
       stateDir: config.stateDir,
       mode: "shared",
-      busyTimeoutMs: 0,
+      busyTimeoutMs: 250,
       createIfMissing: false,
     });
     return yield* makeLegacyDirectoryStore(config.secretsDir);
@@ -514,7 +514,7 @@ export const make = Effect.gen(function* () {
     baseDir: config.baseDir,
     stateDir: config.stateDir,
     mode: "shared",
-    busyTimeoutMs: 0,
+    busyTimeoutMs: 250,
     createIfMissing: true,
   });
   return yield* makeLegacyDirectoryStore(config.secretsDir);
