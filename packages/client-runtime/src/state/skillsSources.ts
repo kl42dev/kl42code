@@ -393,10 +393,17 @@ export function createSkillsSources(
           : "unavailable";
   }
 
-  async function load(id: SkillsSourceId, l: Lane, refresh = false, head?: Head) {
+  async function load(
+    id: SkillsSourceId,
+    l: Lane,
+    refresh = false,
+    head?: Head,
+    restoreWindow?: () => void,
+  ) {
     const controller = new AbortController();
     const signal = controller.signal;
     l.job = controller;
+    if (restoreWindow) signal.addEventListener("abort", restoreWindow, { once: true });
     const current = () => !signal.aborted && lanes.get(id) === l && l.job === controller;
     const environmentId = read().context.environmentId;
     const cursor = l.cursor;
@@ -523,6 +530,7 @@ export function createSkillsSources(
       }
     } catch (error) {
       if (!current()) return;
+      restoreWindow?.();
       const tag = failure(error);
       if (invalidCursor(tag) && (cursor || head)) {
         retry(id);
@@ -546,12 +554,17 @@ export function createSkillsSources(
       : read().tab === "connect"
         ? id !== "inventory" && id !== "local"
         : id === "inventory");
-  function request(id: SkillsSourceId, l: Lane, ref?: ConnectSkillsActionRef) {
+  function request(
+    id: SkillsSourceId,
+    l: Lane,
+    ref?: ConnectSkillsActionRef,
+    restoreWindow?: () => void,
+  ) {
     if (l.job || l.tail.length || (id !== "local" && id !== "inventory" && !ready(space(id))))
       return false;
     const head = ref ? l.heads.get(ref.packageId) : l.heads.values().next().value;
     if ((ref && head?.revisionId !== ref.revisionId) || (!head && !l.cursor)) return false;
-    void load(id, l, false, head);
+    void load(id, l, false, head, restoreWindow);
     return true;
   }
   function pump() {
@@ -593,15 +606,33 @@ export function createSkillsSources(
     }
     if (!hasMore(l)) return;
     if (l.tail.length || l.rows.length === WINDOW) {
+      const key = windowKey();
+      const previousWindow = windows.get(key);
       advance();
+      const nextWindow = windows.get(key);
       invalidate(id);
       l.job?.abort();
       delete l.job;
+      const { rows, shifted, state } = l;
       const rest = l.tail;
       l.rows = [];
       l.shifted++;
       add(l, rest);
       if (l.rows.length) {
+        changed();
+        return;
+      }
+      if (id !== "inventory") {
+        l.state = "loading";
+        const restoreWindow = () => {
+          l.rows = rows;
+          l.shifted = shifted;
+          l.state = state;
+          if (windows.get(key) !== nextWindow) return;
+          if (previousWindow) windows.set(key, previousWindow);
+          else windows.delete(key);
+        };
+        if (!request(id, l, undefined, restoreWindow)) restoreWindow();
         changed();
         return;
       }

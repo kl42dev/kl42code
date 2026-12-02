@@ -593,6 +593,120 @@ describe("Skills demand and permission matrix", () => {
 });
 
 describe("Skills result windows and late replies", () => {
+  it.each(["local", "private"] as const)(
+    "counts the %s window only after observation and restores it on failure",
+    async (source) => {
+      const items = Array.from({ length: 1_000 }, (_, index) => ({
+        ...localSummary,
+        kind: "skill",
+        componentId: `window-${index}` as LibraryComponentId,
+        skillName: `Rule ${index}`,
+      }));
+      const personal = space("private");
+      const firstChunk = {
+        ...personal.first!,
+        nextCursor: "page-two",
+        packages: [
+          {
+            ...personal.first!.packages[0]!,
+            head: {
+              ...head(),
+              skills: items.map(({ componentId, skillName }) => ({ componentId, name: skillName })),
+            },
+          },
+        ],
+      };
+      const pending = Promise.withResolvers<void>();
+      let failed = false;
+      using h = setup({
+        ...(source === "private" && {
+          connect: {
+            account,
+            teamsStatus: "ready",
+            spaces: [{ ...personal, first: firstChunk }],
+            evictionGeneration: 0,
+          },
+        }),
+        replies:
+          source === "local"
+            ? {
+                listSkillInventory: fake({ ...first, rows: [] }),
+                listLibrarySkillSummaries: ({ input }) =>
+                  (input as { cursor?: string }).cursor
+                    ? Effect.promise(() => pending.promise).pipe(
+                        Effect.flatMap(() =>
+                          failed
+                            ? Effect.fail(
+                                new LibraryOperationError({ reason: "revision-unavailable" }),
+                              )
+                            : Effect.succeed({
+                                status: "ready",
+                                items: [],
+                                nextCursor: "page-three",
+                              }),
+                        ),
+                      )
+                    : Effect.succeed({ status: "ready", items, nextCursor: "page-two" }),
+              }
+            : {},
+      });
+      h.loadMore.mockImplementation(async () => {
+        await pending.promise;
+        return failed
+          ? { ok: false, error: "operation-failed" }
+          : { ok: true, value: { ...firstChunk, packages: [], nextCursor: "page-three" } };
+      });
+      const tab = source === "local" ? "library" : "connect";
+      const { adapter } = h;
+      const count = () => adapter.getSnapshot().tabs.find(({ id }) => id === tab)?.count;
+      const waitFor = (status: "ready" | "error") =>
+        h.when(({ sources }) =>
+          sources.some((entry) => entry.id === source && entry.status === status),
+        );
+      adapter.setTab(tab);
+      h.open();
+      await waitFor("ready");
+      expect(count()).toEqual({ kind: "loaded", value: 1000, more: true });
+      adapter.loadMore(source);
+      expect(count()).toBeNull();
+      failed = true;
+      pending.resolve();
+      await waitFor("error");
+      expect(count()).toEqual({ kind: "loaded", value: 1000, more: true });
+      expect(adapter.getSnapshot().window).toBe(0);
+      failed = false;
+      adapter.loadMore(source);
+      expect(count()).toBeNull();
+      await waitFor("ready");
+      expect(count()).toEqual({ kind: "loaded", value: 0, more: true });
+      expect(adapter.getSnapshot().window).toBe(1);
+    },
+  );
+
+  it("counts a genuinely observed empty first page with a cursor", () => {
+    const personal = space("private");
+    using h = setup({
+      connect: {
+        account,
+        teamsStatus: "ready",
+        spaces: [
+          {
+            ...personal,
+            first: { kind: "packages", packages: [], nextCursor: "more" },
+          },
+        ],
+        evictionGeneration: 0,
+      },
+    });
+    h.adapter.setTab("connect");
+    h.open();
+    expect(h.adapter.getSnapshot().tabs.find(({ id }) => id === "connect")?.count).toEqual({
+      kind: "loaded",
+      value: 0,
+      more: true,
+    });
+  });
+
   it("continues at the exact buffered row after a 1,000-row window", async () => {
     const personal = space("private", "head-more");
     const rows = Array.from({ length: 1005 }, (_, index) => ({
