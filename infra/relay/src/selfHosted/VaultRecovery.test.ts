@@ -1586,11 +1586,20 @@ Server.prototype.listen = function (options, callback) {
     { stage: "ticket", credential: "ticket", expected: "invalid_activation_ticket" },
     { stage: "complete", credential: "ticket", expected: "invalid_activation_ticket" },
     { stage: "login", credential: "code", expected: undefined },
+    { stage: "redeem", credential: "code", expected: "invalid_invitation", retainReset: true },
+    {
+      stage: "complete",
+      credential: "ticket",
+      expected: "invalid_activation_ticket",
+      retainReset: true,
+    },
   ] as const)(
-    "rechecks a pending $stage across the native PostgreSQL enable cut",
-    ({ stage, credential, expected }) =>
+    "rechecks a pending $stage across the native PostgreSQL mode cut (case %#)",
+    (scenario) =>
       withRecovery(
         Effect.gen(function* () {
+          const { stage, credential, expected } = scenario;
+          const retainReset = "retainReset" in scenario;
           const fixture = yield* restore(true);
           const { sql, auth } = fixture;
           yield* sql`UPDATE ws_vault_state SET lifecycle = 'ready'`;
@@ -1663,9 +1672,11 @@ Server.prototype.listen = function (options, callback) {
             complete: auth.completeActivation(token, noLongerUsedPassword).pipe(Effect.asVoid),
             login: auth.login(login).pipe(Effect.asVoid),
           }[stage];
+          const statements: Array<string> = [];
           const pending = yield* operation.pipe(
             Effect.provideService(Statement.CurrentTransformer, (statement) => {
               const query = statement.compile()[0].toLowerCase();
+              statements.push(query);
               const atCut =
                 stage === "issue"
                   ? query.includes("pg_advisory_xact_lock")
@@ -1686,9 +1697,12 @@ Server.prototype.listen = function (options, callback) {
               Effect.andThen(Effect.die("Credential operation skipped its lock.")),
             ),
           );
-          yield* asQuarantine(changeMode).pipe(
-            Effect.ensuring(Deferred.succeed(releaseStatement, undefined)),
-          );
+          const invitationRevision = sql`SELECT xmin::text AS revision FROM ws_connect_invitations`;
+          const before = yield* invitationRevision;
+          const cut = retainReset
+            ? sql`UPDATE ws_vault_state SET authority_mode = 'exception'`.pipe(Effect.asVoid)
+            : asQuarantine(changeMode).pipe(Effect.asVoid);
+          yield* cut.pipe(Effect.ensuring(Deferred.succeed(releaseStatement, undefined)));
           const outcome = yield* Fiber.join(pending);
           if (expected !== undefined) {
             expect(outcome).toMatchObject({ failure: { code: expected } });
@@ -1698,7 +1712,11 @@ Server.prototype.listen = function (options, callback) {
               { user_id: memberId },
             ]);
           }
-          expect(yield* sql`SELECT 1 FROM ws_connect_invitations`).toEqual([]);
+          expect(yield* invitationRevision).toEqual(retainReset ? before : []);
+          if (retainReset) {
+            expect(before).toHaveLength(1);
+            expect(statements).toHaveLength(3);
+          }
           expect(
             yield* sql`SELECT 1 FROM ws_vault_accounts WHERE admitted_incarnation IS NOT NULL`,
           ).toEqual([]);
@@ -2354,6 +2372,43 @@ it.effect.each([
       expect(yield* fixture.lifecycle).toEqual([
         { lifecycle: "recovery", authority_mode: "disabled" },
       ]);
+    }),
+  ),
+);
+
+it.effect("refuses a ring file replaced at the mode command's installation lock", () =>
+  withRecovery(
+    Effect.gen(function* () {
+      const fixture = yield* restore(true);
+      yield* fixture.sql`UPDATE ws_vault_state SET lifecycle = 'ready'`;
+      const replacement = fixture.path.join(fixture.directory, "replacement-ring.json");
+      yield* fixture.fs.writeFile(replacement, yield* fixture.fs.readFile(fixture.ringFile), {
+        mode: 0o600,
+      });
+      const previousAudit = yield* fixture.vaultActions;
+      const result = yield* Effect.result(
+        asQuarantine(
+          VaultRecovery.changeMode({
+            ...recoveryOptions,
+            command: "enable",
+            liveFile: fixture.ringFile,
+            signerFile: undefined,
+          }),
+          (statement) =>
+            statement.compile()[0].includes("pg_advisory_xact_lock")
+              ? fixture.fs
+                  .rename(replacement, fixture.ringFile)
+                  .pipe(Effect.orDie, Effect.as(statement))
+              : Effect.succeed(statement),
+        ),
+      );
+      expect(result).toMatchObject({
+        failure: { message: expect.stringContaining("keyring changed") },
+      });
+      expect(yield* fixture.lifecycle).toEqual([
+        { lifecycle: "ready", authority_mode: "disabled" },
+      ]);
+      expect(yield* fixture.vaultActions).toEqual(previousAudit);
     }),
   ),
 );
