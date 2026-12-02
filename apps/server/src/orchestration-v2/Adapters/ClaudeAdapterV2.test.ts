@@ -5198,6 +5198,79 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.provide(services)),
     );
 
+    it.effect.each(["larger window", "different root model"] as const)(
+      "keeps a held read-back from overriding a reported %s",
+      (observation) =>
+        Effect.gen(function* () {
+          const entered = yield* Deferred.make<void>();
+          const releaseReadback = yield* Deferred.make<void>();
+          const reading = enabled(model, 133_000, 100_000);
+          let checks = 0;
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () =>
+              Effect.suspend(() => {
+                checks += 1;
+                return checks === 1
+                  ? Effect.succeed({ ...reading, apiProvider: "bedrock" })
+                  : Deferred.succeed(entered, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseReadback)),
+                      Effect.as(reading),
+                    );
+              }),
+          });
+          const now = yield* DateTime.now;
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          yield* harness.runtime.startTurn(turn(harness, now, 1, desired));
+          yield* harness.offerAndWait(wakeTaskStarted);
+          yield* result(harness, 1);
+          assert.deepEqual(binding(harness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          yield* harness.runtime.startTurn(turn(harness, now, 2, desired));
+          yield* Deferred.await(entered);
+          assert.deepEqual(harness.offeredQueryIndices, [0, 0]);
+          yield* harness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001769",
+              text: "Working.",
+              model: observation === "larger window" ? model : "claude-haiku-4-5",
+            }),
+          );
+          yield* result(
+            harness,
+            2,
+            observation === "larger window"
+              ? {
+                  [model]: {
+                    inputTokens: 10_000,
+                    outputTokens: 1,
+                    cacheReadInputTokens: 0,
+                    cacheCreationInputTokens: 0,
+                    webSearchRequests: 0,
+                    costUSD: 0,
+                    contextWindow: 400_000,
+                    maxOutputTokens: 32_000,
+                  },
+                }
+              : undefined,
+          );
+          yield* Deferred.succeed(releaseReadback, undefined);
+          yield* harness.until(() => binding(harness)?.result.status !== "parked");
+          assert.deepEqual(binding(harness)?.result, { status: "failed", reason: "bindingFailed" });
+          assert.deepEqual(binding(harness)?.claudeLaunch, {
+            state: "retained",
+            modelSelection: desired.basis.modelSelection,
+            thresholdTokens: null,
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
     it.effect.each(["root model", "CLI version"] as const)(
       "revokes retained proof on a contradicting %s even on a failed turn after reset",
       (observation) =>

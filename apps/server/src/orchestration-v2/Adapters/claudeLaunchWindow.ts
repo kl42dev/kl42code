@@ -253,7 +253,7 @@ export function contradictsClaudeLaunchProof(
   expected: ClaudeLaunchProofExpectation | undefined,
   observed: {
     readonly cliVersion?: string | undefined;
-    readonly rootModels?: Iterable<string>;
+    readonly rootModels?: Iterable<string> | undefined;
     readonly windowTokens?: number | undefined;
   },
 ): boolean {
@@ -326,6 +326,8 @@ interface ClaudeConfirmationFacts extends ClaudeLaunchQueryFacts {
   readonly contextPolicyBinding?: ContextPolicyBinding;
   readonly observedApiProvider?: string | undefined;
   readonly claudeCodeVersion?: string | undefined;
+  readonly lastTurn?: { readonly rootModels: ReadonlySet<string> } | null;
+  readonly contextPolicyWindow?: { readonly model: string; readonly tokens: number };
 }
 
 type ConfirmationStep =
@@ -412,7 +414,7 @@ function claudeReadbackBindingResult(
   readback: ClaudeContextPolicyReadback | undefined,
   checkApiProvider: boolean,
 ): BindingResult {
-  const { plan, knownProof } = prepared;
+  const { plan, identity, knownProof } = prepared;
   if (readback === undefined) return knownProof ? { status: "applied", target } : failedBinding;
   if (
     checkApiProvider &&
@@ -422,12 +424,23 @@ function claudeReadbackBindingResult(
   ) {
     return { status: "parked", reason: "unsupportedThreshold" };
   }
+  const apiModelId = live.selection.apiModelId;
+  const cliVersion = plan.qualification?.cliVersion;
   if (
-    readback.cliVersion !== plan.qualification?.cliVersion ||
+    readback.cliVersion !== cliVersion ||
+    readback.model !== apiModelId ||
     (live.claudeLaunch !== undefined &&
-      live.claudeCodeVersion !== undefined &&
-      live.claudeCodeVersion !== plan.qualification?.cliVersion) ||
-    readback.model !== live.selection.apiModelId
+      contradictsClaudeLaunchProof(
+        { apiModelId, cliVersion, windowTokens: identity.basis.windowTokens },
+        {
+          cliVersion: live.claudeCodeVersion,
+          rootModels: live.lastTurn?.rootModels,
+          windowTokens:
+            live.contextPolicyWindow?.model === apiModelId
+              ? live.contextPolicyWindow.tokens
+              : undefined,
+        },
+      ))
   )
     return failedBinding;
   if (readback.isAutoCompactEnabled === false)
