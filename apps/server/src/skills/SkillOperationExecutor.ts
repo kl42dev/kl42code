@@ -337,8 +337,9 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const startTask = Effect.fnUntraced(function* () {
-    const insp = config.startupInspectors ?? {};
+  const startTask = Effect.fnUntraced(function* (
+    insp: Partial<Record<SkillOps.SkillOperationKind, SkillOperationObserver>>,
+  ) {
     const plans = new Map<OpId, Json>();
     const outcomes: Array<Outcome> = [];
     for (const r of yield* journal.classifyOnStart((op) => observeOp(op, insp[op.kind], plans))) {
@@ -365,16 +366,32 @@ const make = Effect.gen(function* () {
         if (startupDeferred !== null) return yield* restore(Deferred.await(startupDeferred));
         if (stopping) return (settleReady("unavailable"), UNAVAILABLE);
         const done = Deferred.makeUnsafe<SkillOperationStartReport>();
-        const onErr = (c: JErr) => Effect.as(warnErr("Skill startup failed", c), UNAVAILABLE);
-        const fiber = yield* Effect.forkIn(Effect.catch(startTask(), onErr), drainScope);
         startupDeferred = done;
-        startupFiber = fiber;
-        fiber.addObserver((exit) => {
+        const insp = config.startupInspectors ?? {};
+        let startupSettled = false;
+        let startupRegistered = false;
+        const onStartupExit = (exit: Exit.Exit<SkillOperationStartReport, never>) => {
+          if (startupSettled) return;
+          startupSettled = true;
           startupFiber = null;
           const report = Exit.isSuccess(exit) ? exit.value : UNAVAILABLE;
           settleReady(report.readiness);
           Deferred.doneUnsafe(done, Exit.succeed(report));
+        };
+        const registerStartupFiber = (fiber: Fiber.Fiber<SkillOperationStartReport, never>) => {
+          if (startupRegistered || startupSettled) return;
+          startupRegistered = true;
+          startupFiber = fiber;
+          fiber.addObserver(onStartupExit);
+        };
+        const onErr = (c: JErr) => Effect.as(warnErr("Skill startup failed", c), UNAVAILABLE);
+        const runStartup = Effect.withFiber((self) => {
+          registerStartupFiber(self as Fiber.Fiber<SkillOperationStartReport, never>);
+          if (stopping) return Effect.succeed(UNAVAILABLE);
+          return Effect.catch(startTask(insp), onErr);
         });
+        const fiber = yield* Effect.forkIn(runStartup, drainScope);
+        registerStartupFiber(fiber);
         return yield* restore(Deferred.await(done));
       }),
     ),
@@ -475,7 +492,7 @@ const make = Effect.gen(function* () {
       ),
     );
     if (!orig && owner.aborted) return wait;
-    owner.waiters += 1;
+    if (!orig) owner.waiters += 1;
     return Effect.onInterrupt(wait, () =>
       Effect.suspend(() => {
         owner.waiters -= 1;
@@ -509,6 +526,7 @@ const make = Effect.gen(function* () {
         const persisted = yield* stopOr(restore(readReq(ctx.req)));
         if (persisted !== undefined) return yield* toReplay(persisted, ctx.id);
         yield* liveGuard(owner);
+        yield* Effect.mapError(reviews.peek(ctx.req.reviewId, ctx.rCtx), mapRErr);
         const c = yield* claimRev(ctx);
         owner.phase = "preparing";
 
@@ -546,6 +564,7 @@ const make = Effect.gen(function* () {
             ? fail("placement-unavailable")
             : Effect.failCause(resExit.cause as Cause.Cause<never>);
         }
+        // Once journal.reserve commits, execution is server-owned and ignores owner.aborted (R-45).
         const r = resExit.value;
         if (r.kind === "existing") return yield* toReplay(r.operation, ctx.id);
         owner.phase = "executing";
@@ -565,18 +584,35 @@ const make = Effect.gen(function* () {
           key: ctx.key,
           id: ctx.id,
           phase: "admitting",
-          waiters: 0,
+          waiters: 1,
           aborted: false,
           fiber: null,
           settled: Deferred.makeUnsafe(),
         };
-        activeOwner = owner;
-        owner.fiber = yield* Effect.forkIn(runOwner(ctx, owner), drainScope);
-        owner.fiber.addObserver((exit) => {
+        let ownerSettled = false;
+        let ownerRegistered = false;
+        const onOwnerExit = (exit: Exit.Exit<ExecRes, Err>) => {
+          if (ownerSettled) return;
+          ownerSettled = true;
           owner.phase = "done";
+          owner.fiber = null;
           if (activeOwner === owner) activeOwner = null;
           Deferred.doneUnsafe(owner.settled, exit);
+        };
+        const registerOwnerFiber = (fiber: Fiber.Fiber<ExecRes, Err>) => {
+          if (ownerRegistered || ownerSettled) return;
+          ownerRegistered = true;
+          owner.fiber = fiber;
+          fiber.addObserver(onOwnerExit);
+        };
+        activeOwner = owner;
+        const runForkedOwner = Effect.withFiber((self) => {
+          registerOwnerFiber(self as Fiber.Fiber<ExecRes, Err>);
+          if (stopping) return Effect.fail(fail("placement-unavailable"));
+          return runOwner(ctx, owner);
         });
+        const fiber = yield* Effect.forkIn(runForkedOwner, drainScope);
+        registerOwnerFiber(fiber);
         return yield* awaitOwner(owner, true, restore);
       }),
     );
