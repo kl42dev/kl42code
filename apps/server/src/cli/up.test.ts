@@ -317,6 +317,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
       envAfter: "",
     },
     {
+      label: "status JSON identifies the unreadable physical fence",
+      installed: true,
+      reportStatus: true,
+      status: {
+        maintenanceReason: "update-fence-unreadable",
+        maintenancePath: "/var/t3-fixture/physical/.service-update-pending",
+      },
+      json: {
+        service: {
+          maintenanceReason: "update-fence-unreadable",
+          maintenancePath: "/var/t3-fixture/physical/.service-update-pending",
+        },
+        connect: null,
+        lan: null,
+      },
+      env: "",
+      args: ["--json"],
+      installs: 0,
+      restarts: 0,
+      envAfter: "",
+    },
+    {
       label: "a host override gets no --no-lan hint it would ignore",
       installed: true,
       reportStatus: true,

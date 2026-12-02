@@ -8,7 +8,11 @@ import * as Schema from "effect/Schema";
 
 import { ensureMinimalStateDirectory } from "../config.ts";
 import { hostShellWord } from "../cli/invocation.ts";
-import { readServiceUpdateFence, serviceDatabaseDirectories } from "../cloud/serviceUpdateFence.ts";
+import {
+  readServiceUpdateFence,
+  serviceDatabaseDirectories,
+  serviceUpdateFencePath,
+} from "../cloud/serviceUpdateFence.ts";
 import { holdServerOwnershipLock } from "../serverOwnership.ts";
 import {
   acquireLayoutLock,
@@ -37,11 +41,16 @@ function formatSecretStoreAdmissionMessage(
   reason: SecretStoreAdmissionReason,
   baseDir: string,
   stateDir: string,
-  launcherBaseDir = baseDir,
+  launcherBaseDir?: string,
 ): string {
   switch (reason) {
-    case "service_update_pending":
-      return `A service update of this T3 home is in progress. Run \`t3 service status --base-dir ${hostShellWord(HostProcess.Platform.defaultValue(), launcherBaseDir)}\` to see its state and recovery steps.`;
+    case "service_update_pending": {
+      const state =
+        launcherBaseDir === undefined
+          ? `The service update fence at ${serviceUpdateFencePath(stateDir)} is unreadable (update-fence-unreadable).`
+          : "A service update of this T3 home is in progress.";
+      return `${state} Run \`t3 service status --base-dir ${hostShellWord(HostProcess.Platform.defaultValue(), launcherBaseDir ?? baseDir)}\` to see its state and recovery steps.`;
+    }
     case "busy":
       return `The T3 home at ${baseDir} is busy with maintenance or another exclusive secret-store operation. Wait for it to finish, then retry.`;
     case "restore_journal":

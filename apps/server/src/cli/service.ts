@@ -233,8 +233,9 @@ function formatServiceMaintenance(
 ): ReadonlyArray<string> {
   if (status.maintenanceReason === undefined && status.pendingUpdateBaseDir === undefined)
     return [];
-  const next =
-    status.installed && status.otherBaseDir === undefined ? commands.restart : commands.launcher;
+  const managed =
+    status.maintenanceManaged ?? (status.installed && status.otherBaseDir === undefined);
+  const next = managed ? commands.restart : commands.launcher;
   const reason = status.maintenanceReason;
   const recovery = (() => {
     switch (reason) {
@@ -249,7 +250,7 @@ function formatServiceMaintenance(
       case "selection-unreadable":
         return "Restore a valid runtime/service-state.json from the service installation or a backup.";
       case "update-fence-unreadable":
-        return "Stop the launcher and check the permissions and contents of .service-update-pending beside the database.";
+        return `Stop the launcher and check the permissions and contents of ${status.maintenancePath ?? ".service-update-pending beside the database"}.`;
       case "child-exit-79":
       case "restore_journal":
       case "layout_recovery":

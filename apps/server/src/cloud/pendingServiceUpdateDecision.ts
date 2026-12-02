@@ -21,11 +21,17 @@ export interface PendingUpdateFacts {
   readonly unprovedSnapshotReady?: boolean;
   readonly acceptUnprovedSnapshot?: boolean;
   readonly operationFailure?: string;
+  readonly operationFailurePath?: string;
 }
 
 export type PendingUpdateDecision =
   | { readonly action: "stop" | "accept" | "capture" | "resume" | "commit" }
-  | { readonly action: "park"; readonly reason: string; readonly acceptUnprovedSnapshot?: true }
+  | {
+      readonly action: "park";
+      readonly reason: string;
+      readonly path?: string;
+      readonly acceptUnprovedSnapshot?: true;
+    }
   | {
       readonly action: "abandon" | "restore" | "select-fallback";
       readonly reason: string;
@@ -36,7 +42,11 @@ export function decidePendingServiceUpdate(facts: PendingUpdateFacts): PendingUp
   if (!facts.selectionMatches) return { action: "park", reason: "selection-changed" };
   if (!facts.admission.ok) return { action: "park", reason: facts.admission.reason };
   if (facts.operationFailure !== undefined)
-    return { action: "park", reason: facts.operationFailure };
+    return {
+      action: "park",
+      reason: facts.operationFailure,
+      ...(facts.operationFailurePath === undefined ? {} : { path: facts.operationFailurePath }),
+    };
   if (facts.phase === "post-capture") {
     if (facts.snapshot !== "matches" || facts.interrupted)
       return { action: "park", reason: "snapshot-unproved" };

@@ -17,26 +17,43 @@ export interface ServiceUpdateFence {
   readonly updateId: string;
 }
 
-export function readServiceUpdateFence(directory: string): ServiceUpdateFence | undefined {
-  const raw = readSmallServiceFile(serviceUpdateFencePath(directory), 8192, {
-    allowHardlink: true,
-  });
-  if (raw === undefined) return undefined;
-  const parsed = parseUnambiguousJson(raw);
-  const value = parsed.ok ? parsed.value : undefined;
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    !("launcherBaseDir" in value) ||
-    typeof value.launcherBaseDir !== "string" ||
-    !NodePath.isAbsolute(value.launcherBaseDir) ||
-    !("updateId" in value) ||
-    typeof value.updateId !== "string" ||
-    !/^[a-zA-Z0-9_-]{1,128}$/.test(value.updateId)
-  ) {
-    throw new Error("The service update fence is unreadable.");
+// @effect-diagnostics-next-line extendsNativeError:off -- Fence reads also run in the standalone launcher.
+export class ServiceUpdateFenceReadError extends Error {
+  readonly reason = "update-fence-unreadable";
+  readonly path: string;
+
+  constructor(path: string, cause: unknown) {
+    super(
+      `Could not read the service update fence at ${path} (update-fence-unreadable). Check its permissions and contents.`,
+      { cause },
+    );
+    this.path = path;
   }
-  return { launcherBaseDir: value.launcherBaseDir, updateId: value.updateId };
+}
+
+export function readServiceUpdateFence(directory: string): ServiceUpdateFence | undefined {
+  const path = serviceUpdateFencePath(directory);
+  try {
+    const raw = readSmallServiceFile(path, 8192, { allowHardlink: true });
+    if (raw === undefined) return undefined;
+    const parsed = parseUnambiguousJson(raw);
+    const value = parsed.ok ? parsed.value : undefined;
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      !("launcherBaseDir" in value) ||
+      typeof value.launcherBaseDir !== "string" ||
+      !NodePath.isAbsolute(value.launcherBaseDir) ||
+      !("updateId" in value) ||
+      typeof value.updateId !== "string" ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(value.updateId)
+    ) {
+      throw new Error("Invalid service update fence.");
+    }
+    return { launcherBaseDir: value.launcherBaseDir, updateId: value.updateId };
+  } catch (cause) {
+    throw new ServiceUpdateFenceReadError(path, cause);
+  }
 }
 
 export function sameServiceUpdateFence(

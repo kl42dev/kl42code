@@ -63,6 +63,7 @@ import {
   readServiceUpdateFence,
   sameServiceUpdateFence,
   serviceDatabaseDirectories,
+  ServiceUpdateFenceReadError,
   serviceUpdateFencePath,
   SERVICE_PREFLIGHT_UPDATE_ID_ENV,
 } from "./cloud/serviceUpdateFence.ts";
@@ -1087,6 +1088,7 @@ function decideActiveServiceStart(facts: {
   readonly serving: boolean;
   readonly selection: "matches" | "changed" | "unreadable";
   readonly blockage?: string;
+  readonly blockagePath?: string;
 }) {
   if (facts.stopped) return { action: "stop" } as const;
   if (!facts.serving) return { action: "park", reason: "service-serving-unproved" } as const;
@@ -1095,7 +1097,9 @@ function decideActiveServiceStart(facts: {
   if (facts.selection === "changed")
     return { action: "park", reason: "selection-changed" } as const;
   if (facts.blockage === "waiting-disk-space") return { action: "wait" } as const;
-  if (facts.blockage !== undefined) return { action: "park", reason: facts.blockage } as const;
+  if (facts.blockage !== undefined) {
+    return { action: "park", reason: facts.blockage, path: facts.blockagePath } as const;
+  }
   return { action: "start" } as const;
 }
 
@@ -1580,7 +1584,8 @@ export class Launcher {
         try {
           assertFenceOwner();
           if (phase !== "accept") await publishFence();
-        } catch {
+        } catch (cause) {
+          if (cause instanceof ServiceUpdateFenceReadError) throw cause;
           return await perform(
             decidePendingServiceUpdate({
               ...admitted,
@@ -1761,10 +1766,16 @@ export class Launcher {
       if (acceptUnprovedSnapshot) throw new Error("This T3 home has no pending service update.");
       return "none" as const;
     };
+    const findFenceDirectory = () =>
+      serviceDatabaseDirectories(NodePath.join(baseDir, "userdata"))
+        .map((directory) =>
+          readServiceUpdateFence(directory) === undefined ? undefined : directory,
+        )
+        .find((directory) => directory !== undefined);
+    // A corrupt fence is actionable even when the launcher is still running.
+    findFenceDirectory();
     const explainUnavailableSelection = (cause?: unknown) => {
-      const directory = serviceDatabaseDirectories(NodePath.join(baseDir, "userdata")).find(
-        readServiceUpdateFence,
-      );
+      const directory = findFenceDirectory();
       if (directory !== undefined) {
         throw new Error(
           `Recover the service selection at ${statePath} before abandoning the update. The update fence is at ${serviceUpdateFencePath(directory)}. Removing it by hand releases the database for use and accepts that the unfinished update cannot safely roll back.`,
@@ -1828,7 +1839,9 @@ export class Launcher {
               ? "The previous runtime can read the live database. Run abandon-update without the flag to keep it."
               : reason === "snapshot-not-eligible"
                 ? "This requires a regular snapshot without image metadata that the previous runtime can read."
-                : "Resolve the reported condition, then retry.";
+                : outcome?.action === "park" && outcome.path !== undefined
+                  ? `Check the permissions and contents of ${outcome.path}, then retry.`
+                  : "Resolve the reported condition, then retry.";
         throw new Error(`The update could not be abandoned (${reason}). ${recovery}`);
       }
       return "abandoned";
@@ -1865,7 +1878,12 @@ export class Launcher {
           candidate: "blocked",
           fallback: "blocked",
           operationFailure:
-            cause instanceof PendingUpdateBlocked ? cause.reason : "database-admission-changed",
+            cause instanceof PendingUpdateBlocked || cause instanceof ServiceUpdateFenceReadError
+              ? cause.reason
+              : "database-admission-changed",
+          ...(cause instanceof ServiceUpdateFenceReadError
+            ? { operationFailurePath: cause.path }
+            : {}),
         }),
       );
     }
@@ -1963,7 +1981,8 @@ export class Launcher {
             copy: copyDatabaseFile,
             assertAdmitted: proof.assertAdmitted,
           });
-        } catch {
+        } catch (cause) {
+          if (cause instanceof ServiceUpdateFenceReadError) throw cause;
           throw new PendingUpdateBlocked("db-backup-failed");
         }
         const assertAdmitted = () => proof.assertAdmitted(imageIdentity);
@@ -2022,7 +2041,8 @@ export class Launcher {
             copy: copyDatabaseFile,
             assertAdmitted: proof.assertAdmitted,
           });
-        } catch {
+        } catch (cause) {
+          if (cause instanceof ServiceUpdateFenceReadError) throw cause;
           throw new PendingUpdateBlocked("rollback-copy-failed");
         }
         proof.assertAdmitted(imageIdentity, true);
@@ -2098,6 +2118,7 @@ export class Launcher {
       } else {
         await this.#parkForMaintenance(
           outcome.reason,
+          outcome.path,
           outcome.acceptUnprovedSnapshot ? pending.id : undefined,
         );
       }
@@ -2125,7 +2146,10 @@ export class Launcher {
   async #startChild(version: string, update?: ServiceUpdateRecord): Promise<boolean> {
     const stopped = () => this.#stopRequested || this.#stopping;
     const decide = (
-      facts: Pick<Parameters<typeof decideActiveServiceStart>[0], "selection" | "blockage">,
+      facts: Pick<
+        Parameters<typeof decideActiveServiceStart>[0],
+        "selection" | "blockage" | "blockagePath"
+      >,
     ) =>
       decideActiveServiceStart({
         ...facts,
@@ -2148,11 +2172,17 @@ export class Launcher {
         const databasePath = NodePath.join(stateDir, "statev2.sqlite");
         try {
           await this.#clearFinishedUpdateFences(stateDir);
-        } catch {
+        } catch (cause) {
+          if (cause instanceof ServiceUpdateFenceReadError) throw cause;
           return decide({ selection: "matches", blockage: "service_update_pending" });
         }
         const lease = acquireLiveServiceLayout(stateDir, databasePath);
-        if (!lease.ok) return decide({ selection: "matches", blockage: lease.reason });
+        if (!lease.ok)
+          return decide({
+            selection: "matches",
+            blockage: lease.reason,
+            ...("path" in lease ? { blockagePath: lease.path } : {}),
+          });
         try {
           if ((await this.#serviceStartDiskSpaceBlocker()) !== undefined) {
             return decide({ selection: "matches", blockage: "waiting-disk-space" });
@@ -2191,14 +2221,19 @@ export class Launcher {
         release?.();
       }
     };
-    const decision = await decideStart().catch(() =>
-      decide({ selection: "matches", blockage: "database-admission-changed" }),
+    const decision = await decideStart().catch((cause: unknown) =>
+      cause instanceof ServiceUpdateFenceReadError
+        ? decide({ selection: "matches", blockage: cause.reason, blockagePath: cause.path })
+        : decide({ selection: "matches", blockage: "database-admission-changed" }),
     );
     switch (decision.action) {
       case "stop":
         return false;
       case "park":
-        await this.#parkForMaintenance(decision.reason);
+        await this.#parkForMaintenance(
+          decision.reason,
+          "path" in decision ? decision.path : undefined,
+        );
         return false;
       case "wait": {
         const retry = async () => {
@@ -2392,7 +2427,7 @@ export class Launcher {
           ? "Service selection changed. Restart the service before updating."
           : outcome.reason.includes(" ")
             ? outcome.reason
-            : serviceLayoutMessage(outcome.reason);
+            : serviceLayoutMessage(outcome.reason, outcome.path);
       await reject(message).catch(() => undefined);
     }
     if (outcome?.action !== "accepted" || this.#stopRequested) return;
@@ -2411,7 +2446,7 @@ export class Launcher {
     this.#timer = undefined;
     const outcome = await this.#runPendingDecision(pending, { phase: "online" }, child);
     if (outcome?.action === "park") {
-      await this.#parkPendingChild(child, outcome.reason);
+      await this.#parkPendingChild(child, outcome);
       return;
     }
     if (outcome?.action !== "handoff") return;
@@ -2424,10 +2459,13 @@ export class Launcher {
     }
   }
 
-  async #parkPendingChild(child: ManagedChild, reason: string): Promise<void> {
+  async #parkPendingChild(
+    child: ManagedChild,
+    decision: Extract<PendingExecution, { readonly action: "park" }>,
+  ): Promise<void> {
     this.#child = null;
     await this.#terminate(child.process);
-    await this.#parkForMaintenance(reason);
+    await this.#parkForMaintenance(decision.reason, decision.path);
   }
 
   async #handlePrepared(child: ManagedChild, updateId: string): Promise<void> {
@@ -2446,7 +2484,7 @@ export class Launcher {
     }
     this.#clearTimer();
     const outcome = await this.#runPendingDecision(pending, { phase: "commit" }, child);
-    if (outcome?.action === "park") await this.#parkPendingChild(child, outcome.reason);
+    if (outcome?.action === "park") await this.#parkPendingChild(child, outcome);
     if (outcome?.action !== "committed") return;
     child.role = "active";
     await sendMessage(child.process, { type: "committed", updateId: pending.id }).catch(
@@ -2633,14 +2671,19 @@ export class Launcher {
     await NodeFSP.rm(maintenanceParkPath(this.#baseDir), { force: true }).catch(() => undefined);
   }
 
-  async #parkForMaintenance(reason: string, snapshotUpdateId?: string): Promise<void> {
+  async #parkForMaintenance(
+    reason: string,
+    path?: string,
+    snapshotUpdateId?: string,
+  ): Promise<void> {
     if (this.#stopRequested) return;
     await this.#recordParkReason(reason, snapshotUpdateId);
     if (this.#stopRequested) return;
     this.#clearTimer();
     this.#releaseServing();
+    const detail = path === undefined ? "" : ` Check the permissions and contents of ${path}.`;
     this.#log(
-      `[service-launcher] ${serviceLayoutMessage(reason)} Parking without changing the database until the service is stopped or restarted.\n`,
+      `[service-launcher] The launcher for ${this.#baseDir} is parked for maintenance (${reason}).${detail} Parking without changing the database until the service is stopped or restarted.\n`,
     );
     // The interval keeps Node alive while parked: signal listeners alone do not.
     this.#timer = setInterval(() => undefined, MAINTENANCE_PARK_KEEPALIVE_MS);

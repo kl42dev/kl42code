@@ -8,6 +8,7 @@ import {
   readServiceUpdateFence,
   resolveDatabasePath,
   serviceDatabaseDirectories,
+  ServiceUpdateFenceReadError,
 } from "./serviceUpdateFence.ts";
 
 export function physicalServiceDatabaseDirectory(stateDir: string, databasePath: string): string {
@@ -19,20 +20,24 @@ export function physicalServiceDatabaseDirectory(stateDir: string, databasePath:
   }
 }
 
-export function serviceUpdateFenceBlocks(
+function hasForeignUpdateFence(
   stateDir: string,
   updateId?: string,
   launcherBaseDir?: string,
 ): boolean {
+  return serviceDatabaseDirectories(stateDir).some((directory) => {
+    const fence = readServiceUpdateFence(directory);
+    return (
+      fence !== undefined &&
+      fence.updateId !== updateId &&
+      fence.launcherBaseDir !== launcherBaseDir
+    );
+  });
+}
+
+export function serviceUpdateFenceBlocks(stateDir: string, updateId?: string): boolean {
   try {
-    return serviceDatabaseDirectories(stateDir).some((directory) => {
-      const fence = readServiceUpdateFence(directory);
-      return (
-        fence !== undefined &&
-        fence.updateId !== updateId &&
-        fence.launcherBaseDir !== launcherBaseDir
-      );
-    });
+    return hasForeignUpdateFence(stateDir, updateId);
   } catch {
     return true;
   }
@@ -93,7 +98,10 @@ export function acquireServiceLayout(
   }
 }
 
-export function serviceLayoutMessage(reason: string): string {
+export function serviceLayoutMessage(reason: string, path?: string): string {
+  if (reason === "update-fence-unreadable" && path !== undefined) {
+    return `Could not read the service update fence at ${path} (${reason}). Check its permissions and contents.`;
+  }
   if (reason === "service_update_pending") {
     return "A service update of this T3 home is in progress. Run `t3 service status --base-dir <home>` to see its state and recovery steps.";
   }
@@ -106,14 +114,20 @@ export function acquireLiveServiceLayout(
   databasePath: string,
   launcherBaseDir?: string,
 ) {
-  if (serviceUpdateFenceBlocks(stateDir, undefined, launcherBaseDir)) {
-    return { ok: false, reason: "service_update_pending" } as const;
+  try {
+    if (hasForeignUpdateFence(stateDir, undefined, launcherBaseDir)) {
+      return { ok: false, reason: "service_update_pending" } as const;
+    }
+  } catch (cause) {
+    return cause instanceof ServiceUpdateFenceReadError
+      ? ({ ok: false, reason: cause.reason, path: cause.path } as const)
+      : ({ ok: false, reason: "database-target-unproved" } as const);
   }
   const logical = acquireServiceLayout(stateDir, "shared", true);
   if (!logical.ok) return logical;
   const assertLogical = () => {
     logical.assertHeld();
-    if (serviceUpdateFenceBlocks(stateDir, undefined, launcherBaseDir)) {
+    if (hasForeignUpdateFence(stateDir, undefined, launcherBaseDir)) {
       throw new Error("A service update owns this database.");
     }
   };

@@ -1,6 +1,7 @@
 import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
+import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -27,7 +28,11 @@ import {
 import { probeServiceLauncherCapabilities, runStagedServicePreflight } from "./servicePreflight.ts";
 import { replaceFileDurably } from "./serviceFiles.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
-import { readServiceUpdateFence, serviceDatabaseDirectories } from "./serviceUpdateFence.ts";
+import {
+  readServiceUpdateFence,
+  serviceDatabaseDirectories,
+  ServiceUpdateFenceReadError,
+} from "./serviceUpdateFence.ts";
 import { inspectServiceDatabase, sameServiceDatabase } from "./serviceUpdateDatabase.ts";
 import {
   readPendingServiceUpdateState,
@@ -63,6 +68,7 @@ import {
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf as bootServiceBaseDirOf,
   serviceUnitEnvironmentValueOf,
+  serviceUnitLogPathOf,
   serviceUnitProgramOf,
   parseLegacyServiceState,
   parseServiceState,
@@ -865,6 +871,8 @@ export interface BootServiceStatus {
   readonly otherBaseDir?: string;
   readonly problems?: ReadonlyArray<BootServiceProblem>;
   readonly maintenanceReason?: string;
+  readonly maintenancePath?: string;
+  readonly maintenanceManaged?: boolean;
   readonly pendingUpdateBaseDir?: string;
   readonly acceptUnprovedSnapshot?: true;
   readonly unitPath: string;
@@ -1161,11 +1169,20 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           ? work(() => {
               try {
                 admission.assertHeld();
-              } catch {
-                throw admissionFailure(serviceLayoutMessage("layout-changed"));
+              } catch (cause) {
+                throw admissionFailure(
+                  cause instanceof ServiceUpdateFenceReadError
+                    ? cause.message
+                    : serviceLayoutMessage("layout-changed"),
+                );
               }
             })
-          : admissionFailure(serviceLayoutMessage(admission.reason)),
+          : admissionFailure(
+              serviceLayoutMessage(
+                admission.reason,
+                "path" in admission ? admission.path : undefined,
+              ),
+            ),
       (admission) =>
         Effect.sync(() => {
           if (admission.ok) admission.release();
@@ -1547,24 +1564,23 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       // Stopping the unit from inside it kills this process before the start.
       // A transient unit runs the same install from outside, stop first, so it
       // still serialises with a remote update the launcher may be starting.
-      yield* withLayout(() =>
-        runStep("handing the install to a transient unit", "systemd-run", [
-          "--user",
-          "--collect",
-          "--quiet",
-          // Transient properties reach systemd literally, unlike unit-file specifiers.
-          `--property=StandardOutput=append:${logPath}`,
-          `--property=StandardError=append:${logPath}`,
-          `--setenv=${SERVICE_UNIT_ENV}=`,
-          runtimePaths.entryPath,
-          "service",
-          "install",
-          "--base-dir",
-          // systemd expands $VAR in arguments (not in the executable path).
-          input.baseDir.replaceAll("$", () => "$$"),
-          ...(options?.allowDowngrade === true ? ["--allow-downgrade"] : []),
-        ]),
-      );
+      yield* checkLayout;
+      yield* runStep("handing the install to a transient unit", "systemd-run", [
+        "--user",
+        "--collect",
+        "--quiet",
+        // Transient properties reach systemd literally, unlike unit-file specifiers.
+        `--property=StandardOutput=append:${logPath}`,
+        `--property=StandardError=append:${logPath}`,
+        `--setenv=${SERVICE_UNIT_ENV}=`,
+        runtimePaths.entryPath,
+        "service",
+        "install",
+        "--base-dir",
+        // systemd expands $VAR in arguments (not in the executable path).
+        input.baseDir.replaceAll("$", () => "$$"),
+        ...(options?.allowDowngrade === true ? ["--allow-downgrade"] : []),
+      ]);
       const unit = yield* readUnit().pipe(
         Effect.mapError((cause) => new BootServiceInstallError({ cause })),
       );
@@ -2141,12 +2157,14 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         )
           return Effect.void;
         // Start only: `activate` would also enable a unit the user disabled.
-        // When the operation itself failed, its error is the one worth reporting.
         const start = checkLayout.pipe(
           Effect.andThen(runSteps(manager.restart)),
           Effect.mapError(failedToRestart),
         );
-        return Exit.isFailure(exit) ? Effect.ignore(start) : start;
+        // CLI error rendering can select the operation error from a composite cause.
+        return Exit.isFailure(exit)
+          ? start.pipe(Effect.tapError((failure) => Console.error(failure.message)))
+          : start;
       },
     );
   });
@@ -2172,53 +2190,60 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
 
   const status: BootService["Service"]["status"] = Effect.gen(function* () {
     const manager = detectedManager;
-    const parkReason = yield* Effect.tryPromise({
-      try: () => readServiceLauncherParkReason(input.baseDir),
-      catch: () => admissionFailure("Could not read the launcher's maintenance status."),
-    });
     const fence = yield* Effect.try({
       try: () =>
         serviceDatabaseDirectories(stateDir)
           .map(readServiceUpdateFence)
           .find((record) => record !== undefined),
-      catch: () =>
-        admissionFailure(
-          "Could not read the service update fence. Check the home and its permissions.",
-        ),
+      catch: (cause) =>
+        cause instanceof ServiceUpdateFenceReadError
+          ? cause
+          : admissionFailure("Could not verify the physical database for service status."),
     }).pipe(Effect.result);
     const fenceRecord = fence._tag === "Success" ? fence.success : undefined;
+    const maintenanceBaseDir = fenceRecord?.launcherBaseDir ?? input.baseDir;
+    const parkReason =
+      fence._tag === "Failure"
+        ? undefined
+        : yield* Effect.tryPromise({
+            try: () => readServiceLauncherParkReason(maintenanceBaseDir),
+            catch: () => admissionFailure("Could not read the launcher's maintenance status."),
+          });
     const pending = yield* Effect.promise(() =>
-      readPendingServiceUpdateState(
-        fenceRecord?.launcherBaseDir ?? input.baseDir,
-        fenceRecord?.updateId,
-      ),
+      readPendingServiceUpdateState(maintenanceBaseDir, fenceRecord?.updateId),
     );
     const acceptUnprovedSnapshot =
       fenceRecord !== undefined &&
       pending?.kind !== "unreadable_state" &&
       pending?.acceptUnprovedSnapshot === true;
+    const unreadableFence =
+      fence._tag === "Failure" && fence.failure instanceof ServiceUpdateFenceReadError
+        ? fence.failure
+        : undefined;
     const maintenanceReason =
-      parkReason ??
-      (fence._tag === "Failure"
-        ? "update-fence-unreadable"
-        : acceptUnprovedSnapshot
-          ? "snapshot-unproved"
-          : undefined);
+      fence._tag === "Failure"
+        ? (unreadableFence?.reason ?? "database-target-unproved")
+        : (parkReason ?? (acceptUnprovedSnapshot ? "snapshot-unproved" : undefined));
     const pendingUpdateBaseDir =
       fenceRecord?.launcherBaseDir ??
       (pending !== undefined && pending.kind !== "unreadable_state" ? input.baseDir : undefined);
     const maintenance = {
       ...(maintenanceReason === undefined ? {} : { maintenanceReason }),
+      ...(unreadableFence === undefined ? {} : { maintenancePath: unreadableFence.path }),
       ...(pendingUpdateBaseDir === undefined ? {} : { pendingUpdateBaseDir }),
       ...(acceptUnprovedSnapshot ? { acceptUnprovedSnapshot: true as const } : {}),
     };
+    const ownerLogPath =
+      fenceRecord === undefined
+        ? logPath
+        : path.join(maintenanceBaseDir, "userdata", "logs", BOOT_SERVICE_LOG_FILE);
     if (manager === undefined) {
       return {
         supported: false,
         installed: false,
         current: false,
         unitPath,
-        logPath,
+        logPath: ownerLogPath,
         ...maintenance,
       };
     }
@@ -2228,7 +2253,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         installed: false,
         current: false,
         unitPath,
-        logPath,
+        logPath: ownerLogPath,
         ...maintenance,
       };
     }
@@ -2244,6 +2269,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       : undefined;
     const installedBaseDir = bootServiceBaseDirOf(unit);
     const otherBaseDir = otherBaseDirOf(unit);
+    const needsRecovery = maintenanceReason !== undefined || pendingUpdateBaseDir !== undefined;
+    const maintenanceManaged =
+      needsRecovery &&
+      installedBaseDir !== undefined &&
+      (yield* canonicalizePath(installedBaseDir)) === (yield* canonicalizePath(maintenanceBaseDir));
     const normalizeUnit = (contents: string) =>
       manager.kind === "launchd"
         ? contents.replace(/(<key>PATH<\/key>\n\s*<string>)[^<]*(<\/string>)/, "$1$2")
@@ -2255,8 +2285,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           ? [...(yield* readSchtasksProblems(Option.some(unit)))]
           : [];
     if (yield* fs.exists(restartPendingPath)) problems.push("restart-pending");
-    if (maintenanceReason !== undefined && otherBaseDir === undefined)
-      problems.push("maintenance-parked");
+    if (maintenanceReason !== undefined && maintenanceManaged) problems.push("maintenance-parked");
     return {
       supported: true,
       installed: true,
@@ -2265,6 +2294,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       ...(otherBaseDir === undefined ? {} : { otherBaseDir }),
       problems,
       ...maintenance,
+      ...(needsRecovery ? { maintenanceManaged } : {}),
       current:
         problems.length === 0 &&
         !(manager.kind === "systemd" && systemdUnsafeValue(planForUnit(unit))) &&
@@ -2276,7 +2306,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         state?.activeVersion === input.cliVersion &&
         state?.update?.status !== "pending",
       unitPath,
-      logPath,
+      logPath: maintenanceManaged ? (serviceUnitLogPathOf(unit) ?? ownerLogPath) : ownerLogPath,
     };
   }).pipe(
     Effect.catchTags({ PlatformError: (cause) => new BootServiceInstallError({ cause }) }),

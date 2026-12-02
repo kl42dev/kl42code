@@ -5,6 +5,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Duration from "effect/Duration";
@@ -16,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Exit from "effect/Exit";
 import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
 import * as Path from "effect/Path";
+import * as TestConsole from "effect/testing/TestConsole";
 import { CliError } from "effect/cli";
 import { HttpClient } from "effect/http";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -26,6 +28,8 @@ import {
   buildSanitizedChildEnv,
 } from "../auth/secretStoreIsolation.testkit.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { serviceMaintenanceLines } from "../cli/service.ts";
+import { hostShellWord } from "../cli/invocation.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { serviceLauncherLockPath } from "../serviceLauncher.ts";
 import * as BootService from "./bootService.ts";
@@ -225,6 +229,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     stateAfterStop?: string;
     afterStop?: Effect.Effect<void>;
     duringPreflight?: Effect.Effect<void>;
+    duringHandoff?: Effect.Effect<void>;
     invalidPreflightUtf8?: boolean;
     launcherProbe?: ProcessRunner.ProcessRunner["Service"]["run"];
     maintenanceActivity?: { readonly code: number; readonly stdout: string };
@@ -304,6 +309,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         };
       }
       commands.push(command);
+      if (input.command === "systemd-run") yield* control.duringHandoff ?? Effect.void;
       const marker = path.join(baseDir, "runtime", DESKTOP_UPDATE_RESTART_MARKER_FILE);
       if (
         command === "systemctl --user stop t3code.service" ||
@@ -1620,6 +1626,97 @@ process.disconnect();
     }),
   );
 
+  it.effect.each(["layout refusal", "manager failure"] as const)(
+    "keeps the maintenance failure and reports a failed restart after %s",
+    (blockage) =>
+      Effect.gen(function* () {
+        const { baseDir, fs, service, control } = yield* makeHarness();
+        const path = yield* Path.Path;
+        yield* service.install();
+        const operation = Effect.gen(function* () {
+          if (blockage === "manager failure") {
+            control.failCommand = "systemctl --user restart t3code.service";
+          } else {
+            yield* fs.writeFileString(
+              path.join(baseDir, "userdata", "environment-restore-journal.json"),
+              '{"version":1}',
+            );
+          }
+          return yield* Effect.fail("The database repair failed.");
+        });
+        const exit = yield* service.withStopped(operation).pipe(Effect.exit);
+        if (Exit.isSuccess(exit)) throw new Error("Maintenance unexpectedly succeeded.");
+        const failures = Cause.pretty(exit.cause);
+        expect(failures).toContain("The database repair failed.");
+        expect(failures).toContain("The service was stopped.");
+        expect(failures).toContain(`t3 service restart --base-dir '${baseDir}'`);
+        expect((yield* TestConsole.errorLines).join("\n")).toContain("The service was stopped.");
+        expect(control.active).toBe(false);
+      }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),
+  );
+
+  it.effect("reports the owning service and log when status is read through a database alias", () =>
+    Effect.gen(function* () {
+      const { baseDir, fs, service, makeService } = yield* makeHarness();
+      const path = yield* Path.Path;
+      const plan = yield* service.install();
+      const ownerDir = yield* fs.realPath(baseDir);
+      const stateDir = path.join(ownerDir, "userdata");
+      const database = path.join(stateDir, "statev2.sqlite");
+      const alias = yield* fs.makeTempDirectoryScoped({ prefix: "t3-status-alias-" });
+      yield* fs.makeDirectory(path.join(alias, "userdata"));
+      yield* fs.writeFileString(database, "live image");
+      yield* fs.symlink(database, path.join(alias, "userdata", "statev2.sqlite"));
+      yield* fs.writeFileString(
+        path.join(stateDir, ".service-update-pending"),
+        JSON.stringify({ launcherBaseDir: ownerDir, updateId: "pending" }),
+      );
+
+      const aliasedService = yield* makeService(undefined, "1.2.3", alias);
+      const status = yield* aliasedService.status;
+      expect(status.pendingUpdateBaseDir).toBe(ownerDir);
+      expect(status.logPath).toBe(plan.logPath);
+      const lines = (yield* serviceMaintenanceLines(status, alias)).join("\n");
+      const ownerArgument = hostShellWord(yield* HostProcess.Platform, ownerDir);
+      expect(lines).toContain(`t3 service restart --base-dir ${ownerArgument}`);
+      expect(lines).not.toContain("__service-launcher");
+
+      yield* service.uninstall;
+      const standalone = yield* aliasedService.status;
+      expect(yield* fs.exists(path.join(stateDir, ".service-update-pending"))).toBe(true);
+      expect((yield* serviceMaintenanceLines(standalone, alias)).join("\n")).toContain(
+        `t3 __service-launcher --base-dir ${ownerArgument}`,
+      );
+    }).pipe(Effect.provideService(HostProcess.IsExecutable, false)),
+  );
+
+  it.effect.each([false, true])(
+    "reports the unreadable fence in service status with a live park marker: %s",
+    (running) =>
+      Effect.gen(function* () {
+        const { baseDir, fs, service } = yield* makeHarness();
+        const path = yield* Path.Path;
+        const stateDir = path.join(baseDir, "userdata");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        const fence = path.join(yield* fs.realPath(stateDir), ".service-update-pending");
+        yield* fs.writeFileString(fence, "{bad-json");
+        if (running) {
+          const owner = yield* Effect.acquireRelease(
+            Effect.sync(() => new NodeSqlite.DatabaseSync(serviceLauncherLockPath(baseDir))),
+            (db) => Effect.sync(() => db.close()),
+          );
+          owner.exec("BEGIN EXCLUSIVE;");
+          yield* fs.writeFileString(
+            path.join(baseDir, "runtime", ".service-maintenance-parked"),
+            "database-admission-changed\n",
+          );
+        }
+        const status = yield* service.status;
+        expect(status.maintenanceReason).toBe("update-fence-unreadable");
+        expect(status).toHaveProperty("maintenancePath", fence);
+      }),
+  );
+
   it.effect("restart and install leave a service that serves another T3 home alone", () =>
     Effect.gen(function* () {
       const { service, fs, baseDir, commands, makeService } = yield* makeHarness();
@@ -1661,6 +1758,14 @@ process.disconnect();
       const state = yield* fs.readFileString(statePath);
       const unit = yield* fs.readFileString(plan.unitPath);
       const inside = yield* makeService(undefined, "1.2.4", baseDir, true);
+      control.duringHandoff = Effect.sync(() => {
+        const lease = acquireLayoutLock(path.join(baseDir, "userdata"), {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        lease.release();
+      });
       commands.length = 0;
       invocations.length = 0;
 

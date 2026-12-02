@@ -541,6 +541,9 @@ const setupJson = (
           ? {}
           : {
               maintenanceReason: service.maintenanceReason ?? "service_update_pending",
+              ...(service.maintenancePath === undefined
+                ? {}
+                : { maintenancePath: service.maintenancePath }),
               pendingUpdateBaseDir: service.pendingUpdateBaseDir ?? null,
               recovery: recovery.map((line) => line.trim()),
             }),

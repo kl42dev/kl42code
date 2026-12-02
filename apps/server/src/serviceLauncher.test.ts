@@ -237,14 +237,15 @@ const runLauncher = async (root: string) => {
   }
 };
 
-const parkLauncher = (baseDir: string, reason: string) =>
+const parkLauncher = (baseDir: string, reason: string, onPark = Effect.void) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const parked = Promise.withResolvers<void>();
+      const parked = Promise.withResolvers<string>();
       yield* Effect.acquireRelease(
         Effect.sync(() =>
           vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
-            if (String(chunk).includes("Parking without changing the database")) parked.resolve();
+            if (String(chunk).includes("Parking without changing the database"))
+              parked.resolve(String(chunk));
             return true;
           }),
         ),
@@ -253,10 +254,12 @@ const parkLauncher = (baseDir: string, reason: string) =>
       const launcher = new Launcher(baseDir, undefined);
       const running = launcher.run();
       yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
-      yield* Effect.promise(() => Promise.race([parked.promise, running]));
+      const log = yield* Effect.promise(() => Promise.race([parked.promise, running]));
       assert.equal(yield* Effect.promise(() => readServiceLauncherParkReason(baseDir)), reason);
+      yield* onPark;
       yield* Effect.promise(() => launcher.stop("SIGTERM"));
       yield* Effect.promise(() => running);
+      return log ?? "";
     }),
   );
 
@@ -286,8 +289,63 @@ it.effect.each(["selection-locked", "service-serving-unproved"] as const)(
       yield* Effect.addFinalizer(() => Effect.sync(() => serving?.close()));
       serving?.exec("BEGIN EXCLUSIVE;");
       const childrenBefore = spawnedChildren.length;
-      yield* parkLauncher(baseDir, reason);
+      const log = yield* parkLauncher(baseDir, reason);
+      assert.include(log, baseDir);
+      assert.include(log, reason);
+      assert.notInclude(log, "secret-store admission");
       assert.equal(spawnedChildren.length, childrenBefore);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["active", "pending"] as const)(
+  "reports an unreadable physical fence during %s startup and abandon-update",
+  (selection) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { baseDir, stateDir } = yield* acquireIsolatedHomeFixture("t3-corrupt-fence-", {
+        createStateDir: true,
+      });
+      const database = path.join(stateDir, "statev2.sqlite");
+      const fence = path.join(stateDir, ".service-update-pending");
+      yield* fs.writeFileString(database, "live image");
+      yield* fs.writeFileString(fence, "{bad-json");
+      yield* Effect.promise(() =>
+        writeServiceState(path.join(baseDir, "runtime", "service-state.json"), {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          ...(selection === "active"
+            ? {}
+            : {
+                update: {
+                  status: "pending" as const,
+                  id: "pending",
+                  dbPath: database,
+                  fromVersion: "1.0.0",
+                  targetVersion: "1.1.0",
+                },
+              }),
+        }),
+      );
+      const checkAbandon = Effect.gen(function* () {
+        const result = yield* Effect.tryPromise({
+          try: () => Launcher.abandonStoppedUpdate(baseDir),
+          catch: (cause) => String(cause),
+        }).pipe(Effect.flip);
+        assert.include(result, "update-fence-unreadable");
+        assert.include(result, fence);
+      });
+
+      const log = yield* parkLauncher(
+        baseDir,
+        "update-fence-unreadable",
+        checkAbandon.pipe(Effect.orDie),
+      );
+      yield* checkAbandon;
+      assert.include(log, fence);
+      assert.include(log, baseDir);
+      assert.equal(yield* fs.readFileString(database), "live image");
+      assert.equal(yield* fs.readFileString(fence), "{bad-json");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
