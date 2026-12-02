@@ -3,8 +3,15 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeURL from "node:url";
 
+import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import {
+  WS_CONNECT_AUTH_PATHS,
+  WS_CONNECT_CAPABILITIES_PATH,
+  WsConnectAuthResponse,
+} from "@t3tools/contracts/wsConnectAuth";
+import { WS_CONNECT_VAULT_PATHS } from "@t3tools/contracts/wsConnectVault";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -13,6 +20,10 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as Statement from "effect/sql/Statement";
 
 import * as RelayDb from "../db.ts";
@@ -1124,7 +1135,7 @@ const offlineRelay = Effect.fn("VaultRecoveryFixture.offlineRelay")(function* (p
     XDG_RUNTIME_DIR: path.join(directory, "runtime"),
     T3CODE_HOME: path.join(directory, "base"),
     WS_CONNECT_HOST: "127.0.0.1",
-    WS_CONNECT_PORT: "0",
+    WS_CONNECT_PORT: "8788",
     WS_CONNECT_TRUSTED_PROXY_IP: "127.0.0.1",
     WS_CONNECT_VAULT_ALLOWED_ORIGINS: "https://vault.fixture.test",
   };
@@ -1187,7 +1198,10 @@ Server.prototype.listen = () => { throw new Error("Unexpected HTTP listen attemp
     `CREATE ROLE ${owner} LOGIN;\nCREATE ROLE ${runtime} LOGIN;\nCREATE DATABASE ${database} OWNER ${owner};`,
     "postgres",
   );
-  administer(`REVOKE CONNECT ON DATABASE ${database} FROM PUBLIC;`);
+  administer(`
+    REVOKE CONNECT, TEMPORARY ON DATABASE ${database} FROM PUBLIC;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+  `);
 
   function childEnvironment(role: string) {
     return {
@@ -1197,11 +1211,16 @@ Server.prototype.listen = () => { throw new Error("Unexpected HTTP listen attemp
     };
   }
 
-  function run(args: ReadonlyArray<string>, role = owner, overrides?: NodeJS.ProcessEnv) {
+  function run(
+    args: ReadonlyArray<string>,
+    role = owner,
+    overrides?: NodeJS.ProcessEnv,
+    input?: string,
+  ) {
     const result = NodeChildProcess.spawnSync(
       process.execPath,
       ["--import", listenerProbe, entryPoint, ...args],
-      { env: { ...childEnvironment(role), ...overrides }, cwd: directory, encoding: "utf8" },
+      { env: { ...childEnvironment(role), ...overrides }, cwd: directory, encoding: "utf8", input },
     );
     if (result.error) throw result.error;
     return { status: result.status, output: result.stdout + result.stderr };
@@ -1252,6 +1271,287 @@ if (nativePort !== undefined) {
       expect(run(disable).status).toBe(1);
       expect(audit()).toBe(`authority_enable:${operatorLabel}\nauthority_disable:${operatorLabel}`);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("refuses a mode cut with no qualified proxy configuration", () =>
+    Effect.gen(function* () {
+      const { administer, run } = yield* offlineRelay(nativePort);
+      const enable = ["vault-enable-exception", "--operator", operatorLabel];
+      expect(run(enable, undefined, { WS_CONNECT_TRUSTED_PROXY_IP: undefined })).toMatchObject({
+        status: 1,
+        output: expect.stringContaining("WS_CONNECT_TRUSTED_PROXY_IP"),
+      });
+      expect(
+        run(enable, undefined, {
+          WS_CONNECT_VAULT_ALLOWED_ORIGINS: "https://vault.fixture.test/path",
+        }),
+      ).toMatchObject({
+        status: 1,
+        output: expect.stringContaining("WS_CONNECT_VAULT_ALLOWED_ORIGINS"),
+      });
+      expect(administer("SELECT authority_mode FROM ws_vault_state")).toBe("disabled");
+      expect(administer("SELECT action FROM ws_vault_audit_events")).toBe("");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "serves stored authority at the production entry point only with verified deployment inputs",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* offlineRelay(nativePort);
+        const { administer, database, runtime, run, childEnvironment, directory, entryPoint } =
+          fixture;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const client = yield* HttpClient.HttpClient;
+        const listenerProbe = path.join(directory, "observe-loopback.mjs");
+        yield* fs.writeFileString(
+          listenerProbe,
+          `import { Server } from "node:net";
+const listen = Server.prototype.listen;
+Server.prototype.listen = function (options, callback) {
+  if (options.host !== "127.0.0.1") throw new Error("Non-loopback fixture listener");
+  this.on("newListener", (event) => {
+    if (event === "checkContinue") queueMicrotask(() => process.send(this.address().port));
+  });
+  return listen.call(this, { ...options, port: 0 }, callback);
+};
+`,
+        );
+        const credentials = {
+          username: "verified-vault-admin",
+          password: "synthetic relay bootstrap password",
+        };
+        const verifiedPassword = "synthetic independently verified relay password";
+        expect(
+          run(
+            ["bootstrap-admin", credentials.username, "--password-stdin"],
+            undefined,
+            undefined,
+            `${credentials.password}\n`,
+          ).status,
+        ).toBe(0);
+        administer(`
+        GRANT USAGE ON SCHEMA public, drizzle TO ${runtime};
+        GRANT SELECT ON drizzle.__drizzle_migrations TO ${runtime};
+        GRANT SELECT ON SEQUENCE drizzle.__drizzle_migrations_id_seq TO ${runtime};
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${runtime};
+        GRANT USAGE, SELECT ON SEQUENCE public.ws_vault_audit_events_event_id_seq TO ${runtime};
+      `);
+        const publish = () => administer(`GRANT CONNECT ON DATABASE ${database} TO ${runtime};`);
+        const unpublish = () =>
+          administer(`REVOKE CONNECT ON DATABASE ${database} FROM ${runtime};`);
+
+        const start = Effect.fn("VaultRecoveryFixture.startProductionRelay")(function* () {
+          const child = yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              NodeChildProcess.spawn(
+                process.execPath,
+                ["--import", listenerProbe, entryPoint, "serve"],
+                {
+                  env: childEnvironment(runtime),
+                  cwd: directory,
+                  stdio: ["ignore", "ignore", "ignore", "ipc"],
+                },
+              ),
+            ),
+            (child) =>
+              Effect.callback<void>((resume) => {
+                if (
+                  child.pid === undefined ||
+                  child.exitCode !== null ||
+                  child.signalCode !== null
+                ) {
+                  return resume(Effect.void);
+                }
+                child.once("close", () => resume(Effect.void));
+                child.kill("SIGTERM");
+              }),
+          );
+          const port = yield* Effect.callback<number>((resume) => {
+            child.once("message", (value: unknown) =>
+              resume(
+                typeof value === "number" && value > 0
+                  ? Effect.succeed(value)
+                  : Effect.die("Invalid relay listener port."),
+              ),
+            );
+            child.once("error", (error) => resume(Effect.die(error)));
+            child.once("exit", (status) =>
+              resume(Effect.die(`Relay exited before serving: ${status}.`)),
+            );
+          });
+          const request = (
+            target: string,
+            init?: {
+              readonly method?: "POST" | "PATCH";
+              readonly headers?: Readonly<Record<string, string>>;
+              readonly body?: string;
+            },
+          ) =>
+            client.execute(
+              HttpClientRequest.make(init?.method ?? "GET")(`http://127.0.0.1:${port}${target}`, {
+                headers: init?.headers,
+                body:
+                  init?.body === undefined
+                    ? undefined
+                    : HttpBody.text(init.body, "application/json"),
+              }),
+            );
+          const headers = { "x-forwarded-proto": "https", origin: "https://vault.fixture.test" };
+          const capabilities = request(WS_CONNECT_CAPABILITIES_PATH, { headers }).pipe(
+            Effect.flatMap((response) => response.json),
+          );
+          const login = (password: string) =>
+            request(WS_CONNECT_AUTH_PATHS.login, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ ...credentials, password }),
+            }).pipe(
+              Effect.flatMap((response) => response.json),
+              Effect.flatMap(Schema.decodeUnknownEffect(WsConnectAuthResponse)),
+            );
+          const vault = (
+            target: string,
+            token: string,
+            mutation?: { method: "POST" | "PATCH"; input: unknown },
+          ) =>
+            request(target, {
+              headers: {
+                ...headers,
+                authorization: `Bearer ${token}`,
+                "content-type": "application/json",
+              },
+              ...(mutation && { method: mutation.method, body: JSON.stringify(mutation.input) }),
+            });
+          return { capabilities, login, vault };
+        });
+
+        publish();
+        const previous = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { capabilities, login, vault } = yield* start();
+            expect(yield* capabilities).not.toHaveProperty("vaultV1");
+            const { accessToken } = yield* login(credentials.password);
+            const absent = yield* vault(WS_CONNECT_VAULT_PATHS.status, accessToken);
+            expect(absent.status).toBe(404);
+            expect(absent.headers["cache-control"]).toBe("no-store");
+            expect(yield* absent.text).toBe("");
+            return accessToken;
+          }),
+        );
+        unpublish();
+        expect(run(["vault-enable-exception", "--operator", operatorLabel]).status).toBe(0);
+        publish();
+
+        expect(run(["serve"], runtime, { WS_CONNECT_VAULT_KEY_FILE: undefined })).toMatchObject({
+          status: 1,
+          output: expect.stringContaining("WS_CONNECT_VAULT_KEY_FILE"),
+        });
+        expect(run(["serve"], runtime, { WS_CONNECT_TRUSTED_PROXY_IP: undefined })).toMatchObject({
+          status: 1,
+          output: expect.stringContaining("WS_CONNECT_TRUSTED_PROXY_IP"),
+        });
+        expect(run(["vault-verify"], runtime).status).toBe(0);
+        const unverified = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { capabilities, login, vault } = yield* start();
+            expect(yield* capabilities).toHaveProperty("vaultV1", true);
+            expect((yield* vault(WS_CONNECT_VAULT_PATHS.status, previous)).status).toBe(401);
+            const { accessToken } = yield* login(credentials.password);
+            const status = yield* vault(WS_CONNECT_VAULT_PATHS.status, accessToken);
+            expect(yield* status.json).toEqual({
+              mode: "exception",
+              admitted: false,
+            });
+            expect((yield* vault(WS_CONNECT_VAULT_PATHS.spaces, accessToken)).status).toBe(403);
+            return accessToken;
+          }),
+        );
+        unpublish();
+        expect(
+          run(
+            [
+              "vault-recover-account",
+              credentials.username,
+              "--password-stdin",
+              "--operator",
+              operatorLabel,
+            ],
+            undefined,
+            undefined,
+            `${verifiedPassword}\n`,
+          ).status,
+        ).toBe(0);
+        publish();
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { login, vault } = yield* start();
+            expect((yield* vault(WS_CONNECT_VAULT_PATHS.status, unverified)).status).toBe(401);
+            const { accessToken } = yield* login(verifiedPassword);
+            const status = yield* vault(WS_CONNECT_VAULT_PATHS.status, accessToken);
+            expect(yield* status.json).toEqual({
+              mode: "exception",
+              admitted: true,
+            });
+            const audit = yield* vault(WS_CONNECT_VAULT_PATHS.adminAudit, accessToken);
+            expect(yield* audit.json).toMatchObject({
+              events: [
+                { action: "admit_account", operatorLabel, subjectUserId: expect.any(String) },
+                { action: "recover_account", operatorLabel, subjectUserId: expect.any(String) },
+                { action: "authority_enable", operatorLabel },
+              ],
+            });
+            const value = "synthetic field only for this native fixture";
+            const created = yield* vault(WS_CONNECT_VAULT_PATHS.createItem, accessToken, {
+              method: "POST",
+              input: {
+                space: { kind: "private" },
+                itemId,
+                kind: "note",
+                title: "Native Vault fixture",
+                fields: [{ label: "Fixture", type: "password", value }],
+              },
+            });
+            expect(created.status).toBe(201);
+            expect(yield* created.text).not.toContain(value);
+            const privateSpaceId = administer(
+              "SELECT space_id FROM ws_vault_spaces WHERE kind = 'private'",
+            );
+            const itemPath = (route: string) =>
+              route.replace(":spaceId", privateSpaceId).replace(":itemId", itemId);
+            const revealed = yield* vault(
+              itemPath(WS_CONNECT_VAULT_PATHS.revealField),
+              accessToken,
+              {
+                method: "POST",
+                input: { expectedVersion: 1, fieldId: "f_1" },
+              },
+            );
+            expect(yield* revealed.json).toEqual({
+              itemId,
+              version: 1,
+              fieldId: "f_1",
+              value,
+            });
+            expect(
+              (yield* vault(itemPath(WS_CONNECT_VAULT_PATHS.item), accessToken, {
+                method: "PATCH",
+                input: { expectedVersion: 1, action: "archive" },
+              })).status,
+            ).toBe(200);
+            expect(
+              (yield* vault(itemPath(WS_CONNECT_VAULT_PATHS.purgeItem), accessToken, {
+                method: "POST",
+                input: { expectedVersion: 2 },
+              })).status,
+            ).toBe(204);
+          }),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(Layer.merge(NodeServices.layer, NodeHttpClient.layerNodeHttp)),
+      ),
   );
 
   it.live.each([

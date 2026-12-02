@@ -56,6 +56,13 @@ const isVaultMethod = (method: string): method is VaultMethod =>
   allowedMethods.some((allowed) => allowed === method);
 const allowedHeaders: ReadonlyArray<string> = ["authorization", "content-type"];
 
+export const vaultInstalledAppOrigin = "t3code://app";
+
+export function isVaultWebOrigin(origin: string): boolean {
+  const url = URL.parse(origin);
+  return url?.protocol === "https:" && url.origin === origin;
+}
+
 type TransportDecision =
   | {
       readonly kind: "serve";
@@ -96,10 +103,8 @@ export function decideVaultTransport(input: VaultTransportInput): TransportDecis
   const origin = origins?.[0];
   if (origins !== undefined) {
     if (origins.length !== 1 || origin === undefined) return forbidden;
-    const url = URL.parse(origin);
-    const allowedWebOrigin =
-      url?.protocol === "https:" && url.origin === origin && allowedOrigins.includes(origin);
-    const allowedAppOrigin = origin === "t3code://app" && installedAppOrigin === origin;
+    const allowedWebOrigin = isVaultWebOrigin(origin) && allowedOrigins.includes(origin);
+    const allowedAppOrigin = origin === vaultInstalledAppOrigin && installedAppOrigin === origin;
     if (!allowedWebOrigin && !allowedAppOrigin) return forbidden;
   }
 
@@ -373,7 +378,7 @@ const makeVaultHandler = Effect.fn("wsConnect.vaultApi.routes")(function* (
       ),
     );
   // The admitted request already disables all Vault spans.
-  return Effect.fnUntraced(function* (
+  const handle = Effect.fnUntraced(function* (
     target: string | undefined,
     method: string,
     preflight: boolean,
@@ -399,6 +404,7 @@ const makeVaultHandler = Effect.fn("wsConnect.vaultApi.routes")(function* (
       ? HttpServerResponse.empty({ status: 204 })
       : HttpServerResponse.jsonUnsafe(result, { status: selected.status });
   }, Effect.catch(mapVaultError));
+  return { handle, checkAvailability: service.checkAvailability };
 });
 
 export const makeVaultApi = Effect.fn("wsConnect.vaultApi.make")(function* (
@@ -407,10 +413,10 @@ export const makeVaultApi = Effect.fn("wsConnect.vaultApi.make")(function* (
   permits: Semaphore.Semaphore,
 ) {
   const vault = yield* makeVaultHandler(options);
-  return (request: HttpServerRequest.HttpServerRequest) => {
+  const transport = (request: HttpServerRequest.HttpServerRequest) => {
     const source = nodeRequest(request);
     const method = source?.method ?? request.method;
-    const admission = decideVaultTransport({
+    const decision = decideVaultTransport({
       method,
       rawHeaders: source?.rawHeaders,
       peer: source?.socket.remoteAddress,
@@ -418,20 +424,22 @@ export const makeVaultApi = Effect.fn("wsConnect.vaultApi.make")(function* (
       allowedOrigins: options.allowedOrigins,
       installedAppOrigin: options.installedAppOrigin,
     });
+    return { source, method, decision };
+  };
 
+  const handle = (request: HttpServerRequest.HttpServerRequest) => {
+    const { source, method, decision } = transport(request);
     const complete = (response: HttpServerResponse.HttpServerResponse) => {
       if (response === absentVault) return response;
-      const secured = vaultResponse(response, admission.origin);
+      const secured = vaultResponse(response, decision.origin);
       return response.status >= 400 && method !== "GET" && method !== "OPTIONS"
         ? HttpServerResponse.setHeader(secured, "connection", "close")
         : secured;
     };
-    if (admission.kind === "deny") return Effect.succeed(complete(vaultError(admission.code)));
-    const admitted = vault(
-      source?.url,
-      admission.preflight || method,
-      admission.preflight !== false,
-    ).pipe(Effect.map(complete));
+    if (decision.kind === "deny") return Effect.succeed(complete(vaultError(decision.code)));
+    const admitted = vault
+      .handle(source?.url, decision.preflight || method, decision.preflight !== false)
+      .pipe(Effect.map(complete));
     return permits
       .withPermitsIfAvailable(1)(admitted)
       .pipe(
@@ -443,4 +451,18 @@ export const makeVaultApi = Effect.fn("wsConnect.vaultApi.make")(function* (
         Effect.withTracerEnabled(false),
       );
   };
+
+  const advertises = (request: HttpServerRequest.HttpServerRequest) => {
+    const { decision } = transport(request);
+    if (decision.kind !== "serve" || decision.preflight !== false) return Effect.succeed(false);
+    return vault.checkAvailability.pipe(
+      Effect.map((code) => code === undefined),
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterrupts(cause),
+        () => Effect.succeed(false),
+      ),
+      Effect.withTracerEnabled(false),
+    );
+  };
+  return { handle, advertises };
 });

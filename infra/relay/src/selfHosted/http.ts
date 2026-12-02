@@ -39,6 +39,7 @@ import {
 } from "@t3tools/contracts/wsConnectAuth";
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
@@ -626,41 +627,52 @@ const layerRequestLimit = HttpRouter.middleware(
   ),
 ).layer;
 
-const layerHttpPolicy = (
+class VaultHttp extends Context.Service<
+  VaultHttp,
+  Effect.Success<ReturnType<typeof VaultApi.makeVaultApi>> | undefined
+>()("t3code-relay/selfHosted/http/VaultHttp") {}
+
+const layerVaultHttp = (
   vaultOptions: VaultApi.VaultApiOptions | undefined,
   trustedProxy: NetAddress.IpAddress | undefined,
 ) =>
-  HttpRouter.middleware(
-    Effect.gen(function* () {
-      const vault =
-        vaultOptions === undefined
-          ? undefined
-          : yield* VaultApi.makeVaultApi(vaultOptions, trustedProxy, yield* requestSlots);
-      return (app) => {
-        const ordinary = cors(
-          app.pipe(
-            Effect.provideService(HttpIncomingMessage.MaxBodySize, MAX_BODY_SIZE),
-            Effect.map(HttpServerResponse.setHeaders(NO_STORE)),
-            Effect.tap((response) =>
-              Effect.gen(function* () {
-                const request = yield* HttpServerRequest.HttpServerRequest;
-                yield* Effect.logInfo("WS Connect HTTP response", {
-                  method: request.method,
-                  status: response.status,
-                });
-              }),
-            ),
-          ),
-        );
-        return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
-          VaultApi.isVaultRequest(request)
-            ? (vault?.(request) ?? Effect.succeed(VaultApi.absentVault))
-            : ordinary,
-        );
-      };
-    }),
-    { global: true },
+  Layer.effect(
+    VaultHttp,
+    vaultOptions === undefined
+      ? Effect.undefined
+      : Effect.flatMap(requestSlots, (permits) =>
+          VaultApi.makeVaultApi(vaultOptions, trustedProxy, permits),
+        ),
   );
+
+const layerHttpPolicy = HttpRouter.middleware(
+  Effect.gen(function* () {
+    const vault = yield* VaultHttp;
+    return (app) => {
+      const ordinary = cors(
+        app.pipe(
+          Effect.provideService(HttpIncomingMessage.MaxBodySize, MAX_BODY_SIZE),
+          Effect.map(HttpServerResponse.setHeaders(NO_STORE)),
+          Effect.tap((response) =>
+            Effect.gen(function* () {
+              const request = yield* HttpServerRequest.HttpServerRequest;
+              yield* Effect.logInfo("WS Connect HTTP response", {
+                method: request.method,
+                status: response.status,
+              });
+            }),
+          ),
+        ),
+      );
+      return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
+        VaultApi.isVaultRequest(request)
+          ? (vault?.handle(request) ?? Effect.succeed(VaultApi.absentVault))
+          : ordinary,
+      );
+    };
+  }),
+  { global: true },
+);
 
 const layerVaultTracingPolicy = Layer.succeed(HttpMiddleware.TracerDisabledWhen)(
   VaultApi.isVaultRequest,
@@ -670,18 +682,31 @@ const layerNotFoundRoute = HttpRouter.add("*", "/*", HttpServerResponse.empty({ 
 const authForRequests = Layer.effect(LocalAuth.LocalAuth, LocalAuth.LocalAuth);
 
 const layerCapabilities = (teamHostLinks: boolean) =>
-  HttpRouter.add(
-    "GET",
-    WS_CONNECT_CAPABILITIES_PATH,
-    HttpServerResponse.jsonUnsafe({
-      teamsV1: true,
-      teamAccountsV1: true,
-      teamMemberAddOnlyV1: true,
-      accountAdminV2: true,
-      accountDisplayNameV1: true,
-      auditV1: true,
-      ...(teamHostLinks && { teamHostLinksV1: true }),
-    } satisfies WsConnectCapabilities),
+  HttpRouter.use(
+    Effect.fnUntraced(function* (router) {
+      const vault = yield* VaultHttp;
+      const response = (vaultAvailable: boolean) =>
+        HttpServerResponse.jsonUnsafe({
+          teamsV1: true,
+          teamAccountsV1: true,
+          teamMemberAddOnlyV1: true,
+          accountAdminV2: true,
+          accountDisplayNameV1: true,
+          auditV1: true,
+          ...(teamHostLinks && { teamHostLinksV1: true }),
+          ...(vaultAvailable && { vaultV1: true }),
+        } satisfies WsConnectCapabilities);
+      yield* router.add(
+        "GET",
+        WS_CONNECT_CAPABILITIES_PATH,
+        vault === undefined
+          ? Effect.succeed(response(false))
+          : HttpServerRequest.HttpServerRequest.pipe(
+              Effect.flatMap(vault.advertises),
+              Effect.map(response),
+            ),
+      );
+    }),
   );
 
 export const makeSelfHostedRoutes = <A = never, E = never, R = never>(options?: {
@@ -704,9 +729,12 @@ export const makeSelfHostedRoutes = <A = never, E = never, R = never>(options?: 
       options?.teamHostRoutes ?? Layer.empty,
     ).pipe(Layer.provide(layerRequestLimit)),
     layerPublicCredentialRoutes(options?.trustedProxy),
-    layerHttpPolicy(options?.vault, options?.trustedProxy),
+    layerHttpPolicy,
     layerVaultTracingPolicy,
-  ).pipe(HttpRouter.provideRequest(authForRequests));
+  ).pipe(
+    Layer.provide(layerVaultHttp(options?.vault, options?.trustedProxy)),
+    HttpRouter.provideRequest(authForRequests),
+  );
 
 export const startSelfHostedServer = Effect.fn("wsConnect.http.startServer")(function* <
   A = never,

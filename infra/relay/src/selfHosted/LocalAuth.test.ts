@@ -824,6 +824,12 @@ describe("LocalAuth", () => {
         yield* auth.awaitAuditCleanup;
         const check = yield* withStatements(auth.session(login.result.accessToken));
         expect(check.statements).toHaveLength(1);
+        const sessions = yield* withStatements(auth.listSessions(login.result.accessToken));
+        expect(sessions.statements).toHaveLength(4);
+        const displayName = yield* withStatements(
+          auth.setDisplayName(login.result.accessToken, { displayName: "Statement count fixture" }),
+        );
+        expect(displayName.statements).toHaveLength(5);
         const actorHasVerifier = yield* auth.withAccountSession(
           login.result.accessToken,
           { lock: "share" },

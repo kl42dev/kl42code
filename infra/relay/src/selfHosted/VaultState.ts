@@ -9,7 +9,14 @@ import {
   wsVaultState,
 } from "../persistence/wsConnectVaultSchema.ts";
 import { authenticatesVaultCanary, type VaultCanary } from "./vaultCrypto.ts";
-import type { VaultRing } from "./vaultKeyFiles.ts";
+import {
+  decodeVaultRing,
+  maximumRingBytes,
+  readVaultFile,
+  vaultPathsOverlap,
+  VaultKeyFileError,
+  type VaultRing,
+} from "./vaultKeyFiles.ts";
 
 export class VaultStateError extends Schema.TaggedError<VaultStateError>()("VaultStateError", {
   message: Schema.String,
@@ -32,6 +39,10 @@ export const lockState = Effect.fn("wsConnect.vaultState.lockState")(function* (
 });
 
 export type LockedState = Effect.Success<ReturnType<typeof lockState>>;
+
+export function isExceptionMode(state: Pick<LockedState, "lifecycle" | "authorityMode">): boolean {
+  return state.lifecycle === "ready" && state.authorityMode === "exception";
+}
 
 export const withLockedState = Effect.fn("wsConnect.vaultState.withLockedState")(function* <
   A,
@@ -225,6 +236,60 @@ export const readVerifiedKeyWitness = Effect.fn("wsConnect.vaultState.readVerifi
     return authenticatesCanaries(canaries, ring) ? ring : undefined;
   },
 );
+
+export function loadConfiguredKeyring(
+  liveFile: string | undefined,
+  signerFile: string | undefined,
+) {
+  if (liveFile === undefined) return { status: "absent" } as const;
+  try {
+    if (signerFile && vaultPathsOverlap(liveFile, signerFile)) {
+      throw new VaultKeyFileError("Use separate paths for the Vault keyring and Team Host signer.");
+    }
+    const { bytes, target } = readVaultFile(liveFile, maximumRingBytes);
+    try {
+      return { status: "loaded", ring: decodeVaultRing(bytes), target } as const;
+    } finally {
+      bytes.fill(0);
+    }
+  } catch (error) {
+    return {
+      status: "refused",
+      message:
+        error instanceof VaultKeyFileError
+          ? error.message
+          : "The configured Vault keyring could not be opened safely.",
+    } as const;
+  }
+}
+
+export const verifyExceptionKey = Effect.fn("wsConnect.vaultState.verifyExceptionKey")(function* (
+  liveFile: string | undefined,
+  signerFile: string | undefined,
+) {
+  return yield* withLockedState("share", (state) =>
+    Effect.gen(function* () {
+      if (!isExceptionMode(state)) return undefined;
+      const loaded = loadConfiguredKeyring(liveFile, signerFile);
+      if (loaded.status !== "loaded") {
+        return yield* new VaultStateError({
+          message:
+            loaded.status === "refused"
+              ? loaded.message
+              : "Set WS_CONNECT_VAULT_KEY_FILE to the absolute path of the Vault keyring.",
+        });
+      }
+      const ring = yield* readVerifiedKeyWitness(state, loaded.ring);
+      if (!ring) {
+        return yield* new VaultStateError({
+          message:
+            "The Vault keyring does not match the database. Verify the matching escrow before serving.",
+        });
+      }
+      return ring;
+    }),
+  );
+});
 
 export type VaultModeCommand = "enable" | "disable";
 

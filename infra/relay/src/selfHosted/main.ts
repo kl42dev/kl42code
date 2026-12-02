@@ -28,8 +28,10 @@ import * as TeamHostSigning from "../team-hosts/TeamHostSigning.ts";
 import * as Database from "./Database.ts";
 import { startSelfHostedServer } from "./http.ts";
 import * as LocalAuth from "./LocalAuth.ts";
+import * as VaultApi from "./VaultApi.ts";
 import * as VaultKeyring from "./VaultKeyring.ts";
 import * as VaultRecovery from "./VaultRecovery.ts";
+import * as VaultState from "./VaultState.ts";
 import { adminPasswordRecoveryMessage } from "./adminPasswordRecoveryMessage.ts";
 
 const usage = [
@@ -176,11 +178,14 @@ function vaultCommandError(error: { readonly _tag: string; readonly message?: st
 }
 
 const verifyVaultKey = Effect.gen(function* () {
-  const paths = yield* vaultPaths;
-  return yield* VaultKeyring.verify(paths.liveFile, paths.signerFile).pipe(
-    Effect.mapError(vaultCommandError),
-  );
-});
+  const { liveFile, signerFile } = yield* vaultPaths;
+  const ring = yield* VaultState.verifyExceptionKey(liveFile, signerFile);
+  const status =
+    ring === undefined
+      ? yield* VaultKeyring.verify(liveFile, signerFile)
+      : { generation: ring.generation.toString(), activeKeyId: ring.activeKeyId };
+  return { ring, status };
+}).pipe(Effect.mapError(vaultCommandError));
 
 const readPassword = Effect.fn("wsConnect.cli.readAdminPassword")(function* () {
   const stdio = yield* Stdio.Stdio;
@@ -268,13 +273,9 @@ const manageAdmin = Effect.fn("wsConnect.cli.manageAdmin")(function* (
   );
 });
 
-const serve = Effect.fn("wsConnect.cli.serve")(function* () {
-  const host = yield* Config.String("WS_CONNECT_HOST").pipe(Config.withDefault("127.0.0.1"));
-  const port = yield* Config.Port("WS_CONNECT_PORT").pipe(Config.withDefault(8788));
-  if (!host.trim())
-    return yield* new CommandError({ message: "WS_CONNECT_HOST must name a listen address." });
+const trustedProxyAddress = Effect.gen(function* () {
   const proxy = yield* Config.option(Config.String("WS_CONNECT_TRUSTED_PROXY_IP"));
-  const trustedProxy = yield* Option.match(proxy, {
+  return yield* Option.match(proxy, {
     onNone: () => Effect.undefined,
     onSome: (value) => {
       const parsed = NetAddress.ipFromString(value);
@@ -287,6 +288,43 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
           );
     },
   });
+});
+
+const requireVaultTransport = Effect.fn("wsConnect.cli.requireVaultTransport")(function* (
+  trustedProxy: NetAddress.IpAddress | undefined,
+) {
+  if (!trustedProxy) {
+    return yield* new CommandError({
+      message: "Set WS_CONNECT_TRUSTED_PROXY_IP to the approved Vault TLS proxy's IP address.",
+    });
+  }
+  const origins = yield* Config.String("WS_CONNECT_VAULT_ALLOWED_ORIGINS").pipe(
+    Config.withDefault(""),
+  );
+  const allowedOrigins = origins === "" ? [] : origins.split(",");
+  if (allowedOrigins.some((origin) => !VaultApi.isVaultWebOrigin(origin) || origin.includes("'"))) {
+    return yield* new CommandError({
+      message: "Use comma-separated canonical HTTPS origins in WS_CONNECT_VAULT_ALLOWED_ORIGINS.",
+    });
+  }
+  const installedAppOrigin = Option.getOrUndefined(
+    yield* Config.option(Config.String("WS_CONNECT_VAULT_INSTALLED_APP_ORIGIN")),
+  );
+  if (installedAppOrigin !== undefined && installedAppOrigin !== VaultApi.vaultInstalledAppOrigin) {
+    return yield* new CommandError({
+      message:
+        "Use t3code://app in WS_CONNECT_VAULT_INSTALLED_APP_ORIGIN only for the approved installed app.",
+    });
+  }
+  return { allowedOrigins, ...(installedAppOrigin === undefined ? {} : { installedAppOrigin }) };
+});
+
+const serve = Effect.fn("wsConnect.cli.serve")(function* () {
+  const host = yield* Config.String("WS_CONNECT_HOST").pipe(Config.withDefault("127.0.0.1"));
+  const port = yield* Config.Port("WS_CONNECT_PORT").pipe(Config.withDefault(8788));
+  if (!host.trim())
+    return yield* new CommandError({ message: "WS_CONNECT_HOST must name a listen address." });
+  const trustedProxy = yield* trustedProxyAddress;
   const url = yield* databaseUrl;
   const http = NodeHttpServer.layer(
     () => {
@@ -305,7 +343,15 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
     Effect.andThen(
       Effect.scoped(
         Effect.gen(function* () {
-          yield* verifyVaultKey;
+          const { ring } = yield* verifyVaultKey;
+          const vault =
+            ring === undefined
+              ? undefined
+              : {
+                  ring,
+                  authority: {},
+                  ...(yield* requireVaultTransport(trustedProxy)),
+                };
           const teamHostSigning = yield* TeamHostSigning.config.pipe(
             Effect.mapError(
               (error) =>
@@ -321,6 +367,7 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
           yield* startSelfHostedServer(http, {
             teamHostRoutes: teamHostSigning && TeamHostAccessApi.layerConfigured(teamHostSigning),
             trustedProxy,
+            ...(vault === undefined ? {} : { vault }),
           }).pipe(
             Effect.mapError(
               (error) =>
@@ -491,6 +538,7 @@ const changeVaultMode = Effect.fn("wsConnect.cli.changeVaultMode")(function* (
 ) {
   const operatorLabel = exactFlags(args, ["--operator"])?.get("--operator");
   if (!operatorLabel) return yield* new CommandError({ message: usage });
+  yield* requireVaultTransport(yield* trustedProxyAddress);
   const paths = yield* vaultPaths;
   const result = yield* runRecovery((target) =>
     VaultRecovery.changeMode({
@@ -536,7 +584,7 @@ const command = Effect.gen(function* () {
   }
   if (action === "vault-verify" && commandArgs.length === 0) {
     const url = yield* databaseUrl;
-    const status = yield* checkServingDatabase.pipe(
+    const { status } = yield* checkServingDatabase.pipe(
       Effect.andThen(verifyVaultKey),
       Effect.provide(Database.layer(url)),
     );

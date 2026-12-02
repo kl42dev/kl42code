@@ -7,7 +7,7 @@ import { wsVaultAccounts, type wsVaultState } from "../persistence/wsConnectVaul
 import type { LockedAccount } from "./AdminGuard.ts";
 import { lockActiveMembership } from "./LegacyTeam.ts";
 import type { VaultRing } from "./vaultKeyFiles.ts";
-import { matchesKeyWitness } from "./VaultState.ts";
+import { isExceptionMode, matchesKeyWitness } from "./VaultState.ts";
 
 export const resetRestoredAccounts = Effect.fn("wsConnect.vaultAuthority.resetRestoredAccounts")(
   function* () {
@@ -152,10 +152,6 @@ export type VaultSpaceScope = VaultOwner & { readonly spaceId: string };
 type VaultState = typeof wsVaultState.$inferSelect;
 type VaultMode = VaultState["authorityMode"];
 type AuthorityState = Pick<VaultState, "lifecycle" | "authorityMode">;
-
-export function isExceptionMode(state: AuthorityState): boolean {
-  return state.lifecycle === "ready" && state.authorityMode === "exception";
-}
 
 export function verifiedRecoveryAuthority(
   state: AuthorityState & Pick<VaultState, "restoreIncarnation">,

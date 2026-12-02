@@ -20,15 +20,7 @@ import * as VaultAudit from "./VaultAudit.ts";
 import * as VaultAuthority from "./VaultAuthority.ts";
 import * as VaultItems from "./VaultItems.ts";
 import * as VaultState from "./VaultState.ts";
-import {
-  assertVaultFileTarget,
-  decodeVaultRing,
-  isVaultKeyId,
-  maximumRingBytes,
-  readVaultFile,
-  vaultPathsOverlap,
-  VaultKeyFileError,
-} from "./vaultKeyFiles.ts";
+import { assertVaultFileTarget, isVaultKeyId } from "./vaultKeyFiles.ts";
 
 const Identifier = Schema.String.check(Schema.makeFilter(isVaultKeyId));
 const Role = Schema.Literals(["admin", "member"]);
@@ -312,7 +304,7 @@ export const recoverTeam = Effect.fn("wsConnect.vaultRecovery.recoverTeam")(func
   }
   return yield* withQuarantineState(input.target, "share", (state) =>
     Effect.gen(function* () {
-      if (state.lifecycle !== "recovery" && !VaultAuthority.isExceptionMode(state)) {
+      if (state.lifecycle !== "recovery" && !VaultState.isExceptionMode(state)) {
         return yield* new VaultRecoveryError({
           message: "Local Team recovery requires Vault recovery or ready/exception mode.",
         });
@@ -526,29 +518,6 @@ export const reconcile = Effect.fn("wsConnect.vaultRecovery.reconcile")(function
   );
 });
 
-function loadRecoveryRing(liveFile: string | undefined, signerFile: string | undefined) {
-  if (liveFile === undefined) return { status: "absent" } as const;
-  try {
-    if (signerFile && vaultPathsOverlap(liveFile, signerFile)) {
-      throw new VaultKeyFileError("Use separate paths for the Vault keyring and Team Host signer.");
-    }
-    const { bytes, target } = readVaultFile(liveFile, maximumRingBytes);
-    try {
-      return { status: "loaded", ring: decodeVaultRing(bytes), target } as const;
-    } finally {
-      bytes.fill(0);
-    }
-  } catch (error) {
-    return {
-      status: "refused",
-      message:
-        error instanceof VaultKeyFileError
-          ? error.message
-          : "The configured Vault keyring could not be opened safely.",
-    } as const;
-  }
-}
-
 const modeRefusals = {
   not_ready: "Vault mode changes require a ready database.",
   wrong_mode: "The Vault database is already in the requested authority mode.",
@@ -567,7 +536,9 @@ export const changeMode = Effect.fn("wsConnect.vaultRecovery.changeMode")(functi
   },
 ) {
   yield* checkOperator(input.operatorLabel);
-  const loaded = yield* Effect.sync(() => loadRecoveryRing(input.liveFile, input.signerFile));
+  const loaded = yield* Effect.sync(() =>
+    VaultState.loadConfiguredKeyring(input.liveFile, input.signerFile),
+  );
   return yield* withQuarantineState(input.target, "update", (state) =>
     Effect.gen(function* () {
       const ring = yield* VaultState.readVerifiedKeyWitness(
@@ -622,7 +593,9 @@ const exitRefusals = {
 
 const readExitEvidence = Effect.fn("wsConnect.vaultRecovery.readExitEvidence")(function* (
   state: VaultState.LockedState,
-  ring: Extract<ReturnType<typeof loadRecoveryRing>, { status: "loaded" }> | undefined,
+  ring:
+    | Extract<ReturnType<typeof VaultState.loadConfiguredKeyring>, { status: "loaded" }>
+    | undefined,
 ) {
   return {
     state,
@@ -640,7 +613,9 @@ export const exitRecovery = Effect.fn("wsConnect.vaultRecovery.exit")(function* 
   },
 ) {
   yield* checkOperator(input.operatorLabel);
-  const loaded = yield* Effect.sync(() => loadRecoveryRing(input.liveFile, input.signerFile));
+  const loaded = yield* Effect.sync(() =>
+    VaultState.loadConfiguredKeyring(input.liveFile, input.signerFile),
+  );
   const ring = loaded.status === "loaded" ? loaded : undefined;
   const previous = yield* withQuarantineState(input.target, "share", (state) =>
     Effect.gen(function* () {
