@@ -6,6 +6,7 @@ import {
   ChatAttachment,
   ChatAttachmentId,
   ContextPolicyAttachment,
+  ContextPolicyBinding,
   type ContextPolicyCapability,
   type ContextPolicySnapshot,
   type ContextRescueMethod,
@@ -205,6 +206,14 @@ const NormalizedProviderEvent = Schema.Union([
     threadId: ThreadId,
     attachment: ContextPolicyAttachment,
     throughEpoch: Schema.optionalKey(PositiveInt),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("context_policy_binding.updated"),
+    driver: ProviderDriverKind,
+    threadId: ThreadId,
+    binding: ContextPolicyBinding,
+    // Claude may keep the same process after /clear changes the native session.
+    sourceNativeThreadId: Schema.optionalKey(Schema.String),
   }),
   Schema.Struct({
     type: Schema.Literal("provider_turn.updated"),
@@ -1275,6 +1284,7 @@ export interface ProviderAdapterV2SessionRuntime {
     target: Pick<ProviderAdapterV2PiDurableUnit, "threadId" | "runId" | "attemptId">,
   ) => Effect.Effect<ProviderAdapterV2EventSubscription>;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
+  readonly holdsClaudeLaunchWindow?: (nativeThreadId: string) => Effect.Effect<boolean>;
   /** Root-subscription probe; replacement checks opt in to subagents owned by the live process. */
   readonly hasPendingBackgroundWorkForThread?: (
     providerThread: OrchestrationV2ProviderThread,

@@ -47,6 +47,10 @@ function launchSelection(selection: LaunchSelection): LaunchSelection {
   return { apiModelId, pinnedAlias, settings };
 }
 
+export function sameClaudeLaunchSelection(left: LaunchSelection, right: LaunchSelection): boolean {
+  return Equal.equals(launchSelection(left), launchSelection(right));
+}
+
 export function claudeLaunchRequestFingerprint(
   request: ClaudeLaunchRequest,
 ): ClaudeLaunchFingerprint {
@@ -66,9 +70,9 @@ export interface ClaudeLaunchProof {
   readonly applied: NonNullable<ContextPolicyBinding["previousApplied"]> & {
     readonly basis: ContextPolicyBinding["basis"] & { readonly windowTokens: number };
     readonly target: Extract<
-      ContextPolicyBinding["previousApplied"],
-      { target: unknown }
-    >["target"] & { readonly mode: "threshold" };
+      NonNullable<ContextPolicyBinding["previousApplied"]>["target"],
+      { readonly mode: "threshold" }
+    >;
   };
 }
 
@@ -83,7 +87,7 @@ export function isClaudeLaunchProofValid(
     selection !== null &&
     windowTokens === proof.applied.basis.windowTokens &&
     installedWindow === proof.installedWindow &&
-    Equal.equals(launchSelection(proof.selection), launchSelection(selection))
+    sameClaudeLaunchSelection(proof.selection, selection)
   );
 }
 

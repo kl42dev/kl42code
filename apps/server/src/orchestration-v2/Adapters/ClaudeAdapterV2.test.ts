@@ -4077,6 +4077,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const permissionModeChanges: Array<string> = [];
       const renameCalls: Array<string> = [];
       const liveSelectionChanges: Array<unknown> = [];
+      const offeredQueryIndices: number[] = [];
+      const modelWrites: { queryIndex: number; model: string }[] = [];
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
       const continuationReceipts =
@@ -4155,6 +4157,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           open: (input) =>
             Effect.gen(function* () {
               openedOptions = input.options;
+              const queryIndex = openedQueries.length;
               yield* options?.beforeOpen?.(openedQueries.length, input.options) ?? Effect.void;
               openedQueries.push(input.options);
               const processMessages =
@@ -4186,11 +4189,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   offer: (message: SDKUserMessage) =>
                     Effect.sync(() => {
                       offeredMessages.push(message);
+                      offeredQueryIndices.push(queryIndex);
                     }).pipe(
                       Effect.andThen(changes.notify),
                       Effect.andThen(options?.offer?.(message) ?? Effect.void),
                     ),
-                  setModel: () => Effect.void,
+                  setModel: (model: string) =>
+                    Effect.sync(() => {
+                      modelWrites.push({ queryIndex, model });
+                    }),
                   applyFlagSettings: () => Effect.void,
                   setPermissionMode: (mode) =>
                     Effect.sync(() => {
@@ -4222,6 +4229,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 offer: (message) =>
                   Effect.sync(() => {
                     offeredMessages.push(message);
+                    offeredQueryIndices.push(queryIndex);
                   }).pipe(
                     Effect.andThen(changes.notify),
                     Effect.andThen(options?.offer?.(message) ?? Effect.void),
@@ -4229,6 +4237,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 setModel: (model) =>
                   Effect.sync(() => {
                     liveSelectionChanges.push({ model });
+                    modelWrites.push({ queryIndex, model });
                   }).pipe(
                     Effect.andThen(() => options?.setModel?.(model, offerAndWait) ?? Effect.void),
                   ),
@@ -4345,6 +4354,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         processQueues,
         offerAndWait,
         offeredMessages,
+        offeredQueryIndices,
+        modelWrites,
         promptUuid: (index: number) => {
           const uuid = offeredMessages[index]?.uuid;
           if (uuid === undefined) throw new Error(`No prompt offered at index ${index}.`);
@@ -4467,9 +4478,19 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }),
         )
         .pipe(Effect.andThen(Queue.take(harness.terminalReceipts)));
-    const binding = (harness: Harness) =>
-      harness.events.filter((event) => event.type === "provider_thread.updated").at(-1)
-        ?.providerThread.contextPolicyBinding;
+    const binding = (harness: Harness) => {
+      const event = harness.events.findLast(
+        (event) =>
+          event.type === "context_policy_binding.updated" ||
+          event.type === "context_policy_binding.invalidated" ||
+          (event.type === "provider_thread.updated" &&
+            event.providerThread.contextPolicyBinding !== undefined),
+      );
+      if (event?.type === "context_policy_binding.updated") return event.binding;
+      if (event?.type === "provider_thread.updated")
+        return event.providerThread.contextPolicyBinding;
+      return undefined;
+    };
     const launchWindow = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined) =>
       typeof options?.settings === "object"
         ? options.settings.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW
@@ -4514,6 +4535,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         reason: "outOfRange" as const,
       },
       { name: "unknown window", saved: share(8_000), reason: "unknownWindow" as const },
+      {
+        name: "no qualified installation",
+        saved: fixed(100_000),
+        cap: 200_000,
+        unqualified: true,
+        reason: "unsupportedThreshold" as const,
+      },
       {
         name: "small oMLX window",
         saved: share(9_000),
@@ -4565,7 +4593,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 providerFlagSettings: { env: { ANTHROPIC_BASE_URL: row.endpoint ?? endpoint } },
               }
             : {}),
-          contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+          ...(row.unqualified
+            ? {}
+            : { contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }) }),
           ...(row.managed === undefined
             ? {}
             : {
@@ -4594,8 +4624,19 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.equal(launchWindow(options), row.launch?.toString());
         assert.equal(settings?.autoCompactWindow, row.launch);
         const actual = binding(harness);
+        if (row.unqualified) {
+          assert.isUndefined(actual);
+          assert.deepEqual(harness.offeredQueryIndices, [0]);
+          return;
+        }
         assert.deepEqual(actual?.attachment, input.contextPolicyAttachment);
         assert.deepEqual(actual?.basis, input.contextPolicy.basis);
+        assert.deepEqual(
+          actual?.claudeLaunch,
+          row.launch === undefined || row.local
+            ? undefined
+            : { state: "confirmed", thresholdTokens: row.at, modelSelection: selected },
+        );
         assert.deepEqual(
           actual?.result,
           row.reason === "unknownWindow"
@@ -4734,12 +4775,439 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           status === "failed" ? "133000" : "150000",
         );
         const actual = binding(harness)?.result;
+        if (status === "failed") {
+          assert.deepEqual(harness.offeredQueryIndices, [0]);
+          assert.equal(optionsNativeId(harness.getOpenedOptions()), WAKE_NATIVE_SESSION);
+          assert.deepEqual(binding(harness)?.claudeLaunch, {
+            state: "retained",
+            modelSelection: selected,
+            thresholdTokens: null,
+          });
+        }
         assert.equal(actual?.status, status);
         assert.equal(
           actual !== undefined && "reason" in actual ? actual.reason : undefined,
           row.reason,
         );
       }).pipe(Effect.provide(services)),
+    );
+
+    const optionsNativeId = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined) =>
+      options?.resume ?? options?.sessionId;
+
+    it.effect("reuses the ordinary replacement only for the rejected launch request", () =>
+      Effect.gen(function* () {
+        const selected = CLAUDE_TEST_MODEL_SELECTION;
+        const desired = policy(1, fixed(100_000), {
+          modelSelection: selected,
+          windowTokens: 200_000,
+        });
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: Queue.shutdown,
+          freshQueueOnReopen: true,
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 117_000)),
+        });
+        const now = yield* DateTime.now;
+        const send = (ordinal: number, snapshot: ContextPolicySnapshot) =>
+          harness.runtime
+            .startTurn(turn(harness, now, ordinal, snapshot))
+            .pipe(Effect.andThen(result(harness, ordinal)));
+        yield* send(1, desired);
+        assert.deepEqual(harness.offeredQueryIndices, [0]);
+        yield* harness.runtime.startTurn(turn(harness, now, 2, desired));
+        yield* harness.offerAndWait(
+          claudeSdkFrame({ ...wakeTurnInit, model, claude_code_version: version }),
+        );
+        yield* harness.offerAndWait(
+          makeAssistantTextFrame({
+            uuid: "00000000-0000-4000-8000-000000001788",
+            text: "Ordinary replacement.",
+            model,
+          }),
+        );
+        yield* result(harness, 2, {
+          [model]: {
+            inputTokens: 10_000,
+            outputTokens: 1,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: 400_000,
+            maxOutputTokens: 32_000,
+          },
+        });
+        assert.deepEqual(harness.offeredQueryIndices, [0, 1]);
+        assert.isUndefined(launchWindow(harness.openedQueries[1]));
+        assert.isUndefined(binding(harness)?.claudeLaunch);
+        assert.deepEqual(binding(harness)?.result, { status: "failed", reason: "bindingFailed" });
+        yield* send(3, {
+          ...desired,
+          basis: {
+            ...desired.basis,
+            modelSelection: {
+              ...selected,
+              options: [{ id: "effort", value: "high" }],
+            },
+          },
+        });
+        assert.deepEqual(harness.offeredQueryIndices, [0, 1, 1]);
+        assert.deepEqual(binding(harness)?.result, { status: "failed", reason: "bindingFailed" });
+        yield* send(4, policy(2, desired.policy, desired.basis));
+        assert.deepEqual(harness.offeredQueryIndices, [0, 1, 1, 2]);
+        assert.deepEqual(
+          harness.openedQueries.map(optionsNativeId),
+          Array(3).fill(WAKE_NATIVE_SESSION),
+        );
+        assert.equal(launchWindow(harness.openedQueries[2]), "133000");
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("reopens an idle override when the project default is cleared", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: Queue.shutdown,
+          freshQueueOnReopen: true,
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+        });
+        const now = yield* DateTime.now;
+        const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+        yield* harness.runtime.startTurn(turn(harness, now, 1, policy(1, fixed(100_000), basis)));
+        yield* result(harness, 1);
+        const {
+          contextPolicy: _saved,
+          contextPolicyAttachment: _attachment,
+          ...baseline
+        } = turn(harness, now, 2, policy(2, undefined, basis));
+        yield* harness.runtime.startTurn(baseline);
+        yield* result(harness, 2);
+        assert.deepEqual(harness.offeredQueryIndices, [0, 1]);
+        assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+        assert.isUndefined(binding(harness));
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("keeps the accepted effort and window for a live-incompatible held follow-up", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+        });
+        const now = yield* DateTime.now;
+        const selected = CLAUDE_TEST_MODEL_SELECTION;
+        const first = policy(1, fixed(100_000), {
+          modelSelection: selected,
+          windowTokens: 200_000,
+        });
+        yield* harness.runtime.startTurn(turn(harness, now, 1, first));
+        yield* harness.offerAndWait(wakeTaskStarted);
+        yield* result(harness, 1);
+        const incompatible = policy(1, first.policy, {
+          modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
+          windowTokens: 200_000,
+        });
+        yield* harness.runtime.startTurn(turn(harness, now, 2, incompatible));
+        yield* result(harness, 2);
+        assert.deepEqual(harness.offeredQueryIndices, [0, 0]);
+        assert.deepEqual(harness.modelWrites, []);
+        assert.equal(harness.offeredMessages[1]?.message.content, "Ultrathink:\nContinue working.");
+        assert.deepEqual(binding(harness)?.claudeLaunch, {
+          state: "retained",
+          modelSelection: selected,
+          thresholdTokens: 100_000,
+        });
+        yield* harness.offerAndWait(wakeNotification);
+        yield* harness.offerAndWait(wakeAssistant);
+        const request = yield* Queue.take(harness.continuationReceipts);
+        assert.deepEqual(request.modelSelection, selected);
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each(["timeout", "restore"] as const)(
+      "offers on a held query before its read-back (%s)",
+      (outcome) =>
+        Effect.gen(function* () {
+          const entered = yield* Deferred.make<void>();
+          const readbackEnded = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const reading = enabled(model, 133_000, 100_000);
+          let checks = 0;
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () =>
+              Effect.suspend(() => {
+                checks += 1;
+                if (checks === 1) {
+                  return Effect.succeed(
+                    outcome === "timeout" ? reading : { ...reading, autoCompactThreshold: 117_000 },
+                  );
+                }
+                return Deferred.succeed(entered, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.as(reading),
+                  Effect.ensuring(Deferred.succeed(readbackEnded, undefined)),
+                );
+              }),
+          });
+          const now = yield* DateTime.now;
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          yield* harness.runtime.startTurn(turn(harness, now, 1, desired));
+          yield* harness.offerAndWait(wakeTaskStarted);
+          yield* result(harness, 1);
+          if (outcome === "restore") {
+            const {
+              contextPolicy: _saved,
+              contextPolicyAttachment: _attachment,
+              ...baseline
+            } = turn(harness, now, 2, policy(2, undefined, desired.basis));
+            yield* harness.runtime.startTurn(baseline);
+            yield* result(harness, 2);
+            assert.equal(checks, 1);
+            assert.equal(binding(harness)?.claudeLaunch?.thresholdTokens, null);
+            assert.deepEqual(binding(harness)?.result, {
+              status: "failed",
+              reason: "bindingFailed",
+            });
+          }
+          const pending = yield* harness.runtime
+            .startTurn(turn(harness, now, 3, desired))
+            .pipe(Effect.forkScoped);
+          yield* Deferred.await(entered);
+          assert.deepEqual(harness.offeredQueryIndices, outcome === "restore" ? [0, 0, 0] : [0, 0]);
+          yield* Fiber.join(pending);
+          if (outcome === "timeout") yield* TestClock.adjust("5 seconds");
+          else yield* Deferred.succeed(release, undefined);
+          yield* Deferred.await(readbackEnded);
+          yield* harness.until(() => binding(harness)?.claudeLaunch?.state === "confirmed");
+          yield* result(harness, 3);
+          assert.equal(binding(harness)?.claudeLaunch?.thresholdTokens, 100_000);
+          assert.lengthOf(harness.openedQueries, 1);
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each(["root model", "CLI version"] as const)(
+      "revokes retained proof on a contradicting %s even on a failed turn after reset",
+      (observation) =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          const now = yield* DateTime.now;
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          yield* harness.runtime.startTurn(turn(harness, now, 1, policy(1, fixed(100_000), basis)));
+          yield* harness.offerAndWait(wakeTaskStarted);
+          yield* result(harness, 1);
+          yield* harness.runtime.startTurn(
+            turn(harness, now, 2, policy(2, { mode: "providerDefaults" }, basis)),
+          );
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model,
+              claude_code_version: observation === "CLI version" ? "2.1.322" : version,
+            }),
+          );
+          yield* harness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001788",
+              text: "Running.",
+              model: observation === "root model" ? "claude-haiku-4-5" : model,
+            }),
+          );
+          yield* harness.offerAndWait(
+            makeResultFrame({
+              uuid: "00000000-0000-4000-8000-000000001789",
+              result: "Failed.",
+              subtype: "error_during_execution",
+              isError: true,
+              errors: ["Fixture execution error."],
+            }),
+          );
+          yield* harness.until(() => binding(harness)?.claudeLaunch?.thresholdTokens === null);
+          assert.deepEqual(binding(harness)?.claudeLaunch, {
+            state: "retained",
+            modelSelection: basis.modelSelection,
+            thresholdTokens: null,
+          });
+          assert.isUndefined(binding(harness)?.previousApplied);
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "rekeys effort and reports an unlisted steer selection only after the SDK accepts it",
+      () =>
+        Effect.gen(function* () {
+          const modelWrite = yield* Deferred.make<void>();
+          const accept = yield* Deferred.make<void>();
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+            setModel: () =>
+              Deferred.succeed(modelWrite, undefined).pipe(Effect.andThen(Deferred.await(accept))),
+          });
+          const now = yield* DateTime.now;
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          const first = turn(harness, now, 1, policy(1, fixed(100_000), basis));
+          yield* harness.runtime.startTurn(first);
+          const selected = {
+            ...first.modelSelection,
+            options: [{ id: "effort", value: "medium" }],
+          };
+          yield* harness.runtime.applyModelSelection!({
+            providerThread: harness.providerThread,
+            modelSelection: selected,
+          });
+          yield* harness.until(
+            () => binding(harness)?.claudeLaunch?.modelSelection?.options?.[0]?.value === "medium",
+          );
+          assert.equal(binding(harness)?.claudeLaunch?.thresholdTokens, 100_000);
+          assert.deepEqual(binding(harness)?.basis.modelSelection, selected);
+          const allocator = yield* IdAllocator.IdAllocatorV2;
+          const nextModel = {
+            ...selected,
+            model: "fixture-unlisted",
+            options: [{ id: "effort", value: "high" }],
+          };
+          const steer = yield* harness.runtime
+            .steerTurn({
+              threadId: first.threadId,
+              runId: first.runId,
+              providerThread: first.providerThread,
+              providerTurnId: allocator.derive.providerTurn({
+                driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+                nativeTurnId: `turn:${first.attemptId}`,
+              }),
+              modelSelection: nextModel,
+              message: {
+                ...first.message,
+                messageId: MessageId.make("unlisted-steer"),
+                text: "Steer.",
+              },
+            })
+            .pipe(Effect.forkScoped);
+          yield* Deferred.await(modelWrite);
+          yield* harness.until(() => binding(harness)?.claudeLaunch?.modelSelection === null);
+          assert.deepEqual(harness.offeredQueryIndices, [0]);
+          yield* Deferred.succeed(accept, undefined);
+          yield* Fiber.join(steer);
+          yield* harness.until(
+            () => binding(harness)?.claudeLaunch?.modelSelection?.model === nextModel.model,
+          );
+          assert.deepEqual(harness.offeredQueryIndices, [0, 0]);
+          assert.deepEqual(harness.modelWrites, [{ queryIndex: 0, model: nextModel.model }]);
+          assert.deepEqual(binding(harness)?.claudeLaunch, {
+            state: "retained",
+            modelSelection: nextModel,
+            thresholdTokens: null,
+          });
+          assert.isUndefined(binding(harness)?.previousApplied);
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("rebinds the installed window to the native session reported by /clear", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          freshQueueOnReopen: true,
+          close: Queue.shutdown,
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+        });
+        const now = yield* DateTime.now;
+        const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+        yield* harness.runtime.startTurn(turn(harness, now, 1, policy(1, fixed(100_000), basis)));
+        yield* result(harness, 1);
+        const first = binding(harness);
+        const clear = turn(harness, now, 2, policy(1, fixed(100_000), basis));
+        yield* harness.runtime.startTurn({
+          ...clear,
+          message: { ...clear.message, text: "/clear" },
+        });
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...wakeTurnInit,
+            session_id: "cleared-launch-session",
+            claude_code_version: version,
+          }),
+        );
+        yield* harness.until(
+          () => binding(harness)?.attachment.nativeThreadId === "cleared-launch-session",
+        );
+        assert.deepEqual(binding(harness)?.claudeLaunch, first?.claudeLaunch);
+        assert.deepEqual(harness.offeredQueryIndices, [0, 0]);
+        assert.isTrue(yield* harness.runtime.holdsClaudeLaunchWindow!("cleared-launch-session"));
+        assert.isFalse(yield* harness.runtime.holdsClaudeLaunchWindow!("unrelated-native-id"));
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "keeps disclosure until actual Stop and drops a read-back from the closing query",
+      () =>
+        Effect.gen(function* () {
+          const readbackEntered = yield* Deferred.make<void>();
+          const releaseReadback = yield* Deferred.make<void>();
+          const closeEntered = yield* Deferred.make<void>();
+          const releaseClose = yield* Deferred.make<void>();
+          const readback = enabled(model, 133_000, 100_000);
+          let reads = 0;
+          const harness = yield* makeWakeHarnessWithOptions({
+            close: (queue) =>
+              Deferred.succeed(closeEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseClose)),
+                Effect.andThen(Queue.shutdown(queue)),
+              ),
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () =>
+              Effect.suspend(() => {
+                reads += 1;
+                return reads === 1
+                  ? Effect.succeed(readback)
+                  : Deferred.succeed(readbackEntered, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseReadback)),
+                      Effect.as({ ...readback, autoCompactThreshold: 117_000 }),
+                    );
+              }),
+          });
+          const now = yield* DateTime.now;
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          yield* harness.runtime.startTurn(turn(harness, now, 1, desired));
+          yield* harness.offerAndWait(wakeTaskStarted);
+          yield* result(harness, 1);
+          const second = turn(harness, now, 2, desired);
+          yield* harness.runtime.startTurn(second);
+          yield* Deferred.await(readbackEntered);
+          const allocator = yield* IdAllocator.IdAllocatorV2;
+          const stop = yield* harness.runtime
+            .interruptTurn({
+              providerThread: second.providerThread,
+              providerTurnId: allocator.derive.providerTurn({
+                driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+                nativeTurnId: `turn:${second.attemptId}`,
+              }),
+              requestRuntimeRestart: true,
+            })
+            .pipe(Effect.forkScoped);
+          yield* Deferred.await(closeEntered);
+          assert.equal(binding(harness)?.claudeLaunch?.thresholdTokens, 100_000);
+          yield* Deferred.succeed(releaseReadback, undefined);
+          yield* Deferred.succeed(releaseClose, undefined);
+          yield* Fiber.join(stop);
+          yield* harness.until(() => binding(harness) === undefined);
+          assert.deepEqual(harness.offeredQueryIndices, [0, 0]);
+          assert.lengthOf(
+            harness.events.filter((event) => event.type === "context_policy_binding.invalidated"),
+            1,
+          );
+          assert.isFalse(harness.events.some((event) => event.type === "runtime_request.updated"));
+        }).pipe(Effect.provide(services)),
     );
 
     it.effect("defers a policy-only reopen while background work owns the query", () =>
@@ -4797,6 +5265,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.deepEqual(binding(harness)?.previousApplied?.target, {
           mode: "threshold",
           atTokens: 90_000,
+        });
+        assert.deepEqual(binding(harness)?.claudeLaunch, {
+          state: "retained",
+          modelSelection: basis.modelSelection,
+          thresholdTokens: 90_000,
         });
 
         yield* harness.runtime.startTurn(turn(harness, now, 4, desired));
@@ -5560,7 +6033,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     );
 
     it.effect(
-      "clears a replaced query's contextPolicyBinding when the replacement open fails before attachTurn",
+      "clears a closing query's binding on actual exit when the replacement open fails before attachTurn",
       () =>
         Effect.gen(function* () {
           let opens = 0;
@@ -5617,18 +6090,17 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             .pipe(Effect.result);
           assert.equal(compactFailure._tag, "Failure");
           assert.lengthOf(harness.openedQueries, 1);
-          // Even before Q1's stream finishes exiting, closing Q1 for replacement must emit an explicit
-          // binding invalidation (not relying on the turn's attachment-budget finalizer snapshot).
-          const postCompactEvents = harness.events.slice(eventCountBeforeCompact);
-          const invalidation = postCompactEvents.find(
-            (event) => event.type === "context_policy_binding.invalidated",
-          );
-          assert.isDefined(invalidation);
-          if (invalidation?.type === "context_policy_binding.invalidated") {
-            assert.deepEqual(invalidation.attachment, applied!.attachment);
-            assert.equal(invalidation.throughEpoch, applied!.epoch);
-          }
+          const invalidation = () =>
+            harness.events
+              .slice(eventCountBeforeCompact)
+              .find((event) => event.type === "context_policy_binding.invalidated");
+          assert.isUndefined(invalidation());
           yield* Queue.shutdown(harness.processQueues[0]!);
+          yield* harness.until(() => invalidation() !== undefined);
+          const event = invalidation();
+          assert(event?.type === "context_policy_binding.invalidated");
+          assert.deepEqual(event.attachment, applied!.attachment);
+          assert.equal(event.throughEpoch, applied!.epoch);
         }).pipe(Effect.provide(services)),
     );
 
@@ -5755,8 +6227,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           // 100_000 + 40_000 reserve => launchWindow 140_000, displayed threshold 100_000 (not 140_000 - 33_000).
           yield* harness.runtime.startTurn(turn(harness, now, 1, customPolicy(1, fixed(100_000))));
           assert.equal(launchWindow(harness.getOpenedOptions()), "140000");
-          const attachUpdate = yield* Queue.take(harness.providerThreadReceipts);
-          assert.deepEqual(attachUpdate.providerThread.contextPolicyBinding?.result, {
+          yield* harness.until(() => binding(harness)?.claudeLaunch !== undefined);
+          assert.deepEqual(binding(harness)?.result, {
             status: "applied",
             target: { mode: "threshold", atTokens: 100_000 },
           });
@@ -5781,8 +6253,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 ? [event.providerTurn.tokenUsage.autoCompactThreshold]
                 : [],
             );
-          yield* harness.until(() => usageThresholds().length > 0);
-          assert.equal(usageThresholds().at(-1), 100_000);
+          assert.equal(binding(harness)?.claudeLaunch?.thresholdTokens, 100_000);
 
           // Observing a 140_000 window makes 100_000 + 40_000 == 140_000, which must park outOfRange.
           yield* result(harness, 1, {
@@ -5798,6 +6269,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             },
           });
           assert.deepEqual(binding(harness)?.result, { status: "parked", reason: "outOfRange" });
+          assert.deepEqual(usageThresholds(), []);
 
           // 160_000 at 200_000 window hits 160_000 + 40_000 == 200_000 and must also park outOfRange.
           const second = yield* makeWakeHarnessWithOptions({
@@ -5882,7 +6354,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 ? event.providerTurn.tokenUsage?.autoCompactThreshold
                 : undefined,
             );
-          assert.equal(turnThresholds.at(-1), 90_000);
+          assert.deepEqual(turnThresholds, []);
+          assert.equal(binding(harness)?.claudeLaunch?.thresholdTokens, 90_000);
         }).pipe(Effect.provide(services)),
     );
 
