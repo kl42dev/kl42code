@@ -30,6 +30,8 @@ import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
 } from "../cloud/serviceProtocol.ts";
+import { acquireLayoutLock, secretStoreLockPath } from "../auth/SecretStoreLock.ts";
+import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import { deriveServerPaths } from "../config.ts";
 import { resolveServerConfig } from "./config.ts";
 
@@ -168,7 +170,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         );
         assert(Result.isSuccess(configResult));
         expect(configResult.success.cwd).toBe(cwd);
-        expect(yield* fs.exists(cwd)).toBe(true);
+        expect(yield* fs.exists(cwd)).toBe(false);
       }
     }),
   );
@@ -1048,5 +1050,254 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         privateNetworkOnly: undefined,
       });
     }),
+  );
+
+  it.effect(
+    "fresh preload creates no state, cwd, logs, attachments, or explicit trace parent",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-config-fresh-");
+        const freshCwd = path.join(fixture.fixtureRoot, "fresh-cwd");
+        const explicitTraceFile = path.join(
+          fixture.fixtureRoot,
+          "explicit-trace-dir",
+          "trace.ndjson",
+        );
+
+        const resolved = yield* resolveServerConfig(
+          { ...minimalWebFlags(fixture.baseDir), cwd: Option.some(freshCwd) },
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({
+                  env: { T3CODE_TRACE_FILE: explicitTraceFile },
+                }),
+              ),
+              NetService.layer,
+              fixture.hostLayer,
+            ),
+          ),
+        );
+
+        expect(resolved.stateDir).toBe(fixture.stateDir);
+        expect(resolved.serverTracePath).toBe(explicitTraceFile);
+        expect(resolved.otlpTracesUrl).toBeUndefined();
+        expect(yield* fs.exists(fixture.baseDir)).toBe(false);
+        expect(yield* fs.exists(fixture.stateDir)).toBe(false);
+        expect(yield* fs.exists(freshCwd)).toBe(false);
+        expect(yield* fs.exists(resolved.logsDir)).toBe(false);
+        expect(yield* fs.exists(resolved.attachmentsDir)).toBe(false);
+        expect(yield* fs.exists(path.dirname(explicitTraceFile))).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "existing settings preload takes a short shared layout lease and releases it before later ownership",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-config-existing-", {
+          createStateDir: true,
+        });
+        const derivedPaths = yield* deriveExplicitServerPaths(fixture.baseDir, undefined);
+        const pendingAttachment = path.join(derivedPaths.attachmentsDir, "pending-test.tmp");
+        yield* fs.makeDirectory(derivedPaths.attachmentsDir, { recursive: true });
+        yield* fs.writeFileString(pendingAttachment, "keep-untouched");
+        yield* fs.writeFileString(
+          derivedPaths.settingsPath,
+          `${JSON.stringify({
+            observability: { otlpTracesUrl: "http://settings-preload:4318/v1/traces" },
+          })}\n`,
+        );
+
+        const resolved = yield* resolveServerConfig(
+          minimalDesktopFlags(fixture.baseDir),
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              NetService.layer,
+              fixture.hostLayer,
+            ),
+          ),
+        );
+
+        expect(resolved.otlpTracesUrl).toBe("http://settings-preload:4318/v1/traces");
+        expect(yield* fs.exists(derivedPaths.logsDir)).toBe(false);
+        expect(yield* fs.exists(pendingAttachment)).toBe(true);
+        // Shared layout lease from preload is already released, so exclusive acquisition succeeds.
+        const exclusive = acquireLayoutLock(fixture.stateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: false,
+        });
+        exclusive.release();
+      }),
+  );
+
+  it.effect(
+    "refuses restore journal, layout recovery, incoherent layout, and busy exclusive lock during preload without creating dirs",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cases = [
+          {
+            name: "restore-journal",
+            expectedReason: "restore_journal",
+            setup: (stateDir: string) =>
+              fs.writeFileString(
+                path.join(stateDir, "environment-restore-journal.json"),
+                '{"version":1}\n',
+              ),
+          },
+          {
+            name: "layout-migrate-dir",
+            expectedReason: "layout_recovery",
+            setup: (stateDir: string) =>
+              fs.makeDirectory(path.join(stateDir, ".secret-migrate"), { recursive: true }),
+          },
+          {
+            name: "layout-next-file",
+            expectedReason: "layout_recovery",
+            setup: (stateDir: string) =>
+              fs.writeFileString(path.join(stateDir, "secret-store-layout.json.next"), "{}\n"),
+          },
+          {
+            name: "incoherent-layout",
+            expectedReason: "unsafe_layout",
+            setup: (stateDir: string) =>
+              fs.writeFileString(path.join(stateDir, "secret-store-layout.json"), "not-json\n"),
+          },
+        ] as const;
+
+        for (const testCase of cases) {
+          const fixture = yield* acquireIsolatedHomeFixture(`t3-config-fence-${testCase.name}-`, {
+            createStateDir: true,
+          });
+          yield* testCase.setup(fixture.stateDir);
+          const derivedPaths = yield* deriveExplicitServerPaths(fixture.baseDir, undefined);
+          const freshCwd = path.join(fixture.fixtureRoot, "cwd");
+          const error = yield* resolveServerConfig(
+            { ...minimalDesktopFlags(fixture.baseDir), cwd: Option.some(freshCwd) },
+            Option.none(),
+          ).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+                NetService.layer,
+                fixture.hostLayer,
+              ),
+            ),
+            Effect.flip,
+          );
+
+          expect(error._tag).toBe("SecretStoreAdmissionError");
+          if (error._tag === "SecretStoreAdmissionError") {
+            expect(error.reason).toBe(testCase.expectedReason);
+          }
+          expect(yield* fs.exists(freshCwd)).toBe(false);
+          expect(yield* fs.exists(derivedPaths.logsDir)).toBe(false);
+          expect(yield* fs.exists(derivedPaths.attachmentsDir)).toBe(false);
+        }
+
+        // Busy exclusive lock also refuses preload immediately.
+        const busyFixture = yield* acquireIsolatedHomeFixture("t3-config-busy-", {
+          createStateDir: true,
+        });
+        const exclusive = acquireLayoutLock(busyFixture.stateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        try {
+          const error = yield* resolveServerConfig(
+            minimalDesktopFlags(busyFixture.baseDir),
+            Option.none(),
+          ).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+                NetService.layer,
+                busyFixture.hostLayer,
+              ),
+            ),
+            Effect.flip,
+          );
+          expect(error._tag).toBe("SecretStoreAdmissionError");
+          if (error._tag === "SecretStoreAdmissionError") {
+            expect(error.reason).toBe("busy");
+          }
+        } finally {
+          exclusive.release();
+        }
+      }),
+  );
+
+  it.effect(
+    "read-only default-home preload skips settings without creating a missing lock while still refusing fences",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-config-ro-nolock-", {
+          createStateDir: true,
+        });
+        const derivedPaths = yield* deriveExplicitServerPaths(fixture.baseDir, undefined);
+        yield* fs.writeFileString(
+          derivedPaths.settingsPath,
+          `${JSON.stringify({
+            observability: { otlpTracesUrl: "http://should-not-read:4318/v1/traces" },
+          })}\n`,
+        );
+
+        const resolved = yield* resolveServerConfig(
+          minimalDesktopFlags(fixture.baseDir),
+          Option.none(),
+          { createLockIfMissing: false, skipSettingsOnMissingLock: true },
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              NetService.layer,
+              fixture.hostLayer,
+            ),
+          ),
+        );
+
+        expect(resolved.otlpTracesUrl).toBeUndefined();
+        expect(yield* fs.exists(secretStoreLockPath(fixture.stateDir))).toBe(false);
+
+        // With a fence present and no lock, even the read-only skip mode refuses.
+        yield* fs.writeFileString(
+          path.join(fixture.stateDir, "environment-restore-journal.json"),
+          '{"version":1}\n',
+        );
+        const fencedError = yield* resolveServerConfig(
+          minimalDesktopFlags(fixture.baseDir),
+          Option.none(),
+          { createLockIfMissing: false, skipSettingsOnMissingLock: true },
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              NetService.layer,
+              fixture.hostLayer,
+            ),
+          ),
+          Effect.flip,
+        );
+        expect(fencedError._tag).toBe("SecretStoreAdmissionError");
+        if (fencedError._tag === "SecretStoreAdmissionError") {
+          expect(fencedError.reason).toBe("restore_journal");
+        }
+        expect(yield* fs.exists(secretStoreLockPath(fixture.stateDir))).toBe(false);
+      }),
   );
 });

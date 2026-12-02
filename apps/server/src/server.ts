@@ -29,7 +29,9 @@ import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
@@ -178,6 +180,7 @@ import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as AuthHttp from "./auth/http.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
+import * as SecretStoreAdmission from "./auth/SecretStoreAdmission.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
 import * as ModelGatewayExchange from "./gateway/ModelGatewayExchange.ts";
@@ -1037,11 +1040,51 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(ServerHttp.layerHttpCompression),
 );
 
+const layerDefaultProcessRunner = Layer.unwrap(
+  Effect.serviceOption(ProcessRunner.ProcessRunner).pipe(
+    Effect.map(
+      Option.match({
+        onNone: () => ProcessRunner.layer,
+        onSome: (runner) => Layer.succeed(ProcessRunner.ProcessRunner, runner),
+      }),
+    ),
+  ),
+);
+
 const layerMakeServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    // Before anything opens the database: one server per T3 home.
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    // Fresh startup creates only the checked minimal state directory before claiming ownership.
+    yield* ServerConfig.ensureMinimalStateDirectory(config.stateDir).pipe(
+      Effect.mapError(
+        (cause) =>
+          new SecretStoreAdmission.ServerSecretStoreMaintenanceError({
+            reason: "unsafe_layout",
+            baseDir: config.baseDir,
+            stateDir: config.stateDir,
+            cause,
+          }),
+      ),
+    );
+    // Before anything opens the database or layout lock: one server per T3 home.
     const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
+    // Shared secret-store layout admission under owner before any service opens DB or records.
+    const layoutLease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+      baseDir: config.baseDir,
+      stateDir: config.stateDir,
+      mode: "shared",
+      busyTimeoutMs: 0,
+      createIfMissing: true,
+    }).pipe(Effect.mapError(SecretStoreAdmission.toServerMaintenanceError));
+    // Only after owner + shared layout admission: prepare server directories, cwd, and trace parent.
+    yield* ServerConfig.ensureServerDirectories(config);
+    yield* fs.makeDirectory(config.cwd, { recursive: true });
+    yield* fs.makeDirectory(path.dirname(config.serverTracePath), { recursive: true });
+    const reclaimReadiness = yield* Effect.serviceOption(
+      ServerRuntimeStartup.ServerReclaimReadiness,
+    );
     const activation = yield* Deferred.make<void>();
     const awaitActivation = Deferred.await(activation);
     const layerActivation = Layer.succeed(ServerActivation.ServerActivation, awaitActivation);
@@ -1453,6 +1496,7 @@ const layerMakeServer = Layer.unwrap(
 
     const layerRuntimeServices = ServerRuntimeStartup.layerWithOptions({
       activate: Deferred.succeed(activation, undefined).pipe(Effect.asVoid),
+      onReady: Option.isSome(reclaimReadiness) ? reclaimReadiness.value.markReady : Effect.void,
       abort: (error) => Deferred.die(activation, error).pipe(Effect.asVoid),
       awaitAuxiliaryParked: Effect.all(
         [
@@ -1510,9 +1554,10 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(AgentScopeLive.layer),
       Layer.provideMerge(layerPlatformServices),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
+      Layer.provide(Layer.succeed(SecretStoreAdmission.SecretStoreLayoutLease, layoutLease)),
     );
   }),
-).pipe(Layer.provide(ProcessRunner.layer));
+).pipe(Layer.provide(layerDefaultProcessRunner));
 
 export const runServer = Layer.launch(
   // For the layers above whose spawner requirement is not met by one of them.

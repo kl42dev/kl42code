@@ -81,6 +81,16 @@ export class ServerSecretStoreMaintenanceError extends Schema.TaggedError<Server
   }
 }
 
+export const toServerMaintenanceError = (
+  error: SecretStoreAdmissionError,
+): ServerSecretStoreMaintenanceError =>
+  new ServerSecretStoreMaintenanceError({
+    reason: error.reason,
+    baseDir: error.baseDir,
+    stateDir: error.stateDir,
+    ...(error.cause === undefined ? {} : { cause: error.cause }),
+  });
+
 export interface SecretStoreLayoutLeaseWitness {
   readonly baseDir: string;
   readonly stateDir: string;
@@ -126,6 +136,9 @@ const checkLegacyClassification = (baseDir: string, canonicalStateDir: string) =
       }),
     );
   });
+
+export const checkLegacyLayoutReadOnly = (baseDir: string, stateDir: string) =>
+  checkLegacyClassification(baseDir, stateDir);
 
 export const acquireLayoutAdmission = Effect.fn("SecretStoreAdmission.acquireLayoutAdmission")(
   function* (input: {

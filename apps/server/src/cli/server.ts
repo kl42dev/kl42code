@@ -1,20 +1,137 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { Command, GlobalFlag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import { awaitServiceLauncherStop } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { awaitLauncherLoss } from "../launcherWatch.ts";
 import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as ServerOwnership from "../serverOwnership.ts";
+import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as AutomaticPort from "./automaticPort.ts";
 import { type CliServerFlags, resolveServerConfig, sharedServerCommandFlags } from "./config.ts";
 
 const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
+
+type StopReason = "none" | "launcher-stop" | "launcher-loss";
+
+const provideDefaultProcessRunner = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.serviceOption(ProcessRunner.ProcessRunner).pipe(
+    Effect.flatMap((existing) =>
+      Option.isSome(existing)
+        ? effect.pipe(Effect.provideService(ProcessRunner.ProcessRunner, existing.value))
+        : effect.pipe(Effect.provide(ProcessRunner.layer)),
+    ),
+  );
+
+const runAdmittedPostShutdownReclaim = Effect.fn("server.runAdmittedPostShutdownReclaim")(
+  function* (config: ServerConfig.ServerConfig["Service"]) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const files = DatabaseMaintenance.reclaimFiles(path, config.dbPath);
+    if (!(yield* fs.exists(files.request))) {
+      return;
+    }
+
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* ServerOwnership.acquireMaintenanceOwnership(config.serverRuntimeStatePath);
+        yield* SecretStoreAdmission.acquireLayoutAdmission({
+          baseDir: config.baseDir,
+          stateDir: config.stateDir,
+          mode: "exclusive",
+          busyTimeoutMs: 250,
+          createIfMissing: false,
+        });
+        if (!(yield* fs.exists(files.request))) {
+          return;
+        }
+        yield* DatabaseMaintenance.runRequestedReclaim(config.dbPath).pipe(
+          Effect.provide(DatabaseMaintenance.layer),
+        );
+      }),
+    ).pipe(
+      provideDefaultProcessRunner,
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Skipping post-shutdown database space reclamation", { cause }),
+      ),
+    );
+  },
+);
+
+export const runServerLifecycle = Effect.fn("server.runServerLifecycle")(function* <E, R>(
+  config: ServerConfig.ServerConfig["Service"],
+  deps: {
+    readonly runServer: Effect.Effect<void, E, R>;
+    readonly awaitServiceLauncherStop?: Effect.Effect<void>;
+    readonly awaitLauncherLoss?: Effect.Effect<void>;
+  },
+) {
+  const readyRef = yield* Ref.make(false);
+  const stopReasonRef = yield* Ref.make<StopReason>("none");
+  const readiness = ServerRuntimeStartup.ServerReclaimReadiness.of({
+    markReady: Ref.set(readyRef, true),
+  });
+  const awaitStop = deps.awaitServiceLauncherStop ?? awaitServiceLauncherStop();
+  const awaitLoss = deps.awaitLauncherLoss ?? awaitLauncherLoss();
+
+  const serverWithStop = Effect.raceFirst(
+    deps.runServer.pipe(
+      Effect.provideService(ServerConfig.ServerConfig, config),
+      Effect.provideService(ServerRuntimeStartup.ServerReclaimReadiness, readiness),
+      Effect.mapError((error) =>
+        typeof error === "object" &&
+        error !== null &&
+        "_tag" in error &&
+        error._tag === "SecretStoreAdmissionError"
+          ? SecretStoreAdmission.toServerMaintenanceError(
+              error as unknown as SecretStoreAdmission.SecretStoreAdmissionError,
+            )
+          : error,
+      ),
+    ),
+    awaitStop.pipe(
+      Effect.andThen(Ref.set(stopReasonRef, "launcher-stop")),
+      Effect.andThen(Effect.interrupt),
+    ),
+  );
+
+  const serverProgram =
+    config.mode !== "desktop" || config.desktopBootstrapToken === undefined
+      ? serverWithStop
+      : Effect.raceFirst(
+          serverWithStop,
+          awaitLoss.pipe(
+            Effect.andThen(Ref.set(stopReasonRef, "launcher-loss")),
+            // End like SIGTERM does (interrupt-only exit, so the runtime forces process exit).
+            Effect.andThen(Effect.interrupt),
+          ),
+        );
+
+  return yield* serverProgram.pipe(
+    Effect.onExit((exit) =>
+      Effect.gen(function* () {
+        const ready = yield* Ref.get(readyRef);
+        const stopReason = yield* Ref.get(stopReasonRef);
+        const cleanShutdown = Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause);
+        if (!ready || !cleanShutdown || stopReason === "launcher-loss") {
+          return;
+        }
+        yield* runAdmittedPostShutdownReclaim(config);
+      }),
+    ),
+  );
+});
 
 const runServerCommand = Effect.fn("server.runServerCommand")(function* (
   flags: CliServerFlags,
@@ -24,30 +141,20 @@ const runServerCommand = Effect.fn("server.runServerCommand")(function* (
     readonly rejectRunningServer?: boolean;
   },
 ) {
-  // Before config resolution, which claims a port and creates directories.
+  // Before config resolution, which claims a port and reads persisted settings.
   const { runServer } = yield* Effect.promise(() => import("../server.ts"));
   const logLevel = yield* GlobalFlag.LogLevel;
-  const selectAutomaticPort = yield* AutomaticPort.make.pipe(Effect.provide(ProcessRunner.layer));
-  const config = yield* resolveServerConfig(flags, logLevel, { ...options, selectAutomaticPort });
-  const run = Effect.raceFirst(
-    runServer.pipe(Effect.provideService(ServerConfig.ServerConfig, config)),
-    awaitServiceLauncherStop().pipe(Effect.andThen(Effect.interrupt)),
-  ).pipe(
-    // Settings' Reclaim stops the server; repair once the database is closed, before the restart.
-    Effect.ensuring(
-      DatabaseMaintenance.runRequestedReclaim(config.dbPath).pipe(
-        Effect.provide(DatabaseMaintenance.layer),
-      ),
-    ),
+  const selectAutomaticPort = yield* provideDefaultProcessRunner(AutomaticPort.make);
+  const config = yield* resolveServerConfig(flags, logLevel, {
+    ...options,
+    selectAutomaticPort,
+  }).pipe(
+    Effect.catchTags({
+      SecretStoreAdmissionError: (error) =>
+        Effect.fail(SecretStoreAdmission.toServerMaintenanceError(error)),
+    }),
   );
-  if (config.mode !== "desktop" || config.desktopBootstrapToken === undefined) return yield* run;
-  return yield* Effect.raceFirst(
-    run,
-    awaitLauncherLoss().pipe(
-      // End like SIGTERM does (interrupt-only exit, so the runtime forces process exit).
-      Effect.andThen(Effect.interrupt),
-    ),
-  );
+  return yield* runServerLifecycle(config, { runServer });
 });
 
 export const runDefaultServerCommand = Effect.fn("server.runDefaultServerCommand")(function* (

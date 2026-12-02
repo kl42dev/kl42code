@@ -22,6 +22,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { Argument, Flag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import { readBootstrapEnvelope } from "../bootstrap.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
@@ -253,15 +254,74 @@ const resolveOptionPrecedence = <Value>(
   ...values: ReadonlyArray<Option.Option<Value>>
 ): Option.Option<Value> => Option.firstSomeOf(values);
 
+const EMPTY_OBSERVABILITY_SETTINGS = {
+  otlpTracesUrl: undefined,
+  otlpMetricsUrl: undefined,
+  otlpLogsUrl: undefined,
+} as const;
+
 const loadPersistedObservabilitySettings = Effect.fn(function* (settingsPath: string) {
   const fs = yield* FileSystem.FileSystem;
   const exists = yield* fs.exists(settingsPath).pipe(Effect.orElseSucceed(() => false));
   if (!exists) {
-    return { otlpTracesUrl: undefined, otlpMetricsUrl: undefined, otlpLogsUrl: undefined };
+    return EMPTY_OBSERVABILITY_SETTINGS;
   }
 
   const raw = yield* fs.readFileString(settingsPath).pipe(Effect.orElseSucceed(() => ""));
   return parsePersistedServerObservabilitySettings(raw);
+});
+
+const preloadPersistedObservabilitySettings = Effect.fn(
+  "config.preloadPersistedObservabilitySettings",
+)(function* (input: {
+  readonly baseDir: string;
+  readonly stateDir: string;
+  readonly settingsPath: string;
+  readonly createLockIfMissing?: boolean;
+  readonly skipSettingsOnMissingLock?: boolean;
+}) {
+  const stateStatus = SecretStoreAdmission.probeStateDirectoryStatus(input.stateDir);
+  if (stateStatus === "absent") {
+    return EMPTY_OBSERVABILITY_SETTINGS;
+  }
+  if (stateStatus === "not_directory") {
+    return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
+      reason: "unsafe_layout",
+      baseDir: input.baseDir,
+      stateDir: input.stateDir,
+    });
+  }
+  if (stateStatus === "error") {
+    return yield* new SecretStoreAdmission.SecretStoreAdmissionError({
+      reason: "lock_io",
+      baseDir: input.baseDir,
+      stateDir: input.stateDir,
+    });
+  }
+
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      yield* SecretStoreAdmission.acquireLayoutAdmission({
+        baseDir: input.baseDir,
+        stateDir: input.stateDir,
+        mode: "shared",
+        busyTimeoutMs: 0,
+        createIfMissing: input.createLockIfMissing ?? true,
+      });
+      return yield* loadPersistedObservabilitySettings(input.settingsPath);
+    }),
+  ).pipe(
+    Effect.catchIf(
+      (error) =>
+        input.skipSettingsOnMissingLock === true &&
+        error._tag === "SecretStoreAdmissionError" &&
+        error.reason === "lock_missing",
+      () =>
+        SecretStoreAdmission.checkLegacyLayoutReadOnly(input.baseDir, input.stateDir).pipe(
+          Effect.as(EMPTY_OBSERVABILITY_SETTINGS),
+        ),
+    ),
+  );
 });
 
 export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(function* (
@@ -271,6 +331,8 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     readonly startupPresentation?: ServerConfig.StartupPresentation;
     readonly forceAutoBootstrapProjectFromCwd?: boolean;
     readonly rejectRunningServer?: boolean;
+    readonly createLockIfMissing?: boolean;
+    readonly skipSettingsOnMissingLock?: boolean;
     readonly selectAutomaticPort?: (
       preferred: number,
     ) => Effect.Effect<number, NetService.NetError | CliError.UserError>;
@@ -279,7 +341,6 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const { findAvailablePort } = yield* NetService.NetService;
   const selectAutomaticPort = options?.selectAutomaticPort ?? findAvailablePort;
   const path = yield* Path.Path;
-  const fs = yield* FileSystem.FileSystem;
   const env = yield* EnvServerConfig;
   const normalizedFlags = {
     mode: flags.mode ?? Option.none(),
@@ -369,13 +430,18 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
       });
     }
   }
-  yield* fs.makeDirectory(cwd, { recursive: true });
-  yield* ServerConfig.ensureServerDirectories(derivedPaths);
-  const persistedObservabilitySettings = yield* loadPersistedObservabilitySettings(
-    derivedPaths.settingsPath,
-  );
+  const persistedObservabilitySettings = yield* preloadPersistedObservabilitySettings({
+    baseDir,
+    stateDir: derivedPaths.stateDir,
+    settingsPath: derivedPaths.settingsPath,
+    ...(options?.createLockIfMissing === undefined
+      ? {}
+      : { createLockIfMissing: options.createLockIfMissing }),
+    ...(options?.skipSettingsOnMissingLock === undefined
+      ? {}
+      : { skipSettingsOnMissingLock: options.skipSettingsOnMissingLock }),
+  });
   const serverTracePath = env.traceFile ?? derivedPaths.serverTracePath;
-  yield* fs.makeDirectory(path.dirname(serverTracePath), { recursive: true });
   const startupPresentation = options?.startupPresentation ?? "browser";
   const isHeadlessStartup = startupPresentation === "headless";
   const noBrowser = Option.getOrElse(
@@ -545,7 +611,11 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
 export const resolveCliAuthConfig = (
   flags: CliAuthLocationFlags,
   cliLogLevel: Option.Option<LogLevel.LogLevel>,
-  options?: { readonly quietLogs?: boolean },
+  options?: {
+    readonly quietLogs?: boolean;
+    readonly createLockIfMissing?: boolean;
+    readonly skipSettingsOnMissingLock?: boolean;
+  },
 ) => {
   const resolved = resolveServerConfig(
     {
@@ -564,6 +634,14 @@ export const resolveCliAuthConfig = (
       lan: Option.none(),
     },
     cliLogLevel,
+    {
+      ...(options?.createLockIfMissing === undefined
+        ? {}
+        : { createLockIfMissing: options.createLockIfMissing }),
+      ...(options?.skipSettingsOnMissingLock === undefined
+        ? {}
+        : { skipSettingsOnMissingLock: options.skipSettingsOnMissingLock }),
+    },
   );
   // Logs go to stdout, where --json and --token-only print, and resolving can
   // log, for example when it sweeps abandoned attachment uploads.

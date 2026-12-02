@@ -8,27 +8,43 @@ import {
   ProviderDriverKind,
   CommandId,
   EnvironmentId,
+  SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
+  SERVER_EXIT_CODE_STATE_DIR_OWNED,
   type ServerLifecycleStreamEvent,
   ThreadTaskRequestId,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NetService from "@t3tools/shared/Net";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
+import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Runtime from "effect/Runtime";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import { Command, GlobalFlag } from "effect/cli";
 
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 
 import * as ServerConfig from "./config.ts";
+import * as SecretStoreAdmission from "./auth/SecretStoreAdmission.ts";
+import { acquireLayoutLock } from "./auth/SecretStoreLock.ts";
+import { acquireIsolatedHomeFixture } from "./auth/secretStoreIsolation.testkit.ts";
+import * as CliServer from "./cli/server.ts";
 import { ShutdownIntent } from "./cloud/updateHandoff.ts";
+import * as DatabaseMaintenance from "./persistence/DatabaseMaintenance.ts";
+import * as SqlitePersistence from "./persistence/Sqlite.ts";
+import * as ProcessRunner from "./processRunner.ts";
+import * as ServerOwnership from "./serverOwnership.ts";
 import * as PiDurableHostLifecycle from "./provider/PiDurableHostLifecycle.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
@@ -449,4 +465,562 @@ it.effect("keeps composer Stop disabled by default and drains admitted work afte
     releaseReceiver();
     yield* Fiber.join(drain);
   }),
+);
+
+const fakeProcessRunnerLayer = Layer.mock(ProcessRunner.ProcessRunner)({
+  run: () =>
+    Effect.succeed({
+      stdout: "",
+      stderr: "",
+      code: 1 as never,
+      timedOut: false,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      stdoutInvalidUtf8: false,
+      stderrInvalidUtf8: false,
+    }),
+});
+
+it.effect(
+  "ServerRuntimeStartup fires onReady only after signalCommandReady and ready.publish complete",
+  () =>
+    Effect.gen(function* () {
+      const order: Array<string> = [];
+      const makeStartupDeps = (failReadyPublish: boolean) =>
+        Effect.gen(function* () {
+          const recovery = {
+            terminalizedRuns: 0,
+            stoppedSessions: 0,
+            closedRequests: 0,
+            retiredEffects: 0,
+            requeuedEffects: 0,
+          };
+          const imports = { importedThreadCount: 0, importedMessageCount: 0 };
+          return Layer.mergeAll(
+            NodeCrypto.layer,
+            Path.layer,
+            Layer.mock(ServerConfig.ServerConfig)({
+              ...(yield* ServerConfig.deriveServerPaths("/ready-test", undefined).pipe(
+                Effect.provide(Path.layer),
+              )),
+              baseDir: "/ready-test",
+              logLevel: "Error",
+              traceMinLevel: "Info",
+              traceTimingEnabled: false,
+              traceBatchWindowMs: 200,
+              traceMaxBytes: 1024,
+              traceMaxFiles: 1,
+              otlpTracesUrl: undefined,
+              otlpMetricsUrl: undefined,
+              otlpLogsUrl: undefined,
+              otlpTracesExport: DEFAULT_SIGNAL_EXPORT,
+              otlpMetricsExport: DEFAULT_SIGNAL_EXPORT,
+              otlpLogsExport: DEFAULT_SIGNAL_EXPORT,
+              otelEnvironment: OtelEnvironment.none,
+              staticDir: undefined,
+              devAllowedOrigins: [],
+              desktopBootstrapToken: undefined,
+              logWebSocketEvents: false,
+              tailscaleServeEnabled: false,
+              tailscaleServePort: 443,
+              mode: "web",
+              cwd: "/ready-test",
+              host: "localhost",
+              port: 3773,
+              devUrl: undefined,
+              noBrowser: true,
+              startupPresentation: "browser",
+              autoBootstrapProjectFromCwd: false,
+            }),
+            Layer.mock(Keybindings.Keybindings)({ start: Effect.void }),
+            Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
+              pendingThreadCount: Effect.succeed(0),
+              reconcileShells: Effect.succeed(imports),
+              importPendingTranscripts: Effect.succeed(imports),
+            }),
+            Layer.mock(ProviderRuntimeRecovery.ProviderRuntimeRecoveryService)({
+              recover: Effect.succeed(recovery),
+              prepareForShutdown: Effect.void,
+              reconcile: () => Effect.succeed(recovery),
+            }),
+            Layer.mock(Orchestrator.OrchestratorV2)({ recoverDelegatedTasks: Effect.void }),
+            Layer.succeed(ServerEnvironment.PeerComposerStopGate, {
+              enabled: Effect.succeed(false),
+              close: () => undefined,
+              drain: Effect.void,
+            }),
+            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+              ...noExactWork,
+              shutdown: Effect.void,
+            }),
+            Layer.succeed(ExactTaskStopSettlement, {
+              close: () => undefined,
+              drain: Effect.void,
+              activeKeys: () => [],
+              reserve: () => undefined,
+              claimedJob: () => undefined,
+              providerClaimsBlocked: () => true,
+              start: Effect.void,
+            }),
+            Layer.mock(PiDurableHostLifecycle.PiDurableHostLifecycle)({
+              shutdown: () => Effect.void,
+            }),
+            Layer.mock(ShutdownIntent)({ read: Effect.succeed("detach") }),
+            Layer.mock(AgentAwarenessRelay.AgentAwarenessRelay)({ start: () => Effect.void }),
+            Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({ runOnce: () => Effect.never }),
+            Layer.mock(ServerLifecycleEvents.ServerLifecycleEvents)({
+              publish: (event) => {
+                if (event.type === "ready" && failReadyPublish) {
+                  return Effect.die("ready publish failed after port bind");
+                }
+                return Effect.sync(() => {
+                  order.push(`publish:${event.type}`);
+                  return { ...event, sequence: order.length };
+                });
+              },
+            }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              start: Effect.void,
+              getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+            }),
+            Layer.mock(ServerEnvironment.ServerEnvironment)({
+              getDescriptor: Effect.succeed({
+                environmentId: EnvironmentId.make("ready-env"),
+                label: "Ready test",
+                platform: { os: "linux", arch: "x64" },
+                serverVersion: "0.0.0-test",
+                capabilities: { repositoryIdentity: true },
+              }),
+            }),
+            Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([]) }),
+            Layer.mock(ProjectService.ProjectService)({}),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              countThreads: () => Effect.succeed(0),
+              listActiveShellIndex: () => Effect.succeed([]),
+            }),
+            Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+            Layer.mock(ServiceLauncherClient.ServiceLauncherClient)({
+              managed: false,
+              protocol: undefined,
+              prepareTrial: () => Effect.undefined,
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(AnalyticsService.AnalyticsService)({}),
+            FileSystem.layerNoop({}),
+            Layer.mock(ServerSecretStore.ServerSecretStore)({ get: () => Effect.succeedNone }),
+            Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+            Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+            Layer.mock(HttpServer.HttpServer)({
+              address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 3773),
+            }),
+          );
+        });
+
+      // 1. Happy path: onReady fires after ready.publish completes.
+      const readyObserved = yield* Deferred.make<void>();
+      const depsOk = yield* makeStartupDeps(false);
+      yield* Effect.gen(function* () {
+        const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+        yield* startup.markHttpListening;
+        yield* startup.awaitCommandReady;
+        yield* Deferred.await(readyObserved);
+      }).pipe(
+        Effect.provide(
+          ServerRuntimeStartup.layerWithOptions({
+            onReady: Effect.sync(() => {
+              order.push("onReady");
+            }).pipe(Effect.andThen(Deferred.succeed(readyObserved, undefined).pipe(Effect.asVoid))),
+          }).pipe(Layer.provide(depsOk)),
+        ),
+        Effect.provideService(ServerActivation, Effect.never),
+      );
+      assert.deepStrictEqual(order, ["publish:welcome", "publish:ready", "onReady"]);
+
+      // 2. Failure on ready.publish after markHttpListening and welcome.publish never fires onReady.
+      order.length = 0;
+      const aborted = yield* Deferred.make<void>();
+      const readyCalledOnFailure = yield* Ref.make(false);
+      const depsFail = yield* makeStartupDeps(true);
+      yield* Effect.gen(function* () {
+        const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+        yield* startup.markHttpListening;
+        yield* Deferred.await(aborted);
+      }).pipe(
+        Effect.provide(
+          ServerRuntimeStartup.layerWithOptions({
+            onReady: Ref.set(readyCalledOnFailure, true),
+            abort: () => Deferred.succeed(aborted, undefined).pipe(Effect.asVoid),
+          }).pipe(Layer.provide(depsFail)),
+        ),
+        Effect.provideService(ServerActivation, Effect.never),
+      );
+      assert.isFalse(yield* Ref.get(readyCalledOnFailure));
+    }),
+);
+
+it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))(
+  "cli server admission exit codes and post-shutdown reclaim",
+  (it) => {
+    const makeTestConfig = Effect.fn(function* (
+      fixture: { readonly baseDir: string; readonly fixtureRoot: string },
+      overrides?: Partial<ServerConfig.ServerConfig["Service"]>,
+    ) {
+      const derivedPaths = yield* ServerConfig.deriveServerPaths(fixture.baseDir, undefined, {
+        baseDirIsExplicit: true,
+      });
+      return {
+        ...derivedPaths,
+        baseDir: fixture.baseDir,
+        logLevel: "Error" as const,
+        traceMinLevel: "Info" as const,
+        traceTimingEnabled: false,
+        traceBatchWindowMs: 200,
+        traceMaxBytes: 1024,
+        traceMaxFiles: 1,
+        otlpTracesUrl: undefined,
+        otlpMetricsUrl: undefined,
+        otlpLogsUrl: undefined,
+        otlpTracesExport: DEFAULT_SIGNAL_EXPORT,
+        otlpMetricsExport: DEFAULT_SIGNAL_EXPORT,
+        otlpLogsExport: DEFAULT_SIGNAL_EXPORT,
+        otelEnvironment: OtelEnvironment.none,
+        staticDir: undefined,
+        devAllowedOrigins: [],
+        desktopBootstrapToken: undefined,
+        logWebSocketEvents: false,
+        tailscaleServeEnabled: false,
+        tailscaleServePort: 443,
+        mode: "web" as const,
+        cwd: fixture.fixtureRoot,
+        host: "127.0.0.1",
+        port: 3773,
+        devUrl: undefined,
+        noBrowser: true,
+        startupPresentation: "headless" as const,
+        autoBootstrapProjectFromCwd: false,
+        ...overrides,
+      } satisfies ServerConfig.ServerConfig["Service"];
+    });
+
+    const seedDatabaseWithReclaimRequest = Effect.fn(function* (
+      config: ServerConfig.ServerConfig["Service"],
+    ) {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* ServerConfig.ensureMinimalStateDirectory(config.stateDir);
+      // Seed real V2 database cleanly under scoped layerConfig, then close it.
+      yield* Effect.scoped(
+        Effect.void.pipe(
+          Effect.provide(
+            SqlitePersistence.layerConfig.pipe(
+              Layer.provide(Layer.succeed(ServerConfig.ServerConfig, config)),
+            ),
+          ),
+        ),
+      );
+      const lock = acquireLayoutLock(config.stateDir, {
+        mode: "shared",
+        busyTimeoutMs: 0,
+        createIfMissing: true,
+      });
+      lock.release();
+      const files = DatabaseMaintenance.reclaimFiles(path, config.dbPath);
+      yield* fs.writeFileString(files.request, "1\n");
+      return files;
+    });
+
+    it.effect(
+      "maps layout/fence refusal to exit 79 while preserving exit 78 for owner refusal and leaving pending reclaim untouched",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const fixture = yield* acquireIsolatedHomeFixture("t3-cli-server-exit-", {
+            createStateDir: true,
+          });
+          const config = yield* makeTestConfig(fixture);
+          const files = yield* seedDatabaseWithReclaimRequest(config);
+
+          // 1. Contended layout refusal -> exit 79, pending reclaim untouched.
+          const maintenanceLease = acquireLayoutLock(fixture.stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: false,
+          });
+          try {
+            const exit79 = yield* CliServer.runServerLifecycle(config, {
+              runServer: SecretStoreAdmission.acquireLayoutAdmission({
+                baseDir: config.baseDir,
+                stateDir: config.stateDir,
+                mode: "shared",
+                busyTimeoutMs: 0,
+                createIfMissing: false,
+              }).pipe(Effect.asVoid),
+            }).pipe(
+              Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)),
+              Effect.flip,
+            );
+            assert.equal(exit79._tag, "ServerSecretStoreMaintenanceError");
+            assert.equal(exit79[Runtime.errorExitCode], SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE);
+            assert.equal(exit79[Runtime.errorExitCode], 79);
+            assert.isTrue(yield* fs.exists(files.request));
+          } finally {
+            maintenanceLease.release();
+          }
+
+          // 2. State-dir ownership refusal -> exit 78, pending reclaim untouched.
+          const exit78 = yield* CliServer.runServerLifecycle(config, {
+            runServer: Effect.fail(
+              new ServerOwnership.ServerAlreadyRunningError({ stateDir: config.stateDir }),
+            ),
+          }).pipe(
+            Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)),
+            Effect.flip,
+          );
+          assert.equal(exit78._tag, "ServerAlreadyRunningError");
+          assert.equal(exit78[Runtime.errorExitCode], SERVER_EXIT_CODE_STATE_DIR_OWNED);
+          assert.equal(exit78[Runtime.errorExitCode], 78);
+          assert.isTrue(yield* fs.exists(files.request));
+
+          // 3. Real command preload refusal on fenced home exits 79 across default launch, serve, and start.
+          yield* fs.writeFileString(
+            `${fixture.stateDir}/environment-restore-journal.json`,
+            '{"version":1}\n',
+          );
+          const preloadLayer = Layer.mergeAll(
+            fixture.hostLayer,
+            fakeProcessRunnerLayer,
+            ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+            Layer.succeed(GlobalFlag.LogLevel, Option.none()),
+          );
+          const preloadError = yield* CliServer.runDefaultServerCommand({
+            mode: Option.some("web"),
+            port: Option.some(3773),
+            host: Option.some("127.0.0.1"),
+            baseDir: Option.some(fixture.baseDir),
+            cwd: Option.none(),
+            devUrl: Option.none(),
+            noBrowser: Option.some(true),
+            bootstrapFd: Option.none(),
+            autoBootstrapProjectFromCwd: Option.some(false),
+            logWebSocketEvents: Option.some(false),
+            tailscaleServeEnabled: Option.some(false),
+            tailscaleServePort: Option.none(),
+            lan: Option.some(false),
+          }).pipe(Effect.provide(preloadLayer), Effect.flip);
+          assert.equal(preloadError._tag, "ServerSecretStoreMaintenanceError");
+          assert.equal(
+            preloadError[Runtime.errorExitCode],
+            SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
+          );
+          for (const command of [CliServer.serveCommand, CliServer.startCommand] as const) {
+            const cmdError = yield* Command.runWith(command, { version: "0.0.0-test" })([
+              "--base-dir",
+              fixture.baseDir,
+              "--port",
+              "3773",
+              "--host",
+              "127.0.0.1",
+            ]).pipe(Effect.provide(preloadLayer), Effect.flip);
+            assert.equal(cmdError._tag, "ServerSecretStoreMaintenanceError");
+            if (cmdError._tag === "ServerSecretStoreMaintenanceError") {
+              assert.equal(
+                cmdError[Runtime.errorExitCode],
+                SERVER_EXIT_CODE_SECRET_STORE_MAINTENANCE,
+              );
+            }
+          }
+          assert.isTrue(yield* fs.exists(files.request));
+        }),
+    );
+
+    it.effect(
+      "leaves pending reclaim untouched on post-bind startup failure, pre-ready interrupt, post-ready failure, and unexpected desktop launcher loss",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const fixture = yield* acquireIsolatedHomeFixture("t3-cli-server-no-reclaim-", {
+            createStateDir: true,
+          });
+          const config = yield* makeTestConfig(fixture, {
+            mode: "desktop",
+            desktopBootstrapToken: "desktop-token",
+          });
+          const files = yield* seedDatabaseWithReclaimRequest(config);
+
+          // 1. Post-bind startup failure (never marks ready).
+          const startupFailExit = yield* CliServer.runServerLifecycle(config, {
+            runServer: Effect.fail(
+              new ServerRuntimeStartup.ServerRuntimeStartupError({
+                mode: "desktop",
+                host: "127.0.0.1",
+                port: 3773,
+                cause: new Error("failed after bind"),
+              }),
+            ),
+            awaitServiceLauncherStop: Effect.never,
+            awaitLauncherLoss: Effect.never,
+          }).pipe(
+            Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)),
+            Effect.exit,
+          );
+          assert.isTrue(Exit.isFailure(startupFailExit));
+          assert.isTrue(yield* fs.exists(files.request));
+
+          // 2. Pre-ready commanded Stop interrupt.
+          const stopNow = yield* Deferred.make<void>();
+          const preReadyExit = yield* CliServer.runServerLifecycle(config, {
+            runServer: Deferred.succeed(stopNow, undefined).pipe(Effect.andThen(Effect.never)),
+            awaitServiceLauncherStop: Deferred.await(stopNow),
+            awaitLauncherLoss: Effect.never,
+          }).pipe(
+            Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)),
+            Effect.exit,
+          );
+          assert.isTrue(
+            Exit.isFailure(preReadyExit) && Cause.hasInterruptsOnly(preReadyExit.cause),
+          );
+          assert.isTrue(yield* fs.exists(files.request));
+
+          // 3. Defective/failed run after marking ready.
+          const defectExit = yield* CliServer.runServerLifecycle(config, {
+            runServer: Effect.gen(function* () {
+              const readiness = yield* ServerRuntimeStartup.ServerReclaimReadiness;
+              yield* readiness.markReady;
+              return yield* Effect.die("unexpected server crash");
+            }),
+            awaitServiceLauncherStop: Effect.never,
+            awaitLauncherLoss: Effect.never,
+          }).pipe(
+            Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)),
+            Effect.exit,
+          );
+          assert.isTrue(Exit.isFailure(defectExit) && !Cause.hasInterruptsOnly(defectExit.cause));
+          assert.isTrue(yield* fs.exists(files.request));
+
+          // 4. Unexpected desktop launcher loss even after marking ready.
+          const lossNow = yield* Deferred.make<void>();
+          const launcherLossExit = yield* CliServer.runServerLifecycle(config, {
+            runServer: Effect.gen(function* () {
+              const readiness = yield* ServerRuntimeStartup.ServerReclaimReadiness;
+              yield* readiness.markReady;
+              yield* Deferred.succeed(lossNow, undefined);
+              return yield* Effect.never;
+            }),
+            awaitServiceLauncherStop: Effect.never,
+            awaitLauncherLoss: Deferred.await(lossNow),
+          }).pipe(
+            Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)),
+            Effect.exit,
+          );
+          assert.isTrue(
+            Exit.isFailure(launcherLossExit) && Cause.hasInterruptsOnly(launcherLossExit.cause),
+          );
+          assert.isTrue(yield* fs.exists(files.request));
+        }),
+    );
+
+    it.effect(
+      "ready clean Stop releases DB/store/layout/owner before admitted exclusive reclaim, and preserves marker if busy",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const fixture = yield* acquireIsolatedHomeFixture("t3-cli-server-reclaim-", {
+            createStateDir: true,
+          });
+          const config = yield* makeTestConfig(fixture);
+          const files = yield* seedDatabaseWithReclaimRequest(config);
+
+          // 1. If another shared borrower holds layout after Stop, reclaim skips without consuming marker.
+          const externalShared = acquireLayoutLock(fixture.stateDir, {
+            mode: "shared",
+            busyTimeoutMs: 0,
+            createIfMissing: false,
+          });
+          try {
+            const stopBusy = yield* Deferred.make<void>();
+            const busyExit = yield* CliServer.runServerLifecycle(config, {
+              runServer: Effect.scoped(
+                Effect.gen(function* () {
+                  yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
+                  yield* SecretStoreAdmission.acquireLayoutAdmission({
+                    baseDir: config.baseDir,
+                    stateDir: config.stateDir,
+                    mode: "shared",
+                    busyTimeoutMs: 0,
+                    createIfMissing: false,
+                  });
+                  const readiness = yield* ServerRuntimeStartup.ServerReclaimReadiness;
+                  yield* readiness.markReady;
+                  yield* Deferred.succeed(stopBusy, undefined);
+                  return yield* Effect.never;
+                }),
+              ),
+              awaitServiceLauncherStop: Deferred.await(stopBusy),
+              awaitLauncherLoss: Effect.never,
+            }).pipe(
+              Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)),
+              Effect.exit,
+            );
+            assert.isTrue(Exit.isFailure(busyExit) && Cause.hasInterruptsOnly(busyExit.cause));
+            // Request marker was NOT consumed because exclusive admission could not be acquired.
+            assert.isTrue(yield* fs.exists(files.request));
+          } finally {
+            externalShared.release();
+          }
+
+          // 2. When no other borrower holds layout, clean Stop releases server owner + layout,
+          // then reclaim acquires maintenance owner + exclusive layout and compacts the DB.
+          const stopClean = yield* Deferred.make<void>();
+          const closedOrder: Array<string> = [];
+          const cleanExit = yield* CliServer.runServerLifecycle(config, {
+            runServer: Effect.scoped(
+              Effect.gen(function* () {
+                yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
+                yield* Effect.addFinalizer(() =>
+                  Effect.sync(() => {
+                    closedOrder.push("owner-closed");
+                  }),
+                );
+                yield* SecretStoreAdmission.acquireLayoutAdmission({
+                  baseDir: config.baseDir,
+                  stateDir: config.stateDir,
+                  mode: "shared",
+                  busyTimeoutMs: 0,
+                  createIfMissing: false,
+                });
+                yield* Effect.addFinalizer(() =>
+                  Effect.sync(() => {
+                    closedOrder.push("layout-closed");
+                  }),
+                );
+                const readiness = yield* ServerRuntimeStartup.ServerReclaimReadiness;
+                yield* readiness.markReady;
+                yield* Deferred.succeed(stopClean, undefined);
+                return yield* Effect.never;
+              }),
+            ),
+            awaitServiceLauncherStop: Deferred.await(stopClean),
+            awaitLauncherLoss: Effect.never,
+          }).pipe(
+            Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)),
+            Effect.exit,
+          );
+          assert.isTrue(Exit.isFailure(cleanExit) && Cause.hasInterruptsOnly(cleanExit.cause));
+          assert.deepStrictEqual(closedOrder, ["layout-closed", "owner-closed"]);
+          assert.isFalse(yield* fs.exists(files.request));
+          assert.isFalse(yield* fs.exists(files.failure));
+
+          // Verify both maintenance owner and exclusive layout were released after reclaim.
+          const afterLock = acquireLayoutLock(fixture.stateDir, {
+            mode: "exclusive",
+            busyTimeoutMs: 0,
+            createIfMissing: false,
+          });
+          afterLock.release();
+          yield* Effect.scoped(
+            ServerOwnership.acquireMaintenanceOwnership(config.serverRuntimeStatePath),
+          ).pipe(Effect.provide(Layer.mergeAll(fixture.hostLayer, fakeProcessRunnerLayer)));
+        }),
+    );
+  },
 );

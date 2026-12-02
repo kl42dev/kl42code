@@ -70,6 +70,13 @@ export class ServerRuntimeStartupError extends Schema.TaggedError<ServerRuntimeS
   }
 }
 
+export class ServerReclaimReadiness extends Context.Service<
+  ServerReclaimReadiness,
+  {
+    readonly markReady: Effect.Effect<void>;
+  }
+>()("t3/serverReclaimReadiness") {}
+
 export class ServerRuntimeStartup extends Context.Service<
   ServerRuntimeStartup,
   {
@@ -406,6 +413,7 @@ const runStartupPhase = <A, E, R>(phase: string, effect: Effect.Effect<A, E, R>)
 interface StartupOptions {
   readonly activate?: Effect.Effect<void>;
   readonly awaitAuxiliaryParked?: Effect.Effect<void>;
+  readonly onReady?: Effect.Effect<void>;
   readonly abort?: (error: ServerRuntimeStartupError) => Effect.Effect<void>;
 }
 
@@ -724,6 +732,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         },
       }),
     );
+    yield* options?.onReady ?? Effect.void;
     yield* Effect.logDebug("startup phase: complete");
     yield* flushCompileCache;
   }).pipe(

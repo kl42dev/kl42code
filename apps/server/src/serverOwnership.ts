@@ -255,10 +255,30 @@ const openOwnershipLock = (
     catch: (cause) => ownershipLockError(stateDir, cause),
   });
 
+const checkPreLockOwners = Effect.fn("checkPreLockOwners")(function* (
+  statePath: string,
+  stateDir: string,
+) {
+  const previous = yield* readPersistedServerRuntimeState(statePath).pipe(
+    Effect.orElseSucceed(() => Option.none<PersistedServerRuntimeState>()),
+  );
+  if (
+    Option.isSome(previous) &&
+    previous.value.ownerId === undefined &&
+    (yield* legacyOwnerIsLive(previous.value))
+  ) {
+    return yield* new ServerAlreadyRunningError({ stateDir });
+  }
+  const olderServiceHome = yield* olderBootServiceHome(stateDir);
+  if (olderServiceHome !== undefined) {
+    return yield* new OlderBootServiceError({ baseDir: olderServiceHome });
+  }
+});
+
 /** Hold only the ownership lock until the scope closes, without claiming the runtime state. */
 export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(function* (
   statePath: string,
-  options?: { readonly fileMode: number; readonly removeNewLockOnFailure?: boolean },
+  options?: { readonly fileMode?: number | undefined; readonly removeNewLockOnFailure?: boolean },
 ) {
   const stateDir = NodePath.dirname(statePath);
   const lockPath = ownershipLockPath(stateDir);
@@ -279,6 +299,20 @@ export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(func
         }).pipe(Effect.catch(() => Effect.logWarning("Could not remove the unused restore lock.")));
       }).pipe(Effect.ensuring(Effect.sync(() => db.close()))),
   );
+});
+
+/**
+ * Hold the ownership lock for maintenance (reclaim, doctor repair, backup restore)
+ * without claiming or publishing server runtime state. Still checks pre-lock owners
+ * and older boot services.
+ */
+export const acquireMaintenanceOwnership = Effect.fn("acquireMaintenanceOwnership")(function* (
+  statePath: string,
+  options?: { readonly fileMode?: number | undefined; readonly removeNewLockOnFailure?: boolean },
+) {
+  const stateDir = NodePath.dirname(statePath);
+  yield* holdServerOwnershipLock(statePath, options);
+  yield* checkPreLockOwners(statePath, stateDir);
 });
 
 /** Hold an exclusive lock on the state directory until the scope closes. */
@@ -303,20 +337,7 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
     ),
   );
 
-  const previous = yield* readPersistedServerRuntimeState(statePath).pipe(
-    Effect.orElseSucceed(() => Option.none<PersistedServerRuntimeState>()),
-  );
-  if (
-    Option.isSome(previous) &&
-    previous.value.ownerId === undefined &&
-    (yield* legacyOwnerIsLive(previous.value))
-  ) {
-    return yield* new ServerAlreadyRunningError({ stateDir });
-  }
-  const olderServiceHome = yield* olderBootServiceHome(stateDir);
-  if (olderServiceHome !== undefined) {
-    return yield* new OlderBootServiceError({ baseDir: olderServiceHome });
-  }
+  yield* checkPreLockOwners(statePath, stateDir);
 
   yield* Effect.gen(function* () {
     let lost = lock.replacedDuringAcquire;
