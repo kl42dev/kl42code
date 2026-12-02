@@ -323,6 +323,10 @@ describe("SkillMutationWorker", () => {
             assert.strictEqual(copyErr.reason, "unsupported");
             assert.strictEqual(obsErr.reason, "unsupported");
             assert.strictEqual(listErr.reason, "unsupported");
+            assert.deepStrictEqual(
+              [copyErr.unsent, obsErr.unsent, listErr.unsent],
+              [true, true, true],
+            );
           }).pipe(
             Effect.provide(Layer.fresh(Worker.layer)),
             Effect.provideService(HostProcess.Platform, platform),
@@ -771,9 +775,10 @@ describe("SkillMutationWorker", () => {
             ...fx.proof("huge-meta"),
             extraBlob: "x".repeat(WorkerMain.SKILL_WORKER_MAX_METADATA_BYTES + 1),
           } as ProvedTarget;
-          assert.strictEqual(
-            (yield* Effect.flip(worker.observe(hugeMetaProof))).reason,
-            "message-too-large",
+          const hugeMetaError = yield* Effect.flip(worker.observe(hugeMetaProof));
+          assert.deepStrictEqual(
+            { reason: hugeMetaError.reason, unsent: hugeMetaError.unsent },
+            { reason: "message-too-large", unsent: true },
           );
           assert.strictEqual(
             (yield* Effect.flip(

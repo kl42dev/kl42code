@@ -38,6 +38,8 @@ export class SkillMutationWorkerError extends Schema.TaggedError<
 >()("SkillMutationWorkerError", {
   reason: Schema.Literals([...WorkerMain.WORKER_CHILD_ERROR_REASONS, "worker-lost"]),
   cause: Schema.optional(Schema.Union([SkillTreeNativeError, SkillTreeObservationError])),
+  /** True only when the parent refused before sending the job to the child. */
+  unsent: Schema.optional(Schema.Literal(true)),
 }) {
   override get message() {
     return `The skill mutation worker step failed (${this.reason}).`;
@@ -269,9 +271,10 @@ const make = Effect.gen(function* () {
   );
   const runJob = <A extends Res>(job: Job): WorkerOp<A> => {
     if (!WorkerMain.isSupportedWorkerHost(platform, architecture))
-      return Effect.fail(fail("unsupported"));
+      return Effect.fail(new SkillMutationWorkerError({ reason: "unsupported", unsent: true }));
     const decoded = WorkerMain.decodeWorkerJob(job);
-    if (!decoded.ok) return Effect.fail(fail(decoded.reason));
+    if (!decoded.ok)
+      return Effect.fail(new SkillMutationWorkerError({ reason: decoded.reason, unsent: true }));
     return lock.withPermits(1)(
       Effect.uninterruptible(
         Effect.gen(function* () {

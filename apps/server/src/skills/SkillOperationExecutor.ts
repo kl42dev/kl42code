@@ -156,7 +156,8 @@ type AdmissionDecision =
   | { readonly kind: "joined"; readonly owner: ActiveOperationOwner }
   | { readonly kind: "started"; readonly owner: ActiveOperationOwner };
 
-const PRE_DISPATCH_WORKER_REASONS = new Set(["message-too-large", "invalid-job", "unsupported"]);
+// The child can return these after a job was dispatched; only the worker's `unsent` mark proves it was not.
+const REFUSAL_WORKER_REASONS = new Set(["message-too-large", "invalid-job", "unsupported"]);
 
 const REVIEW_ERROR_REASON: Record<
   Reviews.SkillOperationReviewError["reason"],
@@ -489,8 +490,8 @@ const make = Effect.gen(function* () {
         if (error._tag === "SkillMutationWorkerError") {
           const isDeliveryLost =
             error.reason === "worker-lost" || error.reason === "result-undeliverable";
-          if (PRE_DISPATCH_WORKER_REASONS.has(error.reason)) {
-            failureStatus = yield* settlePrefixFailure(true);
+          if (REFUSAL_WORKER_REASONS.has(error.reason)) {
+            failureStatus = yield* settlePrefixFailure(error.unsent === true);
           } else if (error.reason === "conflict" || (isDeliveryLost && completedSteps === 0)) {
             failureStatus = yield* settlePrefixFailure(false);
           }

@@ -1319,7 +1319,10 @@ describe("SkillOperationExecutor", () => {
                     undo: null,
                     run: () =>
                       Effect.fail(
-                        new Worker.SkillMutationWorkerError({ reason: "message-too-large" }),
+                        new Worker.SkillMutationWorkerError({
+                          reason: "message-too-large",
+                          unsent: true,
+                        }),
                       ),
                   },
                 ],
@@ -4853,7 +4856,8 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
                       preimage: "pre-0",
                       postimage: "post-0",
                       undo: null,
-                      run: () => Effect.fail(new Worker.SkillMutationWorkerError({ reason })),
+                      run: () =>
+                        Effect.fail(new Worker.SkillMutationWorkerError({ reason, unsent: true })),
                     },
                   ],
                 }),
@@ -4871,6 +4875,53 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
             },
             { status: "conflict", claims: 0, dispatches: [] },
           );
+        }
+
+        // 4. The same reasons returned by the child after dispatch are settled by observation.
+        for (const reason of ["invalid-job", "unsupported"] as const) {
+          for (const observedImage of ["drifted-0", "pre-0"] as const) {
+            const dispatchedHarness = yield* makeHarness();
+            yield* dispatchedHarness.executor.classifyOnStart();
+            const review = yield* issueReview(dispatchedHarness.reviews);
+            const result = yield* dispatchedHarness.executor.execute({
+              session: ordinarySession(),
+              environmentId: ENV_ID,
+              reviewId: review.reviewId,
+              requestId: SkillOperationRequestId.make(
+                `req-r63-dispatched-${reason}-${observedImage}`,
+              ),
+              operationClass: "filesystem",
+              direction: "forward",
+              seal: () =>
+                Effect.succeed(
+                  makeSimplePlan({
+                    observer: {
+                      proveTargets: () => Effect.succeed([fakeProof()]),
+                      observeSteps: () => Effect.succeed([observedImage]),
+                    },
+                    steps: [
+                      {
+                        preimage: "pre-0",
+                        postimage: "post-0",
+                        undo: null,
+                        run: () => Effect.fail(new Worker.SkillMutationWorkerError({ reason })),
+                      },
+                    ],
+                  }),
+                ),
+            });
+            const claims = yield* dispatchedHarness.sql<{ readonly count: number }>`
+              SELECT COUNT(*) AS count FROM skill_operation_claims
+              WHERE op_id = ${result.operation.opId}
+            `;
+            assert.deepStrictEqual(
+              { status: result.operation.status, claims: claims[0]?.count ?? -1 },
+              observedImage === "pre-0"
+                ? { status: "conflict", claims: 0 }
+                : { status: "repair-required", claims: 1 },
+            );
+            assert.isTrue(dispatchedHarness.dispatches.some((job) => job.op === "listLeftovers"));
+          }
         }
       }).pipe(Effect.provide(runLayer)),
   );
