@@ -1390,4 +1390,112 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         }
       }),
   );
+
+  it.effect(
+    "validates final childEnv selectors and disjoint paths, final derived/overridden writable paths before first write, and temp prefixes before allocation",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* acquireIsolatedHomeFixture("vault-p2-3-canary-", {
+          createBaseDir: true,
+        });
+        const outsideBase = yield* fs.makeTempDirectoryScoped({ prefix: "vault-p2-3-outside-" });
+
+        const isForbiddenEnv = (extra: Record<string, string | undefined>) => {
+          try {
+            fixture.childEnv(extra);
+            return false;
+          } catch {
+            return true;
+          }
+        };
+
+        // Final childEnv rejects deleted required paths, overlapping paths, reintroduced manager/bus
+        // selectors, and trace overrides outside the fixture.
+        expect(isForbiddenEnv({ HOME: undefined, T3CODE_HOME: undefined })).toBe(true);
+        expect(isForbiddenEnv({ HOME: fixture.baseDir })).toBe(true);
+        expect(isForbiddenEnv({ TMPDIR: NodePath.join(fixture.homeDir, "nested-tmp") })).toBe(true);
+        expect(
+          isForbiddenEnv({ DBUS_SESSION_BUS_ADDRESS: "unix:path=/synthetic-denied-bus" }),
+        ).toBe(true);
+        expect(isForbiddenEnv({ LAUNCH_JOB_LABEL: "com.example.synthetic" })).toBe(true);
+        expect(isForbiddenEnv({ SYSTEMD_EXEC_PID: "4242" })).toBe(true);
+        expect(isForbiddenEnv({ T3CODE_TRACE_FILE: NodePath.join(outsideBase, "trace") })).toBe(
+          true,
+        );
+        expect(
+          isForbiddenEnv({
+            T3CODE_TRACE_FILE: NodePath.join(fixture.fixtureRoot, "allowed.trace.ndjson"),
+          }),
+        ).toBe(false);
+
+        // makeIsolatedServerConfig rejects writable path overrides outside the fixture (e.g. trace).
+        const escapedTraceConfig = yield* makeIsolatedServerConfig(fixture, {
+          serverTracePath: NodePath.join(outsideBase, "server.trace.ndjson"),
+        }).pipe(Effect.exit);
+        expect(Exit.isFailure(escapedTraceConfig)).toBe(true);
+
+        // ServerConfig.layerTest rejects invalid temp prefixes BEFORE allocating a directory.
+        let mkTempCalled = false;
+        const spyTempFs = FileSystem.make({
+          ...fs,
+          makeTempDirectoryScoped: (options) => {
+            mkTempCalled = true;
+            return fs.makeTempDirectoryScoped(options);
+          },
+        });
+        const badPrefixExit = yield* Effect.void.pipe(
+          Effect.provide(ServerConfig.layerTest(fixture.fixtureRoot, { prefix: "../escape-" })),
+          Effect.provideService(FileSystem.FileSystem, spyTempFs),
+          Effect.exit,
+        );
+        expect(mkTempCalled).toBe(false);
+        expect(Exit.isFailure(badPrefixExit)).toBe(true);
+
+        if (HostProcess.Platform.defaultValue() !== "win32") {
+          // Derived stateDir symlink escaping the fixture fails makeIsolatedServerConfig.
+          yield* fs.symlink(outsideBase, fixture.stateDir);
+          const escapedDerivedConfig = yield* makeIsolatedServerConfig(fixture).pipe(Effect.exit);
+          expect(Exit.isFailure(escapedDerivedConfig)).toBe(true);
+
+          // ServerConfig.layerTest refuses an escaping stateDir symlink BEFORE any mkdir.
+          let mkdirCalled = false;
+          const noWriteFs = FileSystem.make({
+            ...fs,
+            makeDirectory: (dirPath) => {
+              mkdirCalled = true;
+              return Effect.die(
+                new Error(`mkdir must not run before derived-path check: ${dirPath}`),
+              );
+            },
+          });
+          const escapedLayerTest = yield* Effect.void.pipe(
+            Effect.provide(ServerConfig.layerTest(fixture.fixtureRoot, fixture.baseDir)),
+            Effect.provideService(FileSystem.FileSystem, noWriteFs),
+            Effect.exit,
+          );
+          expect(mkdirCalled).toBe(false);
+          expect(Exit.isFailure(escapedLayerTest)).toBe(true);
+
+          // Dangling stateDir symlink pointing outside the fixture is also rejected before mkdir.
+          const danglingFixture = yield* acquireIsolatedHomeFixture("vault-p2-3-dangling-", {
+            createBaseDir: true,
+          });
+          yield* fs.symlink(NodePath.join(outsideBase, "missing-target"), danglingFixture.stateDir);
+          const danglingConfigExit = yield* makeIsolatedServerConfig(danglingFixture).pipe(
+            Effect.exit,
+          );
+          expect(Exit.isFailure(danglingConfigExit)).toBe(true);
+          const danglingLayerTest = yield* Effect.void.pipe(
+            Effect.provide(
+              ServerConfig.layerTest(danglingFixture.fixtureRoot, danglingFixture.baseDir),
+            ),
+            Effect.provideService(FileSystem.FileSystem, noWriteFs),
+            Effect.exit,
+          );
+          expect(mkdirCalled).toBe(false);
+          expect(Exit.isFailure(danglingLayerTest)).toBe(true);
+        }
+      }),
+  );
 });

@@ -1155,7 +1155,6 @@ process.disconnect();
               env: buildSanitizedChildEnv({
                 fixtureRoot: home,
                 baseDir: plan.baseDir,
-                homeDir: home,
               }),
             }),
           ),

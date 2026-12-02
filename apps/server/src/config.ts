@@ -274,7 +274,31 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   }
 });
 
-const isSameOrContainedPath = (parent: string, candidate: string): boolean => {
+export const SERVER_WRITABLE_PATH_KEYS = [
+  "stateDir",
+  "dbPath",
+  "keybindingsConfigPath",
+  "settingsPath",
+  "environmentThemesDir",
+  "providerStatusCacheDir",
+  "worktreesDir",
+  "worktreeCheckoutCacheDir",
+  "attachmentsDir",
+  "browserArtifactsDir",
+  "logsDir",
+  "serverTracePath",
+  "providerLogsDir",
+  "providerEventLogPath",
+  "terminalLogsDir",
+  "anonymousIdPath",
+  "environmentIdPath",
+  "serverRuntimeStatePath",
+  "secretsDir",
+] as const satisfies ReadonlyArray<keyof ServerDerivedPaths>;
+
+const MAX_CANONICAL_SYMLINK_DEPTH = 40;
+
+export const isSameOrContainedPath = (parent: string, candidate: string): boolean => {
   const relative = NodePath.relative(parent, candidate);
   return (
     relative === "" ||
@@ -284,7 +308,10 @@ const isSameOrContainedPath = (parent: string, candidate: string): boolean => {
   );
 };
 
-const canonicalizeExistingAncestor = (targetPath: string): string => {
+const canonicalizeExistingAncestor = (targetPath: string, depth = 0): string => {
+  if (depth > MAX_CANONICAL_SYMLINK_DEPTH) {
+    throw new Error(`Too many symbolic link hops while resolving path: ${targetPath}`);
+  }
   const absolute = NodePath.resolve(targetPath);
   const missingTail: Array<string> = [];
   let current = absolute;
@@ -303,25 +330,80 @@ const canonicalizeExistingAncestor = (targetPath: string): string => {
       if (code !== "ENOENT" || parent === current) {
         throw cause;
       }
+      // Follow dangling symlinks so a link pointing outside the fixture or at a missing path
+      // under live ~/.t3 is canonicalized to its target instead of its containing directory.
+      let linkTarget: string | undefined;
+      try {
+        if (NodeFS.lstatSync(current).isSymbolicLink()) {
+          linkTarget = NodeFS.readlinkSync(current);
+        }
+      } catch (lstatCause) {
+        const lstatCode =
+          lstatCause instanceof Error && "code" in lstatCause && typeof lstatCause.code === "string"
+            ? lstatCause.code
+            : undefined;
+        if (lstatCode !== "ENOENT") {
+          throw lstatCause;
+        }
+      }
+      if (linkTarget !== undefined) {
+        const resolvedTarget = NodePath.resolve(NodePath.dirname(current), linkTarget);
+        const canonicalTarget = canonicalizeExistingAncestor(resolvedTarget, depth + 1);
+        return missingTail.length === 0
+          ? canonicalTarget
+          : NodePath.join(canonicalTarget, ...missingTail.toReversed());
+      }
       missingTail.push(NodePath.basename(current));
       current = parent;
     }
   }
 };
 
-const assertDisposableTestBaseDir = (baseDir: string): void => {
+export const assertValidTempPrefix = (prefix: string): void => {
+  if (
+    prefix.length === 0 ||
+    prefix.includes("/") ||
+    prefix.includes("\\") ||
+    prefix.includes("..") ||
+    prefix.includes("\0")
+  ) {
+    throw new Error(`Invalid temporary directory prefix: ${prefix}`);
+  }
+};
+
+export const assertDisposableCanonicalPath = (targetPath: string, label: string): string => {
+  if (!NodePath.isAbsolute(targetPath)) {
+    throw new Error(`Disposable ${label} path must be absolute: ${targetPath}`);
+  }
   const realHomeT3 = canonicalizeExistingAncestor(
     NodePath.resolve(NodeOS.userInfo().homedir, ".t3"),
   );
-  const candidate = canonicalizeExistingAncestor(baseDir);
+  const candidate = canonicalizeExistingAncestor(targetPath);
   if (
     isSameOrContainedPath(realHomeT3, candidate) ||
     isSameOrContainedPath(candidate, realHomeT3)
   ) {
     throw new Error(
-      `ServerConfig.layerTest refuses live T3 home path ${candidate} (under ${realHomeT3}).`,
+      `Test isolation refuses live T3 home path for ${label} (touching live home ${realHomeT3}): ${candidate}`,
     );
   }
+  return candidate;
+};
+
+export const assertIsolatedCanonicalPath = (
+  fixtureRoot: string,
+  candidatePath: string,
+  label = "baseDir",
+): {
+  readonly canonicalRoot: string;
+  readonly canonicalCandidate: string;
+} => {
+  const canonicalRoot = assertDisposableCanonicalPath(fixtureRoot, "fixtureRoot");
+  const canonicalCandidate = assertDisposableCanonicalPath(candidatePath, label);
+  if (!isSameOrContainedPath(canonicalRoot, canonicalCandidate)) {
+    throw new Error(`${label} ${canonicalCandidate} escapes fixture root ${canonicalRoot}`);
+  }
+  return { canonicalRoot, canonicalCandidate };
 };
 
 const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
@@ -331,9 +413,10 @@ const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
   const devUrl = undefined;
   const fs = yield* FileSystem.FileSystem;
   if (typeof baseDirOrPrefix === "string") {
-    assertDisposableTestBaseDir(baseDirOrPrefix);
+    assertDisposableCanonicalPath(baseDirOrPrefix, "baseDir");
   } else {
-    assertDisposableTestBaseDir(NodeOS.tmpdir());
+    assertValidTempPrefix(baseDirOrPrefix.prefix);
+    assertDisposableCanonicalPath(NodeOS.tmpdir(), "TMPDIR");
   }
   const baseDir =
     typeof baseDirOrPrefix === "string"
@@ -341,8 +424,11 @@ const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
       : // macOS temp dirs live under the /var -> /private/var symlink; storage cleanup's
         // symlink guards compare resolved paths, so generated test dirs must be real paths.
         yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: baseDirOrPrefix.prefix }));
-  assertDisposableTestBaseDir(baseDir);
+  const canonicalBaseDir = assertDisposableCanonicalPath(baseDir, "baseDir");
   const derivedPaths = yield* deriveServerPaths(baseDir, devUrl);
+  for (const key of SERVER_WRITABLE_PATH_KEYS) {
+    assertIsolatedCanonicalPath(canonicalBaseDir, derivedPaths[key], key);
+  }
   yield* ensureServerDirectories(derivedPaths);
 
   return ServerConfig.of({

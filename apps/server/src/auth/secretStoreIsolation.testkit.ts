@@ -40,10 +40,20 @@ const ISOLATED_PATH_ENV_KEYS = [
   "TMPDIR",
 ] as const;
 
-const FORBIDDEN_CHILD_OVERRIDE_KEYS = [
+const FORBIDDEN_MANAGER_AND_BUS_ENV_KEYS = [
   SERVICE_UNIT_ENV,
   SERVICE_LAUNCHER_CONTEXT_ENV,
   "T3CODE_SERVICE_LAUNCHER_CONTEXT",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "DBUS_SYSTEM_BUS_ADDRESS",
+  "XDG_SESSION_ID",
+  "XDG_SESSION_TYPE",
+  "XDG_SEAT",
+  "LAUNCH_JOB_LABEL",
+  "XPC_SERVICE_NAME",
+  "XPC_FLAGS",
+  "SYSTEMD_EXEC_PID",
+  "INVOCATION_ID",
 ] as const;
 
 export interface IsolatedHomeFixture {
@@ -59,77 +69,6 @@ export interface IsolatedHomeFixture {
   readonly dispose: () => void;
 }
 
-const isSameOrContainedPath = (parent: string, candidate: string): boolean => {
-  const relative = NodePath.relative(parent, candidate);
-  return (
-    relative === "" ||
-    (relative !== ".." &&
-      !relative.startsWith(`..${NodePath.sep}`) &&
-      !NodePath.isAbsolute(relative))
-  );
-};
-
-const canonicalizeExistingAncestor = (targetPath: string): string => {
-  const absolute = NodePath.resolve(targetPath);
-  const missingTail: Array<string> = [];
-  let current = absolute;
-  while (true) {
-    try {
-      const canonicalAncestor = NodeFS.realpathSync(current);
-      return missingTail.length === 0
-        ? canonicalAncestor
-        : NodePath.join(canonicalAncestor, ...missingTail.toReversed());
-    } catch (cause) {
-      const code =
-        cause instanceof Error && "code" in cause && typeof cause.code === "string"
-          ? cause.code
-          : undefined;
-      const parent = NodePath.dirname(current);
-      if (code !== "ENOENT" || parent === current) {
-        throw cause;
-      }
-      missingTail.push(NodePath.basename(current));
-      current = parent;
-    }
-  }
-};
-
-const realUserHomeT3Dir = (): string =>
-  canonicalizeExistingAncestor(NodePath.resolve(NodeOS.userInfo().homedir, ".t3"));
-
-const assertDisposableCanonicalPath = (targetPath: string, label: string): string => {
-  if (!NodePath.isAbsolute(targetPath)) {
-    throw new Error(`Disposable ${label} path must be absolute: ${targetPath}`);
-  }
-  const canonical = canonicalizeExistingAncestor(targetPath);
-  const liveHomeT3 = realUserHomeT3Dir();
-  if (
-    isSameOrContainedPath(liveHomeT3, canonical) ||
-    isSameOrContainedPath(canonical, liveHomeT3)
-  ) {
-    throw new Error(
-      `Refusing test fixture ${label} touching live home ${liveHomeT3}: ${canonical}`,
-    );
-  }
-  return canonical;
-};
-
-function assertIsolatedCanonicalPath(
-  fixtureRoot: string,
-  candidatePath: string,
-  label = "baseDir",
-): {
-  readonly canonicalRoot: string;
-  readonly canonicalCandidate: string;
-} {
-  const canonicalRoot = assertDisposableCanonicalPath(fixtureRoot, "fixtureRoot");
-  const canonicalCandidate = assertDisposableCanonicalPath(candidatePath, label);
-  if (!isSameOrContainedPath(canonicalRoot, canonicalCandidate)) {
-    throw new Error(`${label} ${canonicalCandidate} escapes fixture root ${canonicalRoot}`);
-  }
-  return { canonicalRoot, canonicalCandidate };
-}
-
 export function buildSanitizedChildEnv(input: {
   readonly fixtureRoot: string;
   readonly baseDir?: string;
@@ -139,7 +78,10 @@ export function buildSanitizedChildEnv(input: {
   readonly tmpDir?: string;
   readonly extra?: Readonly<Record<string, string | undefined>>;
 }): NodeJS.ProcessEnv {
-  const canonicalRoot = assertDisposableCanonicalPath(input.fixtureRoot, "fixtureRoot");
+  const canonicalRoot = ServerConfig.assertDisposableCanonicalPath(
+    input.fixtureRoot,
+    "fixtureRoot",
+  );
   const isolatedDefaults: Record<string, string> = {
     HOME: input.homeDir ?? NodePath.join(canonicalRoot, "home"),
     T3CODE_HOME: input.baseDir ?? NodePath.join(canonicalRoot, "base"),
@@ -147,9 +89,6 @@ export function buildSanitizedChildEnv(input: {
     XDG_RUNTIME_DIR: input.xdgRuntimeDir ?? NodePath.join(canonicalRoot, "xdg-runtime"),
     TMPDIR: input.tmpDir ?? NodePath.join(canonicalRoot, "tmp"),
   };
-  for (const [key, value] of Object.entries(isolatedDefaults)) {
-    assertIsolatedCanonicalPath(canonicalRoot, value, `env.${key}`);
-  }
 
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of CLEARED_MANAGER_AND_HOME_ENV_KEYS) {
@@ -167,15 +106,49 @@ export function buildSanitizedChildEnv(input: {
     }
   }
 
-  for (const key of FORBIDDEN_CHILD_OVERRIDE_KEYS) {
-    if (env[key] !== undefined && env[key].trim() !== "") {
-      throw new Error(`Refusing unisolated service environment override ${key}=${env[key]}`);
+  for (const key of FORBIDDEN_MANAGER_AND_BUS_ENV_KEYS) {
+    if (env[key] !== undefined) {
+      throw new Error(`Refusing unisolated manager or bus environment override ${key}=${env[key]}`);
     }
   }
+
+  if (env.T3CODE_TRACE_FILE !== undefined) {
+    if (env.T3CODE_TRACE_FILE.trim().length === 0) {
+      throw new Error("Refusing empty T3CODE_TRACE_FILE override in isolated child environment.");
+    }
+    ServerConfig.assertIsolatedCanonicalPath(
+      canonicalRoot,
+      env.T3CODE_TRACE_FILE,
+      "env.T3CODE_TRACE_FILE",
+    );
+  }
+
+  const resolvedPaths: Array<readonly [string, string]> = [];
   for (const key of ISOLATED_PATH_ENV_KEYS) {
     const value = env[key];
-    if (value !== undefined) {
-      assertIsolatedCanonicalPath(canonicalRoot, value, `env.${key}`);
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new Error(`Missing required isolated environment variable env.${key}`);
+    }
+    const { canonicalCandidate } = ServerConfig.assertIsolatedCanonicalPath(
+      canonicalRoot,
+      value,
+      `env.${key}`,
+    );
+    resolvedPaths.push([key, canonicalCandidate]);
+  }
+
+  for (let index = 0; index < resolvedPaths.length; index += 1) {
+    const [keyA, pathA] = resolvedPaths[index]!;
+    for (let otherIndex = index + 1; otherIndex < resolvedPaths.length; otherIndex += 1) {
+      const [keyB, pathB] = resolvedPaths[otherIndex]!;
+      if (
+        ServerConfig.isSameOrContainedPath(pathA, pathB) ||
+        ServerConfig.isSameOrContainedPath(pathB, pathA)
+      ) {
+        throw new Error(
+          `Isolated environment paths env.${keyA} (${pathA}) and env.${keyB} (${pathB}) must be disjoint`,
+        );
+      }
     }
   }
 
@@ -186,17 +159,10 @@ function createIsolatedHomeFixture(
   prefix: string,
   options?: { readonly createBaseDir?: boolean; readonly createStateDir?: boolean },
 ): IsolatedHomeFixture {
-  if (
-    prefix.length === 0 ||
-    prefix.includes("/") ||
-    prefix.includes("\\") ||
-    prefix.includes("..")
-  ) {
-    throw new Error(`Invalid fixture prefix: ${prefix}`);
-  }
-  const parentTmp = assertDisposableCanonicalPath(NodeOS.tmpdir(), "TMPDIR");
+  ServerConfig.assertValidTempPrefix(prefix);
+  const parentTmp = ServerConfig.assertDisposableCanonicalPath(NodeOS.tmpdir(), "TMPDIR");
   const rawRoot = NodeFS.mkdtempSync(NodePath.join(parentTmp, prefix));
-  const fixtureRoot = assertDisposableCanonicalPath(rawRoot, "fixtureRoot");
+  const fixtureRoot = ServerConfig.assertDisposableCanonicalPath(rawRoot, "fixtureRoot");
   const homeDir = NodePath.join(fixtureRoot, "home");
   const xdgConfigHome = NodePath.join(fixtureRoot, "xdg-config");
   const xdgRuntimeDir = NodePath.join(fixtureRoot, "xdg-runtime");
@@ -204,8 +170,8 @@ function createIsolatedHomeFixture(
   const baseDir = NodePath.join(fixtureRoot, "base");
   const stateDir = NodePath.join(baseDir, "userdata");
 
-  assertIsolatedCanonicalPath(fixtureRoot, baseDir, "baseDir");
-  assertIsolatedCanonicalPath(fixtureRoot, stateDir, "stateDir");
+  ServerConfig.assertIsolatedCanonicalPath(fixtureRoot, baseDir, "baseDir");
+  ServerConfig.assertIsolatedCanonicalPath(fixtureRoot, stateDir, "stateDir");
 
   NodeFS.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
   NodeFS.mkdirSync(xdgConfigHome, { recursive: true, mode: 0o700 });
@@ -269,36 +235,18 @@ export const acquireIsolatedHomeFixture = (
     (fixture) => Effect.sync(() => fixture.dispose()),
   );
 
-const CONFIG_PATH_OVERRIDE_KEYS = [
-  "cwd",
-  "baseDir",
-  "stateDir",
-  "dbPath",
-  "secretsDir",
-  "serverRuntimeStatePath",
-  "logsDir",
-  "settingsPath",
-] as const;
-
 /** Build a pure `ServerConfig` for an isolated fixture without touching the filesystem. */
 export const makeIsolatedServerConfig = Effect.fn("testkit.makeIsolatedServerConfig")(function* (
   fixture: Pick<IsolatedHomeFixture, "fixtureRoot" | "baseDir">,
   overrides?: Partial<ServerConfig.ServerConfig["Service"]>,
 ) {
-  assertIsolatedCanonicalPath(fixture.fixtureRoot, fixture.baseDir, "baseDir");
-  if (overrides !== undefined) {
-    for (const key of CONFIG_PATH_OVERRIDE_KEYS) {
-      const value = overrides[key];
-      if (typeof value === "string") {
-        assertIsolatedCanonicalPath(fixture.fixtureRoot, value, `overrides.${key}`);
-      }
-    }
-  }
+  ServerConfig.assertIsolatedCanonicalPath(fixture.fixtureRoot, fixture.baseDir, "baseDir");
   const effectiveBaseDir = overrides?.baseDir ?? fixture.baseDir;
+  ServerConfig.assertIsolatedCanonicalPath(fixture.fixtureRoot, effectiveBaseDir, "baseDir");
   const derivedPaths = yield* ServerConfig.deriveServerPaths(effectiveBaseDir, undefined, {
     baseDirIsExplicit: true,
   });
-  return ServerConfig.ServerConfig.of({
+  const config = ServerConfig.ServerConfig.of({
     logLevel: "Error",
     traceMinLevel: "Info",
     traceTimingEnabled: false,
@@ -335,4 +283,10 @@ export const makeIsolatedServerConfig = Effect.fn("testkit.makeIsolatedServerCon
     startupPresentation: "headless",
     ...overrides,
   });
+  ServerConfig.assertIsolatedCanonicalPath(fixture.fixtureRoot, config.cwd, "cwd");
+  ServerConfig.assertIsolatedCanonicalPath(fixture.fixtureRoot, config.baseDir, "baseDir");
+  for (const key of ServerConfig.SERVER_WRITABLE_PATH_KEYS) {
+    ServerConfig.assertIsolatedCanonicalPath(fixture.fixtureRoot, config[key], key);
+  }
+  return config;
 });
