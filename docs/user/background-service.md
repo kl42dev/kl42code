@@ -166,9 +166,10 @@ logout.
 
 While a service update is pending, the launcher reserves the database. Starting
 another server, restoring a backup, or repairing the database for that same
-state directory has to wait. `t3 service status` shows the update, any reason it
-parked, and the next step. Pass the home named in the refusal if you reached the
-database through a different path.
+state directory has to wait. `t3 uninstall` refuses while the update is pending
+to preserve its recovery files. `t3 service status` shows the update, any reason
+it parked, and the next step. Pass the home named in the refusal if you reached
+the database through a different path.
 
 To give up a pending update, stop its launcher and run
 `t3 service abandon-update --base-dir <path>`. For a managed service, stop it

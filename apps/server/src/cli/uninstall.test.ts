@@ -19,6 +19,8 @@ import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
 import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import * as BootService from "../cloud/bootService.ts";
 import { posixLauncherScript } from "../cloud/pinnedRuntime.ts";
+import { serviceUpdateFencePath } from "../cloud/serviceUpdateFence.ts";
+import { hostShellWord } from "./invocation.ts";
 import {
   findOwnedLauncher,
   findRecordedLaunchers,
@@ -91,6 +93,94 @@ it.live("reports failure when the Windows cleanup shell cannot start", () =>
 );
 
 it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall command", (it) => {
+  it.effect.each(["owned", "database alias", "unreadable", "published during stop"] as const)(
+    "keeps launcher recovery files when uninstall finds an update fence (%s)",
+    (kind) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-uninstall-fence-", {
+          createStateDir: true,
+        });
+        const owner =
+          kind === "database alias"
+            ? yield* acquireIsolatedHomeFixture("t3-uninstall-fence-owner-", {
+                createStateDir: true,
+              })
+            : fixture;
+        if (owner !== fixture) {
+          const database = path.join(owner.stateDir, "statev2.sqlite");
+          yield* fs.writeFileString(database, "live image");
+          yield* fs.symlink(database, path.join(fixture.stateDir, "statev2.sqlite"));
+        }
+        const fence = serviceUpdateFencePath(owner.stateDir);
+        const contents =
+          kind === "unreadable"
+            ? "{bad-json"
+            : JSON.stringify({ launcherBaseDir: owner.baseDir, updateId: "pending" });
+        if (kind !== "published during stop") yield* fs.writeFileString(fence, contents);
+        const runtime = path.join(fixture.baseDir, "runtime");
+        const selection = path.join(runtime, "service-state.json");
+        const snapshotDir = path.join(runtime, "db-backup", "pending");
+        const snapshot = path.join(snapshotDir, "database");
+        yield* fs.makeDirectory(snapshotDir, { recursive: true });
+        yield* fs.writeFileString(selection, "selection");
+        yield* fs.writeFileString(snapshot, "previous image");
+        let serviceRemoved = false;
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(
+            BootService.BootService,
+            BootService.BootService.of({
+              status: Effect.succeed({
+                supported: true,
+                installed: true,
+                current: true,
+                installedBaseDir: fixture.baseDir,
+                unitPath: path.join(fixture.fixtureRoot, "t3code.service"),
+                logPath: path.join(fixture.stateDir, "logs", "boot-service.log"),
+              }),
+              withStopped: (operation) => operation,
+              restart: Effect.die("unexpected restart"),
+              install: () => Effect.die("unexpected install"),
+              uninstall: Effect.gen(function* () {
+                if (kind === "published during stop") {
+                  yield* fs.writeFileString(fence, contents).pipe(Effect.orDie);
+                }
+                serviceRemoved = true;
+                return true;
+              }),
+            }),
+          ),
+        );
+
+        const result = yield* Command.runWith(uninstallCommand, {
+          version: packageJson.version,
+        })(["--base-dir", fixture.baseDir, "--yes"]).pipe(
+          Effect.result,
+          Effect.provide(
+            Layer.mergeAll(
+              fixture.hostLayer,
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+        );
+        if (result._tag === "Success") {
+          assert.fail("Uninstall succeeded while an update owned the database.");
+        }
+        const refusal = result.failure;
+        const baseFlag = `--base-dir ${hostShellWord(platform, owner.baseDir)}`;
+        assert.include(String(refusal), `t3 service status ${baseFlag}`);
+        assert.include(String(refusal), `t3 service abandon-update ${baseFlag}`);
+        if (kind === "unreadable") assert.include(String(refusal), fence);
+        assert.equal(serviceRemoved, kind === "published during stop");
+        assert.equal(yield* fs.readFileString(selection), "selection");
+        assert.equal(yield* fs.readFileString(snapshot), "previous image");
+        assert.equal(yield* fs.readFileString(fence), contents);
+      }),
+  );
+
   it.effect("names another home's service it leaves installed", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

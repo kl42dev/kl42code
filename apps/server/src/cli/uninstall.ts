@@ -11,6 +11,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
 
+import { checkServiceUpdateAdmission } from "../auth/SecretStoreAdmission.ts";
 import * as BootService from "../cloud/bootService.ts";
 import {
   findPosixLauncher,
@@ -20,7 +21,9 @@ import {
   readPosixLauncherTarget,
   resolveLauncherPath,
 } from "../cloud/pinnedRuntime.ts";
+import { serviceUpdateFencePath } from "../cloud/serviceUpdateFence.ts";
 import { projectLocationFlags, resolveCliLocationConfig } from "./config.ts";
+import { hostShellWord } from "./invocation.ts";
 import * as CliService from "./service.ts";
 import { awaitDetachedSpawn } from "../process/windowsVerbatimSpawn.ts";
 import { findWindowsShim } from "./update.ts";
@@ -214,7 +217,29 @@ const runUninstall = Effect.fn("cli.uninstall.run")(function* (input: {
   const fs = yield* FileSystem.FileSystem;
   const platform = yield* HostProcess.Platform;
   const environment = yield* HostProcess.Environment;
+  const path = yield* Path.Path;
   const service = yield* BootService.BootService;
+  const checkFence = checkServiceUpdateAdmission(
+    input.baseDir,
+    path.join(input.baseDir, "userdata"),
+  ).pipe(
+    Effect.catchTags({
+      SecretStoreAdmissionError: (cause) => {
+        if (cause.reason !== "service_update_pending") return Effect.fail(cause);
+        const baseFlag = `--base-dir ${hostShellWord(platform, cause.launcherBaseDir ?? input.baseDir)}`;
+        const blockage =
+          cause.launcherBaseDir === undefined
+            ? `The service update fence at ${serviceUpdateFencePath(cause.stateDir)} is unreadable. Repair it first.`
+            : "A service update is pending. Finish or abandon it before uninstalling.";
+        return Effect.fail(
+          new CliUninstallError({
+            reason: `${blockage} Run \`t3 service status ${baseFlag}\` for details. To abandon the update, stop its launcher and run \`t3 service abandon-update ${baseFlag}\`.`,
+          }),
+        );
+      },
+    }),
+  );
+  yield* checkFence;
   const plan = yield* planUninstall({ baseDir: input.baseDir });
 
   if (!plan.service && plan.launchers.length === 0 && plan.runtimeDir === undefined) {
@@ -254,9 +279,12 @@ const runUninstall = Effect.fn("cli.uninstall.run")(function* (input: {
     }
   }
 
+  yield* checkFence;
   if (plan.service) {
     yield* service.uninstall;
     yield* Console.log("Removed the background service.");
+    // The launcher could publish a fence while its service is stopping.
+    yield* checkFence;
   }
   for (const launcher of plan.launchers) {
     // The prompt can wait a long time; never delete a file that replaced the launcher meanwhile.
@@ -274,6 +302,7 @@ const runUninstall = Effect.fn("cli.uninstall.run")(function* (input: {
     yield* Console.log(`Removed ${launcher}.`);
   }
   if (plan.runtimeDir !== undefined) {
+    yield* checkFence;
     // Windows refuses to unlink this running executable; a detached shell removes it after exit.
     if (platform === "win32") {
       const runtimeDir = plan.runtimeDir;

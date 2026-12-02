@@ -63,6 +63,7 @@ import {
   readServiceUpdateFence,
   sameServiceUpdateFence,
   serviceDatabaseDirectories,
+  serviceUpdateFencePath,
   SERVICE_PREFLIGHT_UPDATE_ID_ENV,
 } from "./cloud/serviceUpdateFence.ts";
 import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
@@ -1719,16 +1720,29 @@ export class Launcher {
 
   static async abandonStoppedUpdate(baseDir: string): Promise<"abandoned" | "none"> {
     const statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
-    if (inspectRegularServiceFile(statePath) === undefined) {
-      if (
-        serviceDatabaseDirectories(NodePath.join(baseDir, "userdata")).some(readServiceUpdateFence)
-      ) {
+    const explainUnavailableSelection = (cause?: unknown) => {
+      const directory = serviceDatabaseDirectories(NodePath.join(baseDir, "userdata")).find(
+        readServiceUpdateFence,
+      );
+      if (directory !== undefined) {
         throw new Error(
-          "The service selection is missing. Recover the selection before abandoning the update.",
+          `Recover the service selection at ${statePath} before abandoning the update. The update fence is at ${serviceUpdateFencePath(directory)}. Removing it by hand releases the database for use and accepts that the unfinished update cannot safely roll back.`,
+          { cause },
         );
       }
+    };
+    let selection;
+    try {
+      selection = inspectRegularServiceFile(statePath);
+    } catch (cause) {
+      explainUnavailableSelection(cause);
+      throw cause;
+    }
+    if (selection === undefined) {
+      explainUnavailableSelection();
       return "none";
     }
+
     const lockPath = serviceLauncherLockPath(baseDir);
     inspectRegularServiceFile(lockPath);
     const lifetime = await tryAcquireSqliteLock(lockPath);
@@ -1741,7 +1755,10 @@ export class Launcher {
           "The service is still serving this home. Stop it, then retry abandon-update.",
         );
       }
-      const state = await readServiceState(statePath);
+      const state = await readServiceState(statePath).catch((cause: unknown) => {
+        explainUnavailableSelection(cause);
+        throw cause;
+      });
       const launcher = new Launcher(baseDir, state);
       const pending = state.update;
       if (pending?.status !== "pending") {

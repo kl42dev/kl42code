@@ -315,6 +315,35 @@ it.effect("treats a corrupt park marker as parked only while the launcher is run
     assert.isUndefined(yield* Effect.promise(() => readServiceLauncherParkReason(baseDir)));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+it.effect.each(["missing", "unreadable"] as const)(
+  "abandon-update identifies a fence when the service selection is %s",
+  (selection) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { baseDir, stateDir } = yield* acquireIsolatedHomeFixture("t3-orphaned-fence-", {
+        createStateDir: true,
+      });
+      const fence = path.join(stateDir, ".service-update-pending");
+      const contents = JSON.stringify({ launcherBaseDir: baseDir, updateId: "pending" });
+      yield* fs.writeFileString(fence, contents);
+      if (selection === "unreadable") {
+        const runtimeDir = path.join(baseDir, "runtime");
+        yield* fs.makeDirectory(runtimeDir);
+        yield* fs.writeFileString(path.join(runtimeDir, "service-state.json"), "{bad-json");
+      }
+
+      const failure = yield* Effect.tryPromise({
+        try: () => Launcher.abandonStoppedUpdate(baseDir),
+        catch: (cause) => String(cause),
+      }).pipe(Effect.flip);
+      assert.include(failure, fence);
+      assert.include(failure, "releases the database");
+      assert.include(failure, "cannot safely roll back");
+      assert.equal(yield* fs.readFileString(fence), contents);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect.each([
   { label: "adopts a pre-fence snapshot", laterRestore: false, fallback: true },
   { label: "keeps the later restored image", laterRestore: true, fallback: true },
