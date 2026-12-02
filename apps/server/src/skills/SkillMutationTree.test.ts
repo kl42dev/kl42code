@@ -2587,7 +2587,11 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
 
   it.effect.each([
     { label: "case: Notes beside notes", firstPath: "Notes", secondPath: "notes" },
-    { label: "NFC beside NFD: caf\\u00e9 vs cafe\\u0301", firstPath: "cafe\u0301", secondPath: "caf\u00e9" },
+    {
+      label: "NFC beside NFD: caf\\u00e9 vs cafe\\u0301",
+      firstPath: "cafe\u0301",
+      secondPath: "caf\u00e9",
+    },
   ] as const)(
     "publishArchive refuses crafted archive with folded siblings ($label) before staging (R-81)",
     ({ firstPath, secondPath }) =>
@@ -2629,6 +2633,151 @@ it.layer(NodeServices.layer)("SkillMutationTree", (it) => {
           stage: NodeFS.existsSync(fx.path.join(fx.root, stage)),
           leaf: NodeFS.existsSync(fx.location),
         }).toEqual({ reason: "conflict", stage: false, leaf: false });
+      }),
+  );
+
+  it.effect(
+    "publishArchive takes inherited directory SGID at creation and rejects SGID bits added afterward (P3-3)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isPosix)) return;
+        const encoded = encodeSkillTreeArchive([
+          { kind: "directory", path: "", mode: 0o750 },
+          { kind: "directory", path: "sub", mode: 0o755 },
+          { kind: "file", path: "sub/tool", mode: 0o755, bytes: Buffer.from("run") },
+        ]);
+        expect(encoded.ok).toBe(true);
+        if (!encoded.ok) return;
+
+        // 1. Tampering SGID onto a child directory while writing its children is NOT copied into
+        //    its final chmod; if the tampered bit remains visible at observation, staging fails closed.
+        const childFx = yield* fixture();
+        let subIno: bigint | null = null;
+        let childTampered = false;
+        const childChmodModes: Array<number> = [];
+        let childRenames = 0;
+        const childTamperLoad: typeof openSkillTreeNative = (...args) => {
+          const library = openSkillTreeNative(...args);
+          const maybeInject = <T extends { readonly ino: bigint; readonly mode: number }>(
+            s: T,
+          ): T =>
+            childTampered && subIno !== null && s.ino === subIno
+              ? { ...s, mode: s.mode | 0o2000 }
+              : s;
+          return {
+            ...library,
+            native: {
+              ...library.native,
+              mkdir(fd, name) {
+                library.native.mkdir(fd, name);
+                if (name === "sub") {
+                  subIno = library.native.statAt(fd, name)?.ino ?? null;
+                }
+              },
+              create(fd, name, mode) {
+                if (name === "tool") {
+                  childTampered = true;
+                }
+                return library.native.create(fd, name, mode);
+              },
+              stat(fd) {
+                return maybeInject(library.native.stat(fd));
+              },
+              statAt(fd, name) {
+                const s = library.native.statAt(fd, name);
+                return s === null ? null : maybeInject(s);
+              },
+              chmod(fd, mode) {
+                if (subIno !== null && library.native.stat(fd).ino === subIno) {
+                  childChmodModes.push(mode);
+                }
+                library.native.chmod(fd, mode & 0o777);
+              },
+              rename(...renameArgs) {
+                childRenames += 1;
+                return library.native.rename(...renameArgs);
+              },
+            },
+          };
+        };
+        const childErr = yield* Effect.flip(
+          onTree((tree) =>
+            tree.publishArchive(childFx.proof(), absent, opId, encoded.archive.bytes),
+          ).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, childTamperLoad),
+          ),
+        );
+        expect(childTampered).toBe(true);
+        expect(childChmodModes).toEqual([0o755]);
+        expect(childErr.reason).toBe("repair-required");
+        expect(childRenames).toBe(0);
+        expect(diskImage(childFx.location)).toBeNull();
+
+        // 2. Tampering SGID onto the stage root after creation (before staged observation) is NOT
+        //    accepted as inherited and fails before final chmod or rename.
+        const rootFx = yield* fixture();
+        let stageIno: bigint | null = null;
+        let rootTampered = false;
+        const rootChmodModes: Array<number> = [];
+        let rootRenames = 0;
+        const rootTamperLoad: typeof openSkillTreeNative = (...args) => {
+          const library = openSkillTreeNative(...args);
+          const maybeInject = <T extends { readonly ino: bigint; readonly mode: number }>(
+            s: T,
+          ): T =>
+            rootTampered && stageIno !== null && s.ino === stageIno
+              ? { ...s, mode: s.mode | 0o2000 }
+              : s;
+          return {
+            ...library,
+            native: {
+              ...library.native,
+              mkdir(fd, name) {
+                library.native.mkdir(fd, name);
+                if (name === stage) {
+                  stageIno = library.native.statAt(fd, name)?.ino ?? null;
+                }
+              },
+              create(fd, name, mode) {
+                if (name === "tool") {
+                  rootTampered = true;
+                }
+                return library.native.create(fd, name, mode);
+              },
+              stat(fd) {
+                return maybeInject(library.native.stat(fd));
+              },
+              statAt(fd, name) {
+                const s = library.native.statAt(fd, name);
+                return s === null ? null : maybeInject(s);
+              },
+              chmod(fd, mode) {
+                if (stageIno !== null && library.native.stat(fd).ino === stageIno) {
+                  rootChmodModes.push(mode);
+                }
+                library.native.chmod(fd, mode & 0o777);
+              },
+              rename(...renameArgs) {
+                rootRenames += 1;
+                return library.native.rename(...renameArgs);
+              },
+            },
+          };
+        };
+        const rootErr = yield* Effect.flip(
+          onTree((tree) =>
+            tree.publishArchive(rootFx.proof(), absent, opId, encoded.archive.bytes),
+          ).pipe(
+            Effect.provide(Tree.layer),
+            Effect.provideService(Tree.LoadSkillTreeNative, rootTamperLoad),
+          ),
+        );
+        expect(rootTampered).toBe(true);
+        expect(rootErr.reason).toBe("repair-required");
+        expect(rootChmodModes).toEqual([]);
+        expect(rootRenames).toBe(0);
+        expect(diskImage(rootFx.location)).toBeNull();
       }),
   );
 });

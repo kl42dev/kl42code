@@ -251,7 +251,7 @@ function holdBoundary(held: Held, boundary: ProvedTarget["boundary"]) {
   return fd;
 }
 
-function holdDirectory(
+function holdDirectoryWithStat(
   held: Held,
   parent: number,
   name: string,
@@ -264,7 +264,18 @@ function holdDirectory(
   if (observed.dev !== device) throw new SkillTreeObservationError({ reason: "cross-device" });
   if (!sameIdentity(observed, expected)) conflict();
   rejectRepository(held.native, fd);
-  return fd;
+  return { fd, stat: observed };
+}
+
+function holdDirectory(
+  held: Held,
+  parent: number,
+  name: string,
+  expected: SkillTreeIdentity,
+  device: bigint,
+  scope = held.scope,
+) {
+  return holdDirectoryWithStat(held, parent, name, expected, device, scope).fd;
 }
 
 function newDirectory(
@@ -279,8 +290,9 @@ function newDirectory(
   held.changed = true;
   const observed = native.statAt(parent, name);
   if (observed?.kind !== "directory" || (observed.mode & ~0o2000) !== 0o700) conflict();
-  const fd = holdDirectory(held, parent, name, observed, device, scope);
-  return { fd, identity: identity(observed) };
+  const { fd, stat: opened } = holdDirectoryWithStat(held, parent, name, observed, device, scope);
+  if (opened.mode !== observed.mode) conflict();
+  return { fd, identity: identity(observed), inheritedSgid: opened.mode & 0o2000 };
 }
 
 function newSetupDirectory(
@@ -671,15 +683,18 @@ function writeArchiveTree(
   parent: number,
   directory: ArchiveDirectoryNode,
   device: bigint,
+  parentPath: string,
+  inheritedSgidByPath: Map<string, number>,
 ) {
   const { native } = held;
   for (const [name, node] of directory.children) {
     using scope = new DisposableStack();
     if (node.kind === "directory") {
+      const childPath = parentPath === "" ? name : `${parentPath}/${name}`;
       const child = newDirectory(held, parent, name, device, scope);
-      writeArchiveTree(held, child.fd, node, device);
-      const inheritedSgid = native.stat(child.fd).mode & 0o2000;
-      native.chmod(child.fd, inheritedSgid | (node.mode & 0o777));
+      inheritedSgidByPath.set(childPath, child.inheritedSgid);
+      writeArchiveTree(held, child.fd, node, device, childPath, inheritedSgidByPath);
+      native.chmod(child.fd, child.inheritedSgid | (node.mode & 0o777));
       native.sync(child.fd);
     } else {
       const mode = node.mode & 0o777;
@@ -706,10 +721,13 @@ function verifyStagedArchive(
   staged: SkillTreeImage,
   entriesByPath: ReadonlyMap<string, SkillTreeArchiveEntry>,
   fileDigests: ReadonlyMap<string, LibraryContentDigest>,
+  inheritedSgidByPath: ReadonlyMap<string, number>,
 ) {
+  const expectedRootSgid = inheritedSgidByPath.get("");
   if (
+    expectedRootSgid === undefined ||
     staged.entries.length !== entriesByPath.size ||
-    (staged.entries[0]!.mode & ~0o2000) !== 0o700
+    staged.entries[0]!.mode !== (expectedRootSgid | 0o700)
   ) {
     conflict();
   }
@@ -720,7 +738,12 @@ function verifyStagedArchive(
     }
     const expectedMode = maskSkillTreeArchiveMode(expected.mode);
     if (item.kind === "directory") {
-      if (expected.kind !== "directory" || (item.mode & ~0o2000) !== expectedMode) {
+      const expectedSgid = inheritedSgidByPath.get(item.path);
+      if (
+        expected.kind !== "directory" ||
+        expectedSgid === undefined ||
+        item.mode !== (expectedSgid | expectedMode)
+      ) {
         conflict();
       }
     } else {
@@ -1335,11 +1358,17 @@ const make = Effect.gen(function* () {
       }
       const prepared = prepareArchiveTree(decoded.archive);
       const stage = newDirectory(held, root, staging, device);
-      writeArchiveTree(held, stage.fd, prepared.root, device);
+      const inheritedSgidByPath = new Map<string, number>([["", stage.inheritedSgid]]);
+      writeArchiveTree(held, stage.fd, prepared.root, device, "", inheritedSgidByPath);
       const staged = observeSkillTree(native, root, staging, device, undefined, stage.identity);
-      verifyStagedArchive(staged, prepared.entriesByPath, prepared.fileDigests);
+      verifyStagedArchive(
+        staged,
+        prepared.entriesByPath,
+        prepared.fileDigests,
+        inheritedSgidByPath,
+      );
       native.sync(root);
-      const finalMode = (staged.entries[0]!.mode & 0o2000) | (prepared.rootMode & 0o777);
+      const finalMode = stage.inheritedSgid | (prepared.rootMode & 0o777);
       const expectedTree = {
         identity: staged.identity,
         digest: digestSkillTreeEntries(staged.entries, finalMode),
