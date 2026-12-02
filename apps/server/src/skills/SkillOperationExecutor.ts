@@ -138,14 +138,24 @@ type OwnerSettlement =
 type ActiveOperationOwner = {
   readonly requestKey: string;
   readonly identity: ReplayIdentity;
-  phase: "admitting" | "preparing" | "reserving" | "executing" | "settling" | "done";
-  waiters: number;
-  aborted: boolean;
+  phase: "preparing" | "reserving" | "executing" | "settling" | "done";
   fiber: Fiber.Fiber<OwnerSettlement, SkillOperationExecutorError> | null;
   readonly settled: Deferred.Deferred<OwnerSettlement, SkillOperationExecutorError>;
 };
 
-type UninterruptibleRestore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+type ActiveSlot =
+  | {
+      readonly kind: "admitting";
+      readonly requestKey: string;
+      readonly identity: ReplayIdentity;
+      readonly released: Deferred.Deferred<void>;
+    }
+  | {
+      readonly kind: "owner";
+      readonly requestKey: string;
+      readonly identity: ReplayIdentity;
+      readonly owner: ActiveOperationOwner;
+    };
 
 const PRE_DISPATCH_WORKER_REASONS = new Set([
   "message-too-large",
@@ -296,8 +306,8 @@ function requireMutationAuthority(
   );
 }
 
-function isBeforeExecution(owner: ActiveOperationOwner): boolean {
-  return owner.phase === "admitting" || owner.phase === "preparing" || owner.phase === "reserving";
+function canInterruptOnStop(owner: ActiveOperationOwner): boolean {
+  return owner.phase === "preparing" || owner.phase === "reserving";
 }
 
 function isPlanValidForReview(
@@ -330,7 +340,7 @@ const make = Effect.gen(function* () {
   const durable = NodeSqlite.withDurableTransaction(sql);
 
   let stopping = false;
-  let activeOwner: ActiveOperationOwner | null = null;
+  let activeSlot: ActiveSlot | null = null;
 
   const ensureOpen = Effect.fnUntraced(function* () {
     if (stopping) {
@@ -342,25 +352,12 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const mapStopInterruption = <A>(effect: Effect.Effect<A, SkillOperationExecutorError>) =>
-    Effect.catchCause(effect, (cause) => {
-      if (stopping) {
-        return executorError("placement-unavailable");
-      }
-      return Effect.failCause(cause);
-    });
-
-  const liveGuard = (
-    owner: ActiveOperationOwner,
-  ): Effect.Effect<void, SkillOperationExecutorError> => {
-    if (stopping) {
-      return executorError("placement-unavailable");
-    }
-    if (owner.aborted || owner.waiters === 0) {
-      return Effect.interrupt;
-    }
-    return Effect.void;
-  };
+  const failUnavailableWhenStopping = <A>(effect: Effect.Effect<A, SkillOperationExecutorError>) =>
+    Effect.catchCauseIf(
+      effect,
+      () => stopping,
+      () => executorError("placement-unavailable"),
+    );
 
   const findOperationByRequest = (
     request: SkillOperationExecuteRequest,
@@ -595,9 +592,8 @@ const make = Effect.gen(function* () {
   const awaitOwner = (
     owner: ActiveOperationOwner,
     isInitiator: boolean,
-    restore: UninterruptibleRestore,
-  ): Effect.Effect<SkillOperationExecuteResult | null, SkillOperationExecutorError> => {
-    const wait = restore(Deferred.await(owner.settled)).pipe(
+  ): Effect.Effect<SkillOperationExecuteResult, SkillOperationExecutorError> =>
+    Deferred.await(owner.settled).pipe(
       Effect.flatMap(
         (settlement): Effect.Effect<SkillOperationExecuteResult, SkillOperationExecutorError> => {
           if (settlement.kind === "commit-cut-recovered") {
@@ -612,60 +608,27 @@ const make = Effect.gen(function* () {
           return Effect.succeed(asExistingResult(settlement.value.operation));
         },
       ),
-      Effect.catchCauseIf(
-        (cause) => !isInitiator && owner.aborted && Cause.hasInterruptsOnly(cause),
-        (): Effect.Effect<SkillOperationExecuteResult | null, SkillOperationExecutorError> =>
-          Effect.succeed(null),
-      ),
     );
-
-    if (!isInitiator && owner.aborted) {
-      return wait;
-    }
-    if (!isInitiator) {
-      owner.waiters += 1;
-    }
-
-    return Effect.onInterrupt(wait, () =>
-      Effect.suspend(() => {
-        owner.waiters -= 1;
-        if (owner.waiters === 0 && isBeforeExecution(owner)) {
-          owner.aborted = true;
-          if (owner.fiber) {
-            return Effect.asVoid(Effect.forkIn(Fiber.interrupt(owner.fiber), drainScope));
-          }
-        }
-        return Effect.void;
-      }),
-    );
-  };
-
-  const joinActiveOwner = (
-    context: ExecutionRequestContext,
-    restore: UninterruptibleRestore,
-  ): Effect.Effect<SkillOperationExecuteResult | null, SkillOperationExecutorError> => {
-    const owner = activeOwner;
-    if (!owner || owner.requestKey !== context.requestKey) {
-      return Effect.succeed(null);
-    }
-    if (isSameReplayIdentity(owner.identity, context.identity)) {
-      return awaitOwner(owner, false, restore);
-    }
-    return Effect.fail(executorError("request-conflict"));
-  };
 
   const resolveExisting = Effect.fnUntraced(function* (context: ExecutionRequestContext) {
-    const running = yield* Effect.uninterruptibleMask((restore) =>
-      joinActiveOwner(context, restore),
-    );
-    if (running !== null) {
-      return running;
+    while (true) {
+      const slot = activeSlot;
+      if (slot !== null && slot.requestKey === context.requestKey) {
+        if (!isSameReplayIdentity(slot.identity, context.identity)) {
+          return yield* executorError("request-conflict");
+        }
+        if (slot.kind === "owner") {
+          return yield* awaitOwner(slot.owner, false);
+        }
+        yield* Deferred.await(slot.released);
+        continue;
+      }
+      const existing = yield* findOperationByRequest(context.request);
+      if (existing === undefined) {
+        return null;
+      }
+      return yield* replayExistingOperation(existing, context.identity);
     }
-    const existing = yield* findOperationByRequest(context.request);
-    if (existing === undefined) {
-      return null;
-    }
-    return yield* replayExistingOperation(existing, context.identity);
   });
 
   const runOwner = (
@@ -674,27 +637,24 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<OwnerSettlement, SkillOperationExecutorError> =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const persisted = yield* mapStopInterruption(
-          restore(findOperationByRequest(context.request)),
-        );
-        if (persisted !== undefined) {
-          const replay = yield* replayExistingOperation(persisted, context.identity);
-          return { kind: "result", value: replay } satisfies OwnerSettlement;
+        if (stopping) {
+          return yield* executorError("placement-unavailable");
         }
-
-        yield* liveGuard(owner);
         yield* Effect.mapError(
           reviews.peek(context.request.reviewId, context.reviewContext),
           toReviewRefusal,
         );
         const claimedReview = yield* claimReview(context);
-        owner.phase = "preparing";
 
-        const sealedPlan = yield* mapStopInterruption(restore(context.request.seal(claimedReview)));
+        const sealedPlan = yield* failUnavailableWhenStopping(
+          restore(context.request.seal(claimedReview)),
+        );
         if (!isPlanValidForReview(context.request.direction, claimedReview, sealedPlan)) {
           return yield* executorError("invalid-plan");
         }
-        yield* liveGuard(owner);
+        if (stopping) {
+          return yield* executorError("placement-unavailable");
+        }
         yield* claimReview(context);
 
         const liveAdmissionGuard = createLiveAdmissionGuard(context, sealedPlan);
@@ -753,7 +713,6 @@ const make = Effect.gen(function* () {
           return yield* Effect.failCause(initiatorCause);
         }
 
-        // Once journal.reserve commits, execution is server-owned and ignores owner.aborted (R-45).
         const reserveResult = reserveExit.value;
         if (reserveResult.kind === "existing") {
           const replay = yield* replayExistingOperation(reserveResult.operation, context.identity);
@@ -765,73 +724,125 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  // Load-bearing masked handoff (R-38 / R-44): register the initiator's waiter (waiters: 1) and
-  // publish activeOwner before Effect.forkIn, and record owner.fiber plus its exit observer as the
-  // child's first step so liveGuard and stop() see consistent state even if the parent yields.
-  const admit = (
-    context: ExecutionRequestContext,
-  ): Effect.Effect<SkillOperationExecuteResult | null, SkillOperationExecutorError> =>
-    Effect.uninterruptibleMask((restore) =>
-      Effect.gen(function* () {
-        yield* ensureOpen();
-        const joined = yield* joinActiveOwner(context, restore);
-        if (joined !== null) {
-          return joined;
-        }
-        yield* ensureOpen();
-        if (activeOwner !== null) {
+  // Before the hand-over, permit acquisition and receipt lookup run in the caller's own
+  // interruptible fiber. The hand-over itself is one uninterruptible step (R-48): final stop
+  // check, owner publication, and server-scoped fork. After it, only stop() or a failure ends
+  // the operation early; callers only await settlement.
+  const admit = Effect.fnUntraced(function* (context: ExecutionRequestContext) {
+    while (true) {
+      yield* ensureOpen();
+      const existingSlot = activeSlot;
+      if (existingSlot !== null) {
+        if (existingSlot.requestKey !== context.requestKey) {
           return null;
         }
+        if (!isSameReplayIdentity(existingSlot.identity, context.identity)) {
+          return yield* executorError("request-conflict");
+        }
+        if (existingSlot.kind === "owner") {
+          return yield* awaitOwner(existingSlot.owner, false);
+        }
+        yield* Deferred.await(existingSlot.released);
+        continue;
+      }
 
-        const owner: ActiveOperationOwner = {
-          requestKey: context.requestKey,
-          identity: context.identity,
-          phase: "admitting",
-          waiters: 1,
-          aborted: false,
-          fiber: null,
-          settled: Deferred.makeUnsafe(),
-        };
+      const admittingSlot: ActiveSlot = {
+        kind: "admitting",
+        requestKey: context.requestKey,
+        identity: context.identity,
+        released: Deferred.makeUnsafe<void>(),
+      };
+      activeSlot = admittingSlot;
 
-        let ownerSettled = false;
-        let ownerRegistered = false;
-        const onOwnerExit = (exit: Exit.Exit<OwnerSettlement, SkillOperationExecutorError>) => {
-          if (ownerSettled) {
-            return;
-          }
-          ownerSettled = true;
-          owner.phase = "done";
-          owner.fiber = null;
-          if (activeOwner === owner) {
-            activeOwner = null;
-          }
-          Deferred.doneUnsafe(owner.settled, exit);
-        };
-        const registerOwnerFiber = (
-          fiber: Fiber.Fiber<OwnerSettlement, SkillOperationExecutorError>,
-        ) => {
-          if (ownerRegistered || ownerSettled) {
-            return;
-          }
-          ownerRegistered = true;
-          owner.fiber = fiber;
-          fiber.addObserver(onOwnerExit);
-        };
+      const releaseAdmittingSlot = Effect.sync(() => {
+        if (activeSlot === admittingSlot) {
+          activeSlot = null;
+        }
+        Deferred.doneUnsafe(admittingSlot.released, Exit.void);
+      });
 
-        activeOwner = owner;
-        const runForkedOwner = Effect.withFiber((self) => {
-          registerOwnerFiber(self as Fiber.Fiber<OwnerSettlement, SkillOperationExecutorError>);
-          if (stopping) {
-            return Effect.fail(executorError("placement-unavailable"));
+      const handOverOutcome = yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const persisted = yield* failUnavailableWhenStopping(
+            findOperationByRequest(context.request),
+          );
+          if (persisted !== undefined) {
+            const replay = yield* replayExistingOperation(persisted, context.identity);
+            return { kind: "replayed", result: replay } as const;
           }
-          return runOwner(context, owner);
-        });
 
-        const fiber = yield* Effect.forkIn(runForkedOwner, drainScope);
-        registerOwnerFiber(fiber);
-        return yield* awaitOwner(owner, true, restore);
-      }),
-    );
+          const owner = yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              yield* ensureOpen();
+              const nextOwner: ActiveOperationOwner = {
+                requestKey: context.requestKey,
+                identity: context.identity,
+                phase: "preparing",
+                fiber: null,
+                settled: Deferred.makeUnsafe(),
+              };
+
+              let ownerSettled = false;
+              let ownerRegistered = false;
+              const onOwnerExit = (
+                exit: Exit.Exit<OwnerSettlement, SkillOperationExecutorError>,
+              ) => {
+                if (ownerSettled) {
+                  return;
+                }
+                ownerSettled = true;
+                nextOwner.phase = "done";
+                nextOwner.fiber = null;
+                if (activeSlot?.kind === "owner" && activeSlot.owner === nextOwner) {
+                  activeSlot = null;
+                }
+                Deferred.doneUnsafe(nextOwner.settled, exit);
+              };
+              const registerOwnerFiber = (
+                fiber: Fiber.Fiber<OwnerSettlement, SkillOperationExecutorError>,
+              ) => {
+                if (ownerRegistered || ownerSettled) {
+                  return;
+                }
+                ownerRegistered = true;
+                nextOwner.fiber = fiber;
+                fiber.addObserver(onOwnerExit);
+              };
+
+              const runForkedOwner = Effect.withFiber((self) => {
+                registerOwnerFiber(
+                  self as Fiber.Fiber<OwnerSettlement, SkillOperationExecutorError>,
+                );
+                if (stopping) {
+                  return Effect.fail(executorError("placement-unavailable"));
+                }
+                return runOwner(context, nextOwner);
+              });
+
+              activeSlot = {
+                kind: "owner",
+                requestKey: nextOwner.requestKey,
+                identity: nextOwner.identity,
+                owner: nextOwner,
+              };
+              Deferred.doneUnsafe(admittingSlot.released, Exit.void);
+              const fiber = yield* Effect.forkIn(runForkedOwner, drainScope);
+              registerOwnerFiber(fiber);
+              return nextOwner;
+            }),
+          );
+
+          return { kind: "handed-over", owner } as const;
+        }),
+        releaseAdmittingSlot,
+      );
+
+      if (handOverOutcome.kind === "replayed") {
+        return handOverOutcome.result;
+      }
+      return yield* awaitOwner(handOverOutcome.owner, true);
+    }
+  });
 
   const execute = Effect.fn("SkillOperationExecutor.execute")(function* (
     request: SkillOperationExecuteRequest,
@@ -859,12 +870,14 @@ const make = Effect.gen(function* () {
       return yield* peekResult.failure;
     }
 
-    if (activeOwner !== null) {
+    if (activeSlot !== null) {
       const recovered = yield* resolveExisting(context);
       if (recovered !== null) {
         return recovered;
       }
-      return yield* executorError("busy");
+      if (activeSlot !== null) {
+        return yield* executorError("busy");
+      }
     }
 
     if (request.prepare) {
@@ -888,12 +901,12 @@ const make = Effect.gen(function* () {
 
   const stop = Effect.fn("SkillOperationExecutor.stop")(function* () {
     stopping = true;
-    const owner = activeOwner;
-    if (owner?.fiber) {
-      if (isBeforeExecution(owner)) {
-        yield* Fiber.interrupt(owner.fiber);
+    const slot = activeSlot;
+    if (slot?.kind === "owner" && slot.owner.fiber) {
+      if (canInterruptOnStop(slot.owner)) {
+        yield* Fiber.interrupt(slot.owner.fiber);
       } else {
-        yield* Fiber.await(owner.fiber);
+        yield* Fiber.await(slot.owner.fiber);
       }
     }
     yield* startup.stop();
