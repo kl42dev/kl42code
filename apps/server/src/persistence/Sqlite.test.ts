@@ -17,6 +17,11 @@ import * as SqlError from "effect/sql/SqlError";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import {
+  acquireIsolatedHomeFixture,
+  makeIsolatedServerConfig,
+} from "../auth/secretStoreIsolation.testkit.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { migrationManifest, runMigrations } from "./Migrations.ts";
@@ -192,12 +197,16 @@ const ownT3Home = Effect.fn(function* () {
   );
 });
 
-const migrateTo = (toMigrationInclusive?: number) =>
+const migrateTo = (toMigrationInclusive?: number, options?: { readonly wal?: boolean }) =>
   Effect.gen(function* () {
     const { dbPath } = yield* ServerConfig.ServerConfig;
-    yield* runMigrations({ toMigrationInclusive }).pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: dbPath })),
-    );
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      if (options?.wal !== false) {
+        yield* sql`PRAGMA journal_mode = WAL;`;
+      }
+      yield* runMigrations({ toMigrationInclusive });
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
   });
 
 const latestRecordedMigrationId = Effect.gen(function* () {
@@ -240,5 +249,313 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
 
       yield* Effect.void.pipe(Effect.provide(SqlitePersistence.layerCliConfig));
     }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
+  );
+
+  it.effect(
+    "migrates pending DB and legacy V1 import under closed-scope owner, then releases owner before CLI execution",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        // 1. Pending migration runs under closed-scope owner, then releases owner before body runs.
+        const fixture1 = yield* acquireIsolatedHomeFixture("t3-sqlite-pending-", {
+          createStateDir: true,
+        });
+        const config1 = yield* makeIsolatedServerConfig(fixture1);
+        const pendingId = migrationManifest.at(-2)![0];
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`PRAGMA journal_mode = WAL;`;
+          yield* runMigrations({ toMigrationInclusive: pendingId });
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: config1.dbPath })));
+
+        yield* Effect.gen(function* () {
+          // Owner lock was already released after closed-scope setup!
+          yield* Effect.scoped(
+            ServerOwnership.holdServerOwnershipLock(config1.serverRuntimeStatePath),
+          );
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ readonly id: number }>`
+            SELECT MAX(migration_id) AS id FROM effect_sql_migrations
+          `;
+          assert.equal(rows[0]?.id, migrationManifest.at(-1)![0]);
+        }).pipe(
+          Effect.provide(
+            SqlitePersistence.layerCliStorage("ordinary").pipe(
+              Layer.provide(ServerConfig.layer(config1)),
+            ),
+          ),
+        );
+
+        // 2. Legacy V1 import (state.sqlite -> statev2.sqlite) waits for owner branch, then releases owner.
+        const fixture2 = yield* acquireIsolatedHomeFixture("t3-sqlite-v1-import-", {
+          createStateDir: true,
+        });
+        const config2 = yield* makeIsolatedServerConfig(fixture2);
+        const v1Path = NodePath.join(config2.stateDir, "state.sqlite");
+        yield* runMigrations({ toMigrationInclusive: 52 }).pipe(
+          Effect.provide(NodeSqliteClient.layer({ filename: v1Path })),
+        );
+        assert.isFalse(yield* fs.exists(config2.dbPath));
+
+        yield* Effect.gen(function* () {
+          assert.isTrue(yield* fs.exists(config2.dbPath));
+          // Owner is already released before CLI body executes.
+          yield* Effect.scoped(
+            ServerOwnership.holdServerOwnershipLock(config2.serverRuntimeStatePath),
+          );
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ readonly id: number }>`
+            SELECT MAX(migration_id) AS id FROM effect_sql_migrations
+          `;
+          assert.equal(rows[0]?.id, migrationManifest.at(-1)![0]);
+        }).pipe(
+          Effect.provide(
+            SqlitePersistence.layerCliStorage("ordinary").pipe(
+              Layer.provide(ServerConfig.layer(config2)),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect("current WAL shared path incurs no setup writes and non-WAL uses owned setup", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* acquireIsolatedHomeFixture("t3-sqlite-nowrite-", {
+        createStateDir: true,
+      });
+      const config = yield* makeIsolatedServerConfig(fixture);
+      // Seed a current WAL DB with sqlite_stat1 populated and an abandoned .v2-import scratch dir.
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA journal_mode = WAL;`;
+        yield* runMigrations();
+        yield* sql`CREATE TABLE stat_probe(id INTEGER PRIMARY KEY)`;
+        yield* sql`INSERT INTO stat_probe VALUES (1)`;
+        yield* sql`ANALYZE stat_probe`;
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: config.dbPath })));
+      const scratchDir = NodePath.join(config.stateDir, ".v2-import-999999-abc123");
+      yield* fs.makeDirectory(scratchDir, { recursive: true });
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* ServerOwnership.holdServerOwnershipLock(config.serverRuntimeStatePath);
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const stats = yield* sql<{ readonly count: number }>`
+              SELECT COUNT(*) AS count FROM sqlite_stat1
+            `;
+            // Shared path did NOT clear sqlite_stat1 or sweep .v2-import scratch!
+            assert.isAbove(stats[0]?.count ?? 0, 0);
+            assert.isTrue(yield* fs.exists(scratchDir));
+          }).pipe(
+            Effect.provide(
+              SqlitePersistence.layerCliStorage("ordinary").pipe(
+                Layer.provide(ServerConfig.layer(config)),
+              ),
+            ),
+          );
+        }),
+      );
+
+      // Present non-WAL DB refuses while owned, and upgrades to WAL when unowned.
+      const nonWalFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-nonwal-", {
+        createStateDir: true,
+      });
+      const nonWalConfig = yield* makeIsolatedServerConfig(nonWalFixture);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA journal_mode = DELETE;`;
+        yield* runMigrations();
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: nonWalConfig.dbPath })));
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* ServerOwnership.holdServerOwnershipLock(nonWalConfig.serverRuntimeStatePath);
+          const ownedResult = yield* Effect.void.pipe(
+            Effect.provide(
+              SqlitePersistence.layerCliStorage("ordinary").pipe(
+                Layer.provide(ServerConfig.layer(nonWalConfig)),
+              ),
+            ),
+            Effect.result,
+          );
+          assert.equal(ownedResult._tag, "Failure");
+          if (ownedResult._tag === "Failure") {
+            assert.instanceOf(ownedResult.failure, SqlitePersistence.ServerOwnsDatabaseError);
+          }
+        }),
+      );
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const mode = yield* sql<{ readonly journal_mode: string }>`PRAGMA journal_mode`;
+        assert.equal(mode[0]?.journal_mode.toLowerCase(), "wal");
+      }).pipe(
+        Effect.provide(
+          SqlitePersistence.layerCliStorage("ordinary").pipe(
+            Layer.provide(ServerConfig.layer(nonWalConfig)),
+          ),
+        ),
+      );
+    }),
+  );
+
+  it.effect(
+    "live mode rejects missing, pending, and non-WAL DB without trying ownership, and preserves corrupt/incompatible errors and reentry mismatch",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+
+        // 1. Live mode rejects missing DB without creating stateDir or trying ownership.
+        const missingFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-live-missing-");
+        const missingConfig = yield* makeIsolatedServerConfig(missingFixture);
+        const missingErr = yield* Effect.void.pipe(
+          Effect.provide(
+            SqlitePersistence.layerCliStorage("live").pipe(
+              Layer.provide(ServerConfig.layer(missingConfig)),
+            ),
+          ),
+          Effect.flip,
+        );
+        assert.equal(missingErr._tag, "CliDatabaseNotReadyError");
+        if (missingErr._tag === "CliDatabaseNotReadyError") {
+          assert.equal(missingErr.reason, "missing");
+        }
+        assert.isFalse(yield* fs.exists(missingConfig.stateDir));
+
+        // 2. Live mode rejects pending DB and non-WAL DB without modifying them.
+        const pendingFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-live-pending-", {
+          createStateDir: true,
+        });
+        const pendingConfig = yield* makeIsolatedServerConfig(pendingFixture);
+        const pendingId = migrationManifest.at(-2)![0];
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`PRAGMA journal_mode = WAL;`;
+          yield* runMigrations({ toMigrationInclusive: pendingId });
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: pendingConfig.dbPath })));
+        const pendingErr = yield* Effect.void.pipe(
+          Effect.provide(
+            SqlitePersistence.layerCliStorage("live").pipe(
+              Layer.provide(ServerConfig.layer(pendingConfig)),
+            ),
+          ),
+          Effect.flip,
+        );
+        assert.equal(pendingErr._tag, "CliDatabaseNotReadyError");
+        if (pendingErr._tag === "CliDatabaseNotReadyError") {
+          assert.equal(pendingErr.reason, "pending");
+        }
+
+        const nonWalFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-live-nonwal-", {
+          createStateDir: true,
+        });
+        const nonWalConfig = yield* makeIsolatedServerConfig(nonWalFixture);
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`PRAGMA journal_mode = DELETE;`;
+          yield* runMigrations();
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: nonWalConfig.dbPath })));
+        const nonWalErr = yield* Effect.void.pipe(
+          Effect.provide(
+            SqlitePersistence.layerCliStorage("live").pipe(
+              Layer.provide(ServerConfig.layer(nonWalConfig)),
+            ),
+          ),
+          Effect.flip,
+        );
+        assert.equal(nonWalErr._tag, "CliDatabaseNotReadyError");
+        if (nonWalErr._tag === "CliDatabaseNotReadyError") {
+          assert.equal(nonWalErr.reason, "non_wal");
+        }
+
+        // 3. Corrupt DB and incompatible migration ledger preserve their failure paths.
+        const corruptFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-corrupt-", {
+          createStateDir: true,
+        });
+        const corruptConfig = yield* makeIsolatedServerConfig(corruptFixture);
+        yield* fs.writeFileString(corruptConfig.dbPath, "definitely not sqlite\n");
+        const corruptErr = yield* Effect.void.pipe(
+          Effect.provide(
+            SqlitePersistence.layerCliStorage("ordinary").pipe(
+              Layer.provide(ServerConfig.layer(corruptConfig)),
+            ),
+          ),
+          Effect.flip,
+        );
+        assert.isTrue(SqlError.isSqlError(corruptErr));
+        assert.include(corruptErr.message, corruptConfig.dbPath);
+
+        const incompatFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-incompat-", {
+          createStateDir: true,
+        });
+        const incompatConfig = yield* makeIsolatedServerConfig(incompatFixture);
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`PRAGMA journal_mode = WAL;`;
+          yield* sql`CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY NOT NULL, created_at DATETIME NOT NULL DEFAULT current_timestamp, name VARCHAR(255) NOT NULL)`;
+          yield* sql`INSERT INTO effect_sql_migrations (migration_id, name) VALUES (999, 'FutureUnknownMigration')`;
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: incompatConfig.dbPath })));
+        const incompatErr = yield* Effect.void.pipe(
+          Effect.provide(
+            SqlitePersistence.layerCliStorage("ordinary").pipe(
+              Layer.provide(ServerConfig.layer(incompatConfig)),
+            ),
+          ),
+          Effect.flip,
+        );
+        assert.equal(incompatErr._tag, "MigrationError");
+
+        // 4. Competing change at reentry (restore journal planted before reentry) fails instead of running with stale proof.
+        const reentryFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-reentry-", {
+          createStateDir: true,
+        });
+        const reentryConfig = yield* makeIsolatedServerConfig(reentryFixture);
+        const reentryErr = yield* Effect.void.pipe(
+          Effect.provide(
+            SqlitePersistence.layerCliStorage("ordinary", {
+              onBeforeReentry: fs.writeFileString(
+                NodePath.join(reentryConfig.stateDir, "environment-restore-journal.json"),
+                '{"version":1}\n',
+              ),
+            }).pipe(Layer.provide(ServerConfig.layer(reentryConfig))),
+          ),
+          Effect.flip,
+        );
+        assert.equal(reentryErr._tag, "SecretStoreAdmissionError");
+        if (reentryErr._tag === "SecretStoreAdmissionError") {
+          assert.equal(reentryErr.reason, "restore_journal");
+        }
+
+        // 5. Exclusive lock prevents reentry cleanly.
+        const busyReentryFixture = yield* acquireIsolatedHomeFixture("t3-sqlite-reentry-busy-", {
+          createStateDir: true,
+        });
+        const busyReentryConfig = yield* makeIsolatedServerConfig(busyReentryFixture);
+        let held: ReturnType<typeof acquireLayoutLock> | undefined;
+        try {
+          const busyErr = yield* Effect.void.pipe(
+            Effect.provide(
+              SqlitePersistence.layerCliStorage("ordinary", {
+                onBeforeReentry: Effect.sync(() => {
+                  held = acquireLayoutLock(busyReentryConfig.stateDir, {
+                    mode: "exclusive",
+                    busyTimeoutMs: 0,
+                    createIfMissing: false,
+                  });
+                }),
+              }).pipe(Layer.provide(ServerConfig.layer(busyReentryConfig))),
+            ),
+            Effect.flip,
+          );
+          assert.equal(busyErr._tag, "SecretStoreAdmissionError");
+          if (busyErr._tag === "SecretStoreAdmissionError") {
+            assert.equal(busyErr.reason, "busy");
+          }
+        } finally {
+          held?.release();
+        }
+      }),
   );
 });

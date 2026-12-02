@@ -55,10 +55,35 @@ const runWithEnvironmentAuth = Effect.fn("auth.runWithEnvironmentAuth")(function
 });
 
 /** Access changes go through a running server, which applies them to its open connections. */
-const changeAccess = <A, E, R, E2, R2>(change: {
-  readonly viaServer: (client: RunningServer.ServerClient) => Effect.Effect<A, E, R>;
-  readonly locally: Effect.Effect<A, E2, R2>;
-}) => RunningServer.changeState({ scopes: [AuthAccessWriteScope], ...change });
+const runAccessChange = Effect.fn("auth.runAccessChange")(function* <A, E, R, E2, R2>(
+  flags: CliAuthLocationFlags,
+  change: {
+    readonly viaServer: (
+      client: RunningServer.ServerClient,
+      environmentAuth: EnvironmentAuth.EnvironmentAuth["Service"],
+    ) => Effect.Effect<A, E, R>;
+    readonly locally: (
+      environmentAuth: EnvironmentAuth.EnvironmentAuth["Service"],
+    ) => Effect.Effect<A, E2, R2>;
+  },
+) {
+  const logLevel = yield* GlobalFlag.LogLevel;
+  const config = yield* resolveCliAuthConfig(flags, logLevel);
+  const minimumLogLevel = config.logLevel;
+  return yield* RunningServer.changeState({
+    scopes: [AuthAccessWriteScope],
+    viaServer: change.viaServer,
+    locally: EnvironmentAuth.EnvironmentAuth.pipe(
+      Effect.flatMap(change.locally),
+      Effect.provide(
+        EnvironmentAuth.layerOwnedRuntime.pipe(Layer.provide(ServerConfig.layer(config))),
+      ),
+    ),
+  }).pipe(
+    Effect.provide(ServerConfig.layer(config)),
+    Effect.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
+  );
+});
 
 const ttlFlag = Flag.String("ttl").pipe(
   Flag.withSchema(DurationFromString),
@@ -165,22 +190,20 @@ const pairingRevokeCommand = Command.make("revoke", {
 }).pipe(
   Command.withDescription("Revoke an active client pairing token."),
   Command.withHandler((flags) =>
-    runWithEnvironmentAuth(flags, (environmentAuth) =>
-      Effect.gen(function* () {
-        const revoked = yield* changeAccess({
-          viaServer: (client) =>
-            client.auth
-              .revokePairingLink({ headers: {}, payload: { id: flags.id } })
-              .pipe(Effect.map((result) => result.revoked)),
-          locally: environmentAuth.revokePairingLink(flags.id),
-        });
-        yield* Console.log(
-          revoked
-            ? `Revoked pairing credential ${flags.id}.\n`
-            : `No active pairing credential found for ${flags.id}.\n`,
-        );
-      }),
-    ),
+    Effect.gen(function* () {
+      const revoked = yield* runAccessChange(flags, {
+        viaServer: (client) =>
+          client.auth
+            .revokePairingLink({ headers: {}, payload: { id: flags.id } })
+            .pipe(Effect.map((result) => result.revoked)),
+        locally: (environmentAuth) => environmentAuth.revokePairingLink(flags.id),
+      });
+      yield* Console.log(
+        revoked
+          ? `Revoked pairing credential ${flags.id}.\n`
+          : `No active pairing credential found for ${flags.id}.\n`,
+      );
+    }),
   ),
 );
 
@@ -216,69 +239,131 @@ const verificationCodeArgument = Argument.String("code").pipe(
   Argument.withDescription("The code the device shows, such as `K7QM-2XFD`."),
 );
 
+export const runConnectDeviceApprove = Effect.fn("auth.runConnectDeviceApprove")(function* (
+  flags: CliAuthLocationFlags & { readonly code: string },
+  options?: { readonly onAfterPreLookup?: Effect.Effect<void, unknown> },
+) {
+  // Pre-lookup in its own closed admitted scope so no layout lease stays open into changeState.
+  const preLookupMatched = yield* runWithEnvironmentAuth(flags, (environmentAuth) =>
+    environmentAuth
+      .connectRequestsShowingCode(flags.code)
+      .pipe(
+        Effect.map(
+          ([pairingLinkId, ...others]) => pairingLinkId !== undefined && others.length === 0,
+        ),
+      ),
+  );
+  if (options?.onAfterPreLookup !== undefined) {
+    yield* options.onAfterPreLookup;
+  }
+  const approved =
+    preLookupMatched &&
+    (yield* runAccessChange(flags, {
+      viaServer: Effect.fn("auth.approveConnectDevice.viaServer")(
+        function* (client, environmentAuth) {
+          const [pairingLinkId, ...others] = yield* environmentAuth.connectRequestsShowingCode(
+            flags.code,
+          );
+          if (pairingLinkId === undefined || others.length > 0) {
+            return false;
+          }
+          return yield* client.auth
+            .approveConnectDevice({ headers: {}, payload: { pairingLinkId } })
+            .pipe(Effect.map((result) => result.approved));
+        },
+      ),
+      locally: Effect.fn("auth.approveConnectDevice.locally")(function* (environmentAuth) {
+        const [pairingLinkId, ...others] = yield* environmentAuth.connectRequestsShowingCode(
+          flags.code,
+        );
+        if (pairingLinkId === undefined || others.length > 0) {
+          return false;
+        }
+        return yield* environmentAuth.approveConnectDevice(pairingLinkId);
+      }),
+    }));
+  yield* Console.log(
+    approved
+      ? `Approved ${flags.code}. The device connects on its next try.\n`
+      : `No device waiting for approval shows ${flags.code}.\n`,
+  );
+});
+
 const connectDeviceApproveCommand = Command.make("approve", {
   ...authLocationFlags,
   code: verificationCodeArgument,
 }).pipe(
   Command.withDescription("Approve the waiting T3 Connect device that shows this code."),
-  Command.withHandler((flags) =>
-    runWithEnvironmentAuth(flags, (environmentAuth) =>
-      Effect.gen(function* () {
-        const [pairingLinkId, ...others] = yield* environmentAuth.connectRequestsShowingCode(
-          flags.code,
-        );
-        // Two waiting devices that share a code are ambiguous; approve neither.
-        const approved =
-          pairingLinkId !== undefined &&
-          others.length === 0 &&
-          (yield* changeAccess({
-            viaServer: (client) =>
-              client.auth
-                .approveConnectDevice({ headers: {}, payload: { pairingLinkId } })
-                .pipe(Effect.map((result) => result.approved)),
-            locally: environmentAuth.approveConnectDevice(pairingLinkId),
-          }));
-        yield* Console.log(
-          approved
-            ? `Approved ${flags.code}. The device connects on its next try.\n`
-            : `No device waiting for approval shows ${flags.code}.\n`,
-        );
-      }),
-    ),
-  ),
+  Command.withHandler((flags) => runConnectDeviceApprove(flags)),
 );
+
+export const runConnectDeviceRevoke = Effect.fn("auth.runConnectDeviceRevoke")(function* (
+  flags: CliAuthLocationFlags & { readonly code: string },
+  options?: { readonly onAfterPreLookup?: Effect.Effect<void, unknown> },
+) {
+  // Pre-lookup in its own closed admitted scope so no layout lease stays open into changeState.
+  const preLookup = yield* runWithEnvironmentAuth(flags, (environmentAuth) =>
+    environmentAuth
+      .connectDevicesShowingCode(flags.code)
+      .pipe(
+        Effect.map(([device, ...others]) =>
+          device === undefined
+            ? ("not_found" as const)
+            : others.length > 0
+              ? ("ambiguous" as const)
+              : ("matched" as const),
+        ),
+      ),
+  );
+  if (preLookup === "not_found") {
+    return yield* Console.log(`No trusted device shows ${flags.code}.\n`);
+  }
+  if (preLookup === "ambiguous") {
+    return yield* Console.log(
+      `More than one trusted device shows ${flags.code}; revoke it from a client.\n`,
+    );
+  }
+  if (options?.onAfterPreLookup !== undefined) {
+    yield* options.onAfterPreLookup;
+  }
+  const outcome = yield* runAccessChange(flags, {
+    viaServer: Effect.fn("auth.revokeConnectDevice.viaServer")(function* (client, environmentAuth) {
+      const [device, ...others] = yield* environmentAuth.connectDevicesShowingCode(flags.code);
+      if (device === undefined) return "not_found" as const;
+      if (others.length > 0) return "ambiguous" as const;
+      const result = yield* client.auth.revokeConnectDevice({
+        headers: {},
+        payload: { proofKeyThumbprint: device.proofKeyThumbprint },
+      });
+      return result.revoked ? ("revoked" as const) : ("not_found" as const);
+    }),
+    locally: Effect.fn("auth.revokeConnectDevice.locally")(function* (environmentAuth) {
+      const [device, ...others] = yield* environmentAuth.connectDevicesShowingCode(flags.code);
+      if (device === undefined) return "not_found" as const;
+      if (others.length > 0) return "ambiguous" as const;
+      const revoked = yield* environmentAuth.revokeConnectDevice(device.proofKeyThumbprint);
+      return revoked ? ("revoked" as const) : ("not_found" as const);
+    }),
+  });
+  if (outcome === "not_found") {
+    return yield* Console.log(`No trusted device shows ${flags.code}.\n`);
+  }
+  if (outcome === "ambiguous") {
+    return yield* Console.log(
+      `More than one trusted device shows ${flags.code}; revoke it from a client.\n`,
+    );
+  }
+  yield* Console.log(
+    `Revoked ${flags.code}. If approval for new devices is off, it can connect again on its own.\n`,
+  );
+});
 
 const connectDeviceRevokeCommand = Command.make("revoke", {
   ...authLocationFlags,
   code: verificationCodeArgument,
 }).pipe(
   Command.withDescription("Stop trusting a T3 Connect device and end its sessions."),
-  Command.withHandler((flags) =>
-    runWithEnvironmentAuth(flags, (environmentAuth) =>
-      Effect.gen(function* () {
-        const [device, ...others] = yield* environmentAuth.connectDevicesShowingCode(flags.code);
-        if (device === undefined) {
-          return yield* Console.log(`No trusted device shows ${flags.code}.\n`);
-        }
-        if (others.length > 0) {
-          return yield* Console.log(
-            `More than one trusted device shows ${flags.code}; revoke it from a client.\n`,
-          );
-        }
-        const { proofKeyThumbprint } = device;
-        yield* changeAccess({
-          viaServer: (client) =>
-            client.auth
-              .revokeConnectDevice({ headers: {}, payload: { proofKeyThumbprint } })
-              .pipe(Effect.map((result) => result.revoked)),
-          locally: environmentAuth.revokeConnectDevice(proofKeyThumbprint),
-        });
-        yield* Console.log(
-          `Revoked ${flags.code}. If approval for new devices is off, it can connect again on its own.\n`,
-        );
-      }),
-    ),
-  ),
+  Command.withHandler((flags) => runConnectDeviceRevoke(flags)),
 );
 
 const connectDeviceCommand = Command.make("connect-device").pipe(
@@ -356,22 +441,20 @@ const sessionRevokeCommand = Command.make("revoke", {
     "Revoke an active session. A T3 Connect device's session takes the device's trust and other sessions with it; if approval for new devices is off, the device can connect again on its own.",
   ),
   Command.withHandler((flags) =>
-    runWithEnvironmentAuth(flags, (environmentAuth) =>
-      Effect.gen(function* () {
-        const revoked = yield* changeAccess({
-          viaServer: (client) =>
-            client.auth
-              .revokeClient({ headers: {}, payload: { sessionId: flags.sessionId } })
-              .pipe(Effect.map((result) => result.revoked)),
-          locally: environmentAuth.revokeClient(flags.sessionId),
-        });
-        yield* Console.log(
-          revoked
-            ? `Revoked session ${flags.sessionId}.\n`
-            : `No active session found for ${flags.sessionId}.\n`,
-        );
-      }),
-    ),
+    Effect.gen(function* () {
+      const revoked = yield* runAccessChange(flags, {
+        viaServer: (client) =>
+          client.auth
+            .revokeClient({ headers: {}, payload: { sessionId: flags.sessionId } })
+            .pipe(Effect.map((result) => result.revoked)),
+        locally: (environmentAuth) => environmentAuth.revokeClient(flags.sessionId),
+      });
+      yield* Console.log(
+        revoked
+          ? `Revoked session ${flags.sessionId}.\n`
+          : `No active session found for ${flags.sessionId}.\n`,
+      );
+    }),
   ),
 );
 

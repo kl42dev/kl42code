@@ -973,17 +973,17 @@ describe("scripted auth output", () => {
       ["auth", "session", "list", "--json"],
       ["auth", "pairing", "list", "--json"],
     ].map((command) => ({ command, label: command.join(" ") })),
-  )("prints only the result for $label after removing an abandoned upload", ({ command }) =>
+  )("prints only the result for $label without running server attachment sweeps", ({ command }) =>
     Effect.gen(function* () {
       const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cli-quiet-test-"));
       const attachmentsDir = NodePath.join(baseDir, "userdata", "attachments");
       NodeFS.mkdirSync(attachmentsDir, { recursive: true });
-      // An abandoned upload makes config resolution log that it removed it.
+      // CLI config resolution and DB opens do not run the server's attachment sweep.
       const abandoned = NodePath.join(attachmentsDir, "abandoned.part");
       NodeFS.writeFileSync(abandoned, "");
       const jan2020Seconds = 1_577_836_800;
       NodeFS.utimesSync(abandoned, jan2020Seconds, jan2020Seconds);
-      // The sweep reads Clock, so a week past the upload's mtime makes it expired.
+      // The sweep reads Clock, so a week past the upload's mtime would have expired it if run.
       yield* TestClock.setTime((jan2020Seconds + 7 * 24 * 60 * 60) * 1000);
 
       const lines = yield* provideCliTestLayers(
@@ -993,7 +993,7 @@ describe("scripted auth output", () => {
         }),
       );
 
-      assert.isFalse(NodeFS.existsSync(abandoned));
+      assert.isTrue(NodeFS.existsSync(abandoned));
       assert.lengthOf(lines, 1);
       const output = String(lines[0]);
       if (command.includes("--json")) {

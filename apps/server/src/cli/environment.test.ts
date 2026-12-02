@@ -4,17 +4,25 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
 import * as NetService from "@t3tools/shared/Net";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 
+import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import {
+  acquireIsolatedHomeFixture,
+  makeIsolatedServerConfig,
+} from "../auth/secretStoreIsolation.testkit.ts";
 import { cli } from "../binCli.ts";
 import * as ServerConfig from "../config.ts";
+import { migrationManifest, runMigrations } from "../persistence/Migrations.ts";
 import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
 
 const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
@@ -122,4 +130,61 @@ it.effect("links a file of environments, reports each line, and fails when one d
       expect(redacted).not.toMatch(/alice|hunter2|s3cret/);
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
+
+it.effect(
+  "environment peer-link CLI migrates a pending DB through one ordered CLI storage graph and refuses fenced homes",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* acquireIsolatedHomeFixture("t3-env-cli-pending-", {
+          createStateDir: true,
+        });
+        const config = yield* makeIsolatedServerConfig(fixture);
+        const pendingId = migrationManifest.at(-2)![0];
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`PRAGMA journal_mode = WAL;`;
+          yield* runMigrations({ toMigrationInclusive: pendingId });
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: config.dbPath })));
+
+        // Running `t3 environment list` against a pending DB migrates once under closed-scope owner,
+        // then runs PeerLinks/ServerEnvironment/ServerSettings under shared admission and releases locks.
+        yield* runCli(["environment", "list", "--json", "--base-dir", fixture.baseDir]).pipe(
+          Effect.provide(fixture.hostLayer),
+        );
+        const rows = yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ readonly id: number }>`
+            SELECT MAX(migration_id) AS id FROM effect_sql_migrations
+          `;
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: config.dbPath })));
+        expect(rows[0]?.id).toBe(migrationManifest.at(-1)![0]);
+        // Lock was released cleanly after CLI completed.
+        const exclusive = acquireLayoutLock(fixture.stateDir, {
+          mode: "exclusive",
+          busyTimeoutMs: 0,
+          createIfMissing: false,
+        });
+        exclusive.release();
+
+        // Fenced home refuses before touching DB or creating environment-id.
+        const fenced = yield* acquireIsolatedHomeFixture("t3-env-cli-fenced-", {
+          createStateDir: true,
+        });
+        const fencedConfig = yield* makeIsolatedServerConfig(fenced);
+        yield* fs.writeFileString(
+          NodePath.join(fenced.stateDir, "environment-restore-journal.json"),
+          '{"version":1}\n',
+        );
+        const fencedErr = yield* runCli(["environment", "list", "--base-dir", fenced.baseDir]).pipe(
+          Effect.provide(fenced.hostLayer),
+          Effect.flip,
+        );
+        expect(fencedErr._tag).toBe("SecretStoreAdmissionError");
+        expect(yield* fs.exists(fencedConfig.environmentIdPath)).toBe(false);
+        expect(yield* fs.exists(fencedConfig.dbPath)).toBe(false);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );

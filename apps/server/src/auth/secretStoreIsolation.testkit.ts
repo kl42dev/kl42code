@@ -4,8 +4,12 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
+import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+
+import * as ServerConfig from "../config.ts";
 
 const CLEARED_MANAGER_AND_HOME_ENV_KEYS = [
   "T3CODE_HOME",
@@ -169,3 +173,50 @@ export const acquireIsolatedHomeFixture = (
     Effect.sync(() => createIsolatedHomeFixture(prefix, options)),
     (fixture) => Effect.sync(() => fixture.dispose()),
   );
+
+/** Build a pure `ServerConfig` for an isolated fixture without touching the filesystem. */
+export const makeIsolatedServerConfig = Effect.fn("testkit.makeIsolatedServerConfig")(function* (
+  fixture: Pick<IsolatedHomeFixture, "fixtureRoot" | "baseDir">,
+  overrides?: Partial<ServerConfig.ServerConfig["Service"]>,
+) {
+  const derivedPaths = yield* ServerConfig.deriveServerPaths(fixture.baseDir, undefined, {
+    baseDirIsExplicit: true,
+  });
+  return ServerConfig.ServerConfig.of({
+    logLevel: "Error",
+    traceMinLevel: "Info",
+    traceTimingEnabled: false,
+    traceBatchWindowMs: 200,
+    traceMaxBytes: 1024,
+    traceMaxFiles: 1,
+    otlpTracesUrl: undefined,
+    otlpMetricsUrl: undefined,
+    otlpLogsUrl: undefined,
+    otlpTracesExport: DEFAULT_SIGNAL_EXPORT,
+    otlpMetricsExport: DEFAULT_SIGNAL_EXPORT,
+    otlpLogsExport: DEFAULT_SIGNAL_EXPORT,
+    otelEnvironment: OtelEnvironment.none,
+    cwd: fixture.fixtureRoot,
+    baseDir: fixture.baseDir,
+    ...derivedPaths,
+    mode: "web",
+    autoBootstrapProjectFromCwd: false,
+    logWebSocketEvents: false,
+    tailscaleServeEnabled: false,
+    tailscaleServePort: 443,
+    port: 0,
+    host: "127.0.0.1",
+    desktopBootstrapToken: undefined,
+    desktopTelemetryFd: undefined,
+    desktopTelemetryControlFd: undefined,
+    desktopBrowserFd: undefined,
+    desktopBrowserControlFd: undefined,
+    resourceMonitorPath: undefined,
+    staticDir: undefined,
+    devUrl: undefined,
+    devAllowedOrigins: [],
+    noBrowser: true,
+    startupPresentation: "headless",
+    ...overrides,
+  });
+});

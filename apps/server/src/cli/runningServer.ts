@@ -2,6 +2,7 @@ import { type AuthEnvironmentScope, EnvironmentHttpApi } from "@t3tools/contract
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -12,7 +13,9 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerConfig from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import {
@@ -84,9 +87,21 @@ const isUnanswered = (cause: unknown) =>
   Cause.isTimeoutError(cause) ||
   (HttpClientError.isHttpClientError(cause) && cause.response === undefined);
 
+const provideDefaultProcessRunner = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.serviceOption(ProcessRunner.ProcessRunner).pipe(
+    Effect.flatMap((existing) =>
+      Option.isSome(existing)
+        ? effect.pipe(Effect.provideService(ProcessRunner.ProcessRunner, existing.value))
+        : effect.pipe(Effect.provide(ProcessRunner.layer)),
+    ),
+  );
+
+const isCliDatabaseNotReadyError = Schema.is(SqlitePersistence.CliDatabaseNotReadyError);
+
 /**
  * Makes a change through the running server, so the server applies it and its clients see it.
- * With no server, makes it locally while holding the ownership lock, so none starts midway.
+ * With no server, makes it locally while holding owner -> shared layout, so none starts midway.
+ * Live admission closes completely (including CLI session revocation) before any local fallback.
  */
 export const changeState = Effect.fn("RunningServer.changeState")(function* <A, E, R, E2, R2>({
   scopes,
@@ -94,32 +109,75 @@ export const changeState = Effect.fn("RunningServer.changeState")(function* <A, 
   locally,
 }: {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
-  readonly viaServer: (client: ServerClient) => Effect.Effect<A, E, R>;
+  readonly viaServer: (
+    client: ServerClient,
+    environmentAuth: EnvironmentAuth.EnvironmentAuth["Service"],
+  ) => Effect.Effect<A, E, R>;
   readonly locally: Effect.Effect<A, E2, R2>;
 }) {
-  const { serverRuntimeStatePath } = yield* ServerConfig.ServerConfig;
+  const config = yield* ServerConfig.ServerConfig;
+  const { serverRuntimeStatePath } = config;
   const changeLocally = <E3>(
     ifServerRuns: (error: ServerOwnership.ServerAlreadyRunningError) => Effect.Effect<never, E3>,
   ) =>
-    ServerOwnership.acquireServerOwnership(serverRuntimeStatePath).pipe(
-      Effect.provide(ProcessRunner.layer),
-      Effect.catchTags({ ServerAlreadyRunningError: ifServerRuns }),
-      Effect.andThen(locally),
-      // The lock proves the recorded server is gone; drop its record once the change lands.
-      Effect.tap(() => clearPersistedServerRuntimeState(serverRuntimeStatePath)),
-      Effect.scoped,
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* ServerConfig.ensureMinimalStateDirectory(config.stateDir).pipe(
+          Effect.mapError(
+            (cause) =>
+              new SecretStoreAdmission.SecretStoreAdmissionError({
+                reason: "unsafe_layout",
+                baseDir: config.baseDir,
+                stateDir: config.stateDir,
+                cause,
+              }),
+          ),
+        );
+        yield* ServerOwnership.acquireServerOwnership(serverRuntimeStatePath).pipe(
+          provideDefaultProcessRunner,
+          Effect.catchTags({ ServerAlreadyRunningError: ifServerRuns }),
+        );
+        const layoutLease = yield* SecretStoreAdmission.acquireLayoutAdmission({
+          baseDir: config.baseDir,
+          stateDir: config.stateDir,
+          mode: "shared",
+          busyTimeoutMs: 0,
+          createIfMissing: true,
+        });
+        // Run caller's local mutation in a nested scope so DB/store close BEFORE layoutLease & owner.
+        const result = yield* Effect.scoped(
+          locally.pipe(
+            Effect.provideService(SecretStoreAdmission.SecretStoreLayoutLease, layoutLease),
+          ),
+        );
+        // The lock proves the recorded server is gone; drop its record once the change lands.
+        yield* clearPersistedServerRuntimeState(serverRuntimeStatePath);
+        return result;
+      }),
     );
 
   const running = yield* readLiveServerRuntimeState(serverRuntimeStatePath);
   if (Option.isNone(running)) return yield* changeLocally(Effect.fail);
   const { origin } = running.value;
-  return yield* serverClient(origin, scopes).pipe(
-    Effect.flatMap(viaServer),
+  return yield* Effect.gen(function* () {
+    const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
+    const client = yield* serverClient(origin, scopes);
+    return yield* viaServer(client, environmentAuth);
+  }).pipe(
     Effect.timeout(REQUEST_TIMEOUT),
     Effect.scoped,
+    Effect.provide(
+      EnvironmentAuth.layerLiveRuntime.pipe(Layer.provide(ServerConfig.layer(config))),
+    ),
     // A refused connection reached no server, so the lock decides whether one still runs.
     Effect.catchIf(neverConnected, (cause) =>
       changeLocally(() => Effect.fail(new RunningServerUnreachableError({ origin, cause }))),
+    ),
+    // Live storage rejected missing/pending/non-WAL without sending a request; let owner decide.
+    Effect.catchIf(isCliDatabaseNotReadyError, () =>
+      changeLocally(({ stateDir }) =>
+        Effect.fail(new SqlitePersistence.ServerOwnsDatabaseError({ stateDir })),
+      ),
     ),
     // Once connected, the server may have made the change; writing it again could repeat it.
     Effect.catchIf(isUnanswered, (cause) =>
