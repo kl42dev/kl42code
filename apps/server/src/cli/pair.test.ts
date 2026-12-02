@@ -24,6 +24,9 @@ import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command, CliError } from "effect/cli";
 
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
+import { acquireLayoutLock } from "../auth/SecretStoreLock.ts";
+import { acquireIsolatedHomeFixture } from "../auth/secretStoreIsolation.testkit.ts";
 import { cli } from "../binCli.ts";
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
@@ -400,6 +403,71 @@ describe("t3 pair", () => {
         );
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "refuses --tailscale on a fenced or exclusively locked home before invoking tailscale serve",
+    () =>
+      withDescriptorServer((origin) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fixture = yield* acquireIsolatedHomeFixture("t3-pair-tailscale-admit-", {
+              createStateDir: true,
+            });
+            yield* persistServerRuntimeState({
+              path: NodePath.join(fixture.stateDir, "server-runtime.json"),
+              state: yield* makePersistedServerRuntimeState({
+                config: { host: "127.0.0.1", devUrl: undefined },
+                port: Number(new URL(origin).port),
+              }),
+            });
+
+            // 1. Fenced home refuses with SecretStoreAdmissionError before tailscale runs.
+            const journalPath = NodePath.join(fixture.stateDir, "environment-restore-journal.json");
+            NodeFS.writeFileSync(journalPath, '{"version":1}\n');
+            const fencedError = yield* provideCliTestLayers(
+              runCli(["pair", "--base-dir", fixture.baseDir, "--tailscale"]).pipe(
+                Effect.provide(fixture.hostLayer),
+                Effect.provideService(
+                  ChildProcessSpawner.ChildProcessSpawner,
+                  ChildProcessSpawner.make(() => Effect.die("tailscale must not run")),
+                ),
+                Effect.flip,
+              ),
+            );
+            assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(fencedError));
+            if (SecretStoreAdmission.isSecretStoreAdmissionError(fencedError)) {
+              assert.equal(fencedError.reason, "restore_journal");
+            }
+            NodeFS.unlinkSync(journalPath);
+
+            // 2. Exclusively locked home refuses with busy before tailscale runs.
+            const exclusive = acquireLayoutLock(fixture.stateDir, {
+              mode: "exclusive",
+              busyTimeoutMs: 0,
+              createIfMissing: true,
+            });
+            try {
+              const busyError = yield* provideCliTestLayers(
+                runCli(["pair", "--base-dir", fixture.baseDir, "--tailscale"]).pipe(
+                  Effect.provide(fixture.hostLayer),
+                  Effect.provideService(
+                    ChildProcessSpawner.ChildProcessSpawner,
+                    ChildProcessSpawner.make(() => Effect.die("tailscale must not run")),
+                  ),
+                  Effect.flip,
+                ),
+              );
+              assert.isTrue(SecretStoreAdmission.isSecretStoreAdmissionError(busyError));
+              if (SecretStoreAdmission.isSecretStoreAdmissionError(busyError)) {
+                assert.equal(busyError.reason, "busy");
+              }
+            } finally {
+              exclusive.release();
+            }
+          }),
+        ),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("ignores runtime state whose recorded pid is no longer alive", () =>

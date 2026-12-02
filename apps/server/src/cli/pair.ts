@@ -32,6 +32,7 @@ import { Command, Flag, GlobalFlag } from "effect/cli";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SecretStoreAdmission from "../auth/SecretStoreAdmission.ts";
 import * as ServerConfig from "../config.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -570,6 +571,7 @@ export const pairCommand = Command.make("pair", {
         });
       }
 
+      const config = yield* makePairServerConfig({ target, logLevel });
       const notes: Array<string> = [];
       let pairingBaseUrl: string;
       if (flags.tailscale) {
@@ -581,6 +583,17 @@ export const pairCommand = Command.make("pair", {
             "so Tailscale Serve cannot be turned on",
           );
         }
+        // Admit the home layout before configuring a persistent Tailscale Serve route,
+        // releasing the short lease before running tailscale subprocesses.
+        yield* Effect.scoped(
+          SecretStoreAdmission.acquireLayoutAdmission({
+            baseDir: config.baseDir,
+            stateDir: config.stateDir,
+            mode: "shared",
+            busyTimeoutMs: 250,
+            createIfMissing: true,
+          }),
+        );
         const resolved = yield* resolveTailscalePairingBase({
           target,
           servePort: flags.tailscaleServePort,
@@ -605,7 +618,6 @@ export const pairCommand = Command.make("pair", {
         }
       }
 
-      const config = yield* makePairServerConfig({ target, logLevel });
       const issued = yield* mintPairingLink({
         config,
         scopes: [...flags.scopes, ...(flags.allowDeviceSharing ? [AuthPeerDeviceShareScope] : [])],
