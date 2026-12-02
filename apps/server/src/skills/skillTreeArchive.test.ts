@@ -127,7 +127,7 @@ describe("skillTreeArchive", () => {
     assert.strictEqual(encodedA.archive.byteLength, encodedA.archive.bytes.byteLength);
 
     // Verify exact framed size formula matches encoded byteLength.
-    const expectedSize = entriesA.reduce(
+    const expectedSize = entriesA.reduce<number>(
       (sum, entry) =>
         sum +
         skillTreeArchiveRecordByteLength(

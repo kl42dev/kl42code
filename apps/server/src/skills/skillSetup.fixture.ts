@@ -209,6 +209,10 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
           "source" in plan
             ? Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" }))
             : ensureHost(tree.publishCopy(proof, expected, operationId, plan)),
+        captureTree: () =>
+          Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
+        publishArchive: () =>
+          Effect.fail(new Worker.SkillMutationWorkerError({ reason: "unsupported" })),
         observe: (...args) => ensureHost(tree.observe(...args)),
         createSetupParent: (proof, expected) => ensureHost(tree.createSetupParent(proof, expected)),
         createSetupClaudeParent: (proof, expected) =>
@@ -235,6 +239,20 @@ export const makeSetupHarness = Effect.fn("skillSetup.testHarness")(function* (
                 validJob.expected,
                 validJob.operationId,
                 validJob.plan,
+              );
+            case "captureTree":
+              return service.captureTree(validJob.proof as never, validJob.destination, {
+                ...(validJob.expected === undefined ? {} : { expected: validJob.expected }),
+                ...(validJob.maxArchiveBytes === undefined
+                  ? {}
+                  : { maxArchiveBytes: validJob.maxArchiveBytes }),
+              });
+            case "publishArchive":
+              return service.publishArchive(
+                validJob.proof as never,
+                validJob.expected,
+                validJob.operationId,
+                validJob.archive,
               );
             case "observe":
               return service.observe(validJob.proof as never, validJob.slot as never);

@@ -720,16 +720,17 @@ function verifyStagedArchive(
   }
   for (const item of staged.entries.slice(1)) {
     const expected = entriesByPath.get(item.path);
-    if (expected === undefined || expected.kind !== item.kind) {
+    if (expected === undefined) {
       conflict();
     }
     const expectedMode = maskSkillTreeArchiveMode(expected.mode);
     if (item.kind === "directory") {
-      if ((item.mode & ~0o2000) !== expectedMode) {
+      if (expected.kind !== "directory" || (item.mode & ~0o2000) !== expectedMode) {
         conflict();
       }
     } else {
       if (
+        expected.kind !== "file" ||
         item.mode !== expectedMode ||
         item.size !== BigInt(expected.bytes.byteLength) ||
         item.sha256 !== fileDigests.get(item.path)
