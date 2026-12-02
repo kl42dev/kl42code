@@ -105,11 +105,11 @@ export function digestSkillFileDescriptors(
 }
 
 /**
- * Canonical sibling-name fold key shared by Copy planning, Copy packet staging,
- * tree capture, and archive encode/decode (R-35, R-70, R-81).
+ * Sibling-name fold shared by Copy planning, Copy packet staging, tree capture and the archive
+ * codec. Lowercasing alone misses names APFS treats as one entry (sharp s and "ss", final sigma).
  */
 function foldSkillTreeEntryName(name: string): string {
-  return name.normalize("NFKC").toLowerCase();
+  return name.normalize("NFKC").toLowerCase().toUpperCase().normalize("NFKC").toLowerCase();
 }
 
 export interface SkillTreeSiblingCollision {

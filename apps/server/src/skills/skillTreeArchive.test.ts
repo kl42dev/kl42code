@@ -996,6 +996,24 @@ describe("skillTreeArchive", () => {
       ],
       "folded-sibling-collision",
     ],
+    [
+      "folded sibling collision (APFS full fold: stra\\u00dfe beside strasse)",
+      [
+        { kind: "directory", path: "", mode: 0o755 },
+        { kind: "file", path: "strasse", mode: 0o640, bytes: Uint8Array.of(1) },
+        { kind: "file", path: "stra\u00dfe", mode: 0o640, bytes: Uint8Array.of(2) },
+      ],
+      "folded-sibling-collision",
+    ],
+    [
+      "folded sibling collision (APFS full fold: final sigma beside sigma)",
+      [
+        { kind: "directory", path: "", mode: 0o755 },
+        { kind: "file", path: "\u03bf\u03b4\u03bf\u03c2", mode: 0o640, bytes: Uint8Array.of(1) },
+        { kind: "file", path: "\u03bf\u03b4\u03bf\u03c3", mode: 0o640, bytes: Uint8Array.of(2) },
+      ],
+      "folded-sibling-collision",
+    ],
   ];
 
   it.each(invalidEncodeCases)(
