@@ -17,6 +17,7 @@ import {
   ThreadTaskRequestId,
   TurnItemId,
   type ContextPolicyAttachment,
+  type ContextPolicyBinding,
   OrchestrationV2ThreadProjectionJson,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
@@ -28,11 +29,14 @@ import {
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
@@ -834,6 +838,17 @@ const makeBindingWatermarkFixture = (now: DateTime.Utc) => {
     nativeThreadId: "watermark-native-thread",
     generation: "watermark-generation",
   };
+  const binding = {
+    key: { source: "baseline" },
+    basis: { modelSelection, windowTokens: 200_000 },
+    attachment,
+    result: { status: "applied", target: { mode: "threshold", atTokens: 100_000 } },
+  } as const satisfies ContextPolicyBinding;
+  const launchBinding = (epoch: number): ContextPolicyBinding => ({
+    ...binding,
+    epoch,
+    claudeLaunch: { state: "retained", modelSelection: null, thresholdTokens: null },
+  });
   const threadCreated: OrchestrationV2DomainEvent = {
     id: EventId.make("watermark-thread-created"),
     type: "thread.created",
@@ -865,6 +880,34 @@ const makeBindingWatermarkFixture = (now: DateTime.Utc) => {
       lastVisitedAt: null,
     },
   };
+  const attached = {
+    id: EventId.make("launch-session-attached"),
+    type: "provider-session.attached",
+    threadId,
+    driver,
+    providerInstanceId,
+    occurredAt: now,
+    payload: {
+      id: attachment.providerSessionId,
+      driver,
+      providerInstanceId,
+      status: "ready",
+      cwd: "/workspace",
+      model: modelSelection.model,
+      capabilities: CodexProviderCapabilitiesV2,
+      extensionStatuses: [],
+      createdAt: now,
+      updatedAt: now,
+      lastError: null,
+    },
+  } as const satisfies OrchestrationV2DomainEvent;
+  const detached = {
+    id: EventId.make("launch-session-detached"),
+    type: "provider-session.detached",
+    threadId,
+    occurredAt: now,
+    payload: { providerSessionId: attachment.providerSessionId, detachedAt: now },
+  } as const satisfies OrchestrationV2DomainEvent;
   const snapshot = (input: {
     readonly id: string;
     readonly epoch?: number;
@@ -900,18 +943,15 @@ const makeBindingWatermarkFixture = (now: DateTime.Utc) => {
         ? {}
         : {
             contextPolicyBinding: {
-              key: { source: "baseline" },
-              basis: { modelSelection, windowTokens: 200_000 },
-              attachment,
+              ...binding,
               ...(input.epoch === undefined ? {} : { epoch: input.epoch }),
-              result: { status: "applied", target: { mode: "threshold", atTokens: 100_000 } },
             },
           }),
       createdAt: now,
       updatedAt: now,
     },
   });
-  return { threadId, attachment, threadCreated, snapshot };
+  return { threadId, attachment, threadCreated, snapshot, attached, detached, launchBinding };
 };
 
 it.effect("reads the committed policy owner from the projection after eviction", () =>
@@ -1358,56 +1398,210 @@ it.effect("keeps the invalidated binding epoch watermark across a server restart
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("uses the base SQL statement count across an ordinary Claude turn", () =>
+it.effect.each(["no window", "invalidation", "detach"] as const)(
+  "uses the base SQL statement count across an ordinary Claude turn after %s",
+  (cause) =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const { threadId, threadCreated, attachment, attached, detached, launchBinding, snapshot } =
+        makeBindingWatermarkFixture(now);
+      yield* sink.write({
+        events: [
+          threadCreated,
+          ...(cause === "no window" ? [] : [attached]),
+          snapshot({ id: "ordinary-idle", withBinding: false }),
+        ],
+      });
+      if (cause !== "no window") {
+        const applied = yield* sink.updateClaudeLaunchBinding({
+          eventId: EventId.make("ordinary-previous-launch"),
+          threadId,
+          binding: launchBinding(1),
+          occurredAt: now,
+        });
+        assert.lengthOf(applied, 1);
+        if (cause === "detach") {
+          yield* sink.write({ events: [detached] });
+        } else {
+          const cleared = yield* sink.invalidateContextPolicyBinding({
+            eventId: EventId.make("ordinary-launch-invalidated"),
+            threadId,
+            attachment,
+            throughEpoch: 1,
+            occurredAt: now,
+          });
+          assert.lengthOf(cleared, 1);
+        }
+      }
+
+      const counts: Array<{ phase: string; statements: number; transactionControls: number }> = [];
+      for (const [phase, status] of [
+        ["start", "active"],
+        ["update", "active"],
+        ["settlement", "idle"],
+      ] as const) {
+        let statements = 0;
+        let transactionControls = 0;
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (endTime, exit) => {
+              end(endTime, exit);
+              const operation = span.attributes.get("db.operation.name");
+              if (operation === "BEGIN" || operation === "COMMIT") transactionControls += 1;
+            };
+            return span;
+          },
+        });
+        yield* sink
+          .write({
+            events: [snapshot({ id: `ordinary-${phase}`, withBinding: false, status })],
+          })
+          .pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) =>
+              Effect.sync(() => {
+                statements += 1;
+                return statement;
+              }),
+            ),
+            Effect.withTracer(tracer),
+          );
+        counts.push({ phase, statements, transactionControls });
+      }
+
+      assert.deepEqual(counts, [
+        { phase: "start", statements: 7, transactionControls: 2 },
+        { phase: "update", statements: 7, transactionControls: 2 },
+        { phase: "settlement", statements: 7, transactionControls: 2 },
+      ]);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("keeps a binding written while an earlier clear awaits its post-commit work", () =>
   Effect.gen(function* () {
     const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
     const now = yield* DateTime.now;
-    const { threadCreated, snapshot } = makeBindingWatermarkFixture(now);
+    const { threadId, attachment, threadCreated, attached, launchBinding, snapshot } =
+      makeBindingWatermarkFixture(now);
     yield* sink.write({
-      events: [threadCreated, snapshot({ id: "ordinary-idle", withBinding: false })],
+      events: [threadCreated, attached, snapshot({ id: "two-writer-row", withBinding: false })],
     });
-
-    const counts: Array<{ phase: string; statements: number; transactionControls: number }> = [];
-    for (const [phase, status] of [
-      ["start", "active"],
-      ["update", "active"],
-      ["settlement", "idle"],
-    ] as const) {
-      let statements = 0;
-      let transactionControls = 0;
-      const tracer = Tracer.make({
-        span(options) {
-          const span = new Tracer.NativeSpan(options);
-          const end = span.end.bind(span);
-          span.end = (endTime, exit) => {
-            end(endTime, exit);
-            const operation = span.attributes.get("db.operation.name");
-            if (operation === "BEGIN" || operation === "COMMIT") transactionControls += 1;
-          };
-          return span;
-        },
+    const write = (eventId: string, binding: ContextPolicyBinding) =>
+      sink.updateClaudeLaunchBinding({
+        eventId: EventId.make(eventId),
+        threadId,
+        binding,
+        occurredAt: now,
       });
-      yield* sink
-        .write({
-          events: [snapshot({ id: `ordinary-${phase}`, withBinding: false, status })],
-        })
-        .pipe(
-          Effect.provideService(Statement.CurrentTransformer, (statement) =>
-            Effect.sync(() => {
-              statements += 1;
-              return statement;
-            }),
-          ),
-          Effect.withTracer(tracer),
-        );
-      counts.push({ phase, statements, transactionControls });
-    }
+    assert.lengthOf(yield* write("two-writer-first-binding", launchBinding(1)), 1);
 
-    assert.deepEqual(counts, [
-      { phase: "start", statements: 7, transactionControls: 2 },
-      { phase: "update", statements: 7, transactionControls: 2 },
-      { phase: "settlement", statements: 7, transactionControls: 2 },
-    ]);
+    const clearCommitted = yield* Deferred.make<void>();
+    const releaseFirstWriter = yield* Deferred.make<void>();
+    const secondBindingProjected = yield* Deferred.make<void>();
+    const first = yield* sink
+      .withProviderBatch(
+        sql
+          .afterCommit(
+            Deferred.succeed(clearCommitted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseFirstWriter)),
+            ),
+          )
+          .pipe(
+            Effect.andThen(
+              sink.invalidateContextPolicyBinding({
+                eventId: EventId.make("two-writer-clear"),
+                threadId,
+                attachment,
+                throughEpoch: 1,
+                occurredAt: now,
+              }),
+            ),
+          ),
+      )
+      .pipe(Effect.forkScoped);
+    yield* Deferred.await(clearCommitted);
+
+    const replacement = launchBinding(3);
+    const second = yield* sink
+      .withProviderBatch(
+        write("two-writer-rebind", replacement).pipe(
+          Effect.tap(() => Deferred.succeed(secondBindingProjected, undefined)),
+        ),
+      )
+      .pipe(
+        Effect.provideService(References.PreventSchedulerYield, true),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+    const projectedBeforeRelease = yield* Deferred.isDone(secondBindingProjected);
+    yield* Deferred.succeed(releaseFirstWriter, undefined);
+    assert.lengthOf(yield* Fiber.join(first), 1);
+    assert.lengthOf(yield* Fiber.join(second), 1);
+    assert.isTrue(
+      projectedBeforeRelease,
+      "the second writer can project before the first publishes",
+    );
+
+    yield* sink.write({ events: [snapshot({ id: "two-writer-snapshot", withBinding: false })] });
+    const { providerThreads } = yield* projections.getThreadRecords(threadId, ["providerThreads"]);
+    assert.deepEqual(providerThreads[0]?.contextPolicyBinding, replacement);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("reads through a rolled-back Claude launch add once and then evicts it", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const { threadId, threadCreated, attached, launchBinding, snapshot } =
+      makeBindingWatermarkFixture(now);
+    yield* sink.write({
+      events: [
+        threadCreated,
+        attached,
+        snapshot({ id: "rollback-binding-row", withBinding: false }),
+      ],
+    });
+    const rolledBack = yield* sink
+      .withProviderBatch(
+        Effect.gen(function* () {
+          const applied = yield* sink.updateClaudeLaunchBinding({
+            eventId: EventId.make("rollback-binding"),
+            threadId,
+            binding: launchBinding(1),
+            occurredAt: now,
+          });
+          assert.lengthOf(applied, 1);
+          return yield* Effect.fail("rollback launch add" as const);
+        }),
+      )
+      .pipe(Effect.flip);
+    assert.equal(rolledBack, "rollback launch add");
+
+    const lookups: number[] = [];
+    for (const id of ["rollback-binding-first-snapshot", "rollback-binding-next-snapshot"]) {
+      let bindingReads = 0;
+      yield* sink.write({ events: [snapshot({ id, withBinding: false })] }).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) =>
+          Effect.sync(() => {
+            if (
+              statement
+                .compile()[0]
+                .includes("SELECT payload_json, context_policy_binding_epoch_json")
+            )
+              bindingReads += 1;
+            return statement;
+          }),
+        ),
+      );
+      lookups.push(bindingReads);
+    }
+    const { providerThreads } = yield* projections.getThreadRecords(threadId, ["providerThreads"]);
+    assert.isUndefined(providerThreads[0]?.contextPolicyBinding);
+    assert.deepEqual(lookups, [1, 0]);
   }).pipe(Effect.provide(layer)),
 );
 
@@ -1418,18 +1612,11 @@ it.effect(
       const sink = yield* EventSink.EventSinkV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const now = yield* DateTime.now;
-      const { threadId, attachment, threadCreated, snapshot } = makeBindingWatermarkFixture(now);
+      const { threadId, attachment, threadCreated, attached, detached, launchBinding, snapshot } =
+        makeBindingWatermarkFixture(now);
       const original = snapshot({ id: "launch-row", epoch: 5, status: "active" });
       assert(original.type === "provider-thread.updated");
-      const prior = original.payload.contextPolicyBinding!;
-      const binding = {
-        ...prior,
-        claudeLaunch: {
-          state: "retained" as const,
-          modelSelection: null,
-          thresholdTokens: null,
-        },
-      };
+      const binding = launchBinding(5);
       const projected = () =>
         projections
           .getThreadRecords(threadId, ["providerThreads"])
@@ -1438,27 +1625,6 @@ it.effect(
               records.providerThreads.find((row) => row.id === attachment.providerThreadId),
             ),
           );
-      const attached = {
-        id: EventId.make("launch-session-attached"),
-        type: "provider-session.attached",
-        threadId,
-        driver: original.payload.driver,
-        providerInstanceId: original.payload.providerInstanceId,
-        occurredAt: now,
-        payload: {
-          id: attachment.providerSessionId,
-          driver: original.payload.driver,
-          providerInstanceId: original.payload.providerInstanceId,
-          status: "ready",
-          cwd: "/workspace",
-          model: prior.basis.modelSelection.model,
-          capabilities: CodexProviderCapabilitiesV2,
-          extensionStatuses: [],
-          createdAt: now,
-          updatedAt: now,
-          lastError: null,
-        },
-      } as const;
       yield* sink.write({
         events: [
           threadCreated,
@@ -1504,16 +1670,7 @@ it.effect(
       yield* write("launch-rebind", { ...binding, epoch: 6 });
       assert.equal((yield* projected())?.contextPolicyBinding?.epoch, 6);
       yield* sink.write({
-        events: [
-          {
-            id: EventId.make("launch-detached"),
-            type: "provider-session.detached",
-            threadId,
-            occurredAt: now,
-            payload: { providerSessionId: attachment.providerSessionId, detachedAt: now },
-          },
-          snapshot({ id: "launch-after-detach", withBinding: false }),
-        ],
+        events: [detached, snapshot({ id: "launch-after-detach", withBinding: false })],
       });
       assert.isUndefined((yield* projected())?.contextPolicyBinding);
       assert.deepEqual(yield* write("launch-detached-late", { ...binding, epoch: 7 }), []);
