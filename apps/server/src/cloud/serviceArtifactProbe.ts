@@ -158,12 +158,16 @@ export async function runServiceArtifactProbe(
     const [entry, ...childArgs] = [...artifact.args, ...args];
     if (entry === undefined) throw new Error("Missing service preflight entry.");
     return new Promise((resolve, reject) => {
-      const child = NodeChildProcess.fork(entry, childArgs, {
+      // Node forwards fork options to spawn, including windowsHide.
+      const options: NodeChildProcess.ForkOptions &
+        Pick<NodeChildProcess.SpawnOptions, "windowsHide"> = {
         execPath: artifact.command,
         execArgv: [],
         env: artifact.env,
         stdio: ["ignore", "pipe", "ignore", "ipc"],
-      });
+        windowsHide: true,
+      };
+      const child = NodeChildProcess.fork(entry, childArgs, options);
       const chunks: Buffer[] = [];
       let size = 0;
       const timeoutSignal = AbortSignal.timeout(timeout);

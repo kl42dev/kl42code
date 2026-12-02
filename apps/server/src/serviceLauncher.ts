@@ -7,6 +7,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeStreamPromises from "node:stream/promises";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 import {
   decidePendingServiceUpdate,
@@ -1218,7 +1219,13 @@ export class Launcher {
       if (attempt >= LOCK_ATTEMPTS) {
         throw new Error("Another T3 Code service launcher still runs for this T3 home.");
       }
-      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+      try {
+        await NodeTimersPromises.setTimeout(LOCK_RETRY_MS, undefined, {
+          signal: this.#stopSignal.signal,
+        });
+      } catch (cause) {
+        if (!this.#stopRequested) throw cause;
+      }
     }
     return undefined;
   }
@@ -1329,14 +1336,21 @@ export class Launcher {
 
   async #deferForDiskSpace(retry: () => Promise<void>): Promise<boolean> {
     const reason = await this.#serviceStartDiskSpaceBlocker();
-    if (reason === undefined) return false;
-    // A stop during the probe must not arm a retry that outlives it.
-    if (this.#stopRequested) return true;
+    const decision = decideActiveServiceStart({
+      stopped: this.#stopRequested,
+      serving: this.#servingLock !== undefined,
+      selection: "matches",
+      ...(reason === undefined ? {} : { blockage: "waiting-disk-space" }),
+    });
+    if (decision.action === "stop") return true;
+    if (decision.action !== "wait") return false;
     this.#clearTimer();
     this.#releaseServing();
     await this.#recordParkReason("waiting-disk-space");
     if (this.#stopRequested) return true;
-    this.#log(`[service-launcher] ${reason} Waiting for free space before retrying.\n`);
+    this.#log(
+      `[service-launcher] The launcher for ${this.#baseDir} is waiting for disk space (waiting-disk-space).${reason === undefined ? "" : ` ${reason}`} Waiting for free space before retrying.\n`,
+    );
     this.#timer = setInterval(
       () =>
         this.#enqueue(async () => {
@@ -1588,6 +1602,18 @@ export class Launcher {
             }),
           );
         }
+        if (
+          (phase === "trial" || phase === "rollback") &&
+          (await this.#serviceStartDiskSpaceBlocker()) !== undefined
+        ) {
+          return await perform(
+            decidePendingServiceUpdate({
+              ...admitted,
+              stopped: stopped(),
+              operationFailure: "waiting-disk-space",
+            }),
+          );
+        }
         const snapshot = inspectServiceSnapshot(this.#baseDir, pending, target);
         const interrupted = snapshot.status === "matches" && snapshot.interrupted;
         const checked = { ...admitted, snapshot: snapshot.status, interrupted };
@@ -1738,10 +1764,6 @@ export class Launcher {
     if (this.#stopRequested) return;
     await NodeFSP.rm(stopMarkerPath(this.#baseDir), { force: true }).catch(() => undefined);
     await this.#claimServing();
-    if (this.#servingLock === undefined) {
-      await this.#parkForMaintenance("service-serving-unproved");
-      return;
-    }
     const update = this.#state.update;
     if (update?.status === "pending") {
       await this.#drivePendingUpdate(update, "trial");
@@ -2009,7 +2031,6 @@ export class Launcher {
           return { action: "handoff", online: { target: proof.target, copy: undefined } };
         await this.#loadChildEnvironment();
         proof.assertAdmitted();
-        await this.#clearRestartPending();
         return { action: "trial" };
       }
       case "abandon": {
@@ -2102,8 +2123,6 @@ export class Launcher {
     online?: OnlineSnapshot,
   ): Promise<void> {
     if (this.#stopRequested) return;
-    if (await this.#deferForDiskSpace(() => this.#drivePendingUpdate(pending, phase, failure)))
-      return;
     const outcome = await this.#runPendingDecision(pending, { phase, failure, online });
     if (this.#stopRequested || outcome === undefined) return;
     if (outcome.action === "park") {
@@ -2203,7 +2222,6 @@ export class Launcher {
           if (!sameServiceSelection(reselected, this.#state))
             return decide({ selection: "changed" });
           await this.#loadChildEnvironment();
-          await this.#clearRestartPending();
           lease.assertHeld();
           if ((await this.#recheckRuntime(proved)) !== "ready") {
             return decide({ selection: "matches", blockage: "active-runtime-changed" });
@@ -2280,10 +2298,6 @@ export class Launcher {
     update?: ServiceUpdateRecord,
   ): Promise<boolean> {
     if (this.#stopRequested || this.#stopping) return false;
-    if (this.#servingLock === undefined) {
-      await this.#parkForMaintenance("service-serving-unproved");
-      return false;
-    }
     const paths = runtimePaths(this.#baseDir, version);
     const context: ServiceLauncherContext = {
       protocol: SERVICE_LAUNCHER_PROTOCOL,
@@ -2333,13 +2347,13 @@ export class Launcher {
     child.once("exit", (code, signal) =>
       this.#enqueue(() => this.#handleExit(managed, code, signal)),
     );
-
     if (role === "trial") {
       this.#timer = setTimeout(
         () => this.#enqueue(() => this.#handlePreparedTimeout(managed)),
         PREPARED_TIMEOUT_MS,
       );
     }
+    await this.#clearRestartPending().catch(() => undefined);
     return true;
   }
 
@@ -2464,14 +2478,14 @@ export class Launcher {
   }
 
   async #handlePrepared(child: ManagedChild, updateId: string): Promise<void> {
+    if (child.role !== "trial") return;
     const pending = this.#state.update;
     if (
-      child.role !== "trial" ||
       pending?.status !== "pending" ||
       pending.id !== updateId ||
       pending.targetVersion !== child.version
     ) {
-      if (child.role === "trial" && pending?.status === "pending") {
+      if (pending?.status === "pending") {
         await this.#returnToPrevious(pending, "rolled-back", "invalid-prepared", child);
         return;
       }

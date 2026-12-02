@@ -1944,17 +1944,19 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       (yield* canonicalizePath(installedBaseDir)) !== selectedBaseDir
     ) {
       const installedState = path.join(installedBaseDir, "userdata");
-      const [installedPhysicalState, selectedPhysicalState, installedDatabase, selectedDatabase] =
-        yield* Effect.all([
-          canonicalizePath(installedState),
-          canonicalizePath(stateDir),
-          canonicalizePath(path.join(installedState, "statev2.sqlite")),
-          canonicalizePath(databasePath),
-        ]);
-      if (
-        installedPhysicalState !== selectedPhysicalState &&
-        installedDatabase !== selectedDatabase
-      ) {
+      const reachesDatabase = yield* Effect.try({
+        try: () => {
+          const selectedDirectories = serviceDatabaseDirectories(stateDir);
+          return serviceDatabaseDirectories(installedState).some((directory) =>
+            selectedDirectories.includes(directory),
+          );
+        },
+        catch: () =>
+          admissionFailure(
+            "Could not compare the installed service's physical database with this T3 home.",
+          ),
+      });
+      if (!reachesDatabase) {
         yield* assertNoStandaloneLauncher;
         return { kind: "unmanaged" } as const;
       }

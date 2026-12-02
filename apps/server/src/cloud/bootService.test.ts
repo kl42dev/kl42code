@@ -525,6 +525,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     ["another base", 0, "active", "unmanaged"],
     ["standalone other base", 0, "active", "standalone launcher"],
     ["database-only alias", 0, "active", "another T3 home"],
+    ["dangling aliases in the same physical directory", 0, "active", "another T3 home"],
   ] as const)("proves stopped maintenance on Linux for %s", ([scenario, code, stdout, expected]) =>
     Effect.gen(function* () {
       const { service, fs, baseDir, home, statePath, control, makeService } =
@@ -560,7 +561,8 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       } else if (
         scenario.includes("other base") ||
         scenario === "another base" ||
-        scenario === "database-only alias"
+        scenario === "database-only alias" ||
+        scenario === "dangling aliases in the same physical directory"
       ) {
         const other = path.join(home, "other");
         selectedService = yield* makeService(undefined, "1.2.3", other);
@@ -573,6 +575,17 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         if (scenario === "database-only alias") {
           yield* fs.makeDirectory(path.join(other, "userdata"));
           yield* fs.symlink(database, path.join(other, "userdata", "statev2.sqlite"));
+        }
+        if (scenario === "dangling aliases in the same physical directory") {
+          const shared = path.join(home, "physical");
+          yield* fs.makeDirectory(shared);
+          yield* fs.makeDirectory(path.join(other, "userdata"));
+          yield* fs.remove(database);
+          yield* fs.symlink(path.join(shared, "first.sqlite"), database);
+          yield* fs.symlink(
+            path.join(shared, "second.sqlite"),
+            path.join(other, "userdata", "statev2.sqlite"),
+          );
         }
       }
       if (expected === "unmanaged" || expected === "managed") {

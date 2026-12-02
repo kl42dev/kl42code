@@ -310,6 +310,27 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         "parked for maintenance (snapshot-unproved)",
         "service restart --base-dir <baseDir>",
       ],
+      omits: "--accept-unproved-snapshot",
+      env: "",
+      args: [],
+      installs: 0,
+      restarts: 0,
+      envAfter: "",
+    },
+    {
+      label:
+        "status names the snapshot assertion only when the previous runtime refused the live database",
+      installed: true,
+      reportStatus: true,
+      status: {
+        maintenanceReason: "snapshot-unproved",
+        pendingUpdateBaseDir: "/srv/t3 home",
+        acceptUnprovedSnapshot: true,
+      },
+      prints: [
+        "could read the snapshot but refused the live database",
+        "service abandon-update --base-dir '/srv/t3 home' --accept-unproved-snapshot",
+      ],
       env: "",
       args: [],
       installs: 0,

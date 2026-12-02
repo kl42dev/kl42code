@@ -1,10 +1,12 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - observes the children the launcher spawns with Node built-ins.
-import type * as NodeChildProcess from "node:child_process";
+import * as NodeChildProcess from "node:child_process";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - the free-space probe is a plain Promise callback.
 import * as NodeFS from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - models the service manager reading disk through the launcher's Promise callback.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeSqlite from "node:sqlite";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Observe the launcher's abortable timer without waiting for it.
+import * as NodeTimersPromises from "node:timers/promises";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
@@ -55,6 +57,7 @@ import {
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STOP_MARKER_FILE,
 } from "./cloud/serviceProtocol.ts";
+import * as ServiceProtocol from "./cloud/serviceProtocol.ts";
 
 const spawnedChildren = vi.hoisted((): Array<NodeChildProcess.ChildProcess> => []);
 const spawnHook = vi.hoisted(() => ({
@@ -65,6 +68,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFSP>();
   return { ...actual };
 });
+vi.mock("node:timers/promises", { spy: true });
+vi.mock("./cloud/serviceProtocol.ts", { spy: true });
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeChildProcess>();
@@ -347,6 +352,139 @@ it.effect.each(["active", "pending"] as const)(
       assert.equal(yield* fs.readFileString(database), "live image");
       assert.equal(yield* fs.readFileString(fence), "{bad-json");
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps the deferred restart marker when the proved runtime fails to spawn", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { baseDir } = yield* acquireIsolatedHomeFixture("t3-restart-spawn-", {
+      createStateDir: true,
+    });
+    const runtime = path.join(baseDir, "runtime");
+    const version = "1.0.0";
+    yield* writeFakeRuntime(fs, path, path.join(runtime, "versions", version), "process.exit(79);");
+    yield* Effect.promise(() =>
+      writeServiceState(path.join(runtime, "service-state.json"), {
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: version,
+      }),
+    );
+    const marker = path.join(runtime, SERVICE_RESTART_PENDING_FILE);
+    yield* fs.writeFileString(marker, `${version}\n`);
+    const spawn = NodeChildProcess.spawn;
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        vi.spyOn(NodeChildProcess, "spawn").mockImplementation((...args) => {
+          return spawn(path.join(runtime, "missing-runtime"), args[1], args[2]);
+        }),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    );
+
+    yield* parkLauncher(baseDir, "active-start-failed");
+    assert.equal(yield* fs.readFileString(marker), `${version}\n`);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps answering the active child after it sends unexpected prepared noise", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixture = yield* acquireIsolatedHomeFixture("t3-active-prepared-", {
+      createStateDir: true,
+    });
+    const { baseDir, stateDir } = fixture;
+    const statePath = path.join(baseDir, "runtime", "service-state.json");
+    yield* writeFakeRuntime(
+      fs,
+      path,
+      path.join(baseDir, "runtime", "versions", "1.0.0"),
+      `
+process.on("message", (value) => {
+  if (value.type === "update-rejected") process.send("still-answering");
+});
+process.send({ type: "prepared", updateId: "unrelated" });
+process.send({ type: "request-update", targetVersion: "1.0.0", dbPath: ${JSON.stringify(path.join(stateDir, "statev2.sqlite"))} });
+`,
+    );
+    const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: "1.0.0" } as const;
+    yield* Effect.promise(() => writeServiceState(statePath, state));
+    const answered = Promise.withResolvers<void>();
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        spawnHook.current = (child) =>
+          child.on("message", (message) => {
+            if (message === "still-answering") answered.resolve();
+          });
+      }),
+      () =>
+        Effect.sync(() => {
+          spawnHook.current = undefined;
+        }),
+    );
+    const launcher = new Launcher(baseDir, state, { environment: fixture.childEnv() });
+    const running = launcher.run();
+    yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
+    yield* Effect.promise(() => Promise.race([answered.promise, running]));
+    assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), state);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("aborts launcher lock contention on Stop", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { baseDir } = yield* acquireIsolatedHomeFixture("t3-stop-launcher-lock-", {
+      createStateDir: true,
+    });
+    yield* fs.makeDirectory(path.join(baseDir, "runtime"));
+    const lock = yield* Effect.acquireRelease(
+      Effect.sync(() => new NodeSqlite.DatabaseSync(serviceLauncherLockPath(baseDir))),
+      (db) => Effect.sync(() => db.close()),
+    );
+    lock.exec("BEGIN EXCLUSIVE;");
+    const activity = Promise.withResolvers<AbortSignal | undefined>();
+    const releaseDelay = Promise.withResolvers<void>();
+    const timer = globalThis.setTimeout;
+    const { setTimeout: delay } = yield* Effect.promise(() =>
+      vi.importActual<typeof NodeTimersPromises>("node:timers/promises"),
+    );
+    yield* Effect.acquireRelease(
+      Effect.sync(() => [
+        vi.spyOn(globalThis, "setTimeout").mockImplementation((...args) => {
+          // @effect-diagnostics-next-line globalTimers:off -- Leave other timers untouched while intercepting the launcher retry.
+          if (args[1] !== 500) return timer(...args);
+          activity.resolve(undefined);
+          void releaseDelay.promise.then(() => args[0]());
+          return {} as NodeJS.Timeout;
+        }),
+        vi.spyOn(NodeTimersPromises, "setTimeout").mockImplementation((ms, value, options) => {
+          if (ms === 500) activity.resolve(options?.signal ?? undefined);
+          return delay(ms, value, options);
+        }),
+      ]),
+      (spies) =>
+        Effect.sync(() => {
+          for (const spy of spies) spy.mockRestore();
+        }),
+    );
+    const launcher = new Launcher(baseDir, undefined);
+    const running = launcher.run();
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        releaseDelay.resolve();
+        await launcher.stop("SIGTERM");
+        await running;
+      }),
+    );
+    const signal = yield* Effect.promise(() => activity.promise);
+    const stopping = launcher.stop("SIGTERM");
+    releaseDelay.resolve();
+    assert.isTrue(signal?.aborted === true);
+    yield* Effect.promise(() => stopping);
+    yield* Effect.promise(() => running);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("treats a corrupt park marker as parked only while the launcher is running", () =>
@@ -1434,12 +1572,17 @@ process.exit(0);
           },
         }),
       );
-      const refused = Promise.withResolvers<void>();
+      const refused = Promise.withResolvers<string>();
       yield* Effect.acquireRelease(
         Effect.sync(() =>
           vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
-            if (/state-dir-owned|Another T3 Code server owns/.test(String(chunk)))
-              refused.resolve();
+            const line = String(chunk);
+            if (
+              line.includes("Parking without changing the database") ||
+              line.includes("starts again once it stops")
+            ) {
+              refused.resolve(line);
+            }
             return true;
           }),
         ),
@@ -1448,7 +1591,12 @@ process.exit(0);
       const launcher = new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)));
       const running = launcher.run();
       yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
-      yield* Effect.promise(() => Promise.race([refused.promise, running]));
+      const line = yield* Effect.promise(() => Promise.race([refused.promise, running]));
+      assert.include(line ?? "", "(state-dir-owned)");
+      assert.equal(
+        yield* Effect.promise(() => readServiceLauncherParkReason(root)),
+        "state-dir-owned",
+      );
       yield* Effect.promise(() => launcher.stop("SIGTERM"));
       yield* Effect.promise(() => running);
 
@@ -2863,6 +3011,103 @@ process.send({
       assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), state);
       assert.isFalse(yield* fs.exists(path.join(stateDir, ".service-update-pending")));
     }),
+  );
+
+  it.effect.each(["deadline", "legacy expired", "legacy accepted"] as const)(
+    "checks a request again after the space probe (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fixture = yield* acquireIsolatedHomeFixture("t3-request-space-deadline-", {
+          createStateDir: true,
+        });
+        const { baseDir, stateDir } = fixture;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const statePath = path.join(baseDir, "runtime", "service-state.json");
+        const databasePath = path.join(stateDir, "statev2.sqlite");
+        const fencePath = path.join(stateDir, ".service-update-pending");
+        yield* fs.writeFileString(databasePath, "live database");
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(baseDir, "runtime", "versions", "1.0.0"),
+          `
+process.on("message", (value) => process.send({ reply: value }));
+process.send(${JSON.stringify({
+            type: "request-update",
+            targetVersion: "1.1.0",
+            dbPath: databasePath,
+            ...(scenario === "deadline"
+              ? { deadline: { requestId: "probe-expiry", expiresAt: 20_000 } }
+              : {}),
+          })});
+`,
+        );
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(baseDir, "runtime", "versions", "1.1.0"),
+          "process.exit(79);",
+        );
+        const state = { protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: "1.0.0" } as const;
+        yield* Effect.promise(() => writeServiceState(statePath, state));
+        const replied = Promise.withResolvers<unknown>();
+        const probeStarted = Promise.withResolvers<void>();
+        const finishProbe = Promise.withResolvers<void>();
+        let requestClock = 1_000;
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            spawnHook.current = (child) =>
+              child.on("message", (value) => {
+                if (typeof value === "object" && value !== null && "reply" in value) {
+                  replied.resolve(value.reply);
+                }
+              });
+            return vi
+              .spyOn(ServiceProtocol, "serviceUpdateRequestClock")
+              .mockImplementation(() => requestClock);
+          }),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mockRestore();
+              spawnHook.current = undefined;
+            }),
+        );
+        const launcher = new Launcher(baseDir, state, {
+          environment: fixture.childEnv(),
+          backupSpaceProbe: {
+            readFreeBytes: async () => {
+              probeStarted.resolve();
+              await finishProbe.promise;
+              return 1024 ** 4;
+            },
+          },
+        });
+        const running = launcher.run();
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            finishProbe.resolve();
+            await launcher.stop("SIGTERM");
+            await running;
+          }),
+        );
+        yield* Effect.promise(() => Promise.race([probeStarted.promise, running]));
+        if (scenario !== "legacy accepted") requestClock = 100_000;
+        finishProbe.resolve();
+        const reply = yield* Effect.promise(() => Promise.race([replied.promise, running]));
+        const selected = yield* Effect.promise(() => readServiceState(statePath));
+        if (scenario === "legacy accepted") {
+          assert.propertyVal(selected.update, "status", "pending");
+          assert.deepEqual(reply, { type: "update-accepted", updateId: selected.update?.id });
+          assert.isTrue(yield* fs.exists(fencePath));
+        } else {
+          assert.propertyVal(reply, "type", "update-rejected");
+          assert.include((reply as { reason: string }).reason, "expired");
+          if (scenario === "deadline") assert.propertyVal(reply, "requestId", "probe-expiry");
+          assert.deepEqual(selected, state);
+          assert.isFalse(yield* fs.exists(fencePath));
+        }
+      }),
   );
 
   it.effect("stops a running preflight before releasing admission and starts no child", () =>
