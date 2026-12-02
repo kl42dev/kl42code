@@ -179,7 +179,12 @@ recipient encryption provides confidentiality alone.
    maintenance owner. Leave the live `WS_CONNECT_DATABASE_URL` available, if
    configured, for the distinct-target check. Put the host, port if needed,
    database and user in the URL authority and path. Use only explicit TLS and
-   connection-timeout options in its query. Point
+   connection-timeout options in its query. For the relay CLI, supplying
+   `sslrootcert`, `sslcert`, or `sslkey` requires TLS with `sslmode=prefer`,
+   `sslmode=allow`, or omitted `sslmode`. There is no plaintext fallback
+   with those files. `sslrootcert=system` selects the Node trust store. Use it
+   with `sslmode=verify-ca` for chain verification with the Node trust store.
+   Point
    `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` at an absolute destination in a
    separate local directory owned by the operator with mode `0700`.
 3. Import the verified archive.
@@ -215,23 +220,113 @@ that verified archive, or retry with a fresh quarantine. If the archive's
 migration ledger is newer than the helper, use compatible relay code.
 Drop an abandoned quarantine database after inspecting it.
 
+### Reconcile the quarantined relay
+
+1. From `infra/relay`, point `WS_CONNECT_DATABASE_URL` at the fenced database
+   with its dedicated maintenance login. Keep ingress stopped and serving
+   credentials disconnected. For a keyed restore, point `WS_CONNECT_VAULT_KEY_FILE`
+   at the verified ring staged in step 4 above. Leave it unset for a keyless
+   restore. Read the current `restore_incarnation` from `ws_vault_state` over
+   the maintenance connection, then close that connection before running the
+   recovery commands.
+2. Independently verify each retained account owner, including at least one
+   installation administrator. Supply one fresh owner-held UTF-8 password line
+   on stdin for each account. Use a confidential input and keep the password out
+   of command arguments, files, shell history, and operator labels. In Bash,
+   read it without echo and pipe it with the shell's built-in `printf`.
+
+   ```bash
+   IFS= read -rs owner_password
+   printf '%s\n' "$owner_password" | vp run self-hosted:vault-recover-account -- \
+     "$verified_username" --password-stdin --operator "$operator_label"
+   unset owner_password
+   ```
+
+   An operator label is a nonblank printable string of at most 64 UTF-8 bytes.
+   Use an operator identifier and exclude account data. A verified recovery
+   revokes the account's old sessions and invitations and records the recovery
+   for this restore. If an independently verified roster needs repair before
+   reconciliation, run the Team command for an active enabled account. The
+   repaired Team keeps its archive state.
+
+   ```sh
+   vp run self-hosted:vault-team-recover -- "$team_id" "$verified_username" \
+     --role "$team_role" --operator "$operator_label"
+   ```
+
+3. Compare the backup inventory to current account, closure, Team roster, and
+   item history. Prepare an owned regular UTF-8 JSON plan of at most 16 MiB.
+   Keep the file free of symlinks and group or other write access. Use its real
+   path without symlinked parent directories. Use canonical lowercase UUIDs. Include the following members exactly once.
+
+   | Member               | Contents                                                                                            |
+   | -------------------- | --------------------------------------------------------------------------------------------------- |
+   | `version`            | `1`                                                                                                 |
+   | `restoreIncarnation` | The current restore's UUID                                                                          |
+   | `accounts`           | `{userId,role}` for each independently recovered active enabled account                             |
+   | `closedAccounts`     | UUIDs of accounts whose closure you verified                                                        |
+   | `teams`              | Every restored Team as `{teamId,archived,members}` with the exact roster as `{userId,role}` entries |
+   | `retainItems`        | Every current item revision to keep as `{spaceId,itemId,version}`                                   |
+
+   Use `admin` or `member` for each role, a boolean for `archived`, and a positive
+   32-bit integer for each item version. List a kept active administrator for
+   installation access and at least one eligible administrator on every active
+   Team. Put only identifiers and dispositions in the plan. Applying it disables
+   omitted active accounts, retains closed usernames and Private spaces, and
+   purges unlisted ciphertext from all spaces while keeping allocation IDs.
+   Include any ciphertext you need to keep from a closed account or archived
+   Team. Review the purged item count before approving the exact digest.
+
+   ```sh
+   vp run self-hosted:vault-reconcile -- --plan-file "$plan_file" --operator "$operator_label"
+   vp run self-hosted:vault-reconcile -- --plan-file "$plan_file" --operator "$operator_label" \
+     --confirm-digest "$reviewed_sha256_digest"
+   ```
+
+   Use the complete `sha256:<64 lowercase hex characters>` value from the preview.
+   Keep the approved plan with the restore record. The receipt binds its digest,
+   and the installation audit records reconciliation. Repeat the preview and
+   apply after any later offline password or roster change.
+
+4. Verify the complete escrow and retained envelopes and commit the exit.
+
+   ```sh
+   vp run self-hosted:vault-exit-recovery -- --operator "$operator_label"
+   ```
+
+   A verified keyed target exits to `ready/disabled`. A generation-zero target
+   with no active key, canaries, or items exits to `unprovisioned/disabled`. Keep
+   it offline through [first-key provisioning](#provision-the-first-vault-key)
+   before starting it. If the receipt, escrow, or any retained item fails
+   verification, keep the target quarantined and correct the evidence and plan.
+
+5. Treat database publication as a separate cutover. After a successful exit,
+   replace the old serving credential, configure the restricted serving login
+   and verified signer and ring, verify the key and relay health, and reopen
+   ingress with a Vault-aware relay. Keep the old relay and its credential
+   disconnected. Review Team Host enrollments and grant access again only from
+   current evidence.
+
 ### Recover a forgotten administrator password
 
-Run the recovery command with `vp` from `infra/relay` on the relay host. Point
-`WS_CONNECT_DATABASE_URL` at the existing relay database. Set
-`admin_username` to the administrator's username and use `admin_password_file`
-for a private file containing one new UTF-8 password line of at least 12 Unicode
-characters and at most 256 bytes.
+Run the command with `vp` from `infra/relay` with the serving login for the
+existing, fully migrated relay database. Pipe one fresh UTF-8 password line to
+stdin. Use at least 12 Unicode characters and at most 256 UTF-8 bytes.
 
-```sh
-vp run self-hosted:reset-admin-password -- "$admin_username" --password-stdin < "$admin_password_file"
+```bash
+IFS= read -rs owner_password
+printf '%s\n' "$owner_password" | vp run self-hosted:reset-admin-password -- \
+  "$admin_username" --password-stdin
+unset owner_password
 ```
 
-Use the serving login and apply migrations separately before running this command.
-An enabled installation administrator with an active account can recover access.
-The command changes the password, revokes the administrator's sessions, and
-records the recovery in one transaction. Remove the temporary password file
-after use and sign in again with the new password.
+The account must be an enabled installation administrator. The command replaces
+its password and revokes its sessions and invitations in one transaction. If
+you run this command in a fenced restore, use the quarantine login. A plain
+reset clears the account's verification. It also clears the current
+reconciliation receipt during a fenced restore.
+Use `vault-recover-account` after independently verifying the owner when you
+need reconciliation evidence.
 
 ## One T3 environment
 

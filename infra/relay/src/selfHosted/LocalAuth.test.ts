@@ -11,6 +11,7 @@ import * as Statement from "effect/sql/Statement";
 import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
 import * as LocalAuth from "./LocalAuth.ts";
+import * as VaultRecovery from "./VaultRecovery.ts";
 import { adminPasswordRecoveryMessage } from "./adminPasswordRecoveryMessage.ts";
 import { activateTestUser } from "./testAccounts.ts";
 import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
@@ -32,6 +33,92 @@ const makeAuth = Effect.service(LocalAuth.LocalAuth).pipe(Effect.provide(LocalAu
 
 describe("LocalAuth", () => {
   if (realPostgres) {
+    it.live(
+      "holds the state share through the session write and rechecks a pending login after the fence",
+      () =>
+        withDatabase(
+          Effect.gen(function* () {
+            const auth = yield* makeAuth;
+            const { $client: db } = yield* RelayDb.RelayDb;
+            const { userId } = yield* auth.bootstrapAdmin(admin);
+            const inserting = yield* Deferred.make<void>();
+            const insert = yield* Deferred.make<void>();
+            const firstLogin = yield* auth.login(admin).pipe(
+              Effect.provideService(Statement.CurrentTransformer, (statement) =>
+                statement.compile()[0].startsWith('insert into "ws_connect_sessions"')
+                  ? Deferred.succeed(inserting, undefined).pipe(
+                      Effect.andThen(Deferred.await(insert)),
+                      Effect.as(statement),
+                    )
+                  : Effect.succeed(statement),
+              ),
+              Effect.forkScoped,
+            );
+            yield* Effect.raceFirst(
+              Deferred.await(inserting),
+              Fiber.join(firstLogin).pipe(
+                Effect.andThen(Effect.die("Login did not reach the session insert.")),
+              ),
+            );
+            yield* Effect.gen(function* () {
+              expect(
+                yield* Effect.result(db`SELECT 1 FROM ws_vault_state FOR UPDATE NOWAIT`),
+              ).toMatchObject({ failure: { reason: { cause: { code: "55P03" } } } });
+              expect(
+                yield* Effect.result(
+                  db`SELECT 1 FROM ws_connect_users WHERE user_id = ${userId} FOR UPDATE NOWAIT`,
+                ),
+              ).toMatchObject({ failure: { reason: { cause: { code: "55P03" } } } });
+            }).pipe(Effect.ensuring(Deferred.succeed(insert, undefined)));
+            const previous = yield* Fiber.join(firstLogin);
+
+            const passwordChecked = yield* Deferred.make<number>();
+            const checkLockedUser = yield* Deferred.make<void>();
+            const contender = yield* db
+              .withTransaction(
+                Effect.gen(function* () {
+                  const [backend] = yield* db<{ pid: number }>`SELECT pg_backend_pid() AS pid`;
+                  if (!backend) return yield* Effect.die("Expected a PostgreSQL backend ID.");
+                  return yield* auth.login(admin).pipe(
+                    Effect.provideService(Statement.CurrentTransformer, (statement) =>
+                      statement.compile()[0].toLowerCase().includes("for update")
+                        ? Deferred.succeed(passwordChecked, backend.pid).pipe(
+                            Effect.andThen(Deferred.await(checkLockedUser)),
+                            Effect.as(statement),
+                          )
+                        : Effect.succeed(statement),
+                    ),
+                    Effect.result,
+                  );
+                }),
+              )
+              .pipe(Effect.forkScoped);
+            const authenticatingPid = yield* Effect.raceFirst(
+              Deferred.await(passwordChecked),
+              Fiber.join(contender).pipe(
+                Effect.andThen(Effect.die("Login did not reach its fresh account check.")),
+              ),
+            );
+            yield* db
+              .withTransaction(
+                Effect.gen(function* () {
+                  const [backend] = yield* db<{ pid: number }>`SELECT pg_backend_pid() AS pid`;
+                  expect(backend?.pid).not.toBe(authenticatingPid);
+                  yield* VaultRecovery.fenceRestoredAuthority();
+                }),
+              )
+              .pipe(Effect.ensuring(Deferred.succeed(checkLockedUser, undefined)));
+            expect(yield* Fiber.join(contender)).toMatchObject({
+              failure: { code: "invalid_credentials" },
+            });
+            expect(yield* Effect.result(auth.session(previous.accessToken))).toMatchObject({
+              failure: { code: "invalid_session" },
+            });
+            expect(yield* db`SELECT 1 FROM ws_connect_sessions`).toEqual([]);
+          }),
+        ),
+    );
+
     it.live.each(["code", "ticket"] as const)(
       "consumes an invitation %s once across two PostgreSQL connections",
       (kind) =>
@@ -405,6 +492,18 @@ describe("LocalAuth", () => {
           const { ticket } = yield* auth.redeemInvitation(code);
           expect((yield* auth.session(winner.accessToken)).account.userId).toBe(userId);
           const afterReset = yield* auth.completeActivation(ticket, reset);
+          const { $client: database } = yield* RelayDb.RelayDb;
+          const accountAuthority = database`
+            SELECT admitted_incarnation, recovered_incarnation, auth_epoch::int FROM ws_vault_accounts
+            WHERE user_id = ${userId}
+          `;
+          expect(yield* accountAuthority).toEqual([
+            { admitted_incarnation: null, recovered_incarnation: null, auth_epoch: 2 },
+          ]);
+          yield* database`
+            UPDATE ws_vault_accounts SET admitted_incarnation = (SELECT restore_incarnation FROM ws_vault_state)
+            WHERE user_id = ${userId}
+          `;
           expect(yield* Effect.result(auth.session(winner.accessToken))).toMatchObject({
             failure: { code: "invalid_session" },
           });
@@ -414,6 +513,9 @@ describe("LocalAuth", () => {
             failure: { code: "invalid_credentials" },
           });
           yield* auth.setUserStatus(adminSession.accessToken, userId, false);
+          expect(yield* accountAuthority).toEqual([
+            { admitted_incarnation: null, recovered_incarnation: null, auth_epoch: 3 },
+          ]);
           expect(
             yield* Effect.result(auth.login({ username: member.username, password: reset })),
           ).toMatchObject({
@@ -441,6 +543,15 @@ describe("LocalAuth", () => {
             readonly count: number;
           }>`SELECT COUNT(*)::integer FROM ws_connect_sessions`;
           expect(row?.count).toBe(1);
+          const beforeClosure = yield* auth.login({ username: member.username, password: reset });
+          yield* auth.closeUser(adminSession.accessToken, userId);
+          yield* auth.closeUser(adminSession.accessToken, userId);
+          expect(yield* accountAuthority).toEqual([
+            { admitted_incarnation: null, recovered_incarnation: null, auth_epoch: 4 },
+          ]);
+          expect(yield* Effect.result(auth.session(beforeClosure.accessToken))).toMatchObject({
+            failure: { code: "invalid_session" },
+          });
         }),
       ),
   );
@@ -488,7 +599,18 @@ describe("LocalAuth", () => {
         ).toMatchObject({ failure: { code: "invalid_input" } });
         expect((yield* auth.session(first.accessToken)).account).toEqual(operator);
 
+        yield* db`
+          INSERT INTO ws_vault_accounts (user_id, admitted_incarnation, recovered_incarnation, auth_epoch)
+          SELECT ${operator.userId}, restore_incarnation, restore_incarnation, 7 FROM ws_vault_state
+        `;
         yield* auth.resetAdminPassword({ ...admin, password: reset });
+        expect(
+          yield* db`
+          SELECT admitted_incarnation, recovered_incarnation, auth_epoch::int FROM ws_vault_accounts
+          WHERE user_id = ${operator.userId}
+        `,
+        ).toEqual([{ admitted_incarnation: null, recovered_incarnation: null, auth_epoch: 8 }]);
+        expect(yield* db`SELECT action FROM ws_vault_audit_events`).toEqual([]);
         for (const token of [first.accessToken, second.accessToken]) {
           expect(yield* Effect.result(auth.session(token))).toMatchObject({
             failure: { code: "invalid_session" },
@@ -509,6 +631,106 @@ describe("LocalAuth", () => {
         `,
         ).toEqual([
           { actor_id: null, target_id: operator.userId, details: { sessionsRevoked: 2 } },
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("reports the missing quarantine target for a reset in recovery", () =>
+    withDatabase(
+      Effect.gen(function* () {
+        const auth = yield* makeAuth;
+        yield* auth.bootstrapAdmin(admin);
+        yield* VaultRecovery.fenceRestoredAuthority();
+        const result = yield* Effect.result(auth.resetAdminPassword({ ...admin, password: reset }));
+        expect(Result.isFailure(result) && adminPasswordRecoveryMessage(result.failure)).toBe(
+          "Reset inside recovery requires the quarantine database login.",
+        );
+      }),
+    ),
+  );
+
+  it.effect("blocks base credentials in recovery and keeps ready auth statement counts", () =>
+    withDatabase(
+      Effect.gen(function* () {
+        const { $client: db } = yield* RelayDb.RelayDb;
+        const auth = yield* makeAuth;
+        yield* auth.bootstrapAdmin(admin);
+        yield* db`
+          INSERT INTO ws_vault_kek_canaries (kek_id, nonce, ciphertext)
+          VALUES ('00000000-0000-4000-a000-000000000022', decode(repeat('00', 12), 'hex'), decode(repeat('00', 48), 'hex'))
+        `;
+        yield* db`
+          UPDATE ws_vault_state SET lifecycle = 'ready', kek_generation = 1,
+            active_kek_id = '00000000-0000-4000-a000-000000000022'
+        `;
+        const withStatements = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+          Effect.gen(function* () {
+            const statements: Array<string> = [];
+            const result = yield* operation.pipe(
+              Effect.provideService(Statement.CurrentTransformer, (statement) =>
+                Effect.sync(() => {
+                  statements.push(statement.compile()[0]);
+                  return statement;
+                }),
+              ),
+            );
+            return { result, statements };
+          });
+        const login = yield* withStatements(auth.login(admin));
+        expect(login.statements).toHaveLength(3);
+        expect(
+          login.statements.some((statement) => /ws_vault_state.*for share/isu.test(statement)),
+        ).toBe(true);
+        yield* auth.awaitAuditCleanup;
+        const check = yield* withStatements(auth.session(login.result.accessToken));
+        expect(check.statements).toHaveLength(1);
+        const actorHasVerifier = yield* auth.withAccountSession(
+          login.result.accessToken,
+          { lock: "share" },
+          ({ actor }) => Effect.succeed(Object.hasOwn(actor, "passwordHash")),
+        );
+        expect(actorHasVerifier).toBe(false);
+        const changed = yield* withStatements(
+          auth.changePassword(login.result.accessToken, {
+            currentPassword: initial,
+            newPassword: replacement,
+          }),
+        );
+        expect(changed.statements).toHaveLength(9);
+        expect(
+          changed.statements.some((statement) => /ws_vault_state.*for share/isu.test(statement)),
+        ).toBe(true);
+
+        const { code } = yield* auth.issueInvitation(changed.result.accessToken, {
+          purpose: "activate",
+          username: "test-pending",
+        });
+        const { code: secondCode } = yield* auth.issueInvitation(changed.result.accessToken, {
+          purpose: "activate",
+          username: "test-other-pending",
+        });
+        const { ticket } = yield* auth.redeemInvitation(secondCode);
+        yield* db`UPDATE ws_vault_state SET lifecycle = 'recovery'`;
+        expect(yield* Effect.result(auth.login({ ...admin, password: replacement }))).toMatchObject(
+          {
+            failure: { code: "invalid_credentials" },
+          },
+        );
+        expect(yield* Effect.result(auth.session(changed.result.accessToken))).toMatchObject({
+          failure: { code: "invalid_session" },
+        });
+        expect(yield* Effect.result(auth.redeemInvitation(code))).toMatchObject({
+          failure: { code: "invalid_invitation" },
+        });
+        expect(yield* Effect.result(auth.authorizeActivation(ticket))).toMatchObject({
+          failure: { code: "invalid_activation_ticket" },
+        });
+        expect(yield* Effect.result(auth.completeActivation(ticket, initial))).toMatchObject({
+          failure: { code: "invalid_activation_ticket" },
+        });
+        expect(yield* db`SELECT count(*)::int AS count FROM ws_connect_sessions`).toEqual([
+          { count: 1 },
         ]);
       }),
     ),

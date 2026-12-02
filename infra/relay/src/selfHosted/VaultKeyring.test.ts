@@ -1,5 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run the real offline CLI in an isolated process.
 import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The pre-Vault schema fixture preserves a historical session digest.
+import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests inspect only disposable key file topology.
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
@@ -444,37 +446,47 @@ describe("first Vault key", () => {
     () =>
       Effect.gen(function* () {
         yield* migrateThrough("20261124133716_ws_connect_display_name");
-        const auth = yield* LocalAuth.LocalAuth.pipe(Effect.provide(LocalAuth.layer));
-        const credentials = {
-          username: "fixture-admin",
-          password: Redacted.make("a synthetic fixture password"),
-        };
-        yield* auth.bootstrapAdmin(credentials);
-        const session = yield* auth.login(credentials);
+        const { $client: sql } = yield* RelayDb.RelayDb;
+        const userId = NodeCrypto.randomUUID();
+        const username = "fixture-admin";
+        const token = NodeCrypto.randomBytes(32).toString("base64url");
+        const accessToken = Redacted.make(token);
+        const digest = NodeCrypto.createHash("sha256").update(token).digest("hex");
+        yield* sql`
+          INSERT INTO ws_connect_users (user_id, username, role, password_hash)
+          VALUES (${userId}, ${username}, 'admin', 'historical-fixture-verifier')
+        `;
+        yield* sql`
+          INSERT INTO ws_connect_team_members (team_id, user_id, role)
+          SELECT id, ${userId}, 'admin' FROM ws_connect_teams WHERE legacy_default
+        `;
+        yield* sql`
+          INSERT INTO ws_connect_sessions (user_id, token_digest, expires_at)
+          VALUES (${userId}, ${digest}, '2100-01-01')
+        `;
         yield* Database.migrate;
+        const auth = yield* LocalAuth.LocalAuth.pipe(Effect.provide(LocalAuth.layer));
         const fixture = yield* fixturePaths();
         const paths = { ...fixture, ringFile: fixture.ring, canaryFile: fixture.canary };
         yield* VaultKeyring.prepare(paths);
         yield* VaultKeyring.activate({ ...paths, operatorLabel: "fixture-operator" });
         yield* VaultKeyring.verify(fixture.live, undefined);
 
-        expect((yield* auth.session(session.accessToken)).account.username).toBe(
-          credentials.username,
-        );
-        yield* auth.setDisplayName(session.accessToken, { displayName: "Fixture Administrator" });
+        expect((yield* auth.session(accessToken)).account.username).toBe(username);
+        yield* auth.setDisplayName(accessToken, { displayName: "Fixture Administrator" });
         const teams = yield* Teams.Teams.pipe(
           Effect.provide(Teams.layer),
           Effect.provideService(LocalAuth.LocalAuth, auth),
         );
-        const team = yield* teams.createTeam(session.accessToken, { name: "Team after Vault" });
-        expect(
-          (yield* teams.listAdminTeams(session.accessToken)).some(({ id }) => id === team.id),
-        ).toBe(true);
+        const team = yield* teams.createTeam(accessToken, { name: "Team after Vault" });
+        expect((yield* teams.listAdminTeams(accessToken)).some(({ id }) => id === team.id)).toBe(
+          true,
+        );
         const audit = yield* AuditReader.AuditReader.pipe(
           Effect.provide(AuditReader.layer),
           Effect.provideService(LocalAuth.LocalAuth, auth),
         );
-        const page = yield* audit.list(session.accessToken, undefined, { action: "team.create" });
+        const page = yield* audit.list(accessToken, undefined, { action: "team.create" });
         expect(page.events.some((event) => event.targetId === team.id)).toBe(true);
       }).pipe(Effect.provide(layerTestDatabase)),
   );

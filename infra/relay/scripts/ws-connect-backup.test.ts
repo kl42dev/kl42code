@@ -181,6 +181,12 @@ function hasTool(program: string) {
   return command("sh", ["-c", 'command -v "$1"', "sh", program]).status === 0;
 }
 
+it("names the dedicated quarantine owner requirement in help", () => {
+  const result = command(backupScript, ["--help"]);
+  expect(result.status).toBe(0);
+  expect(result.stdout).toContain("owns no other database");
+});
+
 it("names the option whose value is missing before the next flag", () => {
   const result = command(backupScript, ["verify", "--identity-file", "--help"]);
   expect(result.status).toBe(1);

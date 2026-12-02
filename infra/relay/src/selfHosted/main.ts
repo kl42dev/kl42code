@@ -37,6 +37,10 @@ const usage = [
   "vault-provision prepare --out-ring FILE --out-canary FILE",
   "vault-provision activate --ring-file FILE --canary-file FILE --operator LABEL",
   "vault-verify",
+  "vault-recover-account <username> --password-stdin --operator LABEL",
+  "vault-team-recover <teamId> <username> --role <admin|member> --operator LABEL",
+  "vault-reconcile --plan-file FILE --operator LABEL [--confirm-digest sha256:DIGEST]",
+  "vault-exit-recovery --operator LABEL",
 ].join("\n");
 const stdinContract = "Pass one UTF-8 password line on stdin from a pipe or redirected input.";
 const databaseUrlError =
@@ -80,35 +84,50 @@ const migrate = Database.migrateAsOwner.pipe(
   ),
 );
 
-function databasePreflightError(error: { readonly _tag: string; readonly message?: string }) {
+function databasePreflightError(
+  error: { readonly _tag: string; readonly message?: string },
+  fallback = "WS Connect could not verify the relay database. Check the connection and migration files.",
+) {
   return new CommandError({
-    message:
-      error._tag === "DatabasePreflightError" && error.message
-        ? error.message
-        : "WS Connect could not verify the relay database. Check the connection and migration files.",
+    message: error._tag === "DatabasePreflightError" && error.message ? error.message : fallback,
   });
 }
 
-const quarantineCommand = Effect.fn("wsConnect.cli.quarantineCommand")(function* (
-  action: "migrate" | "restore-fence" | "check-quarantine",
-  database: string,
+const explicitDatabaseTarget = Effect.fn("wsConnect.cli.explicitDatabaseTarget")(function* (
+  url: Redacted.Redacted<string>,
 ) {
-  const url = yield* databaseUrl;
-  const { role } = yield* Effect.try({
+  const { database, role } = yield* Effect.try({
     try: () => Database.parseDatabaseConnection(Redacted.value(url)),
     catch: (error) =>
       Database.isDatabasePreflightError(error)
         ? databasePreflightError(error)
         : new CommandError({ message: databaseUrlError }),
   });
+  return { database, role };
+});
+
+const quarantineCommand = Effect.fn("wsConnect.cli.quarantineCommand")(function* (
+  action: "migrate" | "restore-fence" | "check-quarantine",
+  database: string,
+) {
+  const url = yield* databaseUrl;
+  const { role } = yield* explicitDatabaseTarget(url);
   const target = { database, role };
-  yield* (
-    action === "migrate"
-      ? Database.migrateQuarantine(target)
-      : action === "restore-fence"
-        ? VaultRecovery.fenceQuarantine(target)
-        : Database.assertQuarantineDatabase(target, true)
-  ).pipe(Effect.mapError(databasePreflightError), Effect.provide(Database.layer(url, 1)));
+  yield* Effect.gen(function* () {
+    if (action === "migrate") return yield* Database.migrateQuarantine(target);
+    if (action === "restore-fence") return yield* VaultRecovery.fenceQuarantine(target);
+    return yield* Database.assertQuarantineDatabase(target, true);
+  }).pipe(
+    Effect.provide(Database.layer(url, 1)),
+    Effect.mapError((error) =>
+      databasePreflightError(
+        error,
+        action === "check-quarantine"
+          ? "WS Connect could not connect to or verify the quarantine database. Check PostgreSQL login, connection and TLS settings."
+          : undefined,
+      ),
+    ),
+  );
 });
 
 const checkServingDatabase = Database.assertServingDatabase().pipe(
@@ -125,10 +144,27 @@ const vaultPaths = Effect.gen(function* () {
 });
 
 function vaultCommandError(error: { readonly _tag: string; readonly message?: string }) {
+  if (error._tag === "LocalAuthError" && "code" in error) {
+    switch (error.code) {
+      case "user_not_found":
+      case "user_disabled":
+        return new CommandError({ message: "Vault recovery requires an active enabled account." });
+      case "team_not_found":
+        return new CommandError({ message: "No restored Team matches that ID." });
+      case "last_team_admin":
+        return new CommandError({
+          message: "Retain another eligible Team administrator before demoting this member.",
+        });
+    }
+  }
   const known =
+    error._tag === "CommandError" ||
     error._tag === "VaultKeyringError" ||
     error._tag === "VaultStateError" ||
-    error._tag === "VaultAuditError";
+    error._tag === "VaultAuditError" ||
+    error._tag === "VaultRecoveryError" ||
+    error._tag === "VaultItemsError" ||
+    error._tag === "DatabasePreflightError";
   return new CommandError({
     message:
       known && error.message
@@ -144,7 +180,7 @@ const verifyVaultKey = Effect.gen(function* () {
   );
 });
 
-const readAdminPassword = Effect.fn("wsConnect.cli.readAdminPassword")(function* () {
+const readPassword = Effect.fn("wsConnect.cli.readAdminPassword")(function* () {
   const stdio = yield* Stdio.Stdio;
   if (yield* stdio.stdinIsTerminal) return yield* new CommandError({ message: stdinContract });
   const limit = WS_CONNECT_PASSWORD_MAX_BYTES + 2;
@@ -153,6 +189,7 @@ const readAdminPassword = Effect.fn("wsConnect.cli.readAdminPassword")(function*
     () => ({ bytes: new Uint8Array(limit), used: 0 }),
     (state, chunk) => {
       if (state.used + chunk.byteLength > limit) {
+        state.bytes.fill(0);
         return Effect.fail(new CommandError({ message: stdinContract }));
       }
       state.bytes.set(chunk, state.used);
@@ -161,11 +198,17 @@ const readAdminPassword = Effect.fn("wsConnect.cli.readAdminPassword")(function*
     },
   ).pipe(Effect.mapError(() => new CommandError({ message: stdinContract })));
   const line = yield* Effect.try({
-    try: () =>
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, used)),
+    try: () => {
+      try {
+        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          bytes.subarray(0, used),
+        );
+      } finally {
+        bytes.fill(0);
+      }
+    },
     catch: () => new CommandError({ message: stdinContract }),
   });
-  bytes.fill(0);
   const password = line.replace(/\r?\n$/u, "");
   if (/[\r\n]/u.test(password)) return yield* new CommandError({ message: stdinContract });
   if (!isNewPassword(password)) {
@@ -186,8 +229,11 @@ const manageAdmin = Effect.fn("wsConnect.cli.manageAdmin")(function* (
     });
   }
   const url = yield* databaseUrl;
-  const password = yield* readAdminPassword();
+  const password = yield* readPassword();
   const bootstrap = action === "bootstrap-admin";
+  const recoveryTarget = bootstrap
+    ? undefined
+    : Option.getOrUndefined(yield* explicitDatabaseTarget(url).pipe(Effect.option));
   yield* Database.assertMigrationLedger().pipe(
     Effect.mapError(databasePreflightError),
     Effect.andThen(
@@ -195,7 +241,7 @@ const manageAdmin = Effect.fn("wsConnect.cli.manageAdmin")(function* (
         const auth = yield* LocalAuth.LocalAuth;
         const update = bootstrap
           ? auth.bootstrapAdmin({ username, password }).pipe(Effect.asVoid)
-          : auth.resetAdminPassword({ username, password });
+          : auth.resetAdminPassword({ username, password }, recoveryTarget);
         yield* update.pipe(
           Effect.mapError((error) => {
             if (!bootstrap) {
@@ -216,7 +262,7 @@ const manageAdmin = Effect.fn("wsConnect.cli.manageAdmin")(function* (
         );
       }),
     ),
-    Effect.provide(LocalAuth.layer.pipe(Layer.provideMerge(Database.layer(url)))),
+    Effect.provide(LocalAuth.layer.pipe(Layer.provideMerge(Database.layer(url, 1)))),
   );
 });
 
@@ -346,6 +392,97 @@ const provision = Effect.fn("wsConnect.cli.provisionVault")(function* (args: rea
   return yield* new CommandError({ message: usage });
 });
 
+const runRecovery = Effect.fn("wsConnect.cli.runRecovery")(function* <
+  A,
+  E extends { readonly _tag: string; readonly message?: string },
+  R,
+>(use: (target: Database.DatabaseTarget) => Effect.Effect<A, E, R>) {
+  const url = yield* databaseUrl;
+  const target = yield* explicitDatabaseTarget(url);
+  return yield* use(target).pipe(
+    Effect.provide(LocalAuth.layer.pipe(Layer.provideMerge(Database.layer(url, 1)))),
+    Effect.mapError(vaultCommandError),
+  );
+});
+
+type RecoveryAction =
+  | "vault-recover-account"
+  | "vault-team-recover"
+  | "vault-reconcile"
+  | "vault-exit-recovery";
+
+const recovery = Effect.fn("wsConnect.cli.recovery")(function* (
+  action: RecoveryAction,
+  args: ReadonlyArray<string>,
+) {
+  if (action === "vault-recover-account") {
+    const [username, passwordFlag] = args;
+    const operatorLabel = exactFlags(args.slice(2), ["--operator"])?.get("--operator");
+    if (username && isUsername(username) && passwordFlag === "--password-stdin" && operatorLabel) {
+      yield* runRecovery((target) =>
+        readPassword().pipe(
+          Effect.flatMap((password) =>
+            VaultRecovery.recoverAccount({ target, username, password, operatorLabel }),
+          ),
+        ),
+      );
+      return yield* Effect.logInfo("WS Connect Vault account recovered");
+    }
+  }
+  if (action === "vault-team-recover") {
+    const [teamId, username] = args;
+    const flags = exactFlags(args.slice(2), ["--role", "--operator"]);
+    const operatorLabel = flags?.get("--operator");
+    const role = flags?.get("--role");
+    if (teamId && username && operatorLabel && (role === "admin" || role === "member")) {
+      const changed = yield* runRecovery((target) =>
+        VaultRecovery.recoverTeam({ target, teamId, username, role, operatorLabel }),
+      );
+      return yield* Effect.logInfo(
+        changed
+          ? "WS Connect Vault Team member recovered"
+          : "WS Connect Vault Team membership already matches",
+      );
+    }
+  }
+  if (action === "vault-reconcile") {
+    const flags = exactFlags(
+      args,
+      args.length === 4
+        ? ["--plan-file", "--operator"]
+        : ["--plan-file", "--operator", "--confirm-digest"],
+    );
+    const operatorLabel = flags?.get("--operator");
+    const planFile = flags?.get("--plan-file");
+    const confirmDigest = flags?.get("--confirm-digest");
+    if (
+      operatorLabel &&
+      planFile &&
+      (confirmDigest === undefined || /^sha256:[0-9a-f]{64}$/u.test(confirmDigest))
+    ) {
+      const result = yield* runRecovery((target) =>
+        VaultRecovery.reconcile({ target, planFile, operatorLabel, confirmDigest }),
+      );
+      return yield* Effect.logInfo("WS Connect Vault reconciliation", result);
+    }
+  }
+  if (action === "vault-exit-recovery") {
+    const operatorLabel = exactFlags(args, ["--operator"])?.get("--operator");
+    if (operatorLabel) {
+      const paths = yield* vaultPaths;
+      const result = yield* runRecovery((target) =>
+        VaultRecovery.exitRecovery({
+          target,
+          operatorLabel,
+          ...paths,
+        }),
+      );
+      return yield* Effect.logInfo("WS Connect Vault recovery exit committed", result);
+    }
+  }
+  return yield* new CommandError({ message: usage });
+});
+
 const command = Effect.gen(function* () {
   const stdio = yield* Stdio.Stdio;
   const args = yield* stdio.args;
@@ -366,6 +503,14 @@ const command = Effect.gen(function* () {
     return yield* quarantineCommand(action, commandArgs[1]);
   }
   if (action === "vault-provision") return yield* provision(commandArgs);
+  if (
+    action === "vault-recover-account" ||
+    action === "vault-team-recover" ||
+    action === "vault-reconcile" ||
+    action === "vault-exit-recovery"
+  ) {
+    return yield* recovery(action, commandArgs);
+  }
   if (action === "vault-verify" && commandArgs.length === 0) {
     const url = yield* databaseUrl;
     const status = yield* checkServingDatabase.pipe(

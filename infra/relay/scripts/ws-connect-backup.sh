@@ -34,8 +34,9 @@ of up to 512 bytes.
 Put all options before -- when passing an archive name that starts with a dash.
 
 Restore into an empty quarantine database owned by a non-superuser maintenance
-login. Revoke CONNECT from PUBLIC and all other serving logins. Use a separate
-private signing key directory and keep the quarantine offline after restore.
+login that owns no other database, including through role membership. Revoke
+CONNECT from PUBLIC and all other logins. Use a separate private signing key
+directory and keep the quarantine offline after restore.
 --force permits replacing its existing signing key. Restored authority is always
 revoked. --purge-sessions is accepted for compatibility.
 USAGE
