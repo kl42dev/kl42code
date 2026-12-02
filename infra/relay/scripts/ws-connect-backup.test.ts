@@ -1604,7 +1604,11 @@ const setupServeProbes = Effect.fn("RelayBackupFixture.serveProbes")(function* (
     proveBothRelaysExcluded(fixture, entry, listenerProbe, database, olderRole, currentRole);
 });
 
-function crashAtSigningKeyPublication(directory: string, signer: string, cut: "before" | "after") {
+function crashAtSigningKeyPublication(
+  directory: string,
+  signer: string,
+  cut: "before" | "after" | "stop",
+) {
   const preload = NodePath.join(directory, "signer-crash.mjs");
   NodeFS.writeFileSync(
     preload,
@@ -1613,6 +1617,10 @@ function crashAtSigningKeyPublication(directory: string, signer: string, cut: "b
     import { syncBuiltinESMExports } from "node:module";
     const original = fs.linkSync;
     fs.linkSync = (source, target) => {
+      if (${JSON.stringify(cut)} === "stop" && target === ${JSON.stringify(signer)}) {
+        process.emit("SIGTERM", "SIGTERM");
+        throw new Error("Stopped at signer publication.");
+      }
       if (${JSON.stringify(cut)} === "before" && target === ${JSON.stringify(signer)}) {
         process.kill(process.pid, "SIGKILL");
       }
@@ -1807,8 +1815,8 @@ if (recipientCase !== undefined) {
       }),
   );
 
-  it.live.each(["before", "after"] as const)(
-    "crashes %s signer publication with the database already fenced",
+  it.live.each(["before", "after", "stop"] as const)(
+    "handles the %s cut at signer publication with the database already fenced",
     (cut) =>
       Effect.gen(function* () {
         const fixture = yield* populatedArchive(recipientCase);
@@ -1845,6 +1853,14 @@ if (recipientCase !== undefined) {
         expect(entries.filter((entry) => entry !== staging)).toEqual(
           cut === "after" ? ["restored.pem"] : [],
         );
+        if (cut === "stop") {
+          expect(result.status).toBe(143);
+          expect(result.stderr).toContain(
+            "The database is fenced in recovery. Signing key publication could not be confirmed.",
+          );
+          expect(entries).toEqual([]);
+          return;
+        }
         expect(staging).toBeDefined();
         const stagedDirectory = NodePath.join(signerDirectory, staging!);
         expect(NodeFS.statSync(stagedDirectory).mode & 0o777).toBe(0o700);

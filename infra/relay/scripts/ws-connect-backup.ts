@@ -62,7 +62,14 @@ interface ArchivePostgresVersions {
 }
 
 // @effect-diagnostics-next-line extendsNativeError:off -- The standalone CLI has no Effect dependency.
-class BackupError extends Error {}
+class BackupError extends Error {
+  readonly reportOnStop: boolean;
+
+  constructor(message: string, reportOnStop = false) {
+    super(message);
+    this.reportOnStop = reportOnStop;
+  }
+}
 
 function requireBackup(condition: unknown, message: string): asserts condition {
   if (!condition) throw new BackupError(message);
@@ -411,13 +418,14 @@ function startCommand(
   args: ReadonlyArray<string>,
   failure: string,
   env: NodeJS.ProcessEnv,
+  preserveSuccessfulExit = false,
 ) {
   requireBackup(!interrupted, failure);
   const result = execFile(program, args, { env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
   const { child } = result;
   const done = result.then(
     ({ stdout }) => {
-      requireBackup(!interrupted, failure);
+      requireBackup(preserveSuccessfulExit || !interrupted, failure);
       return stdout.trim();
     },
     () => {
@@ -793,7 +801,7 @@ async function importDump(dump: string, target: ConnectionTarget, env: NodeJS.Pr
 }
 
 async function runMaintenance(action: "migrate" | "restore-fence", target: ConnectionTarget) {
-  await run(
+  const { child, done } = startCommand(
     process.execPath,
     [
       NodePath.join(relayRoot, "src", "selfHosted", "main.ts"),
@@ -805,7 +813,10 @@ async function runMaintenance(action: "migrate" | "restore-fence", target: Conne
       ? "Quarantine database migration failed."
       : "Quarantine authority fencing failed.",
     { ...ordinaryEnvironment(), [liveUrlVariable]: target.raw },
+    action === "restore-fence",
   );
+  child.stdin!.end();
+  await done;
 }
 
 async function signingKeyTarget(force: boolean) {
@@ -898,7 +909,8 @@ async function restore(directory: string, force: boolean) {
   } catch (error) {
     if (fenced) {
       throw new BackupError(
-        `The database is fenced in recovery. Signing key publication could not be confirmed. Use only the verified matching signer, or retry with a fresh empty database.`,
+        "The database is fenced in recovery. Signing key publication could not be confirmed. Use only the verified matching signer, or retry with a fresh empty database.",
+        true,
       );
     }
     const detail =
@@ -1025,12 +1037,12 @@ if (import.meta.main) {
       error instanceof BackupError || isDatabasePreflightError(error)
         ? error.message
         : "Could not read or write the backup files.";
-    if (!interrupted) {
+    if (!interrupted || (error instanceof BackupError && error.reportOnStop)) {
       process.stderr.write(message + "\n");
       if (action === "check-signer" || (action === "check-postgres" && directory === "restore")) {
         process.stderr.write("The target signing key was left untouched.\n");
       }
-      process.exitCode = 1;
     }
+    if (!interrupted) process.exitCode = 1;
   }
 }
