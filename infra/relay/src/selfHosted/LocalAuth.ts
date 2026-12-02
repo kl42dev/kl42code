@@ -665,7 +665,9 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
             yield* Database.assertQuarantineDatabase(recoveryTarget);
           }
           yield* replacePassword(null);
-          yield* VaultState.invalidateRecoveryReceipt(state.restoreIncarnation);
+          if (state.lifecycle === "recovery") {
+            yield* VaultState.invalidateRecoveryReceipt(state.restoreIncarnation);
+          }
         }),
       );
     },

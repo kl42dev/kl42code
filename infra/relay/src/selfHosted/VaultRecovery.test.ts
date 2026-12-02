@@ -1164,6 +1164,25 @@ it.effect(
             (yield* fixture.auth.login({ username, password: newPassword })).account.role,
           ).toBe(role);
         }
+        const statements: Array<string> = [];
+        yield* fixture.auth
+          .resetAdminPassword({
+            username: "historical-admin",
+            password: noLongerUsedPassword,
+          })
+          .pipe(
+            Effect.provideService(Statement.CurrentTransformer, (statement) =>
+              Effect.sync(() => {
+                statements.push(statement.compile()[0]);
+                return statement;
+              }),
+            ),
+          );
+        expect(yield* receipts).toEqual(saved);
+        expect(
+          statements.some((statement) => statement.includes("ws_vault_recovery_receipts")),
+        ).toBe(false);
+        expect(statements).toHaveLength(8);
       }),
     ),
 );
