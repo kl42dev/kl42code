@@ -5333,4 +5333,102 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         assert.strictEqual(dropErr.opId, finishedOpId);
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "classifies invalid receipt by durable prefix and omits unencodable or failing finish details without changing status (R-79 / P2-1)",
+    () =>
+      Effect.gen(function* () {
+        // 1. Invalid step receipt on an unchanged zero prefix -> conflict (matching fresh startup).
+        const observer: Executor.SkillOperationObserver = {
+          proveTargets: () => Effect.succeed([fakeProof()]),
+          observeSteps: () => Effect.succeed(["pre-0"]),
+        };
+        const h1 = yield* makeHarness({ startupInspectors: { setup: observer } });
+        yield* h1.executor.classifyOnStart();
+        const rev1 = yield* issueReview(h1.reviews);
+        const malformedReceipt = {
+          version: 1 as const,
+          kind: "tree" as const,
+          identity: { dev: "bad-dev", ino: "1" },
+          contentModeDigest: "invalid",
+        };
+        const resInvalid = yield* h1.executor.execute({
+          session: ordinarySession(),
+          environmentId: ENV_ID,
+          reviewId: rev1.reviewId,
+          requestId: SkillOperationRequestId.make("req-r79-invalid-receipt"),
+          operationClass: "filesystem",
+          direction: "forward",
+          seal: () =>
+            Effect.succeed(
+              makeSimplePlan({
+                observer,
+                steps: [
+                  {
+                    preimage: "pre-0",
+                    postimage: "post-0",
+                    undo: null,
+                    run: () =>
+                      Effect.succeed({
+                        kind: "done" as const,
+                        receipt: malformedReceipt,
+                      }),
+                  },
+                ],
+              }),
+            ),
+        });
+        assert.strictEqual(resInvalid.receipt, "reserved");
+        assert.strictEqual(resInvalid.operation.status, "conflict");
+        assert.strictEqual(resInvalid.operation.steps[0]?.state, "pending");
+        assert.isTrue(h1.dispatches.some((d) => d.op === "listLeftovers"));
+
+        // 2. Unencodable, throwing, defecting, or interrupting finish details omit details without
+        // changing status away from applied.
+        for (const mode of ["unencodable", "throw", "prep-defect", "prep-interrupt"] as const) {
+          const h2 = yield* makeHarness({
+            wrapJournal: (real) => ({
+              ...real,
+              prepareFinishDetails: (details) => {
+                if (mode === "prep-defect") return Effect.die(new Error("details prep defect"));
+                if (mode === "prep-interrupt") return Effect.interrupt;
+                return real.prepareFinishDetails(details);
+              },
+            }),
+          });
+          yield* h2.executor.classifyOnStart();
+          const rev2 = yield* issueReview(h2.reviews);
+          const resDetails = yield* h2.executor.execute({
+            session: ordinarySession(),
+            environmentId: ENV_ID,
+            reviewId: rev2.reviewId,
+            requestId: SkillOperationRequestId.make(`req-r79-details-${mode}`),
+            operationClass: "filesystem",
+            direction: "forward",
+            seal: () =>
+              Effect.succeed(
+                makeSimplePlan({
+                  observer: {
+                    proveTargets: () => Effect.succeed([fakeProof()]),
+                    observeSteps: () => Effect.succeed(["post-0"]),
+                    buildFinishDetails: () => {
+                      if (mode === "throw") {
+                        throw new Error("boom in buildFinishDetails");
+                      }
+                      return {
+                        version: 1,
+                        reason: mode === "unencodable" ? "x".repeat(20_000) : "ok",
+                        targets: [{ ordinal: 0, status: "applied" }],
+                      };
+                    },
+                  },
+                }),
+              ),
+          });
+          assert.strictEqual(resDetails.receipt, "reserved");
+          assert.strictEqual(resDetails.operation.status, "applied");
+          assert.isNull(resDetails.operation.finishDetails);
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

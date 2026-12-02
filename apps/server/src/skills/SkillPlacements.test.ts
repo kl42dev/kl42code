@@ -2815,4 +2815,149 @@ await runSkillMutationWorker({
         }),
       ),
   );
+
+  it.live(
+    "settles moved Copy leaf after publishCopy and before candidate observation to live partial matching fresh startup (R-79 / P2-1)",
+    () =>
+      withNode(
+        Effect.gen(function* () {
+          if (!(yield* isPosixHost)) return;
+          const fx = yield* createFixture();
+          const leaf = "Moved-After-Publish";
+          const parent = fx.path.join(fx.repo, ".agents", "skills");
+          const reqLive = SkillOperationRequestId.make("req-r79-p2-1-live");
+
+          const liveLayer = fx.buildRuntimeLayer({
+            wrapWorker: (real) => ({
+              ...real,
+              publishCopy: (...args) =>
+                Effect.tap(real.publishCopy(...args), () =>
+                  Effect.sync(() => {
+                    NodeFS.renameSync(
+                      fx.path.join(parent, leaf),
+                      fx.path.join(parent, "Moved-Elsewhere"),
+                    );
+                  }),
+                ),
+            }),
+          });
+
+          yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            const journal = yield* Journal.SkillOperationJournal;
+            const sql = yield* SqlClient.SqlClient;
+            yield* executor.classifyOnStart();
+
+            const ref = yield* fx.importPackage(library, {
+              packageId: "ws-r79-moved-leaf",
+              componentId: "moved",
+              skillMd: "---\nname: moved\ndescription: Moved leaf after publish\n---\nBody\n",
+            });
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf,
+              ref,
+            });
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") return;
+            assert.deepStrictEqual(preview.steps, ["ensure-git-exclude", "publish-copy"]);
+
+            const applied = yield* placements.applyCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              reviewId: preview.reviewId,
+              requestId: reqLive,
+            });
+            assert.strictEqual(applied.receipt, "reserved");
+            assert.strictEqual(applied.operation.status, "partial");
+            assert.strictEqual(applied.operation.finishDetails?.reason, "postimage-mismatch");
+            assert.deepStrictEqual(
+              applied.operation.steps.map((step) => step.state),
+              ["done", "pending"],
+            );
+            assert.isFalse(NodeFS.existsSync(fx.path.join(parent, leaf)));
+            assert.isTrue(NodeFS.existsSync(fx.path.join(parent, "Moved-Elsewhere", "SKILL.md")));
+            const persisted = yield* journal.findByRequest(SESSION.sessionId, reqLive);
+            assert.strictEqual(persisted?.status, "partial");
+            const claims = yield* sql<{ count: number }>`
+              SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${applied.operation.opId}
+            `;
+            assert.strictEqual(claims[0]?.count, 0);
+          }).pipe(Effect.provide(liveLayer));
+
+          // Compare directly against a fresh runtime's startup classification of the identical cut.
+          const fxStartup = yield* createFixture();
+          const startupParent = fxStartup.path.join(fxStartup.repo, ".agents", "skills");
+          const reqStartup = SkillOperationRequestId.make("req-r79-p2-1-startup");
+          const blockFinishLayer = fxStartup.buildRuntimeLayer({
+            wrapWorker: (real) => ({
+              ...real,
+              publishCopy: (...args) =>
+                Effect.tap(real.publishCopy(...args), () =>
+                  Effect.sync(() => {
+                    NodeFS.renameSync(
+                      fxStartup.path.join(startupParent, leaf),
+                      fxStartup.path.join(startupParent, "Moved-Elsewhere"),
+                    );
+                  }),
+                ),
+            }),
+            wrapJournal: (real) => ({
+              ...real,
+              finish: (opId, status, details) =>
+                status === "partial" || status === "repair-required"
+                  ? Effect.fail(
+                      new SqlError.SqlError({
+                        reason: new SqlError.UnknownError({
+                          cause: new Error("simulated finish outage for startup comparison"),
+                        }),
+                      }),
+                    )
+                  : real.finish(opId, status, details),
+            }),
+          });
+          const pendingOpId = yield* Effect.gen(function* () {
+            const placements = yield* SkillPlacements;
+            const library = yield* PackageLibrary.PackageLibrary;
+            const executor = yield* Executor.SkillOperationExecutor;
+            yield* executor.classifyOnStart();
+            const ref = yield* fxStartup.importPackage(library, {
+              packageId: "ws-r79-moved-leaf-startup",
+              componentId: "moved",
+              skillMd: "---\nname: moved\ndescription: Moved leaf after publish\n---\nBody\n",
+            });
+            const preview = yield* placements.previewCopyInstall({
+              session: SESSION,
+              environmentId: ENV_ID,
+              destination: { kind: "registered", projectId: PROJECT_1 },
+              leaf,
+              ref,
+            });
+            assert.strictEqual(preview.status, "ready");
+            if (preview.status !== "ready") return yield* Effect.die("expected ready");
+            const err = yield* Effect.flip(
+              placements.applyCopyInstall({
+                session: SESSION,
+                environmentId: ENV_ID,
+                reviewId: preview.reviewId,
+                requestId: reqStartup,
+              }),
+            );
+            assert.strictEqual(err.reason, "storage-error");
+            assert.isDefined(err.opId);
+            return err.opId!;
+          }).pipe(Effect.provide(blockFinishLayer));
+
+          yield* Effect.gen(function* () {
+            const executor = yield* Executor.SkillOperationExecutor;
+            const report = yield* executor.classifyOnStart();
+            assert.deepStrictEqual(report.outcomes, [{ opId: pendingOpId, status: "partial" }]);
+          }).pipe(Effect.provide(fxStartup.buildRuntimeLayer()));
+        }),
+      ),
+  );
 });
