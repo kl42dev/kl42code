@@ -728,6 +728,7 @@ if (available.length > 0) {
             `,
           );
         } else {
+          output(command(process.execPath, [relayCli, "migrate"], sourceEnv), "migrate fixture");
           output(
             command(
               process.execPath,

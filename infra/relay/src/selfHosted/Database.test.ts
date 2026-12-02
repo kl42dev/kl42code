@@ -621,6 +621,27 @@ describe("Vault R1 migration", () => {
   );
 });
 
+it("keeps the hosted schema in sync with the frozen PostgreSQL snapshot", () => {
+  const relayRoot = NodeURL.fileURLToPath(new URL("../../", import.meta.url));
+  const result = NodeChildProcess.execFileSync(
+    NodePath.join(relayRoot, "node_modules", ".bin", "drizzle-kit"),
+    [
+      "generate",
+      "--dialect",
+      "postgresql",
+      "--schema",
+      "./src/persistence/schema.ts",
+      "--out",
+      "./migrations/postgres",
+      "--explain",
+      "--output",
+      "json",
+    ],
+    { cwd: relayRoot, encoding: "utf8" },
+  );
+  expect(JSON.parse(result)).toMatchObject({ status: "no_changes", dialect: "postgresql" });
+});
+
 const nativePostgresPort = process.env["TEAM_HOST_TEST_POSTGRES_PORT"];
 if (nativePostgresPort !== undefined) {
   const relayRoot = NodeURL.fileURLToPath(new URL("../../", import.meta.url));
@@ -725,7 +746,7 @@ if (nativePostgresPort !== undefined) {
         ...childEnvironment,
         WS_CONNECT_DATABASE_URL: url.href,
         WS_CONNECT_HOST: "127.0.0.1",
-        WS_CONNECT_PORT: "0",
+        WS_CONNECT_PORT: "8788",
         WS_CONNECT_VAULT_KEY_FILE: liveFile,
       };
     }
@@ -792,7 +813,7 @@ if (nativePostgresPort !== undefined) {
           run(["reset-admin-password", "fixture-admin", "--password-stdin"], owner).status,
         ).toBe(0);
         expect(yield* journal(sql)).toEqual(before);
-      }).pipe(Effect.provide(layerNativeTeamDatabase)),
+      }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
   it.live("rejects owner, inherited DDL and membership even when the ledger matches", () =>
@@ -820,7 +841,7 @@ if (nativePostgresPort !== undefined) {
       expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
       administer(`DROP SCHEMA relay_fixture_owned; GRANT ${owner} TO ${role} WITH INHERIT FALSE;`);
       expectRefused(run(["serve"]), "restricted PostgreSQL serving role");
-    }).pipe(Effect.provide(layerNativeTeamDatabase)),
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
   it.live("refuses a pre-R1, malformed, reordered, same-timestamp or future migration ledger", () =>
@@ -860,7 +881,7 @@ if (nativePostgresPort !== undefined) {
           `;
         }
       }
-    }).pipe(Effect.provide(layerNativeTeamDatabase)),
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
   it.live("keeps the pinned pre-R1 binary offline with the serving role", () =>
@@ -916,7 +937,7 @@ if (nativePostgresPort !== undefined) {
         "WS Connect database migration failed",
       );
       expect(yield* journal(sql)).toEqual(before);
-    }).pipe(Effect.provide(layerNativeTeamDatabase)),
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
   it.live("never requests an HTTP socket for unsupported Vault state", () =>
@@ -938,7 +959,7 @@ if (nativePostgresPort !== undefined) {
       expectRefused(run(["serve"]), "Vault authority mode is unsupported");
       yield* sql`DELETE FROM ws_vault_state`;
       expectRefused(run(["serve"]), "Vault state is missing");
-    }).pipe(Effect.provide(layerNativeTeamDatabase)),
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
   it.live("the serving login provisions and reaches the listener only with its matching key", () =>
@@ -971,7 +992,7 @@ if (nativePostgresPort !== undefined) {
       expectRefused(run(["serve"]), "required Vault file is missing");
       NodeFS.copyFileSync(canary, liveFile);
       expectRefused(run(["serve"]), "not a supported canonical keyring");
-    }).pipe(Effect.provide(layerNativeTeamDatabase)),
+    }).pipe(Effect.scoped, Effect.provide(layerNativeTeamDatabase)),
   );
 
   it.effect("upgrades PostgreSQL audit indexes without changing existing records", () =>
