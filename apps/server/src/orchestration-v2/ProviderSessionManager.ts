@@ -2209,34 +2209,48 @@ export const layerWithOptions = (
         });
 
       /** Pass the setting read before a native load; cache hits keep the earlier record. */
-      const markProviderThreadLoaded = (input: {
-        readonly providerSessionId: ProviderSessionId;
-        readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
-        readonly threadId: ThreadId;
-        readonly providerThreadKey: ReturnType<typeof providerThreadLoadKey>;
-        readonly providerThreadId: ProviderThreadId;
-        readonly cwd: string | null | undefined;
-        readonly linkedEnvironments: boolean | null | undefined;
-        readonly observedThrough: number;
-        readonly replacingNativeThreadId?: string;
-      }) =>
+      const markProviderThreadLoaded = (
+        input: {
+          readonly providerSessionId: ProviderSessionId;
+          readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+          readonly threadId: ThreadId;
+          readonly providerThreadId: ProviderThreadId;
+          readonly linkedEnvironments: boolean | null | undefined;
+          readonly observedThrough: number;
+        } & (
+          | {
+              readonly providerThreadKey: ReturnType<typeof providerThreadLoadKey>;
+              readonly cwd: string | null | undefined;
+            }
+          | {
+              readonly clearedProviderThread: OrchestrationV2ProviderThread;
+              readonly replacingNativeThreadId: string;
+            }
+        ),
+      ) =>
         Ref.update(sessions, (current) => {
           const key = sessionKey(input.providerSessionId);
           const entry = current.get(key);
           if (entry?.runtime !== input.runtime || !entry.attachedThreadIds.has(input.threadId)) {
             return current;
           }
+          const loaded = entry.loadedProviderThreadKeyByThread.get(input.threadId);
+          let providerThreadKey: ReturnType<typeof providerThreadLoadKey>;
+          let cwd: string | null | undefined;
+          if ("providerThreadKey" in input) {
+            providerThreadKey = input.providerThreadKey;
+            cwd = input.cwd;
+          } else {
+            if (loaded?.nativeThreadId !== input.replacingNativeThreadId) return current;
+            providerThreadKey = makeProviderThreadLoadKey(
+              input.clearedProviderThread,
+              loaded.loadOptions,
+            );
+            cwd = loaded.loadOptions.runtimePolicy?.cwd;
+          }
+          const loadChanged = loaded?.cacheKey !== providerThreadKey.cacheKey;
           const loadedProviderThreadKeyByThread = new Map(entry.loadedProviderThreadKeyByThread);
-          if (
-            input.replacingNativeThreadId !== undefined &&
-            loadedProviderThreadKeyByThread.get(input.threadId)?.nativeThreadId !==
-              input.replacingNativeThreadId
-          )
-            return current;
-          const loadChanged =
-            loadedProviderThreadKeyByThread.get(input.threadId)?.cacheKey !==
-            input.providerThreadKey.cacheKey;
-          loadedProviderThreadKeyByThread.set(input.threadId, input.providerThreadKey);
+          loadedProviderThreadKeyByThread.set(input.threadId, providerThreadKey);
           const linkedEnvironmentsByThread = new Map(entry.linkedEnvironmentsByThread);
           if (
             input.linkedEnvironments !== undefined &&
@@ -2277,9 +2291,9 @@ export const layerWithOptions = (
                       ? previousTools.incarnation
                       : ++toolsIncarnation,
                   loaded: {
-                    key: input.providerThreadKey.cacheKey,
+                    key: providerThreadKey.cacheKey,
                     providerThreadId: input.providerThreadId,
-                    cwd: input.cwd,
+                    cwd,
                   },
                   // The bearer can survive a native replacement, so its old lists cannot prove the new catalog.
                   catalogMayBeShared:
@@ -3570,21 +3584,12 @@ export const layerWithOptions = (
             previousNativeThreadId: string,
             providerThread: OrchestrationV2ProviderThread,
           ) {
-            const providerSessionId = entry.runtime.providerSessionId;
-            const current = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
-            const loaded = current?.loadedProviderThreadKeyByThread.get(threadId);
-            if (
-              current?.runtime !== entry.runtime ||
-              loaded?.nativeThreadId !== previousNativeThreadId
-            )
-              return;
             yield* markProviderThreadLoaded({
-              providerSessionId,
+              providerSessionId: entry.runtime.providerSessionId,
               runtime: entry.runtime,
               threadId,
-              providerThreadKey: makeProviderThreadLoadKey(providerThread, loaded.loadOptions),
+              clearedProviderThread: providerThread,
               providerThreadId: providerThread.id,
-              cwd: loaded.loadOptions.runtimePolicy?.cwd,
               linkedEnvironments: undefined,
               observedThrough: toolObservationSequence,
               replacingNativeThreadId: previousNativeThreadId,
