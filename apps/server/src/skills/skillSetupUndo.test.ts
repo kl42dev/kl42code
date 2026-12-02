@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts/skillOperations";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as Worker from "./SkillMutationWorker.ts";
 import type { SkillJournalOperation } from "./SkillOperationObservation.ts";
@@ -848,6 +849,145 @@ describe("skillSetupUndo", () => {
           ),
           "../.agents/skills",
         );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "refuses ambiguous disappearance of a still-owned component after an accepted partial inverse as changed (R-65)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isSupportedPosixHost)) return;
+        const session = ordinarySession();
+
+        let ambiguousRepository = "";
+        const ambiguousFixture = yield* makeSetupHarness({
+          wrapWorker: (base) => ({
+            ...base,
+            removeSetupDirectory: (proof, target, expected) => {
+              if (target === "agents") {
+                NodeFS.writeFileSync(`${ambiguousRepository}/.agents/blocker`, "keep directory");
+              }
+              return base.removeSetupDirectory(proof, target, expected);
+            },
+          }),
+        });
+        ambiguousRepository = ambiguousFixture.repository;
+        const { applied: ambiguousOriginal } = yield* applyFreshSetup(ambiguousFixture, {
+          includeClaudeAlias: false,
+          requestId: "req-r65-ambiguous-setup",
+        });
+        const ambiguousInput = {
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          opId: ambiguousOriginal.operation.opId,
+        };
+        const ambiguousPreview = yield* ambiguousFixture.setup.previewUndoSetup(ambiguousInput);
+        assert.strictEqual(ambiguousPreview.status, "ready");
+        if (ambiguousPreview.status !== "ready") return;
+        const ambiguousPartial = yield* ambiguousFixture.setup.applyUndoSetup({
+          ...ambiguousInput,
+          reviewId: ambiguousPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r65-ambiguous-undo"),
+        });
+        assert.strictEqual(ambiguousPartial.operation.status, "partial");
+        assert.deepStrictEqual(
+          ambiguousPartial.operation.steps.map((step) => step.state),
+          ["done", "pending"],
+        );
+        NodeFS.unlinkSync(`${ambiguousRepository}/.agents/blocker`);
+        NodeFS.rmdirSync(`${ambiguousRepository}/.agents`);
+
+        const ambiguousRemainder = yield* ambiguousFixture.setup.previewUndoSetup(ambiguousInput);
+        assert.deepStrictEqual(ambiguousRemainder, { status: "refused", reason: "changed" });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "computes Undo remainder in fixed reverse dependency order without wall-clock ordering (R-65)",
+    () =>
+      Effect.gen(function* () {
+        if (!(yield* isSupportedPosixHost)) return;
+        const session = ordinarySession();
+
+        let clockRepository = "";
+        let obstruction: "claude" | "agents-skills" | null = null;
+        const clockFixture = yield* makeSetupHarness({
+          initGit: true,
+          wrapWorker: (base) => ({
+            ...base,
+            removeSetupDirectory: (proof, target, expected) => {
+              if (target === obstruction) {
+                const parent = target === "claude" ? ".claude" : ".agents/skills";
+                NodeFS.writeFileSync(`${clockRepository}/${parent}/blocker`, "keep directory");
+              }
+              return base.removeSetupDirectory(proof, target, expected);
+            },
+          }),
+        });
+        clockRepository = clockFixture.repository;
+        const { applied: clockOriginal } = yield* applyFreshSetup(clockFixture, {
+          includeClaudeAlias: true,
+          requestId: "req-r65-clock-setup",
+        });
+        const clockInput = {
+          session,
+          environmentId: TEST_ENVIRONMENT_ID,
+          opId: clockOriginal.operation.opId,
+        };
+
+        yield* TestClock.setTime(10_000);
+        const firstPreview = yield* clockFixture.setup.previewUndoSetup(clockInput);
+        assert.strictEqual(firstPreview.status, "ready");
+        if (firstPreview.status !== "ready") return;
+        obstruction = "claude";
+        const firstPartial = yield* clockFixture.setup.applyUndoSetup({
+          ...clockInput,
+          reviewId: firstPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r65-clock-undo-1"),
+        });
+        assert.strictEqual(firstPartial.operation.status, "partial");
+        assert.deepStrictEqual(
+          firstPartial.operation.steps.map((step) => step.state),
+          ["done", "pending", "pending", "pending"],
+        );
+        NodeFS.unlinkSync(`${clockRepository}/.claude/blocker`);
+
+        yield* TestClock.setTime(5_000);
+        const secondPreview = yield* clockFixture.setup.previewUndoSetup(clockInput);
+        assert.strictEqual(secondPreview.status, "ready");
+        if (secondPreview.status !== "ready") return;
+        assert.deepStrictEqual(secondPreview.steps, [
+          "remove-claude",
+          "remove-agents-skills",
+          "remove-agents",
+        ]);
+        obstruction = "agents-skills";
+        const secondPartial = yield* clockFixture.setup.applyUndoSetup({
+          ...clockInput,
+          reviewId: secondPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r65-clock-undo-2"),
+        });
+        assert.strictEqual(secondPartial.operation.status, "partial");
+        assert.deepStrictEqual(
+          secondPartial.operation.steps.map((step) => step.state),
+          ["done", "pending", "pending"],
+        );
+        assert.isBelow(secondPartial.operation.createdAt, firstPartial.operation.createdAt);
+        NodeFS.unlinkSync(`${clockRepository}/.agents/skills/blocker`);
+
+        obstruction = null;
+        const finalPreview = yield* clockFixture.setup.previewUndoSetup(clockInput);
+        assert.strictEqual(finalPreview.status, "ready");
+        if (finalPreview.status !== "ready") return;
+        assert.deepStrictEqual(finalPreview.steps, ["remove-agents-skills", "remove-agents"]);
+        const completed = yield* clockFixture.setup.applyUndoSetup({
+          ...clockInput,
+          reviewId: finalPreview.reviewId,
+          requestId: SkillOperationRequestId.make("req-r65-clock-undo-3"),
+        });
+        assert.strictEqual(completed.operation.status, "applied");
+        assert.isFalse(NodeFS.existsSync(`${clockRepository}/.agents`));
+        assert.isFalse(NodeFS.existsSync(`${clockRepository}/.claude`));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

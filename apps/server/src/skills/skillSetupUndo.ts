@@ -204,11 +204,7 @@ const subtractProvedPartialInverses = Effect.fn("SkillSetup.subtractProvedPartia
 
     const priorInverses = historyResult.success
       .filter((entry) => entry.undoOfOpId === original.opId)
-      .toSorted((left, right) =>
-        left.createdAt !== right.createdAt
-          ? left.createdAt - right.createdAt
-          : left.opId.localeCompare(right.opId),
-      );
+      .toSorted((left, right) => left.opId.localeCompare(right.opId));
 
     let ownedAgents = initialOwned.ownedAgents;
     let ownedAgentsSkills = initialOwned.ownedAgentsSkills;
@@ -220,6 +216,16 @@ const subtractProvedPartialInverses = Effect.fn("SkillSetup.subtractProvedPartia
     let subtractedClaude = false;
     let subtractedAgentsSkills = false;
     let subtractedAgents = false;
+    let removedClaudeAlias: Extract<
+      SetupUndoStepSpec,
+      { readonly kind: "remove-claude-skills" }
+    > | null = null;
+    let removedClaude: Extract<SetupUndoStepSpec, { readonly kind: "remove-claude" }> | null = null;
+    let removedAgentsSkills: Extract<
+      SetupUndoStepSpec,
+      { readonly kind: "remove-agents-skills" }
+    > | null = null;
+    let removedAgents: Extract<SetupUndoStepSpec, { readonly kind: "remove-agents" }> | null = null;
     const priorPartialUndoOpIds: Array<SkillOps.SkillOperationId> = [];
 
     for (const prior of priorInverses) {
@@ -290,52 +296,78 @@ const subtractProvedPartialInverses = Effect.fn("SkillSetup.subtractProvedPartia
 
       for (const removedStep of interpreted.removedSteps) {
         if (removedStep.kind === "remove-claude-skills") {
-          if (
-            ownedClaudeAlias === null ||
-            expectedClaudeParent === null ||
-            removedStep.targetDigest !== CLAUDE_TARGET_DIGEST ||
-            !sameSerializedIdentity(removedStep.claudeParent, expectedClaudeParent) ||
-            !sameSerializedIdentity(removedStep.identity, ownedClaudeAlias.identity)
-          ) {
+          if (removedClaudeAlias !== null) {
             return { ok: false, reason: "undo-unavailable" };
           }
-          ownedClaudeAlias = null;
-          subtractedClaudeAlias = true;
+          removedClaudeAlias = removedStep;
         } else if (removedStep.kind === "remove-claude") {
-          if (
-            ownedClaudeAlias !== null ||
-            ownedClaude === null ||
-            !sameSerializedIdentity(removedStep.identity, ownedClaude)
-          ) {
+          if (removedClaude !== null) {
             return { ok: false, reason: "undo-unavailable" };
           }
-          ownedClaude = null;
-          subtractedClaude = true;
+          removedClaude = removedStep;
         } else if (removedStep.kind === "remove-agents-skills") {
-          if (
-            ownedAgentsSkills === null ||
-            expectedAgentsParent === null ||
-            !sameSerializedIdentity(removedStep.agentsParent, expectedAgentsParent) ||
-            !sameSerializedIdentity(removedStep.identity, ownedAgentsSkills)
-          ) {
+          if (removedAgentsSkills !== null) {
             return { ok: false, reason: "undo-unavailable" };
           }
-          ownedAgentsSkills = null;
-          subtractedAgentsSkills = true;
+          removedAgentsSkills = removedStep;
         } else if (removedStep.kind === "remove-agents") {
-          if (
-            ownedAgentsSkills !== null ||
-            ownedAgents === null ||
-            !sameSerializedIdentity(removedStep.identity, ownedAgents)
-          ) {
+          if (removedAgents !== null) {
             return { ok: false, reason: "undo-unavailable" };
           }
-          ownedAgents = null;
-          subtractedAgents = true;
+          removedAgents = removedStep;
         }
       }
 
       priorPartialUndoOpIds.push(prior.opId);
+    }
+
+    // Subtract unique identity-matched removals in Setup's fixed reverse dependency order without relying on wall-clock timestamps.
+    if (removedClaudeAlias !== null) {
+      if (
+        ownedClaudeAlias === null ||
+        expectedClaudeParent === null ||
+        removedClaudeAlias.targetDigest !== CLAUDE_TARGET_DIGEST ||
+        !sameSerializedIdentity(removedClaudeAlias.claudeParent, expectedClaudeParent) ||
+        !sameSerializedIdentity(removedClaudeAlias.identity, ownedClaudeAlias.identity)
+      ) {
+        return { ok: false, reason: "undo-unavailable" };
+      }
+      ownedClaudeAlias = null;
+      subtractedClaudeAlias = true;
+    }
+    if (removedClaude !== null) {
+      if (
+        ownedClaudeAlias !== null ||
+        ownedClaude === null ||
+        !sameSerializedIdentity(removedClaude.identity, ownedClaude)
+      ) {
+        return { ok: false, reason: "undo-unavailable" };
+      }
+      ownedClaude = null;
+      subtractedClaude = true;
+    }
+    if (removedAgentsSkills !== null) {
+      if (
+        ownedAgentsSkills === null ||
+        expectedAgentsParent === null ||
+        !sameSerializedIdentity(removedAgentsSkills.agentsParent, expectedAgentsParent) ||
+        !sameSerializedIdentity(removedAgentsSkills.identity, ownedAgentsSkills)
+      ) {
+        return { ok: false, reason: "undo-unavailable" };
+      }
+      ownedAgentsSkills = null;
+      subtractedAgentsSkills = true;
+    }
+    if (removedAgents !== null) {
+      if (
+        ownedAgentsSkills !== null ||
+        ownedAgents === null ||
+        !sameSerializedIdentity(removedAgents.identity, ownedAgents)
+      ) {
+        return { ok: false, reason: "undo-unavailable" };
+      }
+      ownedAgents = null;
+      subtractedAgents = true;
     }
 
     if (
@@ -488,6 +520,8 @@ export const evaluateUndoForOperation = Effect.fn("SkillSetup.evaluateUndo")(fun
     return { status: "refused", reason: remainingResolution.reason };
   }
   const { owned, subtracted, observeClaude, priorPartialUndoOpIds } = remainingResolution;
+  const missingOwnedReason: SkillSetupUndoRefusalReason =
+    priorPartialUndoOpIds.length > 0 ? "changed" : "ownership-removed";
 
   const provedResult = yield* Effect.result(
     deps.target.proveSetup(session, owned.destination, { includeClaude: owned.includeClaude }),
@@ -501,12 +535,12 @@ export const evaluateUndoForOperation = Effect.fn("SkillSetup.evaluateUndo")(fun
     proved.projectId !== original.projectId ||
     !matchesSerializedIdentity(proved.boundary.identity, owned.boundaryIdentity)
   ) {
-    return { status: "refused", reason: "ownership-removed" };
+    return { status: "refused", reason: missingOwnedReason };
   }
 
   if (owned.ownedClaudeAlias !== null) {
     if (proved.git.kind !== "owned" || proved.claude?.git.kind !== "checked") {
-      return { status: "refused", reason: "ownership-removed" };
+      return { status: "refused", reason: missingOwnedReason };
     }
     if (proved.claude.git.indexStatus !== "absent" || proved.claude.git.headPresent) {
       return { status: "refused", reason: "alias-tracked-in-git" };
@@ -529,7 +563,7 @@ export const evaluateUndoForOperation = Effect.fn("SkillSetup.evaluateUndo")(fun
 
   const observation = observedResult.success;
   if (!matchesSerializedIdentity(observation.boundary, owned.boundaryIdentity)) {
-    return { status: "refused", reason: "ownership-removed" };
+    return { status: "refused", reason: missingOwnedReason };
   }
 
   // Independently prove every subtracted component from prior partial inverses is still absent on disk.
@@ -576,7 +610,7 @@ export const evaluateUndoForOperation = Effect.fn("SkillSetup.evaluateUndo")(fun
       observation.claudeSkills.target !== SKILL_SETUP_CLAUDE_ALIAS_TARGET ||
       !matchesSerializedIdentity(observation.claudeSkills.identity, owned.ownedClaudeAlias.identity)
     ) {
-      return { status: "refused", reason: "ownership-removed" };
+      return { status: "refused", reason: missingOwnedReason };
     }
   }
   if (owned.ownedClaude !== null) {
@@ -585,7 +619,7 @@ export const evaluateUndoForOperation = Effect.fn("SkillSetup.evaluateUndo")(fun
       observation.claude.kind !== "directory" ||
       !matchesSerializedIdentity(observation.claude.identity, owned.ownedClaude)
     ) {
-      return { status: "refused", reason: "ownership-removed" };
+      return { status: "refused", reason: missingOwnedReason };
     }
   }
   if (owned.ownedAgentsSkills !== null) {
@@ -596,7 +630,7 @@ export const evaluateUndoForOperation = Effect.fn("SkillSetup.evaluateUndo")(fun
       observation.agentsSkills.kind !== "directory" ||
       !matchesSerializedIdentity(observation.agentsSkills.identity, owned.ownedAgentsSkills)
     ) {
-      return { status: "refused", reason: "ownership-removed" };
+      return { status: "refused", reason: missingOwnedReason };
     }
   }
   if (owned.ownedAgents !== null) {
@@ -604,7 +638,7 @@ export const evaluateUndoForOperation = Effect.fn("SkillSetup.evaluateUndo")(fun
       observation.agents.kind !== "directory" ||
       !matchesSerializedIdentity(observation.agents.identity, owned.ownedAgents)
     ) {
-      return { status: "refused", reason: "ownership-removed" };
+      return { status: "refused", reason: missingOwnedReason };
     }
   }
 
