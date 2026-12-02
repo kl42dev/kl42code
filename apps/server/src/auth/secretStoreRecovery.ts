@@ -1,0 +1,204 @@
+export type RecoveryPhase =
+  | "absent"
+  | "legacy"
+  | "v2"
+  | "upgrade_prepare"
+  | "upgrade_commit"
+  | "downgrade_prepare"
+  | "downgrade_commit"
+  | "legacy_cleanup"
+  | "v2_cleanup";
+
+export type RecoveryRefusal =
+  | "restore_journal"
+  | "invalid_journal"
+  | "unexpected_artifact"
+  | "unexpected_layout"
+  | "unexpected_key_temp"
+  | "unexpected_marker_temp"
+  | "conflicting_paths"
+  | "missing_image"
+  | "proof_missing"
+  | "identity_mismatch"
+  | "manifest_mismatch"
+  | "record_corrupt"
+  | "key_missing"
+  | "key_unavailable"
+  | "key_mismatch"
+  | "unreadable_image";
+
+export type RecoveryAction =
+  | "legacy"
+  | "v2"
+  | "discard-key-temp"
+  | "discard-marker-temp"
+  | "abort-upgrade"
+  | "publish-v2"
+  | "park-v1"
+  | "stage-fence"
+  | "complete-fence"
+  | "publish-fence"
+  | "commit-v2"
+  | "retire-v1"
+  | "finish-v2-cleanup"
+  | "abort-downgrade"
+  | "park-fence"
+  | "publish-v1"
+  | "park-v2"
+  | "commit-legacy"
+  | "retire-v2"
+  | "remove-parked-fence"
+  | "finish-legacy-cleanup"
+  | { readonly refuse: RecoveryRefusal };
+
+export type ObservedEntry = {
+  readonly kind: "absent" | "directory" | "file" | "fence" | "other" | "unreadable";
+  readonly identity?: "verified" | "changed";
+  readonly digest?: "verified" | "mismatch" | "corrupt";
+};
+
+export type RecoveryDisk = {
+  readonly legacy?: ObservedEntry;
+  readonly sealed?: ObservedEntry;
+  readonly key?: ObservedEntry;
+  readonly v2Next?: ObservedEntry;
+  readonly v1Next?: ObservedEntry;
+  readonly v1Previous?: ObservedEntry;
+  readonly v2Previous?: ObservedEntry;
+  readonly fenceStage?: ObservedEntry;
+  readonly operation?: boolean;
+  readonly keyTemp?: "owned" | "foreign";
+  readonly markerTemp?: "owned" | "foreign";
+  readonly blocker?: RecoveryRefusal;
+};
+
+type EntryName =
+  | "legacy"
+  | "sealed"
+  | "v2Next"
+  | "v1Next"
+  | "v1Previous"
+  | "v2Previous"
+  | "fenceStage";
+type Shape = Partial<Record<EntryName, "directory" | "file" | "fence">>;
+type Row = readonly [Shape, Exclude<RecoveryAction, object>];
+
+const entryNames: ReadonlyArray<EntryName> = [
+  "legacy",
+  "sealed",
+  "v2Next",
+  "v1Next",
+  "v1Previous",
+  "v2Previous",
+  "fenceStage",
+];
+
+const legacy = { legacy: "directory" } as const;
+const sealed = { legacy: "fence", sealed: "directory" } as const;
+
+const legacyRows: ReadonlyArray<Row> = [
+  [{}, "legacy"],
+  [legacy, "legacy"],
+];
+
+const table: Record<RecoveryPhase, ReadonlyArray<Row>> = {
+  absent: legacyRows,
+  legacy: legacyRows,
+  v2: [[sealed, "v2"]],
+  upgrade_prepare: [
+    [legacy, "abort-upgrade"],
+    [{ ...legacy, v2Next: "directory" }, "abort-upgrade"],
+  ],
+  upgrade_commit: [
+    [{ ...legacy, v2Next: "directory" }, "publish-v2"],
+    [{ ...legacy, sealed: "directory" }, "park-v1"],
+    [{ sealed: "directory", v1Previous: "directory" }, "stage-fence"],
+    [{ sealed: "directory", v1Previous: "directory", fenceStage: "file" }, "complete-fence"],
+    [{ sealed: "directory", v1Previous: "directory", fenceStage: "fence" }, "publish-fence"],
+    [{ ...sealed, v1Previous: "directory" }, "commit-v2"],
+  ],
+  v2_cleanup: [
+    [{ ...sealed, v1Previous: "directory" }, "retire-v1"],
+    [sealed, "finish-v2-cleanup"],
+  ],
+  downgrade_prepare: [
+    [sealed, "abort-downgrade"],
+    [{ ...sealed, v1Next: "directory" }, "abort-downgrade"],
+  ],
+  downgrade_commit: [
+    [{ ...sealed, v1Next: "directory" }, "park-fence"],
+    [{ sealed: "directory", v1Next: "directory", fenceStage: "fence" }, "publish-v1"],
+    [{ ...legacy, sealed: "directory", fenceStage: "fence" }, "park-v2"],
+    [{ ...legacy, v2Previous: "directory", fenceStage: "fence" }, "commit-legacy"],
+  ],
+  legacy_cleanup: [
+    [{ ...legacy, v2Previous: "directory", fenceStage: "fence" }, "retire-v2"],
+    [{ ...legacy, fenceStage: "fence" }, "remove-parked-fence"],
+    [legacy, "finish-legacy-cleanup"],
+  ],
+};
+
+export function decideSecretStoreRecovery(
+  phase: RecoveryPhase,
+  disk: RecoveryDisk,
+): RecoveryAction {
+  if (disk.blocker !== undefined) return { refuse: disk.blocker };
+  const entryKind = (name: EntryName) => disk[name]?.kind ?? "absent";
+  const present = (name: EntryName) => entryKind(name) !== "absent";
+  const settled = phase === "legacy" || phase === "absent" || phase === "v2";
+  const legacyPhase = phase === "legacy" || phase === "absent";
+  const committed = phase.endsWith("_commit") || phase.endsWith("_cleanup");
+  if (disk.markerTemp === "foreign") return { refuse: "unexpected_marker_temp" };
+  if (disk.keyTemp !== undefined && (!legacyPhase || disk.keyTemp === "foreign")) {
+    return { refuse: "unexpected_key_temp" };
+  }
+  if (disk.key !== undefined || !legacyPhase) {
+    const keyKind = disk.key?.kind ?? "absent";
+    if (keyKind === "absent" && !legacyPhase) return { refuse: "key_missing" };
+    if (keyKind !== "absent") {
+      if (keyKind !== "file" || disk.key?.digest !== "verified")
+        return { refuse: "key_unavailable" };
+      if (disk.key.identity !== "verified") return { refuse: "key_mismatch" };
+    }
+  }
+
+  if (
+    (present("sealed") && (present("v2Next") || present("v2Previous"))) ||
+    (entryKind("legacy") === "directory" && (present("v1Next") || present("v1Previous"))) ||
+    (entryKind("legacy") === "fence" && present("fenceStage"))
+  ) {
+    return { refuse: "conflicting_paths" };
+  }
+
+  const matched = table[phase].find(([shape]) =>
+    entryNames.every((name) => entryKind(name) === (shape[name] ?? "absent")),
+  );
+  for (const name of entryNames) {
+    const entry = disk[name];
+    if (entry?.kind === "unreadable") return { refuse: "unreadable_image" };
+    if (entry === undefined || entry.kind === "absent") continue;
+    if (entry.identity === "changed") return { refuse: "identity_mismatch" };
+    if (entry.digest === "corrupt") return { refuse: "record_corrupt" };
+    if (entry.digest === "mismatch") return { refuse: "manifest_mismatch" };
+    if (
+      entry.identity !== "verified" ||
+      ((entry.kind === "fence" || (committed && entry.kind === "directory")) &&
+        entry.digest !== "verified")
+    ) {
+      return { refuse: "proof_missing" };
+    }
+  }
+  const hasPrivateEntries = entryNames.slice(2).some(present);
+  if ((settled && disk.operation) || (hasPrivateEntries && !disk.operation)) {
+    return { refuse: "unexpected_layout" };
+  }
+  if (matched === undefined) {
+    const missingImage = table[phase].some(([shape]) =>
+      entryNames.every((name) => !present(name) || entryKind(name) === shape[name]),
+    );
+    return { refuse: missingImage ? "missing_image" : "unexpected_layout" };
+  }
+  if (disk.keyTemp === "owned") return "discard-key-temp";
+  if (disk.markerTemp === "owned") return "discard-marker-temp";
+  return matched[1];
+}
