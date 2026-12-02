@@ -631,7 +631,7 @@ const make = Effect.gen(function* () {
       const observedStatus: SkillOps.SkillOperationFinishedStatus =
         doneSteps === 0 && diagnosis.unsent
           ? "conflict"
-          : yield* classifyObservedLivePrefix(worker, persisted, observer);
+          : yield* classifyObservedLivePrefix(worker, journal, persisted, observer);
       const preparedDetails = yield* prepareFinishDetails(
         journal,
         observer,

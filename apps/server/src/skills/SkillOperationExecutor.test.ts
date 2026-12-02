@@ -6537,4 +6537,145 @@ describe("SkillOperationExecutor unified live settlement (R-55)", () => {
         assert.strictEqual(stepRuns, 0);
       }).pipe(Effect.provide(runLayer)),
   );
+
+  it.effect(
+    "requires a usable Undo archive before settling a live non-zero prefix to partial, keeping claims on corrupted archives to match startup (R-79 / P3-3)",
+    () =>
+      Effect.gen(function* () {
+        for (const archiveState of ["corrupted", "intact"] as const) {
+          const expectedStatus = archiveState === "corrupted" ? "repair-required" : "partial";
+          const runArchiveCase = (mode: "live" | "startup") =>
+            Effect.gen(function* () {
+              const images = ["pre-0", "pre-1"];
+              let sqlClient!: SqlClient.SqlClient;
+              let failMarkerAck = false;
+              const observer: Executor.SkillOperationObserver = {
+                proveTargets: () => Effect.succeed([fakeProof()]),
+                observeSteps: () => Effect.sync(() => images.slice()),
+                isSafePartialPrefix: (op, done) => done === 1 && op.steps[0]?.state === "done",
+              };
+              let baseDir = "";
+              const h = yield* makeHarness({
+                startupInspectors: { setup: observer },
+                wrapSql: (real) => {
+                  sqlClient = real;
+                  const durable = NodeSqliteClient.withDurableTransaction(real);
+                  return Object.assign(real, {
+                    withDurableTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                      Effect.tap(durable(effect), () =>
+                        Effect.suspend(() => {
+                          if (!failMarkerAck) return Effect.void;
+                          failMarkerAck = false;
+                          return Effect.fail(sqlFailure("lost marker ack"));
+                        }),
+                      ),
+                  });
+                },
+                wrapJournal: (real) => ({
+                  ...real,
+                  markStepDone: (opId, ord, receipt) =>
+                    Effect.gen(function* () {
+                      const res = yield* real.markStepDone(opId, ord, receipt);
+                      if (ord === 0) {
+                        yield* sqlClient.afterCommit(
+                          Effect.sync(() => {
+                            failMarkerAck = true;
+                            if (archiveState === "corrupted") {
+                              NodeFS.writeFileSync(
+                                `${baseDir}/userdata/library/undo/v1/${opId}/0.bin`,
+                                "bad",
+                              );
+                            }
+                          }),
+                        );
+                      }
+                      return res;
+                    }),
+                  finish: (opId, status, details) =>
+                    mode === "startup" && status !== "applied"
+                      ? Effect.fail(sqlFailure("block live settle for startup comparison"))
+                      : real.finish(opId, status, details),
+                }),
+              });
+              baseDir = h.baseDir;
+              yield* h.executor.classifyOnStart();
+              const rev = yield* issueReview(h.reviews);
+              const requestId = SkillOperationRequestId.make(
+                `req-r79-p3-3-${archiveState}-${mode}`,
+              );
+              const exec = h.executor.execute({
+                session: ordinarySession(),
+                environmentId: ENV_ID,
+                reviewId: rev.reviewId,
+                requestId,
+                operationClass: "filesystem",
+                direction: "forward",
+                seal: () =>
+                  Effect.succeed(
+                    makeSimplePlan({
+                      observer,
+                      steps: [
+                        {
+                          preimage: "pre-0",
+                          postimage: "post-0",
+                          undo: new TextEncoder().encode("reviewed undo bytes"),
+                          run: () =>
+                            Effect.sync(() => {
+                              images[0] = "post-0";
+                              return { kind: "done" as const, receipt: absentReceipt };
+                            }),
+                        },
+                        {
+                          preimage: "pre-1",
+                          postimage: "post-1",
+                          undo: null,
+                          run: () => Effect.die("unexpected step 1 run"),
+                        },
+                      ],
+                    }),
+                  ),
+              });
+
+              if (mode === "live") {
+                const res = yield* exec;
+                assert.strictEqual(res.receipt, "reserved", archiveState);
+                assert.strictEqual(res.operation.status, expectedStatus, archiveState);
+                const [claims] = yield* h.sql<{ count: number }>`
+                  SELECT COUNT(*) AS count FROM skill_operation_claims WHERE op_id = ${res.operation.opId}
+                `;
+                if (archiveState === "corrupted") {
+                  assert.isAbove(claims?.count ?? 0, 0, "corrupted archive must retain claim");
+                } else {
+                  assert.strictEqual(claims?.count, 0, "intact archive partial releases claim");
+                }
+                return res.operation.status;
+              }
+
+              const err = yield* Effect.flip(exec);
+              assert.strictEqual(err.reason, "storage-error", archiveState);
+              const pending = yield* h.journal.findByRequest(SESSION_1, requestId);
+              assert.strictEqual(pending?.status, "pending", archiveState);
+              yield* Scope.close(h.scope, Exit.void);
+
+              const fresh = yield* makeHarness({
+                baseDir: h.baseDir,
+                dbPath: h.dbPath,
+                startupInspectors: { setup: observer },
+              });
+              const report = yield* fresh.executor.classifyOnStart();
+              assert.strictEqual(report.readiness, "ready", archiveState);
+              assert.deepStrictEqual(
+                report.outcomes,
+                [{ opId: pending!.opId, status: expectedStatus }],
+                archiveState,
+              );
+              return report.outcomes[0]!.status;
+            });
+
+          const liveStatus = yield* runArchiveCase("live");
+          const startupStatus = yield* runArchiveCase("startup");
+          assert.strictEqual(liveStatus, startupStatus, archiveState);
+        }
+      }).pipe(Effect.provide(runLayer)),
+  );
 });

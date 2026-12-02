@@ -268,6 +268,7 @@ export function proveOperationUnchanged(
 
 export const classifyObservedLivePrefix = Effect.fnUntraced(function* (
   worker: Worker.SkillMutationWorker["Service"],
+  journal: Journal.SkillOperationJournal["Service"],
   operation: SkillJournalOperation,
   observer?: SkillOperationObserver,
 ): Effect.fn.Return<SkillOps.SkillOperationFinishedStatus, never> {
@@ -279,8 +280,11 @@ export const classifyObservedLivePrefix = Effect.fnUntraced(function* (
   if (completedSteps === 0) {
     return "conflict";
   }
-  return evaluateSafePartialPrefix(observer, operation, completedSteps, observation.innerPlan) ===
-    "safe"
-    ? "partial"
-    : "repair-required";
+  if (
+    evaluateSafePartialPrefix(observer, operation, completedSteps, observation.innerPlan) !== "safe"
+  ) {
+    return "repair-required";
+  }
+  const undoExit = yield* Effect.exit(Effect.suspend(() => journal.verifyUndo(operation)));
+  return Exit.isSuccess(undoExit) ? "partial" : "repair-required";
 });
