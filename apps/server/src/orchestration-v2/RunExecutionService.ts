@@ -603,6 +603,7 @@ export function routeProviderEvent(
     case "command_output.delta":
     case "prompt_suggestion.updated":
     case "context_policy_binding.invalidated":
+    case "context_policy_binding.updated":
       // The session manager handles these directly; runs never see them.
       return [false, state];
     case "turn.terminal":
@@ -638,6 +639,8 @@ function mergeTurnStartFailureProviderThread(
     readonly contextPolicyGeneration: string | undefined;
   },
 ): OrchestrationV2ProviderThread {
+  if (current.driver === "claudeAgent" && current.contextPolicyBinding?.claudeLaunch !== undefined)
+    return current;
   if (!isProviderTurnStartError(squashed) || squashed.providerThread === undefined) return current;
   const updated = squashed.providerThread;
   if (

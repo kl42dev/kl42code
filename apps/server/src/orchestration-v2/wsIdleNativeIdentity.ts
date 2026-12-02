@@ -39,6 +39,7 @@ export const makePersistIdleNativeIdentity = <Entry extends IdleSessionEntry>(de
     ) {
       const incoming = event.providerThread;
       const threadId = incoming.appThreadId;
+      const clearedFrom = event.clearedFromNativeThreadId;
       if (
         threadId === null ||
         incoming.nativeThreadRef === null ||
@@ -46,7 +47,8 @@ export const makePersistIdleNativeIdentity = <Entry extends IdleSessionEntry>(de
         event.driver !== entry.runtime.driver ||
         incoming.driver !== entry.runtime.driver ||
         incoming.providerSessionId !== entry.runtime.providerSessionId ||
-        incoming.providerInstanceId !== entry.runtime.instanceId
+        incoming.providerInstanceId !== entry.runtime.instanceId ||
+        (clearedFrom !== undefined && incoming.driver !== "claudeAgent")
       )
         return false;
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -54,7 +56,7 @@ export const makePersistIdleNativeIdentity = <Entry extends IdleSessionEntry>(de
         if (
           current?.runtime !== entry.runtime ||
           !current.attachedThreadIds.has(threadId) ||
-          deps.hasBusyTurn(current, incoming.id)
+          (clearedFrom === undefined && deps.hasBusyTurn(current, incoming.id))
         )
           return false;
         const stored: OrchestrationV2ProviderThread | undefined = yield* deps.projectionStore
@@ -70,6 +72,7 @@ export const makePersistIdleNativeIdentity = <Entry extends IdleSessionEntry>(de
           stored.providerSessionId !== incoming.providerSessionId ||
           stored.providerInstanceId !== incoming.providerInstanceId ||
           stored.appThreadId !== threadId ||
+          (clearedFrom !== undefined && stored.nativeThreadRef?.nativeId !== clearedFrom) ||
           deps.runtimeKey(stored) === deps.runtimeKey(incoming)
         )
           return false;
@@ -90,7 +93,8 @@ export const makePersistIdleNativeIdentity = <Entry extends IdleSessionEntry>(de
                 ...stored,
                 nativeThreadRef: incoming.nativeThreadRef,
                 nativeConversationHeadRef: incoming.nativeConversationHeadRef,
-                nativeMetadata: incoming.nativeMetadata,
+                nativeMetadata:
+                  clearedFrom === undefined ? incoming.nativeMetadata : stored.nativeMetadata,
                 updatedAt: incoming.updatedAt,
               },
             },

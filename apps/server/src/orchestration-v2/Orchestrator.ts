@@ -2398,7 +2398,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         );
     }
-    if (effective.policy === undefined && effective.threadRevision === undefined) return undefined;
+    if (
+      effective.policy === undefined &&
+      effective.threadRevision === undefined &&
+      (providerThread?.driver !== "claudeAgent" ||
+        providerThread.contextPolicyBinding?.claudeLaunch === undefined)
+    ) {
+      return undefined;
+    }
     const message = yield* readMessage;
     if (
       message === undefined ||

@@ -8654,8 +8654,8 @@ it.effect("ProviderSessionManagerV2 gives a delegated child its project's device
 
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
-it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
-  "ProviderSessionManagerV2 persists cleared Claude contextPolicyBinding on idle %s",
+it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection", "sessionClear"] as const)(
+  "ProviderSessionManagerV2 persists the owned Claude binding on idle %s",
   (trigger) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -8966,6 +8966,11 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
           status: "applied",
           target: { mode: "threshold", atTokens: 100_000 },
         });
+        assert.deepEqual(beforeIdle?.contextPolicyBinding?.claudeLaunch, {
+          state: "confirmed",
+          modelSelection: claudeSelection,
+          thresholdTokens: 100_000,
+        });
 
         // Commit idle status as run settlement would, so the test also proves idle invalidation
         // leaves the stored status at "idle" instead of republishing an "active" snapshot.
@@ -9006,6 +9011,14 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
             modelSelection: claudeSelection,
             runtimePolicy: turnRuntimePolicy,
           });
+        } else if (trigger === "sessionClear") {
+          yield* Queue.offer(sdkMessages, {
+            type: "system",
+            subtype: "init",
+            uuid: "00000000-0000-4000-8000-000000009002",
+            session_id: "claude-cleared-native-session",
+            claude_code_version: version,
+          } as unknown as SDKMessage);
         } else {
           yield* runtime.applyModelSelection!({
             providerThread: beforeIdle!,
@@ -9016,17 +9029,14 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
           });
         }
 
-        // Wait for ClaudeAdapterV2 to emit its binding invalidation before pushing the FIFO barrier.
+        // Wait for the binding event before pushing the FIFO barrier.
         const emitted = yield* Stream.fromQueue(observedEvents).pipe(
-          Stream.filter(
-            (
-              event,
-            ): event is Extract<
-              ProviderAdapter.ProviderAdapterV2Event,
-              { readonly type: "context_policy_binding.invalidated" }
-            > =>
-              event.type === "context_policy_binding.invalidated" &&
-              event.attachment.providerThreadId === providerThread.id,
+          Stream.filter((event) =>
+            trigger === "idleApplyModelSelection" || trigger === "sessionClear"
+              ? event.type === "context_policy_binding.updated" &&
+                event.binding.attachment.providerThreadId === providerThread.id
+              : event.type === "context_policy_binding.invalidated" &&
+                event.attachment.providerThreadId === providerThread.id,
           ),
           Stream.take(1),
           Stream.runHead,
@@ -9063,7 +9073,25 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
         const afterIdle = (yield* projectionStore.getThreadRecords(threadId, [
           "providerThreads",
         ])).providerThreads.find((candidate) => candidate.id === providerThread.id);
-        assert.isUndefined(afterIdle?.contextPolicyBinding);
+        if (trigger === "idleApplyModelSelection") {
+          assert.deepEqual(afterIdle?.contextPolicyBinding?.claudeLaunch, {
+            state: "confirmed",
+            modelSelection: { ...claudeSelection, options: [{ id: "effort", value: "medium" }] },
+            thresholdTokens: 100_000,
+          });
+        } else if (trigger === "sessionClear") {
+          assert.equal(afterIdle?.nativeThreadRef?.nativeId, "claude-cleared-native-session");
+          assert.equal(
+            afterIdle?.contextPolicyBinding?.attachment.nativeThreadId,
+            "claude-cleared-native-session",
+          );
+          assert.deepEqual(
+            afterIdle?.contextPolicyBinding?.claudeLaunch,
+            beforeIdle?.contextPolicyBinding?.claudeLaunch,
+          );
+        } else {
+          assert.isUndefined(afterIdle?.contextPolicyBinding);
+        }
         assert.equal(afterIdle?.status, "idle");
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),

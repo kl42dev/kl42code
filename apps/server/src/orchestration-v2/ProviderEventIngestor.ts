@@ -690,6 +690,7 @@ export const layer: Layer.Layer<
             case "command_output.delta":
             case "prompt_suggestion.updated":
             case "context_policy_binding.invalidated":
+            case "context_policy_binding.updated":
               // The session manager handles these directly before ingestion.
               return [];
             case "turn.terminal":

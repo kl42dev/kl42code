@@ -3808,8 +3808,9 @@ export const layerWithOptions = (
                 : Effect.void;
             // Metadata can change while idle without extending the runtime's lifetime.
             const metadataOnly =
-              event.type === "provider_session.updated" &&
-              event.providerSession.status === lastSessionStatus;
+              event.type === "context_policy_binding.updated" ||
+              (event.type === "provider_session.updated" &&
+                event.providerSession.status === lastSessionStatus);
             if (event.type === "provider_session.updated") {
               lastSessionStatus = event.providerSession.status;
               if (lastSessionStatus === "stopped") stoppedByProvider = true;
@@ -3902,12 +3903,68 @@ export const layerWithOptions = (
                   // Native review choices can replace an idle session without a run subscriber.
                   if (
                     event.type === "provider_thread.updated" &&
+                    event.clearedFromNativeThreadId !== undefined
+                  ) {
+                    yield* persistIdleNativeIdentity(entry, event).pipe(
+                      entry.requestEventPermit.withPermits(1),
+                    );
+                    return;
+                  }
+                  if (
+                    event.type === "provider_thread.updated" &&
                     event.sessionScoped !== true &&
                     (yield* persistIdleNativeIdentity(entry, event).pipe(
                       entry.requestEventPermit.withPermits(1),
                     ))
                   )
                     return;
+                  if (event.type === "context_policy_binding.updated") {
+                    const update = event;
+                    yield* Effect.gen(function* () {
+                      const { attachment } = update.binding;
+                      const current = (yield* Ref.get(sessions)).get(
+                        sessionKey(entry.runtime.providerSessionId),
+                      );
+                      const loadedNativeId = current?.loadedProviderThreadKeyByThread.get(
+                        update.threadId,
+                      )?.nativeThreadId;
+                      if (
+                        entry.runtime.driver !== "claudeAgent" ||
+                        update.driver !== "claudeAgent" ||
+                        update.binding.claudeLaunch === undefined ||
+                        current?.runtime !== entry.runtime ||
+                        !current.attachedThreadIds.has(update.threadId) ||
+                        attachment.providerSessionId !== entry.runtime.providerSessionId ||
+                        attachment.generation !== entry.continuationGeneration ||
+                        (loadedNativeId !== undefined &&
+                          loadedNativeId !== attachment.nativeThreadId &&
+                          loadedNativeId !== update.sourceNativeThreadId)
+                      ) {
+                        return;
+                      }
+                      yield* eventSink.updateClaudeLaunchBinding({
+                        eventId: yield* idAllocator.allocate.event({
+                          threadId: update.threadId,
+                          providerSessionId: entry.runtime.providerSessionId,
+                        }),
+                        threadId: update.threadId,
+                        binding: update.binding,
+                        occurredAt: yield* DateTime.now,
+                      });
+                    }).pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderAdapter.ProviderAdapterEventStreamError({
+                            driver: entry.runtime.driver,
+                            providerSessionId: entry.runtime.providerSessionId,
+                            raisedByT3: true,
+                            cause,
+                          }),
+                      ),
+                      entry.requestEventPermit.withPermits(1),
+                    );
+                    return;
+                  }
                   // Binding invalidations clear only the stored binding and fence pre-invalidation writes.
                   if (event.type === "context_policy_binding.invalidated") {
                     const invalidation = event;

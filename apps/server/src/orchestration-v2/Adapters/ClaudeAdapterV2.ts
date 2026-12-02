@@ -5830,6 +5830,7 @@ interface ClaudeLiveQueryContext {
     modelSelection: ModelSelection | null;
     proof?: ClaudeLaunchProof;
     checkedRequest?: RejectedClaudeLaunchRequest["fingerprint"];
+    clearedFromNativeThreadId?: string;
   };
   rejectedContextPolicyRequest?: RejectedClaudeLaunchRequest;
   contextPolicyBinding?: ContextPolicyBinding;
@@ -7261,7 +7262,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               binding,
               ...(binding.attachment.nativeThreadId === live.nativeThreadId
                 ? {}
-                : { sourceNativeThreadId: live.nativeThreadId }),
+                : {
+                    sourceNativeThreadId:
+                      live.claudeLaunch?.clearedFromNativeThreadId ?? live.nativeThreadId,
+                  }),
             });
           },
         );
@@ -7350,7 +7354,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             message: Extract<SDKMessage, { type: "system"; subtype: "init" }>,
           ) {
             const binding = live.contextPolicyBinding;
-            if (binding === undefined || live.stopping || (yield* Ref.get(queryContext)) !== live)
+            const launch = live.claudeLaunch;
+            if (
+              launch === undefined ||
+              binding === undefined ||
+              live.stopping ||
+              (yield* Ref.get(queryContext)) !== live
+            )
               return;
             if (
               message.session_id.length > 0 &&
@@ -7363,9 +7373,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 yield* emitProviderEvent({
                   type: "provider_thread.updated",
                   driver: CLAUDE_PROVIDER,
-                  sessionScoped: true,
+                  clearedFromNativeThreadId: binding.attachment.nativeThreadId,
                   providerThread: { ...providerThread, updatedAt: yield* DateTime.now },
                 });
+                launch.clearedFromNativeThreadId = binding.attachment.nativeThreadId;
                 yield* updateClaudeLaunchBinding(live, {
                   ...binding,
                   attachment: { ...binding.attachment, nativeThreadId: message.session_id },
@@ -7373,10 +7384,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }
             }
             if (
-              live.claudeLaunch?.proof !== undefined &&
+              launch.proof !== undefined &&
               message.claude_code_version !== undefined &&
-              message.claude_code_version !==
-                live.claudeLaunch.checkedRequest?.qualification.cliVersion
+              message.claude_code_version !== launch.checkedRequest?.qualification.cliVersion
             ) {
               yield* revokeClaudeLaunchProof(live);
             }
@@ -15069,9 +15079,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? existing
               : null;
           const policyReusable =
-            !turnInput.resume && reuseLaunchSettings && existing.claudeLaunch !== undefined
-              ? existing
-              : null;
+            reuseLaunchSettings && existing.claudeLaunch !== undefined ? existing : null;
           const ordinaryFallback =
             reusable?.claudeLaunch === undefined
               ? reusable?.rejectedContextPolicyRequest
@@ -15082,7 +15090,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             turnInput.message.text.trim().toLowerCase() === "/clear";
           if (ordinaryFallback !== undefined) {
             const refreshed = yield* readLaunchSettings.pipe(Effect.result);
-            if (refreshed._tag === "Success") launchArgSettings = refreshed.success;
+            if (
+              refreshed._tag === "Success" &&
+              !Equal.equals(refreshed.success, launchArgSettings)
+            ) {
+              launchArgSettings = refreshed.success;
+              catalog = yield* routeModelCatalog(
+                modelCatalog,
+                turnInput.runtimePolicy.cwd,
+                launchArgSettings,
+              );
+              compiledSelection = compileClaudeModelSelection(turnInput.modelSelection, catalog);
+            }
           }
           // When ordinary reuse already rejected the live process and settings will reload below,
           // defer policy planning until the prospective replacement's launch settings are loaded.
@@ -15094,7 +15113,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? undefined
               : yield* resolveContextPolicyPlan(
                   turnInput,
-                  initialSelection,
+                  compiledSelection,
                   catalog,
                   launchArgSettings,
                   policyLive,
@@ -15187,6 +15206,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             selection: CompiledClaudeModelSelection,
           ) =>
             !clearPrompt &&
+            !isCompactionCommandMessage({ role: "user", ...turnInput.message }) &&
             claudeLaunchNeedsReopen(
               live.contextPolicyLaunchWindow,
               plan?.launchWindow,
@@ -16483,7 +16503,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId ?? null;
             if (currentTurn === null && turnInput.requestRuntimeRestart === true) {
               if (nativeThreadId === null) return;
-              if (existing?.nativeThreadId === nativeThreadId)
+              if (
+                existing?.nativeThreadId === nativeThreadId ||
+                ownsClaudeLaunchWindow(existing, nativeThreadId)
+              )
                 yield* closeLiveQueryForNativeThread(nativeThreadId);
               // Only the closed thread is cleared, so Stop can leave SDK replay alone.
               yield* queryTransitionLock.withPermits(1)(
@@ -16509,6 +16532,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 detail: `Claude provider turn ${turnInput.providerTurnId} is not the active turn.`,
               });
             }
+            if (existing.claudeLaunch !== undefined) existing.stopping = true;
             yield* Ref.update(interruptedTurns, (current) => {
               const next = new Set(current);
               next.add(turnInput.providerTurnId);

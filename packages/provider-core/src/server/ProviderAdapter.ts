@@ -197,6 +197,8 @@ const NormalizedProviderEvent = Schema.Union([
     pendingBackgroundWork: Schema.optional(Schema.Boolean),
     /** Persist idle background snapshots before a run subscriber exists. */
     sessionScoped: Schema.optional(Schema.Boolean),
+    /** A live Claude process can report a fresh native session after /clear. */
+    clearedFromNativeThreadId: Schema.optionalKey(Schema.String),
     retainedNativeTurnIds: Schema.optional(Schema.Array(Schema.String)),
   }),
   /** Invalidate only the stored binding on this attachment and fence earlier snapshots. */

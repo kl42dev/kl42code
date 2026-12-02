@@ -4967,6 +4967,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* harness.offerAndWait(wakeNotification);
         yield* harness.offerAndWait(wakeAssistant);
         const request = yield* Queue.take(harness.continuationReceipts);
+        assert("providerSession" in request);
         assert.deepEqual(request.modelSelection, selected);
       }).pipe(Effect.provide(services)),
     );
@@ -5188,6 +5189,28 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.deepEqual(harness.offeredQueryIndices, [0, 0]);
         assert.isTrue(yield* harness.runtime.holdsClaudeLaunchWindow!("cleared-launch-session"));
         assert.isFalse(yield* harness.runtime.holdsClaudeLaunchWindow!("unrelated-native-id"));
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...turnOneResult,
+            uuid: "00000000-0000-4000-8000-000000001790",
+            session_id: "cleared-launch-session",
+          }),
+        );
+        yield* Queue.take(harness.terminalReceipts);
+        const clearedThread = {
+          ...harness.providerThread,
+          nativeThreadRef: {
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            nativeId: "cleared-launch-session",
+            strength: "strong" as const,
+          },
+        };
+        yield* harness.runtime.interruptTurn({
+          providerThread: clearedThread,
+          providerTurnId: lastProviderTurn(harness.events).id,
+          requestRuntimeRestart: true,
+        });
+        yield* harness.until(() => binding(harness) === undefined);
       }).pipe(Effect.provide(services)),
     );
 

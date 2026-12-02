@@ -1357,6 +1357,136 @@ it.effect("keeps the invalidated binding epoch watermark across a server restart
 );
 
 it.effect(
+  "preserves live Claude launch evidence through snapshots and fences it on exit or detach",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const { threadId, attachment, threadCreated, snapshot } = makeBindingWatermarkFixture(now);
+      const original = snapshot({ id: "launch-row", epoch: 5, status: "active" });
+      assert(original.type === "provider-thread.updated");
+      const prior = original.payload.contextPolicyBinding!;
+      const binding = {
+        ...prior,
+        claudeLaunch: {
+          state: "retained" as const,
+          modelSelection: null,
+          thresholdTokens: null,
+        },
+      };
+      const projected = () =>
+        projections
+          .getThreadRecords(threadId, ["providerThreads"])
+          .pipe(
+            Effect.map((records) =>
+              records.providerThreads.find((row) => row.id === attachment.providerThreadId),
+            ),
+          );
+      const attached = {
+        id: EventId.make("launch-session-attached"),
+        type: "provider-session.attached",
+        threadId,
+        driver: original.payload.driver,
+        providerInstanceId: original.payload.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: attachment.providerSessionId,
+          driver: original.payload.driver,
+          providerInstanceId: original.payload.providerInstanceId,
+          status: "ready",
+          cwd: "/workspace",
+          model: prior.basis.modelSelection.model,
+          capabilities: CodexProviderCapabilitiesV2,
+          extensionStatuses: [],
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      } as const;
+      yield* sink.write({
+        events: [
+          threadCreated,
+          attached,
+          snapshot({ id: "launch-unbound", withBinding: false, status: "active" }),
+        ],
+      });
+      const write = (eventId: string, value: typeof binding) =>
+        sink.updateClaudeLaunchBinding({
+          eventId: EventId.make(eventId),
+          threadId,
+          binding: value,
+          occurredAt: now,
+        });
+      const [bound] = yield* write("launch-confirmed", binding);
+      assert(bound?.event.type === "provider-thread.updated");
+      assert.isTrue(bound.event.preserveActiveProviderThread);
+      const omitted = snapshot({ id: "launch-omitted", withBinding: false, lastRunOrdinal: 2 });
+      yield* sink.write({
+        events: [omitted, snapshot({ id: "launch-old", epoch: 3, lastRunOrdinal: 3 })],
+      });
+      const current = yield* projected();
+      assert.deepEqual(current?.contextPolicyBinding, binding);
+      assert.equal(current?.lastRunOrdinal, 3);
+      yield* sink.invalidateContextPolicyBinding({
+        eventId: EventId.make("launch-exit"),
+        threadId,
+        attachment,
+        throughEpoch: 5,
+        occurredAt: now,
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+      assert.deepEqual(yield* write("launch-late", binding), []);
+      yield* write("launch-rebind", { ...binding, epoch: 6 });
+      assert.equal((yield* projected())?.contextPolicyBinding?.epoch, 6);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("launch-detached"),
+            type: "provider-session.detached",
+            threadId,
+            occurredAt: now,
+            payload: { providerSessionId: attachment.providerSessionId, detachedAt: now },
+          },
+          snapshot({ id: "launch-after-detach", withBinding: false }),
+        ],
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+      assert.deepEqual(yield* write("launch-detached-late", { ...binding, epoch: 7 }), []);
+      yield* sink.write({ events: [{ ...attached, id: EventId.make("launch-new-generation") }] });
+      const rebound = {
+        ...binding,
+        attachment: { ...attachment, generation: "new-generation" },
+        epoch: 1,
+      };
+      yield* write("launch-fresh-generation", rebound);
+      assert.deepEqual((yield* projected())?.contextPolicyBinding, rebound);
+      yield* sink.write({
+        events: [
+          {
+            ...original,
+            id: EventId.make("launch-full-row-from-another-query"),
+            payload: { ...original.payload, contextPolicyBinding: { ...binding, epoch: 50 } },
+          },
+        ],
+      });
+      assert.deepEqual((yield* projected())?.contextPolicyBinding, rebound);
+      yield* sink.write({
+        events: [
+          {
+            ...attached,
+            id: EventId.make("launch-retired-on-restart"),
+            type: "provider-session.updated",
+            payload: { ...attached.payload, status: "stopped" },
+          },
+        ],
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+      assert.deepEqual(yield* write("launch-after-server-stop", { ...rebound, epoch: 2 }), []);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
   "commitThreadTaskStop runs pending-only initial start CAS, rolls back whole set on miss, and allows event-free receipts",
   () =>
     Effect.gen(function* () {
