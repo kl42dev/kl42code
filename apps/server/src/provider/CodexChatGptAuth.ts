@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - OAuth loopback listener uses Node APIs.
 import * as NodeHttp from "node:http";
+import * as NodePath from "node:path";
 import {
   ProviderSetupError,
   type ChatGptReconnectProfile,
@@ -32,6 +33,8 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
 import { withChatGptSessionLock } from "./CodexChatGptSessionLock.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { SERVER_LOCKS_DIRNAME } from "../auth/serverInternalPaths.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 
@@ -173,6 +176,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
     options.instanceId,
   );
   const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const signature = yield* Signature.Signature;
@@ -180,8 +184,20 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
   sessionLocks.set(secrets, environmentLocks);
   const lock = environmentLocks.get(store.binding.key) ?? (yield* Semaphore.make(1));
   environmentLocks.set(store.binding.key, lock);
-  const withSessionLock = <A, E, R>(task: Effect.Effect<A, E, R>) =>
-    withChatGptSessionLock(secrets.directory, store.binding.key, options.instanceId, task);
+  const lockFailure = () =>
+    new ProviderSetupError({
+      instanceId: options.instanceId,
+      operation: "credential-lock",
+      detail: "Could not lock the ChatGPT connection for an update. Try again.",
+    });
+  const withSessionLock = <A, E, R>(task: Effect.Effect<A, E, R>) => {
+    if (secrets.directory === undefined) return task;
+    if (Option.isNone(serverConfigOption)) {
+      return Effect.fail(lockFailure());
+    }
+    const locksDirectory = NodePath.join(serverConfigOption.value.stateDir, SERVER_LOCKS_DIRNAME);
+    return withChatGptSessionLock(locksDirectory, store.binding.key, options.instanceId, task);
+  };
   const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
   const hostId = `urn:uuid:${yield* environment.getEnvironmentId}`;
   const resource = options.resource ?? RESOURCE;

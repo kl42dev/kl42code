@@ -17,7 +17,7 @@ import { SECRET_STORE_LOCK_FILENAME, SECRET_STORE_LOCK_TEMP_PATTERN } from "./Se
 import { SECRET_STORE_TRANSITION_DIR } from "./secretStoreLayout.ts";
 
 export const SECRET_REQUEST_FILES_DIRNAME = "secret-request-files";
-const SERVER_LOCKS_DIRNAME = "locks";
+export const SERVER_LOCKS_DIRNAME = "locks";
 const SECRET_STORE_V2_DIRNAME = "secrets-v2";
 const SECRET_STORE_PLAN_TRANSITION_DIRNAME = ".secret-store-transition";
 const BACKUP_RESTORE_DIRNAME = ".backup-restore";
