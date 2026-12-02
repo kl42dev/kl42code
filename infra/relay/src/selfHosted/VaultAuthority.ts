@@ -2,7 +2,9 @@ import { eq, sql } from "drizzle-orm";
 import * as Effect from "effect/Effect";
 
 import * as RelayDb from "../db.ts";
-import { wsVaultAccounts } from "../persistence/wsConnectVaultSchema.ts";
+import type { wsConnectTeamMembers } from "../persistence/wsConnectTeamSchema.ts";
+import { wsVaultAccounts, type wsVaultState } from "../persistence/wsConnectVaultSchema.ts";
+import type { LockedAccount } from "./AdminGuard.ts";
 
 export const resetRestoredAccounts = Effect.fn("wsConnect.vaultAuthority.resetRestoredAccounts")(
   function* () {
@@ -50,3 +52,82 @@ export const replaceAccountAuthority = Effect.fn(
       },
     });
 });
+
+export type VaultAction =
+  | "status"
+  | "list_spaces"
+  | "create"
+  | "list_items"
+  | "get_item"
+  | "edit"
+  | "set_archive"
+  | "purge"
+  | "reveal"
+  | "read_audit"
+  | "read_installation_audit";
+
+export type VaultOwner =
+  | { readonly kind: "private"; readonly ownerUserId: string }
+  | { readonly kind: "team"; readonly teamId: string };
+
+export type VaultAuthorityInput = {
+  readonly state: Pick<typeof wsVaultState.$inferSelect, "lifecycle" | "restoreIncarnation">;
+  readonly mode: typeof wsVaultState.$inferSelect.authorityMode;
+  readonly ringMatches: boolean;
+  readonly actor: Pick<LockedAccount, "userId" | "state" | "enabled" | "role"> | undefined;
+  readonly admittedIncarnation: string | null;
+  readonly action: VaultAction;
+  readonly target:
+    | Extract<VaultOwner, { kind: "private" }>
+    | (Extract<VaultOwner, { kind: "team" }> & {
+        readonly active: boolean;
+        readonly role: typeof wsConnectTeamMembers.$inferSelect.role | undefined;
+      })
+    | undefined;
+};
+
+type AuthorityRefusal =
+  | "not_found"
+  | "vault_unavailable"
+  | "invalid_session"
+  | "vault_not_admitted"
+  | "forbidden";
+
+export type VaultAuthorityDecision =
+  | VaultOwner
+  | { readonly kind: "status"; readonly admitted: boolean }
+  | { readonly kind: "spaces"; readonly actorId: string }
+  | { readonly kind: "installation" }
+  | { readonly kind: "deny"; readonly code: AuthorityRefusal };
+
+const deny = (code: AuthorityRefusal): VaultAuthorityDecision => ({ kind: "deny", code });
+
+export function decideVaultAuthority({
+  state,
+  mode,
+  ringMatches,
+  actor,
+  admittedIncarnation,
+  action,
+  target,
+}: VaultAuthorityInput): VaultAuthorityDecision {
+  if (state.lifecycle !== "ready" || mode !== "exception") return deny("not_found");
+  if (!ringMatches) return deny("vault_unavailable");
+  if (actor?.state !== "active" || !actor.enabled) return deny("invalid_session");
+
+  const admitted = admittedIncarnation === state.restoreIncarnation;
+  if (action === "status") return { kind: "status", admitted };
+  if (!admitted) return deny("vault_not_admitted");
+  if (action === "list_spaces") return { kind: "spaces", actorId: actor.userId };
+  if (action === "read_installation_audit") {
+    return actor.role === "admin" ? { kind: "installation" } : deny("forbidden");
+  }
+  if (target?.kind === "private" && target.ownerUserId === actor.userId) return target;
+  if (target?.kind !== "team" || !target.active || target.role === undefined) {
+    return deny("not_found");
+  }
+  if ((action === "purge" || action === "read_audit") && target.role !== "admin") {
+    return deny("forbidden");
+  }
+  return { kind: "team", teamId: target.teamId };
+}
