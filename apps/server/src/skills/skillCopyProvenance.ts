@@ -52,7 +52,7 @@ export interface PrepareCopyProvenanceInput {
   readonly packageId: LibraryPackageId;
   readonly revisionId: LibraryRevisionId;
   readonly componentId: LibraryComponentId;
-  readonly spaceHint?: string | undefined;
+  readonly spaceHint?: string;
   readonly files: ReadonlyArray<CopyProvenanceFileInput>;
 }
 
